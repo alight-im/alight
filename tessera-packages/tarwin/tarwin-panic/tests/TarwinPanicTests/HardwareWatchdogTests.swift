@@ -216,6 +216,21 @@ final class HardwareWatchdogTests: XCTestCase {
     XCTAssertFalse(watchdog.stop())
   }
 
+  func testGenericWatchdogDoesNotProgramTheOffsetWhileStillRunning() throws {
+    let chip = GenericChip(hertz: 62_500_000)
+    chip.enabled = true
+    chip.enableStuckHigh = true
+    chip.reload()
+    var watchdog = generic(chip)!
+    XCTAssertFalse(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(chip.offset, 0, "a live watchdog accepted new timeout evidence")
+    // Once the hardware can really be stopped the same driver may arm it.
+    chip.enableStuckHigh = false
+    chip.enabled = false
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertNotEqual(chip.offset, 0)
+  }
+
   func testGenericWatchdogReportsAResetOfThePreviousBootOnce() throws {
     let chip = GenericChip(hertz: 62_500_000)
     var first = generic(chip)!
@@ -241,9 +256,17 @@ final class HardwareWatchdogTests: XCTestCase {
     var parameters: UInt32
     var periods: [UInt64]
     var type: UInt32 = 0x4457_0120
+    var counterReset: UInt32 = 0xffff_ffff
+    var userTimeoutMaximum: UInt32 = 0xffff_ffff
+    var initialUserTimeoutMaximum: UInt32 = 0xffff_ffff
     var canDisable = false
     var fixedSelection: UInt32?
+    /// The timeout register's high nibble does not take writes even though
+    /// the parameter register promises a dual-timeout instance.
+    var initialSelectionBroken = false
     var control: UInt32 = 0
+    /// The exact timeout-range register evidence. Bits outside the fields
+    /// the instance implements are reserved and read zero.
     var selection: UInt32 = 0
     /// The period in force: latched at each restart.
     var active: UInt32 = 0
@@ -260,10 +283,13 @@ final class HardwareWatchdogTests: XCTestCase {
       self.periods = periods ?? (0..<16).map { 1 << UInt64(16 + $0) }
       remaining = self.periods[0]
     }
+    var dualTimeout: Bool { parameters & (1 << 2) != 0 }
     var interruptFirst: Bool { control & 2 != 0 }
     func restart() {
-      active = selection
-      remaining = periods[Int(active)]
+      active = selection & 0xf
+      let count = periods[Int(active)]
+      let modulus = UInt64(counterReset) + 1
+      remaining = count % modulus
       interruptPending = false
     }
     func advance(toNanoseconds time: UInt64) {
@@ -271,11 +297,15 @@ final class HardwareWatchdogTests: XCTestCase {
         + (time - nowNanoseconds) % 1_000_000_000 * hertz / 1_000_000_000
       nowNanoseconds = time
       guard control & 1 != 0, resetAtNanoseconds == nil else { return }
+      if remaining == 0 {
+        resetAtNanoseconds = time
+        return
+      }
       while ticks >= remaining {
         ticks -= remaining
         if interruptFirst && !interruptPending {
           interruptPending = true
-          remaining = periods[Int(active)]
+          remaining = periods[Int(active)] % (UInt64(counterReset) + 1)
         } else {
           resetAtNanoseconds = time - ticks * 1_000_000_000 / hertz
           return
@@ -294,6 +324,9 @@ final class HardwareWatchdogTests: XCTestCase {
       switch address - HardwareWatchdogTests.socBase {
       case 0x00: return chip.control
       case 0x04: return chip.selection
+      case 0xe4: return chip.userTimeoutMaximum
+      case 0xe8: return chip.initialUserTimeoutMaximum
+      case 0xf0: return chip.counterReset
       case 0xf4: return chip.parameters
       case 0xfc:
         chip.identified = true
@@ -314,16 +347,28 @@ final class HardwareWatchdogTests: XCTestCase {
           next = next & ~2 | (chip.parameters & 2)
         }
         chip.control = next
-      case 0x04: chip.selection = chip.fixedSelection ?? (value & 0xf)
+      case 0x04:
+        if let fixed = chip.fixedSelection {
+          chip.selection = fixed
+        } else if chip.dualTimeout {
+          let initial = chip.initialSelectionBroken ? chip.selection & 0xf0 : value & 0xf0
+          chip.selection = (value & 0xf) | initial
+        } else {
+          chip.selection = value & 0xf
+        }
       case 0x0c: if value == 0x76 { chip.restart() }
       default: XCTFail("write outside the watchdog's registers")
       }
     }
   }
 
-  private func soc(_ chip: SoCChip, periods: SoCWatchdogPeriods? = nil) -> SoCWatchdog<SoCBus>? {
+  private func soc(
+    _ chip: SoCChip, periods: SoCWatchdogPeriods? = nil,
+    initialPeriods: SoCWatchdogPeriods? = nil
+  ) -> SoCWatchdog<SoCBus>? {
     SoCWatchdog(
-      io: SoCBus(chip: chip), base: Self.socBase, clockHertz: UInt32(chip.hertz), periods: periods)
+      io: SoCBus(chip: chip), base: Self.socBase, clockHertz: UInt32(chip.hertz), periods: periods,
+      initialPeriods: initialPeriods)
   }
 
   /// The shortest time the modelled chip can count that is at least `timeout`.
@@ -394,6 +439,19 @@ final class HardwareWatchdogTests: XCTestCase {
     XCTAssertFalse(direct.start(timeoutNanoseconds: 30 * second))
   }
 
+  func testSoCWatchdogWhoseDirectResetResponseIsFixedDoesNotDoubleThePeriod() {
+    // Response fixed at build time to reset directly even though firmware
+    // left the interrupt-first bit set in the control register.
+    let chip = SoCChip(hertz: 24_000_000, parameters: 1 << 6 | 1 << 3)
+    chip.control = 2
+    var watchdog = soc(chip)!
+    XCTAssertFalse(watchdog.resetsOnSecondExpiry)
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 30 * second))
+    let expected = nextPeriod(chip, atLeast: 30 * second)
+    chip.advance(toNanoseconds: expected + 1_000)
+    XCTAssertNotNil(chip.resetAtNanoseconds, "a fixed direct response reset a whole period late")
+  }
+
   func testSoCWatchdogLeftInInterruptFirstModeByFirmwareIsPutInResetMode() throws {
     let chip = SoCChip(hertz: 24_000_000)
     chip.control = 2 | 0x1c  // interrupt first, and a reset pulse length to keep
@@ -425,6 +483,49 @@ final class HardwareWatchdogTests: XCTestCase {
     XCTAssertNotNil(chip.resetAtNanoseconds)
   }
 
+  func testSoCWatchdogRequiresExactCustomPeriodEvidence() throws {
+    // A custom dual-timeout instance has separate initial and restart
+    // tables. The fields are independent, so the shortest covering initial
+    // index need not be the shortest covering restart index.
+    let restartTicks: [UInt64] = [
+      900_000_000, 1_000, 2_000_000_000, 650_000_000, 3_000, 4_000, 5_000, 6_000, 7_000, 8_000,
+      9_000, 10_000, 11_000, 12_000, 13_000, 740_000_000,
+    ]
+    var initialTicks = restartTicks
+    initialTicks[0] = 750_000_000
+    initialTicks[15] = 800_000_000
+    let restart = try XCTUnwrap(SoCWatchdogPeriods { UInt32(restartTicks[$0]) })
+    let initial = try XCTUnwrap(SoCWatchdogPeriods { UInt32(initialTicks[$0]) })
+    let chip = SoCChip(hertz: 24_000_000, parameters: 1 << 2, periods: restartTicks)
+    XCTAssertTrue(soc(chip, periods: restart) == nil, "custom dual-timeout initial evidence was optional")
+    var watchdog = soc(chip, periods: restart, initialPeriods: initial)!
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(chip.selection, 0x0f, "initial selection 0 and restart selection 15 were not independent")
+
+    let shortInitialTicks = restartTicks.map { _ in UInt64(1_000) }
+    let shortInitial = try XCTUnwrap(SoCWatchdogPeriods { UInt32(shortInitialTicks[$0]) })
+    let shortChip = SoCChip(hertz: 24_000_000, parameters: 1 << 2, periods: restartTicks)
+    var refused = soc(shortChip, periods: restart, initialPeriods: shortInitial)!
+    XCTAssertLessThan(refused.maximumTimeoutNanoseconds, 30 * second)
+    XCTAssertFalse(refused.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(shortChip.control & 1, 0, "enabled behind an initial count shorter than the policy")
+
+    // Without upper-limit evidence a custom table is unproven; with a
+    // contradictory limit it is integration damage rather than a long count.
+    let noEvidence = SoCChip(hertz: 24_000_000, parameters: 0, periods: restartTicks)
+    noEvidence.userTimeoutMaximum = 0
+    XCTAssertTrue(soc(noEvidence, periods: restart) == nil)
+    let noInitialEvidence = SoCChip(hertz: 24_000_000, parameters: 1 << 2, periods: restartTicks)
+    noInitialEvidence.initialUserTimeoutMaximum = 0
+    XCTAssertTrue(soc(noInitialEvidence, periods: restart, initialPeriods: initial) == nil)
+    let lying = SoCChip(hertz: 24_000_000, parameters: 0, periods: restartTicks)
+    lying.userTimeoutMaximum = 739_999_999
+    XCTAssertTrue(soc(lying, periods: restart) == nil)
+    let lyingInitial = SoCChip(hertz: 24_000_000, parameters: 1 << 2, periods: restartTicks)
+    lyingInitial.initialUserTimeoutMaximum = 799_999_999
+    XCTAssertTrue(soc(lyingInitial, periods: restart, initialPeriods: initial) == nil)
+  }
+
   func testSoCWatchdogBuiltWithOnePeriodIsUsedOnlyIfThatPeriodIsLongEnough() throws {
     let short = SoCChip(hertz: 24_000_000)
     short.fixedSelection = 3
@@ -438,6 +539,104 @@ final class HardwareWatchdogTests: XCTestCase {
     XCTAssertTrue(accepted.start(timeoutNanoseconds: 30 * second))
     long.advance(toNanoseconds: 30 * second)
     XCTAssertNil(long.resetAtNanoseconds)
+  }
+
+  func testSoCWatchdogProgramsTheInitialPeriodOfADualTimeoutInstance() throws {
+    // WDT_DUAL_TOP adds TOPINIT at bits 7:4. Firmware left a different
+    // initial selection behind; the driver may not preserve it because the
+    // first count would then use a timeout other than the one being armed.
+    let chip = SoCChip(hertz: 24_000_000, parameters: 1 << 6 | 1 << 2)
+    chip.selection = 0x20
+    var watchdog = soc(chip)!
+    XCTAssertTrue(watchdog.hasInitialTimeoutPeriod)
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 30 * second))
+    let selected = chip.selection & 0xf
+    XCTAssertEqual((chip.selection >> 4) & 0xf, selected)
+    XCTAssertEqual(chip.selection & ~0xff, 0, "reserved timeout-register bits became nonzero")
+    XCTAssertEqual(chip.active, selected, "the first restart did not take the programmed period")
+    chip.advance(toNanoseconds: 30 * second - 1)
+    XCTAssertNil(chip.resetAtNanoseconds)
+  }
+
+  func testSoCWatchdogChoosesTOPINITIndependentlyWhenOnlyOneInitialCountIsProven() {
+    // Interrupt-first doubles the restart period but is not credited as
+    // doubling the pre-kick initial period. At 24 MHz the restart can use
+    // index 13 (about 44.7 s over two expiries) while the initial period
+    // needs index 14 (about 44.7 s once).
+    let chip = SoCChip(hertz: 24_000_000, parameters: 1 << 6 | 1 << 2 | 1 << 3 | 1 << 1)
+    chip.control = 2
+    var watchdog = soc(chip)!
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(chip.selection, 0xed, "TOPINIT and TOP were not independent conservative selections")
+    XCTAssertEqual(chip.selection & ~0xff, 0, "reserved timeout-register bits became nonzero")
+  }
+
+  func testSoCWatchdogRefusesADualTimeoutInstanceWhoseInitialSelectionDoesNotTake() {
+    let chip = SoCChip(hertz: 24_000_000, parameters: 1 << 6 | 1 << 2)
+    chip.selection = 0x20
+    chip.initialSelectionBroken = true
+    var watchdog = soc(chip)!
+    XCTAssertFalse(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(chip.control & 1, 0, "enabled without the initial-count proof")
+  }
+
+  func testSoCWatchdogAcceptsHardWiredInitialAndRestartSelectionsOnlyWhenBothCoverThePolicy() {
+    // WDT_HC_TOP can hard-wire different TOPINIT and TOP selections. That
+    // shape is valid when the initial count, although shorter than the
+    // restart count, still covers the timeout being armed. At 24 MHz index
+    // 14 is about 44.7 s and index 15 about 89.4 s.
+    let chip = SoCChip(hertz: 24_000_000, parameters: 1 << 6 | 1 << 5 | 1 << 2)
+    chip.fixedSelection = 0xef
+    var watchdog = soc(chip)!
+    XCTAssertTrue(watchdog.hasFixedTimeoutSelection)
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 30 * second))
+    chip.advance(toNanoseconds: 30 * second - 1)
+    XCTAssertNil(chip.resetAtNanoseconds)
+
+    // A hard-wired short initial count is not made safe by a long restart
+    // count: it is the count in force before the first restart.
+    let shortInitial = SoCChip(hertz: 24_000_000, parameters: 1 << 6 | 1 << 5 | 1 << 2)
+    shortInitial.fixedSelection = 0x0e
+    var refused = soc(shortInitial)!
+    XCTAssertFalse(refused.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(shortInitial.control & 1, 0, "enabled behind a short hard-wired initial count")
+  }
+
+  func testSoCWatchdogDoesNotUseAPeriodTheCounterCannotRepresent() {
+    // A 24-bit counter cannot hold the upper fixed periods. Treating their
+    // nominal 32-bit values as available would arm a countdown the hardware
+    // truncates, potentially to a much shorter time.
+    let chip = SoCChip(hertz: 50_000_000)
+    chip.counterReset = 0xff_ffff
+    var watchdog = soc(chip)!
+    XCTAssertLessThan(watchdog.maximumTimeoutNanoseconds, 30 * second)
+    XCTAssertFalse(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(chip.control & 1, 0, "enabled on timeout evidence the counter cannot hold")
+
+    // The longest representable period remains usable when it does cover
+    // the request.
+    XCTAssertTrue(watchdog.start(timeoutNanoseconds: 100_000_000))
+    chip.advance(toNanoseconds: 100_000_000)
+    XCTAssertNil(chip.resetAtNanoseconds)
+  }
+
+  func testSoCWatchdogRefusesAbsentCounterEvidenceAndReservedPeriodEvidence() {
+    let noCounter = SoCChip(hertz: 24_000_000)
+    noCounter.counterReset = 0
+    XCTAssertTrue(soc(noCounter) == nil)
+
+    let reserved = SoCChip(hertz: 24_000_000)
+    reserved.fixedSelection = 0x100 | 15
+    var watchdog = soc(reserved)!
+    XCTAssertFalse(watchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertEqual(reserved.control & 1, 0, "enabled through a register shape outside the architecture")
+
+    let unknownFormat = SoCChip(hertz: 24_000_000)
+    unknownFormat.parameters |= 1 << 13
+    XCTAssertTrue(soc(unknownFormat) == nil)
+    let unknownAPBWidth = SoCChip(hertz: 24_000_000)
+    unknownAPBWidth.parameters |= 3 << 8
+    XCTAssertTrue(soc(unknownAPBWidth) == nil)
   }
 
   func testSoCWatchdogTouchesNothingThatDoesNotIdentifyAsTheWatchdog() {

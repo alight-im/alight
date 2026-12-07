@@ -214,6 +214,10 @@ struct PickyStore: HostArtifactStore {
   var discarded: [DiagnosticArtifact] = []
   private var open: [UInt8] = []
 
+  // Explicit because the private packet buffer makes the memberwise
+  // initializer inaccessible outside the type.
+  init(refusing: DiagnosticArtifact? = nil) { self.refusing = refusing }
+
   mutating func begin(_ artifact: DiagnosticArtifact, size: UInt64) -> Bool {
     open = []
     return true

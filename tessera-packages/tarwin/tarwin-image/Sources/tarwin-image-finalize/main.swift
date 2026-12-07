@@ -3,7 +3,7 @@ import TarwinImage
 import TarwinImageLink
 import TarwinLoader
 
-// tarwin-image-finalize <aarch64|x64|rv64> [--role <kernel|system-executable|system-framework|driver>]
+// tarwin-image-finalize <aarch64|x64|rv64> [--role <kernel|app-executable|app-framework|app-plugin|system-executable|system-framework|system-plugin|driver>]
 //     --evidence <tvisa-blake3-256>:<finalizer-build-blake3-256> <input-image> <output-image>
 //
 // Add finalization note 6 to a verified unsigned native image. The input and
@@ -45,13 +45,7 @@ func evidence(_ text: String) -> LoaderFinalizationEvidence? {
 }
 
 func role(named name: String) -> ImageRole? {
-  switch name {
-  case "kernel": return .kernel
-  case "system-executable": return .systemExecutable
-  case "system-framework": return .systemFramework
-  case "driver": return .driver
-  default: return nil
-  }
+  ImageRole(name)
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -68,7 +62,7 @@ while index < arguments.count {
   case "--role":
     index += 1
     guard index < arguments.count, let parsed = role(named: arguments[index]) else {
-      failure("--role needs kernel, system-executable, system-framework or driver")
+      failure("--role needs one of: kernel, app-executable, app-framework, app-plugin, system-executable, system-framework, system-plugin, driver")
     }
     role = parsed
   case "--evidence":
@@ -87,7 +81,7 @@ guard architecture != nil, positional.count == 2, let evidenceText,
 else {
   failure(
     "usage: tarwin-image-finalize <aarch64|x64|rv64>"
-      + " [--role <kernel|system-executable|system-framework|driver>]"
+      + " [--role <kernel|app-executable|app-framework|app-plugin|system-executable|system-framework|system-plugin|driver>]"
       + " --evidence <tvisa-blake3-256>:<finalizer-build-blake3-256>"
       + " <input-image> <output-image>")
 }

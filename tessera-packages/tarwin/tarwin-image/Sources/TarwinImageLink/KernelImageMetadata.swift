@@ -21,40 +21,104 @@ public struct KernelImageVersion: Equatable, Sendable {
   }
 }
 
-/// What an image is in the boot set (§6.3, §7.1 note 7): its profile and
-/// image kind. The kernel is the default; the other roles are the early
-/// images a boot set carries beside it, linked the same way when they are
-/// self-contained (no imports).
+/// What an image is in Tarwin's native-image format (§7.1 note 7): its
+/// profile and image kind. The kernel is the default; the boot-set roles are
+/// the early images section 6.3 names. The application, framework and plug-in
+/// roles complete the format's valid app/system profile matrix so the same
+/// producer and independent verifier do not silently exclude ordinary native
+/// images merely because they never enter a boot set.
 public enum ImageRole: Equatable, Sendable {
   case kernel
-  /// `tessera.init`, `devicekit.manager`: profile `system`, an executable.
+  /// An application executable: profile `app`, kind `executable`.
+  case applicationExecutable
+  /// An application framework: profile `app`, kind `framework`; it has no
+  /// process entry point.
+  case applicationFramework
+  /// An application plug-in: profile `app`, kind `plug-in`; it has no process
+  /// entry point.
+  case applicationPlugin
+  /// `tessera.init`, `devicekit.manager` or another system executable:
+  /// profile `system`, kind `executable`.
   case systemExecutable
-  /// `LibTessera`: profile `system`, a framework; it has no entry point.
+  /// `LibTessera` or another system framework: profile `system`, kind
+  /// `framework`; it has no entry point.
   case systemFramework
-  /// A boot-device driver: profile `driver`.
+  /// A system plug-in: profile `system`, kind `plug-in`; it has no process
+  /// entry point.
+  case systemPlugin
+  /// A boot-device or system driver: profile `driver`, kind `driver`.
   case driver
 
   public init?(_ text: String) {
     switch text {
     case "kernel": self = .kernel
+    case "app-executable": self = .applicationExecutable
+    case "app-framework": self = .applicationFramework
+    case "app-plugin": self = .applicationPlugin
     case "system-executable": self = .systemExecutable
     case "system-framework": self = .systemFramework
+    case "system-plugin": self = .systemPlugin
     case "driver": self = .driver
     default: return nil
     }
   }
 
-  /// Note 7 descriptor: profile, image kind.
-  var profileDescriptor: [UInt8] {
+  /// Note 7's exact wire descriptor: profile byte, then image-kind byte.
+  public var profileDescriptor: [UInt8] {
     switch self {
     case .kernel: return [3, 4]
+    case .applicationExecutable: return [0, 0]
+    case .applicationFramework: return [0, 1]
+    case .applicationPlugin: return [0, 2]
     case .systemExecutable: return [1, 0]
     case .systemFramework: return [1, 1]
+    case .systemPlugin: return [1, 2]
     case .driver: return [2, 3]
     }
   }
 
-  var hasEntry: Bool { self != .systemFramework }
+  /// Whether note 7's kind carries a process entry point. Frameworks and
+  /// plug-ins are entered through their exported/runtime interfaces instead,
+  /// so conversion drops whatever entry address the static link happened to
+  /// carry.
+  var hasEntry: Bool {
+    switch self {
+    case .applicationFramework, .applicationPlugin, .systemFramework, .systemPlugin:
+      return false
+    case .kernel, .applicationExecutable, .systemExecutable, .driver:
+      return true
+    }
+  }
+
+  /// Whether this is executable process-entry evidence whose entry must be
+  /// the startup ABI's fixed-tag `_tarwin_process_start` landing pad. Driver
+  /// and kernel entry points use their own role-specific ABIs rather than the
+  /// user process-start ABI.
+  var requiresProcessStartEntry: Bool {
+    self == .applicationExecutable || self == .systemExecutable
+  }
+
+  /// The exact command-line spelling of the role.
+  public var commandName: String {
+    switch self {
+    case .kernel: return "kernel"
+    case .applicationExecutable: return "app-executable"
+    case .applicationFramework: return "app-framework"
+    case .applicationPlugin: return "app-plugin"
+    case .systemExecutable: return "system-executable"
+    case .systemFramework: return "system-framework"
+    case .systemPlugin: return "system-plugin"
+    case .driver: return "driver"
+    }
+  }
+
+  /// Every spellings accepted by the image tools, in report and help order.
+  public static var commandNames: [String] {
+    [
+      "kernel", "app-executable", "app-framework", "app-plugin",
+      "system-executable", "system-framework", "system-plugin", "driver",
+    ]
+  }
 }
 
 public enum KernelScalableVectors: Equatable, Sendable {

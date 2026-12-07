@@ -153,10 +153,12 @@ public func memoryMapTypeIsKernelDumpEvidence(_ type: UInt32) -> Bool {
       let baseAddress = storage.baseAddress
     else { return nil }
 
-    // Initialize the whole backing before sorting so every typed subscript
-    // is initialized memory even for caller-supplied raw storage.
-    unsafe storage.initialize(repeating: DumpExtent(base: 0, bytes: 0))
     let count = Int(entryCount)
+    // Initialize exactly the extent/type pairs construction can read. Spare
+    // pinned storage is not part of the boot map, so panic-time cost must not
+    // grow merely because a composition reserved a larger scratch arena.
+    unsafe UnsafeMutableBufferPointer(start: baseAddress, count: count * 2)
+      .initialize(repeating: DumpExtent(base: 0, bytes: 0))
     var index = 0
     while index < count {
       guard let raw = entry(UInt64(index)), raw.length != 0,

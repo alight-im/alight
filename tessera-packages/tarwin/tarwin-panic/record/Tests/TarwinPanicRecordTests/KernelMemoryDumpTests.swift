@@ -150,6 +150,42 @@ final class KernelMemoryDumpTests: XCTestCase {
     XCTAssertEqual(magic, KernelDumpLayout.magic)
   }
 
+
+  func testConstructionCostDoesNotScaleWithSparePinnedStorage() throws {
+    let entries: [DumpInventoryFixture.Entry] = [
+      (0x5000, 0x1000, 0, 0), (0x1000, 0x1000, 8, 0),
+      (0x3000, 0x1000, 1, 0), (0x2000, 0x1000, 9, 0),
+    ]
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 0x10000, alignment: 4096)
+    let virtual = UInt64(UInt(bitPattern: backing.baseAddress!))
+
+    func build(_ spareMultiplier: Int) -> Duration {
+      let storage = UnsafeMutableBufferPointer<DumpExtent>.allocate(
+        capacity: entries.count * 2 * spareMultiplier)
+      defer { storage.deallocate() }
+      var best = Duration.seconds(60)
+      for _ in 0..<20 {
+        let elapsed = ContinuousClock().measure {
+          _ = KernelDumpMemoryInventory(
+            entryCount: UInt64(entries.count),
+            entry: { entries[Int($0)] },
+            storage: storage,
+            directMapPhysicalBase: 0,
+            directMapPhysicalBytes: 0x10000,
+            directMapVirtualBase: virtual)
+        }
+        best = min(best, elapsed)
+      }
+      return best
+    }
+
+    let exact = build(1)
+    let spare = build(65_536)
+    backing.deallocate()
+    print("dump inventory spare storage: exact \(exact), 65536x spare \(spare)")
+    XCTAssertLessThanOrEqual(spare, exact * 8 + .microseconds(20))
+  }
+
   func testInventoryConstructionAtTheDumpFormatExtentLimit() throws {
     let count = Int(KernelDumpLayout.maxExtents)
     var entries: [DumpInventoryFixture.Entry] = []

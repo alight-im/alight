@@ -46,7 +46,9 @@ private func hexadecimalBytes(
 private func yesNo(_ value: Bool) -> String { value ? "true" : "false" }
 
 private func bootSlotName(_ value: UInt64) -> String {
-  guard value <= UInt64(UInt8.max), let slot = BootSlot(rawValue: UInt8(value)) else {
+  // The boot information block's slot field (TarwinPanic.BootSlot, with its
+  // recovery value), not the two normal slots of tarboot's selection state.
+  guard value <= UInt64(UInt8.max), let slot = TarwinPanic.BootSlot(rawValue: UInt8(value)) else {
     return "unknown"
   }
   switch slot {

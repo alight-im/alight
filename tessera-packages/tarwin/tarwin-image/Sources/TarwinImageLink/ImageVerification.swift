@@ -412,7 +412,7 @@ func inspectImageArtifact(
       let initializerCount = verifiedNativeInitializerCount(raw, architecture: architecture),
       let trapEntryCount = verifiedNativeTrapEntryCount(raw, architecture: architecture),
       let exportCount = verifiedNativeExportCount(raw, architecture: architecture, role: role),
-      role != .systemExecutable || validNativeSystemExecutableEntry(raw, architecture: architecture)
+      !role.requiresProcessStartEntry || validNativeProcessExecutableEntry(raw, architecture: architecture)
     else { return .failure(.notAnImage) }
     guard let notes, let buildID = notes.buildID, let entitlements = notes.entitlements,
       let train = notes.train, let target = notes.target, let profile = notes.profile,

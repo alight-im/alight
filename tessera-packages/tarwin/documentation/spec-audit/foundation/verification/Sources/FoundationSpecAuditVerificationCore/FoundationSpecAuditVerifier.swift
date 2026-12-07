@@ -69,6 +69,7 @@ public struct FoundationSpecAuditVerifier {
     var text: String?
     var typedListLevel: Int?
     var attributes: [String: String]
+    var wireError: String?
   }
 
   struct SectionCheckResult {
@@ -411,18 +412,23 @@ public struct FoundationSpecAuditVerifier {
   }
 
   /// Extract every `DocMarkdown` payload block and its structural and provenance metadata.
+  ///
+  /// The raw-string delimiter width is part of Swift transport rather than
+  /// ledger payload. Capture and require the same width on both sides so the
+  /// verifier accepts the narrowest-width delimiters emitted for evidence that
+  /// itself contains terminator-shaped or escape-shaped hash runs.
   func extractSwiftBlocks(_ text: String) -> [PayloadNode] {
-    let pattern = ##"DocMarkdown\(#"""\n(.*?)\n[ \t]*"""#\)((?:\n[ \t]*\.(?:docListItem\([^\n)]*\)|docAttribute\("[^"]+", "[^"]+"\)))*)"##
+    let pattern = ##"DocMarkdown\((#+)"""\n(.*?)\n[ \t]*"""\1\)((?:\n[ \t]*\.(?:docListItem\([^\n)]*\)|docAttribute\("[^"]+", "[^"]+"\)))*)"##
     var blocks: [PayloadNode] = []
     for match in allMatches(pattern: pattern, in: text, options: [.dotMatchesLineSeparators]) {
-      let content = capture(match, 1, in: text)
-      let modifiers = capture(match, 2, in: text)
+      let content = capture(match, 2, in: text)
+      let modifiers = capture(match, 3, in: text)
       let lines = content.components(separatedBy: "\n").map { line in
         line.hasPrefix("        ") ? String(line.dropFirst(8)) : line
       }
 
       var level: Int?
-      if let levelMatch = firstMatch(pattern: ##"docAttribute\("audit-list-level", "([0-9])"\)"##, in: modifiers) {
+      if let levelMatch = firstMatch(pattern: ##"docAttribute\("audit-list-level", "([0-9]+)"\)"##, in: modifiers) {
         level = Int(capture(levelMatch, 1, in: modifiers))
       }
       var typedLevel: Int?
@@ -430,7 +436,7 @@ public struct FoundationSpecAuditVerifier {
         typedLevel = Int(capture(typedMatch, 1, in: modifiers))
       }
       var continuationLevel: Int?
-      if let continuationMatch = firstMatch(pattern: ##"docAttribute\("audit-continuation-level", "([0-9])"\)"##, in: modifiers) {
+      if let continuationMatch = firstMatch(pattern: ##"docAttribute\("audit-continuation-level", "([0-9]+)"\)"##, in: modifiers) {
         continuationLevel = Int(capture(continuationMatch, 1, in: modifiers))
       }
       var nodeIndex: Int?
@@ -637,8 +643,9 @@ public struct FoundationSpecAuditVerifier {
   }
 
   /// Count top-level expressions in the flat `DocContentBuilder.build` block.
-  /// Strings, comments and nested brackets are skipped so payload punctuation
-  /// never affects the count. Chainable modifiers do not start a new item.
+  /// Multiline strings of any raw delimiter width, ordinary strings, comments
+  /// and nested brackets are skipped so payload punctuation never affects the
+  /// count. Chainable modifiers do not start a new item.
   func countFlatBuilderItems(_ source: String) -> Int {
     let bytes = Array(source.utf8)
     guard let buildRange = source.range(of: "DocContentBuilder.build") else { return 0 }
@@ -659,7 +666,10 @@ public struct FoundationSpecAuditVerifier {
     func hasLiteral(_ literal: String, at index: Int) -> Bool {
       let literalBytes = Array(literal.utf8)
       guard index + literalBytes.count <= bytes.count else { return false }
-      return Array(bytes[index..<(index + literalBytes.count)]) == literalBytes
+      for offset in literalBytes.indices where bytes[index + offset] != literalBytes[offset] {
+        return false
+      }
+      return true
     }
 
     func findLiteral(_ literal: String, from index: Int) -> Int? {
@@ -667,7 +677,12 @@ public struct FoundationSpecAuditVerifier {
       guard !literalBytes.isEmpty, index < bytes.count else { return nil }
       var position = index
       while position + literalBytes.count <= bytes.count {
-        if Array(bytes[position..<(position + literalBytes.count)]) == literalBytes {
+        var matches = true
+        for offset in literalBytes.indices where bytes[position + offset] != literalBytes[offset] {
+          matches = false
+          break
+        }
+        if matches {
           return position
         }
         position += 1
@@ -675,14 +690,44 @@ public struct FoundationSpecAuditVerifier {
       return nil
     }
 
-    while byteIndex < count && depth >= 1 {
-      if hasLiteral("#\"\"\"", at: byteIndex) {
-        if let end = findLiteral("\"\"\"#", from: byteIndex + 4) {
-          byteIndex = end + 4
-        } else {
-          byteIndex = count
+    func findRawMultilineEnd(from index: Int, delimiterWidth: Int) -> Int? {
+      var position = index
+      while position + 3 + delimiterWidth <= count {
+        if bytes[position] == UInt8(ascii: "\""),
+           bytes[position + 1] == UInt8(ascii: "\""),
+           bytes[position + 2] == UInt8(ascii: "\"") {
+          var closes = true
+          for offset in 0..<delimiterWidth {
+            if bytes[position + 3 + offset] != UInt8(ascii: "#") {
+              closes = false
+              break
+            }
+          }
+          if closes {
+            return position + 3 + delimiterWidth
+          }
         }
-        continue
+        position += 1
+      }
+      return nil
+    }
+
+    while byteIndex < count && depth >= 1 {
+      if byteIndex < count, bytes[byteIndex] == UInt8(ascii: "#") {
+        var delimiterWidth = 0
+        while byteIndex + delimiterWidth < count,
+              bytes[byteIndex + delimiterWidth] == UInt8(ascii: "#") {
+          delimiterWidth += 1
+        }
+        let quoteIndex = byteIndex + delimiterWidth
+        if hasLiteral("\"\"\"", at: quoteIndex) {
+          if let end = findRawMultilineEnd(from: quoteIndex + 3, delimiterWidth: delimiterWidth) {
+            byteIndex = end
+          } else {
+            byteIndex = count
+          }
+          continue
+        }
       }
       if hasLiteral("\"\"\"", at: byteIndex) {
         if let end = findLiteral("\"\"\"", from: byteIndex + 3) {
@@ -865,6 +910,10 @@ public struct FoundationSpecAuditVerifier {
         let expected = expectedNodes[index]
         let extracted = extractedNodes[index]
         let label = "§\(number) extracted node \(index + 1)"
+        if let wireError = extracted.wireError {
+          fail("extracted-bundle", "\(label): malformed compact wire node: \(wireError)")
+          continue
+        }
         let wantedText = expected.lines.joined(separator: "\n")
         if extracted.text != wantedText {
           fail("extracted-bundle", "\(label): payload text differs after strict extraction")
@@ -917,32 +966,57 @@ public struct FoundationSpecAuditVerifier {
 
   /// Extract the compact wire form of one payload node. Scaffolding nodes do
   /// not carry audit provenance and are ignored; a node whose provenance is
-  /// present but whose text payload is malformed is retained so the comparison
-  /// reports the corruption instead of silently dropping it.
+  /// present but whose compact shape or text payload is malformed is retained
+  /// so the comparison reports the corruption instead of silently dropping it.
   func extractedPayloadNode(from node: Any) -> ExtractedPayloadNode? {
-    guard let parts = node as? [Any], parts.count >= 2 else { return nil }
+    guard let parts = node as? [Any] else { return nil }
+    var wireErrors: [String] = []
+    if parts.count != 2 && parts.count != 3 {
+      wireErrors.append("node arity \(parts.count) is not 2 or 3")
+    }
+    if parts.count >= 2 {
+      let validIdentifier = (parts[1] as? String).map { !$0.isEmpty } ?? false
+      if !validIdentifier {
+        wireErrors.append("node identity is missing or not a string")
+      }
+    }
+
     var typedListLevel: Int?
     var attributes: [String: String] = [:]
-    if parts.count >= 3, let metadata = parts[2] as? [String: Any] {
-      typedListLevel = jsonInteger(metadata["n"])
-      if let rawAttributes = metadata["x"] as? [String: Any] {
-        for (name, value) in rawAttributes {
-          if let string = value as? String {
-            attributes[name] = string
+    if parts.count >= 3 {
+      if let metadata = parts[2] as? [String: Any] {
+        typedListLevel = jsonInteger(metadata["n"])
+        if let rawAttributes = metadata["x"] as? [String: Any] {
+          for (name, value) in rawAttributes {
+            if let string = value as? String {
+              attributes[name] = string
+            }
           }
         }
+      } else {
+        wireErrors.append("node metadata is not an object")
       }
     }
     guard attributes["audit-node-index"] != nil else { return nil }
 
     var text: String?
+    var malformedText = true
     if let content = parts.first as? [Any],
-       content.count >= 2,
+       content.count == 2,
        jsonInteger(content.first) == 0,
        let payload = content[1] as? String {
       text = payload
+      malformedText = false
     }
-    return ExtractedPayloadNode(text: text, typedListLevel: typedListLevel, attributes: attributes)
+    if malformedText {
+      wireErrors.append("text content is not the two-element compact text payload")
+    }
+    return ExtractedPayloadNode(
+      text: text,
+      typedListLevel: typedListLevel,
+      attributes: attributes,
+      wireError: wireErrors.isEmpty ? nil : wireErrors.joined(separator: "; ")
+    )
   }
 
   func jsonStrings(_ value: Any?) -> [String]? {

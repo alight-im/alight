@@ -167,7 +167,29 @@ final class ChipsetWatchdogTests: XCTestCase {
     XCTAssertTrue(dog.service())
     XCTAssertTrue(dog.service())
     XCTAssertEqual(chip.reloads, 3)
-    XCTAssertEqual(chip.accesses, ["w1:464/1", "w1:464/1"], "one byte write each, nothing else")
+    XCTAssertEqual(
+      chip.accesses, ["w1:464/1", "r1:460/2", "w1:464/1", "r1:460/2"],
+      "each reload is proved against the running state the table offers")
+  }
+
+  func testServiceFailsWhenTheWatchdogIsNoLongerRunning() throws {
+    let chip = Chip()
+    // Split the running query across two independent bits. The watchdog
+    // starts with both set; clearing only the run bit must fail even though
+    // the later reboot evidence still passes.
+    var entries = standardEntries.filter { $0.action != 0x08 }
+    entries.append(Entry(action: 0x08, operation: 0x00, space: 1, access: 2, address: 0x460, value: 1, mask: 1))
+    entries.append(
+      Entry(
+        action: 0x08, operation: 0x00, space: 1, shift: 1, access: 2, address: 0x460, value: 1,
+        mask: 1))
+    var dog = try make(table(entries), chip: chip).get()
+    XCTAssertTrue(dog.start(timeoutNanoseconds: 30_000_000_000))
+    chip.control &= ~1
+    XCTAssertFalse(dog.service())
+    XCTAssertEqual(chip.reloads, 2, "the reload was attempted before the state was read")
+    chip.control |= 1
+    XCTAssertTrue(dog.service())
   }
 
   func testAWatchdogThatDoesNotStartIsReported() throws {
@@ -383,8 +405,9 @@ final class ChipsetWatchdogTests: XCTestCase {
       at: 3)
     let chip = Chip()
     var dog = try make(table(entries), chip: chip).get()
+    chip.control |= 1
     XCTAssertTrue(dog.service())
-    XCTAssertEqual(chip.accesses, ["w1:464/1", "w1:464/2"])
+    XCTAssertEqual(chip.accesses, ["w1:464/1", "w1:464/2", "r1:460/2"])
   }
 
   /// Servicing with the largest table the storage takes: the action is
@@ -400,6 +423,7 @@ final class ChipsetWatchdogTests: XCTestCase {
     }
     let chip = Chip()
     var dog = try make(table(entries), chip: chip).get()
+    chip.control |= 1
     measure {
       chip.accesses.removeAll(keepingCapacity: true)
       for _ in 0..<20_000 { XCTAssertTrue(dog.service()) }

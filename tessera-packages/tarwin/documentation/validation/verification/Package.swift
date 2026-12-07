@@ -13,6 +13,7 @@ let package = Package(
   products: [
     .executable(name: "verify-tarwin-documentation-index", targets: ["TarwinDocumentationIndexVerification"]),
     .executable(name: "convert-tarwin-operator-page", targets: ["TarwinDocumentationConversion"]),
+    .executable(name: "repair-tarwin-operator-conversions", targets: ["TarwinDocumentationRepair"]),
   ],
   targets: [
     .target(name: "TarwinDocumentationIndexVerificationCore"),
@@ -22,6 +23,10 @@ let package = Package(
     ),
     .executableTarget(
       name: "TarwinDocumentationConversion",
+      dependencies: ["TarwinDocumentationIndexVerificationCore"]
+    ),
+    .executableTarget(
+      name: "TarwinDocumentationRepair",
       dependencies: ["TarwinDocumentationIndexVerificationCore"]
     ),
     .testTarget(

@@ -320,6 +320,11 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
     var index = first(action)
     guard index < count, unsafe instructions[index].action == action else { return nil }
     var result: UInt32 = 0
+    // A query action is the conjunction of its value tests: executing the
+    // sequence and keeping only the last answer would let one stopped bit
+    // be hidden by a later unrelated pass.
+    var sawValueTest = false
+    var valueTestsPassed = true
     while index < count {
       let entry = unsafe instructions[index]
       guard entry.action == action else { break }
@@ -327,7 +332,8 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
       switch entry.operation {
       case Operation.readValue:
         let read = io.read(space: entry.space, address: entry.address, width: entry.width)
-        result = (read >> shift) & entry.mask == entry.value ? 1 : 0
+        sawValueTest = true
+        valueTestsPassed = valueTestsPassed && (read >> shift) & entry.mask == entry.value
       case Operation.readCountdown:
         let read = io.read(space: entry.space, address: entry.address, width: entry.width)
         result = (read >> shift) & entry.mask
@@ -342,7 +348,7 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
       }
       index += 1
     }
-    return result
+    return sawValueTest ? (valueTestsPassed ? 1 : 0) : result
   }
 
   // MARK: PlatformWatchdog
@@ -371,7 +377,14 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
   }
 
   @_semantics("tarwin.context.any")
-  public mutating func service() -> Bool { run(Action.reset) != nil }
+  public mutating func service() -> Bool {
+    guard run(Action.reset) != nil else { return false }
+    // A reload write to hardware that is no longer running guards nothing.
+    // Firmware does not always expose a query, but where it does the answer
+    // is the authoritative evidence of whether the service was accepted.
+    if let running = run(Action.queryRunning), running == 0 { return false }
+    return true
+  }
 
   @_semantics("tarwin.context.any")
   public mutating func stop() -> Bool {

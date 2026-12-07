@@ -75,7 +75,7 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
         DocMarkdown(#"""
             parent continuation
         """#)
-            .docAttribute("audit-continuation-level", "0")
+            .docAttribute("audit-continuation-level", "10")
             .docAttribute("audit-node-index", "8")
             .docAttribute("audit-node-source-lines", "24-24")
 
@@ -97,7 +97,7 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
     XCTAssertEqual(payload[0].sourceEnd, 22)
     XCTAssertNil(payload[1].level)
     XCTAssertNil(payload[1].typedListLevel)
-    XCTAssertEqual(payload[1].continuationLevel, 0)
+    XCTAssertEqual(payload[1].continuationLevel, 10)
     XCTAssertEqual(payload[1].nodeIndex, 8)
     XCTAssertEqual(payload[1].sourceStart, 24)
     XCTAssertEqual(payload[1].sourceEnd, 24)
@@ -107,6 +107,24 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
     XCTAssertEqual(payload[2].nodeIndex, 9)
     XCTAssertEqual(payload[2].sourceStart, 26)
     XCTAssertEqual(payload[2].sourceEnd, 26)
+  }
+
+  func testPayloadExtractionReadsWidenedRawStringDelimiters() {
+    let source = "DocMarkdown(##\"\"\"\n"
+      + "        evidence with terminator \"\"\"# and escape \\#(interpolation)\n"
+      + "        \"\"\"##)\n"
+      + "            .docListItem(level: 12)\n"
+      + "            .docAttribute(\"audit-list-level\", \"11\")\n"
+      + "            .docAttribute(\"audit-node-index\", \"1\")\n"
+      + "            .docAttribute(\"audit-node-source-lines\", \"2-2\")\n"
+
+    let payload = FoundationSpecAuditVerifier().extractSwiftBlocks(source)
+
+    XCTAssertEqual(payload.count, 1)
+    XCTAssertEqual(payload.first?.lines, ["evidence with terminator \"\"\"# and escape \\#(interpolation)"])
+    XCTAssertEqual(payload.first?.level, 11)
+    XCTAssertEqual(payload.first?.typedListLevel, 12)
+    XCTAssertEqual(payload.first?.nodeIndex, 1)
   }
 
   func testSectionSpansEndAtFinalNonblankRowBeforeNextSection() {
@@ -135,7 +153,7 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
   }
 
   func testFlatBuilderCountIgnoresStringPunctuationAndModifierChains() {
-    let source = ##"""
+    let source = ###"""
     import DocKit
 
     enum Fixture {
@@ -149,12 +167,17 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
         """#)
           .docListItem(level: 1)
           .docAttribute("audit-list-level", "0")
+        DocMarkdown(##"""
+        Widened raw transport keeps punctuation [x] (y) {z} and a terminator-shaped """# row inside payload text.
+        """##)
+          .docListItem(level: 1)
+          .docAttribute("audit-list-level", "0")
         DocLink(title: "A link", destination: "doc:fixture")
       }
     }
-    """##
+    """###
 
-    XCTAssertEqual(FoundationSpecAuditVerifier().countFlatBuilderItems(source), 3)
+    XCTAssertEqual(FoundationSpecAuditVerifier().countFlatBuilderItems(source), 4)
   }
 
   func testCanonicalDocPathNormalisesAuditSectionTitles() {
@@ -385,7 +408,8 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
     XCTAssertEqual(generator.run(arguments: ["generate-foundation-spec-audit", "--check", "--repo", repository]), 1)
   }
 
-  func testGeneratorRefusesEvidenceThatWouldEscapeRawStringTransport() {
+  func testGeneratorWidensRawStringDelimitersForExactEvidenceTransport() {
+    let generator = FoundationSpecAuditGenerator()
     let node = FoundationSpecAuditVerifier.MarkdownNode(
       level: 0,
       continuationLevel: nil,
@@ -395,15 +419,66 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
       sourceEnd: 2
     )
 
-    XCTAssertNotNil(FoundationSpecAuditGenerator().rawStringSafetyError(section: 1, nodes: [node]))
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: node.lines), 2)
+    XCTAssertNil(generator.rawStringTransportError(section: 1, nodes: [node]))
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: ["a bare \"\"\" sequence remains inert"]), 1)
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: ["a bare \\ remains inert"]), 1)
 
     var escapeNode = node
     escapeNode.lines = ["evidence with a raw escape \\#(interpolation) inside"]
-    XCTAssertNotNil(FoundationSpecAuditGenerator().rawStringSafetyError(section: 1, nodes: [escapeNode]))
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: escapeNode.lines), 2)
+    XCTAssertNil(generator.rawStringTransportError(section: 1, nodes: [escapeNode]))
+
+    var widerNode = node
+    widerNode.lines = ["evidence with a wider escape \\##(interpolation) inside"]
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: widerNode.lines), 3)
+
+    var combinedEscapeNode = node
+    combinedEscapeNode.lines = [
+      "evidence with a raw escape \\#(interpolation) inside",
+      "evidence with a wider escape \\##(interpolation) inside",
+    ]
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: combinedEscapeNode.lines), 3)
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: ["a terminator with extra hashes \"\"\"## inside"]), 3)
+    XCTAssertEqual(generator.rawStringDelimiterWidth(lines: ["a long quote row \"\"\"\"# inside"]), 2)
+
+    let rendered = generator.renderSectionPage(
+      number: 1,
+      typeName: "SpecAudit01StatusScopeAndRules",
+      titlePart: "Status, scope and rules for implementers",
+      status: "Partial",
+      documentPath: "tarwin/spec-audit/foundation/01-status-scope-and-rules",
+      start: 1,
+      end: 2,
+      digest: "digest",
+      nodes: [node]
+    )
+    XCTAssertTrue(rendered.contains("DocMarkdown(##\"\"\""))
+    XCTAssertTrue(rendered.contains("\"\"\"##)"))
+    XCTAssertEqual(FoundationSpecAuditVerifier().extractSwiftBlocks(rendered).first?.lines, node.lines)
+
+    let exactWidthRendered = generator.renderSectionPage(
+      number: 1,
+      typeName: "SpecAudit01StatusScopeAndRules",
+      titlePart: "Status, scope and rules for implementers",
+      status: "Partial",
+      documentPath: "tarwin/spec-audit/foundation/01-status-scope-and-rules",
+      start: 1,
+      end: 2,
+      digest: "digest",
+      nodes: [combinedEscapeNode]
+    )
+    XCTAssertTrue(exactWidthRendered.contains("DocMarkdown(###\"\"\""))
+    XCTAssertTrue(exactWidthRendered.contains("\"\"\"###)"))
+    XCTAssertEqual(FoundationSpecAuditVerifier().extractSwiftBlocks(exactWidthRendered).first?.lines, combinedEscapeNode.lines)
 
     var carriageReturnNode = node
     carriageReturnNode.lines = ["evidence with a carriage return \r inside"]
-    XCTAssertNotNil(FoundationSpecAuditGenerator().rawStringSafetyError(section: 1, nodes: [carriageReturnNode]))
+    XCTAssertNotNil(generator.rawStringTransportError(section: 1, nodes: [carriageReturnNode]))
+
+    var controlCharacterNode = node
+    controlCharacterNode.lines = ["evidence with a control character \u{1b} inside"]
+    XCTAssertNotNil(generator.rawStringTransportError(section: 1, nodes: [controlCharacterNode]))
   }
 
   func testParseArgumentsCarriesExtractedBundlePath() {
@@ -434,6 +509,57 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
     )
 
     XCTAssertEqual(nodeCount, fixture.payloadNodeCount)
+    XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testExtractedBundleCheckAcceptsWireReconstructedFromFoundationSwiftPages() throws {
+    let repository = try XCTUnwrap(repositoryRoot())
+    let markdownPath = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/docs/spec-audit.md")
+    let markdownLines = try String(contentsOfFile: markdownPath, encoding: .utf8).components(separatedBy: "\n")
+    let shardDirectory = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/documentation/spec-audit/foundation")
+    let extractionVerifier = FoundationSpecAuditVerifier()
+    let spans = extractionVerifier.sectionSpans(markdownLines)
+    var units: [[String: Any]] = []
+    var payloadNodeCount = 0
+
+    for number in FoundationSpecAuditVerifier.sectionFiles.keys.sorted() {
+      let span = try XCTUnwrap(spans[number])
+      let fileName = try XCTUnwrap(FoundationSpecAuditVerifier.sectionFiles[number])
+      let heading = markdownLines[span.start - 1]
+      let headingMatch = try XCTUnwrap(extractionVerifier.firstMatch(pattern: ##"^### §[0-9]+ (.*) — ([A-Za-z]+)$"##, in: heading))
+      let titlePart = extractionVerifier.capture(headingMatch, 1, in: heading)
+      let path = extractionVerifier.canonicalDocPath(sectionNumber: number, titlePart: titlePart)
+      let sourcePath = (shardDirectory as NSString).appendingPathComponent(fileName)
+      let source = try String(contentsOfFile: sourcePath, encoding: .utf8)
+      let payloadNodes = extractionVerifier.extractSwiftBlocks(source)
+      payloadNodeCount += payloadNodes.count
+      let wireNodes = payloadNodes.enumerated().map { offset, node in
+        compactExtractedWireNode(payload: node, fallbackIndex: offset + 1)
+      }
+      units.append([
+        "kind": "page",
+        "path": path.split(separator: "/").map(String.init),
+        "nodes": [compactExtractedScaffoldNode(text: "leading scaffold")]
+          + wireNodes
+          + [compactExtractedScaffoldNode(text: "trailing scaffold")],
+      ])
+    }
+
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let bundlePath = (temporaryRoot as NSString).appendingPathComponent("documentation-bundle.json")
+    let data = try JSONSerialization.data(withJSONObject: ["units": units, "diagnostics": []])
+    try data.write(to: URL(fileURLWithPath: bundlePath), options: .atomic)
+
+    var verifier = FoundationSpecAuditVerifier()
+    let nodeCount = verifier.checkExtractedBundle(
+      bundlePath: bundlePath,
+      markdownLines: markdownLines,
+      spans: spans,
+      expectedFlatPages: FoundationSpecAuditVerifier.sectionFiles.count
+    )
+
+    XCTAssertEqual(nodeCount, payloadNodeCount)
     XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
   }
 
@@ -503,6 +629,23 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
 
     XCTAssertTrue(
       verifier.failures.contains { $0.check == "extracted-bundle" },
+      failureText(verifier)
+    )
+  }
+
+  func testExtractedBundleCheckRejectsMalformedCompactWireShape() throws {
+    let fixture = try writeExtractedBundleFixture(malformFirstPayloadNode: true)
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = FoundationSpecAuditVerifier()
+
+    _ = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "extracted-bundle" && $0.message.contains("malformed compact wire node") },
       failureText(verifier)
     )
   }
@@ -599,7 +742,8 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
     markdownLines suppliedMarkdownLines: [String]? = nil,
     corruptFirstPayload: Bool = false,
     dropFirstListLevel: Bool = false,
-    includeExtractionDiagnostic: Bool = false
+    includeExtractionDiagnostic: Bool = false,
+    malformFirstPayloadNode: Bool = false
   ) throws -> (
     bundlePath: String,
     markdownLines: [String],
@@ -644,6 +788,17 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
       ])
     }
 
+    if malformFirstPayloadNode,
+       var firstUnit = units.first,
+       var wireNodes = firstUnit["nodes"] as? [Any],
+       wireNodes.count > 1,
+       var firstPayload = wireNodes[1] as? [Any] {
+      firstPayload.append("extraneous compact-wire field")
+      wireNodes[1] = firstPayload
+      firstUnit["nodes"] = wireNodes
+      units[0] = firstUnit
+    }
+
     let temporaryRoot = try makeTemporaryDirectory()
     let bundlePath = (temporaryRoot as NSString).appendingPathComponent("documentation-bundle.json")
     let diagnostics: [[String: String]] = includeExtractionDiagnostic
@@ -656,6 +811,31 @@ final class FoundationSpecAuditVerifierTests: XCTestCase {
 
   private func compactExtractedScaffoldNode(text: String) -> [Any] {
     [[0, text], "fixture-scaffold"]
+  }
+
+  private func compactExtractedWireNode(
+    payload: FoundationSpecAuditVerifier.PayloadNode,
+    fallbackIndex: Int
+  ) -> [Any] {
+    var attributes = ["format": "markdown"]
+    if let nodeIndex = payload.nodeIndex {
+      attributes["audit-node-index"] = "\(nodeIndex)"
+    }
+    if let sourceStart = payload.sourceStart, let sourceEnd = payload.sourceEnd {
+      attributes["audit-node-source-lines"] = "\(sourceStart)-\(sourceEnd)"
+    }
+    var metadata: [String: Any] = [:]
+    if let typedListLevel = payload.typedListLevel {
+      metadata["n"] = typedListLevel
+    }
+    if let level = payload.level {
+      attributes["audit-list-level"] = "\(level)"
+    }
+    if let continuationLevel = payload.continuationLevel {
+      attributes["audit-continuation-level"] = "\(continuationLevel)"
+    }
+    metadata["x"] = attributes
+    return [[0, payload.lines.joined(separator: "\n")], "fixture-swift-node-\(fallbackIndex)", metadata]
   }
 
   private func compactExtractedWireNode(

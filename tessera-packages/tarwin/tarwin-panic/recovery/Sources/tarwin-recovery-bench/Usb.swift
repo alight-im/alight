@@ -24,11 +24,14 @@ private final class ReadyUsbController: UsbDeviceController {
   func controlStall() {}
   func setAddress(_ address: UInt8) {}
   func configureEndpoints(
-    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8, maxPacketBytes: UInt16
+    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8,
+    bulkMaxPacketBytes: UInt16, notificationMaxPacketBytes: UInt16
   ) -> Bool {
     endpointsEnabled = true
     return true
   }
+  func interruptInReady() -> Bool { true }
+  func sendInterruptIn(_ bytes: UnsafeRawBufferPointer) -> Bool { endpointsEnabled }
   func disableEndpoints() {
     endpointsEnabled = false
     haltedEndpoints.removeAll()
@@ -95,6 +98,9 @@ private func measureUsb(speed: UsbDeviceSpeed, bytes: Int) -> UsbCost {
   guard var function = UsbCdcAcmFunction(
     controller: controller, identity: identity, control: control, receivePacket: packet)
   else { fail("no USB function") }
+  controller.setups.append(
+    UsbSetupPacket(requestType: 0, request: 5, value: 37, index: 0, length: 0))
+  function.poll()
   controller.setups.append(
     UsbSetupPacket(requestType: 0, request: 9, value: 1, index: 0, length: 0))
   function.poll()

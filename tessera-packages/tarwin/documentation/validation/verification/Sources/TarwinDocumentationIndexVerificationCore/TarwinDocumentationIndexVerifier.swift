@@ -185,8 +185,11 @@ public struct TarwinDocumentationIndexVerifier {
   static let pairExpression = RegularExpression(
     #"`([^`]+\.(?:[mM][dD]|[mM][aA][rR][kK][dD][oO][wW][nN]))` — ([0-9]+) carried lines?(?:, ([0-9]+) typed headings?)?, page `([^`]+)`, `([^`]+\.swift)`\."#
   )
+  // Annotation arguments are whitespace-tolerant because the attribute is
+  // ordinary Swift: a lane may break the argument list across lines, and
+  // rejecting that layout would fault a page DocKit itself accepts.
   static let pageExpression = RegularExpression(
-    ##"@DocPage\(title: "((?:\\.|[^"])*)", path: "([^"]+)"\)"##
+    ##"@DocPage\(\s*title:\s*"((?:\\.|[^"])*)",\s*path:\s*"([^"]+)"\s*\)"##
   )
   static let typedHeadingExpression = RegularExpression(
     #"DocText\("((?:\\.|[^"])*)"\)\s*\.docHeading\(([0-9]+)\)(?:\s*\.tocID\("((?:\\.|[^"])*)"\))?"#
@@ -1273,6 +1276,157 @@ public struct TarwinDocumentationIndexVerifier {
     return output
   }
 
+  /// The outcome of a mechanical batch conversion repair. Pages are only
+  /// ever rewritten through the same audited one-pair transformation; the
+  /// batch driver exists because other lanes legitimately edit package-owned
+  /// markdown sources in their own requests, so the strict conversion map
+  /// drifts underneath this lane and repairing it by hand is a recurring
+  /// transcription cost rather than a one-time migration.
+  public struct ConversionRepairReport: Equatable {
+    public var rewrittenPages: [String]
+    public var recountedPairs: [String]
+    public var failures: [String]
+    public var unchangedPairs: Int
+
+    public init(
+      rewrittenPages: [String],
+      recountedPairs: [String],
+      failures: [String],
+      unchangedPairs: Int
+    ) {
+      self.rewrittenPages = rewrittenPages
+      self.recountedPairs = recountedPairs
+      self.failures = failures
+      self.unchangedPairs = unchangedPairs
+    }
+  }
+
+  static func replaceFirstCount(in text: String, pattern: String, replacement: String) -> String {
+    guard let range = text.range(of: pattern, options: .regularExpression) else { return text }
+    var result = text
+    result.replaceSubrange(range, with: replacement)
+    return result
+  }
+
+  /// Repair every strict source/page conversion pair in place: re-emit any
+  /// page whose markdown source drifted using the audited line-preserving
+  /// transformation, then move the per-pair and aggregate conversion counts
+  /// in both conversion ledgers to the recomputed values. A pair the emitter
+  /// refuses is left byte-for-byte untouched and reported rather than
+  /// partially rewritten, so a repair run never destroys content the audit
+  /// would otherwise pin. Count replacement uses the ledger spellings the
+  /// audit itself checks; a spelling that is absent is left alone because the
+  /// audit will report the drift exactly.
+  public static func repairOperatorConversions(tarwinRoot: String) -> ConversionRepairReport {
+    let documentationRoot = path(tarwinRoot, "documentation")
+    let conversionIntegrityPath = path(documentationRoot, "validation/ConversionIntegrity.swift")
+    let indexPath = path(documentationRoot, "TarwinDocumentationIndex.swift")
+
+    var report = ConversionRepairReport(rewrittenPages: [], recountedPairs: [], failures: [], unchangedPairs: 0)
+    guard var conversionIntegrity = try? readText(conversionIntegrityPath),
+          var indexText = try? readText(indexPath) else {
+      report.failures.append("unable to read the conversion ledgers")
+      return report
+    }
+    let pairs = parsePairs(in: conversionIntegrity)
+    guard !pairs.isEmpty else {
+      report.failures.append("no source/page pairs were parsed from ConversionIntegrity.swift")
+      return report
+    }
+
+    var totalContentLines = 0
+    var totalTypedHeadings = 0
+    var exactTitles = 0
+    var recounts: [(sourcePath: String, replacement: String)] = []
+
+    for pair in pairs {
+      let sourcePath = path(tarwinRoot, pair.sourcePath)
+      let pagePath = path(documentationRoot, pair.filePath)
+      guard let markdownText = try? readText(sourcePath),
+            let pageText = try? readText(pagePath) else {
+        report.failures.append("\(pair.sourcePath): unable to read source or page")
+        continue
+      }
+      let markdown = parseMarkdownEvents(markdownText)
+      let pairContentLines = markdown.events.filter { $0.isContent }.count
+      let pairTypedHeadings = markdown.events.filter { $0.isHeading }.count
+      totalContentLines += pairContentLines
+      totalTypedHeadings += pairTypedHeadings
+
+      var effectivePage = pageText
+      do {
+        let rewritten = try rewrittenDocKitPage(markdown: markdownText, existingPage: pageText)
+        if rewritten != pageText {
+          try rewritten.write(toFile: pagePath, atomically: true, encoding: .utf8)
+          report.rewrittenPages.append(pair.filePath)
+          effectivePage = rewritten
+        } else {
+          report.unchangedPairs += 1
+        }
+      } catch {
+        report.failures.append("\(pair.sourcePath): \(error)")
+        if let existingShape = parsePageEvents(pageText),
+           let firstHeading = markdown.firstHeadingText,
+           existingShape.title == firstHeading {
+          exactTitles += 1
+        }
+        continue
+      }
+
+      if let firstHeading = markdown.firstHeadingText,
+         let shape = parsePageEvents(effectivePage),
+         shape.title == firstHeading {
+        exactTitles += 1
+      }
+
+      if pairContentLines != pair.recordedContentLines || pairTypedHeadings != pair.recordedTypedHeadings {
+        let carriedUnit = pairContentLines == 1 ? "carried line" : "carried lines"
+        // Per-pair entries carry plain digits rather than the comma-grouped
+        // aggregate prose spelling: the audited entry pattern is exactly
+        // `([0-9]+) carried lines`, so a grouped count would silently drop the
+        // pair out of the strict map the audit parses.
+        var replacement = "`\(pair.sourcePath)` — \(pairContentLines) \(carriedUnit)"
+        if pairTypedHeadings > 0 {
+          let headingUnit = pairTypedHeadings == 1 ? "typed heading" : "typed headings"
+          replacement += ", \(pairTypedHeadings) \(headingUnit)"
+        }
+        recounts.append((sourcePath: pair.sourcePath, replacement: replacement))
+        report.recountedPairs.append(pair.sourcePath)
+      }
+    }
+
+    // The conversion ledgers are re-read after the pair loop rather than
+    // patched in memory: `docs/README.md` converts into the central index
+    // itself, so re-emitting that pair rewrites the very file the aggregate
+    // count update is about to patch, and writing the stale pre-emission
+    // text back would clobber the rewrite it just validated.
+    if let reread = try? readText(conversionIntegrityPath) {
+      conversionIntegrity = reread
+    }
+    if let reread = try? readText(indexPath) {
+      indexText = reread
+    }
+
+    for (sourcePath, replacement) in recounts {
+      let entryPattern = "`\(NSRegularExpression.escapedPattern(for: sourcePath))` — [0-9,]+ carried lines?(?:, [0-9,]+ typed headings?)?"
+      conversionIntegrity = replaceFirstCount(in: conversionIntegrity, pattern: entryPattern, replacement: replacement)
+    }
+
+    let totals: [(pattern: String, replacement: String)] = [
+      (#"[0-9,]+ ordered nonheading content lines"#, "\(commaGrouped(totalContentLines)) ordered nonheading content lines"),
+      (#"[0-9]+ typed lower-level headings"#, "\(totalTypedHeadings) typed lower-level headings"),
+      (#"[0-9]+ exact first-heading page titles"#, "\(exactTitles) exact first-heading page titles"),
+    ]
+    for (pattern, replacement) in totals {
+      conversionIntegrity = replaceFirstCount(in: conversionIntegrity, pattern: pattern, replacement: replacement)
+      indexText = replaceFirstCount(in: indexText, pattern: pattern, replacement: replacement)
+    }
+
+    try? conversionIntegrity.write(toFile: conversionIntegrityPath, atomically: true, encoding: .utf8)
+    try? indexText.write(toFile: indexPath, atomically: true, encoding: .utf8)
+    return report
+  }
+
   static func documentedDecisionShardCounts(in catalogueText: String) -> [String: Int] {
     var result: [String: Int] = [:]
     for match in decisionShardCountExpression.matches(in: catalogueText) {
@@ -1288,7 +1442,7 @@ public struct TarwinDocumentationIndexVerifier {
     values.sorted().prefix(limit).joined(separator: ", ")
   }
 
-  func discoverTarwinRoot(from startPath: String) -> String? {
+  public func discoverTarwinRoot(from startPath: String) -> String? {
     var directory = URL(fileURLWithPath: startPath).standardizedFileURL
     while true {
       let direct = directory.appendingPathComponent("documentation/validation/ConversionIntegrity.swift").path

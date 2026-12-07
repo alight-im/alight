@@ -157,7 +157,7 @@ public func runTarwinImageVerify(
   guard arguments.count >= 2, let architecture, let architectureName = arguments.first else {
     throw commandFailure(
       "usage: tarwin-image-verify <aarch64|x64|rv64>"
-        + " [--role <kernel|system-executable|system-framework|driver>]"
+        + " [--role <kernel|app-executable|app-framework|app-plugin|system-executable|system-framework|system-plugin|driver>]"
         + " [--authenticate|--execute|--execute-shared --enrolled-root <class>=<der>..."
         + " --revocations <trv1> --at <unix-time>]"
         + " [--execute|--execute-shared --current-train <y.m.w> --architecture-baseline <yes|no>"
@@ -204,7 +204,7 @@ public func runTarwinImageVerify(
     case "--role":
       index += 1
       guard index < arguments.count, let parsed = ImageRole(arguments[index]) else {
-        throw commandFailure("--role needs kernel, system-executable, system-framework or driver")
+        throw commandFailure("--role needs one of: kernel, app-executable, app-framework, app-plugin, system-executable, system-framework, system-plugin, driver")
       }
       role = parsed
       roleGiven = true

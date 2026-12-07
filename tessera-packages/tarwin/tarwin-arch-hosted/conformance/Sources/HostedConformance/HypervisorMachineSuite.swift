@@ -13,7 +13,7 @@ import TarwinHV
 // creator ownership, run cancellation and the map/protect/unmap lifecycle —
 // are tarwin-hv's production implementation.
 
-private final class HostedHVConformancePages {
+final class HostedHVConformancePages: @unchecked Sendable {
   let base: UnsafeMutableRawPointer
   let pageBytes: Int
 
@@ -31,28 +31,36 @@ private final class HostedHVConformancePages {
   }
 }
 
-private func hostedHVConfiguration(
-  features: UInt64 = 0, nested: Bool = false, confidential: Bool = false
+func hostedHVConfiguration(
+  architecture: GuestArchitecture = .aarch64, features: UInt64 = 0,
+  nested: Bool = false, confidential: Bool = false
 ) -> VirtualMachineConfiguration? {
-  VirtualMachineConfiguration(
-    architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 40,
+  let controller: GuestInterruptControllerKind
+  switch architecture {
+  case .aarch64: controller = .vGicv3Its
+  case .x64: controller = .localApic
+  case .rv64: controller = .aiaImsic
+  }
+  return VirtualMachineConfiguration(
+    architecture: architecture, interruptController: controller, addressBits: 40,
     cpuFeatures: features, nested: nested, confidential: confidential)
 }
 
-private func hostedHVUnit(_ machine: HostedMachine) -> HostedVirtualizationUnit? {
+func hostedHVUnit(_ machine: HostedMachine) -> HostedVirtualizationUnit? {
   HostedVirtualizationUnit(machine: machine, portIO: true)
 }
 
-private func hostedHVMachine(
-  _ unit: HostedVirtualizationUnit, entitlement: Bool = true, resource: Bool = true
+func hostedHVMachine(
+  _ unit: HostedVirtualizationUnit, entitlement: Bool = true, resource: Bool = true,
+  identifier: UInt16 = 1, architecture: GuestArchitecture = .aarch64
 ) -> HostedVirtualMachine? {
-  guard let configuration = hostedHVConfiguration() else { return nil }
+  guard let configuration = hostedHVConfiguration(architecture: architecture) else { return nil }
   return HostedVirtualMachine(
-    unit: unit, identifier: 1, configuration: configuration,
+    unit: unit, identifier: identifier, configuration: configuration,
     hasEntitlement: entitlement, hasResource: resource, liveMachines: 0)
 }
 
-private func hostedHVOutcome(
+func hostedHVOutcome(
   behavior: String, passed: Bool, rows: [String], pass: String, failures: [String]
 ) -> HostedCaseOutcome {
   let evidence = rows + [
@@ -63,7 +71,7 @@ private func hostedHVOutcome(
     : .failed(failures.joined(separator: ","), rows: evidence)
 }
 
-private func hostedHVExit(_ result: Result<ExitRecord, HvError>?) -> ExitRecord? {
+func hostedHVExit(_ result: Result<ExitRecord, HvError>?) -> ExitRecord? {
   guard let result, case .success(let record) = result else { return nil }
   return record
 }

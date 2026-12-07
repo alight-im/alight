@@ -1,7 +1,7 @@
 import Foundation
 import TarwinImageVerify
 
-// tarwin-image-verify <aarch64|x64|rv64> [--role <kernel|system-executable|system-framework|driver>]
+// tarwin-image-verify <aarch64|x64|rv64> [--role <kernel|app-executable|app-framework|app-plugin|system-executable|system-framework|system-plugin|driver>]
 //     [--authenticate --enrolled-root <class>=<der>... --revocations <trv1> --at <unix-time>]
 //     [--finalization-evidence <tvisa-blake3-256>:<finalizer-build-blake3-256>] <image>
 // tarwin-image-verify <aarch64|x64|rv64> --boot-set --driver <path> [--driver <path>...]

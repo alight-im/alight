@@ -44,6 +44,16 @@ enum HostedVirtualizationValidation {
         Cancellation is likewise split at the correct boundary. Production `interruptIdleAwareRun` asks the creator state whether the request is only latched, must wake a blocked creator, or must kick a running CPU; the port sets the hosted hardware cancellation latch only for the kick case. A request made before entry therefore cancels the next run before its first instruction, while a request made after guest memory has begun changing stops a real instruction stream and reports `.canceled` rather than whatever exit the instruction stream was about to produce.
         """#)
 
+        DocText("Exact exits and guest time").docHeading(1).tocID("exits-time")
+
+        DocText(#"""
+        The exit conformance cases execute each architectural trigger rather than checking a conversion constant. An unbacked store exits as MMIO with its address, width, direction, transfer register and store data; hypercalls carry the architecture kind and immediate; system-register reads and writes preserve direction and the exposed register; port output and input on an x64 guest preserve port, width, direction and low data bits; breakpoint, exception, wait, shutdown and reset remain distinct fixed reasons. Where the architecture leaves the program counter at the trapped instruction, the case completes it explicitly through the stopped-vCPU operation before entering again. Where a hypercall architecturally advances, no such completion is fabricated.
+        """#)
+
+        DocText(#"""
+        Guest time is validated as arithmetic the guest can observe. A counter read executes inside the guest, so the evidence is the value left in its register at the following shutdown exit rather than a host-side sample. The aarch64-shaped case proves wrapping offset arithmetic, movement of the underlying machine counter and stopped-vCPU reprogramming. The x64-shaped case proves fixed-point scaling before offset, exact scaled advancement and refusal of a zero multiplier. These are the same hardware facts section 23.4 gives a kernel; they are not a paravirtual clock contract.
+        """#)
+
         DocText("Nested virtualization").docHeading(1).tocID("nested-virtualization")
 
         DocText(#"""
@@ -61,17 +71,17 @@ enum HostedVirtualizationValidation {
         DocText("Interrupt injection").docHeading(1).tocID("interrupt-injection")
 
         DocText(#"""
-        The first injection edge is also production-owned. For an aarch64 guest, `ArmVirtualIRQ` owns architectural INTID acceptance and the choice of an empty list register; the hosted machine owns the pending/active list-register state the guest later acknowledges. Direct-injection interrupt files remain hardware objects attached to a stopped vCPU, so posting and masking can occur from any thread without copying interrupt state through the port. This is injection evidence, not yet the complete in-kernel controller: routing, x64 APIC composition and rv64 IMSIC/AIA composition remain separate surfaces.
+        The first injection edge is also production-owned. For an aarch64 guest, `ArmVirtualIRQ` owns architectural INTID acceptance and the choice of an empty list register; the hosted machine owns the pending/active list-register state the guest later acknowledges. Direct-injection interrupt files remain hardware objects attached to a stopped vCPU, so posting and masking can occur from any thread without copying interrupt state through the port. Message-vector routing validation now crosses the remapper boundary as well: a vector allocated to one device slot is remapped to the guest file, a message posted by that slot is delivered inside the guest without a host exit, the guest acknowledges the exact interrupt, a wrong-slot message is blocked by ownership remapping, and rerouting back to a CPU removes the guest target. x64 APIC composition and rv64 IMSIC/AIA composition remain separate architecture surfaces.
         """#)
 
         DocText("Evidence boundary").docHeading(1).tocID("evidence-boundary")
 
         DocText(#"""
-        Eight executable hosted rows now cover this composition. `hv.access` covers production authority and capability admission. `hv.creator-thread` covers wrong-thread refusal and creator execution through exact hypercall and shutdown records. `hv.map-protect-unmap` covers real mapped execution, exact write-trap evidence, controlled release and shootdown retirement. `hv.dirty-log` covers invalidation before dirty-bit clearing. `hv.cancel-running` covers both cancellation latches. `hv.idle-interrupt` covers blocking, cancellation wake and pending-interrupt re-entry. `hv.interrupt-injection` covers production list-register selection, special-INTID refusal and direct-file attachment. `hv.nested-virtualization` covers outer execution, register redirection, production inner execution, reflection completion, exact budget state and shared dirty writeback. These are hosted development rows: they do not execute VMX, SVM, ARMv8 virtualization or rv64 H-extension instructions on native hardware, and they do not replace the section 1.4 architecture runs. Their value is that the machine, port and production tarwin-hv algorithms now fail or pass together deterministically before those native runs exist.
+        The executable hypervisor suite now covers admission, creator ownership, extent lifetime, dirty logging, cancellation, idle waiting, injection, exact exit families, guest counter offset and scaling, remote stage-two shootdown, direct interrupt routing, paravirtual guest facilities and nested execution. The exact acceptance-key rows use the acceptance names; rows such as `hv.idle-interrupt`, `hv.interrupt-injection` and `hv.nested-virtualization` remain development wiring in this suite until the catalog names equivalent keys. Every row is still hosted development evidence: it does not execute VMX, SVM, ARMv8 virtualization or rv64 H-extension instructions on native hardware and cannot replace the section 1.4 architecture runs. Its value is that the machine, port and production tarwin-hv algorithms fail or pass together deterministically before those native runs exist.
         """#)
 
         DocText(#"""
-        The remaining hypervisor gap is deliberately outside this port's convenience surface: complete object-layer syscall composition, all architecture-specific register banks, in-kernel interrupt-controller routing, device assignment, confidential-guest lifecycle and every exit family. Those surfaces must consume the same production tarwin-hv implementations rather than grow parallel hosted shortcuts.
+        The remaining hypervisor gap is deliberately outside this port's convenience surface: complete object-layer syscall composition, all architecture-specific register banks and exit-completion register sets, in-kernel interrupt-controller composition beyond the machine remapper, device assignment, confidential-guest lifecycle and native acceptance execution. Those surfaces must consume the same production tarwin-hv implementations rather than grow parallel hosted shortcuts.
         """#)
     }
 }

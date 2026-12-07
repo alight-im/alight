@@ -120,6 +120,18 @@ Implemented suites so far:
 | `hv.cancel-running` | Production request-exit composition over real running guest code: pre-entry latch cancellation and hardware kick of a running virtual CPU |
 | `hv.idle-interrupt` | Production idle-aware virtual-CPU state over a real wait-for-interrupt exit: the creator blocks outside hardware, cancellation wakes it without another entry, and a pending injected interrupt re-enters |
 | `hv.interrupt-injection` | Production aarch64 list-register injection over the machine interrupt bank, including special-INTID refusal and direct-injection file attachment |
+| `hv.exit.mmio` | Exact MMIO exit evidence for an unbacked stage-two store: address, write direction, width, transfer register, store data and explicit instruction completion before shutdown |
+| `hv.exit.hypercall` | Exact hypercall exit evidence: aarch64 HVC kind and immediate, architectural program-counter advancement and continuation into shutdown |
+| `hv.exit.system-register` | Exact system-register write/read exits: identifier, direction, source value, destination register and explicit completion of each trapped access |
+| `hv.exit.wait` | Wait-for-interrupt exit with no pending interrupt, then completion of the same architectural instruction once a production list-register interrupt is pending |
+| `hv.exit.exception` | Undefined-instruction exception evidence at the exact guest program counter, with stopped-vCPU state and backing memory still coherent for controlled continuation |
+| `hv.exit.debug` | Breakpoint evidence as the fixed debug exit at the exact stopped program counter, distinct from exception and shutdown |
+| `hv.exit.shutdown-reset` | Distinct reset and shutdown terminal reasons through the fixed virtual-CPU exit ABI, neither collapsed into cancellation nor into each other |
+| `hv.exit.port-io` | x64 port output/input exits with exact port, width, direction and low data bits, plus input completion through the stopped register bank |
+| `hv.timer-offset` | Architectural guest counter reads under exact wrapping offset arithmetic: initial offset, machine-counter advancement and stopped-vCPU offset reprogramming |
+| `hv.tsc-offset-scale` | x64 guest TSC evidence under fixed-point scaling before offset, exact scaled advancement and zero-multiplier refusal |
+| `hv.remote-shootdown` | Remote stage-two shootdown: a translation cached by one hosted CPU cannot survive production unmap retirement initiated on another CPU |
+| `hv.interrupt-routing` | Message-vector remapping into a direct-injection guest file: direct delivery without a host exit, exact acknowledgement, wrong-slot blocking and host rerouting |
 | `hv.nested-virtualization` | Production nested-engine composition over real trap-and-redirect outer hardware: register-window redirection, inner execution and writeback through the same stage-two memory, exact nested-entry completion and shared dirty evidence |
 | `hv.guest.pv-clock` | Production tarwin-time paravirtual clock conversion over the hosted guest platform: exact stable scaling, whole-machine pause exclusion, monotonic continuation and once-only pause acknowledgement |
 | `hv.guest.steal-time` | Production steal-time evidence and accrual over a real preempted hosted virtual CPU: open preemption unpublished, exact publication when scheduled, lane-bound preempted/running evidence and no-thread charging |

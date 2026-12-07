@@ -9,14 +9,14 @@ import TarwinLoader
 // as boot-set or reproduction evidence, rather than leaving the discovery to
 // process creation after installation.
 
-/// Whether the ELF entry of one system executable is exactly the startup
+/// Whether the ELF entry of one app or system executable is exactly the startup
 /// ABI's `_tarwin_process_start` landing pad.
 ///
 /// The check uses the immutable artifact's own program headers, so it does
 /// not assume file offsets and image RVAs are numerically equal. It is
 /// structural evidence only: initializer completion, final protections and
 /// the bootstrap-channel handoff remain loader/process responsibilities.
-func validNativeSystemExecutableEntry(
+func validNativeProcessExecutableEntry(
   _ bytes: UnsafeRawBufferPointer, architecture: KernelImageArchitecture
 ) -> Bool {
   guard let elf = NativeImageELFLayout(bytes), bytes.count >= 64 else { return false }

@@ -381,7 +381,11 @@ enum TestPage {
       at: url.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
-    try text.write(to: url, atomically: true, encoding: .utf8)
+    // Files in the real tree are normalized text ending in exactly one
+    // trailing newline; the fixtures mirror that so byte-level emitter
+    // comparisons exercise the same shape the audit sees in production.
+    let normalized = text.hasSuffix("\n") || text.isEmpty ? text : text + "\n"
+    try normalized.write(to: url, atomically: true, encoding: .utf8)
   }
 
   func makeTarwinFixture() throws -> URL {
@@ -1104,8 +1108,8 @@ enum TestPage {
     )
 
     XCTAssertEqual(
-      (integration.nonDecisionPageCount, integration.pageUnitCount),
-      (2, 3)
+      [integration.nonDecisionPageCount, integration.pageUnitCount],
+      [2, 3]
     )
   }
 
@@ -1122,5 +1126,118 @@ enum TestPage {
     ])
 
     XCTAssertEqual(exitCode, 0)
+  }
+
+  func testRepairReemitsADriftedPageAndMovesTheCounts() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sourceURL = root.appendingPathComponent("docs/guide.md")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    try source.replacingOccurrences(of: "Run it.", with: "Run it.\nExactly once.")
+      .write(to: sourceURL, atomically: true, encoding: .utf8)
+
+    let report = TarwinDocumentationIndexVerifier.repairOperatorConversions(tarwinRoot: root.path)
+
+    XCTAssertEqual(report.rewrittenPages, ["TarwinDocumentationIndex.swift"])
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+    verifier.verify(tarwinRoot: root.path)
+    XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
+    let page = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+    XCTAssertTrue(page.contains("Exactly once."))
+    XCTAssertTrue(page.contains("3 ordered nonheading content lines"))
+  }
+
+  func testRepairIsIdempotentWhenNothingDrifted() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let report = TarwinDocumentationIndexVerifier.repairOperatorConversions(tarwinRoot: root.path)
+
+    XCTAssertTrue(report.rewrittenPages.isEmpty && report.recountedPairs.isEmpty && report.failures.isEmpty)
+  }
+
+  func testRepairLeavesARefusedPairUntouchedAndReportsIt() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sourceURL = root.appendingPathComponent("docs/guide.md")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    try (source + "\n# Repeated top level\n")
+      .write(to: sourceURL, atomically: true, encoding: .utf8)
+    let pageURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+
+    let report = TarwinDocumentationIndexVerifier.repairOperatorConversions(tarwinRoot: root.path)
+
+    XCTAssertEqual(report.failures.count, 1)
+    XCTAssertTrue(report.rewrittenPages.isEmpty)
+    let pageAfter = try String(contentsOf: pageURL, encoding: .utf8)
+    XCTAssertFalse(pageAfter.contains("Repeated top level"), pageAfter)
+    XCTAssertTrue(pageAfter.contains("Run it."), pageAfter)
+  }
+
+  func testVerifierAcceptsAMultilineDocPageAnnotation() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(
+        title: "Multiline annotation",
+        path: "tarwin/validation/multiline-annotation")
+      enum MultilineAnnotation {
+          static let content: [DocNode] = DocContentBuilder.build {
+              DocMarkdown(#"""
+              Valid multi-line attribute layout.
+              """#)
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/validation/MultilineAnnotation.swift")
+    )
+    let indexText = try String(
+      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
+      encoding: .utf8
+    )
+
+    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
+      indexText: indexText,
+      documentationRoot: root.appendingPathComponent("documentation").path
+    )
+
+    XCTAssertEqual(integration.missingRows.count, 1)
+    XCTAssertTrue(
+      integration.missingRows.first?.contains("tarwin/validation/multiline-annotation") == true,
+      integration.missingRows.joined(separator: "\n")
+    )
+  }
+
+  func testRepairRecountsAboveOneThousandLinesInPlainDigits() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sourceURL = root.appendingPathComponent("docs/guide.md")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    let bulk = (1...1050).map { "Bulk line \($0)." }.joined(separator: "\n")
+    try source.replacingOccurrences(of: "Run it.", with: "Run it.\n" + bulk)
+      .write(to: sourceURL, atomically: true, encoding: .utf8)
+
+    let report = TarwinDocumentationIndexVerifier.repairOperatorConversions(tarwinRoot: root.path)
+
+    XCTAssertTrue(report.failures.isEmpty, report.failures.joined(separator: "\n"))
+    let integrity = try String(
+      contentsOf: root.appendingPathComponent("documentation/validation/ConversionIntegrity.swift"),
+      encoding: .utf8
+    )
+    XCTAssertTrue(
+      integrity.contains("`docs/guide.md` — 1052 carried lines, 1 typed heading"),
+      "per-pair entries carry plain digits rather than comma-grouped counts"
+    )
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+    verifier.verify(tarwinRoot: root.path)
+    XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
   }
 }

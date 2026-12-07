@@ -81,7 +81,8 @@ public enum UsbBulkOutReception: Equatable, Sendable {
   /// No whole packet has completed yet.
   case nothing
   /// A packet of this many bytes, including zero for a zero-length packet,
-  /// was copied into the caller's buffer.
+  /// was copied into the caller's buffer. A conforming controller never
+  /// reports a negative count or one above the supplied buffer's count.
   case packet(Int)
   /// The packet was malformed, oversized or the endpoint failed.
   case error
@@ -108,8 +109,10 @@ public enum UsbBulkOutReception: Equatable, Sendable {
 /// packet; false means the endpoint is busy or not configured.
 /// `bulkInReady` is false while a queued packet has not
 /// been committed to the wire. `receiveBulkOut` copies the next complete
-/// packet into the supplied buffer. Thus packet memory never has an
-/// asynchronous lifetime in this module. Controller storage is transfer
+/// packet into the supplied buffer; the supplied bulk buffer is exactly one
+/// advertised-maximum-sized packet window, never a larger spare allocation.
+/// Thus packet memory never has an asynchronous lifetime in this module.
+/// Controller storage is transfer
 /// storage, not a message cache: once a packet has completed the driver must
 /// not expose its bytes to a later transfer or another endpoint. Hardware
 /// FIFO residue that only the next hardware write can overwrite is outside
@@ -119,19 +122,30 @@ public protocol UsbDeviceController {
   mutating func takeSetup() -> UsbSetupPacket?
   // Invariant: `bytes` is valid readable memory for its count and the controller copies every byte before returning.
   mutating func controlSend(_ bytes: UnsafeRawBufferPointer) -> Bool
-  // Invariant: `bytes` is valid writable memory for its count and at most `bytes.count` bytes are written.
+  // Invariant: `bytes` is valid writable memory for its count and at most `bytes.count` bytes are written; a conforming byte count is never negative or above `bytes.count`.
   mutating func receiveControlData(into bytes: UnsafeMutableRawBufferPointer) -> UsbControlReception
   mutating func controlStatus() -> Bool
   mutating func controlStall()
   mutating func setAddress(_ address: UInt8)
-  /// Configure the two bulk endpoints and the notification endpoint at the
-  /// advertised maximum packet size. Configuration is fresh endpoint state:
+  /// Configure the two bulk endpoints and the notification endpoint at their
+  /// advertised maximum packet sizes. Configuration is fresh endpoint state:
   /// no halt or data-toggle sequence may survive from the endpoint shape it
   /// replaces. False when the controller cannot run that shape.
   mutating func configureEndpoints(
-    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8, maxPacketBytes: UInt16
+    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8,
+    bulkMaxPacketBytes: UInt16, notificationMaxPacketBytes: UInt16
   ) -> Bool
   mutating func disableEndpoints()
+  /// Whether the interrupt IN notification endpoint can accept one packet.
+  /// Like `bulkInReady`, this is controller state, not a software queue the
+  /// function maintains.
+  mutating func interruptInReady() -> Bool
+  /// Copy one interrupt IN packet into controller-owned storage and queue it.
+  /// The CDC ACM notification packet is at most the endpoint's advertised 16
+  /// bytes. False means the endpoint is busy, halted or not configured; no
+  /// byte was accepted then.
+  // Invariant: `bytes` is valid readable memory for its count and the controller copies every byte before returning.
+  mutating func sendInterruptIn(_ bytes: UnsafeRawBufferPointer) -> Bool
   /// Whether `endpoint` is halted exactly as the endpoint's hardware state
   /// reports it. Called only for a configured endpoint this function
   /// advertises; the answer is the endpoint-status bit a host can read.
@@ -146,7 +160,7 @@ public protocol UsbDeviceController {
   mutating func bulkInReady() -> Bool
   // Invariant: `bytes` is valid readable memory for its count and the controller copies every byte before returning.
   mutating func sendBulkIn(_ bytes: UnsafeRawBufferPointer) -> Bool
-  // Invariant: `bytes` is valid writable memory for its count and at most `bytes.count` bytes are written.
+  // Invariant: `bytes` is valid writable memory for its count and at most `bytes.count` bytes are written; a conforming packet count is never negative or above `bytes.count`.
   mutating func receiveBulkOut(into bytes: UnsafeMutableRawBufferPointer) -> UsbBulkOutReception
 }
 
@@ -215,6 +229,10 @@ public struct UsbCdcAcmIdentity: Equatable, Sendable {
 public var usbCdcAcmControlMemoryBytes: Int { 67 }
 /// Bytes the whole configuration descriptor occupies on the wire.
 public var usbCdcAcmConfigurationDescriptorBytes: Int { 67 }
+/// Maximum bytes of one interrupt IN packet on the notification endpoint.
+/// The ACM serial-state notification itself is ten bytes; sixteen is the
+/// smallest power-of-two packet that carries it.
+public var usbCdcAcmNotificationPacketBytes: UInt16 { 16 }
 
 /// A bounds-checked byte writer for one pinned descriptor buffer. It is a
 /// safe interface because every write is confined to the memory whose exact
@@ -347,13 +365,13 @@ private func usbWriteConfigurationDescriptor(
   writer.put( 35, 0)
   writer.put( 36, 1)
 
-  // Notification endpoint. No spontaneous notification is generated; the
-  // endpoint exists because ACM serial-state capability requires it.
+  // Notification endpoint. It carries the serial-state notification whose
+  // capability the ACM functional descriptor advertises.
   writer.put( 37, 7)
   writer.put( 38, 5)
   writer.put( 39, identity.notificationEndpoint)
   writer.put( 40, 3)
-  writer.put16( 41, 16)
+  writer.put16( 41, usbCdcAcmNotificationPacketBytes)
   writer.put( 43, 10)
 
   // Data interface.
@@ -502,10 +520,13 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
   let control: UnsafeMutableRawBufferPointer
   let receivePacket: UnsafeMutableRawBufferPointer
   let controlCapacity: Int
-  let receivePacketCapacity: Int
   public private(set) var configured = false
   public private(set) var attached = true
   public private(set) var suspended = false
+  /// Whether enumeration has put the device in USB's addressed state. Bus
+  /// reset and disconnect return it to the default state; deconfiguration
+  /// does not, because USB keeps the assigned address until reset.
+  private var addressed = false
   /// Hardware or wire damage that makes this byte stream untrustworthy.
   public private(set) var failed = false
   /// Whether the function has been configured at least once. A reset or
@@ -516,6 +537,17 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
   public private(set) var lineCoding = UsbCdcLineCoding.standard
   /// Bit 0 is DTR and bit 1 RTS as sent by `SET_CONTROL_LINE_STATE`.
   public private(set) var controlLines: UInt16 = 0
+  /// The UART-state bitmap the interrupt endpoint reports in a CDC
+  /// `SERIAL_STATE` notification. This emulated serial function has no modem,
+  /// ring line or UART framing error source: while configured it reports
+  /// receive carrier (DCD) and data-set-ready (DSR), and while unconfigured
+  /// or detached it reports neither. Error bits remain zero because USB bulk
+  /// transfer damage is not UART line damage.
+  public private(set) var serialState: UInt16 = 0
+  /// Whether the newest serial state still has to reach the interrupt IN
+  /// endpoint. State, rather than a queue of edges, is retained: a host that
+  /// was not yet polling receives the current state once, never stale history.
+  private var serialStatePending = false
   var receiveOffset = 0
   var receiveCount = 0
   var awaitingLineCoding = false
@@ -537,26 +569,81 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
     unsafe self.control = control
     unsafe self.receivePacket = receivePacket
     controlCapacity = control.count
-    receivePacketCapacity = receivePacket.count
   }
 
   /// Whether the host has configured the function and it is not suspended.
   public var operational: Bool { attached && configured && !suspended && !failed }
 
-  /// Erase every byte left in the pinned OUT packet scratch. USB reception
-  /// is a copy boundary: once bytes enter the recovery frame memory the
-  /// transport must not keep a second copy, because an erase credential is
-  /// required to leave no recoverable copy after the program scrubs that
-  /// frame. Packet memory is at most 512 bytes, so erasure on reset is a
-  /// bounded transport-cost operation rather than history-dependent work.
+  /// Erase every byte in the advertised OUT packet window. USB reception is
+  /// a copy boundary: once bytes enter the recovery frame memory the transport
+  /// must not keep a second copy, because an erase credential is required to
+  /// leave no recoverable copy after the program scrubs that frame. Reception
+  /// exposes only the maximum packet window (64 or 512 bytes), so erasure is
+  /// bounded even when the caller pinned a larger allocation.
   private mutating func eraseReceivePacket() {
-    for index in 0..<receivePacketCapacity {
-      // Invariant: construction proved this pinned buffer valid for
-      // `receivePacketCapacity` bytes and the loop is bounded by that count.
+    for index in 0..<Int(identity.speed.maximumBulkPacketBytes) {
+      // Invariant: construction proved this pinned buffer valid for at least
+      // the advertised maximum packet size.
       unsafe receivePacket[index] = 0
     }
     receiveOffset = 0
     receiveCount = 0
+  }
+
+  /// The exact writable window a bulk OUT controller may fill. Spare pinned
+  /// bytes after the advertised maximum are never offered to hardware:
+  /// controller cost and erasure stay bounded by USB's packet size, not by
+  /// however much memory a composition reserved.
+  private var writableReceivePacket: UnsafeMutableRawBufferPointer {
+    let packetBytes = Int(identity.speed.maximumBulkPacketBytes)
+    // Invariant: construction proved `receivePacket.count >= packetBytes`;
+    // the rebased prefix remains the same caller-pinned memory.
+    return unsafe UnsafeMutableRawBufferPointer(
+      rebasing: receivePacket[..<packetBytes])
+  }
+
+  /// Record the carrier state implied by the current configuration state.
+  /// Only one state is kept: interrupt IN carries the newest bitmap, not a
+  /// queue of transitions that could grow with host configuration traffic.
+  private mutating func noteSerialState() {
+    let state: UInt16 = configured && attached ? 0x3 : 0
+    guard state != serialState else { return }
+    serialState = state
+    serialStatePending = true
+  }
+
+  /// Offer the newest CDC `SERIAL_STATE` notification to the interrupt IN
+  /// endpoint. The packet is ten bytes: the class-request header (0xA1,
+  /// notification code 0x20, value zero, interface zero, length two) followed
+  /// by the little-endian UART-state bitmap. A busy endpoint leaves the state
+  /// pending for a later poll; a failed queue attempt does not poison the
+  /// independent bulk byte stream.
+  private mutating func pumpSerialStateNotification() {
+    guard serialStatePending, attached, configured, !suspended,
+      controller.interruptInReady()
+    else { return }
+    var packet: (UInt64, UInt16) = (0, 0)
+    let state = serialState
+    let sent = withUnsafeMutableBytes(of: &packet) { raw -> Bool in
+      // Invariant: `raw` is valid writable memory for its count inside this nonescaping closure.
+      var writer = unsafe UsbDescriptorWriter(raw)
+      writer.put( 0, 0xa1)
+      writer.put( 1, 0x20)
+      writer.put( 2, 0)
+      writer.put( 3, 0)
+      writer.put( 4, 0)
+      writer.put( 5, 0)
+      writer.put( 6, 2)
+      writer.put( 7, 0)
+      writer.put( 8, UInt8(truncatingIfNeeded: state))
+      writer.put( 9, UInt8(truncatingIfNeeded: state >> 8))
+      guard writer.valid else { return false }
+      // Invariant: the tuple storage is valid readable memory for this nonescaping closure and the first ten bytes are the notification just written.
+      let bytes = unsafe UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(raw)[0..<10])
+      // Invariant: the controller copies the ten-byte prefix before returning.
+      return unsafe controller.sendInterruptIn(bytes)
+    }
+    if sent { serialStatePending = false }
   }
 
   /// Poll bus state and endpoint-zero control work. Returns the bus event
@@ -572,6 +659,10 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       attached = true
     case .reset:
       let loseStream = wasConfigured
+      // A reset is itself proof of attachment and returns enumeration to
+      // the default state at address zero.
+      attached = true
+      addressed = false
       configured = false
       suspended = false
       failed = failed || loseStream
@@ -580,16 +671,22 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       controller.disableEndpoints()
     case .disconnected:
       attached = false
+      addressed = false
       configured = false
       suspended = false
       failed = failed || wasConfigured
       awaitingLineCoding = false
       eraseReceivePacket()
+      // Detachment retires endpoint state exactly as reset does. The cable
+      // cannot carry the old stream, and a later attachment must enumerate
+      // from endpoint zero rather than inheriting live bulk endpoints.
+      controller.disableEndpoints()
     case .suspended:
       suspended = true
     case .resumed:
       suspended = false
     }
+    if event != .none { noteSerialState() }
 
     // One control operation per poll. A host can always present another
     // setup packet, so draining a controller queue here would make the cost
@@ -599,15 +696,28 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
     if let setup = controller.takeSetup() {
       awaitingLineCoding = false
       handle(setup)
+      noteSerialState()
     }
     if awaitingLineCoding {
-      switch unsafe controller.receiveControlData(into: control) {
+      // The pending stage is exactly seven ACM bytes. Offer no more of the
+      // descriptor-sized control scratch than that stage can occupy; spare
+      // scratch is not input storage for a broken controller.
+      let lineCodingWindow = unsafe UnsafeMutableRawBufferPointer(rebasing: control[..<7])
+      switch unsafe controller.receiveControlData(into: lineCodingWindow) {
       case .nothing:
         break
       case .bytes(let count):
         awaitingLineCoding = false
+        // Validate the controller's count before using it in a range. A
+        // negative or over-capacity answer is integration damage, never a
+        // slice trap on the recovery path; exactly seven bytes are the only
+        // ACM line-coding data stage.
+        guard count == 7 else {
+          controller.controlStall()
+          break
+        }
         let bytes = unsafe UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(control)[0..<count])
-        guard count == 7, let coding = unsafe UsbCdcLineCoding(bytes: bytes), controller.controlStatus()
+        guard let coding = unsafe UsbCdcLineCoding(bytes: bytes), controller.controlStatus()
         else {
           controller.controlStall()
           break
@@ -618,6 +728,7 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
         controller.controlStall()
       }
     }
+    pumpSerialStateNotification()
     return event
   }
 
@@ -629,11 +740,11 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
     if receiveOffset >= receiveCount {
       receiveOffset = 0
       receiveCount = 0
-      switch unsafe controller.receiveBulkOut(into: receivePacket) {
+      switch unsafe controller.receiveBulkOut(into: writableReceivePacket) {
       case .nothing:
         return nil
       case .packet(let count):
-        guard count <= receivePacketCapacity else {
+        guard count >= 0, count <= Int(identity.speed.maximumBulkPacketBytes) else {
           eraseReceivePacket()
           failed = true
           return nil
@@ -672,11 +783,11 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       if receiveOffset >= receiveCount {
         receiveOffset = 0
         receiveCount = 0
-        switch unsafe controller.receiveBulkOut(into: receivePacket) {
+        switch unsafe controller.receiveBulkOut(into: writableReceivePacket) {
         case .nothing:
           return copied
         case .packet(let count):
-          guard count <= receivePacketCapacity else {
+          guard count >= 0, count <= Int(identity.speed.maximumBulkPacketBytes) else {
             eraseReceivePacket()
             failed = true
             return copied
@@ -819,7 +930,11 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       }
 
     case 5:  // SET_ADDRESS
-      guard setup.requestType == 0, setup.length == 0, setup.index == 0, setup.value <= 127
+      // USB permits address changes only before configuration. The status
+      // stage is still performed at the old address; the controller applies
+      // the new one at the architecturally correct end of that stage.
+      guard setup.requestType == 0, setup.length == 0, setup.index == 0, setup.value <= 127,
+        !configured
       else {
         controller.controlStall()
         return
@@ -829,6 +944,7 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
         return
       }
       controller.setAddress(UInt8(setup.value))
+      addressed = setup.value != 0
 
     case 6:  // GET_DESCRIPTOR
       getDescriptor(setup)
@@ -843,7 +959,12 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       sendControlBytes(1)
 
     case 9:  // SET_CONFIGURATION
-      guard setup.requestType == 0, setup.length == 0, setup.index == 0, setup.value <= 1
+      // Configuration is an addressed-state operation. In particular a host
+      // cannot skip SET_ADDRESS after reset and still reach the endpoints.
+      // A zero value while already unconfigured remains the harmless
+      // deconfiguration shape this function has always accepted.
+      guard setup.requestType == 0, setup.length == 0, setup.index == 0, setup.value <= 1,
+        setup.value == 0 || addressed
       else {
         controller.controlStall()
         return
@@ -873,8 +994,13 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       guard controller.configureEndpoints(
         bulkOut: identity.bulkOutEndpoint, bulkIn: identity.bulkInEndpoint,
         notification: identity.notificationEndpoint,
-        maxPacketBytes: identity.speed.maximumBulkPacketBytes)
+        bulkMaxPacketBytes: identity.speed.maximumBulkPacketBytes,
+        notificationMaxPacketBytes: usbCdcAcmNotificationPacketBytes)
       else {
+        // The boundary does not promise atomic hardware configuration. Retire
+        // whatever partial endpoint shape the controller may have reached so
+        // a refused enumeration never leaves live endpoints behind.
+        controller.disableEndpoints()
         failed = failed || replacingConfiguredStream
         eraseReceivePacket()
         controller.controlStall()
@@ -1004,6 +1130,15 @@ public struct UsbCdcLineCoding: Equatable, Sendable {
       available = usbCdcAcmConfigurationDescriptorBytes
     default:
       controller.controlStall()
+      return
+    }
+    if setup.length == 0 {
+      // A control read whose requested length is zero has no data stage at
+      // all. Emitting even a zero-length IN packet here would invent one.
+      guard controller.controlStatus() else {
+        controller.controlStall()
+        return
+      }
       return
     }
     sendControlBytes(min(Int(setup.length), available))

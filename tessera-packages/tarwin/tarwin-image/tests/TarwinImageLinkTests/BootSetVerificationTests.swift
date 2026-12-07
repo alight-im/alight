@@ -626,7 +626,7 @@ func verificationBootSet(
           break
         }
       })
-    let fixture = try verificationBootSet(libTesseraOverride: invalid)
+    let fixture = try verificationBootSet(libTessera: invalid)
     #expect(throws: BootSetVerificationRejection.invalidLibTesseraSystemCallInterval) {
       try verifyBootSetArtifact(
         fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])

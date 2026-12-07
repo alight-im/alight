@@ -715,6 +715,46 @@ private func verifyUnwindImage(
     }
   }
 
+  /// The format's complete app/system profile matrix converts and verifies
+  /// through the same boundary as the boot-set roles. Framework and plug-in
+  /// kinds drop the static link's unused entry; executable kinds retain and
+  /// prove the startup ABI entry.
+  @Test func completeApplicationAndSystemRoleMatrixVerifies() throws {
+    let cases: [(ImageRole, UInt8, UInt8, Bool)] = [
+      (.applicationExecutable, 0, 0, true),
+      (.applicationFramework, 0, 1, false),
+      (.applicationPlugin, 0, 2, false),
+      (.systemExecutable, 1, 0, true),
+      (.systemFramework, 1, 1, false),
+      (.systemPlugin, 1, 2, false),
+    ]
+    for (role, profile, kind, hasEntry) in cases {
+      let image = try verifyKernelImage(role: role)
+      let verification = try verifyImageArtifact(image, architecture: .aarch64, role: role)
+      #expect(
+        verification.profile == profile && verification.kind == kind
+          && (verification.entry != 0) == hasEntry)
+    }
+  }
+
+  /// An application executable is process-entry evidence just like a system
+  /// executable: conversion refuses a corrupt startup pad rather than emitting
+  /// an artifact that would fail only when the process loader entered it.
+  @Test func applicationExecutableRequiresTheProcessStartPad() throws {
+    let link = StaticLink(architecture: .aarch64)
+    var code = link.bytes()
+    // Corrupt the input entry instruction. The linker must not hide behind
+    // the fact that the application role was absent from the boot-set matrix.
+    code[64 + Int(link.entryOffset)] ^= 0xff
+    var metadata = KernelImageMetadata.baseline(
+      .aarch64, buildTrain: verificationTrain, tirVersion: verificationTrain,
+      expiryTrain: verificationTrain)!
+    metadata.role = .applicationExecutable
+    #expect(throws: KernelLinkError.rejectedByLoader) {
+      try linkKernelImage(code, architecture: .aarch64, metadata: metadata)
+    }
+  }
+
   /// Finalization enlarges an unsigned artifact with note 6, recomputes the
   /// build identifier over exactly those bytes, and leaves the result
   /// self-describing: verification discovers finalization from the signed

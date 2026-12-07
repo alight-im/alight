@@ -6,9 +6,11 @@ import TarwinImageLink
 //     --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>]
 //     [--entitlements <file>] [--landing-pads required [--not-branched <hex>[,<hex>...]]]
 //
-// `--role` is `kernel` (the default), `system-executable`, `system-framework`
-// or `driver`: the self-contained early images of a boot set are linked the
-// same way.
+// `--role` is one of the native-format roles: `kernel` (the default),
+// `app-executable`, `app-framework`, `app-plugin`, `system-executable`,
+// `system-framework`, `system-plugin` or `driver`. Boot-set members use
+// their section 6.3 subset; application and plug-in images use the same
+// Tessera format and validation boundary.
 //
 // `--entitlements` names a file holding the exact canonical entitlement
 // array of note 3 (Tarwin §7.1); without it the image carries the empty
@@ -60,7 +62,7 @@ guard let tir = KernelImageVersion(options["tir"] ?? trainText),
   let expiry = KernelImageVersion(options["expiry"] ?? trainText)
 else { fail("--tir and --expiry take Y.M.W") }
 guard let role = ImageRole(options["role"] ?? "kernel") else {
-  fail("--role takes kernel, system-executable, system-framework or driver")
+  fail("--role takes \(ImageRole.commandNames.joined(separator: ", "))")
 }
 guard
   var metadata = KernelImageMetadata.baseline(

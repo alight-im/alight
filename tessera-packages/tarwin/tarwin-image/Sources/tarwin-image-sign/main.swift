@@ -49,7 +49,7 @@ case "rv64": architecture = .rv64
 default: fail("unknown architecture \(arguments[1])")
 }
 guard let role = ImageRole(arguments[2]) else {
-  fail("role is kernel, system-executable, system-framework or driver")
+  fail("role is one of: kernel, app-executable, app-framework, app-plugin, system-executable, system-framework, system-plugin, driver")
 }
 let prepared: PreparedImageSignature
 do {

@@ -125,6 +125,18 @@ enum HostedConformanceExecution {
         | `device.restart-under-load` | Production transparent driver restart over real block and network queues under load: preservation before fencing, replacement attachment gating, in-order block replay under one fresh epoch, in-flight network loss with unsent packets kept, receive-buffer reclamation, stream-gap signalling and exact budgeted restart evidence |
         | `device.hotplug-removal` | Production hot-plug slot control over the hosted hierarchy's real slot registers: arrival power-up, link training and identity sequencing, attention-button removal request and abort-interval cancellation, orderly power-down after driver release, surprise removal in service, and slot power-fault loss reporting |
         | `gpu.memory-charging` | Production GPU memory charging and aliasing through TarwinGPU's ledger over TarwinObject's real job accounting and handle enforcement: wrong-owner and rights-free handle behavior, one-charge/one-release aliasing, ancestor accounting, system and device-local backing, object-limit refusal, handle-close lifetime and drain-gated uncharging |
+        | `hv.access` | Production tarwin-hv create admission over hosted virtualization capabilities: authority alternatives, nested admission without nested-confidential isolation, exact unsupported/malformed feature distinction, population limit and object creation refusal |
+        | `hv.creator-thread` | Production virtual-CPU creator ownership over real hosted guest execution: wrong-thread refusal runs nothing, creator entry executes instructions and exact hypercall/shutdown exits preserve architecture evidence |
+        | `hv.map-protect-unmap` | Production guest-extent lifecycle over real stage two: mapped execution, exact write-trap MMIO evidence without partial writes, controlled release, and unmap/shootdown before backing reuse |
+        | `hv.dirty-log` | Dirty-bit collection over real cached stage-two translations: invalidation precedes clearing so a later write through what was a dirty cached translation is not lost |
+        | `hv.cancel-running` | Production request-exit composition over real running guest code: pre-entry latch cancellation and hardware kick of a running virtual CPU |
+        | `hv.idle-interrupt` | Production idle-aware virtual-CPU state over a real wait-for-interrupt exit: the creator blocks outside hardware, cancellation wakes it without another entry, and a pending injected interrupt re-enters |
+        | `hv.interrupt-injection` | Production aarch64 list-register injection over the machine interrupt bank, including special-INTID refusal and direct-injection file attachment |
+        | `hv.nested-virtualization` | Production nested-engine composition over real trap-and-redirect outer hardware: register-window redirection, inner execution and writeback through the same stage-two memory, exact nested-entry completion and shared dirty evidence |
+        | `hv.guest.pv-clock` | Production tarwin-time paravirtual clock conversion over the hosted guest platform: exact stable scaling, whole-machine pause exclusion, monotonic continuation and once-only pause acknowledgement |
+        | `hv.guest.steal-time` | Production steal-time evidence and accrual over a real preempted hosted virtual CPU: open preemption unpublished, exact publication when scheduled, lane-bound preempted/running evidence and no-thread charging |
+        | `hv.guest.spin-yield` | Production spin policy and directed-hint encoding through the hosted hypercall port: preempted-holder yield actuation, remembered kick wakeup and invalid-CPU refusal distinct from facility absence |
+        | `hv.guest.detect` | Production x64/SMCCC/SBI hypervisor detection over hosted platform evidence: bare-metal absence, exact Tarwin and foreign feature offers, malformed-signature refusal and online-platform mutation refusal |
         | `probes.verifier-positive` | Production probe cost algebra and attachment ownership on a hosted virtual CPU: conservative sequence/branch/bounded-loop costs admitted exactly to the instruction bound, an at-bound probe attaching, image and map pins preceding hook publication and release only after drain, and every map kind exactly filling its quota |
         | `probes.verifier-negative` | Production probe refusal wholeness: one instruction beyond the bound, overflowing or refused cost composition, missing Probe resource, zero cost, wrong hook, absent image or hook token, excessive maps, no CPU, mismatched or repeated map objects, byte-quota overflow, verification or publication failure and attach-over-live all refused with every pin returned |
         | `probes.hooks` | Production probe hook semantics: observing hooks write maps and rings with no verdict, packet and endpoint filters admit exactly their verdict families, redirect resolution, exact-cost completion and over-cost/backwards-meter refusal, hook-point claim/arm/hit/drain ownership, rejected-hit counting, wrong-family context refusal and drain-held ownership |
@@ -135,10 +147,11 @@ enum HostedConformanceExecution {
         | `trace.counters-ownership` | Production performance-counter access authority and session ownership over the hosted machine boundary: thread/process owner admission, Debug-resource system admission, owner-only programming/reading/stopping, saturating accumulation and exact destruction release |
         | `trace.counter-callchains` | Production stopped-thread frame-chain walking and counter-session sample publication: shadow-stack agreement, malformed-frame termination, owner/scope/session activity enforcement, sampled-instruction-led statistical records and exact canonical chain records at the bound |
         | `trace.panic-warm-reset` | Production panic orchestration on hosted virtual CPUs (maskable and forced non-maskable stops, exact per-CPU stop sources), the section 28.4 record written to the reserved region and mirrored into the firmware error store across a real warm reset, and next-boot collection byte-identical from both sources exactly once, validated through the production evidence reader |
-        | `trace.debug-dump` | Production debug-image polled NVMe writer takeover of the hosted machine's NVMe controller through its register block: too-small partition, unsorted-extent and unmappable-memory refusals whole before any write, no dump from a release image, the committed dump validated by the production reader off the medium, payload byte-exact against the dumped memory, all DMA inside the composition-mapped work area with no IOMMU fault, and nothing written outside the dump image |
+        | `trace.debug-dump` | Production debug-image polled NVMe writer takeover of the hosted machine's NVMe controller through its register block: too-small partition, unsorted-extent and unmappable-memory refusals whole before any write, no dump from a release image, the committed dump validated by the production reader off the medium, payload byte-exact against the dumped memory, all DMA inside the composition-mapped work area with no IOMMU fault, nothing written outside the dump image, and requester detach before register unmapping at teardown |
 
         | `limits.cpus` | The 4,096-processor maximum through tarwin-mm's production kernel-stack machine-width admission: exact boundary construction for aarch64, x64 and rv64, zero and one-beyond refusal before publication, and simultaneous boundary construction on separate hosted processors |
         | `limits.physical-memory` | The 2^52-byte physical-memory ceiling through tarwin-mm's production memory-map validation: exact end-at-ceiling acceptance, one-byte-beyond and empty-map refusal, and simultaneous boundary evaluation on separate hosted processors |
+        | `limits.numa-nodes` | The 64-NUMA-node maximum through the hosted machine's topology admission and installation: exact boundary acceptance, one-beyond/zero/malformed ownership or distance refusal, simultaneous boundary formation on separate hosted processors, and real CPU/memory/distance/access-cost behavior from the installed topology |
         | `limits.processes` | The 1,048,576-process system maximum through tarwin-object's production job-tree population admission: exact live boundary population of distinct process objects, one-more attachment and a one-wider policy refused whole, exact detach cleanup with readmission, and simultaneous process populations on separate hosted processors |
         | `limits.threads-default` | The 8,192-thread per-process default through production job-width resolution and process thread admission: exact boundary joins, one-more quota refusal without slot consumption, rollback cleanup with generation readmission and process-exit teardown, narrower-parent and stated-width resolution, and simultaneous process owners on separate hosted processors |
         | `limits.threads-policy` | The 65,536-thread creator-selected per-process maximum through the same production admission: exact boundary joins, one-more quota refusal without slot consumption, rollback cleanup with generation readmission and process-exit teardown, a one-wider job policy refused before publication, and simultaneous process owners on separate hosted processors |
@@ -161,9 +174,10 @@ enum HostedConformanceExecution {
         Supplemental hosted development evidence (deliberately not acceptance-catalog
         keys: the syscall coverage cases require the full valid and invalid call
         populations; the first security cases prove the hosted machine mechanism
-        rather than the kernel security composition the acceptance keys require; and
-        the boot-entropy case exercises production boot composition for a boundary
-        the acceptance catalog does not name):
+        rather than the kernel security composition the acceptance keys require; the boot-entropy case exercises production boot composition for a boundary
+        the acceptance catalog does not name; and the remaining `hosted.` rows are
+        architecture-edge evidence beneath acceptance behavior rather than acceptance
+        substitution):
 
         | Key | Content |
         | --- | --- |
@@ -174,6 +188,23 @@ enum HostedConformanceExecution {
         | `hosted.security.shadow-stack` | Strict call/return matching, mismatch non-consumption and user-fault versus kernel-panic disposition |
         | `hosted.security.speculation` | Per-model entry history clearing and exact same-job versus cross-job prediction-barrier behavior |
         | `hosted.security.boot-entropy` | Production tarwin-boot seed transfer drawing exactly eight machine entropy words on a hosted CPU, with off-CPU and partial-fill publication refused |
+        | `hosted.security.protected-memory` | Protected memory ownership, exact access refusal and destruction behavior over the hosted machine's protection primitives |
+        | `hosted.security.user-copy-gate` | Production user-copy gates over hosted user-access controls: exact window state, interrupt masking, nesting and invalid-range refusal |
+        | `hosted.boot.cpu-startup` | Hosted CPU-start firmware admission, exact startup state and refusal behavior through the boot composition edge |
+        | `hosted.boot.serial-console` | Serial console registration, output and teardown over the hosted machine's serial device |
+        | `hosted.boot.framebuffer-console` | Framebuffer console publication and drawing behavior over hosted firmware framebuffer memory |
+        | `hosted.boot.runtime-services` | Runtime-service handoff and exact service behavior on the hosted firmware model |
+        | `hosted.time.reference-calibration` | Hosted timer reference calibration and counter evidence through the production time port |
+        | `hosted.power.idle-entry` | Production idle entry over the machine's real idle states, wake behavior and accounting evidence |
+        | `hosted.power.frequency-actuation` | Production frequency actuation through shared and per-CPU hosted request registers, reschedule-driven convergence and exact machine frequency transitions |
+        | `hosted.trace.panic-platform` | Panic-platform trace publication and teardown behavior over hosted machine panic state |
+        | `hosted.trace.debug-image` | Production polled serial and NVMe debug-image writers over the hosted UART, controller, IOMMU, medium and teardown quarantine |
+        | `hosted.memory.translation-invalidation` | Production exact translation invalidation across two hosted CPU caches, including neighbour preservation and cache-hit evidence |
+        | `hosted.memory.shared-virtual-addressing` | Production shared-addressing bindings over hosted PASID DMA: real byte movement, exact write refusal, authenticated PRI identity, ATC revocation and stale-unbind invalidation |
+        | `hosted.devices.interrupt-controller` | Production interrupt-controller composition over hosted lines, masking, delivery and CPU targeting |
+        | `hosted.devices.mediated-firmware` | Trusted-enumeration mediated firmware service tables, exact process isolation, capability refusal and teardown over hosted PCI firmware state |
+        | `hosted.devices.doorbell-grants` | Exact designated doorbell admission, write-only user access, device-visible stores, stale-epoch non-destruction and exact unmapping |
+        | `hosted.devices.nvme-driver` | The production NVMe driver over the hosted controller, IOMMU translation, interrupts, queue behavior and exact storage I/O evidence |
 
         Build and test with the usual capped commands, for example
         `nice -n 10 swift test -j 2 --filter RunnerTests` from this directory.

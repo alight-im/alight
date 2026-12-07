@@ -480,8 +480,10 @@ private func export<Source: DiagnosticSource>(
     // holds further blocks.
     let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 1)
     defer { buffer.deallocate() }
-    #expect(from.read(.kernelDump, at: UInt64(exact - 32), into: buffer))
-    #expect(!from.read(.kernelDump, at: UInt64(exact - 31), into: buffer))
+    let insideImage = from.read(.kernelDump, at: UInt64(exact - 32), into: buffer)
+    let pastImage = from.read(.kernelDump, at: UInt64(exact - 31), into: buffer)
+    #expect(insideImage)
+    #expect(!pastImage)
   }
 
   @Test func aCorruptOrTornDumpIsAbsentEvidence() {

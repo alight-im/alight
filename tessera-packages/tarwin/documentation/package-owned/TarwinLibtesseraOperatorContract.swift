@@ -62,7 +62,7 @@ enum TarwinLibtesseraOperatorContract {
         | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place; and `PerformanceSampleRingReader`, the no-trap consuming end of a sampling session's canonical `TPSR` byte ring (OB-136) |
         | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
         | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, counting events it cannot record in the shared header's dropped count where the service reads it; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
-        | `Diagnostics.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
+        | `Diagnostics.swift`, `Exceptions.swift`, `CrashReports.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, the train-private exception-lane control calls and strict borrowing `ExceptionReport` and `CrashReport` decoders (EX-223, EX-226), `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
         """#)
 
         DocText("Tests").docHeading(1).tocID("tests")
@@ -279,8 +279,22 @@ enum TarwinLibtesseraOperatorContract {
         a breakpoint carrying the caller's saved state, offered to the thread's
         debugger and then the process's and to nothing outside the process, so a
         break no debugger takes does nothing; and a debugger that answers
-        "terminate" ends that thread alone. The test binds the lanes and answers as
-        the debugger.
+        "terminate" ends that thread alone. The same file also runs the three
+        train-private exception-control calls through the kernel's
+        `ExceptionControlCalls` and `KernelExceptionSpace` (EX-223): binding,
+        replacement and unbinding are observed in the lane set, authority and right
+        refusals preserve it, and `debugAnswerException` consumes a live exchange
+        raised by the kernel router, on all three ISAs. `ExceptionWireTests` compares
+        the strict borrowing `ExceptionReport` decoder against the kernel's canonical
+        exception-offer encoder across every cause and lane, and refuses damaged
+        headers, malformed cause/TIR combinations, lane-subject disagreement, lying
+        vector counts, truncation, trailing bytes and handle-carrying messages.
+        `CrashReportWireTests` compares the strict borrowing `CrashReport` decoder
+        against the kernel's canonical crash-report encoder and parser across every
+        exception cause and memory termination, proves the exact largest channel
+        message and refuses damaged headers, impossible reason combinations,
+        fractional or lying vector counts, truncation, trailing bytes and
+        handle-carrying reports.
 
         `SubmissionRingTests` writes operations with `SubmissionRing` and has the
         kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter

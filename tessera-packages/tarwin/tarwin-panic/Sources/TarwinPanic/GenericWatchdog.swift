@@ -110,8 +110,11 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     let offset = total / 2 + total % 2
     guard offset > 0, offset <= maximumOffset else { return false }
     // Stop first: an offset written to a running watchdog reloads it at
-    // once, and its two halves cannot be written together.
+    // once, and its two halves cannot be written together. The write alone
+    // is not proof that the hardware stopped: a stuck enable bit would make
+    // the supposedly quiescent programming sequence live.
     io.write(space: 0, address: controlFrame + Register.control, width: 4, 0)
+    guard control() & Control.enable == 0 else { return false }
     let low = UInt32(truncatingIfNeeded: offset)
     io.write(space: 0, address: controlFrame + Register.offsetLow, width: 4, low)
     // The offset is the reset time. Do not trust a write merely because the

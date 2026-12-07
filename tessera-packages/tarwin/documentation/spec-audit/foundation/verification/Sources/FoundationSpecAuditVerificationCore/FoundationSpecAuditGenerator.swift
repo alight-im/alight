@@ -69,7 +69,7 @@ public struct FoundationSpecAuditGenerator {
       let documentPath = verifier.canonicalDocPath(sectionNumber: number, titlePart: titlePart)
       let typeName = fileName.replacingOccurrences(of: ".swift", with: "")
 
-      if let rawStringError = rawStringSafetyError(section: number, nodes: nodes) {
+      if let rawStringError = rawStringTransportError(section: number, nodes: nodes) {
         errors.append(rawStringError)
         continue
       }
@@ -93,28 +93,77 @@ public struct FoundationSpecAuditGenerator {
     return GenerationResult(files: files, errors: errors)
   }
 
-  /// Raw documentation strings are exact transport for ledger markdown. A
-  /// terminator or raw-string escape sequence inside the evidence would be
-  /// interpreted by Swift rather than carried literally, so generation refuses
-  /// it instead of silently corrupting the audit.
-  func rawStringSafetyError(
+  /// Raw documentation strings are exact transport for ledger markdown. The
+  /// renderer widens their delimiter beyond every terminator or escape-shaped
+  /// hash run in the evidence, so those bytes remain literal source text. A
+  /// carriage return still cannot be transported exactly because Swift
+  /// multiline-string extraction normalises it to a line feed, and most ASCII
+  /// control characters are not valid printable source text, so generation
+  /// refuses them instead of silently corrupting the audit.
+  func rawStringTransportError(
     section number: Int,
     nodes: [FoundationSpecAuditVerifier.MarkdownNode]
   ) -> String? {
     for (index, node) in nodes.enumerated() {
       for line in node.lines {
-        if line.contains("\"\"\"#") {
-          return "§\(number) node \(index + 1): payload contains a raw-string terminator"
-        }
-        if line.contains("\\#") {
-          return "§\(number) node \(index + 1): payload contains a raw-string escape sequence"
-        }
         if line.contains("\r") {
           return "§\(number) node \(index + 1): payload contains a carriage return that extraction would normalise"
+        }
+        if line.unicodeScalars.contains(where: { scalar in
+          scalar.value == 0x7f || (scalar.value < 0x20 && scalar.value != 0x09)
+        }) {
+          return "§\(number) node \(index + 1): payload contains an unprintable ASCII control character that raw Swift source cannot transport safely"
         }
       }
     }
     return nil
+  }
+
+  /// Return the narrowest raw-string delimiter width that carries every line
+  /// literally. In a raw string of width `n`, a backslash followed by `n`
+  /// hashes opens an escape or interpolation; a longer hash run still matches
+  /// after the first `n` hashes and is diagnosed as an invalid escape delimiter.
+  /// A run of at least three quotes followed by at least `n` hashes closes
+  /// the literal at its final three quotes; extra hashes make that closing
+  /// delimiter invalid even though it still terminates the literal. Every
+  /// hash run therefore excludes all widths up to its own length.
+  func rawStringDelimiterWidth(lines: [String]) -> Int {
+    var closingWidthLimit = 0
+    var escapeWidthLimit = 0
+    for line in lines {
+      let characters = Array(line)
+      var index = 0
+      while index < characters.count {
+        if characters[index] == "\\" {
+          let hashes = followingHashCount(in: characters, after: index + 1)
+          escapeWidthLimit = max(escapeWidthLimit, hashes)
+          index += 1
+        } else if characters[index] == "\"" {
+          var quoteEnd = index
+          while quoteEnd < characters.count, characters[quoteEnd] == "\"" {
+            quoteEnd += 1
+          }
+          if quoteEnd - index >= 3 {
+            let hashes = followingHashCount(in: characters, after: quoteEnd)
+            closingWidthLimit = max(closingWidthLimit, hashes)
+          }
+          index = quoteEnd
+        } else {
+          index += 1
+        }
+      }
+    }
+    return max(closingWidthLimit, escapeWidthLimit) + 1
+  }
+
+  func followingHashCount(in characters: [Character], after start: Int) -> Int {
+    var index = start
+    var count = 0
+    while index < characters.count, characters[index] == "#" {
+      count += 1
+      index += 1
+    }
+    return count
   }
 
   func renderSectionPage(
@@ -152,12 +201,13 @@ public struct FoundationSpecAuditGenerator {
     lines.append("        DocText(\"Requirement and evidence ledger\").docHeading(1).tocID(\"requirement-and-evidence-ledger\")")
 
     for (index, node) in nodes.enumerated() {
+      let rawDelimiter = String(repeating: "#", count: rawStringDelimiterWidth(lines: node.lines))
       lines.append("")
-      lines.append("        DocMarkdown(#\"\"\"")
+      lines.append("        DocMarkdown(\(rawDelimiter)\"\"\"")
       for line in node.lines {
         lines.append("        \(line)")
       }
-      lines.append("        \"\"\"#)")
+      lines.append("        \"\"\"\(rawDelimiter))")
       if let level = node.level {
         lines.append("            .docListItem(level: \(level + 1))")
         lines.append("            .docAttribute(\"audit-list-level\", \"\(level)\")")

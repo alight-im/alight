@@ -546,7 +546,11 @@ enum TarwinArchHostedOperatorContract {
           is refused while interrupts are unmasked, floating-point state is live
           or a protected alias is open. `enterSelectedIdleState` enters the state
           the scheduler chose through `enterIdle(state:)`; `idleResidency` reads
-          the machine's own per-state counts.
+          the machine's own per-state counts. `HostedIdleCapabilities` states what
+          the machine can do for a CPU whose state takes something away, in the
+          shape of tarwin-power's `IdleCapabilities`: the wake alarm and the other
+          CPUs' interrupts wake a CPU whose timer stopped, and the port keeps the
+          kernel's register context around a power-down state.
         - Entering an idle state (sections 12.7 and 26.1, `IdleEntry.swift`): a
           kernel enters a state the way its firmware tables say, not by its place
           in a table. `idleEntry(cpu:index:)` is that statement (the wait, or the
@@ -753,8 +757,14 @@ enum TarwinArchHostedOperatorContract {
           gives a guest CPU a register page in guest memory. The guest's
           accesses to system registers `HostedGuestCPU.nestedRegisterBase` onward
           then go to that page without leaving the guest, and its `enterGuest`
-          leaves with `nestedEntry` for the kernel to run the inner guest; off,
-          the registers trap and `enterGuest` is undefined.
+          leaves incomplete with `nestedEntry` for the kernel to run the inner
+          guest; off, the registers trap and `enterGuest` is undefined.
+          `HostedNestedOuterCPU`, `HostedNestedStageTwo`, `HostedNestedMemory`
+          and `HostedNestedHardware` in the hypervisor port compose this real
+          outer hardware with tarwin-hv's production nested engine over the same
+          stage-two memory, counter, cancellation and interrupt edges;
+          `hostedNestedCoordinator` derives the control architecture and hardware
+          feature shape from the same capabilities create admission consumes.
         - PCI Express hierarchy (sections 19.1, 19.2 and 19.6, `PCIExpress.swift`,
           `PCIExpressMemory.swift`): `HostedPCIHostBridge` is one segment with its
           ECAM configuration space (`configuration`, mapped with `mapDeviceMemory`)
@@ -1018,7 +1028,7 @@ enum TarwinArchHostedOperatorContract {
           pauses the whole machine (`pauseGuest`, `resumeGuest`); a held CPU
           stops at its next delivery point and runs no kernel code. The guest's
           side is the steal record each CPU enables (`enableStealTime`,
-          `stolenTicks`, `isPreempted(cpu:)`), the paravirtual clock
+          `stolenTicks`, `stolenTicks(cpu:)`, `isPreempted(cpu:)`), the paravirtual clock
           (`readParavirtualClock`, `acknowledgeGuestPause`), and the hints
           (`kick(cpu:)`, `waitForKick`, `yieldToHypervisor(toward:)`). Time is
           stolen only from a CPU that had work; a pause steals nothing and the
@@ -1107,11 +1117,38 @@ enum TarwinArchHostedOperatorContract {
         - `TarwinArchHostedTrace`: `HostedErrorStoreAccess` as tarwin-trace's
           `ErstPlatform`, and `HostedPanicStores`, which captures a panic into the
           reset domain's reserved region and the firmware error store and collects
-          it at the next boot (section 28.4 rule 2).
+          it at the next boot (section 28.4 rule 2). Collection from reserved RAM
+          uses tarwin-trace's strict panic-record evidence validation, including the
+          kernel-log tail's terminal panic record, rather than treating reserved bytes
+          as an opaque byte count.
+        - `TarwinArchHostedDebug`: the hosted UART as tarwin-trace's polled
+          debug-image serial registers, and the hosted NVMe controller, IOMMU and
+          coherent window as the debug image's polled storage boundary (sections
+          28.4 and 28.5). The serial adapter adds no shadow FIFO; the storage
+          adapter routes opaque controller addresses through real MMIO and passes
+          the dense DMA window to the production `PolledNvme` writer as its exact
+          CPU/bus work-area pair. Manual-counter stalls advance machine time, so
+          reset, admin-queue setup, writes and flushes complete through the
+          controller's own command engine, while teardown blocks the requester
+          before translation invalidation and memory release.
+        - `TarwinArchHostedHV`: the hosted stage-two translation, invalidation,
+          guest-execution, cancellation and interrupt-injection edges as tarwin-hv's
+          production create admission, extent lifetime, creator-thread idle/run state,
+          fixed exit ABI and aarch64 list-register injection algorithm (sections
+          23.1 through 23.3). Its nested outer adapters compose real trap-and-redirect
+          execution with tarwin-hv's production inner engine (section 23.6 item 1),
+          sharing the outer guest's memory, stage-two dirty evidence, machine counter,
+          cancellation and direct-injection edges rather than shadowing them.
+          Validation executes real guest instruction bytes through the machine's
+          translation cache rather than simulating exits.
         - `TarwinArchHostedTime`: `HostedACPITables` as tarwin-time's
           `FirmwareTableMemory`, `HostedPlatformTimerBus` as its `PlatformTimerBus`,
           and `HostedMachine.calibrateBootCounter(tables:bus:policy:)`, the boot
           calibration over the references firmware's tables name (section 17.1).
+          The same port presents the hosted hypervisor to tarwin-time's production
+          section 23.7 guest implementation: bounded x64 CPUID, SMCCC and SBI
+          detection evidence, pause-aware fixed-point clock conversion, lane-bound
+          steal evidence, spin policy and exact kick/yield hypercall actuation.
         - `TarwinArchHostedSecurity`: `HostedProtectionKey` as tarwin-security's
           `ProtectionKeyHardware`, `HostedKeyedProtectedData`, the kernel's
           `KernelProtectedData` over pages mapped once under a protection key
@@ -1122,7 +1159,12 @@ enum TarwinArchHostedOperatorContract {
           representation at all outside the calling CPU's one open page alias.
         - `TarwinArchHostedSyscall`: `HostedUserCopy` as tarwin-syscall's
           fault-recoverable `UserCopyPrimitive` (section 10.3), including the bulk
-          copies the system-call provider adapter uses.
+          copies the system-call provider adapter uses. `dispatchHostedSystemCall`
+          is the hosted machine's trap-body translation into the production
+          dispatcher (sections 10.1 and 10.2), with `HostedSystemCallScratch` as
+          fixed per-CPU argument storage; validation enters through
+          `HostedMachine.executeSystemCall` rather than driving the dispatcher as a
+          standalone model.
         - `TarwinArchHostedBoot`: `HostedTPMWindow` as tarwin-boot's
           `TPMFIFORegisters`, so `TPMFIFO<HostedTPMWindow>` runs measured-boot and
           update transports against the hosted TPM, and `HostedSecureElementMailbox`
@@ -1140,8 +1182,15 @@ enum TarwinArchHostedOperatorContract {
           production security-floor reader, bounded increment sequence and
           boot-lifetime write lock (decision BO-004) against the pinned counter on
           the hosted TPM.
-          `publishHostedUEFITables` writes the checksummed UEFI system and runtime
-          services tables firmware publishes, so production
+          `HostedACPIPhysicalSource` and `HostedCPUStartupPort` run tarwin-boot's
+          production ACPI processor discovery, PSCI CPU_ON transaction validation
+          and security-first secondary startup drive over the machine's real GICC
+          tables and start firmware (sections 6.6 and 6.7).
+          `admitHostedFramebufferConsole` admits the exact firmware
+          aperture through production early-boot composition and creates the single
+          direct writer whose stores are the displayed framebuffer memory (sections
+          4, 6 and 28.5). `publishHostedUEFITables` writes the checksummed UEFI system and
+          runtime services tables firmware publishes, so production
           `admitUEFIRuntimeServices` validates real bytes, and
           `HostedRuntimeServiceInvoker` is the caller's `invoke` calling-convention
           transition: the interface's structures marshalled in the caller's memory
@@ -1149,6 +1198,17 @@ enum TarwinArchHostedOperatorContract {
           production serialized caller runs variables, the clock, the wake alarm,
           the non-volatile monotonic count, reset and capsules against it (sections
           4.2, 5.2 and 6.6).
+        - `TarwinArchHostedNVMe`: the hosted NVM Express controller, IOMMU and
+          machine clock as the production NVMe driver's `NVMeAccess` transport
+          (sections 5.2, 19.4 and 20.1). One coherent DMA window is IOMMU-mapped in
+          fixed pages, queue layouts use the production multi-queue policy, manual
+          machine time proves completion timing, stray DMA is refused rather than
+          redirected, and teardown quarantines device memory in the driver-owned
+          order before unmapping registers.
+        - `TarwinArchHostedPower`: the hosted idle firmware as tarwin-power's
+          `IdleEntryPort`, so production admission, withdrawal, architectural
+          fallback and residency bookkeeping run against real firmware answers
+          (sections 12.7 and 26.1).
         - `TarwinArchHostedPanic`: `HostedWatchdog` as tarwin-panic's
           `PlatformWatchdog` and `HostedPanicPlatform` as its `PanicPlatform`
           composition edge (section 30). Maskable and forced stops are real hosted
@@ -1192,7 +1252,13 @@ enum TarwinArchHostedOperatorContract {
           translation, and hosted CPU access marks flow back through table loads for
           the production aging scan, so publication, protection, promotion, split,
           removal, access aging and cache evidence all come from the same production
-          table object.
+          table object. `HostedSharedVirtualAddressing` is the section 13.12
+          composition edge between tarwin-mm's fixed shared-addressing table and the
+          hosted IOMMU: process registration, two-sided atomic bind publication and
+          rollback, epoch-authenticated PRI conversion, invalid answers for requests
+          retired across unbind, whole-PASID invalidation before teardown, exact
+          range invalidation of unit and device caches for memory revocation, and
+          fixed-capacity indexed bind/unbind cost.
         - `TarwinArchHostedDevice`: `HostedPCIConfigurationAccess` as tarwin-device's
           `PciEnumerationAccess`, `HostedPCIEnumeration`, which runs tarwin-device's
           own ECAM walk, function probe and isolation-group input over the hosted PCI
@@ -1201,7 +1267,11 @@ enum TarwinArchHostedOperatorContract {
           MSI-X programming sequencers against the same hierarchy (sections 18.2 and
           19.6). `HostedPCIDeviceControl` combines one function's PCI power register,
           power-controlled slot and reset sequence in the single power-plus-reset
-          hardware handle the device kernel names. `HostedPlatformDeviceControl` runs
+          hardware handle the device kernel names. A slot-power transition is not
+          reported complete when the control-register store has only queued the slot
+          command: power-off completes when the actuated function is unreachable and
+          power-on after the cold-reset recovery the machine started when power truly
+          returned. `HostedPlatformDeviceControl` runs
           the same controllers against a hosted power domain for a platform device
           with no bus power substate of its own (section 19.6).
           `HostedDeviceFirmware` is tarwin-device's mediated-firmware hardware edge

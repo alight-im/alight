@@ -1088,11 +1088,11 @@ public func linkKernelImage(
       validNativeUnwindStructure(raw, architecture: architecture),
       verifiedNativeTrapEntryCount(raw, architecture: architecture) != nil,
       verifiedNativeExportCount(raw, architecture: architecture, role: metadata.role) != nil,
-      // A system executable is process-entry evidence, not just executable
-      // ELF content: its entry must already be the startup ABI's fixed-tag
+      // An app or system executable is process-entry evidence, not just
+      // executable ELF content: its entry must already be the startup ABI's fixed-tag
       // landing pad in the immutable bytes the producer emits.
-      metadata.role != .systemExecutable
-        || validNativeSystemExecutableEntry(raw, architecture: architecture)
+      !metadata.role.requiresProcessStartEntry
+        || validNativeProcessExecutableEntry(raw, architecture: architecture)
     else { return }
     var writeScratch = [LoaderWriteDestination](
       repeating: LoaderWriteDestination(start: 0, bytes: 0), count: writeCount)

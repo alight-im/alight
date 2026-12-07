@@ -26,16 +26,27 @@ private final class ModelUsbController: UsbDeviceController {
   var controlStatuses = 0
   var stalls = 0
   var address: UInt8 = 0
-  var endpointConfiguration: (bulkOut: UInt8, bulkIn: UInt8, notification: UInt8, packet: UInt16)?
+  var endpointConfiguration: (
+    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8,
+    bulkPacket: UInt16, notificationPacket: UInt16
+  )?
   var endpointsEnabled = false
+  var interruptInPackets: [[UInt8]] = []
+  var interruptReady = true
   var haltedEndpoints: Set<UInt8> = []
   var haltTransitions: [(UInt8, Bool)] = []
   var refuseHaltTransitions = false
+  var refuseEndpointConfiguration = false
   var outPackets: [[UInt8]] = []
   var inPackets: [[UInt8]] = []
   var inReady = true
   var controlOutDamage = false
   var writeThenBulkError = false
+  var lieOversizedPacket = false
+  var lieNegativePacket = false
+  var controlOutCountOverride: Int?
+  private(set) var lastBulkOutWritableCount = 0
+  private(set) var lastControlWritableCount = 0
 
   func pollBus() -> UsbDeviceBusEvent {
     events.isEmpty ? .none : events.removeFirst()
@@ -52,10 +63,11 @@ private final class ModelUsbController: UsbDeviceController {
 
   func receiveControlData(into bytes: UnsafeMutableRawBufferPointer) -> UsbControlReception {
     guard !controlOutPayloads.isEmpty else { return .nothing }
+    lastControlWritableCount = bytes.count
     let payload = controlOutPayloads.removeFirst()
     guard !controlOutDamage, payload.count <= bytes.count else { return .error }
     payload.withUnsafeBytes { bytes.copyMemory(from: $0) }
-    return .bytes(payload.count)
+    return .bytes(controlOutCountOverride ?? payload.count)
   }
 
   func controlStatus() -> Bool {
@@ -72,11 +84,21 @@ private final class ModelUsbController: UsbDeviceController {
   }
 
   func configureEndpoints(
-    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8, maxPacketBytes: UInt16
+    bulkOut: UInt8, bulkIn: UInt8, notification: UInt8,
+    bulkMaxPacketBytes: UInt16, notificationMaxPacketBytes: UInt16
   ) -> Bool {
-    endpointConfiguration = (bulkOut, bulkIn, notification, maxPacketBytes)
+    endpointConfiguration = (
+      bulkOut, bulkIn, notification, bulkMaxPacketBytes, notificationMaxPacketBytes)
     endpointsEnabled = true
     haltedEndpoints.removeAll()
+    return !refuseEndpointConfiguration
+  }
+
+  func interruptInReady() -> Bool { interruptReady }
+
+  func sendInterruptIn(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    guard interruptReady, endpointsEnabled else { return false }
+    interruptInPackets.append(Array(bytes))
     return true
   }
 
@@ -110,15 +132,18 @@ private final class ModelUsbController: UsbDeviceController {
 
   func receiveBulkOut(into bytes: UnsafeMutableRawBufferPointer) -> UsbBulkOutReception {
     guard endpointsEnabled else { return .nothing }
+    lastBulkOutWritableCount = bytes.count
     if writeThenBulkError {
       for index in 0..<bytes.count { bytes[index] = 0xa5 }
       return .error
     }
     guard !outPackets.isEmpty else { return .nothing }
     let packet = outPackets.removeFirst()
-    if packet.count > bytes.count { return .error }
-    packet.withUnsafeBytes { bytes.copyMemory(from: $0) }
-    return .packet(packet.count)
+    if !lieOversizedPacket, packet.count > bytes.count { return .error }
+    let copied = min(packet.count, bytes.count)
+    Array(packet.prefix(copied)).withUnsafeBytes { bytes.copyMemory(from: $0) }
+    if lieNegativePacket { return .packet(-1) }
+    return .packet(lieOversizedPacket ? packet.count : copied)
   }
 }
 
@@ -155,6 +180,10 @@ private func usbWorld(
 }
 
 private func configure(_ function: inout UsbCdcAcmFunction<ModelUsbController>, _ controller: ModelUsbController) {
+  if controller.address == 0 {
+    controller.setups.append(setup(0, 5, value: 37))
+    function.poll()
+  }
   controller.setups.append(setup(0, 9, value: 1))
   function.poll()
 }
@@ -243,7 +272,125 @@ private func receive<L: RecoveryLink>(_ link: inout L, _ count: Int) -> [UInt8]?
     #expect(controller.endpointConfiguration?.bulkOut == 1)
     #expect(controller.endpointConfiguration?.bulkIn == 0x81)
     #expect(controller.endpointConfiguration?.notification == 0x83)
-    #expect(controller.endpointConfiguration?.packet == 64)
+    #expect(controller.endpointConfiguration?.bulkPacket == 64)
+    #expect(controller.endpointConfiguration?.notificationPacket == usbCdcAcmNotificationPacketBytes)
+  }
+
+  @Test func configurationRequiresTheAddressedUsbStateAndAddressingStopsAtConfiguration() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+
+    controller.setups.append(setup(0, 9, value: 1))
+    function.poll()
+    #expect(controller.stalls == 1)
+    #expect(!function.configured)
+    #expect(!controller.endpointsEnabled)
+
+    controller.setups.append(setup(0, 5, value: 37))
+    function.poll()
+    #expect(controller.address == 37)
+    controller.setups.append(setup(0, 9, value: 1))
+    function.poll()
+    #expect(function.configured)
+
+    controller.setups.append(setup(0, 5, value: 42))
+    function.poll()
+    #expect(controller.stalls == 2)
+    #expect(controller.address == 37)
+  }
+
+  @Test func resetRestoresTheDefaultUsbStateEvenWhenNoAttachEventPrecedesIt() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+
+    controller.events.append(.reset)
+    function.poll()
+    controller.setups.append(setup(0, 9, value: 1))
+    function.poll()
+    #expect(controller.stalls == 1)
+    #expect(!function.configured)
+    #expect(!controller.endpointsEnabled)
+  }
+
+  @Test func disconnectionRetiresTheConfiguredEndpoints() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+    configure(&function, controller)
+    #expect(controller.endpointsEnabled)
+
+    controller.events.append(.disconnected)
+    function.poll()
+    #expect(!function.configured)
+    #expect(function.failed)
+    #expect(!controller.endpointsEnabled)
+  }
+
+  @Test func aRefusedEndpointConfigurationLeavesNoPartialEndpointsBehind() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+
+    controller.setups.append(setup(0, 5, value: 37))
+    function.poll()
+    controller.refuseEndpointConfiguration = true
+    controller.setups.append(setup(0, 9, value: 1))
+    function.poll()
+    #expect(controller.stalls == 1)
+    #expect(!function.configured)
+    #expect(!controller.endpointsEnabled)
+  }
+
+  @Test func configurationPublishesTheCurrentSerialStateOnceOnTheNotificationEndpoint() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+
+    configure(&function, controller)
+    #expect(function.serialState == 3)
+    let notification = try #require(controller.interruptInPackets.first)
+    #expect(notification == [0xa1, 0x20, 0, 0, 0, 0, 2, 0, 3, 0])
+    #expect(controller.interruptInPackets.count == 1)
+
+    function.poll()
+    function.poll()
+    #expect(controller.interruptInPackets.count == 1, "steady state is not a stream of duplicate notifications")
+  }
+
+  @Test func serialStateWaitsForTheInterruptEndpointRatherThanBeingDropped() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+
+    controller.interruptReady = false
+    configure(&function, controller)
+    #expect(function.serialState == 3)
+    #expect(controller.interruptInPackets.isEmpty)
+
+    controller.interruptReady = true
+    function.poll()
+    #expect(controller.interruptInPackets.count == 1)
+    let notification = try #require(controller.interruptInPackets.first)
+    #expect(notification == [0xa1, 0x20, 0, 0, 0, 0, 2, 0, 3, 0])
+  }
+
+  @Test func aZeroLengthControlReadHasNoDataStage() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+
+    controller.setups.append(setup(0x80, 6, value: 1 << 8, length: 0))
+    function.poll()
+    #expect(controller.controlResponses.isEmpty)
+    #expect(controller.controlStatuses == 1)
+    #expect(controller.stalls == 0)
+
+    // The next ordinary descriptor read remains unaffected.
+    controller.setups.append(setup(0x80, 6, value: 1 << 8, length: 18))
+    function.poll()
+    #expect(controller.controlResponses.last?.count == 18)
   }
 
   @Test func highSpeedAdvertisingAndOtherSpeedDescriptorUseTheirOwnPacketSizes() throws {
@@ -474,15 +621,70 @@ private func receive<L: RecoveryLink>(_ link: inout L, _ count: Int) -> [UInt8]?
   }
 
   @Test func anOversizedPacketIsWireDamageRatherThanTruncatedStreamBytes() throws {
+    // The model lies like a broken controller: it has only the legal
+    // 64-byte window, yet reports a 65-byte packet. The function, not only a
+    // conveniently small scratch buffer, must refuse the impossible count:
+    // truncating it would invent byte order the host never sent. Spare pinned
+    // memory after the packet window stays unused and is not part of the
+    // transport's erasure cost.
+    let controller = ModelUsbController()
+    let identity = try #require(UsbCdcAcmIdentity(
+      vendorID: 0x1209, productID: 0x5452, deviceRelease: 0x0100,
+      speed: .fullSpeed))
+    let control = PinnedMemory(bytes: usbCdcAcmControlMemoryBytes)
+    let packetMemory = PinnedMemory(bytes: 128)
+    var function = try #require(UsbCdcAcmFunction(
+      controller: controller, identity: identity, control: control.buffer,
+      receivePacket: packetMemory.buffer))
+    configure(&function, controller)
+    var link = UsbCdcRecoveryLink(function: function, wait: LimitedWait())
+
+    packetMemory.buffer[Int(UsbDeviceSpeed.fullSpeed.maximumBulkPacketBytes)] = 0x5a
+    controller.lieOversizedPacket = true
+    controller.outPackets = [Array(repeating: 0, count: 65)]
+    #expect(receive(&link, 1) == nil)
+    #expect(link.function.failed)
+    #expect(controller.lastBulkOutWritableCount == Int(UsbDeviceSpeed.fullSpeed.maximumBulkPacketBytes))
+    #expect(packetMemory.buffer[Int(UsbDeviceSpeed.fullSpeed.maximumBulkPacketBytes)] == 0x5a)
+  }
+
+  @Test func aNegativePacketCountIsControllerDamageRatherThanAStreamStall() throws {
     let world = try #require(usbWorld())
     let controller = world.0
     var function = world.3
     configure(&function, controller)
-    var link = UsbCdcRecoveryLink(function: function, wait: LimitedWait())
 
-    controller.outPackets = [Array(repeating: 0, count: 65)]
-    #expect(receive(&link, 1) == nil)
-    #expect(link.function.failed)
+    controller.lieNegativePacket = true
+    controller.outPackets = [[0x42]]
+    #expect(function.takeBulkByte() == nil)
+    #expect(function.failed)
+  }
+
+  @Test func anImpossibleControlDataCountStallsWithoutTouchingASliceOutsideTheStage() throws {
+    let world = try #require(usbWorld())
+    let controller = world.0
+    var function = world.3
+    configure(&function, controller)
+    let stalls = controller.stalls
+
+    controller.setups.append(setup(0x21, 0x20, length: 7))
+    function.poll()
+    world.1.buffer[7] = 0x5a
+    controller.controlOutPayloads = [[0, 0, 0, 0, 8, 0, 0]]
+    controller.controlOutCountOverride = -1
+    function.poll()
+    #expect(controller.stalls == stalls + 1)
+    #expect(controller.lastControlWritableCount == 7)
+    #expect(world.1.buffer[7] == 0x5a)
+    #expect(!function.failed)
+
+    controller.controlOutPayloads = [[0, 0, 0, 0, 8, 0, 0]]
+    controller.controlOutCountOverride = 8
+    controller.setups.append(setup(0x21, 0x20, length: 7))
+    function.poll()
+    function.poll()
+    #expect(controller.stalls == stalls + 2)
+    #expect(!function.failed)
   }
 
   @Test func bulkWireDamageErasesEvenPartiallyWrittenPacketMemory() throws {
@@ -551,6 +753,10 @@ private func receive<L: RecoveryLink>(_ link: inout L, _ count: Int) -> [UInt8]?
     controller.setups.append(setup(0x02, 3, value: 1, index: 1))
     controller.setups.append(setup(0x01, 1, index: 0))
     controller.setups.append(setup(0x02, 1, index: 0x0101))
+    // Control polling is bounded to one host-controlled setup request per
+    // poll; three queued refusals therefore take exactly three polls.
+    function.poll()
+    function.poll()
     function.poll()
     #expect(controller.stalls == stalls + 3)
     #expect(controller.endpointHalted(1))

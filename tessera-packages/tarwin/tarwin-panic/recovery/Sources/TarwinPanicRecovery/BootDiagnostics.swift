@@ -153,8 +153,12 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     var windowStart = UInt64.max
     let capacity = recordCapacity
+    // Validate against a local copy of the memory access: the byte closures
+    // may not capture the mutating source's `self`, and the value is copied
+    // back when validation ends.
+    var memory = self.memory
     // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
-    let size = withUnsafeMutableBytes(of: &window) { raw in
+    let size: UInt64 = withUnsafeMutableBytes(of: &window) { raw in
       let recordByte: (UInt64) -> UInt8 = { offset in
         guard readable, offset < capacity else { return 0 }
         let start = offset & ~127
@@ -183,6 +187,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
       else { return 0 }
       return validation.length
     }
+    self.memory = memory
     let bytes = readable ? size : 0
     recordBytes = bytes
     return bytes
@@ -204,15 +209,19 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
       UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
     ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     var windowStart = UInt64.max
+    // Validate against a local copy of the dump access, as in
+    // `validatedRecordBytes`: the byte closure may not capture the mutating
+    // source's `self`.
+    var dump = kernelDump
     // Invariant: byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
-    let size = withUnsafeMutableBytes(of: &window) { raw in
+    let size: UInt64 = withUnsafeMutableBytes(of: &window) { raw in
       let dumpByte: (UInt64) -> UInt8? = { offset in
         guard readable, offset < capacity else { return nil }
         let start = offset & ~127
         if start != windowStart {
           let count = Int(min(128, capacity - start))
           guard
-            unsafe kernelDump.read(
+            unsafe dump.read(
               at: start,
               into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
           else {
@@ -225,6 +234,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
       }
       return validateKernelDumpEvidence(capacity: capacity, byte: dumpByte)?.bytes ?? 0
     }
+    kernelDump = dump
     let bytes = readable ? size : 0
     dumpBytes = bytes
     return bytes
