@@ -1076,6 +1076,341 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     )
   }
 
+  func testParseArgumentsCarriesExtractedBundlePath() {
+    let repository = NSTemporaryDirectory()
+    let parsed = SystemsSpecAuditVerifier().parseArguments([
+      "verify-systems-spec-audit",
+      "--repo", repository,
+      "--extracted-bundle", "documentation-bundle.json",
+    ])
+
+    XCTAssertEqual(
+      [parsed.repository, parsed.error, parsed.extractedBundle],
+      [URL(fileURLWithPath: repository).standardizedFileURL.path, nil, "documentation-bundle.json"]
+    )
+  }
+
+  func testExtractedBundleCheckAcceptsCompactWirePayload() throws {
+    let fixture = try writeExtractedBundleFixture()
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = SystemsSpecAuditVerifier()
+
+    let nodeCount = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans,
+      expectedFlatPages: SystemsSpecAuditVerifier.sectionFiles.count,
+      expectedFlatNodes: fixture.flatNodeCount
+    )
+
+    XCTAssertEqual(nodeCount, fixture.payloadNodeCount)
+    XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testExtractedBundleCheckAcceptsWireReconstructedFromSystemsSwiftPages() throws {
+    let repository = try XCTUnwrap(repositoryRoot())
+    let markdownPath = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/docs/spec-audit.md")
+    let markdownLines = try String(contentsOfFile: markdownPath, encoding: .utf8).components(separatedBy: "\n")
+    let shardDirectory = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/documentation/spec-audit/systems")
+    let extractionVerifier = SystemsSpecAuditVerifier()
+    let spans = extractionVerifier.sectionSpans(markdownLines)
+    var units: [[String: Any]] = []
+    var payloadNodeCount = 0
+
+    for number in SystemsSpecAuditVerifier.sectionFiles.keys.sorted() {
+      let span = try XCTUnwrap(spans[number])
+      let fileName = try XCTUnwrap(SystemsSpecAuditVerifier.sectionFiles[number])
+      let heading = markdownLines[span.start - 1]
+      let headingParts = try XCTUnwrap(extractionVerifier.sectionHeadingParts(heading))
+      let path = extractionVerifier.canonicalDocPath(sectionNumber: number, titlePart: headingParts.titlePart)
+      let sourcePath = (shardDirectory as NSString).appendingPathComponent(fileName)
+      let source = try String(contentsOfFile: sourcePath, encoding: .utf8)
+      let payloadNodes = extractionVerifier.extractSwiftBlocks(source)
+      payloadNodeCount += payloadNodes.count
+      let wireNodes = payloadNodes.enumerated().map { offset, node in
+        compactExtractedWireNode(payload: node, fallbackIndex: offset + 1)
+      }
+      units.append([
+        "kind": "page",
+        "path": path.split(separator: "/").map(String.init),
+        "nodes": [compactExtractedScaffoldNode(text: "leading scaffold")]
+          + wireNodes
+          + [compactExtractedScaffoldNode(text: "trailing scaffold")],
+      ])
+    }
+
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let bundlePath = (temporaryRoot as NSString).appendingPathComponent("documentation-bundle.json")
+    let data = try JSONSerialization.data(withJSONObject: ["units": units, "diagnostics": []])
+    try data.write(to: URL(fileURLWithPath: bundlePath), options: .atomic)
+
+    var verifier = SystemsSpecAuditVerifier()
+    let nodeCount = verifier.checkExtractedBundle(
+      bundlePath: bundlePath,
+      markdownLines: markdownLines,
+      spans: spans,
+      expectedFlatPages: SystemsSpecAuditVerifier.sectionFiles.count
+    )
+
+    XCTAssertEqual(nodeCount, payloadNodeCount)
+    XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+  }
+
+  func testExtractedBundleCheckRejectsFlatNodeCensusMismatch() throws {
+    let fixture = try writeExtractedBundleFixture()
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = SystemsSpecAuditVerifier()
+
+    _ = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans,
+      expectedFlatPages: SystemsSpecAuditVerifier.sectionFiles.count,
+      expectedFlatNodes: fixture.flatNodeCount + 1
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "extracted-bundle" },
+      failureText(verifier)
+    )
+  }
+
+  func testExtractedBundleCheckRejectsExtractionDiagnostics() throws {
+    let fixture = try writeExtractedBundleFixture(includeExtractionDiagnostic: true)
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = SystemsSpecAuditVerifier()
+
+    _ = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "extracted-bundle" },
+      failureText(verifier)
+    )
+  }
+
+  func testExtractedBundleCheckRejectsOneChangedExtractedCharacter() throws {
+    let fixture = try writeExtractedBundleFixture(corruptFirstPayload: true)
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = SystemsSpecAuditVerifier()
+
+    _ = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "extracted-bundle" },
+      failureText(verifier)
+    )
+  }
+
+  func testExtractedBundleCheckRejectsMissingTypedListLevel() throws {
+    let fixture = try writeExtractedBundleFixture(dropFirstListLevel: true)
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = SystemsSpecAuditVerifier()
+
+    _ = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "extracted-bundle" },
+      failureText(verifier)
+    )
+  }
+
+  func testExtractedBundleCheckRejectsMalformedCompactWireShape() throws {
+    let fixture = try writeExtractedBundleFixture(malformFirstPayloadNode: true)
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+    var verifier = SystemsSpecAuditVerifier()
+
+    _ = verifier.checkExtractedBundle(
+      bundlePath: fixture.bundlePath,
+      markdownLines: fixture.markdownLines,
+      spans: fixture.spans
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "extracted-bundle" && $0.message.contains("malformed compact wire node") },
+      failureText(verifier)
+    )
+  }
+
+  func testExtractedBundleCheckScansSystemsScalePayload() throws {
+    let repository = try XCTUnwrap(repositoryRoot())
+    let markdownPath = (repository as NSString).appendingPathComponent("tessera-packages/tarwin/docs/spec-audit.md")
+    let markdownLines = try String(contentsOfFile: markdownPath, encoding: .utf8).components(separatedBy: "\n")
+    let fixture = try writeExtractedBundleFixture(markdownLines: markdownLines)
+    defer { try? FileManager.default.removeItem(atPath: (fixture.bundlePath as NSString).deletingLastPathComponent) }
+
+    measure {
+      var verifier = SystemsSpecAuditVerifier()
+      let nodeCount = verifier.checkExtractedBundle(
+        bundlePath: fixture.bundlePath,
+        markdownLines: fixture.markdownLines,
+        spans: fixture.spans,
+        expectedFlatPages: SystemsSpecAuditVerifier.sectionFiles.count,
+        expectedFlatNodes: fixture.flatNodeCount
+      )
+      XCTAssertEqual(nodeCount, fixture.payloadNodeCount)
+      XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+    }
+  }
+
+  private func repositoryRoot() -> String? {
+    var url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let marker = "tessera-packages/tarwin/docs/spec-audit.md"
+    while true {
+      if FileManager.default.fileExists(atPath: url.appendingPathComponent(marker).path) {
+        return url.path
+      }
+      let parent = url.deletingLastPathComponent()
+      guard parent.path != url.path else { return nil }
+      url = parent
+    }
+  }
+
+  private func minimalMarkdown() -> String {
+    (19...35).map { number in
+      "### §\(number) Systems section \(number) — Partial\n- requirement \(number)\n"
+    }.joined(separator: "\n")
+  }
+
+  private func writeExtractedBundleFixture(
+    markdownLines suppliedMarkdownLines: [String]? = nil,
+    corruptFirstPayload: Bool = false,
+    dropFirstListLevel: Bool = false,
+    includeExtractionDiagnostic: Bool = false,
+    malformFirstPayloadNode: Bool = false
+  ) throws -> (
+    bundlePath: String,
+    markdownLines: [String],
+    spans: [Int: (start: Int, end: Int)],
+    payloadNodeCount: Int,
+    flatNodeCount: Int
+  ) {
+    let markdownLines = suppliedMarkdownLines ?? minimalMarkdown().components(separatedBy: "\n")
+    var transformer = SystemsSpecAuditVerifier()
+    let spans = transformer.sectionSpans(markdownLines)
+    var units: [[String: Any]] = []
+    var payloadNodeCount = 0
+    var flatNodeCount = 0
+
+    for number in SystemsSpecAuditVerifier.sectionFiles.keys.sorted() {
+      guard let span = spans[number] else { continue }
+      let heading = markdownLines[span.start - 1]
+      guard let headingParts = transformer.sectionHeadingParts(heading) else {
+        continue
+      }
+      let path = transformer.canonicalDocPath(sectionNumber: number, titlePart: headingParts.titlePart)
+      let body = Array(markdownLines[span.start..<span.end])
+      let payloadNodes = transformer.transformBody(body, firstSourceLine: span.start + 1)
+      payloadNodeCount += payloadNodes.count
+      let wireNodes = payloadNodes.enumerated().map { offset, node in
+        compactExtractedWireNode(
+          node: node,
+          index: offset + 1,
+          corruptText: corruptFirstPayload && number == 19 && offset == 0,
+          dropListLevel: dropFirstListLevel && number == 19 && offset == 0
+        )
+      }
+      let unitWireNodes = [compactExtractedScaffoldNode(text: "leading scaffold")]
+        + wireNodes
+        + [compactExtractedScaffoldNode(text: "trailing scaffold")]
+      flatNodeCount += unitWireNodes.count
+      units.append([
+        "kind": "page",
+        "path": path.split(separator: "/").map(String.init),
+        "nodes": unitWireNodes,
+      ])
+    }
+
+    if malformFirstPayloadNode,
+       var firstUnit = units.first,
+       var wireNodes = firstUnit["nodes"] as? [Any],
+       wireNodes.count > 1,
+       var firstPayload = wireNodes[1] as? [Any] {
+      firstPayload.append("extraneous compact-wire field")
+      wireNodes[1] = firstPayload
+      firstUnit["nodes"] = wireNodes
+      units[0] = firstUnit
+    }
+
+    let temporaryRoot = try makeTemporaryDirectory()
+    let bundlePath = (temporaryRoot as NSString).appendingPathComponent("documentation-bundle.json")
+    let diagnostics: [[String: String]] = includeExtractionDiagnostic
+      ? [["severity": "warning", "message": "fixture diagnostic"]]
+      : []
+    let data = try JSONSerialization.data(withJSONObject: ["units": units, "diagnostics": diagnostics])
+    try data.write(to: URL(fileURLWithPath: bundlePath), options: .atomic)
+    return (bundlePath, markdownLines, spans, payloadNodeCount, flatNodeCount)
+  }
+
+  private func compactExtractedScaffoldNode(text: String) -> [Any] {
+    [[0, text], "fixture-scaffold"]
+  }
+
+  private func compactExtractedWireNode(
+    payload: SystemsSpecAuditVerifier.PayloadNode,
+    fallbackIndex: Int
+  ) -> [Any] {
+    var attributes = ["format": "markdown"]
+    if let nodeIndex = payload.nodeIndex {
+      attributes["audit-node-index"] = "\(nodeIndex)"
+    }
+    if let sourceStart = payload.sourceStart, let sourceEnd = payload.sourceEnd {
+      attributes["audit-node-source-lines"] = "\(sourceStart)-\(sourceEnd)"
+    }
+    var metadata: [String: Any] = [:]
+    if let typedListLevel = payload.typedListLevel {
+      metadata["n"] = typedListLevel
+    }
+    if let level = payload.level {
+      attributes["audit-list-level"] = "\(level)"
+    }
+    if let continuationLevel = payload.continuationLevel {
+      attributes["audit-continuation-level"] = "\(continuationLevel)"
+    }
+    metadata["x"] = attributes
+    return [[0, payload.lines.joined(separator: "\n")], "fixture-swift-node-\(fallbackIndex)", metadata]
+  }
+
+  private func compactExtractedWireNode(
+    node: SystemsSpecAuditVerifier.MarkdownNode,
+    index: Int,
+    corruptText: Bool,
+    dropListLevel: Bool
+  ) -> [Any] {
+    var text = node.lines.joined(separator: "\n")
+    if corruptText {
+      text.append("x")
+    }
+    var attributes = [
+      "format": "markdown",
+      "audit-node-index": "\(index)",
+      "audit-node-source-lines": "\(node.sourceStart)-\(node.sourceEnd)",
+    ]
+    var metadata: [String: Any] = [:]
+    if let level = node.level {
+      if !dropListLevel {
+        metadata["n"] = level + 1
+      }
+      attributes["audit-list-level"] = "\(level)"
+    } else if let continuationLevel = node.continuationLevel {
+      attributes["audit-continuation-level"] = "\(continuationLevel)"
+    }
+    metadata["x"] = attributes
+    return [[0, text], "fixture-node-\(index)", metadata]
+  }
+
   private func syntheticMarkdownLines(firstRequirement: String = "First requirement") -> [String] {
     [
       "### §35 Diagnostics — Partial",

@@ -5,7 +5,8 @@ import Foundation
 /// This is the reference implementation of the ledger check, node-boundary
 /// check, list-structure scan, node-provenance scan, provenance and
 /// source-digest scan, shard-index scan, list-level metadata census,
-/// node-provenance census, typed-list census and flat-node census documented
+/// node-provenance census, typed-list census, flat-node census and
+/// extracted-wire fidelity scan documented
 /// in `SystemsSpecAuditConversionVerification.swift`. It preserves
 /// the exact transformation contract of the original conversion checker while
 /// following the repository rule that tools are Swift packages.
@@ -74,6 +75,13 @@ public struct SystemsSpecAuditVerifier {
     var continuationAttributeCount = 0
     var nodeIndexAttributeCount = 0
     var nodeSourceLinesAttributeCount = 0
+  }
+
+  struct ExtractedPayloadNode {
+    var text: String?
+    var typedListLevel: Int?
+    var attributes: [String: String]
+    var wireError: String?
   }
 
   struct SectionCheckResult {
@@ -1334,6 +1342,229 @@ public struct SystemsSpecAuditVerifier {
     return items
   }
 
+  /// Check a strict `dockit` documentation bundle end to end. The source
+  /// scans above prove what the page files carry; this scan proves that the
+  /// extraction wire form preserves the same payload text, provenance and
+  /// list structure rather than merely producing the expected node count.
+  /// The bundle is read as JSON only because that is `dockit`'s existing
+  /// artifact wire contract; this verifier does not introduce a new JSON
+  /// format.
+  @discardableResult
+  mutating func checkExtractedBundle(
+    bundlePath: String,
+    markdownLines: [String],
+    spans: [Int: (start: Int, end: Int)],
+    expectedFlatPages: Int? = nil,
+    expectedFlatNodes: Int? = nil
+  ) -> Int {
+    let data: Data
+    do {
+      data = try Data(contentsOf: URL(fileURLWithPath: bundlePath))
+    } catch {
+      fail("extracted-bundle", "could not read \(bundlePath): \(error.localizedDescription)")
+      return 0
+    }
+
+    let object: Any
+    do {
+      object = try JSONSerialization.jsonObject(with: data)
+    } catch {
+      fail("extracted-bundle", "could not parse \(bundlePath) as the dockit JSON artifact: \(error.localizedDescription)")
+      return 0
+    }
+    guard let bundle = object as? [String: Any], let units = bundle["units"] as? [Any] else {
+      fail("extracted-bundle", "\(bundlePath) lacks a documentation-units array")
+      return 0
+    }
+    guard let diagnostics = bundle["diagnostics"] as? [Any] else {
+      fail("extracted-bundle", "\(bundlePath) lacks a diagnostics array")
+      return 0
+    }
+    if !diagnostics.isEmpty {
+      fail("extracted-bundle", "\(bundlePath) carries \(diagnostics.count) extraction diagnostic(s)")
+    }
+
+    var extractedPageCount = 0
+    var extractedFlatNodeCount = 0
+    for case let unit as [String: Any] in units {
+      guard unit["kind"] as? String == "page",
+            let path = jsonStrings(unit["path"]),
+            Array(path.prefix(3)) == ["tarwin", "spec-audit", "systems"] else { continue }
+      extractedPageCount += 1
+      if let nodes = unit["nodes"] as? [Any] {
+        extractedFlatNodeCount += nodes.count
+      } else {
+        fail("extracted-bundle", "extracted page \(path.joined(separator: "/")) lacks a nodes array")
+      }
+    }
+    if let expectedFlatPages, extractedPageCount != expectedFlatPages {
+      fail("extracted-bundle", "extracted systems page count \(extractedPageCount) != structural census \(expectedFlatPages)")
+    }
+    if let expectedFlatNodes, extractedFlatNodeCount != expectedFlatNodes {
+      fail("extracted-bundle", "extracted systems flat-node count \(extractedFlatNodeCount) != structural census \(expectedFlatNodes)")
+    }
+
+    var totalNodes = 0
+    for number in Self.sectionFiles.keys.sorted() {
+      guard let span = spans[number] else { continue }
+      let (start, end) = span
+      let heading = markdownLines[start - 1]
+      guard let headingParts = sectionHeadingParts(heading) else {
+        fail("extracted-bundle", "§\(number): unparseable markdown heading \(debug(heading))")
+        continue
+      }
+      let wantedPath = canonicalDocPath(sectionNumber: number, titlePart: headingParts.titlePart)
+      let wantedComponents = wantedPath.split(separator: "/").map(String.init)
+      let matchingUnits = units.compactMap { $0 as? [String: Any] }.filter { unit in
+        jsonStrings(unit["path"]) == wantedComponents
+      }
+      guard matchingUnits.count == 1, let unit = matchingUnits.first else {
+        fail("extracted-bundle", "§\(number): extracted page \(wantedPath) count \(matchingUnits.count) != 1")
+        continue
+      }
+      guard let rawNodes = unit["nodes"] as? [Any] else {
+        fail("extracted-bundle", "§\(number): extracted page \(wantedPath) lacks a nodes array")
+        continue
+      }
+
+      let body = Array(markdownLines[start..<end])
+      let expectedNodes = transformBody(body, firstSourceLine: start + 1)
+      let extractedNodes = rawNodes.compactMap(extractedPayloadNode)
+      totalNodes += expectedNodes.count
+      if extractedNodes.count != expectedNodes.count {
+        fail(
+          "extracted-bundle",
+          "§\(number): extracted payload node count \(extractedNodes.count) != markdown payload node count \(expectedNodes.count)"
+        )
+      }
+
+      for index in 0..<min(extractedNodes.count, expectedNodes.count) {
+        let expected = expectedNodes[index]
+        let extracted = extractedNodes[index]
+        let label = "§\(number) extracted node \(index + 1)"
+        if let wireError = extracted.wireError {
+          fail("extracted-bundle", "\(label): malformed compact wire node: \(wireError)")
+          continue
+        }
+        let wantedText = expected.lines.joined(separator: "\n")
+        if extracted.text != wantedText {
+          fail("extracted-bundle", "\(label): payload text differs after strict extraction")
+        }
+        if extracted.attributes["format"] != "markdown" {
+          fail("extracted-bundle", "\(label): markdown format metadata missing")
+        }
+        if extracted.attributes["audit-node-index"] != "\(index + 1)" {
+          fail("extracted-bundle", "\(label): audit-node-index metadata mismatch")
+        }
+        let wantedSpan = "\(expected.sourceStart)-\(expected.sourceEnd)"
+        if extracted.attributes["audit-node-source-lines"] != wantedSpan {
+          fail(
+            "extracted-bundle",
+            "\(label): audit-node-source-lines \(extracted.attributes["audit-node-source-lines"] ?? "nil") != \(wantedSpan)"
+          )
+        }
+
+        if let level = expected.level {
+          if extracted.typedListLevel != level + 1 {
+            fail("extracted-bundle", "\(label): typed list level \(optionalDescription(extracted.typedListLevel)) != \(level + 1)")
+          }
+          if extracted.attributes["audit-list-level"] != "\(level)" {
+            fail("extracted-bundle", "\(label): audit-list-level metadata mismatch")
+          }
+          if extracted.attributes["audit-continuation-level"] != nil {
+            fail("extracted-bundle", "\(label): bullet unexpectedly carries continuation metadata")
+          }
+        } else if let continuationLevel = expected.continuationLevel {
+          if extracted.typedListLevel != nil {
+            fail("extracted-bundle", "\(label): continuation unexpectedly carries typed list level")
+          }
+          if extracted.attributes["audit-list-level"] != nil {
+            fail("extracted-bundle", "\(label): continuation unexpectedly carries list metadata")
+          }
+          if extracted.attributes["audit-continuation-level"] != "\(continuationLevel)" {
+            fail("extracted-bundle", "\(label): audit-continuation-level metadata mismatch")
+          }
+        } else if extracted.typedListLevel != nil
+          || extracted.attributes["audit-list-level"] != nil
+          || extracted.attributes["audit-continuation-level"] != nil {
+          fail("extracted-bundle", "\(label): structureless payload unexpectedly carries list structure")
+        }
+      }
+    }
+    return totalNodes
+  }
+
+  /// Extract the compact wire form of one payload node. Scaffolding nodes do
+  /// not carry audit provenance and are ignored; a node whose provenance is
+  /// present but whose compact shape or text payload is malformed is retained
+  /// so the comparison reports the corruption instead of silently dropping it.
+  func extractedPayloadNode(from node: Any) -> ExtractedPayloadNode? {
+    guard let parts = node as? [Any] else { return nil }
+    var wireErrors: [String] = []
+    if parts.count != 2 && parts.count != 3 {
+      wireErrors.append("node arity \(parts.count) is not 2 or 3")
+    }
+    if parts.count >= 2 {
+      let validIdentifier = (parts[1] as? String).map { !$0.isEmpty } ?? false
+      if !validIdentifier {
+        wireErrors.append("node identity is missing or not a string")
+      }
+    }
+
+    var typedListLevel: Int?
+    var attributes: [String: String] = [:]
+    if parts.count >= 3 {
+      if let metadata = parts[2] as? [String: Any] {
+        typedListLevel = jsonInteger(metadata["n"])
+        if let rawAttributes = metadata["x"] as? [String: Any] {
+          for (name, value) in rawAttributes {
+            if let string = value as? String {
+              attributes[name] = string
+            }
+          }
+        }
+      } else {
+        wireErrors.append("node metadata is not an object")
+      }
+    }
+    guard attributes["audit-node-index"] != nil else { return nil }
+
+    var text: String?
+    var malformedText = true
+    if let content = parts.first as? [Any],
+       content.count == 2,
+       jsonInteger(content.first) == 0,
+       let payload = content[1] as? String {
+      text = payload
+      malformedText = false
+    }
+    if malformedText {
+      wireErrors.append("text content is not the two-element compact text payload")
+    }
+    return ExtractedPayloadNode(
+      text: text,
+      typedListLevel: typedListLevel,
+      attributes: attributes,
+      wireError: wireErrors.isEmpty ? nil : wireErrors.joined(separator: "; ")
+    )
+  }
+
+  func jsonStrings(_ value: Any?) -> [String]? {
+    guard let values = value as? [Any] else { return nil }
+    var result: [String] = []
+    for item in values {
+      guard let string = item as? String else { return nil }
+      result.append(string)
+    }
+    return result
+  }
+
+  func jsonInteger(_ value: Any?) -> Int? {
+    if let integer = value as? Int { return integer }
+    if let number = value as? NSNumber { return number.intValue }
+    return nil
+  }
+
   func isASCIILetter(_ byte: UInt8) -> Bool {
     (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
       || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
@@ -1437,6 +1668,16 @@ public struct SystemsSpecAuditVerifier {
       )
 
       let flatCensus = checkFlatNodeCensus(shardDirectory: shardDirectory)
+      var extractedPayloadCount: Int?
+      if let extractedBundle = parsed.extractedBundle {
+        extractedPayloadCount = checkExtractedBundle(
+          bundlePath: extractedBundle,
+          markdownLines: markdownLines,
+          spans: spans,
+          expectedFlatPages: flatCensus.pages,
+          expectedFlatNodes: flatCensus.nodes
+        )
+      }
 
       if !failures.isEmpty {
         for failure in failures {
@@ -1451,6 +1692,7 @@ public struct SystemsSpecAuditVerifier {
           + "typed list census \(typedCensus[1] ?? 0)/\(typedCensus[2] ?? 0)/\(typedCensus[3] ?? 0), "
           + "\(continuationCount) continuation blocks, node provenance and source digests verified, "
           + "flat-node census \(flatCensus.pages) pages/\(flatCensus.nodes) nodes"
+          + (extractedPayloadCount.map { ", extracted-bundle payload \($0) nodes verified" } ?? "")
       )
       return 0
     } catch {
@@ -1695,17 +1937,18 @@ public struct SystemsSpecAuditVerifier {
     return (flatPages, flatNodes)
   }
 
-  func parseArguments(_ arguments: [String]) -> (repository: String?, error: String?) {
+  func parseArguments(_ arguments: [String]) -> (repository: String?, error: String?, extractedBundle: String?) {
     var repositoryOverride: String?
+    var extractedBundle: String?
     var index = 1
     while index < arguments.count {
       let argument = arguments[index]
       if argument == "--help" || argument == "-h" {
-        return (nil, nil)
+        return (nil, nil, nil)
       }
       if argument == "--repo" {
         guard index + 1 < arguments.count else {
-          return (nil, "--repo requires a path")
+          return (nil, "--repo requires a path", nil)
         }
         repositoryOverride = arguments[index + 1]
         index += 2
@@ -1716,17 +1959,30 @@ public struct SystemsSpecAuditVerifier {
         index += 1
         continue
       }
-      return (nil, "unknown argument \(argument)")
+      if argument == "--extracted-bundle" {
+        guard index + 1 < arguments.count else {
+          return (nil, "--extracted-bundle requires a path", nil)
+        }
+        extractedBundle = arguments[index + 1]
+        index += 2
+        continue
+      }
+      if argument.hasPrefix("--extracted-bundle=") {
+        extractedBundle = String(argument.dropFirst("--extracted-bundle=".count))
+        index += 1
+        continue
+      }
+      return (nil, "unknown argument \(argument)", nil)
     }
 
     if let repositoryOverride {
       let expanded = (repositoryOverride as NSString).expandingTildeInPath
-      return (URL(fileURLWithPath: expanded).standardizedFileURL.path, nil)
+      return (URL(fileURLWithPath: expanded).standardizedFileURL.path, nil, extractedBundle)
     }
 
     let fileManager = FileManager.default
     if let inferred = inferRepositoryRoot(from: fileManager.currentDirectoryPath) {
-      return (inferred, nil)
+      return (inferred, nil, extractedBundle)
     }
 
     let executable = arguments.first ?? ""
@@ -1738,10 +1994,10 @@ public struct SystemsSpecAuditVerifier {
         executableURL = URL(fileURLWithPath: fileManager.currentDirectoryPath).appendingPathComponent(executable)
       }
       if let inferred = inferRepositoryRoot(from: executableURL.resolvingSymlinksInPath().deletingLastPathComponent().path) {
-        return (inferred, nil)
+        return (inferred, nil, extractedBundle)
       }
     }
-    return (nil, "could not infer repository root; pass --repo")
+    return (nil, "could not infer repository root; pass --repo", nil)
   }
 
   /// Infer the repository root by walking upward to the rolling audit ledger.
@@ -1761,7 +2017,7 @@ public struct SystemsSpecAuditVerifier {
   }
 
   func printUsage() {
-    print("usage: verify-systems-spec-audit [--repo <repository-root>]")
+    print("usage: verify-systems-spec-audit [--repo <repository-root>] [--extracted-bundle <documentation-bundle.json>]")
     print("Verifies the §19–§35 systems specification-audit DocKit conversion.")
   }
 
