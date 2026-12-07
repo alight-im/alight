@@ -7,8 +7,9 @@
 # and the scheduler's propagation graph, TarwinTimeKernel, the kernel's clocks
 # under the time calls, TarwinStreamKernel, the kernel-mediated stream rings,
 # TarwinLaunchKernel, the kernel half of Process.launch, TarwinWorkIntervalKernel,
-# the kernel's work-interval objects, and TarwinDiagnosticsKernel, the kernel
-# log and trace rings), compiled as the kernel compiles them (Embedded
+# the kernel's work-interval objects, TarwinDiagnosticsKernel, the kernel
+# log and trace rings, and TarwinFaultJoin, the architecture-to-memory and
+# control-fault exception join), compiled as the kernel compiles them (Embedded
 # Swift for each of the three ISAs), to the kernel profile: TARWIN-K0001
 # context discipline, TARWIN-K0003 unsafe invariants, the floating-point
 # rule and the recursion bound (decisions EX-131, EX-214, EX-220 and EX-222). Each
@@ -146,6 +147,27 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   held "$target" TarwinLaunchKernel "$root/launch/Sources/TarwinLaunchKernel"
   held "$target" TarwinWorkIntervalKernel "$root/work-intervals/Sources/TarwinWorkIntervalKernel"
   held "$target" TarwinDiagnosticsKernel "$root/diagnostics/Sources/TarwinDiagnosticsKernel"
+  # The fault join names all three architecture ports' evidence in one
+  # module, so every target compiles the two ports it is not beside the one
+  # it is; their architecture-specific primitives activate only on their own
+  # architecture. TarwinMM and TarwinMMVirt are interfaces here; tarwin-mm's
+  # own script holds TarwinMM to the profile.
+  case $target in
+    aarch64-*) otherarchs="x64 rv64" ;;
+    x86_64-*) otherarchs="aarch64 rv64" ;;
+    *) otherarchs="aarch64 x64" ;;
+  esac
+  for otherarch in $otherarchs; do
+    case $otherarch in
+      aarch64) othermodule=TarwinArchAarch64 ;;
+      x64) othermodule=TarwinArchX64 ;;
+      *) othermodule=TarwinArchRv64 ;;
+    esac
+    imported "$target" "$othermodule" "$tarwin/tarwin-arch-$otherarch/Sources/$othermodule"
+  done
+  imported "$target" TarwinMM "$tarwin/tarwin-mm/Sources/TarwinMM"
+  imported "$target" TarwinMMVirt "$tarwin/tarwin-mm/virt/Sources/TarwinMMVirt"
+  held "$target" TarwinFaultJoin "$root/faults/Sources/TarwinFaultJoin"
   # The first user entry frame is architecture-specific kernel composition
   # code; each target compiles its own constructor (decision EX-220).
   case $target in
