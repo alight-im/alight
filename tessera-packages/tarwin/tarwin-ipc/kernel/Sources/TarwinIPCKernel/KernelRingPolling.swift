@@ -566,13 +566,13 @@ public struct KernelRingChannelPoller<C: RingPollChannels>: RingPollMachine {
     }
     guard let header = unsafe self.process, unsafe header.pointee.koid == process,
       let state = unsafe polling.pointee.tasks.pointee.process(of: header),
-      var context = self.context
+      self.context != nil
     else {
       // The grant this step was for is gone; the port is not. Nothing was
       // consumed, and the next pass follows the directory as it is then.
       return RingPollTurn(decision: .wouldSleep, consumed: 0)
     }
-    let joinsCalls = context.routing != nil
+    let joinsCalls = self.context?.routing != nil
     var owed = false
     let turn = unsafe state.pointee.withTable(space: polling.pointee.objects, machine: machine) {
       table, _ -> RingPollTurn? in
@@ -589,10 +589,7 @@ public struct KernelRingChannelPoller<C: RingPollChannels>: RingPollMachine {
         return turn
       }
     }
-    if owed {
-      context.drain(port: port)
-      self.context = context
-    }
+    if owed { self.context?.drain(port: port) }
     return turn
   }
 

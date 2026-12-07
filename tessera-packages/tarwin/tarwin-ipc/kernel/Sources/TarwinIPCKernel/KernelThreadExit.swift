@@ -100,8 +100,12 @@ public struct KernelIPCThreadExit<CPU: DirectSwitchCPU & ~Copyable> {
       }
     }
     var completionOperationsReleased = 0
-    let completionOwnershipComposed = routing != nil
-    if let routing {
+    // Routing alone is only the asynchronous-call edge. Completion ownership
+    // exists to release when the fixed lending table is composed with it; a
+    // routing value without that table must not be reported as ownership
+    // cleanup that ran.
+    let completionOwnershipComposed = routing?.completionWaits != nil
+    if completionOwnershipComposed, let routing {
       completionOperationsReleased =
         routing.releaseCompletionOwner(thread, machine: machine) ?? 0
     }

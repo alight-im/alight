@@ -280,3 +280,103 @@ final class ServiceEventReaderTests: XCTestCase {
     }
   }
 }
+
+private final class QueuedEventReadChannel: ServiceEventReadChannel {
+  var modes: [ScriptedEventReadChannel.Mode]
+  var closed: [UInt64] = []
+
+  init(_ modes: [ScriptedEventReadChannel.Mode]) { self.modes = modes }
+
+  func readEvent(
+    into message: UnsafeMutableRawBufferPointer,
+    handles output: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceEventTransportRead {
+    guard !modes.isEmpty else { return .empty }
+    let mode = modes.removeFirst()
+    switch mode {
+    case .empty: return .empty
+    case .failed: return .failed
+    case .counts(let bytes, let handles): return .message(bytes: bytes, handles: handles)
+    case .wire(let bytes, let names):
+      for index in 0..<min(bytes.count, message.count) { message[index] = bytes[index] }
+      for index in 0..<min(names.count, output.count) { output[index] = names[index] }
+      return .message(bytes: bytes.count, handles: names.count)
+    }
+  }
+
+  func closeUndispatchedEventHandles(
+    _ handles: UnsafeMutableBufferPointer<UInt64>, count: Int
+  ) {
+    for index in 0..<count { closed.append(handles[index]) }
+  }
+}
+
+final class ServiceEventDrainTests: XCTestCase {
+  private func buffers() -> (
+    UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>
+  ) {
+    let message = UnsafeMutableRawBufferPointer.allocate(byteCount: 128, alignment: 8)
+    message.initializeMemory(as: UInt8.self, repeating: 0)
+    let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 2)
+    handles.initialize(repeating: 0)
+    return (message, handles)
+  }
+
+  func testDrainConsumesBoundedEventsAndStopsAtEmpty() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = QueuedEventReadChannel([
+      .wire(eventWire(ordinal: 91), []),
+      .wire(eventWire(ordinal: 92), [0x700]),
+      .wire(eventWire(ordinal: 91, transaction: 1), [0x701]),
+      .wire(eventWire(ordinal: 92), []),
+    ])
+    var dispatcher = RecordingDispatcher(accepted: [91])
+
+    let report = ServiceEventReader.drain(
+      channel: &channel, dispatcher: &dispatcher, message: message, handles: handles, limit: 8)
+
+    XCTAssertEqual(report.dispatched, 1)
+    XCTAssertEqual(report.rejected, 2)
+    XCTAssertEqual(report.malformed, 1)
+    XCTAssertTrue(report.reachedEmpty)
+    XCTAssertFalse(report.transportFailed)
+    // Every wire-valid event is offered to the dispatcher, because rejection
+    // is the dispatcher's own answer; the malformed wire never reaches it.
+    XCTAssertEqual(dispatcher.events.map(\.ordinal), [91, 92, 92])
+    XCTAssertEqual(channel.closed, [0x700, 0x701])
+  }
+
+  func testDrainLimitLeavesAFullPassExplicitAndTransportFailureStops() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var limitedChannel = QueuedEventReadChannel([
+      .wire(eventWire(), []), .wire(eventWire(), []), .wire(eventWire(), []),
+    ])
+    var dispatcher = RecordingDispatcher(accepted: [91])
+    let limited = ServiceEventReader.drain(
+      channel: &limitedChannel, dispatcher: &dispatcher, message: message, handles: handles,
+      limit: 2)
+    XCTAssertEqual(limited.dispatched, 2)
+    XCTAssertFalse(limited.reachedEmpty)
+    XCTAssertFalse(limited.transportFailed)
+    XCTAssertEqual(limitedChannel.modes.count, 1)
+
+    var failedChannel = QueuedEventReadChannel([
+      .wire(eventWire(), []), .failed, .wire(eventWire(), []),
+    ])
+    let failed = ServiceEventReader.drain(
+      channel: &failedChannel, dispatcher: &dispatcher, message: message, handles: handles,
+      limit: 4)
+    XCTAssertEqual(failed.dispatched, 1)
+    XCTAssertFalse(failed.reachedEmpty)
+    XCTAssertTrue(failed.transportFailed)
+    XCTAssertEqual(failedChannel.modes.count, 1)
+  }
+}

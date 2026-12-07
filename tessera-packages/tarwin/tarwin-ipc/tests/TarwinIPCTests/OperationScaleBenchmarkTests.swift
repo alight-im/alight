@@ -334,4 +334,35 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     XCTAssertGreaterThan(checksum, 0)
     Self.checkScale(batchTimes, batch: batch, iterations: iterations, "port submission parse")
   }
+
+  /// One operation is validating and encoding one fixed submission record.
+  /// Userspace producers must be able to use the canonical spelling with the
+  /// same constant-size cost after any amount of submission history.
+  func testPortSubmissionEncodingCostDoesNotGrowAtScale() {
+    let iterations = 4000
+    let batch = 200
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var checksum: UInt64 = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      guard let submission = PortSubmission.timerSetPeriodic(
+        key: UInt64(iteration + 1), object: 9, first: 100, slack: 7, period: 50,
+        wake: true)
+      else {
+        failures &+= 1
+        continue
+      }
+      let record = submission.record()
+      checksum &+= UInt64(record.words[0]) &+ UInt64(record.words[2])
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertGreaterThan(checksum, 0)
+    Self.checkScale(batchTimes, batch: batch, iterations: iterations, "port submission encode")
+  }
 }

@@ -181,6 +181,69 @@ final class ServiceWireCodecTests: XCTestCase {
     })
   }
 
+  func testVectorBeginEndUsesExactMachineCountAndCanonicalPadding() {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    let encoded = bytes.withUnsafeMutableBytes { output -> (Bool, Int) in
+      var writer = unsafe ServiceWireWriter(into: output)
+      let ok = writer.beginVector(count: 3)
+        && writer.writeUInt16(1) && writer.writeUInt16(2) && writer.writeUInt16(3)
+        && writer.endVector()
+      return (ok, writer.position)
+    }
+    XCTAssertEqual(encoded.0, true)
+    XCTAssertEqual(encoded.1, 16)
+    XCTAssertEqual(Array(bytes[0..<16]), [
+      3, 0, 0, 0, 0, 0, 0, 0,
+      1, 0, 2, 0, 3, 0, 0, 0,
+    ])
+
+    let decoded = bytes[0..<16].withUnsafeBytes { input -> ([UInt16], Bool)? in
+      var reader = unsafe ServiceWireReader(reading: input)
+      guard let count = reader.beginVector(minimumElementSize: 2), count == 3,
+        let first = reader.readUInt16(), let second = reader.readUInt16(),
+        let third = reader.readUInt16(), reader.endVector(), reader.finish()
+      else { return nil }
+      return ([first, second, third], true)
+    }
+    XCTAssertEqual(decoded?.0, [1, 2, 3])
+    XCTAssertEqual(decoded?.1, true)
+
+    let negative = bytes.withUnsafeMutableBytes { output -> Bool in
+      var writer = unsafe ServiceWireWriter(into: output)
+      return writer.beginVector(count: -1)
+    }
+    XCTAssertFalse(negative)
+  }
+
+  func testUTF8EvidenceNamesTheBadByteAndBoundsWholeScalars() {
+    func offsets(_ bytes: [UInt8]) -> (Int?, Int?, Int?) {
+      bytes.withUnsafeBytes { input in
+        (
+          unsafe serviceWireInvalidUTF8Offset(input),
+          unsafe serviceWireUTF8PrefixCount(input, maximumCount: input.count),
+          unsafe serviceWireUTF8PrefixCount(input, maximumCount: 2)
+        )
+      }
+    }
+
+    let good = offsets([0x41, 0xce, 0xbb, 0x42])
+    XCTAssertEqual(good.0, nil)
+    XCTAssertEqual(good.1, 4)
+    XCTAssertEqual(good.2, 1, "the two-byte limit excludes the whole two-byte scalar")
+
+    let truncated = offsets([0x41, 0xe2, 0x82])
+    XCTAssertEqual(truncated.0, 1)
+    XCTAssertNil(truncated.1)
+
+    let badContinuation = offsets([0x41, 0xe2, 0x41, 0xac])
+    XCTAssertEqual(badContinuation.0, 2)
+    XCTAssertNil(badContinuation.1)
+
+    let overlong = offsets([0xc0, 0x80])
+    XCTAssertEqual(overlong.0, 0)
+    XCTAssertNil(overlong.1)
+  }
+
   func testStringReaderRequiresWellFormedUTF8() {
     func roundTripString(_ payload: [UInt8]) -> [UInt8]? {
       var storage = [UInt8](repeating: 0, count: 24)

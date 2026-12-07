@@ -15,13 +15,15 @@ import XCTest
 final class CallHost {
   let host: Host
   let space: UnsafeMutablePointer<KernelCallSpace>
+  let completionWaits: UnsafeMutablePointer<PortCompletionWaits>?
   let routing: KernelCallRouting
   private var storage: [UnsafeMutableRawPointer] = []
 
   init(
     channels: Int, messages: Int = 4, queueBytes: Int = 256, userWords: Int = 1024,
     ports: Int = 4, portCapacity: Int = 8, tables: Int = 4,
-    callsPerEnd: Int = 4, processes: Int = 8, pollCPUs: Int = 0, channelTransfers: Bool = false
+    callsPerEnd: Int = 4, processes: Int = 8, pollCPUs: Int = 0, channelTransfers: Bool = false,
+    completionLending: Bool = false
   ) {
     host = Host(
       channels: channels, messages: messages, queueBytes: queueBytes, userWords: userWords,
@@ -42,11 +44,25 @@ final class CallHost {
         transactions: slab(ServiceTransactionSlot.self, tables * callsPerEnd),
         calls: slab(ChannelCallSlot.self, tables * callsPerEnd),
         bound: slab(Int.self, host.channels.pointee.endCount))!)
-    routing = KernelCallRouting(calls: UnsafePointer(space), ports: UnsafePointer(host.ports))
+    if completionLending {
+      let waits = UnsafeMutablePointer<PortCompletionWaits>.allocate(capacity: 1)
+      waits.initialize(
+        to: PortCompletionWaits(
+          works: slab(PortCompletionWorkSlot.self, tables),
+          waiters: slab(PortCompletionWaiterSlot.self, tables),
+          ports: slab(PortCompletionPortSlot.self, 1))!)
+      completionWaits = waits
+    } else {
+      completionWaits = nil
+    }
+    routing = KernelCallRouting(
+      calls: UnsafePointer(space), ports: UnsafePointer(host.ports),
+      completionWaits: completionWaits)
     storage = kept
   }
 
   deinit {
+    completionWaits?.deallocate()
     space.deallocate()
     for pointer in storage { pointer.deallocate() }
   }
@@ -592,6 +608,59 @@ final class AsyncCallTests: XCTestCase {
     XCTAssertEqual(done.map(\.key), [1, 2])
     XCTAssertEqual(done.map(\.result0), [26, 25])
     XCTAssertEqual(done.map(\.error), [0, 0])
+  }
+
+  /// Tarwin §10.5 rule 2 and §16.4: a service response written through the
+  /// submission ring is the same channel mutation as one written by the
+  /// system call, so it completes the `Channel.call` it answers rather than
+  /// stranding as ordinary queued input behind the write's own completion.
+  func testARingWrittenReplyCompletesTheCall() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 9, body: [1, 2, 3], port: port, key: 77), 0)
+    XCTAssertEqual(user.wait(port).status, timedOut)
+    // The server reads the request, then answers through the submission
+    // ring rather than the write system call.
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+    let reply = CallUser.message(9, reply: true, body: [40, 41, 42, 43])
+    user.ring.store(reply)
+    user.ring.write(key: 5, b, count: reply.count)
+    XCTAssertEqual(user.ring.enter(), 0)
+    // The write operation itself completes in the ring with its counts.
+    XCTAssertEqual(
+      user.ring.completions(),
+      [RingCompletion(key: 5, error: 0, result0: UInt64(reply.count), result1: 0, detail: 0)])
+    // And the response it published completed the call on its port, exactly
+    // as a response written by the system call does.
+    let waited = user.wait(port)
+    XCTAssertEqual(waited.status, 0)
+    XCTAssertEqual(
+      waited.done, [CallCompletion(key: 77, error: 0, result0: 28, result1: 0, detail: 0)])
+    XCTAssertEqual(
+      user.response(28), CallUser.message(9, reply: true, body: [40, 41, 42, 43]))
+    // The reply was consumed by the call: nothing is left to read.
+    XCTAssertNotEqual(user.ring.kernel.take(a).status, 0)
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
+  /// A ring-written message that is no live call's reply is not taken for
+  /// one: it stays ordinary ordered input the process can read.
+  func testARingWrittenStrangerReplyStaysAMessage() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 9, port: port, key: 77), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+    let stranger = CallUser.message(444, reply: true, body: [7])
+    user.ring.store(stranger)
+    user.ring.write(key: 5, b, count: stranger.count)
+    XCTAssertEqual(user.ring.enter(), 0)
+    XCTAssertEqual(user.ring.completions().map(\.key), [5])
+    XCTAssertEqual(user.wait(port).status, timedOut)
+    XCTAssertEqual(user.ring.kernel.take(a).bytes, stranger)
   }
 
   /// A message that is not a reply is not taken for one: the process reads

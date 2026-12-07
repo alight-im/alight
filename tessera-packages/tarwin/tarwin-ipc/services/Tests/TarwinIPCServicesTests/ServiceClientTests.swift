@@ -294,6 +294,35 @@ final class ServiceClientTests: XCTestCase {
         version: 1, encoder: &encoder, request: request,
         requestHandles: requestHandles, response: response, responseHandles: responseHandles)
       XCTAssertEqual(failed, .failed(.transport(failure)))
+
+      channel.mode = .failure(ServiceWireError(code: 24, subsystem: 2, flags: 0, detail: 0))
+      let malformedFailure = ServiceClient.call(
+        channel: &channel, ordinal: ordinal(),
+        version: 1, encoder: &encoder, request: request,
+        requestHandles: requestHandles, response: response, responseHandles: responseHandles)
+      XCTAssertEqual(malformedFailure, .failed(.malformedTransport))
+    }
+  }
+
+  func testEveryTransportOutcomeRequiresTheSentTransactionEdge() {
+    withBuffers { request, requestHandles, response, responseHandles in
+      var encoder = OneByteRequest()
+      let serviceError = ServiceWireError(code: 9, subsystem: 2, flags: 0, detail: 3)
+      let failure = ServiceWireError(code: 10, subsystem: 0, flags: 0, detail: 0)
+      for mode in [
+        ScriptedClientChannel.Mode.wireResponse,
+        .serviceError(serviceError),
+        .failure(failure),
+      ] {
+        var channel = ScriptedClientChannel()
+        channel.mode = mode
+        channel.mintsTransaction = false
+        let outcome = ServiceClient.call(
+          channel: &channel, ordinal: ordinal(),
+          version: 1, encoder: &encoder, request: request,
+          requestHandles: requestHandles, response: response, responseHandles: responseHandles)
+        XCTAssertEqual(outcome, .failed(.malformedTransport))
+      }
     }
   }
 

@@ -193,11 +193,13 @@ private func serviceWirePut64(_ value: UInt64, into output: UnsafeMutableRawBuff
   }
 }
 
-/// Whether bytes are well-formed UTF-8. String fields are defined as UTF-8;
-/// validating in the shared cursor keeps a byte string outside the contract
-/// from becoming a String value in generated decoding.
+/// The offset at which bytes stop being well-formed UTF-8, or nil when the
+/// whole buffer is well-formed. For a truncated or structurally invalid
+/// sequence this is the sequence's first byte; for a bad continuation byte it
+/// is that byte. String fields are defined as UTF-8, and protocols that
+/// report malformed text need the exact byte position rather than a Boolean.
 @_semantics("tarwin.context.any")
-private func serviceWireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+public func serviceWireInvalidUTF8Offset(_ bytes: UnsafeRawBufferPointer) -> Int? {
   var index = 0
   while index < bytes.count {
     let first = unsafe bytes[index]
@@ -222,19 +224,86 @@ private func serviceWireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
       code = UInt32(first & 0x07)
       minimum = 0x1_0000
     default:
-      return false
+      return index
     }
-    guard continuationCount < bytes.count - index else { return false }
+    guard continuationCount < bytes.count - index else { return index }
     for continuation in 1...continuationCount {
       let byte = unsafe bytes[index + continuation]
-      guard byte & 0xC0 == 0x80 else { return false }
+      guard byte & 0xC0 == 0x80 else { return index + continuation }
       code = (code << 6) | UInt32(byte & 0x3F)
     }
     guard code >= minimum, !(0xD800...0xDFFF).contains(code), code <= 0x10_FFFF
-    else { return false }
+    else { return index }
     index += continuationCount + 1
   }
-  return true
+  return nil
+}
+
+/// Whether bytes are well-formed UTF-8. Validating in the shared cursor keeps
+/// a byte string outside the contract from becoming a String value in
+/// generated decoding.
+@_semantics("tarwin.context.any")
+private func serviceWireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  unsafe serviceWireInvalidUTF8Offset(bytes) == nil
+}
+
+/// Length of the longest well-formed UTF-8 prefix of `bytes` no longer than
+/// `maximumCount`, or nil when a malformed sequence begins inside that
+/// prefix. A scalar split only by the byte limit is left out whole rather
+/// than transmitted as malformed UTF-8; bytes after the limit are not
+/// inspected. Generated encoders use this when a protocol imposes a byte
+/// limit on a String field, so truncation can never split a scalar.
+@_semantics("tarwin.context.any")
+public func serviceWireUTF8PrefixCount(
+  _ bytes: UnsafeRawBufferPointer, maximumCount: Int
+) -> Int? {
+  let limit = min(bytes.count, maximumCount)
+  var index = 0
+  var accepted = 0
+  while index < limit {
+    let first = unsafe bytes[index]
+    if first < 0x80 {
+      index += 1
+      accepted = index
+      continue
+    }
+    let continuationCount: Int
+    var code: UInt32
+    let minimum: UInt32
+    switch first {
+    case 0xC2...0xDF:
+      continuationCount = 1
+      code = UInt32(first & 0x1F)
+      minimum = 0x80
+    case 0xE0...0xEF:
+      continuationCount = 2
+      code = UInt32(first & 0x0F)
+      minimum = 0x800
+    case 0xF0...0xF4:
+      continuationCount = 3
+      code = UInt32(first & 0x07)
+      minimum = 0x1_0000
+    default:
+      return nil
+    }
+    let end = index + continuationCount + 1
+    if end > limit {
+      // A scalar cut off by the caller's buffer end is malformed input; one
+      // cut only by the transmission limit is left out whole.
+      if end > bytes.count { return nil }
+      break
+    }
+    for continuation in 1...continuationCount {
+      let byte = unsafe bytes[index + continuation]
+      guard byte & 0xC0 == 0x80 else { return nil }
+      code = (code << 6) | UInt32(byte & 0x3F)
+    }
+    guard code >= minimum, !(0xD800...0xDFFF).contains(code), code <= 0x10_FFFF
+    else { return nil }
+    index = end
+    accepted = end
+  }
+  return accepted
 }
 
 /// One decoded handle reference in a message body. `index` is nil exactly
@@ -372,6 +441,23 @@ public struct ServiceWireWriter {
   /// element is written, `endCountedElements` supplies the required padding.
   @_semantics("tarwin.context.any")
   public mutating func writeCount(_ count: UInt64) -> Bool { writeUInt64(count) }
+
+  /// Open a Vector field after validating its machine count. A negative
+  /// count is invalid input and fails the encoding instead of trapping in
+  /// the unsigned conversion or becoming a hostile wire count. Generated
+  /// code writes each element after this operation and then calls
+  /// `endCountedElements`.
+  @_semantics("tarwin.context.any")
+  public mutating func beginVector(count elements: Int) -> Bool {
+    guard elements >= 0 else { return false }
+    return writeCount(UInt64(elements))
+  }
+
+  /// Close a Vector field's inline elements at the canonical eight-byte
+  /// boundary. This is the vector spelling of `endCountedElements`, kept so
+  /// generated encoders mirror the wire contract's begin/end structure.
+  @_semantics("tarwin.context.any")
+  public mutating func endVector() -> Bool { endCountedElements() }
 
   /// Pad the inline elements of a counted field to the eight-byte block.
   @_semantics("tarwin.context.any")
@@ -576,6 +662,15 @@ public struct ServiceWireReader {
   /// decoder: a count that cannot physically fit in the remaining message is
   /// malformed before generated code loops or allocates for it.
   @_semantics("tarwin.context.any")
+  public mutating func beginVector(minimumElementSize: Int) -> Int? {
+    readVectorCount(minimumElementSize: minimumElementSize)
+  }
+
+  /// Read a Vector element count already bounded by the smallest encoding
+  /// one element can have. This is the hostile-count rule of the user-side
+  /// decoder: a count that cannot physically fit in the remaining message is
+  /// malformed before generated code loops or allocates for it.
+  @_semantics("tarwin.context.any")
   public mutating func readVectorCount(minimumElementSize: Int) -> Int? {
     guard minimumElementSize > 0, let count = readCount(), count <= UInt64(Int.max)
     else { return nil }
@@ -586,6 +681,11 @@ public struct ServiceWireReader {
   /// Skip the padding after a counted field's inline elements.
   @_semantics("tarwin.context.any")
   public mutating func endCountedElements() -> Bool { align(to: 8) }
+
+  /// Close a Vector field's inline elements, the reader spelling of
+  /// `endCountedElements`.
+  @_semantics("tarwin.context.any")
+  public mutating func endVector() -> Bool { endCountedElements() }
 
   /// Read a Bytes or String value as a slice of the input. The count must
   /// fit in machine memory and in the remaining message, and the inline

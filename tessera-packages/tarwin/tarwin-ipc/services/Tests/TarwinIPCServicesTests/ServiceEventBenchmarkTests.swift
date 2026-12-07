@@ -145,4 +145,35 @@ final class ServiceEventBenchmarkTests: XCTestCase {
       large, max(small * 8, 500),
       "event receive cost grew with completed event history")
   }
+
+  private func measureDrain(events: Int) -> UInt64 {
+    let message = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 8)
+    message.initializeMemory(as: UInt8.self, repeating: 0)
+    let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    handles.initialize(repeating: 0)
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RepeatingReadChannel()
+    var dispatcher = AcceptingDispatcher()
+    let start = Self.nanoseconds()
+    let report = ServiceEventReader.drain(
+      channel: &channel, dispatcher: &dispatcher, message: message, handles: handles,
+      limit: events)
+    let elapsed = Self.nanoseconds() - start
+    XCTAssertEqual(report.dispatched, events)
+    XCTAssertFalse(report.reachedEmpty)
+    XCTAssertNotEqual(dispatcher.checksum, 0)
+    return elapsed / UInt64(events)
+  }
+
+  func testEventDrainCostPerEventIsFlatInCompletedEventHistory() {
+    let small = measureDrain(events: 256)
+    let large = measureDrain(events: 16_384)
+    print("service event drain: \(small) ns/event over 256, \(large) ns/event over 16,384")
+    XCTAssertLessThanOrEqual(
+      large, max(small * 8, 500),
+      "bounded event-drain cost grew per event with completed event history")
+  }
 }

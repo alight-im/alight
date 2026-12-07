@@ -935,6 +935,65 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertEqual(called.1, status(27))
   }
 
+  func testThreadExitCompositionReportsRoutingWithoutCompletionLendingAsUncomposed() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let kernel = CallHost(channels: 1)
+
+    let exiting = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> KernelIPCThreadExitReport in
+      let machine = Host.Machine(
+        host: world.host, threadSlot: self.server, cpuSlot: self.server, objectWait: true)
+      let exit = KernelIPCThreadExit(
+        services: UnsafePointer(rig.services), areas: rig.areas, routing: kernel.routing)
+      return exit.exited(machine: machine, slot: self.server, retire: { machine.destroy($0) })
+    }
+    guard let report = exiting.result() else { return }
+    XCTAssertEqual(report.resume, .resumed)
+    XCTAssertFalse(report.completionOwnershipComposed)
+    XCTAssertEqual(report.completionOperationsReleased, 0)
+  }
+
+  func testThreadExitCompositionReleasesCompletionOwnershipExactlyOnce() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let kernel = CallHost(channels: 1, completionLending: true)
+    guard let waits = kernel.completionWaits else {
+      XCTFail("completion lending storage was not initialized")
+      return
+    }
+    let owner = UInt64(server + 1)
+    let populated = rig.withPropagation { graph, baseClass, apply in
+      let first = waits.pointee.beginWork(
+        port: 71, source: 81, operation: 91, owner: owner,
+        graph: &graph, baseClass: baseClass, apply: apply)
+      let second = waits.pointee.beginWork(
+        port: 71, source: 81, operation: 92, owner: owner,
+        graph: &graph, baseClass: baseClass, apply: apply)
+      return first == .done && second == .done
+    }
+    XCTAssertTrue(populated)
+
+    let exiting = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> KernelIPCThreadExitReport in
+      let machine = Host.Machine(
+        host: world.host, threadSlot: self.server, cpuSlot: self.server, objectWait: true)
+      let exit = KernelIPCThreadExit(
+        services: UnsafePointer(rig.services), areas: rig.areas, routing: kernel.routing)
+      return exit.exited(machine: machine, slot: self.server, retire: { machine.destroy($0) })
+    }
+    guard let report = exiting.result() else { return }
+    XCTAssertEqual(report.resume, .resumed)
+    XCTAssertTrue(report.completionOwnershipComposed)
+    XCTAssertEqual(report.completionOperationsReleased, 2)
+
+    let remaining = rig.withPropagation { graph, baseClass, apply in
+      waits.pointee.releaseOwner(
+        owner, graph: &graph, baseClass: baseClass, apply: apply)
+    }
+    XCTAssertEqual(remaining, 0)
+  }
+
   func testAMessageLargerThanTheMessageAreaTakesTheChannelPath() {
     let world = ServiceWorld()
     let rig = world.rig

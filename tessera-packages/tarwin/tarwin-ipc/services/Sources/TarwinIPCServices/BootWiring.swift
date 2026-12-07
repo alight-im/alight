@@ -87,11 +87,12 @@ public enum BootWiring {
           return .invalidName
         }
       }
-      guard service.entries.count <= 64 else { return .invalidEntries }
-      for entry in service.entries.indices {
-        let wire = unsafe service.entries[entry]
+      let entries = unsafe service.entries
+      guard entries.count <= 64 else { return .invalidEntries }
+      for entry in entries.indices {
+        let wire = unsafe entries[entry]
         guard (1...16).contains(wire.tag) || wire.tag >= 4096 else { return .invalidEntries }
-        for earlier in 0..<entry where unsafe service.entries[earlier].tag == wire.tag {
+        for earlier in 0..<entry where unsafe entries[earlier].tag == wire.tag {
           return .invalidEntries
         }
         if wire.kind == .servicePeer, Int(wire.operand) >= services.count {
@@ -104,8 +105,9 @@ public enum BootWiring {
       var references = 0
       for index in services.indices {
         let service = unsafe services[index]
-        for entry in service.entries.indices {
-          let wire = unsafe service.entries[entry]
+        let entries = unsafe service.entries
+        for entry in entries.indices {
+          let wire = unsafe entries[entry]
           if wire.kind == .servicePeer, Int(wire.operand) == target {
             references += 1
           }
@@ -150,7 +152,7 @@ public enum BootWiring {
           mask |= 1 &<< UInt64(wire.operand)
         }
       }
-      unsafe masks[index] = mask
+      masks[index] = mask
     }
     return masks
   }
@@ -176,9 +178,9 @@ public enum BootWiring {
       for candidate in 0..<count {
         let bit: UInt64 = 1 &<< UInt64(candidate)
         if placed & bit != 0 { continue }
-        if unsafe masks[candidate] & ~placed == 0 {
+        if masks[candidate] & ~placed == 0 {
           placed |= bit
-          if let order {
+          if let order = unsafe order {
             unsafe order[placedCount] = candidate
           }
           placedCount += 1

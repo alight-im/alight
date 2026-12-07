@@ -125,7 +125,7 @@ public func largeMessageWithPrecapture<
     }
   }
 
-  let result = withUnsafeMutablePointer(to: &state) { statePointer in
+  let result = unsafe withUnsafeMutablePointer(to: &state) { statePointer in
     var prepared = unsafe LargeMessagePrecapturedTransfers(base: base, state: statePointer)
     let outcome = body(&prepared)
     base = prepared.base

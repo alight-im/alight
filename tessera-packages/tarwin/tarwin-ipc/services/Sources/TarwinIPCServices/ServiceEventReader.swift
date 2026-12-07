@@ -75,6 +75,28 @@ public enum ServiceEventReception: Equatable {
   case malformedEvent
 }
 
+/// Exact counters of one bounded event-drain pass. The pass itself performs
+/// no allocation and keeps no history; the counters are the service's
+/// operational evidence of what the consumed messages were.
+public struct ServiceEventDrainReport: Equatable, Sendable {
+  /// Events accepted by generated dispatch.
+  public var dispatched = 0
+  /// Wire-valid events no dispatcher consumed. Their handles were closed.
+  public var rejected = 0
+  /// Consumed messages whose transport shape was not one event. Their
+  /// handles were closed and the drain continued with the next message.
+  public var malformed = 0
+  /// Whether the pass stopped because no routed event was available rather
+  /// than because it reached its message limit or hit transport failure.
+  public var reachedEmpty = false
+  /// Whether malformed transport evidence or a transport failure ended the
+  /// pass before empty. A pump can use this edge to degrade the channel
+  /// rather than treating silence and corruption as the same state.
+  public var transportFailed = false
+
+  public init() {}
+}
+
 /// Fixed-storage client-side receiver for service events (LibTessera §10.3).
 ///
 /// `ServiceEventWriter` proves the publication shape; this reader proves the
@@ -149,5 +171,54 @@ public enum ServiceEventReader {
       unsafe closeHandles(channel: &channel, handles: handles, count: handleCount)
       return .rejected(ordinal: event.ordinal)
     }
+  }
+
+  /// Drain at most `limit` routed event candidates, reusing the same
+  /// caller-pinned storage for each one. This is the receive half of a
+  /// client pump's wake: one pump activation consumes the events already
+  /// routed to it without an unbounded loop that a continuously refilled
+  /// channel could keep alive forever. `limit` is therefore mandatory and
+  /// must be positive; a full pass answers with `reachedEmpty == false`,
+  /// letting the pump schedule another bounded pass rather than guessing
+  /// whether input remains.
+  ///
+  /// Malformed consumed events do not stop the pass: their handles have
+  /// already been closed and the next ordered message may be a valid event.
+  /// Transport failure and impossible transport counts do stop it, because
+  /// the transport has not proved ordinary ordered consumption. Every
+  /// invocation costs at most `limit` independent channel reads and never
+  /// scans or allocates event history.
+  @_semantics("tarwin.context.any")
+  public static func drain<
+    Channel: ServiceEventReadChannel & ~Copyable,
+    Dispatcher: ServiceEventDispatcher
+  >(
+    channel: inout Channel,
+    dispatcher: inout Dispatcher,
+    message: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<UInt64>,
+    limit: Int
+  ) -> ServiceEventDrainReport {
+    precondition(limit > 0)
+    var report = ServiceEventDrainReport()
+    for _ in 0..<limit {
+      switch unsafe receive(
+        channel: &channel, dispatcher: &dispatcher, message: message, handles: handles)
+      {
+      case .dispatched:
+        report.dispatched += 1
+      case .rejected:
+        report.rejected += 1
+      case .malformedEvent:
+        report.malformed += 1
+      case .empty:
+        report.reachedEmpty = true
+        return report
+      case .transportFailed, .malformedTransport:
+        report.transportFailed = true
+        return report
+      }
+    }
+    return report
   }
 }

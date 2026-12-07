@@ -3,6 +3,10 @@ extension RingRecord {
     words[word] = UInt32(truncatingIfNeeded: value)
     words[word + 1] = UInt32(value >> 32)
   }
+
+  fileprivate func pair(_ word: Int) -> UInt64 {
+    UInt64(words[word]) | UInt64(words[word + 1]) << 32
+  }
 }
 
 /// LibTessera §5.2. Serialize fields explicitly rather than sharing a Swift layout.
@@ -32,7 +36,31 @@ public struct PortPacket {
   /// Create an empty completion packet; every field defaults to zero.
   public init() {}
 
-  func record() -> RingRecord {
+  /// Decode one 64-byte completion-ring record into its packet fields.
+  /// Every lane of the fixed record is defined by LibTessera §5.2, so this
+  /// is a total decode rather than validation of semantic combinations;
+  /// completion consumers still validate kind/error/result relations for
+  /// the operation they expect. Userspace ring consumers use this canonical
+  /// spelling instead of repeating word packing at every port pump.
+  @_semantics("tarwin.context.any")
+  public init(record r: borrowing RingRecord) {
+    key = r.pair(0)
+    error = r.words[2]
+    subsystem = UInt16(truncatingIfNeeded: r.words[3])
+    errorFlags = UInt16(truncatingIfNeeded: r.words[3] >> 16)
+    detail = r.pair(4)
+    kind = r.words[6]
+    flags = r.words[7]
+    result0 = r.pair(8)
+    result1 = r.pair(10)
+    aux = r.pair(12)
+    timestamp = r.pair(14)
+  }
+
+  /// Encode the packet as its fixed 64-byte completion-ring record, the
+  /// inverse of `init(record:)`.
+  @_semantics("tarwin.context.any")
+  public func record() -> RingRecord {
     var r = RingRecord()
     r.pair(0, key)
     r.words[2] = error

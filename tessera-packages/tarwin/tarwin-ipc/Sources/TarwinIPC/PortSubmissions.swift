@@ -311,8 +311,9 @@ public struct PortSubmission {
   public let key: UInt64
   /// The object handle the operation acts on.
   public let object: UInt64
-  /// The operation timeout where the operation has one; currently zero for
-  /// every core IPC payload.
+  /// The operation timeout where the operation has one. Signal waits,
+  /// timers, channel writes and channel reads do not have one and keep this
+  /// lane zero; a ring Channel.call uses it as the call deadline.
   public let deadline: UInt64
   /// The validated core operation and its operands.
   public let payload: PortSubmissionPayload
@@ -374,6 +375,123 @@ public struct PortSubmission {
   public init?(record: borrowing RingRecord) {
     guard let frame = PortSubmissionFrame(record: record) else { return nil }
     self.init(frame: frame)
+  }
+
+  /// Re-encode this validated submission as its wire frame. This is the
+  /// exact inverse of `init(frame:)`: the operation is in namespace zero,
+  /// every unused operand lane is zero and operation-specific lanes carry
+  /// the same values the parser validated. Userspace ring producers use this
+  /// canonical spelling instead of duplicating lane assignments at every
+  /// call site.
+  @_semantics("tarwin.context.any")
+  public func frame() -> PortSubmissionFrame {
+    switch payload {
+    case .signalWait(let wait):
+      return PortSubmissionFrame(
+        key: key, opcode: PortSubmissionOpcode.signalWait.rawValue, object: object,
+        deadline: deadline, argument0: UInt64(wait.mask), argument1: wait.options.rawValue)
+    case .timer(let timer, periodic: let periodic):
+      return PortSubmissionFrame(
+        key: key,
+        opcode: periodic
+          ? PortSubmissionOpcode.timerSetPeriodic.rawValue : PortSubmissionOpcode.timerSet.rawValue,
+        object: object, deadline: deadline,
+        argument0: timer.first, argument1: timer.slack,
+        argument2: timer.period, argument3: timer.wake ? 1 : 0)
+    case .channelWrite(let message), .channelRead(let message):
+      let write: Bool
+      if case .channelWrite = payload { write = true } else { write = false }
+      return PortSubmissionFrame(
+        key: key,
+        opcode: write
+          ? PortSubmissionOpcode.channelWrite.rawValue : PortSubmissionOpcode.channelRead.rawValue,
+        object: object, deadline: deadline,
+        argument0: message.bytesAddress, argument1: message.byteCount,
+        argument2: message.handlesAddress, argument3: message.handleCount)
+    case .channelCall(let parameterBlock):
+      return PortSubmissionFrame(
+        key: key, opcode: PortSubmissionOpcode.channelCall.rawValue, object: object,
+        deadline: deadline, argument0: parameterBlock, argument1: 64)
+    }
+  }
+
+  /// Encode this submission as the 64-byte record a userspace producer
+  /// pushes into the port's submission ring.
+  @_semantics("tarwin.context.any")
+  public func record() -> RingRecord { frame().record() }
+
+  /// Construct one validated signal-wait submission in its canonical wire
+  /// shape. Nil is the same refusal as parsing the corresponding malformed
+  /// record: a zero object, zero signal mask or noncanonical firing mode can
+  /// never produce a completion.
+  @_semantics("tarwin.context.any")
+  public static func signalWait(
+    key: UInt64, object: UInt64, mask: UInt32, options: WaitOptions
+  ) -> PortSubmission? {
+    PortSubmission(frame: PortSubmissionFrame(
+      key: key, opcode: PortSubmissionOpcode.signalWait.rawValue, object: object,
+      deadline: 0, argument0: UInt64(mask), argument1: options.rawValue))
+  }
+
+  /// Construct one validated one-shot timer submission.
+  @_semantics("tarwin.context.any")
+  public static func timerSet(
+    key: UInt64, object: UInt64, first: UInt64, slack: UInt64, wake: Bool
+  ) -> PortSubmission? {
+    PortSubmission(frame: PortSubmissionFrame(
+      key: key, opcode: PortSubmissionOpcode.timerSet.rawValue, object: object,
+      deadline: 0, argument0: first, argument1: slack, argument3: wake ? 1 : 0))
+  }
+
+  /// Construct one validated periodic timer submission. `period` must be
+  /// nonzero, exactly as the wire parser requires of the periodic form.
+  @_semantics("tarwin.context.any")
+  public static func timerSetPeriodic(
+    key: UInt64, object: UInt64, first: UInt64, slack: UInt64, period: UInt64,
+    wake: Bool
+  ) -> PortSubmission? {
+    PortSubmission(frame: PortSubmissionFrame(
+      key: key, opcode: PortSubmissionOpcode.timerSetPeriodic.rawValue, object: object,
+      deadline: 0, argument0: first, argument1: slack, argument2: period,
+      argument3: wake ? 1 : 0))
+  }
+
+  /// Construct one validated ring `Channel.write` submission. The dimensions
+  /// are input dimensions, so oversize is refused rather than narrowed.
+  @_semantics("tarwin.context.any")
+  public static func channelWrite(
+    key: UInt64, object: UInt64, bytesAddress: UInt64, byteCount: UInt64,
+    handlesAddress: UInt64, handleCount: UInt64
+  ) -> PortSubmission? {
+    PortSubmission(frame: PortSubmissionFrame(
+      key: key, opcode: PortSubmissionOpcode.channelWrite.rawValue, object: object,
+      deadline: 0, argument0: bytesAddress, argument1: byteCount,
+      argument2: handlesAddress, argument3: handleCount))
+  }
+
+  /// Construct one validated ring `Channel.read` submission. The dimensions
+  /// are output capacities; the executing drain narrows them to one maximum
+  /// legal message before pinning, as the system-call form does.
+  @_semantics("tarwin.context.any")
+  public static func channelRead(
+    key: UInt64, object: UInt64, bytesAddress: UInt64, byteCapacity: UInt64,
+    handlesAddress: UInt64, handleCapacity: UInt64
+  ) -> PortSubmission? {
+    PortSubmission(frame: PortSubmissionFrame(
+      key: key, opcode: PortSubmissionOpcode.channelRead.rawValue, object: object,
+      deadline: 0, argument0: bytesAddress, argument1: byteCapacity,
+      argument2: handlesAddress, argument3: handleCapacity))
+  }
+
+  /// Construct one validated ring `Channel.call` submission naming its
+  /// 64-byte user-memory parameter block.
+  @_semantics("tarwin.context.any")
+  public static func channelCall(
+    key: UInt64, object: UInt64, deadline: UInt64, parameterBlock: UInt64
+  ) -> PortSubmission? {
+    PortSubmission(frame: PortSubmissionFrame(
+      key: key, opcode: PortSubmissionOpcode.channelCall.rawValue, object: object,
+      deadline: deadline, argument0: parameterBlock, argument1: 64))
   }
 }
 
@@ -452,6 +570,26 @@ public struct PortCallSubmission: Equatable {
     operand3 = frame.argument2
     operand4 = frame.argument3
   }
+
+  /// Re-encode this asynchronous system-call submission as its wire frame,
+  /// the inverse of `init(frame:)`. Nil when the call number cannot be
+  /// represented in namespace one's operation bits; every operand otherwise
+  /// occupies the lane this type documents, with no per-call re-ordering in
+  /// userspace.
+  @_semantics("tarwin.context.any")
+  public func frame() -> PortSubmissionFrame? {
+    guard let opcode = Self.opcode(call: call) else { return nil }
+    return PortSubmissionFrame(
+      key: key, opcode: opcode, object: operand0, deadline: deadline,
+      argument0: operand1, argument1: operand2, argument2: operand3,
+      argument3: operand4)
+  }
+
+  /// Encode this submission as the 64-byte record a userspace producer
+  /// pushes into the port's submission ring. Nil for an unrepresentable
+  /// call number.
+  @_semantics("tarwin.context.any")
+  public func record() -> RingRecord? { frame()?.record() }
 }
 
 /// Allocator-facing initializer for one fresh A.4 ring pair. The caller owns

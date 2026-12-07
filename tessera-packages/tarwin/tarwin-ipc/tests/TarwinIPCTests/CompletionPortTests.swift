@@ -351,4 +351,34 @@ final class CompletionPortTests: XCTestCase {
     }
   }
 
+  /// A completion popped from a ring is decoded through the same canonical
+  /// packet spelling the kernel encodes. This keeps every userspace consumer
+  /// from depending on private word positions.
+  func testCompletionPacketRoundTripsThroughRingRecord() {
+    var packet = PortPacket()
+    packet.key = 0x1122_3344_5566_7788
+    packet.error = 4
+    packet.subsystem = 10
+    packet.errorFlags = 1
+    packet.detail = 0xaabb_ccdd_eeff_0011
+    packet.kind = 11
+    packet.flags = 3
+    packet.result0 = 73
+    packet.result1 = 74
+    packet.aux = 88
+    packet.timestamp = 999
+    let decoded = PortPacket(record: packet.record())
+    XCTAssertEqual(decoded.key, packet.key)
+    XCTAssertEqual(decoded.error, packet.error)
+    XCTAssertEqual(decoded.subsystem, packet.subsystem)
+    XCTAssertEqual(decoded.errorFlags, packet.errorFlags)
+    XCTAssertEqual(decoded.detail, packet.detail)
+    XCTAssertEqual(decoded.kind, packet.kind)
+    XCTAssertEqual(decoded.flags, packet.flags)
+    XCTAssertEqual(decoded.result0, packet.result0)
+    XCTAssertEqual(decoded.result1, packet.result1)
+    XCTAssertEqual(decoded.aux, packet.aux)
+    XCTAssertEqual(decoded.timestamp, packet.timestamp)
+  }
+
 }

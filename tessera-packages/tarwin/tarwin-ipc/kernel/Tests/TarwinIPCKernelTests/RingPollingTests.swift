@@ -342,7 +342,43 @@ private struct HostRingPollComposition: KernelRingPollComposition {
   }
 }
 
+/// The same host composition over the host's snapshotting transfer owner.
+/// Both owner values the production adapter requests share `HostSnapshotBox`,
+/// so the test observes the exact-once consumption contract the adapter must
+/// preserve across the channel namespace and the ring context.
+private struct HostRingPollSnapshotComposition: KernelRingPollComposition {
+  typealias M = Host.Machine
+  typealias Memory = HostUserMemory
+  typealias Transfers = HostSnapshotTransfers
+
+  let host: Host
+  var channels: UnsafePointer<KernelChannelSpace> { UnsafePointer(host.channels) }
+  var routing: KernelCallRouting? { nil }
+
+  func transfers(for calls: KernelCallContext<Host.Machine>) -> HostSnapshotTransfers {
+    HostSnapshotTransfers(host: host)
+  }
+
+  func memory(
+    for process: UnsafeMutablePointer<ProcessCallState>, machine: Host.Machine
+  ) -> HostUserMemory {
+    HostUserMemory(host: host)
+  }
+
+  func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 { 0 }
+}
+
 private typealias PollChannels = KernelRingChannelComposition<HostRingPollComposition>
+private typealias SnapshotPollChannels = KernelRingChannelComposition<HostRingPollSnapshotComposition>
+
+private func snapshotChannelPoller(_ host: Host) -> KernelRingChannelPoller<SnapshotPollChannels> {
+  KernelRingChannelPoller(
+    polling: UnsafePointer(host.polling!), cpu: 0,
+    machine: Host.Machine(
+      host: host, threadSlot: host.threadCount - 1, cpuSlot: host.threadCount - 1,
+      objectWait: false),
+    channels: SnapshotPollChannels(composition: HostRingPollSnapshotComposition(host: host)))
+}
 
 private func channelPoller(
   _ host: Host, routing: KernelCallRouting? = nil, bufferAccounts: [UInt64: UInt64] = [:]
@@ -433,6 +469,57 @@ final class KernelRingChannelPollingTests: XCTestCase {
     XCTAssertEqual(host.channels.pointee.accounts!.bytes(account), 0)
   }
 
+  /// A copy-on-write write of a polled service uses the transfer owner the
+  /// production composition supplied to both halves of the ring context: the
+  /// sleeping capture is prepared before the channel commit, consumed exactly
+  /// once and finished after the operation, while the service never enters.
+  func testPolledCopyOnWriteWriteConsumesOnePreparedCapture() {
+    let host = Host(
+      channels: 2, messages: 4, queueBytes: 65_536, userWords: 8192, portCapacity: 16,
+      pollCPUs: 1, channelTransfers: true)
+    let process = host.process(handles: 16)
+    let user = ChannelRingUser(host, process)
+    let (a, b) = user.kernel.createPair()
+    XCTAssertTrue(grant(host, process))
+    var cpu = snapshotChannelPoller(host)
+
+    user.write(key: 1, a, offset: 4096, count: 16 * 1024)
+    user.read(key: 2, b, offset: 40_960, capacity: 16 * 1024)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 2))
+
+    XCTAssertEqual(
+      user.completions(),
+      [
+        RingCompletion(key: 1, error: 0, result0: 16 * 1024, result1: 0, detail: 0),
+        RingCompletion(key: 2, error: 0, result0: 16 * 1024, result1: 0, detail: 0),
+      ])
+    XCTAssertEqual(host.snapshotBox.events, ["prepare", "capture", "finish"])
+    XCTAssertTrue(host.snapshotBox.snapshots.isEmpty)
+  }
+
+  /// A polled write refused after capture preparation — here by an invalid
+  /// transferred-handle reference — never consumes that preparation. The
+  /// production adapter still finishes it exactly once, so the operation
+  /// cannot leak the snapshot it reserved before channel validation failed.
+  func testPolledCopyOnWriteRefusalReleasesItsPreparedCapture() {
+    let host = Host(
+      channels: 2, messages: 4, queueBytes: 65_536, userWords: 8192, portCapacity: 16,
+      pollCPUs: 1, channelTransfers: true)
+    let process = host.process(handles: 16)
+    let user = ChannelRingUser(host, process)
+    let (a, _) = user.kernel.createPair()
+    XCTAssertTrue(grant(host, process))
+    var cpu = snapshotChannelPoller(host)
+
+    user.write(key: 1, a, offset: 4096, count: 16 * 1024, names: [0])
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 1))
+
+    XCTAssertEqual(
+      user.completions(), [RingCompletion(key: 1, error: 2, result0: 0, result1: 0, detail: 0)])
+    XCTAssertEqual(host.snapshotBox.events, ["prepare", "finish"])
+    XCTAssertTrue(host.snapshotBox.snapshots.isEmpty)
+  }
+
   /// A message's handles move through a polled ring as through the calls.
   func testHandlesMoveThroughAPolledRing() {
     let host = Host(channels: 3, pollCPUs: 1)
@@ -479,6 +566,44 @@ final class KernelRingChannelPollingTests: XCTestCase {
       user.ring.completions(),
       [RingCompletion(key: 5, error: 0, result0: 27, result1: 0, detail: 0)])
     XCTAssertEqual(user.response(27), CallUser.message(21, reply: true, body: [3, 4, 5]))
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
+  /// §10.5 rule 2 with §16.4: a polled service that answers through its own
+  /// submission ring — the realistic shape of a service whose replies are
+  /// ring writes — has its response routed to the caller exactly as one
+  /// written by the system call, never stranded as ordinary queued input.
+  func testARingWrittenReplyOfAPolledServiceCompletesTheCall() {
+    let kernel = CallHost(channels: 2, pollCPUs: 1)
+    let host = kernel.host
+    let process = host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    let (a, b) = user.ring.kernel.createPair()
+    XCTAssertTrue(grant(host, process))
+    var cpu = channelPoller(host, routing: kernel.routing)
+
+    user.ringCall(a, transaction: 21, body: [9, 9], key: 5)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 1))
+    XCTAssertEqual(
+      user.ring.kernel.take(b).bytes, CallUser.message(21, reply: false, body: [9, 9]))
+    // The service's answer is itself a ring write record.
+    let reply = CallUser.message(21, reply: true, body: [3, 4, 5])
+    user.ring.store(reply)
+    user.ring.write(key: 6, b, count: reply.count)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 1))
+    // A quiet pass drains what the write's routing parked on the port.
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 0))
+    // The write completes with its counts; the call completes with the
+    // reply. Both land in the service's completion ring.
+    let done = Dictionary(uniqueKeysWithValues: user.ring.completions().map { ($0.key, $0) })
+    XCTAssertEqual(done[6]?.error, 0)
+    XCTAssertEqual(done[6]?.result0, UInt64(reply.count))
+    XCTAssertEqual(
+      done[5], RingCompletion(key: 5, error: 0, result0: 27, result1: 0, detail: 0))
+    XCTAssertEqual(user.response(27), reply)
+    // The reply was consumed by the call: nothing is left to read at the
+    // caller's end, and the call space holds nothing.
+    XCTAssertNotEqual(user.ring.kernel.take(a).status, 0)
     XCTAssertEqual(kernel.space.pointee.boundCount, 0)
   }
 
