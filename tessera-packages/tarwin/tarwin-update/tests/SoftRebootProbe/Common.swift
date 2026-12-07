@@ -61,9 +61,13 @@ enum StateWord: Int {
   case triesBefore = 32
   case secondary = 40
   case bootProcessor = 48
+  case rv64TrampolineInstructions = 56
+  case rv64PreJumpInstret = 64
   case parkRequest = 72
   case secondaryAlive = 80
   case oldKernelBase = 88
+  case rv64BranchHistoryIterations = 112
+  case rv64ReturnStackDepth = 120
 }
 var slotBytesOffset: Int { 96 }
 var pcrBankOffset: Int { 256 }

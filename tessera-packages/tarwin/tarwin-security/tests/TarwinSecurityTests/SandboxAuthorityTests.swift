@@ -95,7 +95,7 @@ final class SandboxAuthorityTests: XCTestCase {
 
   func testSecurityOperationsRequireSecurityResourceAndSecurityService() {
     for operation in [
-      SecurityServiceOperation.keyManagement, .attestationQuote, .sealedStorage,
+      SecurityServiceOperation.keyManagement, .cryptographicUse, .attestationQuote, .sealedStorage,
     ] {
       XCTAssertEqual(
         admitSecurityOperation(

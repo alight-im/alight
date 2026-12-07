@@ -10,6 +10,13 @@ public protocol CallProvider {
   /// uses it to decide how many register words to gather and whether a
   /// user-memory tail block must be copied before invocation.
   func argumentCount(for number: UInt64) -> UInt32?
+  /// Return ownership of `number` within this provider or composition.
+  ///
+  /// Leaf providers have unique ownership exactly where `argumentCount` is
+  /// non-nil. Static routers refine the answer so boot composition validation
+  /// can distinguish a missing implementation from a duplicated one even
+  /// though both are hidden from dispatch.
+  func ownership(of number: UInt64) -> CallProviderOwnership
   /// Must use the platform's fault-recoverable unprivileged copy. Never
   /// construct a Swift pointer directly from the user's integer address.
   mutating func copyUserWords(
@@ -33,6 +40,13 @@ public protocol CallProvider {
 }
 
 public extension CallProvider {
+  /// Leaf-provider ownership: a call the provider implements is uniquely its
+  /// own, and every other call is absent. Static composition types implement
+  /// the recursive form instead.
+  func ownership(of number: UInt64) -> CallProviderOwnership {
+    argumentCount(for: number) == nil ? .absent : .unique
+  }
+
   /// Default number-aware tail copy hook for providers that implement only the
   /// original copy operation.
   ///

@@ -7,6 +7,27 @@ import XCTest
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
   .deletingLastPathComponent().deletingLastPathComponent()
 
+/// Find an executable through the test process's PATH rather than baking one
+/// machine's toolchain installation into the repository. TRFS_XREF_PYTHON
+/// remains the explicit override for a reference interpreter with unusual
+/// dependencies; ordinary dependency-free protocol references need only a
+/// python3 already visible to the test runner.
+func executableOnSearchPath(_ name: String) -> String? {
+  for directory in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+    let path = URL(fileURLWithPath: String(directory)).appendingPathComponent(name).path
+    if FileManager.default.isExecutableFile(atPath: path) { return path }
+  }
+  return nil
+}
+
+func pythonForWireReference() throws -> String {
+  if let override = ProcessInfo.processInfo.environment["TRFS_XREF_PYTHON"], !override.isEmpty {
+    return override
+  }
+  return try XCTUnwrap(
+    executableOnSearchPath("python3"), "python3 on PATH is required for independent wire evidence")
+}
+
 /// IEEE 1619 key = data key (first 32 bytes) || tweak key (last 32 bytes).
 /// The platform crypto shim supplies only single-block AES; XTS is TRFS's XtsSector.
 struct HostXts: XtsCipher {

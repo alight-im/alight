@@ -49,7 +49,7 @@ final class MLDSA65Tests: XCTestCase {
 
   func testACVPSignatureVectorAndTampering() throws {
     let vector = try vector()
-    var work = [Int32](repeating: 0, count: 2048)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     XCTAssertTrue(verify(
       key: vector.key, message: vector.message, context: vector.context,
       signature: vector.signature, work: &work))
@@ -73,7 +73,7 @@ final class MLDSA65Tests: XCTestCase {
 
   func testRejectsMalformedSizesAndWorkspace() {
     let empty = UnsafeRawBufferPointer(start: nil, count: 0)
-    var tooSmall = [Int32](repeating: 0, count: 2047)
+    var tooSmall = [Int32](repeating: 0, count: mldsa65VerificationWorkCount - 1)
     XCTAssertFalse(
       tooSmall.withUnsafeMutableBufferPointer {
         verifyMLDSA65(key: empty, message: empty, context: empty, signature: empty, work: $0)
@@ -82,7 +82,7 @@ final class MLDSA65Tests: XCTestCase {
 
   func testVerificationCostIsFixedPerImage() throws {
     let vector = try vector()
-    var work = [Int32](repeating: 0, count: 2048)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     let started = Date()
     for _ in 0..<12 {
       XCTAssertTrue(verify(
@@ -90,5 +90,31 @@ final class MLDSA65Tests: XCTestCase {
         signature: vector.signature, work: &work))
     }
     XCTAssertLessThan(Date().timeIntervalSince(started), 8)
+  }
+
+  func testVerificationScratchCannotOverlapEvidence() throws {
+    let vector = try vector()
+    let backing = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: mldsa65VerificationWorkCount * 4, alignment: 16)
+    defer { backing.deallocate() }
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    vector.signature.withUnsafeBytes { backing.copyMemory(from: $0) }
+    let overlappingSignature = UnsafeRawBufferPointer(
+      start: backing.baseAddress, count: vector.signature.count)
+    let work = UnsafeMutableBufferPointer<Int32>(
+      start: backing.baseAddress?.assumingMemoryBound(to: Int32.self),
+      count: mldsa65VerificationWorkCount)
+    let result = vector.key.withUnsafeBytes { key in
+      vector.message.withUnsafeBytes { message in
+        vector.context.withUnsafeBytes { context in
+          verifyMLDSA65(
+            key: key, message: message, context: context,
+            signature: overlappingSignature, work: work)
+        }
+      }
+    }
+    XCTAssertFalse(result)
+    XCTAssertEqual(
+      Data(bytes: backing.baseAddress!, count: vector.signature.count), vector.signature)
   }
 }

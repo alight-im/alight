@@ -14,6 +14,7 @@ let package = Package(
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinNetFS", package: "trfs"),
         .product(name: "TarwinReadOnlyFS", package: "trfs"),
+        .product(name: "TarwinVirtioFS", package: "trfs"),
         "XrefCrypto",
       ],
       path: "Tests/ExternalReferenceTests")

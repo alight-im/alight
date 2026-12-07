@@ -274,4 +274,198 @@ final class VolumeKeyTests: XCTestCase {
     XCTAssertFalse(key.retireKey { _ in true })
     XCTAssertEqual(zeroized, [141])
   }
+
+
+  private struct VolumeCryptOutcome {
+    let plaintext: [UInt8]
+    let ciphertext: [UInt8]
+    let otherSector: [UInt8]
+    let roundTrip: [UInt8]
+    let expected: [UInt8]
+    let refusalOutput: [UInt8]
+    let originalRefusalOutput: [UInt8]
+    let encrypted: Bool
+    let otherEncrypted: Bool
+    let decrypted: Bool
+    let direct: Bool
+    let wrongMountRefused: Bool
+    let outOfRangeRefused: Bool
+    let missingRightRefused: Bool
+    let shortRefused: Bool
+    let shortOutputRefused: Bool
+  }
+
+  private func withVolumeKeyring<Result>(
+    _ body: (inout KernelKeyring, UInt64, borrowing FilesystemVolumeKey) throws -> Result
+  ) rethrows -> Result? {
+    guard let identity = identity() else { return nil }
+    var slots = [KeyringSlot](repeating: KeyringSlot(), count: 5)
+    return try slots.withUnsafeMutableBufferPointer { storage in
+      guard var keyring = KernelKeyring(storage: storage) else { return nil }
+      var pair = [UInt8](repeating: 0, count: 64)
+      for index in 0..<32 {
+        pair[index] = UInt8(truncatingIfNeeded: index &* 13 &+ 1)
+        pair[32 + index] = UInt8(truncatingIfNeeded: 255 &- index &* 7)
+      }
+      guard let reference = pair.withUnsafeMutableBytes({
+        keyring.install(material: $0, as: .storagePair)
+      }), let object = KernelKey(id: 90, kind: .filesystem, reference: reference)
+      else { return nil }
+      let volumeKey = FilesystemVolumeKey(object: object, identity: identity)
+      return try body(&keyring, reference, volumeKey)
+    }
+  }
+
+  private func volumeCrypt(
+    _ volumeKey: borrowing FilesystemVolumeKey,
+    _ keyring: borrowing KernelKeyring,
+    _ input: inout [UInt8],
+    _ output: inout [UInt8],
+    capability: KernelKeyObjectCapability,
+    mountIdentity: FilesystemVolumeIdentity,
+    sector: UInt64,
+    decrypt: Bool
+  ) -> Bool {
+    input.withUnsafeBytes { inputBytes in
+      output.withUnsafeMutableBytes { outputBytes in
+        volumeKey.storageCrypt(
+          keyring: keyring, input: inputBytes, capability: capability,
+          mountIdentity: mountIdentity, partitionRelativeSector: sector,
+          into: outputBytes, decrypt: decrypt)
+      }
+    }
+  }
+
+  func testVolumeStorageCryptBindsMountCapabilitySectorAndRoundTrips() {
+    guard let identity = identity(), let wrongEpoch = self.identity(epoch: 8),
+      let outcome = withVolumeKeyring({ keyring, reference, volumeKey in
+        var plaintext = [UInt8](repeating: 0, count: filesystemVolumeDataUnitBytes)
+        for index in 0..<plaintext.count {
+          plaintext[index] = UInt8(truncatingIfNeeded: index &* 31 &+ (index >> 7))
+        }
+        var ciphertext = [UInt8](repeating: 0xa5, count: plaintext.count)
+        var otherSector = [UInt8](repeating: 0xa5, count: plaintext.count)
+        var roundTrip = [UInt8](repeating: 0xa5, count: plaintext.count)
+        let capability = KernelKeyObjectCapability(
+          reference: reference, rights: KernelKeyRights.storage)
+        let encrypted = volumeCrypt(
+          volumeKey, keyring, &plaintext, &ciphertext, capability: capability,
+          mountIdentity: identity, sector: 17, decrypt: false)
+        let otherEncrypted = volumeCrypt(
+          volumeKey, keyring, &plaintext, &otherSector, capability: capability,
+          mountIdentity: identity, sector: 18, decrypt: false)
+        let decrypted = volumeCrypt(
+          volumeKey, keyring, &ciphertext, &roundTrip, capability: capability,
+          mountIdentity: identity, sector: 17, decrypt: true)
+
+        // Parity with the underlying keyring primitive for the same canonical
+        // sector tweak proves this composition adds admission and binding only;
+        // it must never become a second byte transformation.
+        var tweakBytes = [UInt8](repeating: 0, count: 16)
+        var expected = [UInt8](repeating: 0, count: plaintext.count)
+        let direct = tweakBytes.withUnsafeMutableBytes { tweakOut in
+          guard filesystemXTSTweak(identity: identity, partitionRelativeSector: 17, into: tweakOut)
+          else { return false }
+          return plaintext.withUnsafeBytes { input in
+            expected.withUnsafeMutableBytes { output in
+              keyring.storageCrypt(
+                input, with: capability, tweak: UnsafeRawBufferPointer(tweakOut),
+                into: output, decrypt: false)
+            }
+          }
+        }
+
+        var refusalOutput = [UInt8](repeating: 0x5c, count: plaintext.count)
+        let originalRefusalOutput = refusalOutput
+        let wrongMountRefused = !volumeCrypt(
+          volumeKey, keyring, &plaintext, &refusalOutput, capability: capability,
+          mountIdentity: wrongEpoch, sector: 17, decrypt: false)
+        let outOfRangeRefused = !volumeCrypt(
+          volumeKey, keyring, &plaintext, &refusalOutput, capability: capability,
+          mountIdentity: identity, sector: identity.sectorCount, decrypt: false)
+        let missingRightRefused = !volumeCrypt(
+          volumeKey, keyring, &plaintext, &refusalOutput,
+          capability: KernelKeyObjectCapability(reference: reference, rights: 0),
+          mountIdentity: identity, sector: 17, decrypt: false)
+        var short = Array(plaintext.dropLast())
+        let shortRefused = !volumeCrypt(
+          volumeKey, keyring, &short, &refusalOutput, capability: capability,
+          mountIdentity: identity, sector: 17, decrypt: false)
+        var shortOutput = [UInt8](repeating: 0x5c, count: plaintext.count - 1)
+        let shortOutputRefused = !volumeCrypt(
+          volumeKey, keyring, &plaintext, &shortOutput, capability: capability,
+          mountIdentity: identity, sector: 17, decrypt: false)
+        return VolumeCryptOutcome(
+          plaintext: plaintext, ciphertext: ciphertext, otherSector: otherSector,
+          roundTrip: roundTrip, expected: expected, refusalOutput: refusalOutput,
+          originalRefusalOutput: originalRefusalOutput, encrypted: encrypted,
+          otherEncrypted: otherEncrypted, decrypted: decrypted, direct: direct,
+          wrongMountRefused: wrongMountRefused, outOfRangeRefused: outOfRangeRefused,
+          missingRightRefused: missingRightRefused, shortRefused: shortRefused,
+          shortOutputRefused: shortOutputRefused)
+      })
+    else {
+      XCTFail("valid volume-key fixture rejected")
+      return
+    }
+    XCTAssertTrue(outcome.encrypted)
+    XCTAssertTrue(outcome.otherEncrypted)
+    XCTAssertTrue(outcome.decrypted)
+    XCTAssertTrue(outcome.direct)
+    XCTAssertEqual(outcome.ciphertext, outcome.expected)
+    XCTAssertNotEqual(outcome.ciphertext, outcome.plaintext)
+    XCTAssertNotEqual(outcome.otherSector, outcome.ciphertext)
+    XCTAssertEqual(outcome.roundTrip, outcome.plaintext)
+    XCTAssertEqual(outcome.refusalOutput, outcome.originalRefusalOutput)
+    XCTAssertTrue(outcome.wrongMountRefused)
+    XCTAssertTrue(outcome.outOfRangeRefused)
+    XCTAssertTrue(outcome.missingRightRefused)
+    XCTAssertTrue(outcome.shortRefused)
+    XCTAssertTrue(outcome.shortOutputRefused)
+  }
+
+  func testVolumeStorageCryptRejectsForeignCapabilityAndDestroyedKey() {
+    guard let identity = identity() else {
+      XCTFail("valid volume rejected")
+      return
+    }
+    var slots = [KeyringSlot](repeating: KeyringSlot(), count: 6)
+    slots.withUnsafeMutableBufferPointer { storage in
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("keyring rejected")
+        return
+      }
+      func install(_ first: UInt8) -> UInt64? {
+        var pair = [UInt8](repeating: first, count: 64)
+        for index in 0..<32 { pair[32 + index] = first &+ UInt8(index &+ 1) }
+        return pair.withUnsafeMutableBytes { keyring.install(material: $0, as: .storagePair) }
+      }
+      guard let reference = install(3), let foreign = install(91),
+        let object = KernelKey(id: 91, kind: .filesystem, reference: reference)
+      else {
+        XCTFail("fixture keys rejected")
+        return
+      }
+      var volumeKey = FilesystemVolumeKey(object: object, identity: identity)
+      var input = [UInt8](repeating: 0x44, count: filesystemVolumeDataUnitBytes)
+      var output = [UInt8](repeating: 0xcc, count: filesystemVolumeDataUnitBytes)
+      let foreignCapability = KernelKeyObjectCapability(
+        reference: foreign, rights: KernelKeyRights.storage)
+      XCTAssertFalse(
+        volumeCrypt(
+          volumeKey, keyring, &input, &output, capability: foreignCapability,
+          mountIdentity: identity, sector: 0, decrypt: false))
+      XCTAssertEqual(output, [UInt8](repeating: 0xcc, count: output.count))
+
+      let capability = KernelKeyObjectCapability(
+        reference: reference, rights: KernelKeyRights.storage)
+      XCTAssertTrue(volumeKey.retireKey(keyring: &keyring))
+      XCTAssertFalse(
+        volumeCrypt(
+          volumeKey, keyring, &input, &output, capability: capability,
+          mountIdentity: identity, sector: 0, decrypt: false))
+      XCTAssertEqual(output, [UInt8](repeating: 0xcc, count: output.count))
+    }
+  }
+
 }

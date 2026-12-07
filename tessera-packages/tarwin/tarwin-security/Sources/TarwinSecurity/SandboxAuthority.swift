@@ -129,7 +129,12 @@ public func networkEndpointCreationPermitted(
 }
 
 public enum SecurityServiceOperation: Equatable, Sendable {
+  /// Lifecycle custody of key objects: creation, wrapping, locking and
+  /// destruction rather than a cryptographic result.
   case keyManagement
+  /// Cryptographic use of an already live key object. The result may leave
+  /// the kernel; the key bytes never do.
+  case cryptographicUse
   case attestationQuote
   case sealedStorage
 }
@@ -159,7 +164,7 @@ public func admitSecurityOperation(
   caller: SecurityOperationCaller
 ) -> SecurityOperationAdmission {
   switch operation {
-  case .keyManagement, .attestationQuote, .sealedStorage:
+  case .keyManagement, .cryptographicUse, .attestationQuote, .sealedStorage:
     break
   }
   guard caller != .application else { return .applicationCaller }

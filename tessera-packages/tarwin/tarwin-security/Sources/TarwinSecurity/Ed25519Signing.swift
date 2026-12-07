@@ -256,11 +256,13 @@ public struct Ed25519SigningKey: ~Copyable {
 
   /// Sign `message` deterministically per RFC 8032, writing the 64-byte
   /// signature. False, with nothing written, when `signature` is not 64
-  /// bytes. The message may be any length including empty.
+  /// bytes or overlaps the message it must leave intact. The message may be
+  /// any length including empty.
   public borrowing func sign(
     _ message: UnsafeRawBufferPointer, into signature: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard signature.count == 64 else { return false }
+    guard signature.count == 64, outputDisjoint(from: message, into: signature)
+    else { return false }
     var digest = InlineArray<64, UInt8>(repeating: 0)
     var nonce = InlineArray<32, UInt8>(repeating: 0)
     var wide = InlineArray<64, Int64>(repeating: 0)

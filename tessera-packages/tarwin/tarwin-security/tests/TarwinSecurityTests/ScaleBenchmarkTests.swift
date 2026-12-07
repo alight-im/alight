@@ -409,16 +409,30 @@ final class ScaleBenchmarkTests: XCTestCase {
       softRebootBootSet: Measurement256(w0: 17, w1: 18, w2: 19, w3: 20))
     let transcript = [UInt8](repeating: 0x61, count: 96)
     let fixture = makeTpmQuoteFixture(transcript: transcript, measurements: measurements)
-    let best = bestOf(3) {
+    // One validation is fixed work over fixed-size evidence, so its cost
+    // cannot depend on how many validations ran before it: the per-operation
+    // cost of the last thousand of a long run must match the first thousand.
+    // An absolute nanosecond ceiling would measure only this machine, not the
+    // operation's scaling behavior.
+    func measure(_ iterations: Int, skipping warmup: Int) -> UInt64 {
       var accepted = 0
-      for _ in 0..<10_000 {
+      var start = DispatchTime.now().uptimeNanoseconds
+      var elapsed = UInt64(0)
+      for iteration in 0..<(warmup + iterations) {
+        if iteration == warmup { start = DispatchTime.now().uptimeNanoseconds }
         if tpmQuoteAccepted(fixture.quote, transcript: transcript, measurements: measurements, signatureValid: { _, _ in true }) {
           accepted += 1
         }
       }
-      XCTAssertEqual(accepted, 10_000)
+      elapsed = DispatchTime.now().uptimeNanoseconds - start
+      XCTAssertEqual(accepted, warmup + iterations)
+      return elapsed
     }
-    XCTAssertLessThan(best, 1_000_000_000, "fixed-cost TPM quote validation at 10k attestations")
+    _ = bestOf(3) {
+      let early = measure(1_000, skipping: 0)
+      let late = measure(1_000, skipping: 9_000)
+      XCTAssertLessThan(late, early * 2 + early / 2)
+    }
   }
 
   func testProtectedRecordTablesAtScale() throws {
@@ -437,10 +451,13 @@ final class ScaleBenchmarkTests: XCTestCase {
       func closeAlias() -> Bool { true }
       func unmaskInterrupts(_ state: Void) {}
     }
+    // Backing holds one slot more than the usable capacity exercised: slot
+    // zero is permanently sacrificial for speculation safety (section 25.8),
+    // so a table of `count` live records needs `count + 1` backing slots.
     let count = 1_000_000
-    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: count)
-    let words = UnsafeMutablePointer<UInt64>.allocate(capacity: count * 8)
-    words.initialize(repeating: 0, count: count * 8)
+    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: count + 1)
+    let words = UnsafeMutablePointer<UInt64>.allocate(capacity: (count + 1) * 8)
+    words.initialize(repeating: 0, count: (count + 1) * 8)
     defer {
       links.deallocate()
       words.deallocate()
@@ -483,7 +500,7 @@ final class ScaleBenchmarkTests: XCTestCase {
     }
     XCTAssertLessThan(imageCost, 1_000_000_000, "100k image reloads among 1M loaded images")
 
-    words.initialize(repeating: 0, count: count * 8)
+    words.initialize(repeating: 0, count: (count + 1) * 8)
     guard var processes = ProtectedEntitlementTable(links: links) else { return XCTFail("no table") }
     var slots = [UInt32](repeating: 0, count: count)
     for n in 0..<count {
@@ -541,7 +558,10 @@ final class ScaleBenchmarkTests: XCTestCase {
       func closeAlias() -> Bool { true }
       func unmaskInterrupts(_ state: Void) {}
     }
-    let kinds: UInt32 = 127
+    // One backing record is permanently sacrificial for speculation safety,
+    // so the largest directory of 64-bit-word page 512 is 126 kinds:
+    // 1 + (126 + 1) * 4 = 509 words, while 127 kinds needs 513.
+    let kinds: UInt32 = 126
     let layout = try XCTUnwrap(
       ResourceRightsDirectoryLayout(slotCount: Int(kinds), kindCount: kinds, maximumRights: 0xff))
     let directory = try XCTUnwrap(ProtectedResourceDirectory(layout: layout, pageWordCount: 512))
@@ -582,41 +602,406 @@ final class ScaleBenchmarkTests: XCTestCase {
 
   func testCapabilityCheckedKeyOperationsAtKeyringScale() {
     // A key reference resolves through one generation-checked slot, never by
-    // scanning live keys. Populate nearly 4,096 keys, then repeatedly use the
-    // last one through the full rights-admission and HMAC path.
-    let capacity = 4095
-    let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: capacity + 1)
-    defer { storage.deallocate() }
-    guard var keyring = KernelKeyring(storage: storage) else {
-      return XCTFail("scale keyring rejected")
-    }
-    var reference: UInt64 = 0
-    for index in 0..<capacity {
-      var material = [UInt8](repeating: 0, count: 32)
-      material[0] = UInt8(truncatingIfNeeded: index)
-      reference = material.withUnsafeMutableBytes {
-        keyring.install(material: $0, as: .authentication)
-      } ?? 0
-      XCTAssertNotEqual(reference, 0)
-    }
-    let capability = KernelKeyObjectCapability(
-      reference: reference, rights: KernelKeyRights.authenticate)
-    XCTAssertEqual(
-      kernelKeyUseAdmission(keyring: keyring, capability: capability, use: .authenticate),
-      .admitted)
+    // scanning live keys. Measure the complete rights-admission and HMAC path
+    // at two populations so the fixed cryptographic payload does not hide the
+    // scaling property behind a machine-dependent absolute bound.
+    func measure(liveKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: liveKeys + 1)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      var reference: UInt64 = 0
+      for index in 0..<liveKeys {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        reference = material.withUnsafeMutableBytes {
+          keyring.install(material: $0, as: .authentication)
+        } ?? 0
+        XCTAssertNotEqual(reference, 0)
+      }
+      let capability = KernelKeyObjectCapability(
+        reference: reference, rights: KernelKeyRights.authenticate)
+      XCTAssertEqual(
+        kernelKeyUseAdmission(keyring: keyring, capability: capability, use: .authenticate),
+        .admitted)
 
-    let message = [UInt8](repeating: 3, count: 64)
-    var tag = [UInt8](repeating: 0, count: 32)
-    let best = bestOf(3) {
-      for _ in 0..<10_000 {
-        let done = message.withUnsafeBytes { message in
-          tag.withUnsafeMutableBytes {
-            keyring.authenticate(message, with: capability, into: $0)
+      let message = [UInt8](repeating: 3, count: 64)
+      var tag = [UInt8](repeating: 0, count: 32)
+      return bestOf(3) {
+        for _ in 0..<500 {
+          let done = message.withUnsafeBytes { message in
+            tag.withUnsafeMutableBytes {
+              keyring.authenticate(message, with: capability, into: $0)
+            }
           }
+          XCTAssertTrue(done)
         }
-        XCTAssertTrue(done)
       }
     }
-    XCTAssertLessThan(best, 1_000_000_000, "10k capability-checked key operations at 4095 keys")
+
+    let small = measure(liveKeys: 16)
+    let large = measure(liveKeys: 4095)
+    print("capability-checked HMAC x500: \(small) ns at 16 keys, \(large) ns at 4095 keys")
+    XCTAssertLessThan(large, small * 3 + 5_000_000)
   }
+
+  func testCapabilityCheckedAuthenticationVerificationAtKeyringScale() {
+    // Verification uses the same generation-checked reference and fixed-shape
+    // authentication key path as generation. Recomputing the 64-byte test HMAC
+    // is fixed work; it must never scan unrelated live keys.
+    func measure(liveKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: liveKeys + 1)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      var reference: UInt64 = 0
+      for index in 0..<liveKeys {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        reference = material.withUnsafeMutableBytes {
+          keyring.install(material: $0, as: .authentication)
+        } ?? 0
+        XCTAssertNotEqual(reference, 0)
+      }
+      let capability = KernelKeyObjectCapability(
+        reference: reference, rights: KernelKeyRights.authenticate)
+      let message = [UInt8](repeating: 3, count: 64)
+      var tag = [UInt8](repeating: 0, count: 32)
+      let tagged = message.withUnsafeBytes { message in
+        tag.withUnsafeMutableBytes {
+          keyring.authenticate(message, with: capability, into: $0)
+        }
+      }
+      XCTAssertTrue(tagged)
+      var verdict = [UInt8(0)]
+      return bestOf(3) {
+        for _ in 0..<500 {
+          let done = message.withUnsafeBytes { message in
+            tag.withUnsafeBytes { tag in
+              verdict.withUnsafeMutableBytes {
+                keyring.verifyAuthentication(message, tag: tag, with: capability, into: $0)
+              }
+            }
+          }
+          XCTAssertTrue(done && verdict == [1])
+        }
+      }
+    }
+
+    let small = measure(liveKeys: 16)
+    let large = measure(liveKeys: 4095)
+    print("capability-checked HMAC verification x500: \(small) ns at 16 keys, \(large) ns at 4095 keys")
+    XCTAssertLessThan(large, small * 3 + 5_000_000)
+  }
+
+  func testUserKeyServiceUnlockCostDoesNotGrowWithKeyringOccupancy() {
+    // Per-user credential unlock must resolve its target and temporary
+    // wrapping custody through generation-checked slots. It may cost the
+    // password-stretching work fixed by the record, but never a scan whose
+    // cost follows the number of unrelated enrolled keys in the ring.
+    func measure(occupiedKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(
+        capacity: occupiedKeys + 3)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      for index in 0..<(occupiedKeys - 1) {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        XCTAssertNotNil(
+          material.withUnsafeMutableBytes {
+            keyring.install(material: $0, as: .authentication)
+          })
+      }
+
+      var randomByte: UInt8 = 0
+      func fill(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        for index in 0..<bytes.count {
+          randomByte &+= 1
+          bytes[index] = randomByte
+        }
+        return true
+      }
+      let credential: [UInt8] = [5, 4, 3, 2, 1]
+      var record = [UInt8](
+        repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+      let outcome = credential.withUnsafeBytes { credential in
+        record.withUnsafeMutableBytes { output in
+          performSecurityServiceUserKeyOperation(
+            keyring: &keyring,
+            operation: .enrollGenerated(
+              keyClass: .authentication,
+              credential: credential,
+              iterations: 1000,
+              into: output),
+            securityResourceAuthorized: true,
+            caller: .securityService,
+            random: fill)
+        }
+      }
+      guard case .enrolled(let reference) = outcome else {
+        XCTFail("scale enrollment failed: \(outcome)")
+        return UInt64.max
+      }
+      XCTAssertTrue(keyring.lock(reference))
+      let capability = KernelKeyObjectCapability(
+        reference: reference, rights: KernelKeyRights.authenticate)
+
+      return credential.withUnsafeBytes { credential in
+        record.withUnsafeBytes { record in
+          bestOf(2) {
+            for _ in 0..<5 {
+              XCTAssertTrue(keyring.lock(reference) || !keyring.usable(reference))
+              let result = performSecurityServiceUserKeyOperation(
+                keyring: &keyring,
+                operation: .unlock(
+                  target: capability,
+                  manageAuthorized: true,
+                  record: record,
+                  credential: credential),
+                securityResourceAuthorized: true,
+                caller: .securityService,
+                random: fill)
+              XCTAssertEqual(result, .unlocked)
+            }
+          }
+        }
+      }
+    }
+
+    let small = measure(occupiedKeys: 16)
+    let large = measure(occupiedKeys: 1024)
+    print("user-key unlock x5: \(small) ns at 16 keys, \(large) ns at 1024 keys")
+    XCTAssertLessThan(large, small * 3 + 10_000_000)
+  }
+
+  func testOneShotUserKeyUseCostDoesNotGrowWithKeyringOccupancy() {
+    // The one-shot credential operation resolves fixed slots for the target
+    // and temporary wrapping key, runs one fixed cryptographic operation and
+    // relocks the same slot. It may cost the record's password-stretching
+    // work, but never a scan of unrelated keyring occupants or prior use.
+    func measure(occupiedKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(
+        capacity: occupiedKeys + 3)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      for index in 0..<(occupiedKeys - 1) {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        XCTAssertNotNil(
+          material.withUnsafeMutableBytes {
+            keyring.install(material: $0, as: .authentication)
+          })
+      }
+
+      var randomByte: UInt8 = 0
+      func fill(_ bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        for index in 0..<bytes.count {
+          randomByte &+= 1
+          bytes[index] = randomByte
+        }
+        return true
+      }
+      let credential: [UInt8] = [5, 4, 3, 2, 1]
+      let message: [UInt8] = [9, 8, 7, 6]
+      var record = [UInt8](
+        repeating: 0, count: userKeyEnrollmentByteCount(.authentication))
+      let outcome = credential.withUnsafeBytes { credential in
+        record.withUnsafeMutableBytes { output in
+          performSecurityServiceUserKeyOperation(
+            keyring: &keyring,
+            operation: .enrollGenerated(
+              keyClass: .authentication,
+              credential: credential,
+              iterations: 1000,
+              into: output),
+            securityResourceAuthorized: true,
+            caller: .securityService,
+            random: fill)
+        }
+      }
+      guard case .enrolled(let reference) = outcome else {
+        XCTFail("scale enrollment failed: \(outcome)")
+        return UInt64.max
+      }
+      XCTAssertTrue(keyring.lock(reference))
+
+      return credential.withUnsafeBytes { credential in
+        record.withUnsafeBytes { record in
+          message.withUnsafeBytes { message in
+            bestOf(2) {
+              for _ in 0..<5 {
+                var tag = [UInt8](repeating: 0, count: 32)
+                let failure = tag.withUnsafeMutableBytes { tag in
+                  let operation = SecurityServiceKeyOperationRequest(
+                    operation: .authenticate,
+                    key: KernelKeyObjectCapability(
+                      reference: reference, rights: KernelKeyRights.authenticate),
+                    input: message,
+                    context: UnsafeRawBufferPointer(start: nil, count: 0),
+                    output: tag)
+                  return performSecurityServiceUserKeyUseOperation(
+                    keyring: &keyring,
+                    request: SecurityServiceUserKeyUseRequest(
+                      operation: operation,
+                      manageAuthorized: true,
+                      record: record,
+                      credential: credential),
+                    securityResourceAuthorized: true,
+                    caller: .securityService,
+                    random: fill)
+                }
+                XCTAssertNil(failure)
+                XCTAssertFalse(keyring.usable(reference))
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let small = measure(occupiedKeys: 16)
+    let large = measure(occupiedKeys: 1024)
+    print("one-shot user-key HMAC x5: \(small) ns at 16 keys, \(large) ns at 1024 keys")
+    XCTAssertLessThan(large, small * 3 + 10_000_000)
+  }
+
+  func testVolumeStorageCryptCostDoesNotGrowWithVolumeGeometry() {
+    // Volume use resolves a generation-checked reference and evaluates only
+    // fixed-width comparisons before one fixed-size data-unit cipher. In
+    // particular it never scans a volume's sectors or mounts, so the same
+    // operation at a near-maximum geometry must cost the same as on a small
+    // volume apart from ordinary shared-machine noise.
+    func measure(sectorCount: UInt64, sector: UInt64) -> UInt64 {
+      guard let identity = FilesystemVolumeIdentity(
+        partitionLow: 31, partitionHigh: 7,
+        firstSector: 0, sectorCount: sectorCount, keyEpoch: 1)
+      else {
+        XCTFail("scale volume identity rejected")
+        return UInt64.max
+      }
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 3)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      var pair = [UInt8](repeating: 0, count: 64)
+      for index in 0..<32 {
+        pair[index] = UInt8(truncatingIfNeeded: index &* 11 &+ 1)
+        pair[32 + index] = UInt8(truncatingIfNeeded: 255 &- index &* 5)
+      }
+      guard let reference = pair.withUnsafeMutableBytes({
+        keyring.install(material: $0, as: .storagePair)
+      }), let object = KernelKey(id: 92, kind: .filesystem, reference: reference)
+      else {
+        XCTFail("scale volume key rejected")
+        return UInt64.max
+      }
+      let volumeKey = FilesystemVolumeKey(object: object, identity: identity)
+      let capability = KernelKeyObjectCapability(
+        reference: reference, rights: KernelKeyRights.storage)
+      let input = [UInt8](repeating: 0x5a, count: filesystemVolumeDataUnitBytes)
+      var output = [UInt8](repeating: 0, count: filesystemVolumeDataUnitBytes)
+      return input.withUnsafeBytes { inputBytes in
+        output.withUnsafeMutableBytes { outputBytes in
+          bestOf(2) {
+            for _ in 0..<5 {
+              XCTAssertTrue(
+                volumeKey.storageCrypt(
+                  keyring: keyring, input: inputBytes, capability: capability,
+                  mountIdentity: identity, partitionRelativeSector: sector,
+                  into: outputBytes, decrypt: false))
+            }
+          }
+        }
+      }
+    }
+
+    let small = measure(sectorCount: 16, sector: 15)
+    let large = measure(sectorCount: UInt64.max, sector: UInt64.max - 1)
+    print("volume XTS x5: \(small) ns on 16 sectors, \(large) ns at maximum geometry")
+    XCTAssertLessThan(large, small * 3 + 5_000_000)
+  }
+
+  func testMeasurementBoundSealingCostDoesNotGrowWithKeyringOccupancy() {
+    // Measurement-bound sealing derives one fixed digest and runs one
+    // fixed-shape seal through a generation-checked slot. It may never scan
+    // the unrelated keys of the ring, so the same operation in a nearly full
+    // keyring must cost what it costs in a small one apart from ordinary
+    // shared-machine noise.
+    func measure(occupiedKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(
+        capacity: occupiedKeys + 3)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      for index in 0..<(occupiedKeys - 1) {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        XCTAssertNotNil(
+          material.withUnsafeMutableBytes {
+            keyring.install(material: $0, as: .authentication)
+          })
+      }
+      var sealingMaterial = [UInt8](repeating: 0x3d, count: 32)
+      guard let key = sealingMaterial.withUnsafeMutableBytes({
+        keyring.install(material: $0, as: .sealing)
+      }) else {
+        XCTFail("scale sealing key rejected")
+        return UInt64.max
+      }
+      let measurements = BootMeasurements(
+        bootSet: Measurement256(w0: 1, w1: 2, w2: 3, w3: 4),
+        bootConfiguration: Measurement256(w0: 5, w1: 6, w2: 7, w3: 8),
+        earlyProcesses: Measurement256(w0: 9, w1: 10, w2: 11, w3: 12),
+        systemSnapshot: Measurement256(w0: 13, w1: 14, w2: 15, w3: 16),
+        softRebootBootSet: Measurement256(w0: 0, w1: 0, w2: 0, w3: 0))
+      let plaintext = [UInt8](repeating: 0x5a, count: 96)
+      let nonce = [UInt8](41...56)
+      guard let total = sealedStorageByteCount(
+        payloadBytes: plaintext.count, contextBytes: bootMeasurementSealingContextBytes)
+      else {
+        XCTFail("scale byte count rejected")
+        return UInt64.max
+      }
+      var output = [UInt8](repeating: 0, count: total)
+      return plaintext.withUnsafeBytes { plaintextBytes in
+        nonce.withUnsafeBytes { nonceBytes in
+          output.withUnsafeMutableBytes { outputBytes in
+            bestOf(2) {
+              for _ in 0..<5 {
+                XCTAssertTrue(
+                  sealStorageBoundToBootMeasurements(
+                    keyring: keyring, key: key, measurements: measurements,
+                    plaintext: plaintextBytes, nonce: nonceBytes, into: outputBytes))
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let small = measure(occupiedKeys: 16)
+    let large = measure(occupiedKeys: 1024)
+    print("measurement-bound seal x5: \(small) ns at 16 keys, \(large) ns at 1024 keys")
+    XCTAssertLessThan(large, small * 3 + 5_000_000)
+  }
+
 }

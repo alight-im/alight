@@ -69,13 +69,17 @@ public func x64ValidUserControlFlowState(
 /// for a shadow-stack page.  The page remains user-accessible and executable
 /// is always disabled; only shadow-stack instructions may write it.
 @_semantics("tarwin.context.any")
-public func x64UserShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 {
-  if paBits < 32 || paBits > 52 || pa & 4095 != 0 || pa == 0
-    || pa >= UInt64(1) << UInt64(paBits)
-  {
+public func x64UserShadowStackPage(
+  _ pa: UInt64, paBits: UInt8, encryption: X64MemoryEncryptionEncoding? = nil
+) -> UInt64 {
+  guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+    let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption),
+    x64MemoryEncryptionExtentValid(pa, size: 4096, dataAddressBits: dataWidth)
+  else { return 0 }
+  if pa == 0 {
     return 0
   }
-  return pa | 1 | (1 << 2) | (1 << 6) | (UInt64(1) << 63)
+  return pa | 1 | (1 << 2) | (1 << 6) | encryptionBit | (UInt64(1) << 63)
 }
 
 @_semantics("tarwin.context.any")

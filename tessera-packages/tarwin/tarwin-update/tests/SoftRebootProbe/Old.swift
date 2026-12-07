@@ -26,7 +26,7 @@ import TarwinUpdateAuthority
     _ trampoline: UInt64)
 #else
   @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
-    _ entry: UInt64, _ block: UInt64, _ hart: UInt64, _ trampoline: UInt64)
+    _ entry: UInt64, _ block: UInt64, _ hart: UInt64, _ trampoline: UInt64, _ state: UInt64)
 #endif
 
 /// What the machine holds of the train to reboot into, as
@@ -247,7 +247,8 @@ struct OldKernel: SoftRebootPlatform {
       probe_enter_trampoline(
         jump.entry, jump.blockAddress, jump.third, jump.fourth, jump.trampoline)
     #else
-      probe_enter_trampoline(jump.entry, jump.blockAddress, jump.third, jump.trampoline)
+      probe_enter_trampoline(
+        jump.entry, jump.blockAddress, jump.third, jump.trampoline, stateAddress)
     #endif
   }
 }

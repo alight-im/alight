@@ -739,6 +739,99 @@ final class SecureElementKeyTests: XCTestCase {
     }
   }
 
+  func testSecureElementFilesystemVolumeKeyObjectIsMountBoundAndPrevalidatesObjectID() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x72, identifierByte: 0x35)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let identity = try XCTUnwrap(
+          FilesystemVolumeIdentity(
+            partitionLow: 71, partitionHigh: 17, firstSector: 128,
+            sectorCount: 256, keyEpoch: 9))
+        let contextCapacity = filesystemVolumeKeyContextByteCount()
+        let contextStorage = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: contextCapacity, alignment: 8)
+        contextStorage.initializeMemory(as: UInt8.self, repeating: 0xcc)
+        defer {
+          contextStorage.initializeMemory(as: UInt8.self, repeating: 0)
+          contextStorage.deallocate()
+        }
+
+        let commandCount = registers.commands.count
+        XCTAssertTrue(
+          deriveSecureElementFilesystemVolumeKeyObject(
+            secureElement: &element, keyring: &keyring, identity: identity,
+            objectID: 0, contextStorage: contextStorage, keyScratch: keyScratch) == nil)
+        XCTAssertEqual(keyring.liveCount, 0)
+        XCTAssertEqual(registers.commands.count, commandCount)
+
+        guard
+          let volumeKey = deriveSecureElementFilesystemVolumeKeyObject(
+            secureElement: &element, keyring: &keyring, identity: identity,
+            objectID: 701, contextStorage: contextStorage, keyScratch: keyScratch)
+        else {
+          XCTFail("secure-element volume key object rejected")
+          return
+        }
+        XCTAssertEqual(volumeKey.objectID, 701)
+        var reference: UInt64 = 0
+        XCTAssertNotNil(
+          volumeKey.operate(forMount: identity) { backend in
+            reference = backend
+            return backend
+          })
+        XCTAssertNotEqual(reference, 0)
+        XCTAssertTrue(keyring.usable(reference))
+
+        var input = [UInt8](repeating: 0, count: filesystemVolumeDataUnitBytes)
+        for index in 0..<input.count {
+          input[index] = UInt8(truncatingIfNeeded: index &* 17 &+ 3)
+        }
+        var ciphertext = [UInt8](repeating: 0xa5, count: input.count)
+        var roundTrip = [UInt8](repeating: 0xa5, count: input.count)
+        let capability = KernelKeyObjectCapability(
+          reference: reference, rights: KernelKeyRights.storage)
+        let encrypted = input.withUnsafeBytes { inputBytes in
+          ciphertext.withUnsafeMutableBytes { outputBytes in
+            volumeKey.storageCrypt(
+              keyring: keyring, input: inputBytes, capability: capability,
+              mountIdentity: identity, partitionRelativeSector: 3,
+              into: outputBytes, decrypt: false)
+          }
+        }
+        XCTAssertTrue(encrypted)
+        let decrypted = ciphertext.withUnsafeBytes { inputBytes in
+          roundTrip.withUnsafeMutableBytes { outputBytes in
+            volumeKey.storageCrypt(
+              keyring: keyring, input: inputBytes, capability: capability,
+              mountIdentity: identity, partitionRelativeSector: 3,
+              into: outputBytes, decrypt: true)
+          }
+        }
+        XCTAssertTrue(decrypted)
+        XCTAssertEqual(roundTrip, input)
+
+        let wrongEpoch = try XCTUnwrap(
+          FilesystemVolumeIdentity(
+            partitionLow: 71, partitionHigh: 17, firstSector: 128,
+            sectorCount: 256, keyEpoch: 10))
+        XCTAssertNil(volumeKey.operate(forMount: wrongEpoch) { $0 })
+        var refusedOutput = [UInt8](repeating: 0x5c, count: input.count)
+        let wrongMountRefused = input.withUnsafeBytes { inputBytes in
+          refusedOutput.withUnsafeMutableBytes { outputBytes in
+            volumeKey.storageCrypt(
+              keyring: keyring, input: inputBytes, capability: capability,
+              mountIdentity: wrongEpoch, partitionRelativeSector: 3,
+              into: outputBytes, decrypt: false)
+          }
+        }
+        XCTAssertFalse(wrongMountRefused)
+        XCTAssertEqual(refusedOutput, [UInt8](repeating: 0x5c, count: input.count))
+        XCTAssertEqual(keyring.liveCount, 1)
+      }
+    }
+  }
+
   func testHardwareRootFailureInstallsNothingAndBackingOverlapIsEraseNothing() throws {
     try withSecureElementKeyring(capacity: 4) { keyring, backing in
       try withSecureElementScratchPair { mailboxScratch, keyScratch in

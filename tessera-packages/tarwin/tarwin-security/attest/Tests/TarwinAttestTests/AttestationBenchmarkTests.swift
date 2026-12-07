@@ -1,7 +1,9 @@
 import TarwinBoot
 import TarwinSecurity
+import TarwinSecurityService
 import XCTest
 @testable import TarwinAttest
+import TarwinAttestService
 
 private func benchmarkInline32(_ byte: UInt8) -> InlineArray<32, UInt8> {
   InlineArray<32, UInt8>(repeating: byte)
@@ -62,6 +64,28 @@ private func bestOf(_ repetitions: Int, _ body: () -> Void) -> UInt64 {
     if cost < best { best = cost }
   }
   return best
+}
+
+private func benchmarkReadyServiceState() -> TarwinAttestationState? {
+  let bootSet = benchmarkInline32(1)
+  let configuration = benchmarkInline32(2)
+  let records = benchmarkEvent(8, "Tarwin boot set", digest: bootSet)
+    + benchmarkEvent(9, "Tarwin boot configuration", digest: configuration)
+  let proof = benchmarkLog(records).withUnsafeBytes {
+    verifyTarbootMeasurementHandoff(
+      $0, bootSetDigest: bootSet, bootConfigurationDigest: configuration,
+      expectDeveloperMode: false)
+  }
+  guard case .success(let handoff) = proof,
+    var state = TarwinAttestationState(
+      handoff: handoff,
+      bootSecurity: BootSecurityState(
+        secureBoot: true, debugImage: false, developerMode: false,
+        installationKind: .certified, softReboot: false),
+      earlyProcessCount: 0),
+    state.measureSystemSnapshot(rootDigest: benchmarkInline32(3), extendAndVerify: { _ in true })
+  else { return nil }
+  return state
 }
 
 final class AttestationBenchmarkTests: XCTestCase {
@@ -228,5 +252,64 @@ final class AttestationBenchmarkTests: XCTestCase {
     XCTAssertLessThan(
       paddedCost, compactCost * 8,
       "PCR-read validation remains input-linear across representation padding")
+  }
+
+  func testMeasuredAttestationOperationCostDoesNotGrowWithRequestHistory() throws {
+    let state = try XCTUnwrap(benchmarkReadyServiceState())
+    let nonce = [UInt8](repeating: 7, count: 16)
+    let certificate: [UInt8] = [1, 2, 3, 4]
+    var transcript = [UInt8](repeating: 0, count: 512)
+    var quote = [UInt8](repeating: 0, count: 64)
+    var output = [UInt8](repeating: 0, count: 512)
+    var issued = 0
+
+    func batch(_ count: Int) {
+      for _ in 0..<count {
+        let result = nonce.withUnsafeBytes { nonceBytes in
+          certificate.withUnsafeBytes { certificateBytes in
+            transcript.withUnsafeMutableBytes { transcriptBytes in
+              quote.withUnsafeMutableBytes { quoteBytes in
+                output.withUnsafeMutableBytes { outputBytes in
+                  performMeasuredSecurityServiceAttestation(
+                    state: state,
+                    securityResourceAuthorized: true,
+                    caller: .securityService,
+                    challengerNonce: nonceBytes,
+                    deviceIdentityCertificate: certificateBytes,
+                    transcriptStorage: transcriptBytes,
+                    quoteStorage: quoteBytes,
+                    into: outputBytes) { _, quoteOutput in
+                      quoteOutput[0] = 1
+                      quoteOutput[1] = 2
+                      quoteOutput[2] = 3
+                      return 3
+                    }
+                }
+              }
+            }
+          }
+        }
+        if case .success = result { issued += 1 }
+      }
+    }
+
+    // The boundary keeps no request log, measurement log or growing issuer
+    // state: after ten thousand envelopes the same fixed transcript, quote
+    // and envelope serialization must cost what it cost at the first batch.
+    // The first two batches establish the early cost; the remaining batches
+    // build request history and the final two establish the late cost. The
+    // loose ratio absorbs shared-host load while still exposing a scan or
+    // retention cost linear in prior requests.
+    var early = UInt64.max
+    var late = UInt64.max
+    for round in 0..<20 {
+      let cost = bestOf(1) { batch(500) }
+      if round < 2 {
+        early = min(early, cost)
+      } else if round >= 18 {
+        late = min(late, cost)
+      }
+    }
+    XCTAssertEqual(issued == 10_000 && late < early * 4, true)
   }
 }

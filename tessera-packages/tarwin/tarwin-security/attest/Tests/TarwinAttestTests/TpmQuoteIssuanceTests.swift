@@ -276,8 +276,8 @@ final class TpmQuoteMeasuredIssuanceTests: XCTestCase {
     var backing = [UInt8](repeating: 0x53, count: 768)
     var quoteStorage = [UInt8](repeating: 0, count: 512)
 
-    let statement = backing.withUnsafeMutableBytes { whole in
-      quoteStorage.withUnsafeMutableBytes { quote in
+    let statement: AttestationStatement? = backing.withUnsafeMutableBytes { whole in
+      quoteStorage.withUnsafeMutableBytes { quote -> AttestationStatement? in
         guard let base = whole.baseAddress else { return nil }
         return issueMeasuredTpmAttestationStatement(
           state: state, challengerNonce: [UInt8](repeating: 7, count: 16),

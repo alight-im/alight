@@ -309,6 +309,15 @@ struct X64IdentityRootTests {
           evidence: evidence, loadedImageExtents: $0, physicalMemory: PhysicalBytes(bytes: memory))
       }
       #expect(valid)
+      // The writer's return is the exact control-bit-free CR3 value the
+      // trampoline installs; introducing PCID residue makes the same root
+      // unclean for the entered kernel.
+      #expect(
+        SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: 0x8000_0011, cr3: root, cr4: 0x20, efer: 0x500, rflags: 2))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: 0x8000_0011, cr3: root | 1, cr4: 0x20, efer: 0x500, rflags: 2))
       // Without the tables the same evidence fails.
       let empty = extents.withUnsafeBufferPointer {
         x64KernelEntryStateValid(

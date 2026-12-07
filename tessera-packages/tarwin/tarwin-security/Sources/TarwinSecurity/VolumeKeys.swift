@@ -31,7 +31,11 @@ public struct FilesystemVolumeIdentity: Equatable, Sendable {
 
 private let filesystemKeyDomain: StaticString = "Tarwin TRFS XTS key v1"
 private let filesystemKeyCipherAES256XTS: UInt32 = 1
-private let filesystemKeySectorBytes: UInt32 = 4096
+/// Bytes in one TRFS logical storage data unit. The canonical derivation
+/// context fixes this geometry, so a volume key is never used for a
+/// different data-unit size.
+public let filesystemVolumeDataUnitBytes = 4096
+private let filesystemKeySectorBytes: UInt32 = UInt32(filesystemVolumeDataUnitBytes)
 
 /// Exact size of the canonical volume-key derivation context.
 public func filesystemVolumeKeyContextByteCount() -> Int {
@@ -117,6 +121,56 @@ public struct FilesystemVolumeKey: ~Copyable {
     object.retire(zeroizeReference: zeroizeReference)
   }
 
+  /// Retire a keyring-backed volume key through the canonical destruction
+  /// operation. This closes both authorities together: the non-copyable
+  /// object can never operate again, and generation-checked capabilities
+  /// already held by storage compositions stop resolving to clear key
+  /// material. False means keyring zeroization was uncertain; even then the
+  /// object remains retired rather than leaving one authority path open.
+  public mutating func retireKey(keyring: inout KernelKeyring) -> Bool {
+    retireKey { reference in keyring.destroy(reference) }
+  }
+
+  /// Encrypt or decrypt exactly one TRFS logical data unit for this volume
+  /// through the kernel keyring, without exposing the key pair.
+  ///
+  /// This is the canonical use boundary joining the three facts Tarwin
+  /// binds separately: this non-copyable object proves the exact mount
+  /// identity whose canonical context derived the key; the resolved object
+  /// capability must name the same backend reference and carry `.storageXTS`;
+  /// and the sector index must belong to the volume before it is encoded as
+  /// the 128-bit little-endian XTS tweak. `input` and `output` are exactly
+  /// one logical data unit and follow the keyring operation's disjointness
+  /// and write-nothing rules. A wrong mount, mismatched capability, missing
+  /// right, locked or destroyed key, out-of-range sector, malformed data unit
+  /// or overlapping storage writes no output byte.
+  public func storageCrypt(
+    keyring: borrowing KernelKeyring,
+    input: UnsafeRawBufferPointer,
+    capability: KernelKeyObjectCapability,
+    mountIdentity: FilesystemVolumeIdentity,
+    partitionRelativeSector: UInt64,
+    into output: UnsafeMutableRawBufferPointer,
+    decrypt: Bool
+  ) -> Bool {
+    guard input.count == filesystemVolumeDataUnitBytes,
+      output.count == filesystemVolumeDataUnitBytes,
+      partitionRelativeSector < identity.sectorCount,
+      let reference = operate(forMount: mountIdentity, { $0 }),
+      capability.reference == reference
+    else { return false }
+    var tweak = InlineArray<16, UInt8>(repeating: 0)
+    return withUnsafeMutableBytes(of: &tweak) { tweakBytes in
+      guard filesystemXTSTweak(
+        identity: identity, partitionRelativeSector: partitionRelativeSector,
+        into: tweakBytes)
+      else { return false }
+      return keyring.storageCrypt(
+        input, with: capability, tweak: UnsafeRawBufferPointer(tweakBytes),
+        into: output, decrypt: decrypt)
+    }
+  }
+
   /// Encode one partition-relative sector index as the 128-bit little-endian
   /// XTS data-unit sequence number required by TRFS. The sector must belong
   /// to this volume; callers translate partition-relative addresses before
@@ -146,6 +200,21 @@ public func filesystemXTSTweak(
   return true
 }
 
+/// Mint the unique volume-key object for a backend reference whose key was
+/// derived under exactly `identity` by trusted kernel or secure-element
+/// code. This factory is the module boundary used by hardware adapters: it
+/// does not derive authority from the integers, it merely binds the already
+/// installed backend reference into the non-copyable object that enforces
+/// exact-mount use. `id` is the kernel object system's fresh object
+/// identifier and `reference` must be nonzero.
+public func filesystemVolumeKeyObject(
+  id: UInt64, reference: UInt64, identity: FilesystemVolumeIdentity
+) -> FilesystemVolumeKey? {
+  guard let object = KernelKey(id: id, kind: .filesystem, reference: reference)
+  else { return nil }
+  return FilesystemVolumeKey(object: object, identity: identity)
+}
+
 /// Derive and mint the nonexportable AES-256-XTS key pair for one volume and
 /// epoch through the trusted kernel or secure-element backend.
 ///
@@ -173,10 +242,10 @@ public func deriveFilesystemVolumeKey(
   }
   let context = UnsafeRawBufferPointer(start: contextStorage.baseAddress, count: contextCount)
   guard let reference = parent.operate({ reference in derive(reference, context) }),
-    reference != 0,
-    let object = KernelKey(id: objectID, kind: .filesystem, reference: reference)
+    reference != 0
   else { return nil }
-  return FilesystemVolumeKey(object: object, identity: identity)
+  return filesystemVolumeKeyObject(
+    id: objectID, reference: reference, identity: identity)
 }
 
 /// Derive the volume key inside the kernel keyring: the software backend of

@@ -7,7 +7,9 @@
  * and the page holding this code mapped at its physical address.  It leaves
  * the CPU in the kernel entry state of section 6.6: EL2, MMU off, the range
  * [clean_start, clean_end) clean to the point of coherency, interrupts
- * masked, x0 = physical address of the boot information block.  The caller
+ * masked, x0 = physical address of the boot information block.  Security,
+ * debug, timer and exception-vector control of the kernel being replaced is
+ * neutralized before the branch.  The caller
  * cleans whatever else the new kernel reads before it turns its own caches
  * on (tarwin_soft_reboot_clean) and passes the loaded images here.
  *
@@ -16,8 +18,9 @@
  * to the reserved trampoline page and branches to the copy.
  */
 .arch armv8.5-a
-/* MTE encodings are conditional at execution time. */
+/* MTE and prediction-restriction encodings are conditional at execution time. */
 .arch_extension memtag
+.arch_extension predres2
 
 .section .text.tarwin_soft_reboot,"ax"
 .balign 16
@@ -38,6 +41,281 @@ tarwin_soft_reboot_trampoline:
     add x2, x2, x5
     b 1b
 2:  dsb sy
+    /* Hardware debugging is execution-control residue of the same kind as
+     * control-flow state.  A surviving breakpoint can stop the entered kernel
+     * before it has installed its section 28.5 session, while the address
+     * registers carry where the replaced kernel chose execution or memory
+     * access to stop.  Debug is implementation-counted rather than fixed at
+     * four slots, so the resource counts come from ID_AA64DFR0_EL1.  A CPU
+     * admitted to Tarwin implements the Armv8 debug architecture; a lower
+     * DebugVer means the count fields are not usable evidence and there are
+     * no architectural slots here to clear.  Once the locks and hypervisor
+     * controls are neutral, MDSCR is written so global matching and stepping
+     * are closed before any indexed control or address
+     * word is changed.  Status bits such as the debug-channel full flags are
+     * not enables and cannot be forced into an exact-zero contract. */
+    mrs x4, id_aa64dfr0_el1
+    and x5, x4, #0xf
+    cmp x5, #6                  /* DebugVer: Armv8.0 debug */
+    b.lo 98f
+    /* Hypervisor debug trapping/routing and the two debug locks are also
+     * execution-control residue.  Clear them before touching the indexed
+     * banks: an OS lock makes those writes ineffective, while inherited
+     * MDCR controls decide whose debug architecture the first instructions
+     * observe.  The entered kernel republishes whichever trap or performance
+     * controls its own composition admits. */
+    msr mdcr_el2, xzr
+    msr osdlr_el1, xzr
+    msr oslar_el1, xzr
+    isb
+    msr mdscr_el1, xzr
+    isb
+    ubfx x5, x4, #12, #4
+    cbz x5, 98f                 /* the architecture implements at least two */
+    add x5, x5, #1              /* implemented breakpoints */
+    ubfx x6, x4, #20, #4
+    cbz x6, 98f                 /* the architecture implements at least two */
+    add x6, x6, #1              /* implemented watchpoints */
+    cmp x5, #1
+    b.lt 10f
+    msr s2_0_c0_c0_5, xzr     /* DBGBCR0_EL1 */
+    cmp x5, #2
+    b.lt 10f
+    msr s2_0_c0_c1_5, xzr     /* DBGBCR1_EL1 */
+    cmp x5, #3
+    b.lt 10f
+    msr s2_0_c0_c2_5, xzr     /* DBGBCR2_EL1 */
+    cmp x5, #4
+    b.lt 10f
+    msr s2_0_c0_c3_5, xzr     /* DBGBCR3_EL1 */
+    cmp x5, #5
+    b.lt 10f
+    msr s2_0_c0_c4_5, xzr     /* DBGBCR4_EL1 */
+    cmp x5, #6
+    b.lt 10f
+    msr s2_0_c0_c5_5, xzr     /* DBGBCR5_EL1 */
+    cmp x5, #7
+    b.lt 10f
+    msr s2_0_c0_c6_5, xzr     /* DBGBCR6_EL1 */
+    cmp x5, #8
+    b.lt 10f
+    msr s2_0_c0_c7_5, xzr     /* DBGBCR7_EL1 */
+    cmp x5, #9
+    b.lt 10f
+    msr s2_0_c0_c8_5, xzr     /* DBGBCR8_EL1 */
+    cmp x5, #10
+    b.lt 10f
+    msr s2_0_c0_c9_5, xzr     /* DBGBCR9_EL1 */
+    cmp x5, #11
+    b.lt 10f
+    msr s2_0_c0_c10_5, xzr     /* DBGBCR10_EL1 */
+    cmp x5, #12
+    b.lt 10f
+    msr s2_0_c0_c11_5, xzr     /* DBGBCR11_EL1 */
+    cmp x5, #13
+    b.lt 10f
+    msr s2_0_c0_c12_5, xzr     /* DBGBCR12_EL1 */
+    cmp x5, #14
+    b.lt 10f
+    msr s2_0_c0_c13_5, xzr     /* DBGBCR13_EL1 */
+    cmp x5, #15
+    b.lt 10f
+    msr s2_0_c0_c14_5, xzr     /* DBGBCR14_EL1 */
+    cmp x5, #16
+    b.lt 10f
+    msr s2_0_c0_c15_5, xzr     /* DBGBCR15_EL1 */
+10:
+    cmp x6, #1
+    b.lt 20f
+    msr s2_0_c0_c0_7, xzr     /* DBGWCR0_EL1 */
+    cmp x6, #2
+    b.lt 20f
+    msr s2_0_c0_c1_7, xzr     /* DBGWCR1_EL1 */
+    cmp x6, #3
+    b.lt 20f
+    msr s2_0_c0_c2_7, xzr     /* DBGWCR2_EL1 */
+    cmp x6, #4
+    b.lt 20f
+    msr s2_0_c0_c3_7, xzr     /* DBGWCR3_EL1 */
+    cmp x6, #5
+    b.lt 20f
+    msr s2_0_c0_c4_7, xzr     /* DBGWCR4_EL1 */
+    cmp x6, #6
+    b.lt 20f
+    msr s2_0_c0_c5_7, xzr     /* DBGWCR5_EL1 */
+    cmp x6, #7
+    b.lt 20f
+    msr s2_0_c0_c6_7, xzr     /* DBGWCR6_EL1 */
+    cmp x6, #8
+    b.lt 20f
+    msr s2_0_c0_c7_7, xzr     /* DBGWCR7_EL1 */
+    cmp x6, #9
+    b.lt 20f
+    msr s2_0_c0_c8_7, xzr     /* DBGWCR8_EL1 */
+    cmp x6, #10
+    b.lt 20f
+    msr s2_0_c0_c9_7, xzr     /* DBGWCR9_EL1 */
+    cmp x6, #11
+    b.lt 20f
+    msr s2_0_c0_c10_7, xzr     /* DBGWCR10_EL1 */
+    cmp x6, #12
+    b.lt 20f
+    msr s2_0_c0_c11_7, xzr     /* DBGWCR11_EL1 */
+    cmp x6, #13
+    b.lt 20f
+    msr s2_0_c0_c12_7, xzr     /* DBGWCR12_EL1 */
+    cmp x6, #14
+    b.lt 20f
+    msr s2_0_c0_c13_7, xzr     /* DBGWCR13_EL1 */
+    cmp x6, #15
+    b.lt 20f
+    msr s2_0_c0_c14_7, xzr     /* DBGWCR14_EL1 */
+    cmp x6, #16
+    b.lt 20f
+    msr s2_0_c0_c15_7, xzr     /* DBGWCR15_EL1 */
+20:
+    cmp x5, #1
+    b.lt 30f
+    msr s2_0_c0_c0_4, xzr     /* DBGBVR0_EL1 */
+    cmp x5, #2
+    b.lt 30f
+    msr s2_0_c0_c1_4, xzr     /* DBGBVR1_EL1 */
+    cmp x5, #3
+    b.lt 30f
+    msr s2_0_c0_c2_4, xzr     /* DBGBVR2_EL1 */
+    cmp x5, #4
+    b.lt 30f
+    msr s2_0_c0_c3_4, xzr     /* DBGBVR3_EL1 */
+    cmp x5, #5
+    b.lt 30f
+    msr s2_0_c0_c4_4, xzr     /* DBGBVR4_EL1 */
+    cmp x5, #6
+    b.lt 30f
+    msr s2_0_c0_c5_4, xzr     /* DBGBVR5_EL1 */
+    cmp x5, #7
+    b.lt 30f
+    msr s2_0_c0_c6_4, xzr     /* DBGBVR6_EL1 */
+    cmp x5, #8
+    b.lt 30f
+    msr s2_0_c0_c7_4, xzr     /* DBGBVR7_EL1 */
+    cmp x5, #9
+    b.lt 30f
+    msr s2_0_c0_c8_4, xzr     /* DBGBVR8_EL1 */
+    cmp x5, #10
+    b.lt 30f
+    msr s2_0_c0_c9_4, xzr     /* DBGBVR9_EL1 */
+    cmp x5, #11
+    b.lt 30f
+    msr s2_0_c0_c10_4, xzr     /* DBGBVR10_EL1 */
+    cmp x5, #12
+    b.lt 30f
+    msr s2_0_c0_c11_4, xzr     /* DBGBVR11_EL1 */
+    cmp x5, #13
+    b.lt 30f
+    msr s2_0_c0_c12_4, xzr     /* DBGBVR12_EL1 */
+    cmp x5, #14
+    b.lt 30f
+    msr s2_0_c0_c13_4, xzr     /* DBGBVR13_EL1 */
+    cmp x5, #15
+    b.lt 30f
+    msr s2_0_c0_c14_4, xzr     /* DBGBVR14_EL1 */
+    cmp x5, #16
+    b.lt 30f
+    msr s2_0_c0_c15_4, xzr     /* DBGBVR15_EL1 */
+30:
+    cmp x6, #1
+    b.lt 40f
+    msr s2_0_c0_c0_6, xzr     /* DBGWVR0_EL1 */
+    cmp x6, #2
+    b.lt 40f
+    msr s2_0_c0_c1_6, xzr     /* DBGWVR1_EL1 */
+    cmp x6, #3
+    b.lt 40f
+    msr s2_0_c0_c2_6, xzr     /* DBGWVR2_EL1 */
+    cmp x6, #4
+    b.lt 40f
+    msr s2_0_c0_c3_6, xzr     /* DBGWVR3_EL1 */
+    cmp x6, #5
+    b.lt 40f
+    msr s2_0_c0_c4_6, xzr     /* DBGWVR4_EL1 */
+    cmp x6, #6
+    b.lt 40f
+    msr s2_0_c0_c5_6, xzr     /* DBGWVR5_EL1 */
+    cmp x6, #7
+    b.lt 40f
+    msr s2_0_c0_c6_6, xzr     /* DBGWVR6_EL1 */
+    cmp x6, #8
+    b.lt 40f
+    msr s2_0_c0_c7_6, xzr     /* DBGWVR7_EL1 */
+    cmp x6, #9
+    b.lt 40f
+    msr s2_0_c0_c8_6, xzr     /* DBGWVR8_EL1 */
+    cmp x6, #10
+    b.lt 40f
+    msr s2_0_c0_c9_6, xzr     /* DBGWVR9_EL1 */
+    cmp x6, #11
+    b.lt 40f
+    msr s2_0_c0_c10_6, xzr     /* DBGWVR10_EL1 */
+    cmp x6, #12
+    b.lt 40f
+    msr s2_0_c0_c11_6, xzr     /* DBGWVR11_EL1 */
+    cmp x6, #13
+    b.lt 40f
+    msr s2_0_c0_c12_6, xzr     /* DBGWVR12_EL1 */
+    cmp x6, #14
+    b.lt 40f
+    msr s2_0_c0_c13_6, xzr     /* DBGWVR13_EL1 */
+    cmp x6, #15
+    b.lt 40f
+    msr s2_0_c0_c14_6, xzr     /* DBGWVR14_EL1 */
+    cmp x6, #16
+    b.lt 40f
+    msr s2_0_c0_c15_6, xzr     /* DBGWVR15_EL1 */
+40:
+    isb
+    b 99f
+    /* A CPU without the Armv8 debug architecture, or one reporting fewer
+     * than the architecture's two implemented breakpoint or watchpoint
+     * slots, cannot be made neutral by this trampoline.  Entering anyway
+     * would let invisible indexed execution-control residue cross the jump,
+     * so the copied page stops rather than manufacturing a half-valid
+     * handoff.  Interrupts are already masked; the loop is terminal. */
+98: wfi
+    b 98b
+99:
+
+    /* The architectural countdown timers are execution control of the same
+     * class as the debug banks above: a timer the replaced kernel left armed
+     * fires into the entered kernel's first unmasked interrupt window, before
+     * its own timer composition has run.  All four control registers are
+     * architectural on the admitted profile: the EL0 physical and virtual
+     * timers exist on every Armv8-A processor, and the hypervisor banks exist
+     * because the fixed EL2 host regime is itself the ARMv8.1 virtualized-
+     * host feature.  Writing zero closes ENABLE and IMASK together; ISTATUS
+     * is a read-only report of whether the condition is already met rather
+     * than a control, so it is outside what this write chooses.  The compare
+     * and value registers are inert while ENABLE is clear and need no write:
+     * they cannot interrupt anything, and the entered kernel programs its own
+     * deadline before arming a timer exactly as after a tarboot boot. */
+    msr cntp_ctl_el0, xzr
+    msr cntv_ctl_el0, xzr
+    msr cnthp_ctl_el2, xzr
+    msr cnthv_ctl_el2, xzr
+    /* Counter access is inverted in meaning from the timer enables above but
+     * is the same ownership boundary.  In the fixed EL2&0 host regime
+     * CNTHCTL_EL2, not CNTKCTL_EL1, controls EL0 architectural timer state:
+     * its counter and timer-frame grants, event-stream control and optional
+     * hypervisor counter controls are live user-visible policy of the
+     * replaced kernel.  The architectural non-host CNTKCTL_EL1 register is
+     * the same policy for a lower-exception composition and must not survive
+     * as dormant state either.  At EL2 it is addressed through its EL12
+     * alias, encoded here because the assembler does not know that optional
+     * VHE name.  Zero fails closed until the entered kernel publishes its
+     * own time/counter grant. */
+    msr cnthctl_el2, xzr
+    msr s3_5_c14_c1_0, xzr     /* CNTKCTL_EL12: the dormant non-host register */
+    isb
+
     /* Control-flow state belongs to the kernel being replaced.  BTI and
      * pointer authentication are SCTLR_EL2 controls and are cleared with the
      * old translation/caching state; a kernel entered by tarboot starts with
@@ -80,6 +358,14 @@ tarwin_soft_reboot_trampoline:
     msr apdbkeyhi_el1, xzr
     msr apgakeylo_el1, xzr
     msr apgakeyhi_el1, xzr
+    /* Speculative-store-bypass state is fail closed rather than merely absent:
+     * kernel entry must not execute its first memory accesses under a user or
+     * dormant kernel choice to bypass stores.  Set current PSTATE.SSBS and
+     * make it the default of a later exception to EL2, while closing EL0's
+     * prediction-restriction instruction grant.  FEAT_SSBS is mandatory for
+     * Tarwin; EnRCTX is RES0 where FEAT_SPECRES is absent, so clearing it is
+     * inert there. */
+    msr ssbs, #1
     mrs x4, sctlr_el2
     bic x4, x4, #1                /* M: stage-one translation off */
     bic x4, x4, #4                /* C: no data caching until the kernel says so */
@@ -87,12 +373,14 @@ tarwin_soft_reboot_trampoline:
     bic x4, x4, #(1 << 27)        /* EnDA */
     bic x4, x4, #(1 << 30)        /* EnIB */
     bic x4, x4, #(1 << 31)        /* EnIA */
+    bic x4, x4, #(1 << 10)        /* EnRCTX: user prediction control closed */
     bic x4, x4, #(1 << 35)        /* BT0 */
     bic x4, x4, #(1 << 36)        /* BT */
     bic x4, x4, #(3 << 38)        /* TCF0: user tag checking off */
     bic x4, x4, #(3 << 40)        /* TCF: kernel tag checking off */
     bic x4, x4, #(1 << 42)        /* ATA0 */
     bic x4, x4, #(1 << 43)        /* ATA */
+    orr x4, x4, #(1 << 44)        /* DSSBS: exceptions enter with SSBS closed */
     bic x4, x4, #(1 << 57)        /* EPAN */
     msr sctlr_el2, x4
     isb
@@ -114,6 +402,65 @@ tarwin_soft_reboot_trampoline:
     mov x4, #(3 << 20)            /* FPEN: ordinary FP/vector only */
     msr cptr_el2, x4
     msr cpacr_el1, x4
+    isb
+    /* The exception vector is execution-control ownership of the same kind
+     * as the debug and timer state above.  Interrupts are masked, but a
+     * synchronous exception still transfers control through VBAR_EL2; a
+     * vector of the kernel being replaced would enter memory this handoff
+     * has already made reusable.  Zero is not a serviceable vector for the
+     * entered kernel.  It is the fail-closed boundary until that kernel
+     * publishes its own exception composition: an unexpected exception in
+     * the interval cannot meaningfully resume and must never enter the old
+     * kernel's handler. */
+    msr vbar_el2, xzr
+    isb
+    /* Predictions trained by the replaced system's user and kernel execution
+     * are execution-control residue even though they are not architectural
+     * registers.  Where FEAT_SPECRES exists, restrict control-flow, data-value
+     * and cache-prefetch prediction for every ASID and VMID of the lower
+     * execution contexts and for this EL2 context.  The security-state field
+     * is zero in these words; in non-secure state the architecture supplies
+     * NS itself.  FEAT_SPECRES2 adds the other-prediction restriction.  The
+     * speculation barrier and branch-history clear are independent optional
+     * architectural mechanisms and are used only when their feature fields
+     * enumerate them.  One system synchronization plus context
+     * synchronization after the last restriction is the completion sequence
+     * the architecture requires before the entered kernel can speculate. */
+    mrs x4, id_aa64isar1_el1
+    ubfx x5, x4, #40, #4          /* SPECRES */
+    cbz x5, 60f
+    mov x6, #(1 << 16)            /* GASID: every ASID, EL0 */
+    orr x6, x6, #(1 << 48)        /* GVMID: every VMID */
+    cfp rctx, x6
+    dvp rctx, x6
+    cpp rctx, x6
+    mov x6, #(1 << 24)            /* EL1 */
+    orr x6, x6, #(1 << 48)        /* GVMID: every VMID */
+    cfp rctx, x6
+    dvp rctx, x6
+    cpp rctx, x6
+    mov x6, #(2 << 24)            /* EL2 */
+    cfp rctx, x6
+    dvp rctx, x6
+    cpp rctx, x6
+    cmp x5, #2                    /* FEAT_SPECRES2: COSP_RCTX */
+    b.lo 60f
+    mov x6, #(1 << 16)
+    orr x6, x6, #(1 << 48)
+    cosp rctx, x6
+    mov x6, #(1 << 24)
+    orr x6, x6, #(1 << 48)
+    cosp rctx, x6
+    mov x6, #(2 << 24)
+    cosp rctx, x6
+60: ubfx x5, x4, #36, #4          /* SB */
+    cbz x5, 61f
+    sb
+61: mrs x4, id_aa64isar2_el1
+    ubfx x5, x4, #28, #4          /* CLRBHB */
+    cbz x5, 62f
+    clrbhb
+62: dsb sy
     isb
     ic iallu
     tlbi alle2

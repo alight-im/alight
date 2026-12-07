@@ -64,7 +64,8 @@ extension KernelKeyring {
 
 /// Whether `signature` is the device signature of `message` under the
 /// public identity `publicKey`. Both halves must verify. `work` holds at
-/// least 2048 words.
+/// least `mldsa65VerificationWorkCount` words and must be disjoint from the
+/// public key, message and signature; overlapping scratch is not evidence.
 public func deviceSignatureValid(
   publicKey: UnsafeRawBufferPointer, message: UnsafeRawBufferPointer,
   signature: UnsafeRawBufferPointer, work: UnsafeMutableBufferPointer<Int32>

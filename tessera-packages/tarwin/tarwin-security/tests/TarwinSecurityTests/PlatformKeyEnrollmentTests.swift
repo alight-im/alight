@@ -94,7 +94,7 @@ private func makeMaterial(der: [UInt8], keySeed: UInt8 = 1) -> PlatformKeyMateri
 private func enroll(
   _ material: PlatformKeyMaterial, kind: InstallationKind, into output: inout [UInt8]
 ) -> Bool {
-  var work = [Int32](repeating: 0, count: 2048)
+  var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
   return material.rootDER.withUnsafeBytes { der in
     material.ed25519PublicKey.withUnsafeBytes { edKey in
       material.mldsaPublicKey.withUnsafeBytes { pqKey in
@@ -116,7 +116,7 @@ private func enroll(
 }
 
 private func validRecord(_ record: [UInt8]) -> EnrolledPlatformKeyFacts? {
-  var work = [Int32](repeating: 0, count: 2048)
+  var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
   return record.withUnsafeBytes { bytes in
     work.withUnsafeMutableBufferPointer {
       validEnrolledPlatformKey(bytes, work: $0)
@@ -290,7 +290,7 @@ final class PlatformKeyEnrollmentTests: XCTestCase {
     // One shared allocation: the DER input overlaps the output record.
     var backing = [UInt8](repeating: 0xAA, count: count + 64)
     backing.replaceSubrange(0..<64, with: der)
-    var work = [Int32](repeating: 0, count: 2048)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     let result = backing.withUnsafeMutableBytes { whole in
       let derInput = UnsafeRawBufferPointer(rebasing: whole[0..<64])
       let output = UnsafeMutableRawBufferPointer(rebasing: whole[32..<(32 + count)])
@@ -319,5 +319,194 @@ final class PlatformKeyEnrollmentTests: XCTestCase {
     let count = try XCTUnwrap(platformKeyEnrollmentByteCount(derBytes: der.count))
     var short = [UInt8](repeating: 0, count: count - 1)
     XCTAssertFalse(enroll(material, kind: .standard, into: &short))
+  }
+
+  private func enrollmentServiceOutcome(
+    material: PlatformKeyMaterial,
+    rootDER: UnsafeRawBufferPointer,
+    output: UnsafeMutableRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>,
+    kind: InstallationKind = .standard,
+    caller: SecurityOperationCaller = .securityService,
+    resource: Bool = true
+  ) -> SecurityServicePlatformKeyEnrollmentOutcome {
+    material.ed25519PublicKey.withUnsafeBytes { edKey in
+      material.mldsaPublicKey.withUnsafeBytes { pqKey in
+        material.ed25519Signature.withUnsafeBytes { edSig in
+          material.mldsaSignature.withUnsafeBytes { pqSig in
+            performSecurityServicePlatformKeyEnrollment(
+              SecurityServicePlatformKeyEnrollmentRequest(
+                installationKind: kind, rootDER: rootDER, ed25519PublicKey: edKey,
+                mldsaPublicKey: pqKey, ed25519Signature: edSig, mldsaSignature: pqSig,
+                output: output, work: work),
+              securityResourceAuthorized: resource, caller: caller)
+          }
+        }
+      }
+    }
+  }
+
+  func testServicePlaneEnrollsAndRejectsAuthorityBeforeWriting() throws {
+    let der = makeRootDER(9, count: 320)
+    let material = try XCTUnwrap(makeMaterial(der: der, keySeed: 7))
+    let count = try XCTUnwrap(platformKeyEnrollmentByteCount(derBytes: der.count))
+    var record = [UInt8](repeating: 0, count: count)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
+    let enrolled = der.withUnsafeBytes { derBytes in
+      record.withUnsafeMutableBytes { output in
+        work.withUnsafeMutableBufferPointer { scratch in
+          enrollmentServiceOutcome(material: material, rootDER: derBytes, output: output, work: scratch)
+        }
+      }
+    }
+    XCTAssertEqual(enrolled, .enrolled)
+    XCTAssertNotNil(validRecord(record))
+
+    var refused = [UInt8](repeating: 0xAA, count: count)
+    for (caller, resource, expected) in [
+      (SecurityOperationCaller.application, true, SecurityServicePlatformKeyEnrollmentOutcome.applicationCaller),
+      (.otherSystemService, true, .wrongService),
+      (.securityService, false, .missingSecurityResource),
+    ] {
+      let outcome = der.withUnsafeBytes { derBytes in
+        refused.withUnsafeMutableBytes { output in
+          work.withUnsafeMutableBufferPointer { scratch in
+            enrollmentServiceOutcome(
+              material: material, rootDER: derBytes, output: output, work: scratch,
+              caller: caller, resource: resource)
+          }
+        }
+      }
+      XCTAssertEqual(outcome, expected)
+      XCTAssertEqual(refused, [UInt8](repeating: 0xAA, count: count))
+    }
+  }
+
+  func testServicePlaneOrdersCertifiedMalformedAndProofFailures() throws {
+    let der = makeRootDER(9, count: 320)
+    var material = try XCTUnwrap(makeMaterial(der: der, keySeed: 7))
+    let count = try XCTUnwrap(platformKeyEnrollmentByteCount(derBytes: der.count))
+    var output = [UInt8](repeating: 0xAA, count: count)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
+
+    let certified = output.withUnsafeMutableBytes { out in
+      work.withUnsafeMutableBufferPointer { scratch in
+        enrollmentServiceOutcome(
+          material: material,
+          rootDER: UnsafeRawBufferPointer(start: nil, count: 0),
+          output: out, work: scratch, kind: .certified)
+      }
+    }
+    XCTAssertEqual(certified, .installationRefused)
+    XCTAssertEqual(output, [UInt8](repeating: 0xAA, count: count))
+
+    let malformed = der.withUnsafeBytes { derBytes in
+      output.withUnsafeMutableBytes { out in
+        work.withUnsafeMutableBufferPointer { scratch in
+          enrollmentServiceOutcome(
+            material: material, rootDER: derBytes,
+            output: UnsafeMutableRawBufferPointer(start: out.baseAddress, count: count - 1),
+            work: scratch)
+        }
+      }
+    }
+    XCTAssertEqual(malformed, .malformedRequest)
+    XCTAssertEqual(output, [UInt8](repeating: 0xAA, count: count))
+
+    var shortWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount - 1)
+    let shortScratch = der.withUnsafeBytes { derBytes in
+      output.withUnsafeMutableBytes { out in
+        shortWork.withUnsafeMutableBufferPointer { scratch in
+          enrollmentServiceOutcome(material: material, rootDER: derBytes, output: out, work: scratch)
+        }
+      }
+    }
+    XCTAssertEqual(shortScratch, .malformedRequest)
+    XCTAssertEqual(output, [UInt8](repeating: 0xAA, count: count))
+
+    material.ed25519Signature[0] ^= 1
+    let proof = der.withUnsafeBytes { derBytes in
+      output.withUnsafeMutableBytes { out in
+        work.withUnsafeMutableBufferPointer { scratch in
+          enrollmentServiceOutcome(material: material, rootDER: derBytes, output: out, work: scratch)
+        }
+      }
+    }
+    XCTAssertEqual(proof, .proofInvalid)
+    XCTAssertEqual(output, [UInt8](repeating: 0xAA, count: count))
+  }
+
+  func testVerificationScratchOverlappingEvidenceIsRefused() throws {
+    let der = makeRootDER(11, count: 384)
+    let material = try XCTUnwrap(makeMaterial(der: der, keySeed: 12))
+    let count = try XCTUnwrap(platformKeyEnrollmentByteCount(derBytes: der.count))
+    let byteCount = mldsa65VerificationWorkCount * 4
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 16)
+    defer { backing.deallocate() }
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    der.withUnsafeBytes { backing.copyMemory(from: $0) }
+
+    let overlappingDER = UnsafeRawBufferPointer(start: backing.baseAddress, count: der.count)
+    let work = UnsafeMutableBufferPointer<Int32>(
+      start: backing.baseAddress?.assumingMemoryBound(to: Int32.self),
+      count: mldsa65VerificationWorkCount)
+    var output = [UInt8](repeating: 0xAA, count: count)
+    let outcome = material.ed25519PublicKey.withUnsafeBytes { edKey in
+      material.mldsaPublicKey.withUnsafeBytes { pqKey in
+        material.ed25519Signature.withUnsafeBytes { edSig in
+          material.mldsaSignature.withUnsafeBytes { pqSig in
+            output.withUnsafeMutableBytes { out in
+              performSecurityServicePlatformKeyEnrollment(
+                SecurityServicePlatformKeyEnrollmentRequest(
+                  installationKind: .standard, rootDER: overlappingDER, ed25519PublicKey: edKey,
+                  mldsaPublicKey: pqKey, ed25519Signature: edSig, mldsaSignature: pqSig,
+                  output: out, work: work),
+                securityResourceAuthorized: true, caller: .securityService)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(outcome, .malformedRequest)
+    XCTAssertEqual(output, [UInt8](repeating: 0xAA, count: count))
+
+    // The read-side proof boundary refuses the same overlap instead of
+    // mutating an enrolled record through verification scratch.
+    var valid = [UInt8](repeating: 0, count: count)
+    XCTAssertTrue(enroll(material, kind: .standard, into: &valid))
+    valid.withUnsafeBytes { backing.copyMemory(from: $0) }
+    let overlappingRecord = UnsafeRawBufferPointer(start: backing.baseAddress, count: count)
+    XCTAssertNil(validEnrolledPlatformKey(overlappingRecord, work: work))
+  }
+
+  func testServiceEnrollmentCostDoesNotGrowWithRequestHistory() throws {
+    // Enrollment is one fixed-format proof verification and owns no request
+    // history. Repeated successful operations over the same service plane are
+    // the scale proof: each answer costs the same bounded hybrid verification
+    // as the first rather than scanning prior enrollments.
+    let der = makeRootDER(17, count: 1)
+    let material = try XCTUnwrap(makeMaterial(der: der, keySeed: 19))
+    let count = try XCTUnwrap(platformKeyEnrollmentByteCount(derBytes: der.count))
+    var output = [UInt8](repeating: 0, count: count)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
+    var best = UInt64.max
+    for _ in 0..<3 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      var enrolled = 0
+      for _ in 0..<10 {
+        let outcome = der.withUnsafeBytes { derBytes in
+          output.withUnsafeMutableBytes { out in
+            work.withUnsafeMutableBufferPointer { scratch in
+              enrollmentServiceOutcome(material: material, rootDER: derBytes, output: out, work: scratch)
+            }
+          }
+        }
+        if outcome == .enrolled { enrolled += 1 }
+      }
+      XCTAssertEqual(enrolled, 10)
+      let cost = DispatchTime.now().uptimeNanoseconds - start
+      if cost < best { best = cost }
+    }
+    XCTAssertLessThan(best, 10_000_000_000, "30 repeated platform-key enrollments")
   }
 }

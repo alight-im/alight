@@ -63,6 +63,40 @@ func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UI
 }
 
 final class CallKernelTests: XCTestCase {
+  /// The realistic nested provider composition used by these kernel-call
+  /// tests carries recursive ownership evidence across public calls and the
+  /// private object-wait bank. Boot validation can therefore prove every
+  /// intended row exactly without allocations or type erasure.
+  func testNestedKernelProviderCompositionValidatesExactly() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 8)
+    let kernel = calls(host, process)
+    let expected: [UInt64] = [
+      TarwinCall.handleClose, TarwinCall.handleCloseMany, TarwinCall.handleDuplicate,
+      TarwinCall.handleReplace, TarwinCall.handleInfo, TarwinCall.eventCreate,
+      TarwinCall.eventPairCreate, TarwinCall.objectSignal, TarwinCall.objectWait,
+      TarwinCall.syncWait32, TarwinCall.syncWait64, TarwinCall.syncWake, TarwinCall.syncRequeue,
+    ]
+    var scratch = [UInt64](repeating: 0, count: TarwinCallInventory.uniquenessWords)
+    var rows = 0
+    let inventory = expected.withUnsafeBufferPointer { numbers in
+      scratch.withUnsafeMutableBufferPointer { bits in
+        CallProviderCompositionInventory.inspect(
+          expected: numbers, provider: kernel, uniquenessWords: bits
+        ) { _ in rows += 1 }
+      }
+    }
+
+    XCTAssertTrue(inventory.scratchSufficient)
+    XCTAssertTrue(inventory.exact)
+    XCTAssertEqual(rows, expected.count)
+    XCTAssertEqual(inventory.uniqueProviderCount, UInt64(expected.count))
+    XCTAssertEqual(inventory.missingProviderCount, 0)
+    XCTAssertEqual(inventory.duplicatedProviderCount, 0)
+    XCTAssertEqual(inventory.unassignedExpectationCount, 0)
+    XCTAssertEqual(inventory.repeatedExpectationCount, 0)
+  }
+
   /// Tarwin §9: an event made by Event.create is signalled, waited on and
   /// closed through the composed providers, and its storage returns to the
   /// pool.

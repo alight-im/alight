@@ -59,6 +59,20 @@ enum ExceptionControlGuide {
         The same channel-machine primitives carry crash reports through the production bounded queue. The write still happens before termination and still cannot block termination behind a full diagnostic channel; failure consumes nothing and the system crash handler records the crash. Exact decoding rejects nonzero transactions, reserved padding, ambiguous cause/code pairs, non-word register bytes, truncation and trailing bytes, so a receiver never mistakes a damaged report for a second valid interpretation.
         """#)
 
+        DocText("Memory-error crashes").docHeading(1).tocID("memory-error-crashes")
+
+        DocText(#"""
+        An uncorrectable memory error is not routed through the synchronous exception lanes. The memory-error owner proves which user processes map the poisoned page, retires that page and terminates each process through `KernelTaskSpace.terminateForMemoryError`. The process itself still terminates with LibTessera's ordinary `Crashed` reason; MemoryError is carried in the crash report's reason word, and the report's faulting-address field names the retired system physical page.
+        """#)
+
+        DocText(#"""
+        The termination operation owns the ordering that makes the report truthful. It first holds the process reporter reference, then claims the process's once-only termination edge. Only the winner of that edge writes the reporter and records the system crash. The victim process lock remains held across both bounded diagnostic writes, so a last thread that stops in the same instant cannot settle the process or remove the reporter lane first; settlement takes the same lock. A process already exiting for another cause therefore does not acquire a false memory-error report, while a full or closed reporter channel cannot keep the winning memory-error termination alive.
+        """#)
+
+        DocText(#"""
+        Every memory-error report still contains a proved thread register snapshot rather than invented zero state. The memory-error owner supplies the interrupted consumer when it has one, or a stopped thread frame whose user state the scheduler owns for another process mapping the page. This boundary keeps physical-page ownership and architectural evidence exact without making the crash reporter understand machine-check banks or RAS records.
+        """#)
+
         DocText("Kernel channel transport").docHeading(1).tocID("transport")
 
         DocText(#"""
@@ -67,6 +81,10 @@ enum ExceptionControlGuide {
 
         DocText(#"""
         This transport is deliberately nonblocking. A full queue or a closed peer consumes nothing and answers false, which the router already treats as a lane that could not take the exception before moving to the next lane. Scratch is needed only for the synchronous encode and copy; once the bytes are queued the faulting thread may sleep on the exchange without pinning the encoding storage. The cost is one bounded encode and one circular-buffer write, independent of unrelated channel history.
+        """#)
+
+        DocText(#"""
+        Lock order is part of the transport contract. Memory-error termination holds the victim's process lock while writing so concurrent settlement cannot win first, and the channel lookup and pair locks therefore sit inside process locks. A channel owner must never invert that order. The kernel-event path can preserve it because its handle table is private scratch used only to satisfy the shared channel API; it never needs to enter the victim's handle-table serialization again.
         """#)
     }
 }

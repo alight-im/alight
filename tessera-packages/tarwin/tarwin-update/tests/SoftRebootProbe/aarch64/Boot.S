@@ -68,6 +68,8 @@ _start:
     str x11, [x9, #48]
 1:  mrs x10, pan                  /* privileged-access state at entry */
     str x10, [x9, #56]
+    mrs x10, ssbs                 /* speculative-store-bypass state at entry */
+    str x10, [x9, #1040]
     /* PAC key material at entry, in the storage order of section 6.7. */
     mrs x10, apiakeylo_el1
     str x10, [x9, #64]
@@ -104,6 +106,316 @@ _start:
     str x10, [x9, #408]
     mrs x10, cpacr_el1
     str x10, [x9, #416]
+    /* Hardware-debug state at the same first instruction.  Count fields are
+     * meaningful only when the Armv8 debug architecture exists; otherwise
+     * they stay zero and the handoff is rejected rather than treated as a
+     * two-slot machine.  Unimplemented slots remain zero padding. */
+    str xzr, [x9, #944]
+    str xzr, [x9, #952]
+    mrs x10, id_aa64dfr0_el1
+    and x11, x10, #0xf
+    cmp x11, #6
+    b.lo 90f
+    mrs x11, mdscr_el1
+    str x11, [x9, #424]
+    mrs x11, mdcr_el2
+    str x11, [x9, #960]
+    mrs x11, osdlr_el1
+    str x11, [x9, #968]
+    mrs x11, oslsr_el1
+    str x11, [x9, #976]
+    ubfx x11, x10, #12, #4
+    add x11, x11, #1
+    str x11, [x9, #944]
+    ubfx x12, x10, #20, #4
+    add x12, x12, #1
+    str x12, [x9, #952]
+    cmp x11, #1
+    b.lt 80f
+    mrs x10, s2_0_c0_c0_5         /* DBGBCR0_EL1 */
+    str x10, [x9, #432]
+    cmp x11, #2
+    b.lt 80f
+    mrs x10, s2_0_c0_c1_5         /* DBGBCR1_EL1 */
+    str x10, [x9, #440]
+    cmp x11, #3
+    b.lt 80f
+    mrs x10, s2_0_c0_c2_5         /* DBGBCR2_EL1 */
+    str x10, [x9, #448]
+    cmp x11, #4
+    b.lt 80f
+    mrs x10, s2_0_c0_c3_5         /* DBGBCR3_EL1 */
+    str x10, [x9, #456]
+    cmp x11, #5
+    b.lt 80f
+    mrs x10, s2_0_c0_c4_5         /* DBGBCR4_EL1 */
+    str x10, [x9, #464]
+    cmp x11, #6
+    b.lt 80f
+    mrs x10, s2_0_c0_c5_5         /* DBGBCR5_EL1 */
+    str x10, [x9, #472]
+    cmp x11, #7
+    b.lt 80f
+    mrs x10, s2_0_c0_c6_5         /* DBGBCR6_EL1 */
+    str x10, [x9, #480]
+    cmp x11, #8
+    b.lt 80f
+    mrs x10, s2_0_c0_c7_5         /* DBGBCR7_EL1 */
+    str x10, [x9, #488]
+    cmp x11, #9
+    b.lt 80f
+    mrs x10, s2_0_c0_c8_5         /* DBGBCR8_EL1 */
+    str x10, [x9, #496]
+    cmp x11, #10
+    b.lt 80f
+    mrs x10, s2_0_c0_c9_5         /* DBGBCR9_EL1 */
+    str x10, [x9, #504]
+    cmp x11, #11
+    b.lt 80f
+    mrs x10, s2_0_c0_c10_5         /* DBGBCR10_EL1 */
+    str x10, [x9, #512]
+    cmp x11, #12
+    b.lt 80f
+    mrs x10, s2_0_c0_c11_5         /* DBGBCR11_EL1 */
+    str x10, [x9, #520]
+    cmp x11, #13
+    b.lt 80f
+    mrs x10, s2_0_c0_c12_5         /* DBGBCR12_EL1 */
+    str x10, [x9, #528]
+    cmp x11, #14
+    b.lt 80f
+    mrs x10, s2_0_c0_c13_5         /* DBGBCR13_EL1 */
+    str x10, [x9, #536]
+    cmp x11, #15
+    b.lt 80f
+    mrs x10, s2_0_c0_c14_5         /* DBGBCR14_EL1 */
+    str x10, [x9, #544]
+    cmp x11, #16
+    b.lt 80f
+    mrs x10, s2_0_c0_c15_5         /* DBGBCR15_EL1 */
+    str x10, [x9, #552]
+80:
+    cmp x12, #1
+    b.lt 81f
+    mrs x10, s2_0_c0_c0_7         /* DBGWCR0_EL1 */
+    str x10, [x9, #688]
+    cmp x12, #2
+    b.lt 81f
+    mrs x10, s2_0_c0_c1_7         /* DBGWCR1_EL1 */
+    str x10, [x9, #696]
+    cmp x12, #3
+    b.lt 81f
+    mrs x10, s2_0_c0_c2_7         /* DBGWCR2_EL1 */
+    str x10, [x9, #704]
+    cmp x12, #4
+    b.lt 81f
+    mrs x10, s2_0_c0_c3_7         /* DBGWCR3_EL1 */
+    str x10, [x9, #712]
+    cmp x12, #5
+    b.lt 81f
+    mrs x10, s2_0_c0_c4_7         /* DBGWCR4_EL1 */
+    str x10, [x9, #720]
+    cmp x12, #6
+    b.lt 81f
+    mrs x10, s2_0_c0_c5_7         /* DBGWCR5_EL1 */
+    str x10, [x9, #728]
+    cmp x12, #7
+    b.lt 81f
+    mrs x10, s2_0_c0_c6_7         /* DBGWCR6_EL1 */
+    str x10, [x9, #736]
+    cmp x12, #8
+    b.lt 81f
+    mrs x10, s2_0_c0_c7_7         /* DBGWCR7_EL1 */
+    str x10, [x9, #744]
+    cmp x12, #9
+    b.lt 81f
+    mrs x10, s2_0_c0_c8_7         /* DBGWCR8_EL1 */
+    str x10, [x9, #752]
+    cmp x12, #10
+    b.lt 81f
+    mrs x10, s2_0_c0_c9_7         /* DBGWCR9_EL1 */
+    str x10, [x9, #760]
+    cmp x12, #11
+    b.lt 81f
+    mrs x10, s2_0_c0_c10_7         /* DBGWCR10_EL1 */
+    str x10, [x9, #768]
+    cmp x12, #12
+    b.lt 81f
+    mrs x10, s2_0_c0_c11_7         /* DBGWCR11_EL1 */
+    str x10, [x9, #776]
+    cmp x12, #13
+    b.lt 81f
+    mrs x10, s2_0_c0_c12_7         /* DBGWCR12_EL1 */
+    str x10, [x9, #784]
+    cmp x12, #14
+    b.lt 81f
+    mrs x10, s2_0_c0_c13_7         /* DBGWCR13_EL1 */
+    str x10, [x9, #792]
+    cmp x12, #15
+    b.lt 81f
+    mrs x10, s2_0_c0_c14_7         /* DBGWCR14_EL1 */
+    str x10, [x9, #800]
+    cmp x12, #16
+    b.lt 81f
+    mrs x10, s2_0_c0_c15_7         /* DBGWCR15_EL1 */
+    str x10, [x9, #808]
+81:
+    cmp x11, #1
+    b.lt 82f
+    mrs x10, s2_0_c0_c0_4         /* DBGBVR0_EL1 */
+    str x10, [x9, #560]
+    cmp x11, #2
+    b.lt 82f
+    mrs x10, s2_0_c0_c1_4         /* DBGBVR1_EL1 */
+    str x10, [x9, #568]
+    cmp x11, #3
+    b.lt 82f
+    mrs x10, s2_0_c0_c2_4         /* DBGBVR2_EL1 */
+    str x10, [x9, #576]
+    cmp x11, #4
+    b.lt 82f
+    mrs x10, s2_0_c0_c3_4         /* DBGBVR3_EL1 */
+    str x10, [x9, #584]
+    cmp x11, #5
+    b.lt 82f
+    mrs x10, s2_0_c0_c4_4         /* DBGBVR4_EL1 */
+    str x10, [x9, #592]
+    cmp x11, #6
+    b.lt 82f
+    mrs x10, s2_0_c0_c5_4         /* DBGBVR5_EL1 */
+    str x10, [x9, #600]
+    cmp x11, #7
+    b.lt 82f
+    mrs x10, s2_0_c0_c6_4         /* DBGBVR6_EL1 */
+    str x10, [x9, #608]
+    cmp x11, #8
+    b.lt 82f
+    mrs x10, s2_0_c0_c7_4         /* DBGBVR7_EL1 */
+    str x10, [x9, #616]
+    cmp x11, #9
+    b.lt 82f
+    mrs x10, s2_0_c0_c8_4         /* DBGBVR8_EL1 */
+    str x10, [x9, #624]
+    cmp x11, #10
+    b.lt 82f
+    mrs x10, s2_0_c0_c9_4         /* DBGBVR9_EL1 */
+    str x10, [x9, #632]
+    cmp x11, #11
+    b.lt 82f
+    mrs x10, s2_0_c0_c10_4         /* DBGBVR10_EL1 */
+    str x10, [x9, #640]
+    cmp x11, #12
+    b.lt 82f
+    mrs x10, s2_0_c0_c11_4         /* DBGBVR11_EL1 */
+    str x10, [x9, #648]
+    cmp x11, #13
+    b.lt 82f
+    mrs x10, s2_0_c0_c12_4         /* DBGBVR12_EL1 */
+    str x10, [x9, #656]
+    cmp x11, #14
+    b.lt 82f
+    mrs x10, s2_0_c0_c13_4         /* DBGBVR13_EL1 */
+    str x10, [x9, #664]
+    cmp x11, #15
+    b.lt 82f
+    mrs x10, s2_0_c0_c14_4         /* DBGBVR14_EL1 */
+    str x10, [x9, #672]
+    cmp x11, #16
+    b.lt 82f
+    mrs x10, s2_0_c0_c15_4         /* DBGBVR15_EL1 */
+    str x10, [x9, #680]
+82:
+    cmp x12, #1
+    b.lt 83f
+    mrs x10, s2_0_c0_c0_6         /* DBGWVR0_EL1 */
+    str x10, [x9, #816]
+    cmp x12, #2
+    b.lt 83f
+    mrs x10, s2_0_c0_c1_6         /* DBGWVR1_EL1 */
+    str x10, [x9, #824]
+    cmp x12, #3
+    b.lt 83f
+    mrs x10, s2_0_c0_c2_6         /* DBGWVR2_EL1 */
+    str x10, [x9, #832]
+    cmp x12, #4
+    b.lt 83f
+    mrs x10, s2_0_c0_c3_6         /* DBGWVR3_EL1 */
+    str x10, [x9, #840]
+    cmp x12, #5
+    b.lt 83f
+    mrs x10, s2_0_c0_c4_6         /* DBGWVR4_EL1 */
+    str x10, [x9, #848]
+    cmp x12, #6
+    b.lt 83f
+    mrs x10, s2_0_c0_c5_6         /* DBGWVR5_EL1 */
+    str x10, [x9, #856]
+    cmp x12, #7
+    b.lt 83f
+    mrs x10, s2_0_c0_c6_6         /* DBGWVR6_EL1 */
+    str x10, [x9, #864]
+    cmp x12, #8
+    b.lt 83f
+    mrs x10, s2_0_c0_c7_6         /* DBGWVR7_EL1 */
+    str x10, [x9, #872]
+    cmp x12, #9
+    b.lt 83f
+    mrs x10, s2_0_c0_c8_6         /* DBGWVR8_EL1 */
+    str x10, [x9, #880]
+    cmp x12, #10
+    b.lt 83f
+    mrs x10, s2_0_c0_c9_6         /* DBGWVR9_EL1 */
+    str x10, [x9, #888]
+    cmp x12, #11
+    b.lt 83f
+    mrs x10, s2_0_c0_c10_6         /* DBGWVR10_EL1 */
+    str x10, [x9, #896]
+    cmp x12, #12
+    b.lt 83f
+    mrs x10, s2_0_c0_c11_6         /* DBGWVR11_EL1 */
+    str x10, [x9, #904]
+    cmp x12, #13
+    b.lt 83f
+    mrs x10, s2_0_c0_c12_6         /* DBGWVR12_EL1 */
+    str x10, [x9, #912]
+    cmp x12, #14
+    b.lt 83f
+    mrs x10, s2_0_c0_c13_6         /* DBGWVR13_EL1 */
+    str x10, [x9, #920]
+    cmp x12, #15
+    b.lt 83f
+    mrs x10, s2_0_c0_c14_6         /* DBGWVR14_EL1 */
+    str x10, [x9, #928]
+    cmp x12, #16
+    b.lt 83f
+    mrs x10, s2_0_c0_c15_6         /* DBGWVR15_EL1 */
+    str x10, [x9, #936]
+83:
+    /* Countdown-timer control state at the same first instruction: the two
+     * hypervisor banks of the EL2 host regime and the two architectural EL0
+     * banks.  All four exist on the admitted profile; ISTATUS may read
+     * nonzero on a met condition, which the proof excludes. */
+    mrs x10, cnthp_ctl_el2
+    str x10, [x9, #984]
+    mrs x10, cnthv_ctl_el2
+    str x10, [x9, #992]
+    mrs x10, cntp_ctl_el0
+    str x10, [x9, #1000]
+    mrs x10, cntv_ctl_el0
+    str x10, [x9, #1008]
+    /* The exception vector the entered kernel inherited.  It is recorded
+     * before this image installs any trap composition of its own. */
+    mrs x10, vbar_el2
+    str x10, [x9, #1016]
+    /* Counter access/event-stream control inherited at the same first
+     * instruction, before this kernel publishes a time or counter grant.
+     * CNTHCTL_EL2 is the live control in the EL2&0 host regime; the
+     * architectural non-host CNTKCTL_EL1 register, reached at EL2 through
+     * its EL12 alias, is the dormant half of the same residue. */
+    mrs x10, cnthctl_el2
+    str x10, [x9, #1024]
+    mrs x10, s3_5_c14_c1_0      /* CNTKCTL_EL12 */
+    str x10, [x9, #1032]
+90:
     msr daifset, #0xf
 #ifdef PROBE_OLD
     /* Compose the same host regime a Tarwin kernel owns before translation is
@@ -132,6 +444,246 @@ _start:
     msr apdbkeyhi_el1, x10
     msr apgakeylo_el1, x10
     msr apgakeyhi_el1, x10
+    /* Hardware-debug state is the same ownership boundary on aarch64.
+     * Put nonzero addresses in every implemented slot, enable every slot,
+     * then enable kernel monitor debugging and stepping.  The entered
+     * kernel's zero samples prove the copied trampoline dismantled the whole
+     * implementation-counted bank rather than inheriting a reset machine. */
+    mrs x10, id_aa64dfr0_el1
+    and x11, x10, #0xf
+    cmp x11, #6
+    b.lo 95f
+    ubfx x11, x10, #12, #4
+    add x11, x11, #1
+    ubfx x12, x10, #20, #4
+    add x12, x12, #1
+    mov x15, #0x51
+    cmp x11, #1
+    b.lt 91f
+    msr s2_0_c0_c0_4, x15         /* DBGBVR0_EL1 */
+    cmp x11, #2
+    b.lt 91f
+    msr s2_0_c0_c1_4, x15         /* DBGBVR1_EL1 */
+    cmp x11, #3
+    b.lt 91f
+    msr s2_0_c0_c2_4, x15         /* DBGBVR2_EL1 */
+    cmp x11, #4
+    b.lt 91f
+    msr s2_0_c0_c3_4, x15         /* DBGBVR3_EL1 */
+    cmp x11, #5
+    b.lt 91f
+    msr s2_0_c0_c4_4, x15         /* DBGBVR4_EL1 */
+    cmp x11, #6
+    b.lt 91f
+    msr s2_0_c0_c5_4, x15         /* DBGBVR5_EL1 */
+    cmp x11, #7
+    b.lt 91f
+    msr s2_0_c0_c6_4, x15         /* DBGBVR6_EL1 */
+    cmp x11, #8
+    b.lt 91f
+    msr s2_0_c0_c7_4, x15         /* DBGBVR7_EL1 */
+    cmp x11, #9
+    b.lt 91f
+    msr s2_0_c0_c8_4, x15         /* DBGBVR8_EL1 */
+    cmp x11, #10
+    b.lt 91f
+    msr s2_0_c0_c9_4, x15         /* DBGBVR9_EL1 */
+    cmp x11, #11
+    b.lt 91f
+    msr s2_0_c0_c10_4, x15         /* DBGBVR10_EL1 */
+    cmp x11, #12
+    b.lt 91f
+    msr s2_0_c0_c11_4, x15         /* DBGBVR11_EL1 */
+    cmp x11, #13
+    b.lt 91f
+    msr s2_0_c0_c12_4, x15         /* DBGBVR12_EL1 */
+    cmp x11, #14
+    b.lt 91f
+    msr s2_0_c0_c13_4, x15         /* DBGBVR13_EL1 */
+    cmp x11, #15
+    b.lt 91f
+    msr s2_0_c0_c14_4, x15         /* DBGBVR14_EL1 */
+    cmp x11, #16
+    b.lt 91f
+    msr s2_0_c0_c15_4, x15         /* DBGBVR15_EL1 */
+91:
+    cmp x12, #1
+    b.lt 92f
+    msr s2_0_c0_c0_6, x15         /* DBGWVR0_EL1 */
+    cmp x12, #2
+    b.lt 92f
+    msr s2_0_c0_c1_6, x15         /* DBGWVR1_EL1 */
+    cmp x12, #3
+    b.lt 92f
+    msr s2_0_c0_c2_6, x15         /* DBGWVR2_EL1 */
+    cmp x12, #4
+    b.lt 92f
+    msr s2_0_c0_c3_6, x15         /* DBGWVR3_EL1 */
+    cmp x12, #5
+    b.lt 92f
+    msr s2_0_c0_c4_6, x15         /* DBGWVR4_EL1 */
+    cmp x12, #6
+    b.lt 92f
+    msr s2_0_c0_c5_6, x15         /* DBGWVR5_EL1 */
+    cmp x12, #7
+    b.lt 92f
+    msr s2_0_c0_c6_6, x15         /* DBGWVR6_EL1 */
+    cmp x12, #8
+    b.lt 92f
+    msr s2_0_c0_c7_6, x15         /* DBGWVR7_EL1 */
+    cmp x12, #9
+    b.lt 92f
+    msr s2_0_c0_c8_6, x15         /* DBGWVR8_EL1 */
+    cmp x12, #10
+    b.lt 92f
+    msr s2_0_c0_c9_6, x15         /* DBGWVR9_EL1 */
+    cmp x12, #11
+    b.lt 92f
+    msr s2_0_c0_c10_6, x15         /* DBGWVR10_EL1 */
+    cmp x12, #12
+    b.lt 92f
+    msr s2_0_c0_c11_6, x15         /* DBGWVR11_EL1 */
+    cmp x12, #13
+    b.lt 92f
+    msr s2_0_c0_c12_6, x15         /* DBGWVR12_EL1 */
+    cmp x12, #14
+    b.lt 92f
+    msr s2_0_c0_c13_6, x15         /* DBGWVR13_EL1 */
+    cmp x12, #15
+    b.lt 92f
+    msr s2_0_c0_c14_6, x15         /* DBGWVR14_EL1 */
+    cmp x12, #16
+    b.lt 92f
+    msr s2_0_c0_c15_6, x15         /* DBGWVR15_EL1 */
+92:
+    mov x14, #0xe1e1
+    cmp x11, #1
+    b.lt 93f
+    msr s2_0_c0_c0_5, x14         /* DBGBCR0_EL1: enabled EL2 address match */
+    cmp x11, #2
+    b.lt 93f
+    msr s2_0_c0_c1_5, x14         /* DBGBCR1_EL1: enabled EL2 address match */
+    cmp x11, #3
+    b.lt 93f
+    msr s2_0_c0_c2_5, x14         /* DBGBCR2_EL1: enabled EL2 address match */
+    cmp x11, #4
+    b.lt 93f
+    msr s2_0_c0_c3_5, x14         /* DBGBCR3_EL1: enabled EL2 address match */
+    cmp x11, #5
+    b.lt 93f
+    msr s2_0_c0_c4_5, x14         /* DBGBCR4_EL1: enabled EL2 address match */
+    cmp x11, #6
+    b.lt 93f
+    msr s2_0_c0_c5_5, x14         /* DBGBCR5_EL1: enabled EL2 address match */
+    cmp x11, #7
+    b.lt 93f
+    msr s2_0_c0_c6_5, x14         /* DBGBCR6_EL1: enabled EL2 address match */
+    cmp x11, #8
+    b.lt 93f
+    msr s2_0_c0_c7_5, x14         /* DBGBCR7_EL1: enabled EL2 address match */
+    cmp x11, #9
+    b.lt 93f
+    msr s2_0_c0_c8_5, x14         /* DBGBCR8_EL1: enabled EL2 address match */
+    cmp x11, #10
+    b.lt 93f
+    msr s2_0_c0_c9_5, x14         /* DBGBCR9_EL1: enabled EL2 address match */
+    cmp x11, #11
+    b.lt 93f
+    msr s2_0_c0_c10_5, x14         /* DBGBCR10_EL1: enabled EL2 address match */
+    cmp x11, #12
+    b.lt 93f
+    msr s2_0_c0_c11_5, x14         /* DBGBCR11_EL1: enabled EL2 address match */
+    cmp x11, #13
+    b.lt 93f
+    msr s2_0_c0_c12_5, x14         /* DBGBCR12_EL1: enabled EL2 address match */
+    cmp x11, #14
+    b.lt 93f
+    msr s2_0_c0_c13_5, x14         /* DBGBCR13_EL1: enabled EL2 address match */
+    cmp x11, #15
+    b.lt 93f
+    msr s2_0_c0_c14_5, x14         /* DBGBCR14_EL1: enabled EL2 address match */
+    cmp x11, #16
+    b.lt 93f
+    msr s2_0_c0_c15_5, x14         /* DBGBCR15_EL1: enabled EL2 address match */
+93:
+    mov x14, #0xfff9
+    cmp x12, #1
+    b.lt 94f
+    msr s2_0_c0_c0_7, x14         /* DBGWCR0_EL1: enabled EL2 load/store match */
+    cmp x12, #2
+    b.lt 94f
+    msr s2_0_c0_c1_7, x14         /* DBGWCR1_EL1: enabled EL2 load/store match */
+    cmp x12, #3
+    b.lt 94f
+    msr s2_0_c0_c2_7, x14         /* DBGWCR2_EL1: enabled EL2 load/store match */
+    cmp x12, #4
+    b.lt 94f
+    msr s2_0_c0_c3_7, x14         /* DBGWCR3_EL1: enabled EL2 load/store match */
+    cmp x12, #5
+    b.lt 94f
+    msr s2_0_c0_c4_7, x14         /* DBGWCR4_EL1: enabled EL2 load/store match */
+    cmp x12, #6
+    b.lt 94f
+    msr s2_0_c0_c5_7, x14         /* DBGWCR5_EL1: enabled EL2 load/store match */
+    cmp x12, #7
+    b.lt 94f
+    msr s2_0_c0_c6_7, x14         /* DBGWCR6_EL1: enabled EL2 load/store match */
+    cmp x12, #8
+    b.lt 94f
+    msr s2_0_c0_c7_7, x14         /* DBGWCR7_EL1: enabled EL2 load/store match */
+    cmp x12, #9
+    b.lt 94f
+    msr s2_0_c0_c8_7, x14         /* DBGWCR8_EL1: enabled EL2 load/store match */
+    cmp x12, #10
+    b.lt 94f
+    msr s2_0_c0_c9_7, x14         /* DBGWCR9_EL1: enabled EL2 load/store match */
+    cmp x12, #11
+    b.lt 94f
+    msr s2_0_c0_c10_7, x14         /* DBGWCR10_EL1: enabled EL2 load/store match */
+    cmp x12, #12
+    b.lt 94f
+    msr s2_0_c0_c11_7, x14         /* DBGWCR11_EL1: enabled EL2 load/store match */
+    cmp x12, #13
+    b.lt 94f
+    msr s2_0_c0_c12_7, x14         /* DBGWCR12_EL1: enabled EL2 load/store match */
+    cmp x12, #14
+    b.lt 94f
+    msr s2_0_c0_c13_7, x14         /* DBGWCR13_EL1: enabled EL2 load/store match */
+    cmp x12, #15
+    b.lt 94f
+    msr s2_0_c0_c14_7, x14         /* DBGWCR14_EL1: enabled EL2 load/store match */
+    cmp x12, #16
+    b.lt 94f
+    msr s2_0_c0_c15_7, x14         /* DBGWCR15_EL1: enabled EL2 load/store match */
+94:
+    mov x14, #0xb001            /* SS, TDCC, KDE and MDE */
+    msr mdscr_el1, x14
+    mov x14, #0x300             /* MDCR_EL2.TDE and TDA */
+    msr mdcr_el2, x14
+    mov x14, #1
+    msr osdlr_el1, x14          /* OS double lock */
+    msr oslar_el1, x14          /* OS lock */
+    /* Countdown timers are execution-control residue of the same class.
+     * Arm each with its interrupt masked: no live interrupt can fire into
+     * the old kernel as it runs, yet ENABLE and IMASK are both positive
+     * residue the copied trampoline must clear before entry. */
+    mov x14, #3                 /* ENABLE and IMASK */
+    msr cntp_ctl_el0, x14
+    msr cntv_ctl_el0, x14
+    msr cnthp_ctl_el2, x14
+    msr cnthv_ctl_el2, x14
+    /* Lower-level counter access and the event stream are user-visible
+     * counter policy.  In this host regime CNTHCTL_EL2 is the live EL0
+     * control, while the architectural non-host CNTKCTL_EL1 register is
+     * dormant composition state reached through CNTKCTL_EL12.  Poison both
+     * through the low ten access/event bits; the entered kernel's
+     * exact-zero samples prove the copied trampoline closed the grant
+     * rather than only its inactive shadow. */
+    mov x14, #0x3ff
+    msr cnthctl_el2, x14
+    msr s3_5_c14_c1_0, x14     /* CNTKCTL_EL12 */
+    isb
+95:
     /* Add the optional composition controls the machine offers. BT0 is
      * user forward-edge policy, the MTE modes/accesses and TCO are memory
      * tagging policy, and EPAN extends privileged-access exclusion; all are
@@ -255,6 +807,19 @@ address_of probe_train, probe_train_table
  * address and every clearable non-input register is poisoned. The wrapper uses no memory and never returns, so poisoning sp
  * cannot corrupt the kernel that made the jump. */
 function probe_enter_trampoline
+    /* Positive speculative-control residue: user access to prediction
+     * restrictions is open where the machine has them, while live SSBS is
+     * wrongly clear.  The entered kernel must find the trampoline's
+     * fail-closed polarity, not the state this wrapper leaves.  No user memory
+     * is read in the few instructions before the copied trampoline closes it. */
+    mrs x15, id_aa64isar1_el1
+    ubfx x15, x15, #40, #4          /* SPECRES */
+    cbz x15, 1f
+    mrs x15, sctlr_el2
+    orr x15, x15, #(1 << 10)        /* EnRCTX */
+    msr sctlr_el2, x15
+    isb
+1:  msr ssbs, #0
     /* Poison the host and vector trap regime with valid non-baseline state.
      * The hypervisor-control optional bits below route or virtualize only
      * lower-exception-level activity, none of which runs in the few
@@ -272,6 +837,15 @@ function probe_enter_trampoline
     mov x15, xzr                  /* FPEN zero: trap all vector access */
     msr cptr_el2, x15
     msr cpacr_el1, x15
+    isb
+    /* Positive exception-vector residue.  The table page is aligned enough
+     * for VBAR_EL2 and is never used as a vector because no exception is
+     * expected in the jump; the entered kernel's zero sample proves the
+     * trampoline removed control over that failure edge rather than finding
+     * reset state. */
+    adrp x15, probe_table_page
+    add x15, x15, :lo12:probe_table_page
+    msr vbar_el2, x15
     isb
     mov x15, #0x5151
     mov x5, x15
@@ -347,7 +921,7 @@ probe_secondary:
 
 .section .data,"aw"
 .balign 8
-probe_evidence_words: .zero 424
+probe_evidence_words: .zero 2048
 probe_exit_block:
     .quad 0x20026                 /* ADP_Stopped_ApplicationExit */
     .quad 0

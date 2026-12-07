@@ -85,7 +85,10 @@ struct ProcessDirectory {
 /// Locks, outermost first: a process's lock (its lifecycle and handle
 /// table), the job-tree lock, then the object space's locks. No process's
 /// lock is taken under the tree lock or under another process's lock, and
-/// no object reference is dropped under the tree lock.
+/// no object reference is dropped under the tree lock. Diagnostic channel
+/// lookup and pair locks are inner to a process lock and are never held
+/// while acquiring one, which lets memory-error termination exclude process
+/// settlement while it writes the crash report (Tarwin §18.5).
 @safe
 public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   public let space: UnsafePointer<KernelObjectSpace>

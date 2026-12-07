@@ -44,13 +44,13 @@ final class DiagnosticsBenchmarks: XCTestCase {
       let n = host.place(Array("frame".utf8), at: 64)
       var calls = TraceCalls(context: host.context())
       let words: [UInt64] = [c, 6, n, 5, 0x1234]
-      var slot = [UInt8](repeating: 0, count: UserTraceRingLayout.slotBytes)
+      var service = reader.serviceRing(0)!
       let rounds = 20_000
       costs.append(
         perOperation(rounds) {
           for _ in 0..<rounds {
             _ = calls.call(TarwinCall.traceCounter, words)
-            _ = slot.withUnsafeMutableBytes { reader.take(ring: 0, into: $0) }
+            XCTAssertEqual(service.step { _ in true }, .progress)
           }
         })
       XCTAssertEqual(host.lostEvents(), 0)

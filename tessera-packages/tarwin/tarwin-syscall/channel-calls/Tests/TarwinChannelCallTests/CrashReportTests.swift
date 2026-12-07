@@ -4,6 +4,11 @@ import TarwinIPCChannels
 import TarwinObject
 import XCTest
 
+
+extension OfferMachine: MemoryErrorMachine {
+  func recordMemoryErrorCrash(_ evidence: borrowing MemoryErrorCrashEvidence) {}
+}
+
 final class CrashReportTransportTests: XCTestCase {
   func testMachineCompositionReceivesTheDefaultCrashReportTransport() throws {
     let fixture = ExceptionPairFixture()
@@ -51,6 +56,34 @@ final class CrashReportTransportTests: XCTestCase {
       }
     }
     XCTAssertEqual(fixture.notified, [fixture.endA.pointee.koid, fixture.endA.pointee.koid])
+  }
+
+
+  func testMemoryErrorReportUsesTheProductionTransportAndNamesTheRetiredPage() throws {
+    let fixture = ExceptionPairFixture()
+    let machine = OfferMachine(fixture: fixture)
+    let registerStorage: [UInt64] = [0x700, 0x701, 0x702]
+    let backtraceStorage: [UInt64] = [0x9000]
+    try registerStorage.withUnsafeBufferPointer { registers in
+      try backtraceStorage.withUnsafeBufferPointer { backtrace in
+        let evidence = try XCTUnwrap(MemoryErrorCrashEvidence(
+          threadKoid: 44, processKoid: 45, retiredPage: 0x23_4000,
+          registers: registers, backtrace: backtrace))
+        XCTAssertTrue(machine.sendMemoryErrorReport(evidence, to: fixture.endA))
+        let size = try XCTUnwrap(fixture.pair.peek(at: .a))
+        XCTAssertEqual(size.handles, 0)
+        XCTAssertEqual(fixture.receive(at: .a), .ok)
+        let bytes = UnsafeRawBufferPointer(start: fixture.output.baseAddress, count: size.bytes)
+        let decoded = try XCTUnwrap(decodeCrashReport(bytes: bytes))
+        XCTAssertEqual(decoded.cause, .memoryError)
+        XCTAssertEqual(decoded.threadKoid, 44)
+        XCTAssertEqual(decoded.faultingAddress, 0x23_4000)
+        XCTAssertEqual(decoded.registers.count, 3)
+        XCTAssertEqual(decoded.registers.word(at: 2), 0x702)
+        XCTAssertEqual(decoded.backtrace.count, 1)
+        XCTAssertEqual(decoded.backtrace.word(at: 0), 0x9000)
+      }
+    }
   }
 
   func testMalformedForeignOrOversizedReportsConsumeNothing() throws {

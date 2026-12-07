@@ -84,6 +84,16 @@ func busyWait(nanoseconds wait: UInt64) {
     var residue = InlineArray<32, UInt64>(repeating: 0)
     residue[0] = probe_evidence(20)  // sp
     for index in 0..<29 { residue[index + 1] = probe_evidence(UInt64(21 + index)) }
+    var breakpointControls = InlineArray<16, UInt64>(repeating: 0)
+    var breakpointValues = InlineArray<16, UInt64>(repeating: 0)
+    var watchpointControls = InlineArray<16, UInt64>(repeating: 0)
+    var watchpointValues = InlineArray<16, UInt64>(repeating: 0)
+    for index in 0..<16 {
+      breakpointControls[index] = probe_evidence(UInt64(54 + index))
+      breakpointValues[index] = probe_evidence(UInt64(70 + index))
+      watchpointControls[index] = probe_evidence(UInt64(86 + index))
+      watchpointValues[index] = probe_evidence(UInt64(102 + index))
+    }
     return aarch64KernelEntryStateValid(
       evidence: AArch64KernelEntryEvidence(
         currentEL: probe_evidence(0), sctlrEL2: probe_evidence(1), daif: probe_evidence(2),
@@ -93,6 +103,11 @@ func busyWait(nanoseconds wait: UInt64) {
         sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
         gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
+      // Speculative-store-bypass control is fail-closed residue of the
+      // opposite polarity from the ordinary enables: current SSBS and the
+      // exception-entry default must both be set at the first instruction.
+      && SoftRebootTrampolineEntryControl.aarch64SpeculationControlNeutral(
+        sctlrEL2: probe_evidence(1), ssbs: probe_evidence(130))
       && SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
         hcrEL2: probe_evidence(50), cptrEL2: probe_evidence(51), cpacrEL1: probe_evidence(52))
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
@@ -101,6 +116,33 @@ func busyWait(nanoseconds wait: UInt64) {
         apdaLow: probe_evidence(12), apdaHigh: probe_evidence(13),
         apdbLow: probe_evidence(14), apdbHigh: probe_evidence(15),
         apgaLow: probe_evidence(16), apgaHigh: probe_evidence(17))
+      // MDSCR's execution-control bits, MDCR_EL2, the debug locks and every
+      // implemented indexed breakpoint/watchpoint control and address word
+      // are the replaced kernel's hardware-debug residue. Entries above the
+      // implementation's resource counts are unobservable padding in the
+      // fixed-width sample.
+      && SoftRebootTrampolineEntryControl.aarch64DebugControlNeutral(
+        mdscrEL1: probe_evidence(53), mdcrEL2: probe_evidence(120),
+        osdlrEL1: probe_evidence(121), oslsrEL1: probe_evidence(122),
+        breakpointCount: Int(probe_evidence(118)), watchpointCount: Int(probe_evidence(119)),
+        breakpointControls: breakpointControls, breakpointValues: breakpointValues,
+        watchpointControls: watchpointControls, watchpointValues: watchpointValues)
+      // The hypervisor and architectural countdown timers are countdown
+      // execution control: ENABLE and IMASK must be clear in all four
+      // control registers, while a met condition's read-only ISTATUS is
+      // outside the contract.
+      && SoftRebootTrampolineEntryControl.aarch64TimerControlNeutral(
+        cnthp: probe_evidence(123), cnthv: probe_evidence(124),
+        cntp: probe_evidence(125), cntv: probe_evidence(126))
+      // VBAR_EL2 chooses where even a synchronous exception continues when
+      // interrupts are masked. It must be the trampoline's fail-closed zero,
+      // not a vector of the kernel whose memory this handoff released.
+      && SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: probe_evidence(127))
+      // CNTHCTL_EL2 is the live EL0 counter/timer grant in the fixed EL2&0
+      // host regime. CNTKCTL_EL1 is the dormant non-host half of the same
+      // replaced-kernel policy. Both must be fail-closed zero.
+      && SoftRebootTrampolineEntryControl.aarch64CounterAccessNeutral(
+        cnthctlEL2: probe_evidence(128), cntkctlEL1: probe_evidence(129))
   }
   func entryBlock() -> UInt64 { probe_evidence(3) }
 
@@ -208,24 +250,51 @@ func busyWait(nanoseconds wait: UInt64) {
     // argument; every other non-argument integer register must be zero.
     var residue = InlineArray<32, UInt64>(repeating: 0)
     for index in 0..<14 { residue[index] = probe_evidence(UInt64(7 + index)) }
+    var controlMSRs = InlineArray<16, UInt64>(repeating: 0)
+    for index in controlMSRs.indices { controlMSRs[index] = probe_evidence(UInt64(27 + index)) }
     return x64KernelEntryStateValid(
       evidence: X64KernelEntryEvidence(
         cr0: probe_evidence(1), cr3: probe_evidence(2), cr4: probe_evidence(3),
         efer: probe_evidence(4), rflags: probe_evidence(5), rdi: probe_evidence(0),
         tbibPhysical: block, codeSegmentIs64Bit: probe_evidence(6) & (1 << 21) != 0),
       loadedImageExtents: images, physicalMemory: PhysicalMemory())
-      // CET, FRED event delivery, the protection-key, supervisor access and
-      // write-enforcement controls, PCIDE and PGE are the security and
-      // translation-caching state the trampoline clears.
+      // CET, FRED event delivery, pointer masking, segment-control access,
+      // the protection-key, supervisor access and write-enforcement controls,
+      // LA57, PCIDE and PGE are the security, mode and translation-caching
+      // state the trampoline clears; CR3 must carry only the root address.
       && SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: probe_evidence(1), cr4: probe_evidence(3), efer: probe_evidence(4),
-        rflags: probe_evidence(5))
+        cr0: probe_evidence(1), cr3: probe_evidence(2), cr4: probe_evidence(3),
+        efer: probe_evidence(4), rflags: probe_evidence(5))
+      && SoftRebootTrampolineEntryControl.x64ControlFlowMSRNeutral(controlMSRs)
       // DR7 and DR0 through DR3 are the replaced kernel's hardware-breakpoint
       // enables and address residue; DR6 is transient architectural status
       // rather than an enable and is deliberately outside the predicate.
       && SoftRebootTrampolineEntryControl.x64DebugControlNeutral(
         dr0: probe_evidence(22), dr1: probe_evidence(23), dr2: probe_evidence(24),
         dr3: probe_evidence(25), dr7: probe_evidence(26))
+      // The TSC-deadline word is the replaced kernel's countdown execution
+      // control; a machine without the mode contributes zero padding.
+      && SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: probe_evidence(43))
+      // IDTR controls synchronous exceptions and NMI even while ordinary
+      // interrupts are masked. Its null base and limit are fail-closed proof
+      // that control cannot continue through a table of the released kernel.
+      && SoftRebootTrampolineEntryControl.x64InterruptVectorNeutral(
+        idtBase: probe_evidence(44), idtLimit: probe_evidence(45))
+      // GDTR, the FS/GS bases and the syscall/sysenter MSRs are likewise
+      // entry-control ownership even though user execution has already
+      // stopped; they must be the trampoline's inert zero composition.
+      && SoftRebootTrampolineEntryControl.x64DescriptorTableNeutral(
+        gdtBase: probe_evidence(46), gdtLimit: probe_evidence(47))
+      && SoftRebootTrampolineEntryControl.x64SegmentBaseNeutral(
+        fsBase: probe_evidence(48), gsBase: probe_evidence(49), kernelGSBase: probe_evidence(50))
+      && SoftRebootTrampolineEntryControl.x64SystemCallControlNeutral(
+        star: probe_evidence(51), lstar: probe_evidence(52), sfmask: probe_evidence(54))
+      // Branch-prediction control is fail-closed residue of the opposite
+      // polarity: the stationary barriers enumerated by the machine are on,
+      // with no other SPEC_CTRL policy or missing Automatic IBRS state.
+      && SoftRebootTrampolineEntryControl.x64SpeculationControlNeutral(
+        specCtrl: probe_evidence(55), capabilities: probe_evidence(56),
+        efer: probe_evidence(4))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }
@@ -293,6 +362,19 @@ func busyWait(nanoseconds wait: UInt64) {
     // integer register must be zero.
     var residue = InlineArray<32, UInt64>(repeating: 0)
     for index in 0..<28 { residue[index] = probe_evidence(UInt64(5 + index)) }
+    let preJumpInstret = state(.rv64PreJumpInstret)
+    let enteredInstret = probe_evidence(48)
+    guard enteredInstret >= preJumpInstret, enteredInstret - preJumpInstret >= 5,
+      state(.rv64BranchHistoryIterations) <= UInt64(UInt16.max),
+      state(.rv64ReturnStackDepth) <= UInt64(UInt16.max)
+    else { return false }
+    // The two samples are the same instruction on both sides, so their own
+    // retirement cancels. What remains outside the copied trampoline is
+    // exactly five instructions: the post-sample store and jump into the
+    // copy, the two-instruction medany `lla` at entry and the store that
+    // preserves t1's residue before the counter sample uses that register.
+    // The counter-read instructions themselves cancel.
+    let trampolineInstructions = enteredInstret - preJumpInstret - 5
     return rv64KernelEntryStateValid(
       RV64KernelEntryEvidence(
         privilege: .supervisor, satp: probe_evidence(2), sstatus: probe_evidence(3),
@@ -303,6 +385,12 @@ func busyWait(nanoseconds wait: UInt64) {
       // user-access state the reserved trampoline must leave clear.
       && SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: probe_evidence(4), sstatus: probe_evidence(3))
+      // stvec chooses where even a synchronous exception continues while
+      // interrupts are globally disabled, and sie is the old kernel's
+      // interrupt-enable policy. Both must be the trampoline's fail-closed
+      // zero rather than state that survives into the first trap window.
+      && SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(
+        stvec: probe_evidence(43), sie: probe_evidence(44))
       // The mandatory H extension has no VMXON-like global enable. The exact
       // baseline is therefore VSXL=2 alone in hstatus, with no guest
       // second-stage translation or inherited delegation, interrupt pending/enable,
@@ -312,6 +400,19 @@ func busyWait(nanoseconds wait: UInt64) {
         hideleg: probe_evidence(36), hvip: probe_evidence(37), hie: probe_evidence(38),
         hcounteren: probe_evidence(39), henvcfg: probe_evidence(40), hgeie: probe_evidence(41),
         htimedelta: probe_evidence(42))
+      // scounteren is the supervisor half of the same counter grant and is
+      // independent of hcounteren's hypervisor half above.
+      && SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: probe_evidence(45))
+      // Predictor state itself is architecturally unreadable. Under icount
+      // the exact retired-instruction count of the copied trampoline is
+      // execution evidence: even one missing overwrite iteration retires
+      // three fewer instructions. The copied extent and overwrite depths
+      // come from the trampoline's own linked image and shared constants.
+      && SoftRebootTrampolineEntryControl.rv64PredictionOverwriteObserved(
+        retiredInstructions: trampolineInstructions,
+        copiedInstructions: state(.rv64TrampolineInstructions),
+        branchHistoryIterations: UInt16(truncatingIfNeeded: state(.rv64BranchHistoryIterations)),
+        returnStackDepth: UInt16(truncatingIfNeeded: state(.rv64ReturnStackDepth)))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }

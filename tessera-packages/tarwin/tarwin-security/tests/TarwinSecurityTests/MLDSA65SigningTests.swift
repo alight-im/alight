@@ -71,7 +71,7 @@ final class MLDSA65SigningTests: XCTestCase {
   private func verifies(
     _ pk: [UInt8], _ message: [UInt8], _ context: [UInt8], _ signature: [UInt8]
   ) -> Bool {
-    var work = [Int32](repeating: 0, count: 2048)
+    var work = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     return pk.withUnsafeBytes { pk in
       message.withUnsafeBytes { message in
         context.withUnsafeBytes { context in
@@ -178,6 +178,115 @@ final class MLDSA65SigningTests: XCTestCase {
     }
     XCTAssertTrue(ok)
     XCTAssertTrue(work.allSatisfy { $0 == 0 })
+  }
+
+  func testKeyGenerationRefusesOverlappingWritableMemoryBeforeWriting() throws {
+    let seed = [UInt8]((0..<32).map { UInt8($0 &* 5 &+ 1) })
+    let workBytes = mldsa65SigningWorkCount * 4
+
+    let seedBacking = UnsafeMutableRawBufferPointer.allocate(byteCount: workBytes, alignment: 16)
+    defer { seedBacking.deallocate() }
+    seedBacking.initializeMemory(as: UInt8.self, repeating: 0)
+    seed.withUnsafeBytes { seedBacking.copyMemory(from: $0) }
+    var publicKey = [UInt8](repeating: 0xAA, count: mldsa65PublicKeyByteCount)
+    let overlappingSeed = UnsafeRawBufferPointer(start: seedBacking.baseAddress, count: seed.count)
+    let seedOverlappingWork = UnsafeMutableBufferPointer<Int32>(
+      start: seedBacking.baseAddress?.assumingMemoryBound(to: Int32.self),
+      count: mldsa65SigningWorkCount)
+    let seedOverlapResult = publicKey.withUnsafeMutableBytes { pk in
+      mldsa65GenerateKey(
+        seed: overlappingSeed, publicKey: pk, secretKey: nil, work: seedOverlappingWork)
+    }
+    XCTAssertFalse(seedOverlapResult)
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(start: seedBacking.baseAddress, count: seed.count)), seed)
+
+    let outputBacking = UnsafeMutableRawBufferPointer.allocate(byteCount: workBytes, alignment: 16)
+    defer { outputBacking.deallocate() }
+    outputBacking.initializeMemory(as: UInt8.self, repeating: 0xAA)
+    let overlappingOutput = UnsafeMutableRawBufferPointer(
+      start: outputBacking.baseAddress, count: mldsa65PublicKeyByteCount)
+    let outputOverlappingWork = UnsafeMutableBufferPointer<Int32>(
+      start: outputBacking.baseAddress?.assumingMemoryBound(to: Int32.self),
+      count: mldsa65SigningWorkCount)
+    let outputOverlapResult = seed.withUnsafeBytes { seedBytes in
+      mldsa65GenerateKey(
+        seed: seedBytes, publicKey: overlappingOutput, secretKey: nil,
+        work: outputOverlappingWork)
+    }
+    XCTAssertFalse(outputOverlapResult)
+    XCTAssertTrue(UnsafeRawBufferPointer(outputBacking).allSatisfy { $0 == 0xAA })
+
+    let pairBacking = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: mldsa65SecretKeyByteCount, alignment: 16)
+    defer { pairBacking.deallocate() }
+    pairBacking.initializeMemory(as: UInt8.self, repeating: 0xAA)
+    let overlappingPublic = UnsafeMutableRawBufferPointer(
+      start: pairBacking.baseAddress, count: mldsa65PublicKeyByteCount)
+    let overlappingSecret = UnsafeMutableRawBufferPointer(
+      start: pairBacking.baseAddress, count: mldsa65SecretKeyByteCount)
+    var separateWork = [Int32](repeating: 0, count: mldsa65SigningWorkCount)
+    let pairOverlapResult = seed.withUnsafeBytes { seedBytes in
+      separateWork.withUnsafeMutableBufferPointer { work in
+        mldsa65GenerateKey(
+          seed: seedBytes, publicKey: overlappingPublic, secretKey: overlappingSecret,
+          work: work)
+      }
+    }
+    XCTAssertFalse(pairOverlapResult)
+    XCTAssertTrue(UnsafeRawBufferPointer(pairBacking).allSatisfy { $0 == 0xAA })
+  }
+
+  func testSigningRefusesOverlappingWritableMemoryBeforeWriting() throws {
+    let key = try XCTUnwrap(generate([UInt8](repeating: 9, count: 32)))
+    let message = [UInt8](repeating: 7, count: 64)
+    let random = [UInt8](repeating: 3, count: 32)
+    let workBytes = mldsa65SigningWorkCount * 4
+
+    let keyBacking = UnsafeMutableRawBufferPointer.allocate(byteCount: workBytes, alignment: 16)
+    defer { keyBacking.deallocate() }
+    keyBacking.initializeMemory(as: UInt8.self, repeating: 0)
+    key.sk.withUnsafeBytes { keyBacking.copyMemory(from: $0) }
+    let overlappingKey = UnsafeRawBufferPointer(
+      start: keyBacking.baseAddress, count: key.sk.count)
+    let keyOverlappingWork = UnsafeMutableBufferPointer<Int32>(
+      start: keyBacking.baseAddress?.assumingMemoryBound(to: Int32.self),
+      count: mldsa65SigningWorkCount)
+    var signature = [UInt8](repeating: 0xAA, count: mldsa65SignatureByteCount)
+    let keyOverlapResult = message.withUnsafeBytes { messageBytes in
+      random.withUnsafeBytes { randomBytes in
+        signature.withUnsafeMutableBytes { output in
+          mldsa65Sign(
+            secretKey: overlappingKey, message: messageBytes,
+            context: UnsafeRawBufferPointer(start: nil, count: 0), random: randomBytes,
+            into: output, work: keyOverlappingWork)
+        }
+      }
+    }
+    XCTAssertFalse(keyOverlapResult)
+    XCTAssertEqual(
+      Array(UnsafeRawBufferPointer(start: keyBacking.baseAddress, count: key.sk.count)), key.sk)
+    XCTAssertEqual(signature, [UInt8](repeating: 0xAA, count: mldsa65SignatureByteCount))
+
+    let outputBacking = UnsafeMutableRawBufferPointer.allocate(byteCount: workBytes, alignment: 16)
+    defer { outputBacking.deallocate() }
+    outputBacking.initializeMemory(as: UInt8.self, repeating: 0xAA)
+    let overlappingOutput = UnsafeMutableRawBufferPointer(
+      start: outputBacking.baseAddress, count: mldsa65SignatureByteCount)
+    let outputOverlappingWork = UnsafeMutableBufferPointer<Int32>(
+      start: outputBacking.baseAddress?.assumingMemoryBound(to: Int32.self),
+      count: mldsa65SigningWorkCount)
+    let outputOverlapResult = key.sk.withUnsafeBytes { secret in
+      message.withUnsafeBytes { messageBytes in
+        random.withUnsafeBytes { randomBytes in
+          mldsa65Sign(
+            secretKey: secret, message: messageBytes,
+            context: UnsafeRawBufferPointer(start: nil, count: 0), random: randomBytes,
+            into: overlappingOutput, work: outputOverlappingWork)
+        }
+      }
+    }
+    XCTAssertFalse(outputOverlapResult)
+    XCTAssertTrue(UnsafeRawBufferPointer(outputBacking).allSatisfy { $0 == 0xAA })
   }
 
   /// Signing cost is bounded by the scheme, not by anything that grows:

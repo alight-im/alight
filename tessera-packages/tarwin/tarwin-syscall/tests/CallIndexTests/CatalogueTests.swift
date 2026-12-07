@@ -28,6 +28,19 @@ final class CatalogueTests: XCTestCase {
         source)
     }
   }
+
+  /// The kernel-only inventory is generated from the same call indexer. This
+  /// check is deliberately independent of the LibTessera copy: it is owned by
+  /// this package and must stay exact even in a workspace where that foreign
+  /// copy has not been materialized.
+  func testGeneratedKernelInventoryMatchesIndex() throws {
+    XCTAssertEqual(
+      try String(
+        contentsOf: Driver.package.appendingPathComponent(
+          "Sources/TarwinSyscall/CallInventory.swift"), encoding: .utf8),
+      try Driver.inventorySource())
+  }
+
   func testStableBanks() throws {
     let names = ["Z.go", "A.go"]
     let first = ["C.go", "B.go"]

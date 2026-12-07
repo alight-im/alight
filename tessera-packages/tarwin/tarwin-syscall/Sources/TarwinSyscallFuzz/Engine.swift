@@ -171,7 +171,7 @@ private func decode(_ input: SyscallFuzzInput) -> DecodedCase {
   }
 
   let originMode = Int(control(input, 1, 96) % 8)
-  let numberMode = Int(control(input, 2, 8) % 6)
+  let numberMode = Int(control(input, 2, 8) % 9)
   let arityMode = Int(control(input, 3, 16) % 7)
   let scratchMode = Int(control(input, 4, 17) % 5)
   let tailMode = Int(control(input, 5, 80) % 8)
@@ -198,6 +198,15 @@ private func decode(_ input: SyscallFuzzInput) -> DecodedCase {
   case 4:
     number = TarwinCall.jobFreeze - 1
     responds = false
+  case 6, 7:
+    // Bytes 14 and 15 belong to the call-number mutation population but do
+    // not feed the mode selector. They can therefore name every generated
+    // catalogue row exactly, including the sparse private banks, rather than
+    // fuzzing only a few hand-picked public calls.
+    let selector = UInt64(input.bytes[14]) | UInt64(input.bytes[15]) << 8
+    let index = Int(selector % UInt64(TarwinCallInventory.count))
+    number = TarwinCallInventory.number(at: index) ?? TarwinCall.handleClose
+    responds = numberMode == 6
   default:
     number = .max
     responds = false
@@ -448,50 +457,91 @@ public func evaluateSyscallFuzzInput(_ input: SyscallFuzzInput) -> SyscallFuzzEv
 
   var edges: Set<String> = []
   let isaName = decoded.isa == .aarch64 ? "aarch64" : decoded.isa == .x64 ? "x64" : "rv64"
-  edges.insert("isa.\(isaName)")
-  edges.insert(originAllowed ? "origin.accepted" : "origin.rejected")
+  let originEdge = originAllowed ? "origin.accepted" : "origin.rejected"
+  let numberEdge: String
   if !assigned {
-    edges.insert("number.unassigned")
+    numberEdge = "number.unassigned"
   } else if decoded.providerResponds {
-    edges.insert("number.provider")
-    if decoded.number == TarwinCall.processExit { edges.insert("number.process-exit") }
-    if decoded.number == TarwinCall.threadExit { edges.insert("number.thread-exit") }
-  } else {
-    edges.insert("number.no-provider")
-  }
-  if decoded.arity == 0 {
-    edges.insert("arity.zero")
-  } else if decoded.arity < capacity {
-    edges.insert("arity.register-only")
-  } else if decoded.arity == capacity {
-    edges.insert("arity.at-register-capacity")
-  } else {
-    edges.insert("arity.argument-block")
-  }
-  edges.insert(scratchSufficient ? "scratch.sufficient" : "scratch.insufficient")
-  if copyNeeded {
-    edges.insert("tail.required")
-    edges.insert(tailInRange ? "tail.in-range" : "tail.range-rejected")
-    if tailInRange && scratchSufficient {
-      edges.insert(provider.copyReturnedFault ? "tail.copy-fault" : "tail.copied")
+    if decoded.number == TarwinCall.processExit {
+      numberEdge = "number.process-exit"
+    } else if decoded.number == TarwinCall.threadExit {
+      numberEdge = "number.thread-exit"
+    } else if decoded.numberMode == 6 {
+      numberEdge = "number.catalogue-provider"
+    } else {
+      numberEdge = "number.provider"
     }
+  } else if decoded.numberMode == 7 {
+    numberEdge = "number.catalogue-no-provider"
   } else {
-    edges.insert("tail.none")
+    numberEdge = "number.no-provider"
   }
-  edges.insert(provider.invoked ? "invoke.called" : "invoke.not-called")
+  let arityEdge: String
+  if decoded.arity == 0 {
+    arityEdge = "arity.zero"
+  } else if decoded.arity < capacity {
+    arityEdge = "arity.register-only"
+  } else if decoded.arity == capacity {
+    arityEdge = "arity.at-register-capacity"
+  } else {
+    arityEdge = "arity.argument-block"
+  }
+  let scratchEdge = scratchSufficient ? "scratch.sufficient" : "scratch.insufficient"
+  var tailEdge = "tail.none"
+  if copyNeeded {
+    let rangeEdge = tailInRange ? "tail.in-range" : "tail.range-rejected"
+    tailEdge = "tail.required." + rangeEdge
+    edges.insert(rangeEdge)
+    if tailInRange && scratchSufficient {
+      let copyEdge = provider.copyReturnedFault ? "tail.copy-fault" : "tail.copied"
+      tailEdge += "." + copyEdge
+      edges.insert(copyEdge)
+    }
+  }
+  let invokeEdge = provider.invoked ? "invoke.called" : "invoke.not-called"
+  let outcomeEdge: String
   switch outcome {
   case .resumed:
     if let status = resultStatus {
-      edges.insert(status == 0 ? "outcome.returned-success" : "outcome.returned-error")
+      outcomeEdge = status == 0 ? "outcome.returned-success" : "outcome.returned-error"
     } else {
-      edges.insert("outcome.returned-missing-status")
+      outcomeEdge = "outcome.returned-missing-status"
     }
-  case .stopped: edges.insert("outcome.stop-caller")
-  case .terminated: edges.insert("outcome.terminate-bad-origin")
-  case .other: edges.insert("outcome.other")
+  case .stopped: outcomeEdge = "outcome.stop-caller"
+  case .terminated: outcomeEdge = "outcome.terminate-bad-origin"
+  case .other: outcomeEdge = "outcome.other"
   }
-  edges.insert(registerCorruption ? "frame.registers-corrupt" : "frame.registers-preserved")
-  edges.insert(memoryCorruption ? "memory.scratch-corrupt" : "memory.scratch-preserved")
+  let frameEdge = registerCorruption ? "frame.registers-corrupt" : "frame.registers-preserved"
+  let memoryEdge = memoryCorruption ? "memory.scratch-corrupt" : "memory.scratch-preserved"
+
+  // Broad dimensions stay visible for operator evidence, but they are far too
+  // coarse to guide mutation: the structural seed corpus can saturate them,
+  // after which no input can earn corpus membership. Pairwise edges are the
+  // feedback signal. They connect exactly the dispatcher decisions whose
+  // ordering matters — number ownership with arity, arity with scratch and
+  // tail shape, copy visibility with invocation, and invocation with terminal
+  // outcome — without encoding input data values and exploding the state
+  // space. A full path edge preserves the remaining cross-dimensional cases.
+  edges.insert("isa.\(isaName)")
+  edges.insert(originEdge)
+  edges.insert(numberEdge)
+  edges.insert(arityEdge)
+  edges.insert(scratchEdge)
+  edges.insert(copyNeeded ? "tail.required" : "tail.none")
+  edges.insert(invokeEdge)
+  edges.insert(outcomeEdge)
+  edges.insert(frameEdge)
+  edges.insert(memoryEdge)
+  edges.insert("pair.isa-origin.\(isaName).\(originEdge)")
+  edges.insert("pair.number-arity.\(numberEdge).\(arityEdge)")
+  edges.insert("pair.arity-scratch.\(arityEdge).\(scratchEdge)")
+  edges.insert("pair.arity-tail.\(arityEdge).\(tailEdge)")
+  edges.insert("pair.scratch-tail.\(scratchEdge).\(tailEdge)")
+  edges.insert("pair.tail-invoke.\(tailEdge).\(invokeEdge)")
+  edges.insert("pair.invoke-outcome.\(invokeEdge).\(outcomeEdge)")
+  edges.insert("pair.number-outcome.\(numberEdge).\(outcomeEdge)")
+  edges.insert(
+    "path.\(isaName).\(originEdge).\(numberEdge).\(arityEdge).\(scratchEdge).\(tailEdge).\(invokeEdge).\(outcomeEdge).\(frameEdge).\(memoryEdge)")
 
   return SyscallFuzzEvaluation(
     outcome: outcome, resultStatus: resultStatus, providerInvoked: provider.invoked,
@@ -532,13 +582,37 @@ public struct SyscallFuzzEngine {
     }
   }
 
+  /// Continuity and memory bounds every snapshot may rely on. They are part
+  /// of the fuzzer evidence contract: a valid continuity document cannot
+  /// carry more live corpus rows or counterexample rows than the engine itself
+  /// retains.
+  public static var maximumCorpusEntries: Int { 1_024 }
+  public static var maximumCounterexampleEntries: Int { 64 }
+
   public var coverageEdgeCount: Int { knownEdges.count }
   public var corpusEntryCount: Int { corpus.count }
+
+  /// Fold persisted corpus evidence into this engine by executing every input
+  /// through the real dispatcher oracle. Re-execution is deliberate: the
+  /// engine never trusts a snapshot's claimed edge set, failure set or
+  /// counterexample classification. Inputs whose edges are already known cost
+  /// one execution and add no duplicate corpus entry; inputs exposing edges the
+  /// current seed corpus does not know earn membership exactly as freshly
+  /// mutated inputs do. Counterexamples re-enter their bounded evidence list
+  /// through the same oracle path.
+  ///
+  /// Continuous campaign restarts use this to preserve coverage feedback
+  /// across process restarts without pretending that the restore itself is new
+  /// fuzz progress. The execution count increases by the number of replayed
+  /// inputs, because those dispatcher executions really happened.
+  public mutating func restoreCorpus(_ inputs: [SyscallFuzzInput]) {
+    for input in inputs { execute(input) }
+  }
 
   public static func seedCorpus() -> [SyscallFuzzInput] {
     var seeds: [SyscallFuzzInput] = []
     for isa in 0..<3 {
-      for number in 0..<6 {
+      for number in 0..<8 {
         for tail in [0, 1, 3, 4, 6, 7] {
           var bytes = [UInt8](repeating: 0, count: SyscallFuzzInput.byteCount)
           bytes[0] = UInt8(isa)
@@ -564,6 +638,14 @@ public struct SyscallFuzzEngine {
           bytes[80] = 0
           bytes[96] = 0
           bytes[97] = 0
+          if number == 6 || number == 7 {
+            // Seed catalogue modes at the final sparse private-bank row rather
+            // than only at the first public row, so the initial evidence proves
+            // that catalogue mutation reaches the high end of the train table.
+            let catalogueIndex = TarwinCallInventory.count - 1
+            bytes[14] = UInt8(truncatingIfNeeded: catalogueIndex)
+            bytes[15] = UInt8(truncatingIfNeeded: catalogueIndex >> 8)
+          }
           seeds.append(SyscallFuzzInput(bytes: bytes))
         }
       }
@@ -586,7 +668,8 @@ public struct SyscallFuzzEngine {
     let evaluation = evaluateSyscallFuzzInput(input)
     if evaluation.counterexample {
       counterexamples += 1
-      if counterexampleInputs.count < 64 && !counterexampleInputs.contains(input) {
+      if counterexampleInputs.count < Self.maximumCounterexampleEntries &&
+        !counterexampleInputs.contains(input) {
         counterexampleInputs.append(input)
       }
     }
@@ -595,7 +678,7 @@ public struct SyscallFuzzEngine {
     guard !new.isEmpty else { return }
     knownEdges.formUnion(evaluation.coverageEdges)
     corpus.append(input)
-    if corpus.count > 1024 {
+    if corpus.count > Self.maximumCorpusEntries {
       corpus.removeFirst()
     }
   }

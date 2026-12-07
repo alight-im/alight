@@ -2,8 +2,8 @@
 // object layer owns handles, generic rights and lifetime. This module owns
 // the meaning of a key object's type-specific rights and enforces them at
 // the keyring boundary, so a handle that may inspect or transfer a key does
-// not thereby become authority to sign, unwrap, seal or lend storage key
-// material inside the kernel.
+// not thereby become authority to sign, unwrap, seal, transform storage or
+// lend storage key material inside the kernel.
 //
 // Bits 16 through 31 of an object rights word are type specific. Bits 16
 // through 25 are the key vocabulary below; bits 26 through 31 remain
@@ -34,9 +34,11 @@ public enum KernelKeyRights {
   public static let seal: UInt64 = 1 << 23
   /// Open sealed ciphertext with a sealing key.
   public static let open: UInt64 = 1 << 24
-  /// Lend a storage pair inside the kernel long enough for the storage
-  /// transform to expand its cipher schedules. The right crosses no user,
-  /// service or driver boundary.
+  /// Use a storage pair for kernel XTS, either through the canonical
+  /// keyring operation or by lending it inside the kernel long enough for
+  /// the storage transform to expand accelerated cipher schedules. The
+  /// right crosses no user, service or driver boundary and never exports
+  /// either key half.
   public static let storage: UInt64 = 1 << 25
 
   /// Every type-specific bit currently assigned to key objects.
@@ -102,6 +104,9 @@ public enum KernelKeyUse: Equatable, Sendable {
   case readMLDSA65PublicKey
   case seal
   case open
+  /// Encrypt or decrypt one storage data unit, or install the same key in
+  /// an accelerated kernel cipher schedule. Both directions are the same
+  /// storage authority; neither exposes key bytes.
   case storageXTS
 
   /// The type-specific right a resolved handle must carry.
@@ -292,6 +297,21 @@ extension KernelKeyring {
     return authenticate(message, with: key.reference, into: tag)
   }
 
+  /// Capability-checked form of HMAC-SHA-256 verification. Generation and
+  /// verification are the same authentication authority: a holder that may
+  /// produce a tag can already test any candidate by producing the tag of the
+  /// same message, so verification does not widen the capability.
+  public func verifyAuthentication(
+    _ message: UnsafeRawBufferPointer, tag expectedTag: UnsafeRawBufferPointer,
+    with key: KernelKeyObjectCapability, into verdict: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard keyUseAdmitted(keyring: self, capability: key, use: .authenticate) else {
+      return false
+    }
+    return verifyAuthentication(
+      message, tag: expectedTag, with: key.reference, into: verdict)
+  }
+
   /// Capability-checked form of Ed25519 signing.
   public func sign(
     _ message: UnsafeRawBufferPointer, with key: KernelKeyObjectCapability,
@@ -335,6 +355,23 @@ extension KernelKeyring {
     guard keyUseAdmitted(keyring: self, capability: key, use: .readMLDSA65PublicKey)
     else { return false }
     return copyPostQuantumPublicKey(of: key.reference, into: output, work: work)
+  }
+
+  /// Capability-checked AES-256-XTS over one data unit. This is the storage
+  /// transform's direct kernel operation: plaintext or ciphertext may cross
+  /// the storage boundary, key material never does. Admission is repeated
+  /// before the primitive so destruction, relocking or generation reuse
+  /// cannot leave an older capability operating on a replacement key.
+  public func storageCrypt(
+    _ input: UnsafeRawBufferPointer, with key: KernelKeyObjectCapability,
+    tweak: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer,
+    decrypt: Bool
+  ) -> Bool {
+    guard keyUseAdmitted(keyring: self, capability: key, use: .storageXTS) else {
+      return false
+    }
+    return storageCrypt(
+      input, with: key.reference, tweak: tweak, into: output, decrypt: decrypt)
   }
 
   /// Capability-checked storage-pair lending. This operation remains kernel

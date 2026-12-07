@@ -11,6 +11,7 @@ let package = Package(
     .library(name: "TarwinReadOnlyFS", targets: ["TarwinReadOnlyFS"]),
     .library(name: "TarwinNetFS", targets: ["TarwinNetFS"]),
     .library(name: "TarwinVirtioNineP", targets: ["TarwinVirtioNineP"]),
+    .library(name: "TarwinVirtioFS", targets: ["TarwinVirtioFS"]),
     .library(name: "TRFS", targets: ["TRFS"]),
     .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
     .library(name: "TRFSCpuAes", targets: ["TRFSCpuAes"]),
@@ -37,11 +38,23 @@ let package = Package(
       dependencies: [
         "TarwinNetFS", .product(name: "VirtioGuest", package: "VirtioGuest"),
       ]),
+    .target(
+      name: "TarwinVirtioFS",
+      dependencies: [
+        "TarwinReadOnlyFS", "TarwinFsWire",
+        .product(name: "VirtioGuest", package: "VirtioGuest"),
+      ]),
     .testTarget(
       name: "NetFSTests",
       dependencies: [
         "TarwinNetFS", "TarwinVirtioNineP", "TarwinReadOnlyFS", "TarwinFsWire",
       ], path: "tests/NetFSTests"),
+    .testTarget(
+      name: "VirtioFSTests",
+      dependencies: [
+        "TarwinVirtioFS", "TarwinReadOnlyFS", "TarwinFsWire",
+        .product(name: "VirtioGuest", package: "VirtioGuest"),
+      ], path: "tests/VirtioFSTests"),
     .testTarget(
       name: "FATTests",
       dependencies: [

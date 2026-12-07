@@ -57,14 +57,20 @@ public enum X64LargePageLevel: UInt8, Equatable, Sendable {
 }
 
 // Final 4 KiB user leaf in four- or five-level paging with the cache policy
-// encoded through the PAT index.
+// encoded through the PAT index. Optional AMD memory-encryption evidence
+// validates the data physical width before setting the architectural C-bit;
+// mismatched or malformed evidence produces no leaf rather than a clipped
+// alias.
 @_semantics("tarwin.context.any")
 public func x64UserPageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
-  protectionKey: UInt8 = 0
+  protectionKey: UInt8 = 0, encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
-  if paBits < 32 || paBits > 52 || (write && execute) || (pa & 4095) != 0
-    || pa >= (UInt64(1) << UInt64(paBits))
+  guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+    let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption),
+    x64MemoryEncryptionExtentValid(pa, size: 4096, dataAddressBits: dataWidth)
+  else { return 0 }
+  if (write && execute) || (cachePolicy == .device && encryption != nil)
     || !X64UserProtectionKeys.validKey(protectionKey)
   {
     return 0
@@ -72,31 +78,37 @@ public func x64UserPageCached(
   let rw: UInt64 = write ? 2 : 0
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
   let keyBits = X64UserProtectionKeys.leafKeyBits(protectionKey) ?? 0
-  return pa | 5 | rw | nx | keyBits | x64CacheLeafBits(cachePolicy)
+  return pa | 5 | rw | nx | keyBits | encryptionBit | x64CacheLeafBits(cachePolicy)
 }
 
 // Default WB PAT form of x64UserPageCached.
 @_semantics("tarwin.context.any")
 public func x64UserPage(
-  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, protectionKey: UInt8 = 0
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   x64UserPageCached(
     pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack,
-    protectionKey: protectionKey)
+    protectionKey: protectionKey, encryption: encryption)
 }
 
 /// A user 2 MiB or 1 GiB leaf with the architectural PS bit and large-leaf
 /// PAT encoding. Both endpoints of the physically contiguous extent must be
-/// representable with the machine's physical-address width.
+/// representable with the machine's data physical-address width. Optional
+/// memory-encryption evidence supplies that reduced width and the exact C-bit
+/// added to the leaf.
 @_semantics("tarwin.context.any")
 public func x64UserLargePageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
-  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, protectionKey: UInt8 = 0
+  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   let size = level.bytes
-  let physicalLimit = paBits < 64 ? UInt64(1) << UInt64(paBits) : 0
-  if paBits < 32 || paBits > 52 || (write && execute) || pa & (size - 1) != 0
-    || physicalLimit == 0 || pa >= physicalLimit || size > physicalLimit - pa
+  guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+    let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption),
+    x64MemoryEncryptionExtentValid(pa, size: size, dataAddressBits: dataWidth)
+  else { return 0 }
+  if (write && execute) || (cachePolicy == .device && encryption != nil)
     || !X64UserProtectionKeys.validKey(protectionKey)
   {
     return 0
@@ -104,18 +116,19 @@ public func x64UserLargePageCached(
   let rw: UInt64 = write ? 2 : 0
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
   let keyBits = X64UserProtectionKeys.leafKeyBits(protectionKey) ?? 0
-  return pa | 5 | rw | nx | keyBits | (UInt64(1) << 7) | x64LargeCacheLeafBits(cachePolicy)
+  return pa | 5 | rw | nx | keyBits | encryptionBit | (UInt64(1) << 7)
+    | x64LargeCacheLeafBits(cachePolicy)
 }
 
 /// Default WB PAT form of x64UserLargePageCached.
 @_semantics("tarwin.context.any")
 public func x64UserLargePage(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, level: X64LargePageLevel,
-  protectionKey: UInt8 = 0
+  protectionKey: UInt8 = 0, encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   x64UserLargePageCached(
     pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack, level: level,
-    protectionKey: protectionKey)
+    protectionKey: protectionKey, encryption: encryption)
 }
 
 /// Whether a published 4 KiB leaf carries exactly the PAT index a policy
@@ -138,14 +151,21 @@ public func x64WalkIndex(_ va: UInt64, levelFromLeaf: UInt8, la57: Bool) -> UInt
 
 /// A kernel 4 KiB leaf. User is clear and W^X is enforced. `global` is an
 /// explicit composition choice: it is appropriate only for translations with
-/// identical meaning on every CPU and never for per-CPU windows.
+/// identical meaning on every CPU and never for per-CPU windows. Optional
+/// memory-encryption evidence validates the reduced data width and adds the
+/// exact architectural C-bit; device composition should omit it rather than
+/// encrypting MMIO.
 @_semantics("tarwin.context.any")
 public func x64KernelPageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
-  cachePolicy: MemoryCachePolicy, global: Bool = false, protectionKey: UInt8 = 0
+  cachePolicy: MemoryCachePolicy, global: Bool = false, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
-  if paBits < 32 || paBits > 52 || (write && execute) || (pa & 4095) != 0
-    || pa >= (UInt64(1) << UInt64(paBits))
+  guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+    let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption),
+    x64MemoryEncryptionExtentValid(pa, size: 4096, dataAddressBits: dataWidth)
+  else { return 0 }
+  if (write && execute) || (cachePolicy == .device && encryption != nil)
     || !X64SupervisorProtectionKeys.validKey(protectionKey)
   {
     return 0
@@ -154,7 +174,8 @@ public func x64KernelPageCached(
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
   let globalBit: UInt64 = global ? 1 << 8 : 0
   let keyBits = X64SupervisorProtectionKeys.leafKeyBits(protectionKey) ?? 0
-  return pa | 1 | rw | nx | globalBit | keyBits | x64CacheLeafBits(cachePolicy)
+  return pa | 1 | rw | nx | globalBit | keyBits | encryptionBit
+    | x64CacheLeafBits(cachePolicy)
 }
 
 /// Final 4 KiB supervisor shadow-stack leaf. CET recognizes Write=0/Dirty=1
@@ -163,28 +184,35 @@ public func x64KernelPageCached(
 /// and instruction fetch cannot use the page. Only shadow-stack instructions
 /// may write it. The encoding is deliberately separate from read-only data.
 @_semantics("tarwin.context.any")
-public func x64SupervisorShadowStackPage(_ pa: UInt64, paBits: UInt8) -> UInt64 {
-  if paBits < 32 || paBits > 52 || pa & 4095 != 0 || pa == 0
-    || pa >= UInt64(1) << UInt64(paBits)
-  {
+public func x64SupervisorShadowStackPage(
+  _ pa: UInt64, paBits: UInt8, encryption: X64MemoryEncryptionEncoding? = nil
+) -> UInt64 {
+  guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+    let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption),
+    x64MemoryEncryptionExtentValid(pa, size: 4096, dataAddressBits: dataWidth)
+  else { return 0 }
+  if pa == 0 {
     return 0
   }
-  return pa | 1 | (1 << 6) | (UInt64(1) << 63)
+  return pa | 1 | (1 << 6) | encryptionBit | (UInt64(1) << 63)
 }
 
 /// A kernel 2 MiB or 1 GiB leaf with the architectural PS bit and large-leaf
 /// PAT encoding. The global bit follows the same composition rule as the
-/// base-page encoder.
+/// base-page encoder. Optional memory-encryption evidence validates the
+/// complete contiguous extent in reduced data width before the C-bit is set.
 @_semantics("tarwin.context.any")
 public func x64KernelLargePageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
   cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, global: Bool = false,
-  protectionKey: UInt8 = 0
+  protectionKey: UInt8 = 0, encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   let size = level.bytes
-  let physicalLimit = paBits < 64 ? UInt64(1) << UInt64(paBits) : 0
-  if paBits < 32 || paBits > 52 || (write && execute) || pa & (size - 1) != 0
-    || physicalLimit == 0 || pa >= physicalLimit || size > physicalLimit - pa
+  guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+    let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption),
+    x64MemoryEncryptionExtentValid(pa, size: size, dataAddressBits: dataWidth)
+  else { return 0 }
+  if (write && execute) || (cachePolicy == .device && encryption != nil)
     || !X64SupervisorProtectionKeys.validKey(protectionKey)
   {
     return 0
@@ -193,6 +221,6 @@ public func x64KernelLargePageCached(
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
   let globalBit: UInt64 = global ? 1 << 8 : 0
   let keyBits = X64SupervisorProtectionKeys.leafKeyBits(protectionKey) ?? 0
-  return pa | 1 | rw | nx | globalBit | keyBits | (UInt64(1) << 7)
+  return pa | 1 | rw | nx | globalBit | keyBits | encryptionBit | (UInt64(1) << 7)
     | x64LargeCacheLeafBits(cachePolicy)
 }

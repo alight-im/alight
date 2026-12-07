@@ -283,7 +283,7 @@ final class CompileServiceTests: XCTestCase {
         id: 1, kind: .dynamicTIR, architecture: .aarch64, pageCount: 4, creator: proof,
         role: role)!
       XCTAssertEqual(object.freeze(by: proof, role: role), .frozen)
-      var verifyWork = [Int32](repeating: 0, count: 2048)
+      var verifyWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
       return object.seal(by: proof, role: role, train: train, digest: digest) { message in
         publicKey.withUnsafeBytes { publicKey in
           signature.withUnsafeBytes { signature in

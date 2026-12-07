@@ -23,6 +23,16 @@ import TarwinObject
 /// the scratch. Its size bounds the register and backtrace vectors the
 /// composition can transport; a message that does not fit is not offered and
 /// exception routing continues at the next lane.
+///
+/// Lock ordering is part of the channel owner's contract. Memory-error
+/// termination invokes the report transport while holding the victim's
+/// process lock so concurrent thread settlement cannot publish termination
+/// first. The lookup lock and pair lock used by `withExceptionChannel` must
+/// therefore be ordered inside every process lock and must never be held
+/// while taking one. This matches the user-call channel path, which resolves
+/// process handles before entering channel serialization; the kernel-event
+/// path additionally uses the private handle table above precisely so it
+/// never needs a process handle-table lock.
 public protocol ExceptionChannelMachine: ExceptionMachine {
   var exceptionScratch: UnsafeMutableRawBufferPointer { get }
   func withExceptionChannel<R>(
@@ -56,10 +66,10 @@ public func writeExceptionOffer(
   notify: (UnsafePointer<ObjectHeader>) -> Void
 ) -> Bool {
   guard let count = unsafe encodeExceptionMessage(message, exchange: exchange, lane: lane, into: scratch),
-    let base = scratch.baseAddress
+    let base = unsafe scratch.baseAddress
   else { return false }
   let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
-  return writeKernelChannelEvent(
+  return unsafe writeKernelChannelEvent(
     bytes, to: handler, pair: &pair, table: &table, notify: notify)
 }
 
@@ -108,11 +118,11 @@ extension ExceptionMachine where Self: ExceptionChannelMachine {
   ) -> Bool {
     guard let count = unsafe encodeExceptionMessage(
       message, exchange: exchange, lane: lane, into: exceptionScratch),
-      let base = exceptionScratch.baseAddress
+      let base = unsafe exceptionScratch.baseAddress
     else { return false }
     let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
     return unsafe withExceptionChannel(handler) { pair, table, notify in
-      writeKernelChannelEvent(bytes, to: handler, pair: &pair, table: &table, notify: notify)
+      unsafe writeKernelChannelEvent(bytes, to: handler, pair: &pair, table: &table, notify: notify)
     } ?? false
   }
 }

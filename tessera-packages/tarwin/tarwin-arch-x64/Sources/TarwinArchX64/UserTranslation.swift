@@ -10,11 +10,12 @@ private struct X64PrivateRoot: ~Copyable {
   let physicalRoot: UInt64
   let la57: Bool
   let tableFlags: UInt64
+  let tableEncryptionBit: UInt64
   private(set) var usedPages: Int
   private(set) var importedUpperHalf = false
 
   // Invariant: Reads only the buffer's count, which the initializer bounded
-  // so that the sum cannot exceed 2^52.
+  // inside the effective data physical-address width.
   @_semantics("tarwin.context.any")
   var tableReservation: Range<UInt64> {
     unsafe physicalRoot..<physicalRoot + UInt64(words.count) * 8
@@ -27,12 +28,17 @@ private struct X64PrivateRoot: ~Copyable {
   // lifetime and at `physical`.
   @_semantics("tarwin.context.any")
   @unsafe init?(
-    backing: UnsafeMutableRawBufferPointer, physical: UInt64, la57: Bool, tableFlags: UInt64
+    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool,
+    tableFlags: UInt64, encryption: X64MemoryEncryptionEncoding? = nil
   ) {
+    guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption),
+      let encryptionBit = x64MemoryEncryptionLeafBit(paBits: paBits, encryption: encryption)
+    else { return nil }
+    let physicalLimit = UInt64(1) << UInt64(dataWidth)
     guard let ptr = backing.baseAddress, UInt(bitPattern: ptr) & 7 == 0,
       backing.count >= 4096, backing.count & 4095 == 0,
-      physical != 0, physical & 4095 == 0, physical < 1 << 52,
-      UInt64(backing.count) <= (1 << 52) - physical,
+      physical != 0, physical & 4095 == 0, physical < physicalLimit,
+      UInt64(backing.count) <= physicalLimit - physical,
       tableFlags == 3 || tableFlags == 7
     else { return nil }
     unsafe self.words = unsafe backing.bindMemory(to: UInt64.self)
@@ -40,17 +46,26 @@ private struct X64PrivateRoot: ~Copyable {
     self.physicalRoot = physical
     self.la57 = la57
     self.tableFlags = tableFlags
+    tableEncryptionBit = encryptionBit
     self.usedPages = 1
   }
 
   @_semantics("tarwin.context.any")
   private var topLevel: UInt8 { la57 ? 4 : 3 }
 
+  /// The architectural root value loaded into CR3. With encrypted table
+  /// memory AMD uses the same C-bit position there; the backing's data
+  /// physical address remains `physicalRoot` and never contains that bit.
+  @_semantics("tarwin.context.any")
+  var publishedRoot: UInt64 { physicalRoot | tableEncryptionBit }
+
   @_semantics("tarwin.context.any")
   private func childIndex(_ descriptor: UInt64) -> UInt64? {
-    guard descriptor & 4095 == tableFlags, descriptor >= physicalRoot + tableFlags
+    let entryBits = tableFlags | tableEncryptionBit
+    guard descriptor & 4095 == tableFlags, descriptor & tableEncryptionBit == tableEncryptionBit,
+      descriptor >= physicalRoot + entryBits
     else { return nil }
-    let child = (descriptor - tableFlags - physicalRoot) >> 12
+    let child = (descriptor - entryBits - physicalRoot) >> 12
     guard child < UInt64(usedPages) else { return nil }
     return child
   }
@@ -111,7 +126,7 @@ private struct X64PrivateRoot: ~Copyable {
         guard unsafe usedPages < words.count / 512 else { return false }
         table = UInt64(usedPages)
         usedPages += 1
-        unsafe words[cell] = physicalRoot + table * 4096 + tableFlags
+        unsafe words[cell] = physicalRoot + table * 4096 + tableFlags + tableEncryptionBit
       }
       level -= 1
     }
@@ -250,7 +265,7 @@ public struct X64UserTranslation: ~Copyable {
   public let la57: Bool
   public let paBits: UInt8
   @_semantics("tarwin.context.any")
-  public var physicalRoot: UInt64 { root.physicalRoot }
+  public var physicalRoot: UInt64 { root.publishedRoot }
   @_semantics("tarwin.context.any")
   public var usedPages: Int { root.usedPages }
 
@@ -267,13 +282,17 @@ public struct X64UserTranslation: ~Copyable {
   // Invariant: Passes the caller's backing to the private root's `@unsafe`
   // initializer, which validates it; the caller of this `@unsafe` initializer
   // vouches the backing is pinned, exclusively owned for this builder's
-  // lifetime and at `physical`.
+  // lifetime and at `physical`. `tableEncryption` describes only this
+  // backing's page-table memory; leaf mappings choose encryption separately.
   @_semantics("tarwin.context.any")
   @unsafe public init?(
-    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false
+    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false,
+    tableEncryption: X64MemoryEncryptionEncoding? = nil
   ) {
     guard paBits >= 32, paBits <= 52,
-      let root = unsafe X64PrivateRoot(backing: backing, physical: physical, la57: la57, tableFlags: 7)
+      let root = unsafe X64PrivateRoot(
+        backing: backing, physical: physical, paBits: paBits, la57: la57, tableFlags: 7,
+        encryption: tableEncryption)
     else { return nil }
     self.root = root
     self.la57 = la57
@@ -299,23 +318,24 @@ public struct X64UserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertCached(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
-    protectionKey: UInt8 = 0
+    protectionKey: UInt8 = 0, encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     guard userVirtualValid(virtual) else { return false }
     let leaf = x64UserPageCached(
       physical, paBits: paBits, write: write, execute: execute, cachePolicy: cachePolicy,
-      protectionKey: protectionKey)
+      protectionKey: protectionKey, encryption: encryption)
     guard leaf != 0 else { return false }
     return root.insert(virtual: virtual, physical: physical, leaf: leaf)
   }
 
   @_semantics("tarwin.context.any")
   public mutating func insert(
-    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, protectionKey: UInt8 = 0
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, protectionKey: UInt8 = 0,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     insertCached(
       virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack,
-      protectionKey: protectionKey)
+      protectionKey: protectionKey, encryption: encryption)
   }
 
   /// Insert one transparent 2 MiB or 1 GiB user leaf.  The virtual and
@@ -326,7 +346,8 @@ public struct X64UserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertLargeCached(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, protectionKey: UInt8 = 0
+    cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, protectionKey: UInt8 = 0,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     let size = level.bytes
     guard userVirtualRangeValid(virtual, bytes: size), virtual & (size - 1) == 0,
@@ -334,7 +355,7 @@ public struct X64UserTranslation: ~Copyable {
     else { return false }
     let leaf = x64UserLargePageCached(
       physical, paBits: paBits, write: write, execute: execute, cachePolicy: cachePolicy,
-      level: level, protectionKey: protectionKey)
+      level: level, protectionKey: protectionKey, encryption: encryption)
     guard leaf != 0 else { return false }
     return root.insert(
       virtual: virtual, physical: physical, leaf: leaf, targetLevel: level.rawValue)
@@ -344,11 +365,11 @@ public struct X64UserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertLarge(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, level: X64LargePageLevel,
-    protectionKey: UInt8 = 0
+    protectionKey: UInt8 = 0, encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     insertLargeCached(
       virtual: virtual, physical: physical, write: write, execute: execute,
-      cachePolicy: .writeBack, level: level, protectionKey: protectionKey)
+      cachePolicy: .writeBack, level: level, protectionKey: protectionKey, encryption: encryption)
   }
 
   /// Read a 2 MiB or 1 GiB leaf through the walk for composition audit.  An
@@ -366,9 +387,11 @@ public struct X64UserTranslation: ~Copyable {
   /// as shadow-stack memory, so no caller can accidentally produce it through
   /// the ordinary insert interface.
   @_semantics("tarwin.context.any")
-  public mutating func insertShadow(virtual: UInt64, physical: UInt64) -> Bool {
+  public mutating func insertShadow(
+    virtual: UInt64, physical: UInt64, encryption: X64MemoryEncryptionEncoding? = nil
+  ) -> Bool {
     guard userVirtualValid(virtual) else { return false }
-    let leaf = x64UserShadowStackPage(physical, paBits: paBits)
+    let leaf = x64UserShadowStackPage(physical, paBits: paBits, encryption: encryption)
     guard leaf != 0 else { return false }
     return root.insert(virtual: virtual, physical: physical, leaf: leaf)
   }
@@ -409,7 +432,7 @@ public struct X64KernelTranslation: ~Copyable {
   public let la57: Bool
   public let paBits: UInt8
   @_semantics("tarwin.context.any")
-  public var physicalRoot: UInt64 { root.physicalRoot }
+  public var physicalRoot: UInt64 { root.publishedRoot }
   @_semantics("tarwin.context.any")
   public var usedPages: Int { root.usedPages }
   @_semantics("tarwin.context.any")
@@ -420,13 +443,18 @@ public struct X64KernelTranslation: ~Copyable {
   // Invariant: Passes the caller's backing to the private root's `@unsafe`
   // initializer, which validates it; the caller of this `@unsafe` initializer
   // vouches the backing is pinned, exclusively owned for this builder's
-  // lifetime and at `physical`.
+  // lifetime and at `physical`. `tableEncryption` is exact AMD evidence when
+  // the table backing itself is encrypted memory; it is not inferred from the
+  // encryption of any leaf inserted later.
   @_semantics("tarwin.context.any")
   @unsafe public init?(
-    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false
+    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false,
+    tableEncryption: X64MemoryEncryptionEncoding? = nil
   ) {
     guard paBits >= 32, paBits <= 52,
-      let root = unsafe X64PrivateRoot(backing: backing, physical: physical, la57: la57, tableFlags: 3)
+      let root = unsafe X64PrivateRoot(
+        backing: backing, physical: physical, paBits: paBits, la57: la57, tableFlags: 3,
+        encryption: tableEncryption)
     else { return nil }
     self.root = root
     self.la57 = la57
@@ -449,23 +477,25 @@ public struct X64KernelTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertCached(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy, global: Bool = false
+    cachePolicy: MemoryCachePolicy, global: Bool = false,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     guard !frozen, kernelVirtualValid(virtual) else { return false }
     let leaf = x64KernelPageCached(
       physical, paBits: paBits, write: write, execute: execute,
-      cachePolicy: cachePolicy, global: global)
+      cachePolicy: cachePolicy, global: global, encryption: encryption)
     guard leaf != 0 else { return false }
     return root.insert(virtual: virtual, physical: physical, leaf: leaf)
   }
 
   @_semantics("tarwin.context.any")
   public mutating func insert(
-    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, global: Bool = false
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, global: Bool = false,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     insertCached(
       virtual: virtual, physical: physical, write: write, execute: execute,
-      cachePolicy: .writeBack, global: global)
+      cachePolicy: .writeBack, global: global, encryption: encryption)
   }
 
   /// Insert one transparent kernel 2 MiB or 1 GiB leaf. The same W^X,
@@ -474,7 +504,8 @@ public struct X64KernelTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertLargeCached(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, global: Bool = false
+    cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, global: Bool = false,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     let size = level.bytes
     guard !frozen, kernelVirtualRangeValid(virtual, bytes: size),
@@ -482,7 +513,7 @@ public struct X64KernelTranslation: ~Copyable {
     else { return false }
     let leaf = x64KernelLargePageCached(
       physical, paBits: paBits, write: write, execute: execute,
-      cachePolicy: cachePolicy, level: level, global: global)
+      cachePolicy: cachePolicy, level: level, global: global, encryption: encryption)
     guard leaf != 0 else { return false }
     return root.insert(
       virtual: virtual, physical: physical, leaf: leaf, targetLevel: level.rawValue)
@@ -491,11 +522,12 @@ public struct X64KernelTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertLarge(
     virtual: UInt64, physical: UInt64, write: Bool, execute: Bool,
-    level: X64LargePageLevel, global: Bool = false
+    level: X64LargePageLevel, global: Bool = false,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     insertLargeCached(
       virtual: virtual, physical: physical, write: write, execute: execute,
-      cachePolicy: .writeBack, level: level, global: global)
+      cachePolicy: .writeBack, level: level, global: global, encryption: encryption)
   }
 
   /// Insert the direct map of one physical extent (Tarwin section 13.14,
@@ -513,11 +545,14 @@ public struct X64KernelTranslation: ~Copyable {
   /// one table page per 1 GiB of 2 MiB leaves or 512 GiB of 1 GiB leaves.
   @_semantics("tarwin.context.any")
   public mutating func insertDirectMap(
-    virtual: UInt64, physical: UInt64, byteCount: UInt64, gigabytePages: Bool
+    virtual: UInt64, physical: UInt64, byteCount: UInt64, gigabytePages: Bool,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) -> Bool {
     let small = X64LargePageLevel.page2MiB.bytes
     let large = X64LargePageLevel.page1GiB.bytes
-    let limit = UInt64(1) << UInt64(paBits)
+    guard let dataWidth = x64MemoryEncryptionDataWidth(paBits: paBits, encryption: encryption)
+    else { return false }
+    let limit = UInt64(1) << UInt64(dataWidth)
     guard !frozen, byteCount != 0, (virtual | physical | byteCount) & (small - 1) == 0,
       kernelVirtualRangeValid(virtual, bytes: byteCount),
       physical < limit, byteCount <= limit - physical
@@ -568,7 +603,7 @@ public struct X64KernelTranslation: ~Copyable {
       let level: X64LargePageLevel = inMiddle ? .page1GiB : .page2MiB
       let leaf = x64KernelLargePageCached(
         physical + offset, paBits: paBits, write: true, execute: false,
-        cachePolicy: .writeBack, level: level, global: true)
+        cachePolicy: .writeBack, level: level, global: true, encryption: encryption)
       // The preflight proved every entry free and every table affordable.
       guard leaf != 0,
         root.insert(
@@ -585,9 +620,11 @@ public struct X64KernelTranslation: ~Copyable {
   /// memory; no caller can produce it through the ordinary kernel insertion
   /// interface. Pages are write-back, non-global and kernel-only.
   @_semantics("tarwin.context.any")
-  public mutating func insertShadow(virtual: UInt64, physical: UInt64) -> Bool {
+  public mutating func insertShadow(
+    virtual: UInt64, physical: UInt64, encryption: X64MemoryEncryptionEncoding? = nil
+  ) -> Bool {
     guard !frozen, kernelVirtualValid(virtual) else { return false }
-    let leaf = x64SupervisorShadowStackPage(physical, paBits: paBits)
+    let leaf = x64SupervisorShadowStackPage(physical, paBits: paBits, encryption: encryption)
     guard leaf != 0 else { return false }
     return root.insert(virtual: virtual, physical: physical, leaf: leaf)
   }
@@ -666,25 +703,32 @@ public struct X64TransitionTranslation: ~Copyable {
   private var root: X64PrivateRoot
   public let la57: Bool
   public let paBits: UInt8
+  public let memoryEncryption: X64MemoryEncryptionEncoding?
   @_semantics("tarwin.context.any")
-  public var physicalRoot: UInt64 { root.physicalRoot }
+  public var physicalRoot: UInt64 { root.publishedRoot }
   @_semantics("tarwin.context.any")
   public var usedPages: Int { root.usedPages }
 
   // Invariant: Passes the caller's backing to the private root's `@unsafe`
   // initializer, which validates it; the caller of this `@unsafe` initializer
   // vouches the backing is pinned, exclusively owned for this builder's
-  // lifetime and at `physical`.
+  // lifetime and at `physical`. When `encryption` is present it applies both
+  // to the table backing and to the temporary identity leaf: they are the
+  // same ordinary kernel-memory encryption domain during the root switch.
   @_semantics("tarwin.context.any")
   @unsafe public init?(
-    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false
+    backing: UnsafeMutableRawBufferPointer, physical: UInt64, paBits: UInt8, la57: Bool = false,
+    encryption: X64MemoryEncryptionEncoding? = nil
   ) {
     guard paBits >= 32, paBits <= 52,
-      let root = unsafe X64PrivateRoot(backing: backing, physical: physical, la57: la57, tableFlags: 3)
+      let root = unsafe X64PrivateRoot(
+        backing: backing, physical: physical, paBits: paBits, la57: la57, tableFlags: 3,
+        encryption: encryption)
     else { return nil }
     self.root = root
     self.la57 = la57
     self.paBits = paBits
+    memoryEncryption = encryption
   }
 
   @_semantics("tarwin.context.any")
@@ -693,7 +737,7 @@ public struct X64TransitionTranslation: ~Copyable {
     guard physical != 0, physical <= ~x64KernelHalfBase(la57: la57) else { return 0 }
     return x64KernelPageCached(
       physical, paBits: paBits, write: false, execute: true, cachePolicy: .writeBack,
-      global: false)
+      global: false, encryption: memoryEncryption)
   }
 
   /// Map one 4 KiB page of trampoline code at its own physical address.

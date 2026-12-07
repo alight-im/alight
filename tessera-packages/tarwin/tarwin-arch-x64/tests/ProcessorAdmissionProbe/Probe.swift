@@ -322,8 +322,23 @@ func main() -> UInt64 {
   if hypervisor.svmMandatory != mSVMMandatory { fail(0x25) }
   if hypervisor.mandatoryComplete != (mVMXMandatory || mSVMMandatory) { fail(0x26) }
 
+  // CPUID.80000008's width row is part of machine admission: without it the
+  // composition cannot prove which physical frames or linear canonical forms
+  // any CPU represents. The independent model applies the same validation
+  // rather than trusting the production decoder's zero-for-no-evidence form.
+  let mPhysicalWidth = UInt8(word(36) & 0xff)
+  let mLinearWidth = UInt8((word(36) >> 8) & 0xff)
+  let mWidthsValid = extendedMaximum >= 0x8000_0008
+    && word(36) & 0xffff_0000 == 0
+    && mPhysicalWidth >= 32 && mPhysicalWidth <= 52
+    && (mLinearWidth == 48 || mLinearWidth == 57)
+  if target.physicalAddressBits != (mWidthsValid ? mPhysicalWidth : 0) { fail(0x29) }
+  if target.linearAddressBits != (mWidthsValid ? mLinearWidth : 0) { fail(0x2a) }
+  guard let liveWidthEvidence = x64ReadProcessorAddressWidthEvidence() else { fail(0x2b) }
+  if liveWidthEvidence != target.addressWidthEvidence { fail(0x2c) }
+
   let evidence = X64CPUFeatureEvidence(target: target, hypervisor: hypervisor)
-  let machineComplete = mNonVirtMandatory && (mVMXMandatory || mSVMMandatory)
+  let machineComplete = mNonVirtMandatory && (mVMXMandatory || mSVMMandatory) && mWidthsValid
   if evidence.mandatoryComplete != machineComplete { fail(0x27) }
   if target.mandatoryComplete(hypervisor: hypervisor) != machineComplete { fail(0x28) }
 

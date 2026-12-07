@@ -58,6 +58,14 @@ public protocol WritableVolume: AnyObject {
   func listXattr(_ id: UInt64) throws -> [[UInt8]]
   /// Removes one extended attribute.
   func removeXattr(_ id: UInt64, name: [UInt8]) throws
+  /// Preallocates, punches or zeroes `length` bytes at `offset` without
+  /// changing the file's length. The options are LibTessera's allocate bits.
+  func allocate(_ id: UInt64, at offset: UInt64, length: UInt64, options: UInt32) throws
+  /// Makes the contents of regular file `destination` the contents of
+  /// regular file `source`, sharing backing underneath the server where the
+  /// backing filesystem can. A backing filesystem without that atomic
+  /// operation answers unsupported and the caller copies.
+  func clone(into destination: UInt64, from source: UInt64) throws
 }
 
 extension WritableVolume {
@@ -83,6 +91,44 @@ extension WritableVolume {
     throw FsFailure(.unsupported)
   }
   public func removeXattr(_ id: UInt64, name: [UInt8]) throws {
+    throw FsFailure(.unsupported)
+  }
+
+  /// The writable formats without a backing allocation primitive still
+  /// implement exact zero-range inside EOF as ordinary zero writes.
+  /// Preallocation wholly inside EOF is already true of their contiguously
+  /// allocated backing; backing beyond EOF, holes and partial zeroing are
+  /// unsupported rather than emulated with different persistence semantics.
+  public func allocate(_ id: UInt64, at offset: UInt64, length: UInt64, options: UInt32) throws {
+    guard length != 0, length <= UInt64.max - offset,
+      options & ~3 == 0, options & 3 != 3
+    else { throw FsFailure(.invalid) }
+    let entry = try attributes(id)
+    guard entry.type == .file else { throw FsFailure(.invalid) }
+    if options == 0 {
+      guard offset < entry.size, length <= entry.size - offset else {
+        throw FsFailure(.unsupported)
+      }
+      return
+    }
+    if offset >= entry.size { return }
+    guard options == 2 else { throw FsFailure(.unsupported) }
+    let inside = min(length, entry.size - offset)
+    let zeros = [UInt8](repeating: 0, count: Int(min(UInt64(1 << 20), inside)))
+    var at: UInt64 = 0
+    while at < inside {
+      let count = min(UInt64(zeros.count), inside - at)
+      let piece = count == UInt64(zeros.count) ? zeros : Array(zeros[..<Int(count)])
+      let written = try write(id, offset: offset + at, bytes: piece)
+      // Positional writes may be composed: unlike append, repeating the next
+      // exact position cannot interleave or duplicate bytes under the volume's
+      // serialized mutation boundary. Only a zero answer is exhaustion.
+      guard written != 0 else { throw FsFailure(.noSpace) }
+      at += UInt64(written)
+    }
+  }
+
+  public func clone(into destination: UInt64, from source: UInt64) throws {
     throw FsFailure(.unsupported)
   }
 }
@@ -183,12 +229,12 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       try volume.remove(parent: r.node, name: input(r, &shares))
       return 0
     case .rename:
-      // The offset is the A.5 mode. Neither writable format of this
-      // handler can exchange two names without a partial-change window on
-      // a power cut, so exchange is unsupported here rather than emulated.
+      // The offset is the A.5 mode. The volume is the only authority that
+      // knows whether its backing filesystem has an atomic exchange; formats
+      // without one answer unsupported there rather than this generic wire
+      // boundary widening or narrowing the operation.
       try require(r.output == 0 && r.other != 0)
       guard let mode = FsRenameMode(rawValue: r.offset) else { throw FsFailure(.invalid) }
-      if mode == .exchange { throw FsFailure(.unsupported) }
       let names = try input(r, &shares)
       guard let cut = names.firstIndex(of: 0) else { throw FsFailure(.invalid) }
       try volume.rename(
@@ -197,9 +243,8 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       return 0
     case .allocate:
       // Input is exactly twelve bytes: length u64 at 0, options u32 at 8.
-      // Neither FAT nor exFAT can reserve backing beyond EOF or free an
-      // interior run truthfully. Zero-range is exact as ordinary zero writes
-      // inside the file; bytes beyond EOF are a no-op and EOF never moves.
+      // The volume owns whether its backing filesystem has a real allocation
+      // primitive; the default keeps the established exact zero-write rule.
       try require(r.output == 0 && r.inputBytes == 12)
       let payload = try input(r, &shares)
       guard payload.count == 12 else { throw FsFailure(.denied) }
@@ -207,31 +252,14 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       for index in 0..<8 { length |= UInt64(payload[index]) << (UInt64(index) * 8) }
       var options: UInt32 = 0
       for index in 0..<4 { options |= UInt32(payload[8 + index]) << (UInt32(index) * 8) }
-      guard length != 0, length <= UInt64.max - r.offset,
-        options & ~3 == 0, options & 3 != 3
-      else { throw FsFailure(.invalid) }
-      let entry = try volume.attributes(r.node)
-      guard entry.type == .file else { throw FsFailure(.invalid) }
-      if options == 0 {
-        // Both formats allocate backing for a file's whole logical length.
-        // Preallocation wholly inside EOF is therefore already done; backing
-        // beyond EOF cannot be reserved without a name in either format.
-        guard r.offset < entry.size, length <= entry.size - r.offset
-        else { throw FsFailure(.unsupported) }
-        return 0
-      }
-      if r.offset >= entry.size { return 0 }
-      guard options == 2 else { throw FsFailure(.unsupported) }
-      let inside = min(length, entry.size - r.offset)
-      let zeros = [UInt8](repeating: 0, count: Int(min(UInt64(1 << 20), inside)))
-      var at: UInt64 = 0
-      while at < inside {
-        let count = min(UInt64(zeros.count), inside - at)
-        let piece = count == UInt64(zeros.count) ? zeros : Array(zeros[..<Int(count)])
-        let written = try volume.write(r.node, offset: r.offset + at, bytes: piece)
-        guard written == piece.count else { throw FsFailure(.noSpace) }
-        at += UInt64(written)
-      }
+      try volume.allocate(r.node, at: r.offset, length: length, options: options)
+      return 0
+    case .clone:
+      // `node` is the destination and `other` the source. There are no
+      // shares: sharing, or a truthful unsupported answer, is the point of
+      // the operation rather than copying bytes through the kernel.
+      try require(r.input == 0 && r.output == 0 && r.offset == 0)
+      try volume.clone(into: r.node, from: r.other)
       return 0
     case .link:
       // Input is the exact new name; `node` is the existing regular file

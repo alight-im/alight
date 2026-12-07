@@ -89,6 +89,14 @@ final class Host: @unchecked Sendable {
   /// Every crash report written to a process's reporter, in order, with how
   /// many crashes the crash handler had recorded by then.
   private(set) var reports: [(reporter: UInt64, thread: UInt64, address: UInt64, recorded: Int)] = []
+  /// Every MemoryError report and system crash record, in order. `lanes` is
+  /// the exception space's lane count observed while the report was written:
+  /// evidence that settlement had not already removed the reporter lane.
+  private(set) var memoryReports: [(reporter: UInt64, thread: UInt64, page: UInt64, recorded: Int, lanes: Int)] = []
+  private(set) var memoryCrashes: [(thread: UInt64, process: UInt64, page: UInt64)] = []
+  /// How many MemoryError system crash records existed whenever each process
+  /// reached machine teardown; memory-error evidence must precede settlement.
+  private(set) var memoryCrashesBeforeTermination: [Int] = []
   /// What the signed note of every process answers for `tessera.debug.crash`.
   var crashReportsEntitled = true
   /// The cause of each exception message offered, in order.
@@ -99,6 +107,9 @@ final class Host: @unchecked Sendable {
   var publishedInfo: PublishedSystemInfo?
   /// False when a reporter's channel cannot take a report.
   var reporterAccepts = true
+  /// Test observation point inside a MemoryError reporter write, before the
+  /// write's outcome is recorded. The production machine has no such hook.
+  var onMemoryErrorReport: ((MemoryErrorCrashEvidence, UnsafePointer<ObjectHeader>) -> Void)?
   /// The handler's side of an offer: false refuses the message. Runs on the
   /// faulting thread, with no host lock held, so it may answer at once.
   var onOffer: ((_ lane: ExceptionDestination, _ exchange: UInt64, _ handler: UInt64) -> Bool)?
@@ -263,6 +274,15 @@ final class Host: @unchecked Sendable {
     condition.lock()
     defer { condition.unlock() }
     return reports
+  }
+
+  func memoryErrorEvents() -> (
+    reports: [(reporter: UInt64, thread: UInt64, page: UInt64, recorded: Int, lanes: Int)],
+    crashes: [(thread: UInt64, process: UInt64, page: UInt64)]
+  ) {
+    condition.lock()
+    defer { condition.unlock() }
+    return (memoryReports, memoryCrashes)
   }
 
   func machine(_ thread: Int) -> Machine {
@@ -658,7 +678,10 @@ final class Host: @unchecked Sendable {
     func exitCurrentThread(code: Int64) { host.record { $0.exits.append(code) } }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
       let map = process.pointee.initialMap ?? 0
-      host.record { $0.releasedMaps.append(map) }
+      host.record {
+        $0.releasedMaps.append(map)
+        $0.memoryCrashesBeforeTermination.append($0.memoryCrashes.count)
+      }
     }
     func prepareThread(
       _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
@@ -702,6 +725,27 @@ extension Host.Machine: ExceptionMachine {
     var accepted = true
     host.record {
       $0.reports.append((entry.0, entry.1, entry.2, $0.crashes.count))
+      accepted = $0.reporterAccepts
+    }
+    return accepted
+  }
+}
+
+extension Host.Machine: MemoryErrorMachine {
+  func recordMemoryErrorCrash(_ evidence: borrowing MemoryErrorCrashEvidence) {
+    let entry = (evidence.threadKoid, evidence.processKoid, evidence.retiredPage)
+    host.record { $0.memoryCrashes.append(entry) }
+  }
+
+  func sendMemoryErrorReport(
+    _ evidence: borrowing MemoryErrorCrashEvidence, to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    let entry = (reporter.pointee.koid, evidence.threadKoid, evidence.retiredPage)
+    var accepted = true
+    host.onMemoryErrorReport?(evidence, reporter)
+    let lanes = host.exceptions?.pointee.laneCount ?? 0
+    host.record {
+      $0.memoryReports.append((entry.0, entry.1, entry.2, $0.memoryCrashes.count, lanes))
       accepted = $0.reporterAccepts
     }
     return accepted

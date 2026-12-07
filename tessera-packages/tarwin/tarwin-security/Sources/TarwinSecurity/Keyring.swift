@@ -125,33 +125,25 @@ public struct KernelKeyring: ~Copyable {
       base, count)
   }
 
-  private func workByteCount(_ work: UnsafeMutableBufferPointer<Int32>) -> Int? {
-    let (byteCount, overflow) = work.count.multipliedReportingOverflow(
-      by: MemoryLayout<Int32>.stride)
-    return overflow ? nil : byteCount
-  }
-
   func workIsDisjoint(
     _ work: UnsafeMutableBufferPointer<Int32>, from bytes: UnsafeRawBufferPointer
   ) -> Bool {
-    guard let count = workByteCount(work) else { return false }
-    return memoryRegionsDisjoint(
-      UnsafeRawPointer(work.baseAddress), count,
-      bytes.baseAddress, bytes.count)
+    memoryMutableBufferDisjoint(work, from: bytes)
   }
 
   func workIsDisjoint(
     _ work: UnsafeMutableBufferPointer<Int32>, from output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard let count = workByteCount(work) else { return false }
-    return memoryRegionsDisjoint(
-      UnsafeRawPointer(work.baseAddress), count,
-      UnsafeRawPointer(output.baseAddress), output.count)
+    memoryMutableBufferDisjoint(work, into: output)
   }
 
-  func storageIsDisjoint(fromWork work: UnsafeMutableBufferPointer<Int32>) -> Bool {
-    guard let count = workByteCount(work) else { return false }
-    return storageRegionIsDisjoint(UnsafeRawPointer(work.baseAddress), count)
+  /// Whether an `Int32` cryptographic work area is disjoint from the pinned
+  /// backing. The security service uses this proof before consuming machine
+  /// randomness for an operation whose later keyring boundary would otherwise
+  /// be the first overlap check.
+  public func storageIsDisjoint(fromWork work: UnsafeMutableBufferPointer<Int32>) -> Bool {
+    let raw = UnsafeMutableRawBufferPointer(work)
+    return storageRegionIsDisjoint(UnsafeRawPointer(raw.baseAddress), raw.count)
   }
 
   // MARK: Slots
@@ -459,6 +451,40 @@ public struct KernelKeyring: ~Copyable {
       key: UnsafeRawBufferPointer(material(index, 32)), message: message, into: tag)
   }
 
+  /// Verify the 32-byte HMAC-SHA-256 tag of `message` under an
+  /// authentication key and write the canonical one-byte verdict: 1 when the
+  /// complete recomputed tag equals `expectedTag`, 0 otherwise. Message and
+  /// expected-tag storage are read-only inputs and may share memory; both
+  /// must be disjoint from the verdict byte and from the keyring's backing.
+  /// The comparison always consumes the whole recomputed tag, the scratch tag
+  /// is erased before return, and a malformed shape or unusable key writes no
+  /// verdict byte. False means the operation was not admitted, never that the
+  /// tag mismatched.
+  public func verifyAuthentication(
+    _ message: UnsafeRawBufferPointer, tag expectedTag: UnsafeRawBufferPointer,
+    with key: UInt64, into verdict: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard expectedTag.count == 32, verdict.count == 1,
+      outputDisjoint(from: message, into: verdict),
+      outputDisjoint(from: expectedTag, into: verdict),
+      storageIsDisjoint(from: message), storageIsDisjoint(from: expectedTag),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(verdict)),
+      let index = readyIndex(of: key, .authentication)
+    else { return false }
+
+    var recomputed = InlineArray<32, UInt8>(repeating: 0)
+    let completed = withUnsafeMutableBytes(of: &recomputed) { scratch in
+      hmacSHA256(key: UnsafeRawBufferPointer(material(index, 32)), message: message, into: scratch)
+    }
+    var difference: UInt8 = 0
+    if completed {
+      for byte in 0..<32 { difference |= expectedTag[byte] ^ recomputed[byte] }
+      verdict[0] = difference == 0 ? 1 : 0
+    }
+    withUnsafeMutableBytes(of: &recomputed) { eraseSecretBytes($0) }
+    return completed
+  }
+
   /// Write the 64-byte Ed25519 signature of `message` under a signing key.
   /// Message and signature storage must be disjoint from each other and
   /// from the keyring's backing; false writes nothing.
@@ -533,6 +559,39 @@ public struct KernelKeyring: ~Copyable {
     return mldsa65GenerateKey(
       seed: UnsafeRawBufferPointer(material(index, 32)), publicKey: output, secretKey: nil,
       work: work)
+  }
+
+  /// Run AES-256-XTS over one whole-block data unit with a storage-pair key,
+  /// without exposing either half to the caller. `tweak` is the exact 16-byte
+  /// data-unit sequence number; TRFS encodes the partition-relative sector
+  /// index there as a 128-bit little-endian integer. Input and tweak are
+  /// read-only intervals and may coincide with each other; output must be
+  /// disjoint from both, and every interval must be outside the keyring's
+  /// pinned backing. The result is false before the first write for
+  /// malformed shape, overlap, a missing or locked key, or a key of another
+  /// class; once admitted, the fixed-length transform cannot fail.
+  ///
+  /// This is the canonical kernel operation behind `.storageXTS` authority.
+  /// CPU-accelerated storage compositions may still use `withStoragePair` to
+  /// expand a pinned cipher once, but they implement the same byte contract.
+  public func storageCrypt(
+    _ input: UnsafeRawBufferPointer, with key: UInt64,
+    tweak: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer,
+    decrypt: Bool
+  ) -> Bool {
+    guard tweak.count == 16, input.count != 0, input.count % 16 == 0,
+      input.count <= aes256XTSMaximumByteCount, output.count == input.count,
+      outputDisjoint(from: tweak, into: output),
+      outputDisjoint(from: input, into: output),
+      storageIsDisjoint(from: input), storageIsDisjoint(from: tweak),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+      let index = readyIndex(of: key, .storagePair)
+    else { return false }
+    let pair = UnsafeRawBufferPointer(material(index, 64))
+    return aes256XTSCrypt(
+      tweakKey: UnsafeRawBufferPointer(rebasing: pair[0..<32]),
+      dataKey: UnsafeRawBufferPointer(rebasing: pair[32..<64]),
+      tweak: tweak, input: input, into: output, decrypt: decrypt)
   }
 
   /// Lend the two halves of a storage key to the kernel's storage transform

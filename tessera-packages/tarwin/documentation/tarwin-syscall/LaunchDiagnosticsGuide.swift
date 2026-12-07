@@ -38,7 +38,17 @@ enum LaunchDiagnosticsGuide {
         """#)
 
         DocText(#"""
-        `Trace.begin`, `Trace.end`, `Trace.instant`, `Trace.counter` and `Trace.flow` are gated by the shared enable bitmap and the caller's `tessera.trace` entitlement. Their category and name strings are validated after the same kernel-copy step as log fields, so a disabled category is a cheap drop but can never become a cover for malformed ring content. An enabled event validates its kind, name and argument shape, writes the fixed 272-byte TUTR slot when the CPU slab has room and otherwise increments that slab's loss counter. Instant events may carry a name without a duration; begin/end pairing is validated at write time. User trace-ring Memory object creation, mapping and thread association remain composition responsibilities above this kernel ring implementation.
+        `Trace.begin`, `Trace.end`, `Trace.instant`, `Trace.counter` and `Trace.flow` are gated by the shared enable bitmap and the caller's `tessera.trace` entitlement. Their category and name strings are validated after the same kernel-copy step as log fields, so a disabled category is a cheap drop but can never become a cover for malformed ring content. An enabled event validates its kind, name and argument shape, writes the fixed 272-byte TUTR slot when the CPU slab has room and otherwise increments that slab's loss counter. Instant events may carry a name without a duration; begin/end pairing is validated at write time. `UserTraceReader.serviceRing` gives the trace service a validated drain of each fallback CPU ring: it resumes a replacement service at the published tail, copies one slot into stable storage before validation, reports malformed evidence in place and moves the shared tail only after the service accepts the event. User trace-ring Memory object creation, mapping and thread association remain composition responsibilities above this kernel ring implementation.
+        """#)
+
+        DocText("Kernel-log ownership and attendance").docHeading(1).tocID("kernel-log-ownership")
+
+        DocText(#"""
+        `KernelDiagnosticsLog` is the composition boundary for the kernel log itself. The raw log object needs boot-pinned storage that combines private producer state with the canonical shared ring; those two parts have different publication rules. The diagnostics owner therefore exposes only the canonical ring region for the logger service's Memory object. Mapping the whole allocation would make mutable kernel producer state user-visible and break the one-writer invariant. Attendance is equally part of correctness: while no logger is attached the ring is unattended and the kernel consumes old entries so the newest evidence survives for a replacement logger or panic tail; once a live logger attaches, unread evidence is preserved and a full ring reports bounded backpressure.
+        """#)
+
+        DocText(#"""
+        TARWIN-S0001 crosses the same boundary in the opposite direction. Dispatch decides that an instruction outside the process's LibTessera executable range is not a system call and terminates the process; diagnostics does not perform that termination. `KernelDiagnosticsLog.reportDispatch` turns only the `terminateBadOrigin` outcome into the catalogue report whose subject is the terminating process and whose detail is the refused instruction address. Successful thread or process exit and every ordinary returned call are not diagnostics and produce no log entry.
         """#)
 
         DocText("Panic, debugger and release composition").docHeading(1).tocID("remaining-composition")

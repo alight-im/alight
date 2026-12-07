@@ -168,3 +168,43 @@ public func deriveSecureElementFilesystemVolumeKey<R: SecureElementRegisters>(
     secureElement: &secureElement, keyring: &keyring, keyClass: .storagePair,
     context: context, scratch: keyScratch)
 }
+
+/// Derive a filesystem volume key from the secure element and return it in
+/// the one object form TRFS may use.
+///
+/// This is the complete hardware-backed volume-key composition rather than
+/// the adapter's raw-reference half. `objectID` must be a fresh nonzero
+/// kernel object identifier and is validated before the first mailbox
+/// command, so a caller error cannot leave an orphaned key behind. The
+/// returned non-copyable object permanently binds the keyring reference to
+/// `identity`; exact-mount proof, sector bounds, capability matching and the
+/// canonical XTS tweak are then enforced by
+/// `FilesystemVolumeKey.storageCrypt` on every use. Nil means no usable
+/// volume key object exists and the transfer scratch has been erased by the
+/// same rules as `deriveSecureElementFilesystemVolumeKey`.
+public func deriveSecureElementFilesystemVolumeKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, keyring: inout KernelKeyring,
+  identity: FilesystemVolumeIdentity, objectID: UInt64,
+  contextStorage: UnsafeMutableRawBufferPointer,
+  keyScratch: UnsafeMutableRawBufferPointer
+) -> FilesystemVolumeKey? {
+  guard objectID != 0 else { return nil }
+  guard
+    let reference = deriveSecureElementFilesystemVolumeKey(
+      secureElement: &secureElement, keyring: &keyring, identity: identity,
+      contextStorage: contextStorage, keyScratch: keyScratch)
+  else { return nil }
+  guard
+    let key = filesystemVolumeKeyObject(
+      id: objectID, reference: reference, identity: identity)
+  else {
+    // The prevalidated nonzero object identifier and nonzero keyring
+    // reference make this path impossible for a conforming keyring. If a
+    // corrupted composition ever reaches it, do not leave a retrievable raw
+    // volume key behind merely because object minting failed.
+    _ = keyring.destroy(reference)
+    return nil
+  }
+  return key
+}
+

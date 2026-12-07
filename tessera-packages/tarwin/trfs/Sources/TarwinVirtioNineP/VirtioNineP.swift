@@ -441,7 +441,7 @@ public final class VirtioNinePSynchronousTransport: NinePByteTransport {
       return false
     }
     let declared = bytes.withUnsafeBytes { Self.littleEndian32($0) }
-    guard declared == bytes.count else {
+    guard declared == UInt32(bytes.count) else {
       close()
       return false
     }
@@ -496,7 +496,7 @@ public final class VirtioNinePSynchronousTransport: NinePByteTransport {
     }
 
     let reply = UnsafeRawBufferPointer(start: replyPin.baseAddress, count: amount)
-    guard amount >= 7, Self.littleEndian32(reply) == amount else {
+    guard amount >= 7, Self.littleEndian32(reply) == UInt32(amount) else {
       close()
       return false
     }

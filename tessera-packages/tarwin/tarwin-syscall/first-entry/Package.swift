@@ -16,11 +16,14 @@ let package = Package(
     .package(path: "../../tarwin-ipc"),
   ],
   targets: [
-    .target(name: "TarwinArmBootstrap", dependencies: [
-      .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
-      .product(name: "TarwinObject", package: "tarwin-object"),
-      .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
-    ]),
+    .target(
+      name: "TarwinArmBootstrap",
+      dependencies: [
+        .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
+      ],
+      swiftSettings: [.strictMemorySafety()]),
     .target(
       name: "TarwinX64Bootstrap",
       dependencies: [
@@ -29,6 +32,16 @@ let package = Package(
         .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
       ],
       swiftSettings: [.strictMemorySafety()]),
+    .testTarget(
+      name: "TarwinFirstEntryTests",
+      dependencies: [
+        "TarwinArmBootstrap", "TarwinX64Bootstrap", "TarwinRvBootstrap",
+        .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
+        .product(name: "TarwinArchX64", package: "tarwin-arch-x64"),
+        .product(name: "TarwinArchRv64", package: "tarwin-arch-rv64"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
+      ]),
     .target(
       name: "TarwinRvBootstrap",
       dependencies: [

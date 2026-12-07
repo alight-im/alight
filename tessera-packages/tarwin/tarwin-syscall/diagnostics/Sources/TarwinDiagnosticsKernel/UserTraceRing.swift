@@ -1,4 +1,5 @@
 import Synchronization
+import TarwinTrace
 
 // LibTessera section 20.1: "Trace events go to a per-process shared ring
 // consumed by the system tracer", and a category is recorded while its bit
@@ -264,5 +265,179 @@ public struct UserTraceReader {
       byteCount: UserTraceRingLayout.slotBytes)
     unsafe tailWord.pointee.store(tail &+ 1, ordering: .releasing)
     return true
+  }
+
+  /// The composed service end of `ring`: a validated drain cursor resumed
+  /// from the tail the last service published, not a raw copy operation.
+  /// Nil when `ring` is outside the region.
+  public func serviceRing(_ ring: Int) -> UserTraceCallServiceRing? {
+    guard ring >= 0, ring < rings else { return nil }
+    return UserTraceCallServiceRing(base: ringBase(ring), capacity: capacity)
+  }
+}
+
+/// One fixed validated fallback trace event: the caller attribution from a
+/// shared-ring slot and the canonical 256-byte record snapshot the service
+/// accepted. The shared memory is copied once before validation, so writable
+/// user or service memory cannot change evidence after it has been accepted.
+public struct UserTraceCallRecord: Sendable {
+  public let process: UInt64
+  public let thread: UInt64
+  public let header: UserTraceRecordHeader
+  public let bytes: InlineArray<256, UInt8>
+
+  init(process: UInt64, thread: UInt64, header: UserTraceRecordHeader, bytes: InlineArray<256, UInt8>) {
+    self.process = process
+    self.thread = thread
+    self.header = header
+    self.bytes = bytes
+  }
+
+  /// Byte `index` of the accepted canonical record, zero outside it.
+  public func byte(_ index: UInt64) -> UInt8 {
+    index < UserTraceLayout.recordBytes ? bytes[Int(index)] : 0
+  }
+}
+
+public enum UserTraceCallDrainResult: Equatable {
+  case empty, progress, backpressure, invalid
+}
+
+@inline(__always)
+private func traceCallWord(_ bytes: InlineArray<272, UInt8>, at offset: Int) -> UInt64 {
+  var value: UInt64 = 0
+  var index = 0
+  while index < 8 {
+    value |= UInt64(bytes[offset + index]) << UInt64(index * 8)
+    index += 1
+  }
+  return value
+}
+
+/// The validated cursor of one kernel fallback trace ring. Validation and
+/// output backpressure complete before the shared tail moves: malformed or
+/// undelivered evidence is never skipped silently. A replacement service
+/// constructs the cursor from the ring's published tail, so it resumes after
+/// records the previous service accepted without replaying them.
+public struct UserTraceCallDrain: ~Copyable {
+  public let capacity: UInt64
+  public private(set) var consumed: UInt64
+
+  public init?(capacity: Int, consumed: UInt64 = 0) {
+    guard UserTraceRingLayout.validCapacity(capacity) else { return nil }
+    self.capacity = UInt64(capacity)
+    self.consumed = consumed
+  }
+
+  /// Take at most one slot. `copyByte` reads shared memory; it is called
+  /// only inside the ring whose capacity this drain was constructed for.
+  /// `sink` returning false is service backpressure, not evidence consumed.
+  public mutating func step(
+    head: UInt64,
+    copyByte: (UInt64, UInt64) -> UInt8?,
+    sink: (borrowing UserTraceCallRecord) -> Bool,
+    releaseTail: (UInt64) -> Void
+  ) -> UserTraceCallDrainResult {
+    guard head >= consumed, head - consumed <= capacity else { return .invalid }
+    guard head != consumed else { return .empty }
+    let slot = consumed & (capacity - 1)
+    var slotBytes: InlineArray<272, UInt8> = .init(repeating: 0)
+    var index = 0
+    while index < UserTraceRingLayout.slotBytes {
+      guard let byte = copyByte(slot, UInt64(index)) else { return .invalid }
+      slotBytes[index] = byte
+      index += 1
+    }
+    var recordBytes: InlineArray<256, UInt8> = .init(repeating: 0)
+    index = 0
+    while index < Int(UserTraceLayout.recordBytes) {
+      recordBytes[index] = slotBytes[UserTraceRingLayout.attributionBytes + index]
+      index += 1
+    }
+    guard let header = parseUserTraceRecord({ recordBytes[Int($0)] }) else { return .invalid }
+    let record = UserTraceCallRecord(
+      process: traceCallWord(slotBytes, at: 0), thread: traceCallWord(slotBytes, at: 8),
+      header: header, bytes: recordBytes)
+    guard sink(record) else { return .backpressure }
+    consumed += 1
+    releaseTail(consumed)
+    return .progress
+  }
+}
+
+/// The trace service's composed end of one CPU's kernel fallback ring. This
+/// is the drain contract for events written by the six `Trace` system calls
+/// when a thread has no ring of its own; it is not the per-thread ring of
+/// Tarwin §28.2, whose service end is tarwin-trace's `UserTraceServiceRing`.
+@safe
+public struct UserTraceCallServiceRing: ~Copyable {
+  // Invariant: `base` is the validated ring base in the pinned mapped region
+  // whose geometry `UserTraceReader.init` checked; the service owns the
+  // mapping for as long as this value exists.
+  private let base: UnsafeMutableRawPointer
+  public let capacity: Int
+  public private(set) var drain: UserTraceCallDrain
+
+  init?(base: UnsafeMutableRawPointer, capacity: Int) {
+    // Invariant: `base` is a checked ring base, so the tail word lies in
+    // its header page.
+    let tail = unsafe sharedWord(base, UserTraceRingLayout.tailOffset).pointee.load(
+      ordering: .acquiring)
+    guard let drain = UserTraceCallDrain(capacity: capacity, consumed: tail) else { return nil }
+    self.base = unsafe base
+    self.capacity = capacity
+    self.drain = drain
+  }
+
+  /// Slots the kernel has published on this ring.
+  public func head() -> UInt64 {
+    // Invariant: `base` is a checked ring base, so the head word lies in
+    // its header page.
+    unsafe sharedWord(base, UserTraceRingLayout.headOffset).pointee.load(
+      ordering: .sequentiallyConsistent)
+  }
+
+  /// Slots the service has already given back.
+  public func tail() -> UInt64 {
+    // Invariant: `base` is a checked ring base, so the tail word lies in
+    // its header page.
+    unsafe sharedWord(base, UserTraceRingLayout.tailOffset).pointee.load(ordering: .acquiring)
+  }
+
+  /// Enabled events the kernel counted as lost on this ring.
+  public var lost: UInt64 {
+    // Invariant: `base` is a checked ring base, so the loss word lies in
+    // its header page.
+    unsafe sharedWord(base, UserTraceRingLayout.lostOffset).pointee.load(ordering: .relaxed)
+  }
+
+  // Invariant: `slot` and `index` are bounds-checked before the byte is
+  // read, so the load is inside the checked ring's slot region.
+  private static func copyByte(
+    base: UnsafeMutableRawPointer, capacity: Int, slot: UInt64, index: UInt64
+  ) -> UInt8? {
+    guard slot < UInt64(capacity), index < UInt64(UserTraceRingLayout.slotBytes) else { return nil }
+    let at = UserTraceRingLayout.slotsOffset
+      + Int(slot) * UserTraceRingLayout.slotBytes + Int(index)
+    return unsafe base.load(fromByteOffset: at, as: UInt8.self)
+  }
+
+  /// Copy, validate and deliver at most one fallback trace event. The shared
+  /// tail advances only after `sink` has accepted the stable snapshot.
+  public mutating func step(
+    sink: (borrowing UserTraceCallRecord) -> Bool
+  ) -> UserTraceCallDrainResult {
+    let base = unsafe self.base
+    let capacity = self.capacity
+    return drain.step(
+      head: head(),
+      copyByte: { Self.copyByte(base: base, capacity: capacity, slot: $0, index: $1) },
+      sink: sink,
+      releaseTail: { value in
+        // Invariant: `base` is a checked ring base, so the tail word lies in
+        // its header page.
+        unsafe sharedWord(base, UserTraceRingLayout.tailOffset).pointee.store(
+          value, ordering: .releasing)
+      })
   }
 }

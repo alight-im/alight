@@ -77,7 +77,9 @@ public func x64IdentityRootPages(limit: UInt64, gigabytePages: Bool) -> UInt64? 
 /// a kernel is entered with. `tables` is the memory at physical address
 /// `physical`; the root is its first page. `gigabytePages` says whether the
 /// processor supports 1 GiB leaves; without them 2 MiB leaves are used.
-/// Returns the root's physical address. Memory at or above 2^48 cannot be
+/// Returns the root's physical address, which is also the exact neutral CR3
+/// value the trampoline installs: page-aligned with PCID, cache-control and
+/// linear-address-mask mode bits zero. Memory at or above 2^48 cannot be
 /// identity-mapped by a four-level x64 root and is refused rather than
 /// aliased into low memory. The root page itself must be below 4 GiB: when
 /// the replaced kernel left LA57 active the trampoline's compatibility-mode

@@ -21,11 +21,31 @@ public enum X64VMXFeatureControl {
   public static let enabledOutsideSMX: UInt64 = 1 << 2
 }
 
-/// Additional virtualization MSRs. `vmxBasic` is present when CPUID admits
-/// VMX; `vmHsavePA` is the AMD host-state physical-address MSR.
+/// Additional virtualization MSRs. `vmxBasic` and the VMX capability-control
+/// registers are present when CPUID admits VMX; `vmHsavePA` is the AMD
+/// host-state physical-address MSR. The TRUE control forms are selected only
+/// when IA32_VMX_BASIC bit 55 enumerates them.
 public enum X64VirtualizationMSR {
   public static let vmxBasic: UInt32 = 0x480
+  /// Legacy IA32_VMX_PINBASED_CTLS capability-control MSR.
+  public static let vmxPinBasedControls: UInt32 = 0x481
+  /// Legacy IA32_VMX_PROCBASED_CTLS capability-control MSR.
+  public static let vmxPrimaryControls: UInt32 = 0x482
+  /// IA32_VMX_PROCBASED_CTLS2 capability-control MSR.
+  public static let vmxSecondaryControls: UInt32 = 0x48b
+  /// IA32_VMX_EPT_VPID_CAP capability MSR.
+  public static let vmxEPTVPIDCapability: UInt32 = 0x48c
+  /// IA32_VMX_TRUE_PINBASED_CTLS, the exact pin-control form when supported.
+  public static let vmxTruePinBasedControls: UInt32 = 0x48d
+  /// IA32_VMX_TRUE_PROCBASED_CTLS, the exact primary-control form when supported.
+  public static let vmxTruePrimaryControls: UInt32 = 0x48e
   public static let vmHsavePA: UInt32 = 0xc001_0117
+}
+
+/// IA32_VMX_BASIC bit 55: the TRUE pin/primary capability-control MSRs are
+/// implemented and must be used for exact allowed-zero/allowed-one evidence.
+public enum X64VMXBasicCapability {
+  public static let trueControlMSRs: UInt64 = UInt64(1) << 55
 }
 
 /// CR4.VMXE, the control that makes VMXON architecturally available.

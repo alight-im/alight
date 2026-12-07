@@ -87,19 +87,12 @@ private func sealedCodeOperationStorageDisjoint(
   random: UnsafeRawBufferPointer,
   work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
-  let (workBytes, overflow) = work.count.multipliedReportingOverflow(
-    by: MemoryLayout<Int32>.stride)
-  guard !overflow else { return false }
-  let workBase = UnsafeRawPointer(work.baseAddress)
   return outputDisjoint(from: random, into: transcript)
     && outputDisjoint(from: random, into: signature)
     && outputDisjoint(from: UnsafeRawBufferPointer(transcript), into: signature)
-    && memoryRegionsDisjoint(
-      random.baseAddress, random.count, workBase, workBytes)
-    && memoryRegionsDisjoint(
-      UnsafeRawPointer(transcript.baseAddress), transcript.count, workBase, workBytes)
-    && memoryRegionsDisjoint(
-      UnsafeRawPointer(signature.baseAddress), signature.count, workBase, workBytes)
+    && memoryMutableBufferDisjoint(work, from: random)
+    && memoryMutableBufferDisjoint(work, into: transcript)
+    && memoryMutableBufferDisjoint(work, into: signature)
 }
 
 extension KernelKeyring {
@@ -156,17 +149,11 @@ public func sealedCodeDeviceSignatureValid(
   publicKey: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
   work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
-  let (workBytes, overflow) = work.count.multipliedReportingOverflow(
-    by: MemoryLayout<Int32>.stride)
   guard publicKey.count == devicePublicKeyByteCount,
     signature.count == deviceSignatureByteCount,
-    work.count >= 2048, !overflow,
-    memoryRegionsDisjoint(
-      publicKey.baseAddress, publicKey.count,
-      UnsafeRawPointer(work.baseAddress), workBytes),
-    memoryRegionsDisjoint(
-      signature.baseAddress, signature.count,
-      UnsafeRawPointer(work.baseAddress), workBytes)
+    work.count >= mldsa65VerificationWorkCount,
+    memoryMutableBufferDisjoint(work, from: publicKey),
+    memoryMutableBufferDisjoint(work, from: signature)
   else { return false }
   var transcript = InlineArray<64, UInt8>(repeating: 0)
   return withUnsafeMutableBytes(of: &transcript) { transcriptBytes in

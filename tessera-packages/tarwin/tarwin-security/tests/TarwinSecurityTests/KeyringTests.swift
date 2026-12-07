@@ -384,7 +384,7 @@ final class KeyringTests: XCTestCase {
         }
       })
     func verifies(_ message: [UInt8]) -> Bool {
-      var verifyWork = [Int32](repeating: 0, count: 2048)
+      var verifyWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
       return publicKey.withUnsafeBytes { publicKey in
         message.withUnsafeBytes { message in
           context.withUnsafeBytes { context in
@@ -680,6 +680,89 @@ final class KeyringTests: XCTestCase {
         let tag = UnsafeMutableRawBufferPointer(rebasing: storage[64..<96])
         return fixture.keyring.authenticate(message, with: mac, into: tag)
       })
+  }
+
+  func testAuthenticationVerificationAcceptsTheMatchingTag() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let message = Array("verification message".utf8)
+    let tag = fixture.tag(mac, message)!
+    var verdict = [UInt8(0xff)]
+    let completed = message.withUnsafeBytes { message in
+      tag.withUnsafeBytes { tag in
+        verdict.withUnsafeMutableBytes {
+          fixture.keyring.verifyAuthentication(message, tag: tag, with: mac, into: $0)
+        }
+      }
+    }
+    XCTAssertEqual(completed ? verdict : [], [1])
+  }
+
+  func testAuthenticationVerificationWritesZeroForAWrongTag() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let message = Array("verification message".utf8)
+    var wrong = fixture.tag(mac, message)!
+    wrong[17] ^= 1
+    var verdict = [UInt8(0xff)]
+    let completed = message.withUnsafeBytes { message in
+      wrong.withUnsafeBytes { tag in
+        verdict.withUnsafeMutableBytes {
+          fixture.keyring.verifyAuthentication(message, tag: tag, with: mac, into: $0)
+        }
+      }
+    }
+    XCTAssertEqual(completed ? verdict : [], [0])
+  }
+
+  func testAuthenticationVerificationRefusesAliasedVerdictBeforeWriting() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    var bytes = [UInt8](repeating: 0x5c, count: 80)
+    let original = bytes
+    let completed = bytes.withUnsafeMutableBytes { storage in
+      let message = UnsafeRawBufferPointer(rebasing: storage[0..<64])
+      let tag = UnsafeRawBufferPointer(rebasing: storage[32..<64])
+      let verdict = UnsafeMutableRawBufferPointer(rebasing: storage[63..<64])
+      return fixture.keyring.verifyAuthentication(message, tag: tag, with: mac, into: verdict)
+    }
+    XCTAssertTrue(!completed && bytes == original)
+  }
+
+  func testAuthenticationVerificationRefusesMalformedTagLengthBeforeWriting() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let message = Array("message".utf8)
+    let tag = [UInt8](repeating: 0, count: 31)
+    var verdict = [UInt8(0xff)]
+    let completed = message.withUnsafeBytes { message in
+      tag.withUnsafeBytes { tag in
+        verdict.withUnsafeMutableBytes {
+          fixture.keyring.verifyAuthentication(message, tag: tag, with: mac, into: $0)
+        }
+      }
+    }
+    XCTAssertTrue(!completed && verdict == [0xff])
+  }
+
+  func testAuthenticationVerificationRefusesAWrongKeyClassBeforeWriting() {
+    let fixture = KeyringFixture()
+    let derivation = fixture.install(rootBytes, .derivation)!
+    let message: [UInt8] = [1, 2, 3]
+    let tag = [UInt8](repeating: 0, count: 32)
+    var verdict = [UInt8(0xff)]
+    let completed = message.withUnsafeBytes { message in
+      tag.withUnsafeBytes { tag in
+        verdict.withUnsafeMutableBytes {
+          fixture.keyring.verifyAuthentication(message, tag: tag, with: derivation, into: $0)
+        }
+      }
+    }
+    XCTAssertTrue(!completed && verdict == [0xff])
   }
 
   func testStoragePairWrapsAndItsHalvesAreIndependent() {

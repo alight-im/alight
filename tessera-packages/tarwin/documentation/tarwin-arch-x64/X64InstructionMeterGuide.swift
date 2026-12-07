@@ -71,7 +71,7 @@ enum X64InstructionMeterGuide {
         """#)
 
         DocText(#"""
-        Those tests are necessary but not sufficient machine evidence. A booted x64 probe must execute the same MSRs on QEMU/KVM or physical equipment before the meter can be called target evidence, and physical-reference acceptance remains separate. A host or virtual CPU without architectural performance monitoring is missing equipment evidence, never a pass.
+        Those tests are necessary but not sufficient machine evidence. `tests/InstructionMeterProbe` boots the production discovery, counter-selection, MSR-programming, arming and widening path as a bare-metal x64 kernel under QEMU/KVM or TCG and requires independent intervals of ring-zero work to advance the widened meter while ownership readbacks remain exact. A host or virtual CPU that enumerates no provable counter, drops the programming or never advances it reports explicit missing equipment evidence (`NOT RUN`), never a pass. Physical-reference acceptance remains separate.
         """#)
     }
 }

@@ -7,7 +7,7 @@
 /// disjoint from everything. A nonzero interval with no base, a negative
 /// count or arithmetic that leaves the machine address space is not valid
 /// evidence of disjointness, so the answer is false.
-func memoryRegionsDisjoint(
+public func memoryRegionsDisjoint(
   _ firstBase: UnsafeRawPointer?, _ firstCount: Int,
   _ secondBase: UnsafeRawPointer?, _ secondCount: Int
 ) -> Bool {
@@ -31,4 +31,27 @@ public func outputDisjoint(
   memoryRegionsDisjoint(
     input.baseAddress, input.count,
     UnsafeRawPointer(output.baseAddress), output.count)
+}
+
+/// Whether every byte backing the mutable typed buffer `buffer` is outside
+/// the byte interval `bytes`. Cryptographic primitives use this for scratch
+/// memory: verification or signing writes scratch, and secret-bearing
+/// operations erase it, while inputs are still being read. Overlap is never
+/// merely inefficient aliasing — it can mutate the evidence or key material
+/// being used. Empty
+/// intervals remain disjoint, exactly as in `memoryRegionsDisjoint`.
+public func memoryMutableBufferDisjoint<Element>(
+  _ buffer: UnsafeMutableBufferPointer<Element>, from bytes: UnsafeRawBufferPointer
+) -> Bool {
+  let raw = UnsafeMutableRawBufferPointer(buffer)
+  return memoryRegionsDisjoint(
+    UnsafeRawPointer(raw.baseAddress), raw.count, bytes.baseAddress, bytes.count)
+}
+
+/// Whether every byte backing the mutable typed buffer `buffer` is outside
+/// every byte `output` may write.
+public func memoryMutableBufferDisjoint<Element>(
+  _ buffer: UnsafeMutableBufferPointer<Element>, into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  memoryMutableBufferDisjoint(buffer, from: UnsafeRawBufferPointer(output))
 }

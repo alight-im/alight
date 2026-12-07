@@ -42,7 +42,7 @@ private func encodeWireStatement(_ statement: AttestationStatement = wireStateme
   return output
 }
 
-private func transcriptBytes(
+private func canonicalTranscriptBytes(
   of statement: AttestationStatement
 ) -> [UInt8] {
   let count = attestationTranscriptByteCount(
@@ -98,7 +98,7 @@ final class AttestationStatementWireTests: XCTestCase {
     let statement = wireStatement()
     let wire = encodeWireStatement(statement)
     let parsed = try XCTUnwrap(parseAttestationStatementWire(wire.withUnsafeBytes { $0 }))
-    XCTAssertEqual(transcriptBytes(of: parsed), transcriptBytes(of: statement))
+    XCTAssertEqual(canonicalTranscriptBytes(of: parsed), canonicalTranscriptBytes(of: statement))
   }
 
   func testParserOwnsImmutableEvidenceCopies() throws {
@@ -264,7 +264,7 @@ final class AttestationStatementWireTests: XCTestCase {
             quoteStorage: quote,
             into: envelope) { transcriptBytes, quoteOutput in
               backendCalls += 1
-              let expected = transcriptBytes(of: AttestationStatement(
+              let expected = canonicalTranscriptBytes(of: AttestationStatement(
                 bootMeasurements: measurements,
                 nonce: nonce,
                 identityCertificate: certificate,

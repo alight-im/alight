@@ -65,7 +65,7 @@ final class DeviceSigningCompositionTests: XCTestCase {
     var signature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
     var publicKey = [UInt8](repeating: 0, count: devicePublicKeyByteCount)
     var signingWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
-    var verifyWork = [Int32](repeating: 0, count: 2048)
+    var verifyWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     let random = [UInt8](repeating: 0x42, count: 32)
 
     XCTAssertTrue(
@@ -173,7 +173,7 @@ final class DeviceSigningCompositionTests: XCTestCase {
     var signature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
     var publicKey = [UInt8](repeating: 0, count: devicePublicKeyByteCount)
     var signingWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
-    var verifyWork = [Int32](repeating: 0, count: 2048)
+    var verifyWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     let random = [UInt8](repeating: 0x99, count: 32)
     random.withUnsafeBytes { random in
       transcript.withUnsafeMutableBytes { transcript in
@@ -217,7 +217,7 @@ final class DeviceSigningCompositionTests: XCTestCase {
     var signature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
     var publicKey = [UInt8](repeating: 0, count: devicePublicKeyByteCount)
     var signingWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
-    var verifyWork = [Int32](repeating: 0, count: 2048)
+    var verifyWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
     let random = [UInt8](repeating: 0x31, count: 32)
 
     publicKey.withUnsafeMutableBytes { publicKey in

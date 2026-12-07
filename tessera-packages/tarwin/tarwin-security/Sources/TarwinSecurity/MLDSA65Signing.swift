@@ -239,8 +239,10 @@ private func eraseWork(_ work: UnsafeMutableBufferPointer<Int32>) {
 
 /// ML-DSA.KeyGen_internal (FIPS 204 Algorithm 6): expand a 32-byte seed into
 /// the 1952-byte public key and the 4032-byte secret key, either of which
-/// may be omitted. False, with nothing written, when a length is wrong.
-/// `work` is erased before returning; `secretKey` is the caller's secret.
+/// may be omitted. False, with nothing written, when a length is wrong, an
+/// output overlaps the seed or the other output, or writable `work` overlaps
+/// the seed or an output. once admitted, `work` is erased before returning; `secretKey`
+/// is the caller's secret.
 public func mldsa65GenerateKey(
   seed: UnsafeRawBufferPointer,
   publicKey: UnsafeMutableRawBufferPointer?,
@@ -248,10 +250,27 @@ public func mldsa65GenerateKey(
   work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
   guard seed.count == mldsa65SeedByteCount, work.count >= mldsa65SigningWorkCount,
-    let base = work.baseAddress,
     publicKey == nil || publicKey!.count == mldsa65PublicKeyByteCount,
-    secretKey == nil || secretKey!.count == mldsa65SecretKeyByteCount
+    secretKey == nil || secretKey!.count == mldsa65SecretKeyByteCount,
+    memoryMutableBufferDisjoint(work, from: seed)
   else { return false }
+  if let publicKey {
+    guard outputDisjoint(from: seed, into: publicKey),
+      memoryMutableBufferDisjoint(work, into: publicKey)
+    else { return false }
+  }
+  if let secretKey {
+    guard outputDisjoint(from: seed, into: secretKey),
+      memoryMutableBufferDisjoint(work, into: secretKey)
+    else { return false }
+  }
+  if let publicKey, let secretKey {
+    guard memoryRegionsDisjoint(
+      UnsafeRawPointer(publicKey.baseAddress), publicKey.count,
+      UnsafeRawPointer(secretKey.baseAddress), secretKey.count)
+    else { return false }
+  }
+  guard let base = work.baseAddress else { return false }
   let polys = UnsafeMutableRawPointer(base).assumingMemoryBound(to: UInt32.self)
   defer { eraseWork(work) }
 
@@ -329,7 +348,9 @@ public func mldsa65GenerateKey(
 /// the 3309-byte signature. `random` is 32 bytes: fresh random bytes for the
 /// hedged variant, zeros for the deterministic one. False, with `signature`
 /// unspecified, when a length is wrong, the key is not a well-formed secret
-/// key, or the attempt limit is reached. `work` is erased before returning.
+/// key, the attempt limit is reached, the signature output overlaps an input,
+/// or writable `work` overlaps an input or the signature. Overlap is refused
+/// before the first write. Once admitted, `work` is erased before returning.
 public func mldsa65Sign(
   secretKey: UnsafeRawBufferPointer, message: UnsafeRawBufferPointer,
   context: UnsafeRawBufferPointer, random: UnsafeRawBufferPointer,
@@ -338,6 +359,15 @@ public func mldsa65Sign(
 ) -> Bool {
   guard secretKey.count == mldsa65SecretKeyByteCount, context.count <= 255, random.count == 32,
     signature.count == mldsa65SignatureByteCount, work.count >= mldsa65SigningWorkCount,
+    outputDisjoint(from: secretKey, into: signature),
+    outputDisjoint(from: message, into: signature),
+    outputDisjoint(from: context, into: signature),
+    outputDisjoint(from: random, into: signature),
+    memoryMutableBufferDisjoint(work, from: secretKey),
+    memoryMutableBufferDisjoint(work, from: message),
+    memoryMutableBufferDisjoint(work, from: context),
+    memoryMutableBufferDisjoint(work, from: random),
+    memoryMutableBufferDisjoint(work, into: signature),
     let base = work.baseAddress
   else { return false }
   let polys = UnsafeMutableRawPointer(base).assumingMemoryBound(to: UInt32.self)
@@ -524,14 +554,29 @@ public func mldsa65Sign(
 /// Sign with the key a 32-byte seed generates: the form the kernel keyring
 /// holds a post-quantum signing key in. The secret key is expanded into the
 /// tail of `work` (`mldsa65SeedSigningWorkCount` words) and all of `work`
-/// is erased before returning.
+/// is erased before returning once the request is admitted. The whole work
+/// area is disjoint from the seed, message, context, random input and
+/// signature output, and the output is disjoint from every input, before
+/// key expansion begins.
 public func mldsa65Sign(
   seed: UnsafeRawBufferPointer, message: UnsafeRawBufferPointer,
   context: UnsafeRawBufferPointer, random: UnsafeRawBufferPointer,
   into signature: UnsafeMutableRawBufferPointer,
   work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
-  guard work.count >= mldsa65SeedSigningWorkCount else { return false }
+  guard seed.count == mldsa65SeedByteCount, context.count <= 255, random.count == 32,
+    signature.count == mldsa65SignatureByteCount,
+    work.count >= mldsa65SeedSigningWorkCount,
+    outputDisjoint(from: seed, into: signature),
+    outputDisjoint(from: message, into: signature),
+    outputDisjoint(from: context, into: signature),
+    outputDisjoint(from: random, into: signature),
+    memoryMutableBufferDisjoint(work, from: seed),
+    memoryMutableBufferDisjoint(work, from: message),
+    memoryMutableBufferDisjoint(work, from: context),
+    memoryMutableBufferDisjoint(work, from: random),
+    memoryMutableBufferDisjoint(work, into: signature)
+  else { return false }
   defer { eraseWork(work) }
   let head = UnsafeMutableBufferPointer(rebasing: work[0..<mldsa65SigningWorkCount])
   let secretKey = UnsafeMutableRawBufferPointer(

@@ -6,10 +6,10 @@ import Foundation
 /// The verifier intentionally reads the conversion contract from the landed
 /// DocKit pages rather than carrying a second hand-maintained manifest. It
 /// proves four separate properties: the source/page map is complete and well
-/// formed, every converted markdown event survives in order, the aggregate
-/// audit numbers in both ledgers match the tree, and the central catalogue
-/// names every non-decision page plus the current additive decision-shard
-/// inventory.
+/// formed, every converted markdown event survives in order with additive raw
+/// markdown visibly separated behind a typed heading, the aggregate audit
+/// numbers in both ledgers match the tree, and the central catalogue names
+/// every non-decision page plus the current additive decision-shard inventory.
 public struct TarwinDocumentationIndexVerifier {
   public struct Failure {
     public var check: String
@@ -54,10 +54,28 @@ public struct TarwinDocumentationIndexVerifier {
     public var events: [Event]
   }
 
+  public struct PageAnnotation {
+    var title: String
+    var path: String
+  }
+
   public struct PageShape {
     public var title: String
     public var path: String
     public var events: [Event]
+    public var additiveNodeLocations: [AdditiveNodeLocation]
+    var headingAnchors: [HeadingAnchor]
+  }
+
+  public struct AdditiveNodeLocation {
+    public var eventOffset: Int
+    public var component: String
+  }
+
+  struct HeadingAnchor {
+    var eventOffset: Int
+    var text: String
+    var anchor: String?
   }
 
   public struct ConversionTotals {
@@ -67,11 +85,77 @@ public struct TarwinDocumentationIndexVerifier {
     var typedHeadings: Int
   }
 
+  /// Scale dimensions of one complete audit. The benchmark mode prints these
+  /// dimensions with the elapsed time so the host tool's cost is measured at
+  /// the real tree size rather than against a fixed fixture.
+  public struct AuditStatistics: Equatable {
+    public var markdownSources: Int
+    public var strictSourcePagePairs: Int
+    public var carriedContentLines: Int
+    public var typedHeadings: Int
+    public var documentationPageUnits: Int
+
+    public init(
+      markdownSources: Int = 0,
+      strictSourcePagePairs: Int = 0,
+      carriedContentLines: Int = 0,
+      typedHeadings: Int = 0,
+      documentationPageUnits: Int = 0
+    ) {
+      self.markdownSources = markdownSources
+      self.strictSourcePagePairs = strictSourcePagePairs
+      self.carriedContentLines = carriedContentLines
+      self.typedHeadings = typedHeadings
+      self.documentationPageUnits = documentationPageUnits
+    }
+  }
+
   public struct CatalogueInventory {
     var nonDecisionPages: Set<String>
     var decisionRootPages: Set<String>
     var decisionRowCounts: [String: Int]
     var pageUnitCount: Int
+    var pageAnnotations: [String: PageAnnotation]
+    var malformedAnnotationPages: Set<String>
+    var unexpectedDecisionPages: Set<String>
+  }
+
+  struct DocumentationTreeScan {
+    var annotations: [String: PageAnnotation]
+    var malformedAnnotationPages: Set<String>
+    var unannotatedSwiftFiles: Set<String>
+    var validVerificationRoots: Set<String>
+    var invalidVerificationRoots: Set<String>
+    var rootAnnotation: PageAnnotation?
+    var malformedRootAnnotation: Bool
+  }
+
+  public enum ConversionDisposition: Equatable {
+    case converted
+    case inProgress
+    case pending
+    case unrecognized(String)
+  }
+
+  public struct ConversionLedgerEntry {
+    var sourcePath: String
+    var disposition: ConversionDisposition
+    var text: String
+  }
+
+  public struct ConversionStateCounts {
+    var total: Int
+    var converted: Int
+    var inProgress: Int
+    var pending: Int
+  }
+
+  public struct CatalogueEntry {
+    var title: String
+    var pagePath: String
+    var visiblePagePath: String
+    var filePath: String
+    var usesTypedLink: Bool
   }
 
   public struct RegularExpression: @unchecked Sendable {
@@ -99,16 +183,19 @@ public struct TarwinDocumentationIndexVerifier {
   }
 
   static let pairExpression = RegularExpression(
-    #"`([^`]+\.md)` — ([0-9]+) carried lines?(?:, ([0-9]+) typed headings?)?, page `([^`]+)`, `([^`]+\.swift)`\."#
+    #"`([^`]+\.(?:[mM][dD]|[mM][aA][rR][kK][dD][oO][wW][nN]))` — ([0-9]+) carried lines?(?:, ([0-9]+) typed headings?)?, page `([^`]+)`, `([^`]+\.swift)`\."#
   )
   static let pageExpression = RegularExpression(
     ##"@DocPage\(title: "((?:\\.|[^"])*)", path: "([^"]+)"\)"##
   )
   static let typedHeadingExpression = RegularExpression(
-    #"DocText\("((?:\\.|[^"])*)"\)\s*\.docHeading\(([0-9]+)\)"#
+    #"DocText\("((?:\\.|[^"])*)"\)\s*\.docHeading\(([0-9]+)\)(?:\s*\.tocID\("((?:\\.|[^"])*)"\))?"#
   )
-  static let catalogueFileExpression = RegularExpression(
-    #"— `([^`]+\.swift)`\."#
+  static let catalogueEntryLineExpression = RegularExpression(
+    #"^(.+) \(`([^`]+)`\) — `([^`]+\.swift)`\.$"#
+  )
+  static let catalogueLinkExpression = RegularExpression(
+    #"DocLink\(\s*title:\s*"((?:\\.|[^"])*)",\s*destination:\s*"doc:([^"]+)"\s*\)"#
   )
   static let sourcePairCountExpression = RegularExpression(
     #"([0-9]+) source/page pairs"#
@@ -134,20 +221,33 @@ public struct TarwinDocumentationIndexVerifier {
   static let decisionGatewayCountExpression = RegularExpression(
     #"the ([0-9]+) additive decision shard gateway pages"#
   )
+  static let decisionRootCountExpression = RegularExpression(
+    #"as are the ([0-9]+) root decision-ledger pages"#
+  )
   static let decisionRowCountExpression = RegularExpression(
     #"prefix shards carrying ([0-9,]+) row pages"#
   )
   static let decisionShardCountExpression = RegularExpression(
     #"`decisions/([a-z0-9]+)` \(([0-9]+) pages?\)"#
   )
+  static let conversionStateCountExpression = RegularExpression(
+    #"state counts at this ledger revision: ([0-9,]+) sources, ([0-9,]+) converted, ([0-9,]+) in progress, ([0-9,]+) pending"#
+  )
 
   public private(set) var failures: [Failure] = []
+  /// Scale dimensions gathered by the most recent complete audit invocation.
+  /// They are reset at the start of `verify` and are meaningful for benchmark
+  /// reporting even when individual checks fail.
+  public private(set) var statistics = AuditStatistics()
+  var printsFailures = true
 
   public init() {}
 
   mutating func fail(_ check: String, _ message: String) {
     failures.append(Failure(check: check, message: message))
-    print("FAIL [\(check)] \(message)")
+    if printsFailures {
+      print("FAIL [\(check)] \(message)")
+    }
   }
 
   static func capture(_ result: NSTextCheckingResult, _ index: Int, in text: String) -> String? {
@@ -171,6 +271,46 @@ public struct TarwinDocumentationIndexVerifier {
 
   static func isBlank(_ line: String) -> Bool {
     line.trimmingCharacters(in: .whitespaces).isEmpty
+  }
+
+  /// Markdown and Swift line endings are file encoding rather than content.
+  /// Normalize them before event extraction so a checkout or generated page
+  /// using CRLF remains verifiable without copying a carriage return into the
+  /// documentation payload.
+  static func logicalLines(_ text: String) -> [String] {
+    text
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+      .components(separatedBy: "\n")
+  }
+
+  /// Anchor derivation matching DocKit's `DocSlug.make`: lowercase the
+  /// heading, retain Unicode letters and numbers, collapse every other run to
+  /// one dash and trim trailing dashes. Keeping the same derivation here makes
+  /// the operator conversion's stable-anchor contract executable without a
+  /// package dependency on DocKit.
+  static func docSlug(_ value: String, fallback: String = "section") -> String {
+    var result = ""
+    var previousWasDash = false
+    for character in value.lowercased() {
+      if character.isLetter || character.isNumber {
+        result.append(character)
+        previousWasDash = false
+      } else if !result.isEmpty && !previousWasDash {
+        result.append("-")
+        previousWasDash = true
+      }
+    }
+    while result.hasSuffix("-") {
+      result.removeLast()
+    }
+    return result.isEmpty ? fallback : result
+  }
+
+  static func benchmarkReport(elapsedMilliseconds: Int, statistics: AuditStatistics) -> String {
+    "BENCHMARK tarwin-documentation-index-audit elapsed_ms=\(elapsedMilliseconds) " +
+      "page_units=\(statistics.documentationPageUnits) markdown_sources=\(statistics.markdownSources) " +
+      "strict_pairs=\(statistics.strictSourcePagePairs) carried_lines=\(statistics.carriedContentLines)"
   }
 
   static func debug(_ value: String) -> String {
@@ -314,7 +454,7 @@ public struct TarwinDocumentationIndexVerifier {
     var events: [Event] = []
     var openFence: (character: Character, count: Int)?
 
-    for line in markdown.components(separatedBy: "\n") {
+    for line in logicalLines(markdown) {
       if let fence = parseFenceMarker(line) {
         if let open = openFence {
           if fence.character == open.character && fence.count >= open.count {
@@ -356,18 +496,74 @@ public struct TarwinDocumentationIndexVerifier {
     return String(line[index...]) == "\"\"\"#)" ? indent : nil
   }
 
-  /// Parse the visible conversion event stream of a DocKit page in source
-  /// order. Raw `DocMarkdown` payloads contribute their nonblank lines;
-  /// `DocText(...).docHeading(...)` nodes contribute typed heading events.
-  public static func parsePageEvents(_ page: String) -> PageShape? {
+  static func parsePageAnnotation(_ page: String) -> PageAnnotation? {
     guard let pageMatch = pageExpression.firstMatch(in: page),
           let rawTitle = capture(pageMatch, 1, in: page),
           let pagePath = capture(pageMatch, 2, in: page) else {
       return nil
     }
+    return PageAnnotation(title: swiftUnescape(rawTitle), path: pagePath)
+  }
+
+  static let additiveNodeComponentNames = [
+    "DocText",
+    "DocParagraph",
+    "DocCode",
+    "DocLink",
+    "DocListItem",
+    "DocSection",
+    "DocNode",
+    "BitfieldDiagram",
+    "MemoryMap",
+  ]
+
+  /// Identify a visible DocKit node that cannot carry part of the strict
+  /// markdown event stream. `DocText` nodes with a typed heading modifier on
+  /// the same source line are conversion events rather than additive prose.
+  static func additiveNodeComponent(in line: String) -> String? {
+    let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+    for component in additiveNodeComponentNames where trimmed.hasPrefix(component + "(") {
+      if component == "DocText", typedHeadingExpression.firstMatch(in: line) != nil {
+        return nil
+      }
+      return component
+    }
+    return nil
+  }
+
+  static func multilineStringOpening(in line: String) -> (raw: Bool, delimiter: String)? {
+    if let range = line.range(of: "#\"\"\"") {
+      let remainder = line[range.upperBound...]
+      return remainder.contains("\"\"\"#") ? nil : (true, "\"\"\"#")
+    }
+    if let range = line.range(of: "\"\"\"") {
+      let remainder = line[range.upperBound...]
+      return remainder.contains("\"\"\"") ? nil : (false, "\"\"\"")
+    }
+    return nil
+  }
+
+  static func closesMultilineString(_ line: String, delimiter: String) -> Bool {
+    let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+    return trimmed.hasPrefix(delimiter)
+  }
+
+  /// Parse the visible conversion event stream of a DocKit page in source
+  /// order. Raw `DocMarkdown` payloads contribute their nonblank lines;
+  /// `DocText(...).docHeading(...)` nodes contribute typed heading events.
+  /// Other visible nodes cannot carry converted markdown and are recorded by
+  /// the event offset at which they appear, so the pair audit can reject
+  /// additive prose interleaved with a source rather than merely appended
+  /// after that source is complete.
+  public static func parsePageEvents(_ page: String) -> PageShape? {
+    guard let annotation = parsePageAnnotation(page) else {
+      return nil
+    }
 
     var events: [Event] = []
-    let lines = page.components(separatedBy: "\n")
+    var additiveNodeLocations: [AdditiveNodeLocation] = []
+    var headingAnchors: [HeadingAnchor] = []
+    let lines = logicalLines(page)
     var index = 0
     while index < lines.count {
       let line = lines[index]
@@ -397,15 +593,34 @@ public struct TarwinDocumentationIndexVerifier {
                 let rawText = capture(headingMatch, 1, in: line),
                 let levelText = capture(headingMatch, 2, in: line),
                 let level = Int(levelText) {
-        events.append(.heading(level: level, text: swiftUnescape(rawText)))
+        let text = swiftUnescape(rawText)
+        let anchor = capture(headingMatch, 3, in: line).map(swiftUnescape)
+        headingAnchors.append(HeadingAnchor(eventOffset: events.count, text: text, anchor: anchor))
+        events.append(.heading(level: level, text: text))
+      } else if let component = additiveNodeComponent(in: line) {
+        additiveNodeLocations.append(AdditiveNodeLocation(eventOffset: events.count, component: component))
+        if let opening = multilineStringOpening(in: line) {
+          var closed = false
+          index += 1
+          while index < lines.count {
+            if closesMultilineString(lines[index], delimiter: opening.delimiter) {
+              closed = true
+              break
+            }
+            index += 1
+          }
+          if !closed { return nil }
+        }
       }
       index += 1
     }
 
     return PageShape(
-      title: swiftUnescape(rawTitle),
-      path: pagePath,
-      events: events
+      title: annotation.title,
+      path: annotation.path,
+      events: events,
+      additiveNodeLocations: additiveNodeLocations,
+      headingAnchors: headingAnchors
     )
   }
 
@@ -429,14 +644,167 @@ public struct TarwinDocumentationIndexVerifier {
         enumerator.skipDescendants()
         continue
       }
-      if relative.hasSuffix(".md") || relative.hasSuffix(".markdown") {
+      let lowercaseRelative = relative.lowercased()
+      if lowercaseRelative.hasSuffix(".md") || lowercaseRelative.hasSuffix(".markdown") {
         result.append(relative)
       }
     }
     return result.sorted()
   }
 
-  static func documentationPageFiles(under root: String) -> [String] {
+  static func verificationRoot(in components: [String]) -> String? {
+    guard let verificationIndex = components.firstIndex(of: "verification") else { return nil }
+    return components[...verificationIndex].joined(separator: "/")
+  }
+
+  /// A valid `verification` package inside the documentation tree is
+  /// executable host tooling for an audit lane rather than documentation
+  /// content. Such files are exempt from the page-annotation requirement and
+  /// are never counted as documentation pages even when their source text
+  /// mentions the `@DocPage` attribute spelling inside strings or comments.
+  static func isVerificationTooling(_ relative: String, validRoots: Set<String>) -> Bool {
+    let components = relative.split(separator: "/").map(String.init)
+    guard let verificationRoot = verificationRoot(in: components) else { return false }
+    return validRoots.contains(verificationRoot)
+  }
+
+  /// Scan the documentation tree once for the catalogue audit. Only a
+  /// `verification` directory carrying a Swift package manifest is executable
+  /// host tooling; the package boundary keeps a stray directory named
+  /// `verification` from hiding unmanaged documentation sources from the page
+  /// inventory. The single scan then classifies every remaining Swift source
+  /// as a catalogue page, a malformed page or unmanaged drift without rereading
+  /// the whole tree for each check.
+  static func scanDocumentationTree(under root: String) -> DocumentationTreeScan {
+    var result = DocumentationTreeScan(
+      annotations: [:],
+      malformedAnnotationPages: [],
+      unannotatedSwiftFiles: [],
+      validVerificationRoots: [],
+      invalidVerificationRoots: [],
+      rootAnnotation: nil,
+      malformedRootAnnotation: false
+    )
+    guard let enumerator = FileManager.default.enumerator(atPath: root) else { return result }
+
+    var swiftFiles: [String] = []
+    var verificationCandidates = Set<String>()
+    for case let relative as String in enumerator {
+      let components = relative.split(separator: "/").map(String.init)
+      if components.contains(".build") || components.contains(".git") {
+        enumerator.skipDescendants()
+        continue
+      }
+      if let verificationRoot = verificationRoot(in: components) {
+        verificationCandidates.insert(verificationRoot)
+      }
+      if relative.hasSuffix(".swift") {
+        swiftFiles.append(relative)
+      }
+    }
+
+    for candidate in verificationCandidates {
+      let manifest = path(root, candidate + "/Package.swift")
+      if FileManager.default.fileExists(atPath: manifest) {
+        result.validVerificationRoots.insert(candidate)
+      } else {
+        result.invalidVerificationRoots.insert(candidate)
+      }
+    }
+
+    for relative in swiftFiles.sorted() {
+      if isVerificationTooling(relative, validRoots: result.validVerificationRoots) { continue }
+      guard let text = try? readText(path(root, relative)) else {
+        result.unannotatedSwiftFiles.insert(relative)
+        continue
+      }
+      let carriesAnnotation = text.hasPrefix("@DocPage(") || text.contains("\n@DocPage(")
+
+      if relative == "TarwinDocumentationIndex.swift" {
+        if let annotation = parsePageAnnotation(text) {
+          result.rootAnnotation = annotation
+        } else {
+          result.malformedRootAnnotation = true
+        }
+        continue
+      }
+
+      guard carriesAnnotation else {
+        result.unannotatedSwiftFiles.insert(relative)
+        continue
+      }
+      if let annotation = parsePageAnnotation(text) {
+        result.annotations[relative] = annotation
+      } else {
+        result.malformedAnnotationPages.insert(relative)
+      }
+    }
+    return result
+  }
+
+  static func parseLedgerEntries(in indexText: String) -> [ConversionLedgerEntry] {
+    func parseEntryStart(_ line: String) -> (source: String, text: String)? {
+      guard line.hasPrefix("`") else { return nil }
+      let afterOpening = line.index(after: line.startIndex)
+      guard let closing = line[afterOpening...].firstIndex(of: "`") else { return nil }
+      let source = String(line[afterOpening..<closing])
+      let lowercaseSource = source.lowercased()
+      guard lowercaseSource.hasSuffix(".md") || lowercaseSource.hasSuffix(".markdown") else { return nil }
+      let afterClosing = line.index(after: closing)
+      let separator = String(line[afterClosing...])
+      guard separator.hasPrefix(" — ") else { return nil }
+      return (source, String(separator.dropFirst(3)))
+    }
+
+    var result: [ConversionLedgerEntry] = []
+    var openSource: String?
+    var openText = ""
+
+    func flushOpenEntry() {
+      guard let source = openSource else { return }
+      let lowered = openText.lowercased()
+      let disposition: ConversionDisposition
+      if lowered.hasPrefix("converted") {
+        disposition = .converted
+      } else if lowered.hasPrefix("in progress") {
+        disposition = .inProgress
+      } else if lowered.hasPrefix("pending") {
+        disposition = .pending
+      } else {
+        disposition = .unrecognized(openText)
+      }
+      result.append(ConversionLedgerEntry(sourcePath: source, disposition: disposition, text: openText))
+      openSource = nil
+      openText = ""
+    }
+
+    for rawLine in logicalLines(indexText) {
+      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      if line.isEmpty {
+        flushOpenEntry()
+        continue
+      }
+      if line.hasPrefix("\"\"\"#)") || line.hasPrefix("DocText(") || line.hasPrefix("DocMarkdown(") || line == "}" {
+        flushOpenEntry()
+        continue
+      }
+      if let entry = parseEntryStart(line) {
+        flushOpenEntry()
+        openSource = entry.source
+        openText = entry.text
+      } else if openSource != nil {
+        openText += " " + line
+      }
+    }
+    flushOpenEntry()
+    return result
+  }
+
+  static func ledgerMarkdownSources(in indexText: String) -> Set<String> {
+    Set(parseLedgerEntries(in: indexText).map(\.sourcePath))
+  }
+
+  static func conversionIntegrityFiles(under root: String) -> [String] {
     guard let enumerator = FileManager.default.enumerator(atPath: root) else { return [] }
     var result: [String] = []
     for case let relative as String in enumerator {
@@ -445,37 +813,21 @@ public struct TarwinDocumentationIndexVerifier {
         enumerator.skipDescendants()
         continue
       }
-      guard relative.hasSuffix(".swift"), relative != "TarwinDocumentationIndex.swift" else { continue }
-      let fullPath = path(root, relative)
-      guard let text = try? readText(fullPath) else { continue }
-      if text.components(separatedBy: "\n").contains(where: { $0.hasPrefix("@DocPage(") }) {
+      if relative.hasSuffix("ConversionIntegrity.swift") {
         result.append(relative)
       }
     }
     return result.sorted()
   }
 
-  static func ledgerMarkdownSources(in indexText: String) -> Set<String> {
-    var result = Set<String>()
-    for rawLine in indexText.components(separatedBy: "\n") {
-      let line = rawLine.trimmingCharacters(in: .whitespaces)
-      guard line.hasPrefix("`"), line.contains("` — ") else { continue }
-      guard let closing = line.dropFirst().firstIndex(of: "`") else { continue }
-      let source = String(line.dropFirst()[..<closing])
-      if source.hasSuffix(".md") || source.hasSuffix(".markdown") {
-        result.insert(source)
-      }
-    }
-    return result
-  }
-
-  static func catalogueInventory(documentationRoot: String) -> CatalogueInventory {
-    let pages = documentationPageFiles(under: documentationRoot)
+  static func catalogueInventory(scan: DocumentationTreeScan) -> CatalogueInventory {
+    let pageFiles = Set(scan.annotations.keys).union(scan.malformedAnnotationPages)
     var nonDecision = Set<String>()
     var decisionRoot = Set<String>()
     var rowCounts: [String: Int] = [:]
+    var unexpectedDecisionPages = Set<String>()
 
-    for page in pages {
+    for page in pageFiles {
       guard page.hasPrefix("decisions/") else {
         nonDecision.insert(page)
         continue
@@ -485,6 +837,8 @@ public struct TarwinDocumentationIndexVerifier {
         decisionRoot.insert(page)
       } else if parts.count == 3 {
         rowCounts[parts[1], default: 0] += 1
+      } else {
+        unexpectedDecisionPages.insert(page)
       }
     }
 
@@ -492,21 +846,70 @@ public struct TarwinDocumentationIndexVerifier {
       nonDecisionPages: nonDecision,
       decisionRootPages: decisionRoot,
       decisionRowCounts: rowCounts,
-      pageUnitCount: pages.count + 1
+      pageUnitCount: pageFiles.count + 1,
+      pageAnnotations: scan.annotations,
+      malformedAnnotationPages: scan.malformedAnnotationPages,
+      unexpectedDecisionPages: unexpectedDecisionPages
     )
   }
 
-  static func catalogueEntries(in indexText: String) -> Set<String> {
+  static func catalogueEntry(titleText: String, destinationPagePath: String, usesTypedLink: Bool) -> CatalogueEntry? {
+    guard let match = catalogueEntryLineExpression.firstMatch(in: titleText),
+          let title = capture(match, 1, in: titleText),
+          let visiblePagePath = capture(match, 2, in: titleText),
+          let filePath = capture(match, 3, in: titleText) else {
+      return nil
+    }
+    return CatalogueEntry(
+      title: title,
+      pagePath: destinationPagePath,
+      visiblePagePath: visiblePagePath,
+      filePath: filePath,
+      usesTypedLink: usesTypedLink
+    )
+  }
+
+  /// Parse catalogue rows in either their plain audit-text spelling or the
+  /// navigable `DocLink` spelling. Both forms carry the same visible row:
+  /// exact page title, visible DocKit path and source file. For a link the
+  /// typed destination is audited against that visible path below so a
+  /// navigation target cannot drift while the text still looks correct.
+  static func parseCatalogueEntries(in indexText: String) -> [CatalogueEntry] {
     let conversionHeading = #"DocText("Conversion coverage")"#
     let endIndex = indexText.range(of: conversionHeading)?.lowerBound ?? indexText.endIndex
     let catalogueText = String(indexText[..<endIndex])
-    var result = Set<String>()
-    for match in catalogueFileExpression.matches(in: catalogueText) {
-      if let file = capture(match, 1, in: catalogueText) {
-        result.insert(file)
+    var result: [CatalogueEntry] = []
+    for rawLine in logicalLines(catalogueText) {
+      let line = rawLine.trimmingCharacters(in: .whitespaces)
+      // A typed link also spells its visible row in a string literal. That
+      // spelling belongs to the link parse below, never to the plain-row
+      // compatibility parse, or one catalogue entry would be seen twice with
+      // the Swift call included in its title.
+      if line.hasPrefix("DocLink(") || line.hasPrefix("title:") || line.hasPrefix("destination:") {
+        continue
+      }
+      guard let match = catalogueEntryLineExpression.firstMatch(in: line),
+            let pagePath = capture(match, 2, in: line) else {
+        continue
+      }
+      if let entry = catalogueEntry(titleText: line, destinationPagePath: pagePath, usesTypedLink: false) {
+        result.append(entry)
+      }
+    }
+    for match in catalogueLinkExpression.matches(in: catalogueText) {
+      guard let rawTitle = capture(match, 1, in: catalogueText),
+            let destination = capture(match, 2, in: catalogueText) else {
+        continue
+      }
+      if let entry = catalogueEntry(titleText: swiftUnescape(rawTitle), destinationPagePath: destination, usesTypedLink: true) {
+        result.append(entry)
       }
     }
     return result
+  }
+
+  static func catalogueEntries(in indexText: String) -> Set<String> {
+    Set(parseCatalogueEntries(in: indexText).map(\.filePath))
   }
 
   static func documentedDecisionShardCounts(in catalogueText: String) -> [String: Int] {
@@ -545,15 +948,22 @@ public struct TarwinDocumentationIndexVerifier {
   /// Run the complete audit. The optional `--tarwin-root` argument points at
   /// `tessera-packages/tarwin`; without it the verifier discovers that root by
   /// walking upward from the invocation directory, so no machine-specific path
-  /// is embedded in the tool.
+  /// is embedded in the tool. `--benchmark` performs the same audit and prints
+  /// the elapsed time with the audited scale dimensions.
   public mutating func run(arguments: [String]) -> Int {
     var explicitRoot: String?
+    var benchmark = false
     var index = 1
     while index < arguments.count {
       let argument = arguments[index]
       if argument == "--help" {
-        print("usage: verify-tarwin-documentation-index [--tarwin-root <tessera-packages/tarwin>]")
+        print("usage: verify-tarwin-documentation-index [--tarwin-root <tessera-packages/tarwin>] [--benchmark]")
         return 0
+      }
+      if argument == "--benchmark" {
+        benchmark = true
+        index += 1
+        continue
       }
       if argument == "--tarwin-root" {
         index += 1
@@ -594,7 +1004,12 @@ public struct TarwinDocumentationIndexVerifier {
       return 2
     }
 
+    let auditStarted = Date()
     verify(tarwinRoot: tarwinRoot)
+    if benchmark {
+      let elapsedMilliseconds = Int((Date().timeIntervalSince(auditStarted) * 1000).rounded())
+      print(Self.benchmarkReport(elapsedMilliseconds: elapsedMilliseconds, statistics: statistics))
+    }
     if failures.isEmpty {
       print("PASS: Tarwin documentation index and operator conversion audit satisfied")
       return 0
@@ -604,6 +1019,7 @@ public struct TarwinDocumentationIndexVerifier {
   }
 
   mutating func verify(tarwinRoot: String) {
+    statistics = AuditStatistics()
     let documentationRoot = Self.path(tarwinRoot, "documentation")
     let conversionIntegrityPath = Self.path(documentationRoot, "validation/ConversionIntegrity.swift")
     let indexPath = Self.path(documentationRoot, "TarwinDocumentationIndex.swift")
@@ -632,11 +1048,23 @@ public struct TarwinDocumentationIndexVerifier {
         text: indexText,
         totals: totals
       )
-      verifyMarkdownInventory(indexText: indexText, tarwinRoot: tarwinRoot)
-      verifyCatalogue(
+      let markdownSourceCount = verifyMarkdownInventory(indexText: indexText, tarwinRoot: tarwinRoot)
+      verifyConversionStates(
+        indexText: indexText,
+        pairs: pairs,
+        documentationRoot: documentationRoot
+      )
+      let catalogueInventory = verifyCatalogue(
         indexText: indexText,
         conversionIntegrityText: conversionIntegrity,
         documentationRoot: documentationRoot
+      )
+      statistics = AuditStatistics(
+        markdownSources: markdownSourceCount,
+        strictSourcePagePairs: totals.pairs,
+        carriedContentLines: totals.contentLines,
+        typedHeadings: totals.typedHeadings,
+        documentationPageUnits: catalogueInventory.pageUnitCount
       )
     } catch {
       fail("read", "unable to read conversion ledgers under \(Self.debug(tarwinRoot)): \(error.localizedDescription)")
@@ -714,6 +1142,52 @@ public struct TarwinDocumentationIndexVerifier {
             check,
             "event stream diverges at index \(mismatch.index): expected \(expectedDescription), page has \(actualDescription)"
           )
+        } else {
+          for (eventIndex, event) in markdown.events.enumerated() {
+            guard case let .heading(_, text) = event else { continue }
+            guard let headingAnchor = page.headingAnchors.first(where: { $0.eventOffset == eventIndex }) else {
+              fail(check, "typed heading \(Self.debug(text)) has no recoverable table-of-contents anchor metadata")
+              continue
+            }
+            guard let anchor = headingAnchor.anchor else {
+              fail(check, "typed heading \(Self.debug(text)) has no stable table-of-contents anchor")
+              continue
+            }
+            let expectedAnchor = Self.docSlug(text)
+            if anchor != expectedAnchor {
+              fail(
+                check,
+                "typed heading \(Self.debug(text)) anchor \(Self.debug(anchor)) does not equal the deterministic DocKit slug \(Self.debug(expectedAnchor))"
+              )
+            }
+          }
+
+          if let interleaved = page.additiveNodeLocations.first(where: { $0.eventOffset < markdown.events.count }) {
+            fail(
+              check,
+              "\(interleaved.component) additive prose is interleaved after \(interleaved.eventOffset) of \(markdown.events.count) source events; conversion and integration prose may follow the complete source sequence, never split it"
+            )
+          }
+
+          var additiveHeadingSeen = false
+          var unheadedAdditiveLine: String?
+          for event in page.events.dropFirst(markdown.events.count) {
+            switch event {
+            case .heading:
+              additiveHeadingSeen = true
+            case let .content(line):
+              if !additiveHeadingSeen {
+                unheadedAdditiveLine = line
+              }
+            }
+            if unheadedAdditiveLine != nil { break }
+          }
+          if let line = unheadedAdditiveLine {
+            fail(
+              check,
+              "page carries unheaded additive markdown after the complete source sequence: \(Self.debug(line)); additive prose must start behind a typed DocKit heading so source drift cannot masquerade as conversion"
+            )
+          }
         }
       } catch {
         fail(check, "unable to read source or page: \(error.localizedDescription)")
@@ -775,7 +1249,8 @@ public struct TarwinDocumentationIndexVerifier {
     )
   }
 
-  mutating func verifyMarkdownInventory(indexText: String, tarwinRoot: String) {
+  @discardableResult
+  mutating func verifyMarkdownInventory(indexText: String, tarwinRoot: String) -> Int {
     let actual = Set(Self.markdownFiles(under: tarwinRoot))
     let ledger = Self.ledgerMarkdownSources(in: indexText)
     let missing = actual.subtracting(ledger)
@@ -786,15 +1261,216 @@ public struct TarwinDocumentationIndexVerifier {
     if !stale.isEmpty {
       fail("markdown-inventory", "\(stale.count) conversion-ledger entries name absent markdown files: \(Self.summarize(stale))")
     }
+    return actual.count
   }
 
-  mutating func verifyCatalogue(indexText: String, conversionIntegrityText: String, documentationRoot: String) {
-    let inventory = Self.catalogueInventory(documentationRoot: documentationRoot)
+  static func stateCounts(of entries: [ConversionLedgerEntry]) -> ConversionStateCounts {
+    var result = ConversionStateCounts(total: 0, converted: 0, inProgress: 0, pending: 0)
+    for entry in entries {
+      result.total += 1
+      switch entry.disposition {
+      case .converted: result.converted += 1
+      case .inProgress: result.inProgress += 1
+      case .pending: result.pending += 1
+      case .unrecognized: break
+      }
+    }
+    return result
+  }
+
+  mutating func verifyDocumentedStateCounts(indexText: String, actual: ConversionStateCounts) {
+    guard let match = Self.conversionStateCountExpression.firstMatch(in: indexText),
+          let totalText = Self.capture(match, 1, in: indexText),
+          let convertedText = Self.capture(match, 2, in: indexText),
+          let inProgressText = Self.capture(match, 3, in: indexText),
+          let pendingText = Self.capture(match, 4, in: indexText),
+          let total = Int(totalText.filter { $0 != "," }),
+          let converted = Int(convertedText.filter { $0 != "," }),
+          let inProgress = Int(inProgressText.filter { $0 != "," }),
+          let pending = Int(pendingText.filter { $0 != "," }) else {
+      fail("conversion-states", "missing documented markdown conversion-state counts")
+      return
+    }
+    let documented = ConversionStateCounts(
+      total: total,
+      converted: converted,
+      inProgress: inProgress,
+      pending: pending
+    )
+    if documented.total != actual.total ||
+        documented.converted != actual.converted ||
+        documented.inProgress != actual.inProgress ||
+        documented.pending != actual.pending {
+      fail(
+        "conversion-states",
+        "documented conversion-state counts \(documented.total)/\(documented.converted)/\(documented.inProgress)/\(documented.pending) differ from audited \(actual.total)/\(actual.converted)/\(actual.inProgress)/\(actual.pending) (total/converted/in-progress/pending)"
+      )
+    }
+  }
+
+  /// Check the central ledger's per-source conversion state machine. Strict
+  /// one-page conversions must be in the executable source-pair map. A
+  /// converted source outside that map is valid only when a conversion-
+  /// integrity page in the documentation tree names the source as the owner
+  /// of its shard-specific contract.
+  mutating func verifyConversionStates(indexText: String, pairs: [Pair], documentationRoot: String) {
+    let entries = Self.parseLedgerEntries(in: indexText)
+    var seenSources = Set<String>()
+    var entriesBySource: [String: ConversionLedgerEntry] = [:]
+    for entry in entries {
+      if !seenSources.insert(entry.sourcePath).inserted {
+        fail("conversion-states", "duplicate conversion-ledger entry for \(entry.sourcePath)")
+      }
+      entriesBySource[entry.sourcePath] = entry
+      if case let .unrecognized(text) = entry.disposition {
+        fail("conversion-states", "conversion-ledger entry for \(entry.sourcePath) has no converted, in-progress or pending state: \(Self.debug(text))")
+      }
+    }
+
+    let actualCounts = Self.stateCounts(of: entries)
+    verifyDocumentedStateCounts(indexText: indexText, actual: actualCounts)
+
+    var seenPairFiles = Set<String>()
+    var seenPairPages = Set<String>()
+    for pair in pairs {
+      if !seenPairFiles.insert(pair.filePath).inserted {
+        fail("conversion-states", "duplicate strict conversion file \(pair.filePath) in the source-pair map")
+      }
+      if !seenPairPages.insert(pair.pagePath).inserted {
+        fail("conversion-states", "duplicate strict conversion page \(pair.pagePath) in the source-pair map")
+      }
+    }
+
+    let pairSources = Set(pairs.map(\.sourcePath))
+    var convertedOutsideStrictMap = Set<String>()
+    for entry in entries {
+      let inStrictMap = pairSources.contains(entry.sourcePath)
+      switch entry.disposition {
+      case .converted:
+        if !inStrictMap {
+          convertedOutsideStrictMap.insert(entry.sourcePath)
+        }
+      case .inProgress, .pending:
+        if inStrictMap {
+          fail("conversion-states", "\(entry.sourcePath) is not marked converted but appears in the strict source-pair map")
+        }
+      case .unrecognized:
+        break
+      }
+    }
+
+    for pair in pairs {
+      guard let entry = entriesBySource[pair.sourcePath] else {
+        fail("conversion-states", "strict source-pair map entry \(pair.sourcePath) is absent from the central conversion ledger")
+        continue
+      }
+      if entry.disposition != .converted {
+        fail("conversion-states", "strict source-pair map entry \(pair.sourcePath) is not marked converted in the central ledger")
+      }
+      if !entry.text.contains("`\(pair.filePath)`") {
+        fail("conversion-states", "central conversion entry for \(pair.sourcePath) does not name the strict conversion file `\(pair.filePath)`")
+      }
+      if !entry.text.contains("`\(pair.pagePath)`") {
+        fail("conversion-states", "central conversion entry for \(pair.sourcePath) does not name the strict conversion page `\(pair.pagePath)`")
+      }
+    }
+
+    var integrityTexts: [(file: String, text: String)] = []
+    for file in Self.conversionIntegrityFiles(under: documentationRoot) where file != "validation/ConversionIntegrity.swift" {
+      if let text = try? Self.readText(Self.path(documentationRoot, file)), Self.parsePageAnnotation(text) != nil {
+        integrityTexts.append((file: file, text: text))
+      }
+    }
+    for source in convertedOutsideStrictMap.sorted() {
+      let owner = integrityTexts.first { integrity in
+        integrity.text.contains("`\(source)`") || integrity.text.contains("tessera-packages/tarwin/\(source)")
+      }
+      if owner == nil {
+        fail("conversion-states", "\(source) is marked converted outside the strict source-pair map but no conversion-integrity page names that source")
+      }
+    }
+  }
+
+  /// Check the catalogue's machine-readable integration contract: every
+  /// individually catalogued page names exactly the title and DocKit path of
+  /// the `@DocPage` annotation in the file it names. Decision-row pages are
+  /// intentionally represented by shard counts rather than row-by-row
+  /// navigation entries.
+  mutating func verifyCatalogueEntryDetails(
+    indexText: String,
+    inventory: CatalogueInventory
+  ) {
+    let entries = Self.parseCatalogueEntries(in: indexText)
+    var seenFiles = Set<String>()
+    var seenPagePaths = Set<String>()
+    for entry in entries {
+      if !seenFiles.insert(entry.filePath).inserted {
+        fail("catalogue-details", "duplicate catalogue file entry \(entry.filePath)")
+      }
+      if !seenPagePaths.insert(entry.pagePath).inserted {
+        fail("catalogue-details", "duplicate catalogue page path \(entry.pagePath)")
+      }
+
+      let representedIndividually = inventory.nonDecisionPages.contains(entry.filePath) ||
+        inventory.decisionRootPages.contains(entry.filePath)
+      guard representedIndividually else { continue }
+
+      guard let page = inventory.pageAnnotations[entry.filePath] else {
+        fail("catalogue-details", "could not parse the DocKit page annotation in \(entry.filePath)")
+        continue
+      }
+      if !entry.usesTypedLink {
+        fail(
+          "catalogue-details",
+          "catalogue row for \(entry.filePath) is plain text rather than typed DocLink navigation"
+        )
+      }
+      if entry.visiblePagePath != entry.pagePath {
+        fail(
+          "catalogue-details",
+          "catalogue destination \(Self.debug(entry.pagePath)) for \(entry.filePath) differs from its visible path \(Self.debug(entry.visiblePagePath))"
+        )
+      }
+      if page.title != entry.title {
+        fail(
+          "catalogue-details",
+          "catalogue title \(Self.debug(entry.title)) for \(entry.filePath) differs from the page title \(Self.debug(page.title))"
+        )
+      }
+      if page.path != entry.pagePath {
+        fail(
+          "catalogue-details",
+          "catalogue path \(Self.debug(entry.pagePath)) for \(entry.filePath) differs from the page path \(Self.debug(page.path))"
+        )
+      }
+    }
+  }
+
+  @discardableResult
+  mutating func verifyCatalogue(indexText: String, conversionIntegrityText: String, documentationRoot: String) -> CatalogueInventory {
+    let treeScan = Self.scanDocumentationTree(under: documentationRoot)
+    let inventory = Self.catalogueInventory(scan: treeScan)
     let entries = Self.catalogueEntries(in: indexText)
     let nonDecisionEntries = Set(entries.filter { !$0.hasPrefix("decisions/") })
     let decisionRootEntries = Set(entries.filter { entry in
       entry.hasPrefix("decisions/") && entry.split(separator: "/").count == 2
     })
+
+    if !inventory.malformedAnnotationPages.isEmpty {
+      fail("catalogue-annotations", "\(inventory.malformedAnnotationPages.count) DocKit page files have malformed @DocPage annotations: \(Self.summarize(inventory.malformedAnnotationPages))")
+    }
+
+    if treeScan.malformedRootAnnotation {
+      fail("catalogue-annotations", "TarwinDocumentationIndex.swift has a malformed or missing @DocPage annotation")
+    }
+
+    if !treeScan.unannotatedSwiftFiles.isEmpty {
+      fail("catalogue-swift-files", "\(treeScan.unannotatedSwiftFiles.count) swift files outside verification host tooling carry no @DocPage annotation and are neither catalogued pages nor exempt audit tools: \(Self.summarize(treeScan.unannotatedSwiftFiles))")
+    }
+
+    if !treeScan.invalidVerificationRoots.isEmpty {
+      fail("catalogue-verification-tooling", "\(treeScan.invalidVerificationRoots.count) verification directories have no Package.swift host-tool manifest and therefore cannot exempt sources from the documentation page inventory: \(Self.summarize(treeScan.invalidVerificationRoots))")
+    }
 
     let missingNonDecision = inventory.nonDecisionPages.subtracting(nonDecisionEntries)
     let extraNonDecision = nonDecisionEntries.subtracting(inventory.nonDecisionPages)
@@ -803,6 +1479,26 @@ public struct TarwinDocumentationIndexVerifier {
     }
     if !extraNonDecision.isEmpty {
       fail("catalogue-nondecision", "\(extraNonDecision.count) central-catalogue entries name absent pages: \(Self.summarize(extraNonDecision))")
+    }
+
+    let decisionRowEntries = entries.filter { entry in
+      entry.hasPrefix("decisions/") && entry.split(separator: "/").count == 3
+    }
+    if !decisionRowEntries.isEmpty {
+      fail("catalogue-decisions", "\(decisionRowEntries.count) additive decision-row pages are catalogued individually instead of through shard counts: \(Self.summarize(decisionRowEntries))")
+    }
+
+    let invalidDecisionEntries = entries.filter { entry in
+      guard entry.hasPrefix("decisions/") else { return false }
+      let depth = entry.split(separator: "/").count
+      return depth != 2 && depth != 3
+    }
+    if !invalidDecisionEntries.isEmpty {
+      fail("catalogue-decisions", "\(invalidDecisionEntries.count) decision catalogue entries are neither shard root pages nor additive row pages: \(Self.summarize(invalidDecisionEntries))")
+    }
+
+    if !inventory.unexpectedDecisionPages.isEmpty {
+      fail("catalogue-decisions", "\(inventory.unexpectedDecisionPages.count) decision pages are neither shard root pages nor additive row pages: \(Self.summarize(inventory.unexpectedDecisionPages))")
     }
 
     let missingDecisionRoot = inventory.decisionRootPages.subtracting(decisionRootEntries)
@@ -814,6 +1510,23 @@ public struct TarwinDocumentationIndexVerifier {
       fail("catalogue-decisions", "\(extraDecisionRoot.count) decision catalogue entries name absent root or gateway pages: \(Self.summarize(extraDecisionRoot))")
     }
 
+    var pagePathOwners: [String: [String]] = [:]
+    if let rootAnnotation = treeScan.rootAnnotation {
+      pagePathOwners[rootAnnotation.path, default: []].append("TarwinDocumentationIndex.swift")
+    }
+    for (file, annotation) in inventory.pageAnnotations {
+      pagePathOwners[annotation.path, default: []].append(file)
+    }
+    let duplicatePagePaths = pagePathOwners.filter { $0.value.count > 1 }
+    if !duplicatePagePaths.isEmpty {
+      let summary = duplicatePagePaths.keys.sorted().prefix(8).map { path in
+        "\(path): \(pagePathOwners[path]?.sorted().joined(separator: ", ") ?? "")"
+      }.joined(separator: "; ")
+      fail("catalogue-page-paths", "\(duplicatePagePaths.count) DocKit page paths have multiple page files: \(summary)")
+    }
+
+    verifyCatalogueEntryDetails(indexText: indexText, inventory: inventory)
+
     verifyDocumentedTotal(
       label: "catalogue-counts",
       text: indexText,
@@ -824,6 +1537,13 @@ public struct TarwinDocumentationIndexVerifier {
     let gatewayPageCount = inventory.decisionRootPages.filter { page in
       page.split(separator: "/").last?.hasPrefix("DecisionShard") == true
     }.count
+    verifyDocumentedTotal(
+      label: "catalogue-counts",
+      text: indexText,
+      expression: Self.decisionRootCountExpression,
+      actual: inventory.decisionRootPages.count - gatewayPageCount,
+      name: "decision-root"
+    )
     verifyDocumentedTotal(
       label: "catalogue-counts",
       text: indexText,
@@ -858,6 +1578,10 @@ public struct TarwinDocumentationIndexVerifier {
     let endIndex = indexText.range(of: conversionHeading)?.lowerBound ?? indexText.endIndex
     let catalogueText = String(indexText[..<endIndex])
     let documentedShards = Self.documentedDecisionShardCounts(in: catalogueText)
+    let documentedShardRecordCount = Self.decisionShardCountExpression.matches(in: catalogueText).count
+    if documentedShardRecordCount != documentedShards.count {
+      fail("catalogue-decision-shards", "duplicate decision row shard count entries in the central catalogue")
+    }
     if documentedShards != inventory.decisionRowCounts {
       let keys = Set(documentedShards.keys).union(inventory.decisionRowCounts.keys)
       let differences = keys.filter { documentedShards[$0] != inventory.decisionRowCounts[$0] }.sorted()
@@ -866,5 +1590,6 @@ public struct TarwinDocumentationIndexVerifier {
       }.joined(separator: ", ")
       fail("catalogue-decision-shards", "decision row shard counts differ: \(summary)")
     }
+    return inventory
   }
 }

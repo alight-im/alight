@@ -55,9 +55,7 @@ final class NinePProcessTransport: NinePByteTransport {
 final class NinePInteropTests: XCTestCase {
   let script = packageRoot.appendingPathComponent("tools/ninep_ref.py").path
 
-  private func python() -> String {
-    ProcessInfo.processInfo.environment["TRFS_XREF_PYTHON"] ?? "/usr/bin/python3"
-  }
+  private func python() throws -> String { try pythonForWireReference() }
 
   private func volume() throws -> NinePVolume {
     let transport = try NinePProcessTransport(python: python(), script: script)

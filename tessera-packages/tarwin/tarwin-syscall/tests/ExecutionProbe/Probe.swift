@@ -382,10 +382,11 @@ private func serviceRoundTrip(
     let ordinary: UInt64 = 1 << 43
     let rx = pc..<pc + 32
     let stack = ordinary + 65536..<ordinary + 81920
+    let shadow = ordinary + 114688..<ordinary + 131072
     let tcb = ordinary + 81920
     for i in 0..<2 {
       let memory = UnsafeMutableRawBufferPointer(
-        rebasing: roots[i * 11 * page..<(i * 11 + 8) * page])
+        rebasing: roots[i * 15 * page..<(i * 15 + 8) * page])
       let root = UInt64(UInt(bitPattern: memory.baseAddress))
       let leaf = root + UInt64(8 * page)
       guard var tables = ArmUserTranslation(backing: memory, physical: root),
@@ -393,16 +394,22 @@ private func serviceRoundTrip(
         tables.insert(
           virtual: stack.lowerBound, physical: leaf + 16384, write: true, execute: false),
         tables.insert(virtual: tcb, physical: leaf + 32768, write: true, execute: false),
+        tables.insertControlPage(virtual: shadow.lowerBound, physical: leaf + 49152),
+        let control = ArmChildControlStack(
+          tables: tables, shadow: shadow, physical: leaf + 49152,
+          stackBytes: stack.upperBound - stack.lowerBound),
         ArmInitialState(
           tables: tables, entry: pc + 16, imageRX: rx, bootstrapChannel: name,
-          stack: stack, tcb: tcb) != nil
+          stack: stack, tcb: tcb, controlStack: control.architectural) != nil
       else { return false }
       let frame = initialArmChildFrame(
         token, child: process, tree: tree, channel: pair,
-        tables: tables, entry: pc + 16, imageRX: rx, stack: stack, tcb: tcb)
+        tables: tables, entry: pc + 16, imageRX: rx, stack: stack, tcb: tcb,
+        controlStack: control)
       if i == 0 {
         guard let frame, frame.gpr[0] == name, frame.elr == pc + 16,
-          frame.sp == stack.upperBound, frame.tpidr == tcb
+          frame.sp == stack.upperBound, frame.tpidr == tcb,
+          frame.userGCSPointer == shadow.upperBound - 8
         else { return false }
         for reg in 1..<31 where frame.gpr[reg] != 0 { return false }
       } else if frame != nil {
@@ -439,7 +446,7 @@ private func serviceRoundTrip(
 private func jobQuota(_ arena: inout Arena, _ limit: UInt64) -> Bool {
   #if arch(arm64)
     let padding = (0 &- UInt(bitPattern: arena.remaining.baseAddress)) & 16383
-    let extent = Int(padding) + 22 * 16384
+    let extent = Int(padding) + 30 * 16384
     guard extent <= arena.remaining.count else { return false }
     let roots = UnsafeMutableRawBufferPointer(rebasing: arena.remaining[Int(padding)..<extent])
     arena.remaining = .init(rebasing: arena.remaining[extent...])

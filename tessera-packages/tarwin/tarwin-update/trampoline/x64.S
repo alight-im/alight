@@ -10,10 +10,17 @@
  * loaded images and the boot information block (writeX64IdentityRoot).  It
  * leaves the CPU in the kernel entry state of section 6.6: long mode, paging
  * on with that identity map, interrupts disabled, rdi = physical address of
- * the boot information block.  Control-flow enforcement, supervisor access
- * protections and write enforcement, process-context identifiers and global
- * translations belong to the old kernel and are turned off; the new kernel
- * enables its own.
+ * the boot information block.  Control-flow enforcement and its MSR
+ * control/pointer file, FRED event shadow-stack state, supervisor access
+ * protections and write enforcement, segment-control instructions,
+ * hardware-debug slots, the TSC-deadline countdown timer,
+ * supervisor pointer masking, process-context identifiers, global
+ * translations, system-call and segment-base control, and the descriptor
+ * tables belong to the old kernel and are turned off. Branch prediction is
+ * instead armed fail-closed with the machine's stationary barriers because
+ * user-trained predictor state cannot be zeroed; the replacement
+ * root is written without PCID, cache-control or user pointer-mask mode
+ * residue, and the new kernel enables its own composition.
  *
  * The boot implementation hands every x64 kernel a four-level pager even on
  * a machine whose kernel later selects LA57.  CR4.LA57 cannot change while
@@ -68,11 +75,27 @@ tarwin_soft_reboot_x64_gdt:             /* 0x28 */
     .quad 0x00cf9b000000ffff      /* 0x08: flat 32-bit code, accessed */
     .quad 0x00cf93000000ffff      /* 0x10: flat data, accessed */
     .quad 0x00af9b000000ffff      /* 0x18: flat 64-bit code, accessed */
+tarwin_soft_reboot_x64_idtr:            /* limit zero, base zero */
+    .word 0
+    .quad 0
+tarwin_soft_reboot_x64_null_gdtr:       /* limit zero, base zero */
+    .word 0
+    .quad 0
 
 .balign 16
 tarwin_soft_reboot_trampoline_long:
     cli
     cld
+    /* IDTR is execution-control residue even with RFLAGS.IF clear:
+     * synchronous exceptions and NMI still vector through it.  The table
+     * and handlers of the kernel being replaced are memory this handoff
+     * releases, so the copied page installs the architectural null table
+     * before any instruction whose fault could transfer control there.  A
+     * zero-length table at base zero is not meant to service an event; it
+     * makes an unexpected event stop the machine rather than resume the old
+     * kernel.  The pseudo-descriptor is in the copied page, so this read
+     * touches no memory outside the handoff. */
+    lidt (tarwin_soft_reboot_x64_idtr-tarwin_soft_reboot_trampoline)(%rip)
     /* RFLAGS.AC is the replaced kernel's supervisor aperture into user
      * memory.  SMAP is Tarwin-mandatory on a machine admitted for the old
      * kernel, so CLAC is defined here; close the aperture before SMAP itself
@@ -88,20 +111,147 @@ tarwin_soft_reboot_trampoline_long:
     shr $32, %rax
     jnz tarwin_soft_reboot_trampoline_halt
     mov %edx, %ebp
+    /* The system-call and segment-base register file is execution-control
+     * residue of the same kind as IDTR.  STAR, LSTAR and SFMASK choose
+     * syscall entry, and the FS,
+     * GS and swapgs bases can still name the replaced kernel's per-CPU memory
+     * after the jump.  Long mode makes these MSRs architectural; zero is the
+     * inert state until the entered kernel publishes its own composition.
+     * ebp already owns the replacement root, so WRMSR's use of edx is safe. */
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc0000081, %ecx           /* IA32_STAR */
+    wrmsr
+    mov $0xc0000082, %ecx           /* IA32_LSTAR */
+    wrmsr
+    mov $0xc0000084, %ecx           /* IA32_SFMASK */
+    wrmsr
+    mov $0xc0000100, %ecx           /* IA32_FS_BASE */
+    wrmsr
+    mov $0xc0000101, %ecx           /* IA32_GS_BASE */
+    wrmsr
+    mov $0xc0000102, %ecx           /* IA32_KERNEL_GS_BASE */
+    wrmsr
+    /* Branch-prediction control is the replaced kernel's security policy of
+     * a different polarity from the enables above.  Zero is not neutral here:
+     * branch history trained by user code of the old system survives the jump,
+     * while the entered kernel cannot publish its model-specific entry policy
+     * before its first instructions.  Establish the architecture's strongest
+     * enumerated stationary barrier instead.  IA32_SPEC_CTRL receives IBRS,
+     * RRSBA-dis-supervisor and BHI-dis-supervisor only where their independent
+     * CPUID controls exist; no other bit is written, because Tarwin's
+     * speculation composition owns those meanings.  Where IBPB or the AMD
+     * selective predictor barrier is enumerated, issue it once so the final
+     * indirect branch and the entered kernel do not consume indirect or return
+     * predictions trained before the handoff.  AMD Automatic IBRS is
+     * an EFER control rather than an IA32_SPEC_CTRL bit and is armed below only
+     * where CPUID.80000021H:EAX bit 8 enumerates it.  A machine whose model
+     * needs a barrier the architecture cannot express is outside Tarwin's
+     * section 1.4 processor admission; a control absent from the machine is
+     * neither written nor part of entered-side evidence.  ebp already owns the
+     * replacement root, rdi and rsi are not CPUID or WRMSR operands, and every
+     * capability register used here is cleared with the other integer state. */
+    xor %r8d, %r8d                  /* IA32_SPEC_CTRL mitigation bits */
+    xor %r9d, %r9d                  /* nonzero when IBPB is enumerated */
+    xor %r10d, %r10d                /* nonzero when selective branch barriers exist */
+    xor %r11d, %r11d                /* nonzero when Automatic IBRS exists */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lspeculation_extended
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r12d                 /* maximum leaf-7 subleaf */
+    test $0x4000000, %edx           /* EDX bit 26: IBRS and IBPB */
+    jz .Lspeculation_subleaf2
+    or $1, %r8d                     /* IBRS */
+    mov $1, %r9d                    /* IBPB */
+.Lspeculation_subleaf2:
+    cmp $2, %r12d
+    jb .Lspeculation_extended
+    mov $7, %eax
+    mov $2, %ecx
+    cpuid
+    test $4, %edx                   /* EDX bit 2: RRSBA_CTRL */
+    jz .Lspeculation_bhi
+    or $0x40, %r8d                  /* RRSBA_DIS_S */
+.Lspeculation_bhi:
+    test $0x10, %edx                /* EDX bit 4: BHI_CTRL */
+    jz .Lspeculation_extended
+    or $0x400, %r8d                 /* BHI_DIS_S */
+.Lspeculation_extended:
+    mov $0x80000000, %eax
+    cpuid
+    mov %eax, %r13d                 /* maximum extended leaf */
+    cmp $0x80000008, %eax
+    jb .Lspeculation_write
+    mov $0x80000008, %eax
+    cpuid
+    test $0x4000, %ebx              /* EBX bit 14: AMD IBRS */
+    jz .Lspeculation_amd_ibpb
+    or $1, %r8d
+.Lspeculation_amd_ibpb:
+    test $0x1000, %ebx              /* EBX bit 12: AMD IBPB */
+    jz .Lspeculation_automatic
+    mov $1, %r9d
+.Lspeculation_automatic:
+    cmp $0x80000021, %r13d
+    jb .Lspeculation_write
+    mov $0x80000021, %eax
+    cpuid
+    test $0x100, %eax               /* EAX bit 8: Automatic IBRS */
+    jz .Lspeculation_selective
+    mov $1, %r11d
+.Lspeculation_selective:
+    test $0x8000000, %eax           /* EAX bit 27: selective branch barrier */
+    jz .Lspeculation_write
+    mov $1, %r10d
+.Lspeculation_write:
+    test %r8d, %r8d
+    jz .Lspeculation_barrier
+    mov %r8d, %eax
+    xor %edx, %edx
+    mov $0x48, %ecx                 /* IA32_SPEC_CTRL */
+    wrmsr
+.Lspeculation_barrier:
+    test %r9d, %r9d
+    jz .Lspeculation_selective_write
+    mov $1, %eax                    /* IBPB */
+    xor %edx, %edx
+    mov $0x49, %ecx                 /* IA32_PRED_CMD */
+    wrmsr
+.Lspeculation_selective_write:
+    test %r10d, %r10d
+    jz .Lspeculation_done
+    mov $0x80, %eax                 /* SBPB: selective return/indirect barrier */
+    xor %edx, %edx
+    mov $0x49, %ecx                 /* IA32_PRED_CMD */
+    wrmsr
+.Lspeculation_done:
     /* EFER.SVME (bit 12) is the AMD hardware-virtualization enable of the
      * kernel being replaced.  Long mode requires EFER to exist, the bit is
      * low on every machine that implements it and is necessarily zero where
      * the feature does not, so preserving every other bit while clearing it
-     * is architecture-neutral.  The entered kernel re-enables SVM only when
-     * its own hypervisor composition admits the machine. */
+     * is architecture-neutral.  EFER.AIBRSE (bit 21) has the opposite
+     * polarity where AMD enumerates it: set is the fail-closed stationary
+     * branch-barrier state the entered kernel starts from.  The entered
+     * kernel re-enables SVM and chooses its model-specific speculation
+     * composition only when its own admissions prove the machine. */
     mov $0xc0000080, %ecx           /* IA32_EFER */
     rdmsr
     btr $12, %eax                   /* SVME */
+    btr $0, %eax                    /* SCE: the entered kernel installs syscall entry */
+    test %r11d, %r11d
+    jz .Lspeculation_efer_write
+    bts $21, %eax                   /* AIBRSE: close inherited user-trained predictors */
+.Lspeculation_efer_write:
     wrmsr
     mov %cr4, %rax
-    /* FRED (32), LASS (27), PKS (24), CET (23), PKE (22), SMAP (21),
-     * SMEP (20), PCIDE (17), SMXE (14), VMXE (13), UMIP (11) and PGE (7)
-     * off.  The protection and control-flow controls are what section
+    /* FRED (32), LAM_SUP (28), LASS (27), PKS (24), CET (23), PKE (22),
+     * SMAP (21), SMEP (20), PCIDE (17), FSGSBASE (16), SMXE (14), VMXE (13),
+     * UMIP (11) and PGE (7) off.  The protection, pointer-masking,
+     * segment-control and control-flow controls are what section
      * 6.7's protected-data composition has the entered kernel install and
      * prove itself; dropping PGE also flushes global translations,
      * which the root switch below would keep.  FRED is the replaced
@@ -122,6 +272,7 @@ tarwin_soft_reboot_trampoline_long:
      * architectural even where a machine lacks the feature, so clearing an
      * already clear unsupported bit is not a reserved-bit write. */
     btr $32, %rax                   /* FRED */
+    btr $28, %rax                   /* LAM_SUP */
     btr $27, %rax                   /* LASS */
     btr $24, %rax                   /* PKS */
     btr $23, %rax                   /* CET */
@@ -129,10 +280,12 @@ tarwin_soft_reboot_trampoline_long:
     btr $21, %rax                   /* SMAP */
     btr $20, %rax                   /* SMEP */
     btr $17, %rax                   /* PCIDE */
+    btr $16, %rax                   /* FSGSBASE */
     btr $14, %rax                   /* SMXE */
     btr $13, %rax                   /* VMXE */
     btr $11, %rax                   /* UMIP */
     btr $7, %rax                    /* PGE */
+    bts $2, %rax                    /* TSD: close user timestamp-counter access */
     mov %rax, %cr4
     /* CR0.WP is likewise the replaced kernel's enforcement of read-only
      * kernel memory.  Clear it only after CR4.CET has been cleared: CET
@@ -161,6 +314,106 @@ tarwin_soft_reboot_trampoline_long:
     mov %rax, %dr1
     mov %rax, %dr2
     mov %rax, %dr3
+
+    /* CET and FRED have control and shadow-stack pointer MSRs separate from
+     * the CR4 master enables cleared above.  They are inert while those
+     * enables are clear, but inert residue is still the replaced kernel's
+     * event-control and kernel-stack state; the entered kernel must publish
+     * its own rather than inherit it when it enables CET or FRED.  CPUID is
+     * safe here because the root has already been preserved in ebp and the
+     * architectural arguments in rdi and rsi are not clobbered.  The common
+     * CET control MSRs exist when either CET mechanism does; the shadow-stack
+     * pointer bank follows shadow stacks specifically, and the FRED event
+     * shadow-stack pointers follow FRED.  All are written zero because zero
+     * is the neutral disabled state and is the state an operating system
+     * programs before enabling its own composition. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 5f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ecx, %r8d                  /* control-leaf feature bits */
+    test $0x100080, %ecx            /* CET_IBT (20) or CET_SS (7) */
+    jz 6f
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x6a0, %ecx                /* IA32_U_CET */
+    wrmsr
+    mov $0x6a2, %ecx                /* IA32_S_CET */
+    wrmsr
+6:  test $0x80, %r8d                /* CET_SS */
+    jz 7f
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x6a4, %ecx                /* IA32_PL0_SSP / IA32_FRED_SSP0 */
+    wrmsr
+    mov $0x6a5, %ecx                /* IA32_PL1_SSP */
+    wrmsr
+    mov $0x6a6, %ecx                /* IA32_PL2_SSP */
+    wrmsr
+    mov $0x6a7, %ecx                /* IA32_PL3_SSP */
+    wrmsr
+    mov $0x6a8, %ecx                /* IA32_INTERRUPT_SSP_TABLE_ADDR */
+    wrmsr
+7:  mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test %eax, %eax                 /* no subleaf 1 */
+    jz 5f
+    mov $7, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x20000, %eax             /* CPUID.7.1:EAX bit 17: FRED */
+    jz 5f
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1cc, %ecx                /* IA32_FRED_RSP0 */
+    wrmsr
+    mov $0x1cd, %ecx                /* IA32_FRED_RSP1 */
+    wrmsr
+    mov $0x1ce, %ecx                /* IA32_FRED_RSP2 */
+    wrmsr
+    mov $0x1cf, %ecx                /* IA32_FRED_RSP3 */
+    wrmsr
+    mov $0x1d0, %ecx                /* IA32_FRED_STKLVLS */
+    wrmsr
+    mov $0x1d4, %ecx                /* IA32_FRED_CONFIG */
+    wrmsr
+    /* FRED's level-one-to-three shadow-stack pointers are meaningful only
+     * on a machine that also has shadow stacks; without CET_SS they cannot
+     * become active residue, and on such a machine they need not be
+     * architecturally implemented. */
+    test $0x80, %r8d                /* CET_SS */
+    jz 5f
+    mov $0x1d1, %ecx                /* IA32_FRED_SSP1 */
+    wrmsr
+    mov $0x1d2, %ecx                /* IA32_FRED_SSP2 */
+    wrmsr
+    mov $0x1d3, %ecx                /* IA32_FRED_SSP3 */
+    wrmsr
+5:
+    /* The TSC-deadline timer is countdown execution control of the kernel
+     * being replaced: a deadline it programmed survives the jump and fires
+     * through the local APIC's timer vector into the entered kernel's first
+     * unmasked interrupt window.  CPUID.1:ECX bit 24 names the mode; leaf 1
+     * is architectural on every x64 processor.  Writing zero is the
+     * architecture's disarmed state.  The APIC's own mode, vector and count
+     * state is device state of the step-3 quiesce rather than this register
+     * boundary, exactly as the wire the deadline would have arrived on is
+     * not the deadline.  rbx is still free here: its page-base role below
+     * begins only after this write. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x1000000, %ecx           /* TSC-Deadline */
+    jz 4f
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x6e0, %ecx                /* IA32_TSC_DEADLINE */
+    wrmsr
+4:
 
     /* The copied page itself must also be below 4 GiB.  Its base is rbx
      * through the transition, because ebx is one of the registers
@@ -215,6 +468,13 @@ tarwin_soft_reboot_trampoline64:
     mov %eax, %ss
 
 tarwin_soft_reboot_trampoline_launch:
+    /* Both pager paths arrive here in long mode.  The LA57 transition used
+     * the copied private GDT, while the direct path may still carry the old
+     * kernel's table; either way GDTR now becomes fail-closed null state.
+     * Hidden CS state remains valid for the final indirect branch, but any
+     * far control transfer before the entered kernel publishes its own table
+     * faults rather than consulting memory owned before the jump. */
+    lgdt (tarwin_soft_reboot_x64_null_gdtr-tarwin_soft_reboot_trampoline)(%rbx)
     /* Move the architectural arguments to their final registers and clear
      * every other integer register.  rax remains the branch register, the
      * one residue the final indirect jump architecturally cannot clear

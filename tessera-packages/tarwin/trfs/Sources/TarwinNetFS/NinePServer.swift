@@ -47,14 +47,29 @@ public final class NinePServer<V: WritableVolume> {
     case xattrWrite(name: [UInt8], size: UInt64, bytes: [UInt8])
   }
 
-  private struct Fid {
+  /// One component of the export-local path by which a fid reached its
+  /// object. 9P fids are object capabilities, while mutation operations in
+  /// both dialects act on directory entries. The server must therefore
+  /// remember the exact entry lineage instead of reconstructing authority
+  /// from a path string or whichever hard link happened to be seen first.
+  /// Keeping the whole chain also makes `..` a fid-relative namespace walk
+  /// without ever exposing a parent outside the attached export root.
+  private struct FidLink {
     var node: UInt64
     var parent: UInt64
     var name: [UInt8]
+  }
+
+  private struct Fid {
+    var links: [FidLink]
     var opened = false
     var writable = false
     var append = false
     var use = FidUse.object
+
+    var node: UInt64 { links.last?.node ?? 0 }
+    var parent: UInt64 { links.last?.parent ?? 0 }
+    var name: [UInt8] { links.last?.name ?? [] }
   }
 
   private struct DirectoryImage {
@@ -174,9 +189,20 @@ public final class NinePServer<V: WritableVolume> {
     return (.rError, (try? NinePWire.string(text)) ?? [0, 0])
   }
 
-  private static func validName(_ name: [UInt8]) -> Bool {
+  private static func syntacticName(_ name: [UInt8]) -> Bool {
     !name.isEmpty && name.count <= 255 && !name.contains(0) && !name.contains(47)
-      && name != [46] && name != [46, 46]
+  }
+
+  private static func validName(_ name: [UInt8]) -> Bool {
+    syntacticName(name) && name != [46] && name != [46, 46]
+  }
+
+  /// Walk components use the protocol's dot and dot-dot names. They remain
+  /// namespace bytes rather than creation names: `.` is the current
+  /// directory and `..` is its remembered parent, never a lookup key in the
+  /// backing volume.
+  private static func validWalkName(_ name: [UInt8]) -> Bool {
+    syntacticName(name)
   }
 
   private func string(_ bytes: [UInt8], at: Int) throws -> ([UInt8], Int) {
@@ -313,22 +339,41 @@ public final class NinePServer<V: WritableVolume> {
     mutate(node)
     mutate(parent.node)
     let writable = openedMode.map { $0 == NineP.oWrite || $0 == NineP.oReadWrite } ?? false
+    var links = parent.links
+    links.append(FidLink(node: node, parent: parent.node, name: name))
     fids[number] = Fid(
-      node: node, parent: parent.node, name: name, opened: openedMode != nil,
+      links: links, opened: openedMode != nil,
       writable: writable, append: append)
     return (qid(node, type: directory ? .directory : .file), 8192)
   }
 
   private func updateMoved(oldParent: UInt64, oldName: [UInt8], parent: UInt64, name: [UInt8]) {
-    for (number, var state) in fids where state.parent == oldParent && state.name == oldName {
-      state.parent = parent
-      state.name = name
-      fids[number] = state
+    for (number, var state) in fids {
+      var changed = false
+      for index in state.links.indices
+      where state.links[index].parent == oldParent && state.links[index].name == oldName {
+        state.links[index].parent = parent
+        state.links[index].name = name
+        changed = true
+      }
+      if changed { fids[number] = state }
     }
   }
 
-  private func removeExact(_ state: Fid) throws {
+  /// Resolve the exact entry a fid still names and prove that it is the
+  /// same object the fid reached. This is the stale-fid rule: unlinking or
+  /// replacing a name must never turn an old fid into authority over the
+  /// different object later created at that name, while an unlinked object
+  /// remains usable through the fid's object operations.
+  private func exactEntry(_ state: Fid) throws {
     guard state.parent != 0, !state.name.isEmpty else { throw FsFailure(.denied) }
+    guard let current = try? volume.lookup(parent: state.parent, name: state.name),
+      current == state.node
+    else { throw FsFailure(.notFound) }
+  }
+
+  private func removeExact(_ state: Fid) throws {
+    try exactEntry(state)
     try volume.remove(parent: state.parent, name: state.name)
     mutate(state.parent)
     mutate(state.node)
@@ -356,6 +401,9 @@ public final class NinePServer<V: WritableVolume> {
     case .tAttach:
       guard payload.count >= 8 else { throw FsFailure(.invalid) }
       let number = NinePWire.readU32(payload, 0)
+      // Both dialects carry fid, authentication fid, user and tree. Linux
+      // then ends with the numeric user; keeping those dialect shapes
+      // distinct is wire interoperability, not a representational preference.
       let (_, afterUser) = try string(payload, at: 8)
       let (tree, afterTree) = try string(payload, at: afterUser)
       let exact = dialect == .linux ? afterTree + 4 : afterTree
@@ -364,7 +412,13 @@ public final class NinePServer<V: WritableVolume> {
       else {
         throw FsFailure(.invalid)
       }
-      fids[number] = Fid(node: 1, parent: 0, name: [])
+      if NinePWire.readU32(payload, 4) != NineP.noFid {
+        // This server has no authentication protocol implementation. It must
+        // not silently ignore a client's request for one and then present the
+        // resulting fid as authenticated authority.
+        throw FsFailure(.unsupported)
+      }
+      fids[number] = Fid(links: [FidLink(node: 1, parent: 0, name: [])])
       return (.rAttach, NinePWire.qid(qid(1, type: .directory)))
 
     case .tWalk:
@@ -381,7 +435,7 @@ public final class NinePServer<V: WritableVolume> {
       for _ in 0..<count {
         let (name, next) = try string(payload, at: at)
         at = next
-        guard Self.validName(name) else { throw FsFailure(.invalid) }
+        guard Self.validWalkName(name) else { throw FsFailure(.invalid) }
         names.append(name)
       }
       guard at == payload.count else { throw FsFailure(.invalid) }
@@ -395,13 +449,26 @@ public final class NinePServer<V: WritableVolume> {
           walkFailure = .notDirectory
           break
         }
-        guard let child = try? volume.lookup(parent: state.node, name: name) else {
-          complete = false
-          walkFailure = .notFound
-          break
+        let child: UInt64
+        if name == [46] {
+          child = state.node
+        } else if name == [46, 46] {
+          // The export root is also the filesystem root for this protocol
+          // connection, so its dot-dot is itself. Inside the export, use the
+          // fid's exact ancestry rather than trusting a reversible path
+          // string or searching a parent pointer the volume does not expose.
+          if state.links.count > 1 { state.links.removeLast() }
+          child = state.node
+        } else {
+          guard let found = try? volume.lookup(parent: state.node, name: name) else {
+            complete = false
+            walkFailure = .notFound
+            break
+          }
+          child = found
+          state.links.append(FidLink(node: child, parent: state.node, name: name))
         }
         let childEntry = try self.entry(child)
-        state = Fid(node: child, parent: state.node, name: name)
         qids.append(qid(child, type: childEntry.type))
       }
       // The protocol distinguishes a first-component failure (an error)
@@ -462,7 +529,9 @@ public final class NinePServer<V: WritableVolume> {
       let number = NinePWire.readU32(payload, 0)
       let parent = try fid(number, opened: false)
       let (name, afterName) = try string(payload, at: 4)
-      guard payload.count == afterName + 8 else { throw FsFailure(.invalid) }
+      guard payload.count == afterName + 8, Self.validName(name) else {
+        throw FsFailure(.invalid)
+      }
       let node = try volume.create(parent: parent.node, name: name, directory: true)
       mutate(node)
       mutate(parent.node)
@@ -610,6 +679,7 @@ public final class NinePServer<V: WritableVolume> {
       guard end == payload.count, Self.validName(name), moving.parent != 0 else {
         throw FsFailure(.invalid)
       }
+      try exactEntry(moving)
       try volume.rename(
         parent: moving.parent, name: moving.name, to: destination.node, newName: name,
         mode: .replace)
@@ -665,6 +735,7 @@ public final class NinePServer<V: WritableVolume> {
       }
       if !wire.name.isEmpty {
         guard Self.validName(wire.name), state.parent != 0 else { throw FsFailure(.invalid) }
+        try exactEntry(state)
         try volume.rename(
           parent: state.parent, name: state.name, to: state.parent, newName: wire.name,
           mode: .noReplace)
@@ -732,14 +803,13 @@ public final class NinePServer<V: WritableVolume> {
       } else {
         size = UInt64(try volume.getXattr(state.node, name: name).count)
       }
-      fids[newNumber] = Fid(
-        node: state.node, parent: state.parent, name: state.name, use: .xattrRead(name: name))
+      fids[newNumber] = Fid(links: state.links, use: .xattrRead(name: name))
       return (.rXattrWalk, NinePWire.u64(size))
 
     case .tXattrCreate:
       guard payload.count >= 18, dialect == .linux else { throw FsFailure(.invalid) }
       let number = NinePWire.readU32(payload, 0)
-      var state = try fid(number, opened: false)
+      var state = try fid(number)
       let (name, afterName) = try string(payload, at: 4)
       guard payload.count == afterName + 12, !name.isEmpty,
         NinePWire.readU32(payload, afterName + 8) == 0

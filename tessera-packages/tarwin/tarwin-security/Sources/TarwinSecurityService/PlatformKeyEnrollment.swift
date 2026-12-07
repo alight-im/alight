@@ -64,20 +64,30 @@ private func readLe32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32
 }
 
 private func intervalsDisjoint(_ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer) -> Bool {
-  guard first.count >= 0, second.count >= 0 else { return false }
-  if first.count == 0 || second.count == 0 { return true }
-  guard let a = first.baseAddress, let b = second.baseAddress else { return false }
-  let a0 = UInt64(UInt(bitPattern: a))
-  let b0 = UInt64(UInt(bitPattern: b))
-  guard a0 <= UInt64.max - UInt64(first.count), b0 <= UInt64.max - UInt64(second.count)
-  else { return false }
-  return a0 + UInt64(first.count) <= b0 || b0 + UInt64(second.count) <= a0
+  memoryRegionsDisjoint(
+    first.baseAddress, first.count, second.baseAddress, second.count)
 }
 
 private func intervalsDisjoint(
   _ first: UnsafeRawBufferPointer, into second: UnsafeMutableRawBufferPointer
 ) -> Bool {
   intervalsDisjoint(first, UnsafeRawBufferPointer(second))
+}
+
+/// Whether the bytes backing ML-DSA verification scratch are disjoint from
+/// one byte interval. Verification writes and erases scratch while it reads
+/// the record or enrollment inputs, so overlapping scratch would mutate the
+/// evidence being proved or the canonical output being formed.
+private func enrollmentWorkDisjoint(
+  _ work: UnsafeMutableBufferPointer<Int32>, from bytes: UnsafeRawBufferPointer
+) -> Bool {
+  memoryMutableBufferDisjoint(work, from: bytes)
+}
+
+private func enrollmentWorkDisjoint(
+  _ work: UnsafeMutableBufferPointer<Int32>, into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  enrollmentWorkDisjoint(work, from: UnsafeRawBufferPointer(output))
 }
 
 /// The byte count of the canonical record for a root certificate of
@@ -178,8 +188,10 @@ public func platformKeyEnrollmentAdmissible(installationKind: InstallationKind) 
 /// Write one canonical enrollment record. Every input is validated before
 /// the first output byte: the installation must be standard, the DER count
 /// inside bounds, both public keys and both signatures exactly sized, the
-/// hybrid proof must verify over the canonical transcript, and every input
-/// interval must be disjoint from the output. False writes nothing.
+/// hybrid proof must verify over the canonical transcript, every input
+/// interval must be disjoint from the output, and mutable ML-DSA verification
+/// scratch must be disjoint from every input and the output. False writes
+/// nothing and never mutates the evidence through overlapping scratch.
 public func enrollUserPlatformKey(
   installationKind: InstallationKind, rootDER: UnsafeRawBufferPointer,
   ed25519PublicKey: UnsafeRawBufferPointer, mldsaPublicKey: UnsafeRawBufferPointer,
@@ -197,6 +209,13 @@ public func enrollUserPlatformKey(
     intervalsDisjoint(mldsaPublicKey, into: output),
     intervalsDisjoint(ed25519Signature, into: output),
     intervalsDisjoint(mldsaSignature, into: output),
+    work.count >= mldsa65VerificationWorkCount,
+    enrollmentWorkDisjoint(work, from: rootDER),
+    enrollmentWorkDisjoint(work, from: ed25519PublicKey),
+    enrollmentWorkDisjoint(work, from: mldsaPublicKey),
+    enrollmentWorkDisjoint(work, from: ed25519Signature),
+    enrollmentWorkDisjoint(work, from: mldsaSignature),
+    enrollmentWorkDisjoint(work, into: output),
     enrollmentProofValid(
       derBytes: rootDER, ed25519PublicKey: ed25519PublicKey, mldsaPublicKey: mldsaPublicKey,
       ed25519Signature: ed25519Signature, mldsaSignature: mldsaSignature, work: work)
@@ -259,13 +278,17 @@ public func enrolledPlatformKeyFacts(
 /// Validate one enrollment record completely: canonical shape first, then
 /// both proof halves over the transcript rebuilt from the record itself.
 /// Nil — never a partial or unproven enrollment — for malformed bytes, a
-/// broken proof in either half, or a record the platform's bounds refuse.
-/// This is the only read path: at-rest bytes are input, never evidence,
-/// until the whole record proves itself.
+/// broken proof in either half, a record the platform's bounds refuse, or
+/// verification scratch that overlaps the record. This is the only read path:
+/// at-rest bytes are input, never evidence or writable scratch, until the
+/// whole record proves itself.
 public func validEnrolledPlatformKey(
   _ record: UnsafeRawBufferPointer, work: UnsafeMutableBufferPointer<Int32>
 ) -> EnrolledPlatformKeyFacts? {
-  guard let facts = enrolledPlatformKeyFacts(record) else { return nil }
+  guard work.count >= mldsa65VerificationWorkCount,
+    enrollmentWorkDisjoint(work, from: record),
+    let facts = enrolledPlatformKeyFacts(record)
+  else { return nil }
   let proven = enrollmentProofValid(
     derBytes: UnsafeRawBufferPointer(rebasing: record[facts.derRange]),
     ed25519PublicKey: UnsafeRawBufferPointer(rebasing: record[facts.ed25519KeyRange]),

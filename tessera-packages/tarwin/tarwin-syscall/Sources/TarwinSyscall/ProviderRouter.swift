@@ -23,11 +23,28 @@ public struct CallProviderRouter<First: CallProvider, Second: CallProvider>: Cal
     self.second = second
   }
 
+  /// Recursive ownership evidence for composition validation. A duplicate in
+  /// either subtree remains duplicated even when the other subtree does not
+  /// implement the call: it is still a defect the router hides from dispatch.
+  /// Two unique owners become duplicated only at the point their subtrees meet.
+  public func ownership(of number: UInt64) -> CallProviderOwnership {
+    let firstOwnership = first.ownership(of: number)
+    let secondOwnership = second.ownership(of: number)
+    if firstOwnership == .duplicated || secondOwnership == .duplicated {
+      return .duplicated
+    }
+    if firstOwnership == .unique {
+      return secondOwnership == .unique ? .duplicated : .unique
+    }
+    return secondOwnership == .unique ? .unique : .absent
+  }
+
   private func owner(of number: UInt64) -> UInt8 {
-    let inFirst = first.argumentCount(for: number) != nil
-    let inSecond = second.argumentCount(for: number) != nil
-    if inFirst == inSecond { return 0 }
-    return inFirst ? 1 : 2
+    let firstOwnership = first.ownership(of: number)
+    let secondOwnership = second.ownership(of: number)
+    if firstOwnership == .unique, secondOwnership == .absent { return 1 }
+    if firstOwnership == .absent, secondOwnership == .unique { return 2 }
+    return 0
   }
 
   /// Return the owning provider's argument count for `number`.

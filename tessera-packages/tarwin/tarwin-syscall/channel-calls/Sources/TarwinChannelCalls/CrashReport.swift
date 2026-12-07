@@ -27,10 +27,10 @@ public func writeCrashReport(
   notify: (UnsafePointer<ObjectHeader>) -> Void
 ) -> Bool {
   guard let count = unsafe encodeCrashReport(message, into: scratch),
-    let base = scratch.baseAddress
+    let base = unsafe scratch.baseAddress
   else { return false }
   let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
-  return writeKernelChannelEvent(
+  return unsafe writeKernelChannelEvent(
     bytes, to: reporter, pair: &pair, table: &table, notify: notify)
 }
 
@@ -48,11 +48,39 @@ extension ExceptionMachine where Self: ExceptionChannelMachine {
     _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
     guard let count = unsafe encodeCrashReport(message, into: exceptionScratch),
-      let base = exceptionScratch.baseAddress
+      let base = unsafe exceptionScratch.baseAddress
     else { return false }
     let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
     return unsafe withExceptionChannel(reporter) { pair, table, notify in
-      writeKernelChannelEvent(bytes, to: reporter, pair: &pair, table: &table, notify: notify)
+      unsafe writeKernelChannelEvent(bytes, to: reporter, pair: &pair, table: &table, notify: notify)
+    } ?? false
+  }
+}
+
+extension MemoryErrorMachine where Self: ExceptionChannelMachine {
+  /// Production default implementation of
+  /// `MemoryErrorMachine.sendMemoryErrorReport`. It resolves the reporter
+  /// object through the same channel owner as an exception-caused report and
+  /// writes the canonical `TarwinCrash/report` event with cause MemoryError.
+  /// A lookup failure, encoding failure or transport refusal is exactly the
+  /// protocol's false answer; system crash recording and process termination
+  /// continue either way. The write is bounded and uses only the channel
+  /// owner's inner locks and kernel-private table, so it is valid while the
+  /// victim's process lock is held to exclude settlement.
+  // Invariant: `exceptionScratch` is exclusive to this reporting thread for
+  // the call as the protocol requires, and the channel owner holds its pair
+  // lock for the whole `writeKernelChannelEvent` call.
+  @_semantics("tarwin.context.any")
+  public func sendMemoryErrorReport(
+    _ evidence: borrowing MemoryErrorCrashEvidence,
+    to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    guard let count = unsafe encodeMemoryErrorCrashReport(evidence, into: exceptionScratch),
+      let base = unsafe exceptionScratch.baseAddress
+    else { return false }
+    let bytes = unsafe UnsafeRawBufferPointer(start: base, count: count)
+    return unsafe withExceptionChannel(reporter) { pair, table, notify in
+      unsafe writeKernelChannelEvent(bytes, to: reporter, pair: &pair, table: &table, notify: notify)
     } ?? false
   }
 }

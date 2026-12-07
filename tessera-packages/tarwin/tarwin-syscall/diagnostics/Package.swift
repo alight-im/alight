@@ -25,6 +25,7 @@ let package = Package(
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
+        .product(name: "TarwinTrace", package: "TarwinTrace"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinDiagnosticsKernelTests",

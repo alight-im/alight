@@ -67,16 +67,17 @@ final class SecurityServiceKeysTests: XCTestCase {
     }
     XCTAssertTrue(unlocked)
     XCTAssertTrue(fixture.keyring.usable(key))
+    XCTAssertTrue(fixture.keyring.lock(key), "one-shot use starts from locked custody")
 
     var tag = [UInt8](repeating: 0, count: 32)
     let result: Bool? = record.withUnsafeBytes { record in
       credential.withUnsafeBytes { credential in
         withUnlockedUserKey(
           key, record: record, credential: credential, keyring: &fixture.keyring
-        ) { reference in
+        ) { operationKeyring, reference in
           [UInt8](repeating: 3, count: 12).withUnsafeBytes { message in
             tag.withUnsafeMutableBytes {
-              fixture.keyring.authenticate(message, with: reference, into: $0)
+              operationKeyring.authenticate(message, with: reference, into: $0)
             }
           }
         }
@@ -214,5 +215,38 @@ final class SecurityServiceKeysTests: XCTestCase {
     XCTAssertFalse(done)
     XCTAssertEqual(sealed, [UInt8](repeating: 0x99, count: sealed.count))
     XCTAssertEqual(random.calls, 0, "capability refusal happens before entropy consumption")
+  }
+
+  func testFreshNonceSealingRejectsKeyringBackingOverlapBeforeEntropy() {
+    let fixture = SecurityServiceKeyFixture()
+    let key = fixture.install([UInt8](0..<32), .sealing)!
+    let capability = KernelKeyObjectCapability(reference: key, rights: KernelKeyRights.seal)
+    let plaintext: [UInt8] = [1]
+    let context: [UInt8] = [2]
+    let total = sealedStorageByteCount(payloadBytes: plaintext.count, contextBytes: context.count)!
+    var sealed = [UInt8](repeating: 0x99, count: total)
+    let random = SequenceRandom()
+    let backing = UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(fixture.storage.baseAddress!), count: 1)
+
+    let overlappingPlaintext = context.withUnsafeBytes { context in
+      sealed.withUnsafeMutableBytes {
+        sealStorageWithFreshNonce(
+          keyring: fixture.keyring, key: capability, context: context,
+          plaintext: backing, random: random.fill, into: $0)
+      }
+    }
+    let overlappingContext = plaintext.withUnsafeBytes { plaintext in
+      sealed.withUnsafeMutableBytes {
+        sealStorageWithFreshNonce(
+          keyring: fixture.keyring, key: capability, context: backing,
+          plaintext: plaintext, random: random.fill, into: $0)
+      }
+    }
+
+    XCTAssertFalse(overlappingPlaintext)
+    XCTAssertFalse(overlappingContext)
+    XCTAssertEqual(sealed, [UInt8](repeating: 0x99, count: sealed.count))
+    XCTAssertEqual(random.calls, 0, "backing overlap is shape failure before entropy")
   }
 }

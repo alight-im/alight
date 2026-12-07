@@ -7,9 +7,10 @@
 // secret-dependent branch: the substitution is computed arithmetically
 // (inversion in GF(2^8) followed by the affine map) for every byte. Key
 // wrapping is a rare operation (unlocking a user's key, creating a key), so
-// it pays for constant time with throughput. Bulk storage encryption does not
-// use this cipher; it uses the storage transform's own, keyed through
-// `KernelKeyring.withStoragePair`.
+// it pays for constant time with throughput. The same arithmetic cipher backs
+// the canonical one-shot AES-256-XTS reference operation below; production
+// storage throughput comes from pinned CPU cipher schedules keyed through
+// `KernelKeyring.withStoragePair`, never from exporting key bytes.
 
 @inline(__always)
 private func aesMultiply(_ left: UInt8, _ right: UInt8) -> UInt8 {
@@ -336,5 +337,86 @@ func aes256CounterCrypt(
   }
   cipher.erase()
   withUnsafeMutableBytes(of: &counter) { eraseSecretBytes($0) }
+  return true
+}
+
+/// Largest byte count of one kernel XTS data unit. TRFS normally uses one
+/// 4,096-byte sector; the larger fixed bound lets a trusted storage
+/// composition process a small batch without turning a caller-controlled
+/// length into unbounded kernel work.
+public let aes256XTSMaximumByteCount = 16 * 1024 * 1024
+
+/// Advance one XTS tweak by the generator of GF(2^128), using the
+/// little-endian data-unit-sequence representation TRFS.md fixes.
+@inline(__always)
+private func aesXTSMultiplyTweak(_ tweak: inout InlineArray<16, UInt8>) {
+  var carry: UInt8 = 0
+  for index in 0..<16 {
+    let nextCarry = tweak[index] >> 7
+    tweak[index] = (tweak[index] << 1) | carry
+    carry = nextCarry
+  }
+  tweak[0] ^= 0x87 & (0 &- carry)
+}
+
+/// AES-256-XTS over one whole-block data unit (IEEE Std 1619-2019 and
+/// TRFS.md's sector transform). `tweakKey` and `dataKey` are the two
+/// independent 32-byte halves of one storage pair, in that order; equal
+/// halves are refused rather than used as a weakened XTS key. `tweak` is
+/// the exact 16-byte data-unit sequence number already encoded by the
+/// caller (little-endian for TRFS sectors). Input and output are the same
+/// positive whole-block byte count, at most `aes256XTSMaximumByteCount`,
+/// and disjoint; ciphertext stealing and empty units are outside this
+/// contract because Tarwin storage data units are whole AES blocks.
+///
+/// The primitive's validation is complete before the first output byte, so
+/// a shape refusal writes nothing. Once admitted, transformation of the
+/// requested fixed length cannot fail. Expanded schedules and tweak state
+/// are erased before return. Encryption and decryption use the same entry
+/// point because XTS decrypting otherwise identical storage is not a
+/// distinct authority.
+func aes256XTSCrypt(
+  tweakKey: UnsafeRawBufferPointer, dataKey: UnsafeRawBufferPointer,
+  tweak: UnsafeRawBufferPointer, input: UnsafeRawBufferPointer,
+  into output: UnsafeMutableRawBufferPointer, decrypt: Bool
+) -> Bool {
+  guard tweakKey.count == 32, dataKey.count == 32, tweak.count == 16,
+    input.count != 0, input.count % 16 == 0,
+    input.count <= aes256XTSMaximumByteCount,
+    output.count == input.count,
+    outputDisjoint(from: tweakKey, into: output),
+    outputDisjoint(from: dataKey, into: output),
+    outputDisjoint(from: tweak, into: output),
+    outputDisjoint(from: input, into: output)
+  else { return false }
+  var distinct: UInt8 = 0
+  for index in 0..<32 { distinct |= tweakKey[index] ^ dataKey[index] }
+  guard distinct != 0,
+    var tweakCipher = AES256(key: tweakKey),
+    var dataCipher = AES256(key: dataKey)
+  else { return false }
+
+  var tweakBlock = InlineArray<16, UInt8>(repeating: 0)
+  var block = InlineArray<16, UInt8>(repeating: 0)
+  for index in 0..<16 { tweakBlock[index] = tweak[index] }
+  tweakCipher.encrypt(&tweakBlock)
+
+  var position = 0
+  while position < input.count {
+    for index in 0..<16 {
+      block[index] = input[position + index] ^ tweakBlock[index]
+    }
+    if decrypt { dataCipher.decrypt(&block) } else { dataCipher.encrypt(&block) }
+    for index in 0..<16 {
+      output[position + index] = block[index] ^ tweakBlock[index]
+    }
+    aesXTSMultiplyTweak(&tweakBlock)
+    position += 16
+  }
+
+  tweakCipher.erase()
+  dataCipher.erase()
+  withUnsafeMutableBytes(of: &tweakBlock) { eraseSecretBytes($0) }
+  withUnsafeMutableBytes(of: &block) { eraseSecretBytes($0) }
   return true
 }

@@ -52,6 +52,43 @@ final class KeyObjectRightsTests: XCTestCase {
     XCTAssertEqual(capabilityTag, rawTag)
   }
 
+  func testAuthenticationVerificationUsesTheSameCapabilityRight() {
+    let fixture = KeyObjectRightsFixture()
+    let key = fixture.install(authBytes, .authentication)!
+    let capability = fixture.capability(key, typeRights: KernelKeyRights.authenticate)
+    let message = [UInt8](repeating: 7, count: 129)
+    var tag = [UInt8](repeating: 0, count: 32)
+    var verdict = [UInt8(0)]
+    let tagged = message.withUnsafeBytes { message in
+      tag.withUnsafeMutableBytes { fixture.keyring.authenticate(message, with: key, into: $0) }
+    }
+    let verified = message.withUnsafeBytes { message in
+      tag.withUnsafeBytes { tag in
+        verdict.withUnsafeMutableBytes {
+          fixture.keyring.verifyAuthentication(message, tag: tag, with: capability, into: $0)
+        }
+      }
+    }
+    XCTAssertTrue(tagged && verified && verdict == [1])
+  }
+
+  func testAuthenticationVerificationRequiresAuthenticationRightBeforeWriting() {
+    let fixture = KeyObjectRightsFixture()
+    let key = fixture.install(authBytes, .authentication)!
+    let missing = fixture.capability(key, typeRights: KernelKeyRights.exportWrapped)
+    let message: [UInt8] = [1, 2, 3]
+    let tag = [UInt8](repeating: 0, count: 32)
+    var verdict = [UInt8(0xff)]
+    let verified = message.withUnsafeBytes { message in
+      tag.withUnsafeBytes { tag in
+        verdict.withUnsafeMutableBytes {
+          fixture.keyring.verifyAuthentication(message, tag: tag, with: missing, into: $0)
+        }
+      }
+    }
+    XCTAssertTrue(!verified && verdict == [0xff])
+  }
+
   func testMissingMalformedAndClassInvalidRightsRefuseBeforeWriting() {
     let fixture = KeyObjectRightsFixture()
     let key = fixture.install(authBytes, .authentication)!

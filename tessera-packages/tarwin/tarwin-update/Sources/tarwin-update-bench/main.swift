@@ -111,6 +111,32 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// aarch64 hardware-debug neutrality is a fixed-width 68-word sample at the
+// architectural maximum: MDSCR, MDCR, the two lock samples and sixteen
+// breakpoint and sixteen watchpoint control/value pairs. The
+// implementation-count guard keeps unimplemented registers out of the scan
+// while the proof itself remains allocation-free.
+for samples in [1_024, 16_384] {
+  let zeroes = InlineArray<16, UInt64>(repeating: 0)
+  measure(
+    "aarch64 trampoline debug residue, \(samples) samples",
+    units: samples * 68, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64DebugControlNeutral(
+        mdscrEL1: 0, mdcrEL2: 0, osdlrEL1: 0, oslsrEL1: 0,
+        breakpointCount: 16, watchpointCount: 16,
+        breakpointControls: zeroes, breakpointValues: zeroes,
+        watchpointControls: zeroes, watchpointValues: zeroes)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // x64 hardware-debug neutrality is a fixed five-register sample. It is
 // validated independently of the larger control-register proof because the
 // entered kernel must establish it before trusting even its first execution
@@ -132,6 +158,165 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// x64 CET/FRED control-file neutrality is a fixed sixteen-word sample. It is
+// independent of the CR4 master-enable proof so a service can scale entry
+// samples without allocating one object per observed MSR.
+for samples in [1_024, 16_384] {
+  let words = InlineArray<16, UInt64>(repeating: 0)
+  measure(
+    "x64 trampoline CET/FRED residue, \(samples) samples",
+    units: samples * 16, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64ControlFlowMSRNeutral(words) { total &+= 1 }
+    }
+    return total
+  }
+}
+
+// aarch64 countdown-timer neutrality is a fixed four-register sample: the
+// hypervisor and architectural physical/virtual timer controls the entered
+// kernel checks before trusting its first unmasked interrupt window.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline timer residue, \(samples) samples",
+    units: samples * 4, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64TimerControlNeutral(
+        cnthp: 0, cnthv: 0, cntp: 0, cntv: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// x64 TSC-deadline neutrality is the one machine-visible control word of
+// the replaced kernel's countdown timer.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline timer residue, \(samples) samples",
+    units: samples, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64TscDeadlineNeutral(deadline: 0) { total &+= 1 }
+    }
+    return total
+  }
+}
+
+// Trap-vector and interrupt-enable neutrality is a fixed five-control-word
+// sample across the three reference ISAs: one aarch64 vector base, x64's
+// IDTR base and limit, and rv64's trap vector and supervisor interrupt
+// enable file. The predicates run in the same failure-edge class because a
+// sample is useful only before the entered kernel installs its own trap
+// composition.
+for samples in [1_024, 16_384] {
+  measure(
+    "trampoline trap-control residue, \(samples) samples",
+    units: samples * 5, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0),
+        SoftRebootTrampolineEntryControl.x64InterruptVectorNeutral(idtBase: 0, idtLimit: 0),
+        SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(stvec: 0, sie: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// x64 entry ownership beyond IDTR is another fixed-width sample: GDTR's
+// two words, three segment bases and three syscall-entry control words. The
+// cost is in the same first-instruction evidence class as trap control.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline entry-control residue, \(samples) samples",
+    units: samples * 8, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64DescriptorTableNeutral(gdtBase: 0, gdtLimit: 0),
+        SoftRebootTrampolineEntryControl.x64SegmentBaseNeutral(fsBase: 0, gsBase: 0, kernelGSBase: 0),
+        SoftRebootTrampolineEntryControl.x64SystemCallControlNeutral(star: 0, lstar: 0, sfmask: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// aarch64 speculative-store-bypass neutrality is a fixed two-word proof of
+// the opposite polarity: both current SSBS and the exception-entry default
+// must be present no matter how much user execution preceded the jump.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline speculation residue, \(samples) samples",
+    units: samples * 2, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64SpeculationControlNeutral(
+        sctlrEL2: 1 << 44, ssbs: 1)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// x64 branch-prediction neutrality is another fixed first-instruction proof:
+// the persistent control sample, CPUID capability word and EFER. Its cost is
+// independent of how much user execution trained predictors before the jump.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline speculation residue, \(samples) samples",
+    units: samples, unit: "entry sample"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64SpeculationControlNeutral(
+        specCtrl: 1 | 0x40 | 0x400, capabilities: 1 | 2 | 4 | 8 | 32, efer: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// rv64 predictor-overwrite evidence is a fixed relational proof over the
+// retired-instruction delta and copied instruction count. Its cost does not
+// grow with the overwrite depth: the depth is part of the architectural
+// relation being checked, not a loop this predicate executes again.
+for samples in [1_024, 16_384] {
+  measure(
+    "rv64 trampoline prediction overwrite evidence, \(samples) samples",
+    units: samples * 2, unit: "counter word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.rv64PredictionOverwriteObserved(
+        retiredInstructions: 4096 + 281, copiedInstructions: 4096,
+        branchHistoryIterations: 64, returnStackDepth: 32)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // rv64 hypervisor-entry neutrality is likewise a fixed ten-register sample:
 // hstatus plus hgatp and the eight control registers the entered kernel can
 // observe before installing its hypervisor composition.
@@ -145,6 +330,29 @@ for samples in [1_024, 16_384] {
       if SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: 2 << 32, hgatp: 0, hedeleg: 0, hideleg: 0, hvip: 0, hie: 0,
         hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// Counter-access neutrality is another fixed first-instruction sample: the
+// live aarch64 host control and dormant non-host control, x64's inverted TSD
+// bit inside the wider CR4 proof and one rv64 supervisor counter-enable word.
+// The batch sizes show the proof cost stays proportional to entries validated,
+// never to machine counter count.
+for samples in [1_024, 16_384] {
+  measure(
+    "trampoline counter-access residue, \(samples) samples",
+    units: samples * 4, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64CounterAccessNeutral(cnthctlEL2: 0, cntkctlEL1: 0),
+        SoftRebootTrampolineEntryControl.x64Neutral(cr0: 0, cr3: 0x1000, cr4: 1 << 2, efer: 0, rflags: 0),
+        SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0)
       {
         total &+= 1
       }

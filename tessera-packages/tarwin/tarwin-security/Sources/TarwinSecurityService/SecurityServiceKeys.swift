@@ -12,7 +12,7 @@ import TarwinSecurity
 /// kept even for bytes later published in a blob header because callers must
 /// be able to treat the local copy as consumed rather than shared state.
 @inline(never)
-private func eraseSecurityOperationBytes(_ bytes: UnsafeMutableRawBufferPointer) {
+func eraseSecurityOperationBytes(_ bytes: UnsafeMutableRawBufferPointer) {
   for index in 0..<bytes.count { bytes[index] = 0 }
 }
 
@@ -82,11 +82,11 @@ public func enrollGeneratedUserKey(
     let wrappedRange = userKeyEnrollmentHeaderBytes..<recordBytes
     var stretched = InlineArray<32, UInt8>(repeating: 0)
     let wrappingReference: UInt64? = withUnsafeMutableBytes(of: &stretched) { stretchedBytes in
-      guard withUnsafeBytes(of: &saltStorage) { salt in
+      let stretchedCredential = withUnsafeBytes(of: &saltStorage) { salt in
         userCredentialStretch(
           credential: credential, salt: salt, iterations: iterations, into: stretchedBytes)
       }
-      else { return nil }
+      guard stretchedCredential else { return nil }
       return keyring.install(material: stretchedBytes, as: .wrapping)
     }
     withUnsafeMutableBytes(of: &stretched) { eraseSecurityOperationBytes($0) }
@@ -178,9 +178,13 @@ public func unlockEnrolledUserKey(
 /// Unlock an enrolled user key, run one trusted operation with its reference
 /// and return that same key to locked custody before answering.
 ///
-/// The operation receives only the keyring reference and must be security
-/// service or kernel code that performs cryptographic use; lifecycle
-/// operations remain outside the closure. Whether the operation succeeds or
+/// The operation receives a borrowing view of the keyring plus the unlocked
+/// reference and must be security service or kernel code that performs
+/// cryptographic use. Passing the keyring through the closure both prevents
+/// Swift overlapping-access violation with the outer custody mutation and
+/// keeps lifecycle mutation outside the closure: a borrowing keyring can use
+/// the unlocked key but cannot destroy, lock or install custody while the
+/// scoped operation is running. Whether the operation succeeds or
 /// fails, the service first attempts `KernelKeyring.lock`, which erases the
 /// clear bytes and leaves the wrapped form. If that custody transition does
 /// not complete, the key is destroyed and nil is returned even when the
@@ -197,11 +201,11 @@ public func withUnlockedUserKey<Result>(
   record: UnsafeRawBufferPointer,
   credential: UnsafeRawBufferPointer,
   keyring: inout KernelKeyring,
-  operation: (UInt64) -> Result?
+  operation: (borrowing KernelKeyring, UInt64) -> Result?
 ) -> Result? {
   guard unlockEnrolledUserKey(key, record: record, credential: credential, keyring: &keyring)
   else { return nil }
-  let result = operation(key)
+  let result = operation(keyring, key)
   if keyring.lock(key) { return result }
   _ = keyring.destroy(key)
   return nil
@@ -235,6 +239,8 @@ public func sealStorageWithFreshNonce(
     output.count == total,
     outputDisjoint(from: plaintext, into: output),
     outputDisjoint(from: context, into: output),
+    keyring.storageIsDisjoint(from: plaintext),
+    keyring.storageIsDisjoint(from: context),
     keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
     kernelKeyUseAdmission(keyring: keyring, capability: key, use: .seal) == .admitted
   else { return false }

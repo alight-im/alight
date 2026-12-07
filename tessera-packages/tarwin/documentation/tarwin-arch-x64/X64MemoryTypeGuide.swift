@@ -56,7 +56,7 @@ enum X64MemoryTypeGuide {
         DocText("Evidence ladder").docHeading(1).tocID("evidence-ladder")
 
         DocText(#"""
-        Host tests prove the index-to-memory-type behavior, the reset-table write-combining gap, exact write/readback ordering, idempotence, refusal before machine access, mismatch reporting and fixed-cost scale behavior. The privileged assembly conformance gate proves that the freestanding boot and application-processor paths contain the architectural MSR publication. QEMU execution evidence is still required before claiming target behavior of the instructions on a particular machine, and physical acceptance remains a separate release gate.
+        Host tests prove the index-to-memory-type behavior, the reset-table write-combining gap, exact write/readback ordering, idempotence, refusal before machine access, mismatch reporting and fixed-cost scale behavior. The privileged assembly conformance gate proves that the freestanding boot and application-processor paths contain the architectural MSR publication. `tests/MemoryTypeProbe` boots the production live CPUID evidence read and PAT publication under QEMU/KVM or TCG, requiring exact readback and an already-exact second publication on the real processor; a virtual machine without a usable exact PAT is explicit missing equipment evidence. Cache behavior of a particular physical memory controller and physical-reference acceptance remain separate release gates.
         """#)
     }
 }

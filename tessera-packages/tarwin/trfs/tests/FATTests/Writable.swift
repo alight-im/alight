@@ -372,4 +372,17 @@ final class WritableFatAllocationTests: XCTestCase {
     XCTAssertNil(mount.volume.allocate(file, at: 10_000, length: 100, options: 1))
     XCTAssertEqual(mount.get(file), expected)
   }
+
+  func testCloneWithoutBackingPrimitiveIsUnsupportedAndCopiesNothingImplicitly() throws {
+    let path = try image()
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    let mount = try FatMount(path)
+    let root = mount.volume.root
+    let source = try mount.make(root, "source.bin").get()
+    let destination = try mount.make(root, "destination.bin").get()
+    XCTAssertEqual(try mount.put(source, 0, [1, 2, 3]).get(), 3)
+    XCTAssertEqual(try mount.put(destination, 0, [9, 9, 9]).get(), 3)
+    XCTAssertEqual(mount.volume.clone(into: destination, from: source), .status(.unsupported))
+    XCTAssertEqual(mount.get(destination, 0, 3), [9, 9, 9])
+  }
 }

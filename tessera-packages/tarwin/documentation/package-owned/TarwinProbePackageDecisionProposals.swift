@@ -11,7 +11,6 @@ import DocKit
 enum TarwinProbePackageDecisionProposals {
     static let content: [DocNode] = DocContentBuilder.build {
         DocMarkdown(#"""
-
         | Id | Decision | Reason |
         | --- | --- | --- |
         | PR-007 | A probe hash-table map is a fixed 64-bit-key/64-bit-value object whose canonical slot is 24 little-endian bytes: state byte, seven zero bytes, key and value. Its manifest `elementSize` is that complete internal slot size; probe code never chooses the layout or accesses slots directly, and the map owner supplies serialization plus the keyed hash. | Tarwin section 27 requires fixed-capacity hash tables but does not define their entry representation. Because direct access is forbidden, the internal slot can include open-addressing state without becoming probe-visible surface. Accounting the complete slot in `elementSize` makes attachment memory comparison exact rather than hiding metadata overhead. |

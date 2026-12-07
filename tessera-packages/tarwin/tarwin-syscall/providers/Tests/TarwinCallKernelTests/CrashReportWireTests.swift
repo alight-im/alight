@@ -58,6 +58,29 @@ final class CrashReportWireTests: XCTestCase {
     }
   }
 
+
+  func testMemoryErrorEncodingNamesTheRetiredPageAsFaultingAddress() {
+    let registers: [UInt64] = [8, 9]
+    let frames: [UInt64] = [0x3000]
+    registers.withUnsafeBufferPointer { registerSlice in
+      frames.withUnsafeBufferPointer { frameSlice in
+        let evidence = MemoryErrorCrashEvidence(
+          threadKoid: 21, processKoid: 22, retiredPage: 0x44_5000,
+          registers: registerSlice, backtrace: frameSlice)!
+        let count = crashReportWireByteCount(registers: 2, backtrace: 1)!
+        let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 8)
+        defer { storage.deallocate() }
+        XCTAssertEqual(encodeMemoryErrorCrashReport(evidence, into: storage), count)
+        let decoded = decodeCrashReport(bytes: UnsafeRawBufferPointer(storage))
+        XCTAssertEqual(decoded?.cause, .memoryError)
+        XCTAssertEqual(decoded?.threadKoid, 21)
+        XCTAssertEqual(decoded?.faultingAddress, 0x44_5000)
+        XCTAssertEqual(decoded?.registers.count, 2)
+        XCTAssertEqual(decoded?.backtrace.count, 1)
+      }
+    }
+  }
+
   func testRejectsMalformedAmbiguousOrTruncatedReports() {
     let registers: [UInt64] = [1]
     let frames: [UInt64] = [2]
@@ -125,5 +148,8 @@ final class CrashReportWireTests: XCTestCase {
       XCTAssertNil(encodeCrashReport(message, into: short))
     }
     XCTAssertNil(crashReportWireByteCount(registers: Int.max / 8, backtrace: 1))
+    XCTAssertNil(crashReportWireByteCount(registers: 0, backtrace: 1))
+    XCTAssertNil(crashReportWireByteCount(registers: -1, backtrace: 1))
+    XCTAssertNil(crashReportWireByteCount(registers: 1, backtrace: -1))
   }
 }

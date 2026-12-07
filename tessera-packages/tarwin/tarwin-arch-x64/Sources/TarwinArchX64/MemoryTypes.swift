@@ -120,6 +120,28 @@ public func x64PublishPageAttributeTable<R: X64PageAttributeRegisters>(
 }
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// Read the executing CPU's PAT CPUID evidence. Nil means even the basic
+  /// CPUID leaf needed to interpret the feature bit is absent; a present leaf
+  /// with bit sixteen clear is exact negative evidence, not nil. Boot
+  /// composition owns the serialized processor-admission window and repeats
+  /// the question on every logical processor.
+  // Invariant: `row` is one local four-word InlineArray alive for the whole
+  // closure; every x64ReadCPUID call writes exactly those four aligned words,
+  // values are copied before reuse and no pointer escapes.
+  @_semantics("tarwin.context.any")
+  public func x64ReadPageAttributeEvidence() -> X64PageAttributeEvidence? {
+    var row = InlineArray<4, UInt32>(repeating: 0)
+    return withUnsafeMutableBytes(of: &row) { rawBytes in
+      let words = unsafe rawBytes.bindMemory(to: UInt32.self)
+      guard unsafe x64ReadCPUID(leaf: 0, subleaf: 0, into: words) else { return nil }
+      let maximumLeaf = unsafe words[0]
+      guard maximumLeaf >= 1,
+        unsafe x64ReadCPUID(leaf: 1, subleaf: 0, into: words)
+      else { return nil }
+      return X64PageAttributeEvidence(cpuid1EDX: UInt64(unsafe words[3]))
+    }
+  }
+
   /// The executing CPU's PAT register boundary. It carries no state and no
   /// policy; caller-owned boot composition decides when the publication point
   /// is safe and repeats it on every logical processor.

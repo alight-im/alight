@@ -180,4 +180,35 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/ap-trampoline-probe.elf" | grep -F 'tarwin_x64_ap_trampoline_start' >/dev/null
 llvm-nm "$out/ap-trampoline-probe.elf" | grep -F 'probe_secondary_entry' >/dev/null
 
+# The hardware-evidence probe links the production leaf access/dirty
+# primitives with the walker's measurement harness; the probe composition is
+# in what was measured.
+sh "$here/HardwareEvidenceProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/hwev.annotations"
+cat "$here/HardwareEvidenceProbe/stack-depth.annotations" >>"$out/hwev.annotations"
+"$tool" "$out/hardware-evidence-probe.elf" --annotations "$out/hwev.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/hardware-evidence-probe.elf" | grep -E ' T probe_main$' >/dev/null
+llvm-nm "$out/hardware-evidence-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
+
+# The instruction-meter probe links the production counter evidence and
+# measurement primitives the same way.
+sh "$here/InstructionMeterProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/meter.annotations"
+cat "$here/InstructionMeterProbe/stack-depth.annotations" >>"$out/meter.annotations"
+"$tool" "$out/instruction-meter-probe.elf" --annotations "$out/meter.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/instruction-meter-probe.elf" | grep -E ' T probe_main$' >/dev/null
+llvm-nm "$out/instruction-meter-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
+
+# The memory-type probe links the production page-attribute table publication
+# and cache-type evidence the same way.
+sh "$here/MemoryTypeProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/memtype.annotations"
+cat "$here/MemoryTypeProbe/stack-depth.annotations" >>"$out/memtype.annotations"
+"$tool" "$out/memory-type-probe.elf" --annotations "$out/memtype.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/memory-type-probe.elf" | grep -E ' T probe_main$' >/dev/null
+llvm-nm "$out/memory-type-probe.elf" | grep -F 'TarwinArchX64' >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

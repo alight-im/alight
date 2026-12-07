@@ -122,6 +122,24 @@ final class Ed25519SigningTests: XCTestCase {
     XCTAssertEqual(short, [UInt8](repeating: 0xAA, count: 63))
   }
 
+  func testSigningRefusesSignatureOverlappingMessageBeforeWriting() throws {
+    let seed = [UInt8](repeating: 4, count: 32)
+    let message = [UInt8](repeating: 8, count: 32)
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 16)
+    defer { backing.deallocate() }
+    backing.initializeMemory(as: UInt8.self, repeating: 0xAA)
+    message.withUnsafeBytes { backing.copyMemory(from: $0) }
+    let overlappingMessage = UnsafeRawBufferPointer(start: backing.baseAddress, count: message.count)
+    let overlappingSignature = UnsafeMutableRawBufferPointer(start: backing.baseAddress, count: 64)
+    let signed = seed.withUnsafeBytes { seedBytes in
+      withEd25519SigningKey(seed: seedBytes) { signer in
+        signer.sign(overlappingMessage, into: overlappingSignature)
+      }
+    }
+    XCTAssertEqual(signed, false)
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(start: backing.baseAddress, count: message.count)), message)
+  }
+
   func testSigningCostIsIndependentOfTheKeyAndLinearInTheMessage() throws {
     // Performance rule and section 25.8: a signature costs the same for any
     // key (the all-zero-bit and all-one-bit scalars bound the range a

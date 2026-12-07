@@ -31,6 +31,28 @@ final class TarwinDocumentationIndexVerifierTests: XCTestCase {
     )
   }
 
+  func testMarkdownEventsTreatCRLFAsLineEndingsRatherThanContent() {
+    let shape = TarwinDocumentationIndexVerifier.parseMarkdownEvents("# Guide\r\n\r\nIntro.\r\n## Use\r\nRun it.\r\n")
+
+    XCTAssertEqual(
+      shape.events,
+      [
+        .content("Intro."),
+        .heading(level: 1, text: "Use"),
+        .content("Run it."),
+      ]
+    )
+  }
+
+  func testSourcePairMapAcceptsMarkdownAndCaseInsensitiveExtensions() {
+    let pairs = TarwinDocumentationIndexVerifier.parsePairs(in: """
+    `docs/UPPER.MD` — 1 carried line, page `tarwin/upper`, `Upper.swift`.
+    `docs/long.markdown` — 2 carried lines, page `tarwin/long`, `Long.swift`.
+    """)
+
+    XCTAssertEqual(pairs.map(\.sourcePath), ["docs/UPPER.MD", "docs/long.markdown"])
+  }
+
   func testMarkdownEventsRequireCompleteSourceSequence() {
     let shape = TarwinDocumentationIndexVerifier.parseMarkdownEvents("""
     # Title
@@ -82,6 +104,598 @@ enum TestPage {
         .heading(level: 1, text: "Trusted setup"),
         .content("after"),
       ]
+    )
+  }
+
+  func writeFixture(_ text: String, to url: URL) throws {
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try text.write(to: url, atomically: true, encoding: .utf8)
+  }
+
+  func makeTarwinFixture() throws -> URL {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-documentation-verifier-\(UUID().uuidString)")
+
+    try writeFixture(
+      """
+      # Guide
+
+      Intro.
+
+      ## Use
+      Run it.
+      """,
+      to: root.appendingPathComponent("docs/guide.md")
+    )
+
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(title: "Guide", path: "tarwin")
+      enum TarwinDocumentationIndex {
+          static let content: [DocNode] = DocContentBuilder.build {
+              DocMarkdown(#"""
+              Intro.
+              """#)
+
+              DocText("Use").docHeading(1).tocID("use")
+
+              DocMarkdown(#"""
+              Run it.
+              """#)
+
+              DocText(#"""
+              Catalogue completeness at this ledger revision: all 2 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 0 root decision-ledger pages and the 0 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 0 prefix shards carrying 0 row pages.
+              """#)
+
+              DocLink(title: "Guide extras (`tarwin/guide-extras`) — `validation/GuideExtras.swift`.", destination: "doc:tarwin/guide-extras")
+
+              DocLink(title: "Conversion integrity (`tarwin/validation/conversion-integrity`) — `validation/ConversionIntegrity.swift`.", destination: "doc:tarwin/validation/conversion-integrity")
+
+              DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
+
+              DocText(#"""
+              This ledger tracks every markdown source. The conversion map carries 1 source/page pairs, 2 ordered nonheading content lines, 1 exact first-heading page titles and 1 typed lower-level headings. The strict pipeline run behind this revision processed 3 page units with zero diagnostics.
+              """#)
+
+              DocText(#"""
+              Markdown inventory state counts at this ledger revision: 1 sources, 1 converted, 0 in progress, 0 pending.
+              """#)
+
+              DocText(#"""
+              `docs/guide.md` — converted into this index page, `tarwin`, in `TarwinDocumentationIndex.swift`.
+              """#)
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    )
+
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(title: "Conversion integrity", path: "tarwin/validation/conversion-integrity")
+      enum ConversionIntegrity {
+          static let content: [DocNode] = DocContentBuilder.build {
+              DocMarkdown(#"""
+              `docs/guide.md` — 2 carried lines, 1 typed heading, page `tarwin`, `TarwinDocumentationIndex.swift`.
+              At this ledger revision the operator conversion set contains 1 source/page pairs carrying 2 ordered nonheading content lines, 1 exact first-heading page titles and 1 typed lower-level headings.
+              At this ledger revision the strict pipeline has processed the complete tree end-to-end: 3 page units with zero diagnostics.
+              """#)
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/validation/ConversionIntegrity.swift")
+    )
+
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(title: "Guide extras", path: "tarwin/guide-extras")
+      enum GuideExtras {
+          static let content: [DocNode] = DocContentBuilder.build {
+              DocMarkdown(#"""
+              Additive navigation.
+              """#)
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/validation/GuideExtras.swift")
+    )
+
+    // Host audit tooling lives under a `verification` directory. It is not a
+    // documentation page even when its source text spells the attribute at a
+    // line start inside a string literal, and it must neither be catalogued
+    // nor rejected as an unannotated swift file.
+    try writeFixture(
+      "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"FixtureAuditTool\")\n",
+      to: root.appendingPathComponent("documentation/validation/verification/Package.swift")
+    )
+    try writeFixture(
+      "enum FixtureAuditTool {\n  static let attributeSpelling = \"\"\"\n@DocPage(title: \"Not a page\", path: \"tarwin/not-a-page\")\n\"\"\"\n}\n",
+      to: root.appendingPathComponent("documentation/validation/verification/Sources/FixtureAuditTool.swift")
+    )
+
+    return root
+  }
+
+  func testVerifierAcceptsACompleteMinimalConversion() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
+  }
+
+  func testVerifierRecordsAuditScaleStatistics() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertEqual(
+      verifier.statistics,
+      TarwinDocumentationIndexVerifier.AuditStatistics(
+        markdownSources: 1,
+        strictSourcePagePairs: 1,
+        carriedContentLines: 2,
+        typedHeadings: 1,
+        documentationPageUnits: 3
+      )
+    )
+  }
+
+  func testBenchmarkReportCarriesTheAuditScaleDimensions() {
+    XCTAssertEqual(
+      TarwinDocumentationIndexVerifier.benchmarkReport(
+        elapsedMilliseconds: 17,
+        statistics: TarwinDocumentationIndexVerifier.AuditStatistics(
+          markdownSources: 2,
+          strictSourcePagePairs: 1,
+          carriedContentLines: 20,
+          typedHeadings: 3,
+          documentationPageUnits: 4
+        )
+      ),
+      "BENCHMARK tarwin-documentation-index-audit elapsed_ms=17 page_units=4 markdown_sources=2 strict_pairs=1 carried_lines=20"
+    )
+  }
+
+  func testBenchmarkModePerformsTheSameSuccessfulAudit() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    let exitCode = verifier.run(arguments: [
+      "verify-tarwin-documentation-index",
+      "--tarwin-root", root.path,
+      "--benchmark",
+    ])
+
+    XCTAssertEqual(exitCode, 0)
+  }
+
+  func testVerifierRejectsUnheadedAdditiveMarkdownAfterCompleteSource() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    let insertionPoint = "        Run it.\n        \"\"\"#)"
+    let replacement = insertionPoint + "\n\n        DocMarkdown(#\"\"\"\n        Stale decision row.\n        \"\"\"#)"
+    try index.replacingOccurrences(of: insertionPoint, with: replacement).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "pair:docs/guide.md" && failure.message.contains("unheaded additive markdown")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierAcceptsAdditiveMarkdownBehindATypedHeading() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    let insertionPoint = "        Run it.\n        \"\"\"#)"
+    let replacement = insertionPoint + "\n\n        DocText(\"Additive conversion note\").docHeading(1).tocID(\"additive-conversion-note\")\n\n        DocMarkdown(#\"\"\"\n        Additional operator context.\n        \"\"\"#)"
+    try index.replacingOccurrences(of: insertionPoint, with: replacement).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
+  }
+
+  func testVerifierAcceptsTheUnicodeDocKitSlugForAConvertedHeading() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sourceURL = root.appendingPathComponent("docs/guide.md")
+    let source = try String(contentsOf: sourceURL, encoding: .utf8)
+    try source.replacingOccurrences(
+      of: "## Use",
+      with: "## §21.2 Café endpoints — zero copy"
+    ).write(to: sourceURL, atomically: true, encoding: .utf8)
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "DocText(\"Use\").docHeading(1).tocID(\"use\")",
+      with: "DocText(\"§21.2 Café endpoints — zero copy\").docHeading(1).tocID(\"21-2-café-endpoints-zero-copy\")"
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
+  }
+
+  func testVerifierRejectsAConvertedHeadingWithoutAStableAnchor() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "DocText(\"Use\").docHeading(1).tocID(\"use\")",
+      with: "DocText(\"Use\").docHeading(1)"
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "pair:docs/guide.md" && failure.message.contains("has no stable table-of-contents anchor")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsAConvertedHeadingAnchorThatDriftsFromTheDocKitSlug() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "DocText(\"Use\").docHeading(1).tocID(\"use\")",
+      with: "DocText(\"Use\").docHeading(1).tocID(\"operator-use\")"
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "pair:docs/guide.md" && failure.message.contains("does not equal the deterministic DocKit slug")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsAdditiveProseInterleavedWithTheSourceSequence() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    let insertionPoint = "        Intro.\n        \"\"\"#)"
+    let replacement = insertionPoint + "\n\n        DocText(#\"\"\"\n        This integration note splits the converted source.\n        \"\"\"#)"
+    try index.replacingOccurrences(of: insertionPoint, with: replacement).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "pair:docs/guide.md" && failure.message.contains("additive prose is interleaved")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsADroppedConvertedSourceLine() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(of: "Run it.\n", with: "").write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "pair:docs/guide.md" && failure.message.contains("event stream diverges")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierInventoriesMarkdownExtensionsCaseInsensitively() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture("# Uppercase extension\n", to: root.appendingPathComponent("docs/UPPER.MD"))
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "markdown-inventory" && failure.message.contains("docs/UPPER.MD")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsAStrictPairThatIsNotMarkedConverted() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    let mutated = index
+      .replacingOccurrences(of: "1 sources, 1 converted, 0 in progress, 0 pending", with: "1 sources, 0 converted, 0 in progress, 1 pending")
+      .replacingOccurrences(of: "`docs/guide.md` — converted into this index page", with: "`docs/guide.md` — pending conversion into this index page")
+    try mutated.write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "conversion-states" && failure.message.contains("not marked converted")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsCatalogueTitleDrift() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "Guide extras (`tarwin/guide-extras`)",
+      with: "Wrong extras (`tarwin/guide-extras`)"
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-details" && failure.message.contains("differs from the page title")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsDecisionRootCountDrift() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "as are the 0 root decision-ledger pages",
+      with: "as are the 1 root decision-ledger pages"
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-counts" && failure.message.contains("decision-root")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsAPlainTextCatalogueRow() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "DocLink(title: \"Guide extras (`tarwin/guide-extras`) — `validation/GuideExtras.swift`.\", destination: \"doc:tarwin/guide-extras\")",
+      with: "Guide extras (`tarwin/guide-extras`) — `validation/GuideExtras.swift`."
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-details" && failure.message.contains("plain text rather than typed DocLink navigation")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsCatalogueDestinationDriftBehindAnAccurateVisibleRow() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "destination: \"doc:tarwin/guide-extras\"",
+      with: "destination: \"doc:tarwin/wrong-guide-extras\""
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-details" && failure.message.contains("differs from its visible path")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsMalformedRootPageAnnotation() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    try index.replacingOccurrences(
+      of: "@DocPage(title: \"Guide\", path: \"tarwin\")",
+      with: "@DocPage(title: \"Guide\")"
+    ).write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-annotations" && failure.message.contains("TarwinDocumentationIndex.swift")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsMalformedPageAnnotation() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let pageURL = root.appendingPathComponent("documentation/validation/GuideExtras.swift")
+    let page = try String(contentsOf: pageURL, encoding: .utf8)
+    try page.replacingOccurrences(
+      of: "@DocPage(title: \"Guide extras\", path: \"tarwin/guide-extras\")",
+      with: "@DocPage(title: \"Guide extras\")"
+    ).write(to: pageURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-details" && failure.message.contains("could not parse the DocKit page annotation")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsAConvertedMultiPageSourceWithoutAnIntegrityOwner() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture("# Multi\n", to: root.appendingPathComponent("docs/multi.md"))
+    let indexURL = root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let index = try String(contentsOf: indexURL, encoding: .utf8)
+    let counted = index.replacingOccurrences(
+      of: "1 sources, 1 converted",
+      with: "2 sources, 2 converted"
+    )
+    let entry = "`docs/guide.md` — converted into this index page, `tarwin`, in `TarwinDocumentationIndex.swift`."
+    let mutated = counted.replacingOccurrences(
+      of: entry,
+      with: entry + "\n`docs/multi.md` — converted into a multi-page shard."
+    )
+    try mutated.write(to: indexURL, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "conversion-states" && failure.message.contains("no conversion-integrity page names that source")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsUnannotatedSwiftFileOutsideVerificationTooling() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture(
+      "enum StrayHelper {}",
+      to: root.appendingPathComponent("documentation/validation/StrayHelper.swift")
+    )
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-swift-files" && failure.message.contains("validation/StrayHelper.swift")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsAVerificationDirectoryWithoutAPackageManifest() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture(
+      "enum HiddenSource {}",
+      to: root.appendingPathComponent("documentation/validation/rogue/verification/Sources/HiddenSource.swift")
+    )
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-verification-tooling" && failure.message.contains("validation/rogue/verification")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
+    )
+  }
+
+  func testVerifierRejectsUnexpectedDecisionPageDepth() throws {
+    let root = try makeTarwinFixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writeFixture(
+      ##"""
+      import DocKit
+
+      @DocPage(title: "Nested row", path: "tarwin/decisions/aa/nested-row")
+      enum NestedRow {
+          static let content: [DocNode] = DocContentBuilder.build {
+          }
+      }
+      """##,
+      to: root.appendingPathComponent("documentation/decisions/aa/nested/NestedRow.swift")
+    )
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+
+    verifier.verify(tarwinRoot: root.path)
+
+    XCTAssertTrue(
+      verifier.failures.contains { failure in
+        failure.check == "catalogue-decisions" && failure.message.contains("neither shard root pages nor additive row pages")
+      },
+      verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n")
     )
   }
 }

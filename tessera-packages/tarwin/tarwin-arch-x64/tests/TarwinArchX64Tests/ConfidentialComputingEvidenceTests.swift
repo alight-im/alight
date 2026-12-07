@@ -159,3 +159,89 @@ private func amdEvidence(
   #expect(narrowed?.strongestAdmission == .secureNestedPaging)
   #expect(first.intersected(with: amdEvidence(ebx: 48 | (UInt64(4) << 6))) != nil)
 }
+
+@Test func amdConfidentialEvidenceSetPublishesOnlyMachineWideEvidence() {
+  var set = X64AMDConfidentialEvidenceSet()
+  #expect(set.cpuCount == 0)
+  #expect(set.machineWideEvidence == nil)
+  #expect(set.strongestAdmissionOnEveryCPU == .unavailable)
+  #expect(!set.rmpReadUsableOnEveryCPU)
+  #expect(!set.secureTSCUsableOnEveryCPU)
+  #expect(!set.snpControlPublicationCompleteOnEveryCPU)
+  #expect(set.encryptedPhysicalAddressBitsOnEveryCPU(hostAddressBits: 52) == nil)
+
+  set.insert(
+    amdEvidence(
+      eax: amdSNPCPUID | X64AMDMemoryEncryptionFeature.coherentEncryption,
+      ebx: 51 | (UInt64(4) << 6),
+      status: amdSNPStatus | (UInt64(1) << 3),
+      config: amdSNPConfig | X64AMDSysConfigMemoryEncryption.vmplBit))
+  set.insert(amdEvidence(ebx: 51 | (UInt64(7) << 6)))
+
+  #expect(set.cpuCount == 2)
+  let evidence = set.machineWideEvidence
+  #expect(evidence?.strongestAdmission == .secureNestedPaging)
+  #expect(evidence?.cpuid.encryptionBitPosition == 51)
+  #expect(evidence?.cpuid.physicalAddressReduction == 7)
+  #expect(evidence?.cpuid.coherentEncryption == false)
+  #expect(evidence?.firmwareStatus.virtualizedTOM == false)
+  #expect(evidence?.sysConfig.vmplEnabled == false)
+  #expect(set.strongestAdmissionOnEveryCPU == .secureNestedPaging)
+  #expect(set.rmpReadUsableOnEveryCPU)
+  #expect(set.secureTSCUsableOnEveryCPU)
+  #expect(set.snpControlPublicationCompleteOnEveryCPU)
+  #expect(set.encryptedPhysicalAddressBitsOnEveryCPU(hostAddressBits: 52) == 45)
+}
+
+@Test func amdConfidentialEvidenceSetNeverLetsALaterCPULeapfrogTheChain() {
+  var set = X64AMDConfidentialEvidenceSet()
+  set.insert(amdEvidence())
+  set.insert(
+    amdEvidence(
+      eax: X64AMDMemoryEncryptionFeature.secureEncryptedVirtualization,
+      status: 1,
+      config: 0))
+
+  #expect(set.strongestAdmissionOnEveryCPU == .secureEncryptedVirtualization)
+  #expect(!set.rmpReadUsableOnEveryCPU)
+  #expect(!set.secureTSCUsableOnEveryCPU)
+  #expect(!set.snpControlPublicationCompleteOnEveryCPU)
+}
+
+@Test func amdConfidentialEvidenceSetPoisoningIsTerminalForMachineWideUse() {
+  var set = X64AMDConfidentialEvidenceSet()
+  set.insert(amdEvidence(ebx: 48 | (UInt64(4) << 6)))
+  set.insert(amdEvidence(ebx: 49 | (UInt64(4) << 6)))
+  #expect(set.cpuCount == 1)
+  #expect(set.machineWideEvidence == nil)
+  #expect(set.strongestAdmissionOnEveryCPU == .unavailable)
+
+  // Once heterogeneous encryption encodings have been admitted into the same
+  // machine set, adding another CPU with either encoding cannot repair the
+  // machine-wide page-table representation.
+  set.insert(amdEvidence(ebx: 48 | (UInt64(4) << 6)))
+  #expect(set.machineWideEvidence == nil)
+  #expect(set.strongestAdmissionOnEveryCPU == .unavailable)
+}
+
+/// Insertion is serialized CPU-admission work and must remain constant in
+/// the evidence size: folding many CPUs never scans earlier CPU history.
+@Test func amdConfidentialEvidenceSetInsertionCostIsFlat() {
+  let first = amdEvidence(
+    eax: amdSNPCPUID | X64AMDMemoryEncryptionFeature.coherentEncryption,
+    ebx: 51 | (UInt64(4) << 6))
+  let second = amdEvidence(ebx: 51 | (UInt64(6) << 6))
+  var set = X64AMDConfidentialEvidenceSet()
+  let clock = ContinuousClock()
+  let elapsed = clock.measure {
+    for index in 0..<100_000 {
+      set.insert(index & 1 == 0 ? first : second)
+    }
+  }
+  #expect(set.cpuCount == 100_000)
+  #expect(set.strongestAdmissionOnEveryCPU == .secureNestedPaging)
+  #expect(set.machineWideEvidence?.cpuid.coherentEncryption == false)
+  #expect(set.machineWideEvidence?.cpuid.physicalAddressReduction == 6)
+  print("x64 AMD confidential evidence: 100000 machine-wide insertions in \(elapsed)")
+  #expect(elapsed < .seconds(20))
+}

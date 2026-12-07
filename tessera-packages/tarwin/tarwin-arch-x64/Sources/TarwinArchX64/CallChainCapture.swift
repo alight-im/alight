@@ -275,5 +275,7 @@ public func x64CallerChainsAgree(
   else { return nil }
   // Invariant: The bounds checks above prove both indexed words exist in the
   // caller-provided buffers; no pointer is stored or escapes.
-  return unsafe frameBase[callerIndex + 1] == unsafe shadowBase[callerIndex]
+  let frameCaller = unsafe frameBase[callerIndex + 1]
+  let shadowCaller = unsafe shadowBase[callerIndex]
+  return frameCaller == shadowCaller
 }

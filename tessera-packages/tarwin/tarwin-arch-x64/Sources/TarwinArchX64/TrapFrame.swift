@@ -328,13 +328,39 @@ public struct X64TrapFrame: ~Copyable {
     return true
   }
 
+  /// The RFLAGS protection shape a resumed user frame must keep exactly.
+  /// IOPL (bits 12...13) must be zero: a nonzero IOPL would let ring-three
+  /// code execute every port access regardless of the TSS permission bitmap,
+  /// bypassing the I/O-port ownership machinery entirely, and would let user
+  /// POPF control the interrupt flag. Nested-task (bit 14) and virtual-8086
+  /// mode (bit 17) are ring-zero or legacy-real-mode execution states no
+  /// long-mode user frame may carry. The arithmetic condition bits, trap,
+  /// interrupt-enable, direction, resume and alignment-check flags are
+  /// legitimate user state and are not part of this shape.
+  @_semantics("tarwin.context.any")
+  private static var userFrameProtectionMask: UInt64 {
+    (3 << 12) | (1 << 14) | (1 << 17)
+  }
+
+  /// Whether a user frame's flags keep Tarwin's exact protection shape:
+  /// the architectural fixed-one bit set and every protection bit clear.
+  @_semantics("tarwin.context.any")
+  public static func x64UserFrameFlagsValid(_ flags: UInt64) -> Bool {
+    flags & 2 == 2 && flags & userFrameProtectionMask == 0
+  }
+
   /// Validate only fixed architectural facts required before resuming user
   /// execution.  This proves frame encoding, never process memory, authority,
-  /// CET user state or image integrity.
+  /// CET user state or image integrity. The flag protection shape is proved
+  /// here because resume is the boundary after which ring three executes:
+  /// entry captures flags the hardware itself constrained, but a frame that
+  /// was repaired or reconstructed must not carry IOPL, nested-task or
+  /// virtual-8086 state back to user mode.
   @_semantics("tarwin.context.any")
   public func canResumeUser(la57: Bool) -> Bool {
     isUserException && codeSegment & 3 == 3 && stackSegment & 3 == 3
-      && flags & 2 == 2 && x64CanonicalUserAddress(instructionPointer, la57: la57)
+      && Self.x64UserFrameFlagsValid(flags)
+      && x64CanonicalUserAddress(instructionPointer, la57: la57)
       && x64CanonicalUserAddress(integerRegister(7) ?? 0, la57: la57)
   }
 }

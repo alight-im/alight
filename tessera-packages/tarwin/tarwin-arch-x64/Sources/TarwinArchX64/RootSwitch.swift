@@ -140,9 +140,10 @@ extension X64FinishedUserRoot {
   /// Drop the transition root's identity map by loading the kernel root.
   /// Refused, with nothing changed, unless `transitionRoot` is the live root
   /// and the CPU already runs entirely in the upper half (code, stack, GDT
-  /// and IDT). The roots are plain physical addresses: this runs after the
-  /// switch of stacks, where only the continuation's integer argument is
-  /// left of the builders.
+  /// and IDT). The roots are the architectural CR3 root values published by
+  /// the builders, including the AMD memory-encryption C-bit when their table
+  /// backing is encrypted memory: this runs after the switch of stacks, where
+  /// only the continuation's integer argument is left of the builders.
   // Invariant: The assembly verifies the live root and that execution, the
   // stack and the descriptor tables are in the upper half; the caller of
   // this `@unsafe` function vouches `kernelRoot` is the template the

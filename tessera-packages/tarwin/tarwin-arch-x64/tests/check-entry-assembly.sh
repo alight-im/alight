@@ -30,11 +30,17 @@ x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/Cache.S" -o "$out/Cache.o"
 x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
+x64_swiftq_compile clang --target=x86_64-none-elf -c \
+  "$root/Sources/TarwinArchX64Asm/SecureNestedPaging.S" -o "$out/SecureNestedPaging.o"
+x64_swiftq_compile clang --target=x86_64-none-elf -c \
+  "$root/Sources/TarwinArchX64Asm/IntelTDX.S" -o "$out/IntelTDX.o"
 
 defined="$out/defined"
 "$llvm_nm" --defined-only "$out/Entry.o" >"$defined"
 "$llvm_nm" --defined-only "$out/Cache.o" >>"$defined"
 "$llvm_nm" --defined-only "$out/Memory.o" >>"$defined"
+"$llvm_nm" --defined-only "$out/SecureNestedPaging.o" >>"$defined"
+"$llvm_nm" --defined-only "$out/IntelTDX.o" >>"$defined"
 for symbol in \
   tarwin_x64_kernel_entry \
   tarwin_x64_activate_shadow_stack \
@@ -147,6 +153,12 @@ for symbol in \
   tarwin_x64_port_out8 \
   tarwin_x64_port_out16 \
   tarwin_x64_port_out32 \
+  tarwin_x64_rmpupdate \
+  tarwin_x64_rmpread \
+  tarwin_x64_psmash \
+  tarwin_x64_pvalidate \
+  tarwin_x64_rmpadjust \
+  tarwin_x64_tdx_seamcall \
   tarwin_x64_wake_word_load \
   tarwin_x64_wake_word_signal; do
   grep -q " $symbol\$" "$defined"
@@ -580,4 +592,49 @@ for required in (
     if count < 2:
         raise SystemExit('PAT publication is not replicated on boot and AP paths: ' + required)
 CHECKPAT
+
+# SEV-SNP reverse-map operations use their exact architectural byte encodings
+# even when the host assembler lacks the mnemonic extensions, and every entry
+# is an IBT landing pad. The cross object is machine evidence rather than a
+# source-text pin.
+"$llvm_objdump" -d "$out/SecureNestedPaging.o" >"$out/snp-disassembly"
+python3 - "$out/snp-disassembly" <<'CHECKSNP'
+import re, sys
+text = open(sys.argv[1]).read()
+for name, encoding in (
+    ('RMPUPDATE', 'f2 0f 01 fe'),
+    ('RMPREAD', 'f2 0f 01 fd'),
+    ('PSMASH', 'f3 0f 01 ff'),
+    ('PVALIDATE', 'f2 0f 01 ff'),
+    ('RMPADJUST', 'f3 0f 01 fe'),
+):
+    if encoding not in text:
+        raise SystemExit(name + ' encoding missing from SecureNestedPaging.o')
+if text.count('endbr64') != 5:
+    raise SystemExit('SecureNestedPaging.o does not carry exactly one landing pad per entry')
+if ('setc' not in text and 'setb' not in text) or not re.search(r'\bshlq?\s+\$0x20', text) or not re.search(r'\borq?\s+%rdx\s*,\s*%rax', text):
+    raise SystemExit('PVALIDATE entry does not preserve carry evidence independently')
+CHECKSNP
+
+# The TDX host entry uses the exact SEAMCALL byte encoding, preserves CF's
+# VMfailInvalid branch, and writes back exactly the six common output cells
+# only after instruction entry. This is machine evidence for the same extern
+# boundary the Swift control-plane primitive imports.
+"$llvm_objdump" -d "$out/IntelTDX.o" >"$out/tdx-disassembly"
+python3 - "$out/tdx-disassembly" <<'CHECKTDX'
+import re, sys
+text = open(sys.argv[1]).read()
+if '66 0f 01 cf' not in text:
+    raise SystemExit('SEAMCALL encoding missing from IntelTDX.o')
+if text.count('endbr64') != 1:
+    raise SystemExit('IntelTDX.o does not carry exactly one landing pad per entry')
+if not re.search(r'\bj(c|b)\b', text):
+    raise SystemExit('SEAMCALL entry does not branch on VMfailInvalid carry evidence')
+for register, offset in (
+    ('rcx', '0x0'), ('rdx', '0x8'), ('r8', '0x10'),
+    ('r9', '0x18'), ('r10', '0x20'), ('r11', '0x28')):
+    location = r'\(%rsi\)' if offset == '0x0' else offset + r'\(%rsi\)'
+    if not re.search(r'movq\s+%' + register + r',\s*' + location, text):
+        raise SystemExit('SEAMCALL entry does not write back ' + register)
+CHECKTDX
 echo "x64 entry assembly: cross-assembled and link boundary checked"

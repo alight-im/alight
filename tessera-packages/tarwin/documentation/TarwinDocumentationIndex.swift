@@ -6,8 +6,8 @@ import DocKit
 /// Every page under `tessera-packages/tarwin/documentation` is a `@DocPage`
 /// Swift file, one file per page, sharded into one folder per subsystem so
 /// parallel lanes produce disjoint Cairn merges. The strict DocKit pipeline
-/// has rendered this tree end-to-end, so the render gate no longer blocks
-/// retirement of the original markdown; deletion is still a separate
+/// has rendered this tree's page content end-to-end, so the render gate no
+/// longer blocks retirement of the original markdown; deletion is still a separate
 /// tree-wide migration across package ownership boundaries. Until that
 /// migration this index is the conversion-coverage tracker: each source
 /// document is listed here with its conversion state, and the lane keeps
@@ -65,242 +65,202 @@ enum TarwinDocumentationIndex {
         DocText("Pages").docHeading(1).tocID("pages")
 
         DocText(#"""
-        This catalogue is the central integration point for Tarwin DocKit pages landed in the shared documentation tree. It is grouped by shard so subsystem lanes can land independently without the index losing a page. Decision rows are represented by their additive shard structure because a row-by-row copy would duplicate the multi-thousand-row decision ledger rather than add navigation.
+        This catalogue is the central integration point for Tarwin DocKit pages landed in the shared documentation tree. It is grouped by shard so subsystem lanes can land independently without the index losing a page. Every individual catalogue row is typed `DocLink` navigation whose destination is the page it names while retaining the exact page title, visible DocKit path and source-file provenance in its text; the executable index audit rejects drift between the visible path and the typed destination. Decision rows are represented by their additive shard structure because a row-by-row copy would duplicate the multi-thousand-row decision ledger rather than add navigation.
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 379 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the three root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 384 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 3 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
 
-        DocText(#"""
-        Tarwin 26.11.1 coverage (`tarwin/coverage`) — `coverage/CoverageLedger.swift`.
-        """#)
+        DocLink(title: "Tarwin 26.11.1 coverage (`tarwin/coverage`) — `coverage/CoverageLedger.swift`.", destination: "doc:tarwin/coverage")
 
-        DocText(#"""
-        Tarwin coverage conversion integrity (`tarwin/coverage/conversion-integrity`) — `coverage/ConversionIntegrity.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage conversion integrity (`tarwin/coverage/conversion-integrity`) — `coverage/ConversionIntegrity.swift`.", destination: "doc:tarwin/coverage/conversion-integrity")
 
-        DocText(#"""
-        Tarwin coverage source fidelity audit (`tarwin/coverage/source-fidelity-audit`) — `coverage/SourceFidelityAudit.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage source fidelity audit (`tarwin/coverage/source-fidelity-audit`) — `coverage/SourceFidelityAudit.swift`.", destination: "doc:tarwin/coverage/source-fidelity-audit")
 
-        DocText(#"""
-        Tarwin evidence, open gates and test repetition (`tarwin/coverage/evidence-open-gates`) — `coverage/EvidenceAndOpenGates.swift`.
-        """#)
+        DocLink(title: "Tarwin evidence, open gates and test repetition (`tarwin/coverage/evidence-open-gates`) — `coverage/EvidenceAndOpenGates.swift`.", destination: "doc:tarwin/coverage/evidence-open-gates")
 
-        DocText(#"""
-        Tarwin coverage evidence classes (`tarwin/coverage/evidence-classes`) — `coverage/EvidenceClasses.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage evidence classes (`tarwin/coverage/evidence-classes`) — `coverage/EvidenceClasses.swift`.", destination: "doc:tarwin/coverage/evidence-classes")
 
-        DocText(#"""
-        Tarwin coverage sequences 17489–17542 (`tarwin/coverage/sequences-17489-17542`) — `coverage/Sequence17489To17542.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17489–17542 (`tarwin/coverage/sequences-17489-17542`) — `coverage/Sequence17489To17542.swift`.", destination: "doc:tarwin/coverage/sequences-17489-17542")
 
-        DocText(#"""
-        Tarwin coverage sequences 17543–17592 (`tarwin/coverage/sequences-17543-17592`) — `coverage/Sequence17543To17592.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17543–17592 (`tarwin/coverage/sequences-17543-17592`) — `coverage/Sequence17543To17592.swift`.", destination: "doc:tarwin/coverage/sequences-17543-17592")
 
-        DocText(#"""
-        Tarwin coverage sequences 17593–17644 (`tarwin/coverage/sequences-17593-17644`) — `coverage/Sequence17593To17644.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17593–17644 (`tarwin/coverage/sequences-17593-17644`) — `coverage/Sequence17593To17644.swift`.", destination: "doc:tarwin/coverage/sequences-17593-17644")
 
-        DocText(#"""
-        Tarwin coverage sequences 17645–17696 (`tarwin/coverage/sequences-17645-17696`) — `coverage/Sequence17645To17696.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17645–17696 (`tarwin/coverage/sequences-17645-17696`) — `coverage/Sequence17645To17696.swift`.", destination: "doc:tarwin/coverage/sequences-17645-17696")
 
-        DocText(#"""
-        Tarwin coverage sequences 17697–17815 (`tarwin/coverage/sequences-17697-17815`) — `coverage/Sequence17697To17815.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17697–17815 (`tarwin/coverage/sequences-17697-17815`) — `coverage/Sequence17697To17815.swift`.", destination: "doc:tarwin/coverage/sequences-17697-17815")
 
-        DocText(#"""
-        Tarwin coverage sequences 17816–17836 (`tarwin/coverage/sequences-17816-17836`) — `coverage/Sequence17816To17836.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17816–17836 (`tarwin/coverage/sequences-17816-17836`) — `coverage/Sequence17816To17836.swift`.", destination: "doc:tarwin/coverage/sequences-17816-17836")
 
-        DocText(#"""
-        Tarwin coverage sequences 17837–17864 (`tarwin/coverage/sequences-17837-17864`) — `coverage/Sequence17837To17864.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17837–17864 (`tarwin/coverage/sequences-17837-17864`) — `coverage/Sequence17837To17864.swift`.", destination: "doc:tarwin/coverage/sequences-17837-17864")
 
-        DocText(#"""
-        Tarwin coverage sequences 17865–17879 (`tarwin/coverage/sequences-17865-17879`) — `coverage/Sequence17865To17879.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17865–17879 (`tarwin/coverage/sequences-17865-17879`) — `coverage/Sequence17865To17879.swift`.", destination: "doc:tarwin/coverage/sequences-17865-17879")
 
-        DocText(#"""
-        Tarwin coverage sequences 17880–17899 (`tarwin/coverage/sequences-17880-17899`) — `coverage/Sequence17880To17899.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17880–17899 (`tarwin/coverage/sequences-17880-17899`) — `coverage/Sequence17880To17899.swift`.", destination: "doc:tarwin/coverage/sequences-17880-17899")
 
-        DocText(#"""
-        Tarwin coverage sequences 17900–17942 (`tarwin/coverage/sequences-17900-17942`) — `coverage/Sequence17900To17942.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17900–17942 (`tarwin/coverage/sequences-17900-17942`) — `coverage/Sequence17900To17942.swift`.", destination: "doc:tarwin/coverage/sequences-17900-17942")
 
-        DocText(#"""
-        Tarwin coverage sequences 17943–17965 (`tarwin/coverage/sequences-17943-17965`) — `coverage/Sequence17943To17965.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17943–17965 (`tarwin/coverage/sequences-17943-17965`) — `coverage/Sequence17943To17965.swift`.", destination: "doc:tarwin/coverage/sequences-17943-17965")
 
-        DocText(#"""
-        Tarwin coverage sequences 17966–17985 (`tarwin/coverage/sequences-17966-17985`) — `coverage/Sequence17966To17985.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17966–17985 (`tarwin/coverage/sequences-17966-17985`) — `coverage/Sequence17966To17985.swift`.", destination: "doc:tarwin/coverage/sequences-17966-17985")
 
-        DocText(#"""
-        Tarwin coverage sequences 17986–18014 (`tarwin/coverage/sequences-17986-18014`) — `coverage/Sequence17986To18014.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 17986–18014 (`tarwin/coverage/sequences-17986-18014`) — `coverage/Sequence17986To18014.swift`.", destination: "doc:tarwin/coverage/sequences-17986-18014")
 
-        DocText(#"""
-        Tarwin coverage sequences 18015–18031 (`tarwin/coverage/sequences-18015-18031`) — `coverage/Sequence18015To18031.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18015–18031 (`tarwin/coverage/sequences-18015-18031`) — `coverage/Sequence18015To18031.swift`.", destination: "doc:tarwin/coverage/sequences-18015-18031")
 
-        DocText(#"""
-        Tarwin coverage sequences 18032–18101 (`tarwin/coverage/sequences-18032-18101`) — `coverage/Sequence18032To18101.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18032–18101 (`tarwin/coverage/sequences-18032-18101`) — `coverage/Sequence18032To18101.swift`.", destination: "doc:tarwin/coverage/sequences-18032-18101")
 
-        DocText(#"""
-        Tarwin coverage sequences 18102–18264 (`tarwin/coverage/sequences-18102-18264`) — `coverage/Sequence18102To18264.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18102–18264 (`tarwin/coverage/sequences-18102-18264`) — `coverage/Sequence18102To18264.swift`.", destination: "doc:tarwin/coverage/sequences-18102-18264")
 
-        DocText(#"""
-        Tarwin coverage sequences 18265–18292 (`tarwin/coverage/sequences-18265-18292`) — `coverage/Sequence18265To18292.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18265–18292 (`tarwin/coverage/sequences-18265-18292`) — `coverage/Sequence18265To18292.swift`.", destination: "doc:tarwin/coverage/sequences-18265-18292")
 
-        DocText(#"""
-        Tarwin coverage sequences 18293–18364 (`tarwin/coverage/sequences-18293-18364`) — `coverage/Sequence18293To18364.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18293–18364 (`tarwin/coverage/sequences-18293-18364`) — `coverage/Sequence18293To18364.swift`.", destination: "doc:tarwin/coverage/sequences-18293-18364")
 
-        DocText(#"""
-        Tarwin coverage sequences 18365–18471 (`tarwin/coverage/sequences-18365-18471`) — `coverage/Sequence18365To18471.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18365–18471 (`tarwin/coverage/sequences-18365-18471`) — `coverage/Sequence18365To18471.swift`.", destination: "doc:tarwin/coverage/sequences-18365-18471")
 
-        DocText(#"""
-        Tarwin coverage sequences 18472–18486 (`tarwin/coverage/sequences-18472-18486`) — `coverage/Sequence18472To18486.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18472–18486 (`tarwin/coverage/sequences-18472-18486`) — `coverage/Sequence18472To18486.swift`.", destination: "doc:tarwin/coverage/sequences-18472-18486")
 
-        DocText(#"""
-        Tarwin coverage sequences 18487–18509 (`tarwin/coverage/sequences-18487-18509`) — `coverage/Sequence18487To18509.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18487–18509 (`tarwin/coverage/sequences-18487-18509`) — `coverage/Sequence18487To18509.swift`.", destination: "doc:tarwin/coverage/sequences-18487-18509")
 
-        DocText(#"""
-        Tarwin coverage sequences 18510–18539 (`tarwin/coverage/sequences-18510-18539`) — `coverage/Sequence18510To18539.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18510–18539 (`tarwin/coverage/sequences-18510-18539`) — `coverage/Sequence18510To18539.swift`.", destination: "doc:tarwin/coverage/sequences-18510-18539")
 
-        DocText(#"""
-        Tarwin coverage sequences 18540–18572 (`tarwin/coverage/sequences-18540-18572`) — `coverage/Sequence18540To18572.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18540–18572 (`tarwin/coverage/sequences-18540-18572`) — `coverage/Sequence18540To18572.swift`.", destination: "doc:tarwin/coverage/sequences-18540-18572")
 
-        DocText(#"""
-        Tarwin coverage sequences 18573–18648 (`tarwin/coverage/sequences-18573-18648`) — `coverage/Sequence18573To18648.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18573–18648 (`tarwin/coverage/sequences-18573-18648`) — `coverage/Sequence18573To18648.swift`.", destination: "doc:tarwin/coverage/sequences-18573-18648")
 
-        DocText(#"""
-        Tarwin coverage sequences 18649–18715 (`tarwin/coverage/sequences-18649-18715`) — `coverage/Sequence18649To18715.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18649–18715 (`tarwin/coverage/sequences-18649-18715`) — `coverage/Sequence18649To18715.swift`.", destination: "doc:tarwin/coverage/sequences-18649-18715")
 
-        DocText(#"""
-        Tarwin coverage sequences 18716–18788 (`tarwin/coverage/sequences-18716-18788`) — `coverage/Sequence18716To18788.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18716–18788 (`tarwin/coverage/sequences-18716-18788`) — `coverage/Sequence18716To18788.swift`.", destination: "doc:tarwin/coverage/sequences-18716-18788")
 
-        DocText(#"""
-        Tarwin coverage sequences 18789–18819 (`tarwin/coverage/sequences-18789-18819`) — `coverage/Sequence18789To18819.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18789–18819 (`tarwin/coverage/sequences-18789-18819`) — `coverage/Sequence18789To18819.swift`.", destination: "doc:tarwin/coverage/sequences-18789-18819")
 
-        DocText(#"""
-        Tarwin coverage sequences 18820–18862 (`tarwin/coverage/sequences-18820-18862`) — `coverage/Sequence18820To18862.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18820–18862 (`tarwin/coverage/sequences-18820-18862`) — `coverage/Sequence18820To18862.swift`.", destination: "doc:tarwin/coverage/sequences-18820-18862")
 
-        DocText(#"""
-        Tarwin coverage sequences 18863–18946 (`tarwin/coverage/sequences-18863-18946`) — `coverage/Sequence18863To18946.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18863–18946 (`tarwin/coverage/sequences-18863-18946`) — `coverage/Sequence18863To18946.swift`.", destination: "doc:tarwin/coverage/sequences-18863-18946")
 
-        DocText(#"""
-        Tarwin coverage sequences 18947–18995 (`tarwin/coverage/sequences-18947-18995`) — `coverage/Sequence18947To18995.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18947–18995 (`tarwin/coverage/sequences-18947-18995`) — `coverage/Sequence18947To18995.swift`.", destination: "doc:tarwin/coverage/sequences-18947-18995")
 
-        DocText(#"""
-        Tarwin coverage sequences 18996–19021 (`tarwin/coverage/sequences-18996-19021`) — `coverage/Sequence18996To19021.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 18996–19021 (`tarwin/coverage/sequences-18996-19021`) — `coverage/Sequence18996To19021.swift`.", destination: "doc:tarwin/coverage/sequences-18996-19021")
 
-        DocText(#"""
-        Tarwin coverage sequences 19022–19034 (`tarwin/coverage/sequences-19022-19034`) — `coverage/Sequence19022To19034.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 19022–19034 (`tarwin/coverage/sequences-19022-19034`) — `coverage/Sequence19022To19034.swift`.", destination: "doc:tarwin/coverage/sequences-19022-19034")
 
-        DocText(#"""
-        Tarwin coverage sequences 19035–19052 (`tarwin/coverage/sequences-19035-19052`) — `coverage/Sequence19035To19052.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 19035–19052 (`tarwin/coverage/sequences-19035-19052`) — `coverage/Sequence19035To19052.swift`.", destination: "doc:tarwin/coverage/sequences-19035-19052")
 
-        DocText(#"""
-        Tarwin coverage sequences 19053–19104 (`tarwin/coverage/sequences-19053-19104`) — `coverage/Sequence19053To19104.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 19053–19104 (`tarwin/coverage/sequences-19053-19104`) — `coverage/Sequence19053To19104.swift`.", destination: "doc:tarwin/coverage/sequences-19053-19104")
 
-        DocText(#"""
-        Tarwin coverage sequences 19105–19160 (`tarwin/coverage/sequences-19105-19160`) — `coverage/Sequence19105To19160.swift`.
-        """#)
+        DocLink(title: "Tarwin coverage sequences 19105–19160 (`tarwin/coverage/sequences-19105-19160`) — `coverage/Sequence19105To19160.swift`.", destination: "doc:tarwin/coverage/sequences-19105-19160")
 
         DocText("Implementation decision ledgers").docHeading(2).tocID("catalogue-decisions")
 
-        DocText(#"""
-        Tarwin implementation decision ledger (`tarwin/decisions/ledger`) — `decisions/TarwinImplementationDecisionLedger.swift`.
-        """#)
+        DocLink(title: "Tarwin implementation decision ledger (`tarwin/decisions/ledger`) — `decisions/TarwinImplementationDecisionLedger.swift`.", destination: "doc:tarwin/decisions/ledger")
 
-        DocText(#"""
-        Tessera implementation decision log (`tarwin/decisions/tessera-log`) — `decisions/TesseraImplementationDecisionLog.swift`.
-        """#)
+        DocLink(title: "Tessera implementation decision log (`tarwin/decisions/tessera-log`) — `decisions/TesseraImplementationDecisionLog.swift`.", destination: "doc:tarwin/decisions/tessera-log")
 
-        DocText(#"""
-        Decision ledger conversion integrity (`tarwin/decisions/conversion-integrity`) — `decisions/DecisionsConversionIntegrity.swift`.
-        """#)
+        DocLink(title: "Decision ledger conversion integrity (`tarwin/decisions/conversion-integrity`) — `decisions/DecisionsConversionIntegrity.swift`.", destination: "doc:tarwin/decisions/conversion-integrity")
 
         DocText("Additive decision shard gateways").docHeading(3).tocID("catalogue-decision-shard-gateways")
 
-        DocText(#"""
-        AA decision shard (`tarwin/decisions/shards/aa`) — `decisions/DecisionShardAA.swift`.
-        AC decision shard (`tarwin/decisions/shards/ac`) — `decisions/DecisionShardAC.swift`.
-        AH decision shard (`tarwin/decisions/shards/ah`) — `decisions/DecisionShardAH.swift`.
-        AR decision shard (`tarwin/decisions/shards/ar`) — `decisions/DecisionShardAR.swift`.
-        AX decision shard (`tarwin/decisions/shards/ax`) — `decisions/DecisionShardAX.swift`.
-        BO decision shard (`tarwin/decisions/shards/bo`) — `decisions/DecisionShardBO.swift`.
-        BR decision shard (`tarwin/decisions/shards/br`) — `decisions/DecisionShardBR.swift`.
-        DG decision shard (`tarwin/decisions/shards/dg`) — `decisions/DecisionShardDG.swift`.
-        DV decision shard (`tarwin/decisions/shards/dv`) — `decisions/DecisionShardDV.swift`.
-        E2E decision shard (`tarwin/decisions/shards/e2e`) — `decisions/DecisionShardE2E.swift`.
-        EN decision shard (`tarwin/decisions/shards/en`) — `decisions/DecisionShardEN.swift`.
-        EV decision shard (`tarwin/decisions/shards/ev`) — `decisions/DecisionShardEV.swift`.
-        EX decision shard (`tarwin/decisions/shards/ex`) — `decisions/DecisionShardEX.swift`.
-        FZ decision shard (`tarwin/decisions/shards/fz`) — `decisions/DecisionShardFZ.swift`.
-        GP decision shard (`tarwin/decisions/shards/gp`) — `decisions/DecisionShardGP.swift`.
-        HK decision shard (`tarwin/decisions/shards/hk`) — `decisions/DecisionShardHK.swift`.
-        HS decision shard (`tarwin/decisions/shards/hs`) — `decisions/DecisionShardHS.swift`.
-        HV decision shard (`tarwin/decisions/shards/hv`) — `decisions/DecisionShardHV.swift`.
-        IM decision shard (`tarwin/decisions/shards/im`) — `decisions/DecisionShardIM.swift`.
-        IP decision shard (`tarwin/decisions/shards/ip`) — `decisions/DecisionShardIP.swift`.
-        JT decision shard (`tarwin/decisions/shards/jt`) — `decisions/DecisionShardJT.swift`.
-        KC decision shard (`tarwin/decisions/shards/kc`) — `decisions/DecisionShardKC.swift`.
-        LD decision shard (`tarwin/decisions/shards/ld`) — `decisions/DecisionShardLD.swift`.
-        LT decision shard (`tarwin/decisions/shards/lt`) — `decisions/DecisionShardLT.swift`.
-        MM decision shard (`tarwin/decisions/shards/mm`) — `decisions/DecisionShardMM.swift`.
-        NET decision shard (`tarwin/decisions/shards/net`) — `decisions/DecisionShardNET.swift`.
-        OB decision shard (`tarwin/decisions/shards/ob`) — `decisions/DecisionShardOB.swift`.
-        OH decision shard (`tarwin/decisions/shards/oh`) — `decisions/DecisionShardOH.swift`.
-        PD decision shard (`tarwin/decisions/shards/pd`) — `decisions/DecisionShardPD.swift`.
-        PN decision shard (`tarwin/decisions/shards/pn`) — `decisions/DecisionShardPN.swift`.
-        PO decision shard (`tarwin/decisions/shards/po`) — `decisions/DecisionShardPO.swift`.
-        PR decision shard (`tarwin/decisions/shards/pr`) — `decisions/DecisionShardPR.swift`.
-        PT decision shard (`tarwin/decisions/shards/pt`) — `decisions/DecisionShardPT.swift`.
-        PW decision shard (`tarwin/decisions/shards/pw`) — `decisions/DecisionShardPW.swift`.
-        QE decision shard (`tarwin/decisions/shards/qe`) — `decisions/DecisionShardQE.swift`.
-        RC decision shard (`tarwin/decisions/shards/rc`) — `decisions/DecisionShardRC.swift`.
-        RV decision shard (`tarwin/decisions/shards/rv`) — `decisions/DecisionShardRV.swift`.
-        SE decision shard (`tarwin/decisions/shards/se`) — `decisions/DecisionShardSE.swift`.
-        ST decision shard (`tarwin/decisions/shards/st`) — `decisions/DecisionShardST.swift`.
-        SW decision shard (`tarwin/decisions/shards/sw`) — `decisions/DecisionShardSW.swift`.
-        SY decision shard (`tarwin/decisions/shards/sy`) — `decisions/DecisionShardSY.swift`.
-        TA decision shard (`tarwin/decisions/shards/ta`) — `decisions/DecisionShardTA.swift`.
-        TCP decision shard (`tarwin/decisions/shards/tcp`) — `decisions/DecisionShardTCP.swift`.
-        TH decision shard (`tarwin/decisions/shards/th`) — `decisions/DecisionShardTH.swift`.
-        TJ decision shard (`tarwin/decisions/shards/tj`) — `decisions/DecisionShardTJ.swift`.
-        TL decision shard (`tarwin/decisions/shards/tl`) — `decisions/DecisionShardTL.swift`.
-        TS decision shard (`tarwin/decisions/shards/ts`) — `decisions/DecisionShardTS.swift`.
-        UP decision shard (`tarwin/decisions/shards/up`) — `decisions/DecisionShardUP.swift`.
-        VM decision shard (`tarwin/decisions/shards/vm`) — `decisions/DecisionShardVM.swift`.
-        """#)
+        DocLink(title: "AA decision shard (`tarwin/decisions/shards/aa`) — `decisions/DecisionShardAA.swift`.", destination: "doc:tarwin/decisions/shards/aa")
+
+        DocLink(title: "AC decision shard (`tarwin/decisions/shards/ac`) — `decisions/DecisionShardAC.swift`.", destination: "doc:tarwin/decisions/shards/ac")
+
+        DocLink(title: "AH decision shard (`tarwin/decisions/shards/ah`) — `decisions/DecisionShardAH.swift`.", destination: "doc:tarwin/decisions/shards/ah")
+
+        DocLink(title: "AR decision shard (`tarwin/decisions/shards/ar`) — `decisions/DecisionShardAR.swift`.", destination: "doc:tarwin/decisions/shards/ar")
+
+        DocLink(title: "AX decision shard (`tarwin/decisions/shards/ax`) — `decisions/DecisionShardAX.swift`.", destination: "doc:tarwin/decisions/shards/ax")
+
+        DocLink(title: "BO decision shard (`tarwin/decisions/shards/bo`) — `decisions/DecisionShardBO.swift`.", destination: "doc:tarwin/decisions/shards/bo")
+
+        DocLink(title: "BR decision shard (`tarwin/decisions/shards/br`) — `decisions/DecisionShardBR.swift`.", destination: "doc:tarwin/decisions/shards/br")
+
+        DocLink(title: "DG decision shard (`tarwin/decisions/shards/dg`) — `decisions/DecisionShardDG.swift`.", destination: "doc:tarwin/decisions/shards/dg")
+
+        DocLink(title: "DV decision shard (`tarwin/decisions/shards/dv`) — `decisions/DecisionShardDV.swift`.", destination: "doc:tarwin/decisions/shards/dv")
+
+        DocLink(title: "E2E decision shard (`tarwin/decisions/shards/e2e`) — `decisions/DecisionShardE2E.swift`.", destination: "doc:tarwin/decisions/shards/e2e")
+
+        DocLink(title: "EN decision shard (`tarwin/decisions/shards/en`) — `decisions/DecisionShardEN.swift`.", destination: "doc:tarwin/decisions/shards/en")
+
+        DocLink(title: "EV decision shard (`tarwin/decisions/shards/ev`) — `decisions/DecisionShardEV.swift`.", destination: "doc:tarwin/decisions/shards/ev")
+
+        DocLink(title: "EX decision shard (`tarwin/decisions/shards/ex`) — `decisions/DecisionShardEX.swift`.", destination: "doc:tarwin/decisions/shards/ex")
+
+        DocLink(title: "FZ decision shard (`tarwin/decisions/shards/fz`) — `decisions/DecisionShardFZ.swift`.", destination: "doc:tarwin/decisions/shards/fz")
+
+        DocLink(title: "GP decision shard (`tarwin/decisions/shards/gp`) — `decisions/DecisionShardGP.swift`.", destination: "doc:tarwin/decisions/shards/gp")
+
+        DocLink(title: "HK decision shard (`tarwin/decisions/shards/hk`) — `decisions/DecisionShardHK.swift`.", destination: "doc:tarwin/decisions/shards/hk")
+
+        DocLink(title: "HS decision shard (`tarwin/decisions/shards/hs`) — `decisions/DecisionShardHS.swift`.", destination: "doc:tarwin/decisions/shards/hs")
+
+        DocLink(title: "HV decision shard (`tarwin/decisions/shards/hv`) — `decisions/DecisionShardHV.swift`.", destination: "doc:tarwin/decisions/shards/hv")
+
+        DocLink(title: "IM decision shard (`tarwin/decisions/shards/im`) — `decisions/DecisionShardIM.swift`.", destination: "doc:tarwin/decisions/shards/im")
+
+        DocLink(title: "IP decision shard (`tarwin/decisions/shards/ip`) — `decisions/DecisionShardIP.swift`.", destination: "doc:tarwin/decisions/shards/ip")
+
+        DocLink(title: "JT decision shard (`tarwin/decisions/shards/jt`) — `decisions/DecisionShardJT.swift`.", destination: "doc:tarwin/decisions/shards/jt")
+
+        DocLink(title: "KC decision shard (`tarwin/decisions/shards/kc`) — `decisions/DecisionShardKC.swift`.", destination: "doc:tarwin/decisions/shards/kc")
+
+        DocLink(title: "LD decision shard (`tarwin/decisions/shards/ld`) — `decisions/DecisionShardLD.swift`.", destination: "doc:tarwin/decisions/shards/ld")
+
+        DocLink(title: "LT decision shard (`tarwin/decisions/shards/lt`) — `decisions/DecisionShardLT.swift`.", destination: "doc:tarwin/decisions/shards/lt")
+
+        DocLink(title: "MM decision shard (`tarwin/decisions/shards/mm`) — `decisions/DecisionShardMM.swift`.", destination: "doc:tarwin/decisions/shards/mm")
+
+        DocLink(title: "NET decision shard (`tarwin/decisions/shards/net`) — `decisions/DecisionShardNET.swift`.", destination: "doc:tarwin/decisions/shards/net")
+
+        DocLink(title: "OB decision shard (`tarwin/decisions/shards/ob`) — `decisions/DecisionShardOB.swift`.", destination: "doc:tarwin/decisions/shards/ob")
+
+        DocLink(title: "OH decision shard (`tarwin/decisions/shards/oh`) — `decisions/DecisionShardOH.swift`.", destination: "doc:tarwin/decisions/shards/oh")
+
+        DocLink(title: "PD decision shard (`tarwin/decisions/shards/pd`) — `decisions/DecisionShardPD.swift`.", destination: "doc:tarwin/decisions/shards/pd")
+
+        DocLink(title: "PN decision shard (`tarwin/decisions/shards/pn`) — `decisions/DecisionShardPN.swift`.", destination: "doc:tarwin/decisions/shards/pn")
+
+        DocLink(title: "PO decision shard (`tarwin/decisions/shards/po`) — `decisions/DecisionShardPO.swift`.", destination: "doc:tarwin/decisions/shards/po")
+
+        DocLink(title: "PR decision shard (`tarwin/decisions/shards/pr`) — `decisions/DecisionShardPR.swift`.", destination: "doc:tarwin/decisions/shards/pr")
+
+        DocLink(title: "PT decision shard (`tarwin/decisions/shards/pt`) — `decisions/DecisionShardPT.swift`.", destination: "doc:tarwin/decisions/shards/pt")
+
+        DocLink(title: "PW decision shard (`tarwin/decisions/shards/pw`) — `decisions/DecisionShardPW.swift`.", destination: "doc:tarwin/decisions/shards/pw")
+
+        DocLink(title: "QE decision shard (`tarwin/decisions/shards/qe`) — `decisions/DecisionShardQE.swift`.", destination: "doc:tarwin/decisions/shards/qe")
+
+        DocLink(title: "RC decision shard (`tarwin/decisions/shards/rc`) — `decisions/DecisionShardRC.swift`.", destination: "doc:tarwin/decisions/shards/rc")
+
+        DocLink(title: "RV decision shard (`tarwin/decisions/shards/rv`) — `decisions/DecisionShardRV.swift`.", destination: "doc:tarwin/decisions/shards/rv")
+
+        DocLink(title: "SE decision shard (`tarwin/decisions/shards/se`) — `decisions/DecisionShardSE.swift`.", destination: "doc:tarwin/decisions/shards/se")
+
+        DocLink(title: "ST decision shard (`tarwin/decisions/shards/st`) — `decisions/DecisionShardST.swift`.", destination: "doc:tarwin/decisions/shards/st")
+
+        DocLink(title: "SW decision shard (`tarwin/decisions/shards/sw`) — `decisions/DecisionShardSW.swift`.", destination: "doc:tarwin/decisions/shards/sw")
+
+        DocLink(title: "SY decision shard (`tarwin/decisions/shards/sy`) — `decisions/DecisionShardSY.swift`.", destination: "doc:tarwin/decisions/shards/sy")
+
+        DocLink(title: "TA decision shard (`tarwin/decisions/shards/ta`) — `decisions/DecisionShardTA.swift`.", destination: "doc:tarwin/decisions/shards/ta")
+
+        DocLink(title: "TCP decision shard (`tarwin/decisions/shards/tcp`) — `decisions/DecisionShardTCP.swift`.", destination: "doc:tarwin/decisions/shards/tcp")
+
+        DocLink(title: "TH decision shard (`tarwin/decisions/shards/th`) — `decisions/DecisionShardTH.swift`.", destination: "doc:tarwin/decisions/shards/th")
+
+        DocLink(title: "TJ decision shard (`tarwin/decisions/shards/tj`) — `decisions/DecisionShardTJ.swift`.", destination: "doc:tarwin/decisions/shards/tj")
+
+        DocLink(title: "TL decision shard (`tarwin/decisions/shards/tl`) — `decisions/DecisionShardTL.swift`.", destination: "doc:tarwin/decisions/shards/tl")
+
+        DocLink(title: "TS decision shard (`tarwin/decisions/shards/ts`) — `decisions/DecisionShardTS.swift`.", destination: "doc:tarwin/decisions/shards/ts")
+
+        DocLink(title: "UP decision shard (`tarwin/decisions/shards/up`) — `decisions/DecisionShardUP.swift`.", destination: "doc:tarwin/decisions/shards/up")
+
+        DocLink(title: "VM decision shard (`tarwin/decisions/shards/vm`) — `decisions/DecisionShardVM.swift`.", destination: "doc:tarwin/decisions/shards/vm")
 
         DocText(#"""
         Additive row shards: `decisions/aa` (76 pages); `decisions/ac` (45 pages); `decisions/ah` (86 pages); `decisions/ar` (78 pages); `decisions/ax` (73 pages); `decisions/bo` (148 pages); `decisions/br` (1 page); `decisions/dg` (1 page); `decisions/dv` (162 pages); `decisions/e2e` (4 pages); `decisions/en` (2 pages); `decisions/ev` (1 page); `decisions/ex` (217 pages); `decisions/fz` (47 pages); `decisions/gp` (84 pages); `decisions/hk` (24 pages); `decisions/hs` (17 pages); `decisions/hv` (37 pages); `decisions/im` (59 pages); `decisions/ip` (101 pages); `decisions/jt` (7 pages); `decisions/kc` (28 pages); `decisions/ld` (156 pages); `decisions/lt` (69 pages); `decisions/mm` (242 pages); `decisions/net` (127 pages); `decisions/ob` (128 pages); `decisions/oh` (1 page); `decisions/pd` (134 pages); `decisions/pn` (73 pages); `decisions/po` (1 page); `decisions/pr` (62 pages); `decisions/pt` (3 pages); `decisions/pw` (151 pages); `decisions/qe` (21 pages); `decisions/rc` (28 pages); `decisions/rv` (5 pages); `decisions/se` (87 pages); `decisions/st` (87 pages); `decisions/sw` (1 page); `decisions/sy` (30 pages); `decisions/ta` (24 pages); `decisions/tcp` (1 page); `decisions/th` (5 pages); `decisions/tj` (9 pages); `decisions/tl` (5 pages); `decisions/ts` (194 pages); `decisions/up` (79 pages); `decisions/vm` (79 pages).
@@ -308,1450 +268,790 @@ enum TarwinDocumentationIndex {
 
         DocText("Specification audit — foundation sections").docHeading(2).tocID("catalogue-spec-audit-foundation")
 
-        DocText(#"""
-        Tarwin specification audit — foundation (`tarwin/spec-audit/foundation`) — `spec-audit/foundation/FoundationSpecAuditIndex.swift`.
-        """#)
+        DocLink(title: "Tarwin specification audit — foundation (`tarwin/spec-audit/foundation`) — `spec-audit/foundation/FoundationSpecAuditIndex.swift`.", destination: "doc:tarwin/spec-audit/foundation")
 
-        DocText(#"""
-        Tarwin foundation specification audit verification (`tarwin/spec-audit/foundation/conversion-verification`) — `spec-audit/foundation/FoundationSpecAuditConversionVerification.swift`.
-        """#)
+        DocLink(title: "Tarwin foundation specification audit verification (`tarwin/spec-audit/foundation/conversion-verification`) — `spec-audit/foundation/FoundationSpecAuditConversionVerification.swift`.", destination: "doc:tarwin/spec-audit/foundation/conversion-verification")
 
-        DocText(#"""
-        §1 Status, scope and rules for implementers — Partial (`tarwin/spec-audit/foundation/01-status-scope-and-rules`) — `spec-audit/foundation/SpecAudit01StatusScopeAndRules.swift`.
-        """#)
+        DocLink(title: "§1 Status, scope and rules for implementers — Partial (`tarwin/spec-audit/foundation/01-status-scope-and-rules`) — `spec-audit/foundation/SpecAudit01StatusScopeAndRules.swift`.", destination: "doc:tarwin/spec-audit/foundation/01-status-scope-and-rules")
 
-        DocText(#"""
-        §2 Terminology — Informative (`tarwin/spec-audit/foundation/02-terminology`) — `spec-audit/foundation/SpecAudit02Terminology.swift`.
-        """#)
+        DocLink(title: "§2 Terminology — Informative (`tarwin/spec-audit/foundation/02-terminology`) — `spec-audit/foundation/SpecAudit02Terminology.swift`.", destination: "doc:tarwin/spec-audit/foundation/02-terminology")
 
-        DocText(#"""
-        §3 Goals, non-goals and related work — Informative (`tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work`) — `spec-audit/foundation/SpecAudit03GoalsNonGoalsAndRelatedWork.swift`.
-        """#)
+        DocLink(title: "§3 Goals, non-goals and related work — Informative (`tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work`) — `spec-audit/foundation/SpecAudit03GoalsNonGoalsAndRelatedWork.swift`.", destination: "doc:tarwin/spec-audit/foundation/03-goals-non-goals-and-related-work")
 
-        DocText(#"""
-        §4 Architecture — Mechanism (`tarwin/spec-audit/foundation/04-architecture`) — `spec-audit/foundation/SpecAudit04Architecture.swift`.
-        """#)
+        DocLink(title: "§4 Architecture — Mechanism (`tarwin/spec-audit/foundation/04-architecture`) — `spec-audit/foundation/SpecAudit04Architecture.swift`.", destination: "doc:tarwin/spec-audit/foundation/04-architecture")
 
-        DocText(#"""
-        §5 Hardware requirements — Partial (`tarwin/spec-audit/foundation/05-hardware-requirements`) — `spec-audit/foundation/SpecAudit05HardwareRequirements.swift`.
-        """#)
+        DocLink(title: "§5 Hardware requirements — Partial (`tarwin/spec-audit/foundation/05-hardware-requirements`) — `spec-audit/foundation/SpecAudit05HardwareRequirements.swift`.", destination: "doc:tarwin/spec-audit/foundation/05-hardware-requirements")
 
-        DocText(#"""
-        §6 Boot — Partial (`tarwin/spec-audit/foundation/06-boot`) — `spec-audit/foundation/SpecAudit06Boot.swift`.
-        """#)
+        DocLink(title: "§6 Boot — Partial (`tarwin/spec-audit/foundation/06-boot`) — `spec-audit/foundation/SpecAudit06Boot.swift`.", destination: "doc:tarwin/spec-audit/foundation/06-boot")
 
-        DocText(#"""
-        §7 Images and the loader — Mechanism (`tarwin/spec-audit/foundation/07-images-and-the-loader`) — `spec-audit/foundation/SpecAudit07ImagesAndTheLoader.swift`.
-        """#)
+        DocLink(title: "§7 Images and the loader — Mechanism (`tarwin/spec-audit/foundation/07-images-and-the-loader`) — `spec-audit/foundation/SpecAudit07ImagesAndTheLoader.swift`.", destination: "doc:tarwin/spec-audit/foundation/07-images-and-the-loader")
 
-        DocText(#"""
-        §8 The Swift kernel profile — Partial (`tarwin/spec-audit/foundation/08-the-swift-kernel-profile`) — `spec-audit/foundation/SpecAudit08TheSwiftKernelProfile.swift`.
-        """#)
+        DocLink(title: "§8 The Swift kernel profile — Partial (`tarwin/spec-audit/foundation/08-the-swift-kernel-profile`) — `spec-audit/foundation/SpecAudit08TheSwiftKernelProfile.swift`.", destination: "doc:tarwin/spec-audit/foundation/08-the-swift-kernel-profile")
 
-        DocText(#"""
-        §9 Objects, handles and rights — Mechanism (`tarwin/spec-audit/foundation/09-objects-handles-and-rights`) — `spec-audit/foundation/SpecAudit09ObjectsHandlesAndRights.swift`.
-        """#)
+        DocLink(title: "§9 Objects, handles and rights — Mechanism (`tarwin/spec-audit/foundation/09-objects-handles-and-rights`) — `spec-audit/foundation/SpecAudit09ObjectsHandlesAndRights.swift`.", destination: "doc:tarwin/spec-audit/foundation/09-objects-handles-and-rights")
 
-        DocText(#"""
-        §10 System calls — Mechanism (`tarwin/spec-audit/foundation/10-system-calls`) — `spec-audit/foundation/SpecAudit10SystemCalls.swift`.
-        """#)
+        DocLink(title: "§10 System calls — Mechanism (`tarwin/spec-audit/foundation/10-system-calls`) — `spec-audit/foundation/SpecAudit10SystemCalls.swift`.", destination: "doc:tarwin/spec-audit/foundation/10-system-calls")
 
-        DocText(#"""
-        §11 Processes, jobs and threads — Mechanism (`tarwin/spec-audit/foundation/11-processes-jobs-and-threads`) — `spec-audit/foundation/SpecAudit11ProcessesJobsAndThreads.swift`.
-        """#)
+        DocLink(title: "§11 Processes, jobs and threads — Mechanism (`tarwin/spec-audit/foundation/11-processes-jobs-and-threads`) — `spec-audit/foundation/SpecAudit11ProcessesJobsAndThreads.swift`.", destination: "doc:tarwin/spec-audit/foundation/11-processes-jobs-and-threads")
 
-        DocText(#"""
-        §12 Scheduling — Mechanism (`tarwin/spec-audit/foundation/12-scheduling`) — `spec-audit/foundation/SpecAudit12Scheduling.swift`.
-        """#)
+        DocLink(title: "§12 Scheduling — Mechanism (`tarwin/spec-audit/foundation/12-scheduling`) — `spec-audit/foundation/SpecAudit12Scheduling.swift`.", destination: "doc:tarwin/spec-audit/foundation/12-scheduling")
 
-        DocText(#"""
-        §13 Virtual memory — Mechanism (`tarwin/spec-audit/foundation/13-virtual-memory`) — `spec-audit/foundation/SpecAudit13VirtualMemory.swift`.
-        """#)
+        DocLink(title: "§13 Virtual memory — Mechanism (`tarwin/spec-audit/foundation/13-virtual-memory`) — `spec-audit/foundation/SpecAudit13VirtualMemory.swift`.", destination: "doc:tarwin/spec-audit/foundation/13-virtual-memory")
 
-        DocText(#"""
-        §14 Kernel memory allocation — Partial (`tarwin/spec-audit/foundation/14-kernel-memory-allocation`) — `spec-audit/foundation/SpecAudit14KernelMemoryAllocation.swift`.
-        """#)
+        DocLink(title: "§14 Kernel memory allocation — Partial (`tarwin/spec-audit/foundation/14-kernel-memory-allocation`) — `spec-audit/foundation/SpecAudit14KernelMemoryAllocation.swift`.", destination: "doc:tarwin/spec-audit/foundation/14-kernel-memory-allocation")
 
-        DocText(#"""
-        §15 Synchronization — Mechanism (`tarwin/spec-audit/foundation/15-synchronization`) — `spec-audit/foundation/SpecAudit15Synchronization.swift`.
-        """#)
+        DocLink(title: "§15 Synchronization — Mechanism (`tarwin/spec-audit/foundation/15-synchronization`) — `spec-audit/foundation/SpecAudit15Synchronization.swift`.", destination: "doc:tarwin/spec-audit/foundation/15-synchronization")
 
-        DocText(#"""
-        §16 Inter-process communication — Mechanism (`tarwin/spec-audit/foundation/16-inter-process-communication`) — `spec-audit/foundation/SpecAudit16InterProcessCommunication.swift`.
-        """#)
+        DocLink(title: "§16 Inter-process communication — Mechanism (`tarwin/spec-audit/foundation/16-inter-process-communication`) — `spec-audit/foundation/SpecAudit16InterProcessCommunication.swift`.", destination: "doc:tarwin/spec-audit/foundation/16-inter-process-communication")
 
-        DocText(#"""
-        §17 Time and timers — Partial (`tarwin/spec-audit/foundation/17-time-and-timers`) — `spec-audit/foundation/SpecAudit17TimeAndTimers.swift`.
-        """#)
+        DocLink(title: "§17 Time and timers — Partial (`tarwin/spec-audit/foundation/17-time-and-timers`) — `spec-audit/foundation/SpecAudit17TimeAndTimers.swift`.", destination: "doc:tarwin/spec-audit/foundation/17-time-and-timers")
 
-        DocText(#"""
-        §18 Interrupts, exceptions and traps — Partial (`tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps`) — `spec-audit/foundation/SpecAudit18InterruptsExceptionsAndTraps.swift`.
-        """#)
+        DocLink(title: "§18 Interrupts, exceptions and traps — Partial (`tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps`) — `spec-audit/foundation/SpecAudit18InterruptsExceptionsAndTraps.swift`.", destination: "doc:tarwin/spec-audit/foundation/18-interrupts-exceptions-and-traps")
 
         DocText("Specification audit — systems sections").docHeading(2).tocID("catalogue-spec-audit-systems")
 
-        DocText(#"""
-        Tarwin specification audit — systems (`tarwin/spec-audit/systems`) — `spec-audit/systems/SystemsSpecAuditIndex.swift`.
-        """#)
+        DocLink(title: "Tarwin specification audit — systems (`tarwin/spec-audit/systems`) — `spec-audit/systems/SystemsSpecAuditIndex.swift`.", destination: "doc:tarwin/spec-audit/systems")
 
-        DocText(#"""
-        Tarwin systems specification audit verification (`tarwin/spec-audit/systems/conversion-verification`) — `spec-audit/systems/SystemsSpecAuditConversionVerification.swift`.
-        """#)
+        DocLink(title: "Tarwin systems specification audit verification (`tarwin/spec-audit/systems/conversion-verification`) — `spec-audit/systems/SystemsSpecAuditConversionVerification.swift`.", destination: "doc:tarwin/spec-audit/systems/conversion-verification")
 
-        DocText(#"""
-        §19 Device access and the kernel side of DeviceKit — Partial (`tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`) — `spec-audit/systems/Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift`.
-        """#)
+        DocLink(title: "§19 Device access and the kernel side of DeviceKit — Partial (`tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit`) — `spec-audit/systems/Section19DeviceAccessAndKernelSideOfDeviceKitAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/19-device-access-and-the-kernel-side-of-devicekit")
 
-        DocText(#"""
-        §20 Storage — Partial (`tarwin/spec-audit/systems/20-storage`) — `spec-audit/systems/Section20StorageAudit.swift`.
-        """#)
+        DocLink(title: "§20 Storage — Partial (`tarwin/spec-audit/systems/20-storage`) — `spec-audit/systems/Section20StorageAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/20-storage")
 
-        DocText(#"""
-        §21 Networking — Partial (`tarwin/spec-audit/systems/21-networking`) — `spec-audit/systems/Section21NetworkingAudit.swift`.
-        """#)
+        DocLink(title: "§21 Networking — Partial (`tarwin/spec-audit/systems/21-networking`) — `spec-audit/systems/Section21NetworkingAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/21-networking")
 
-        DocText(#"""
-        §22 GPU and accelerator support — Partial (`tarwin/spec-audit/systems/22-gpu-and-accelerator-support`) — `spec-audit/systems/Section22GPUAndAcceleratorSupportAudit.swift`.
-        """#)
+        DocLink(title: "§22 GPU and accelerator support — Partial (`tarwin/spec-audit/systems/22-gpu-and-accelerator-support`) — `spec-audit/systems/Section22GPUAndAcceleratorSupportAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/22-gpu-and-accelerator-support")
 
-        DocText(#"""
-        §23 The hypervisor — Partial (`tarwin/spec-audit/systems/23-the-hypervisor`) — `spec-audit/systems/Section23HypervisorAudit.swift`.
-        """#)
+        DocLink(title: "§23 The hypervisor — Partial (`tarwin/spec-audit/systems/23-the-hypervisor`) — `spec-audit/systems/Section23HypervisorAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/23-the-hypervisor")
 
-        DocText(#"""
-        §24 The reference virtual machine monitor — Partial (`tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor`) — `spec-audit/systems/Section24ReferenceVirtualMachineMonitorAudit.swift`.
-        """#)
+        DocLink(title: "§24 The reference virtual machine monitor — Partial (`tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor`) — `spec-audit/systems/Section24ReferenceVirtualMachineMonitorAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/24-the-reference-virtual-machine-monitor")
 
-        DocText(#"""
-        §25 Security — Partial (`tarwin/spec-audit/systems/25-security`) — `spec-audit/systems/Section25SecurityAudit.swift`.
-        """#)
+        DocLink(title: "§25 Security — Partial (`tarwin/spec-audit/systems/25-security`) — `spec-audit/systems/Section25SecurityAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/25-security")
 
-        DocText(#"""
-        §26 Power and thermal management — Mechanism (`tarwin/spec-audit/systems/26-power-and-thermal-management`) — `spec-audit/systems/Section26PowerAndThermalManagementAudit.swift`.
-        """#)
+        DocLink(title: "§26 Power and thermal management — Mechanism (`tarwin/spec-audit/systems/26-power-and-thermal-management`) — `spec-audit/systems/Section26PowerAndThermalManagementAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/26-power-and-thermal-management")
 
-        DocText(#"""
-        §27 Probes — Partial (`tarwin/spec-audit/systems/27-probes`) — `spec-audit/systems/Section27ProbesAudit.swift`.
-        """#)
+        DocLink(title: "§27 Probes — Partial (`tarwin/spec-audit/systems/27-probes`) — `spec-audit/systems/Section27ProbesAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/27-probes")
 
-        DocText(#"""
-        §28 Observability and debugging — Partial (`tarwin/spec-audit/systems/28-observability-and-debugging`) — `spec-audit/systems/Section28ObservabilityAndDebuggingAudit.swift`.
-        """#)
+        DocLink(title: "§28 Observability and debugging — Partial (`tarwin/spec-audit/systems/28-observability-and-debugging`) — `spec-audit/systems/Section28ObservabilityAndDebuggingAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/28-observability-and-debugging")
 
-        DocText(#"""
-        §29 Updates and soft reboot — Mechanism (`tarwin/spec-audit/systems/29-updates-and-soft-reboot`) — `spec-audit/systems/Section29UpdatesAndSoftRebootAudit.swift`.
-        """#)
+        DocLink(title: "§29 Updates and soft reboot — Mechanism (`tarwin/spec-audit/systems/29-updates-and-soft-reboot`) — `spec-audit/systems/Section29UpdatesAndSoftRebootAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/29-updates-and-soft-reboot")
 
-        DocText(#"""
-        §30 Panics, watchdogs and recovery — Partial (`tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery`) — `spec-audit/systems/Section30PanicsWatchdogsAndRecoveryAudit.swift`.
-        """#)
+        DocLink(title: "§30 Panics, watchdogs and recovery — Partial (`tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery`) — `spec-audit/systems/Section30PanicsWatchdogsAndRecoveryAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/30-panics-watchdogs-and-recovery")
 
-        DocText(#"""
-        §31 LibTessera on Tarwin — Partial (`tarwin/spec-audit/systems/31-libtessera-on-tarwin`) — `spec-audit/systems/Section31LibTesseraOnTarwinAudit.swift`.
-        """#)
+        DocLink(title: "§31 LibTessera on Tarwin — Partial (`tarwin/spec-audit/systems/31-libtessera-on-tarwin`) — `spec-audit/systems/Section31LibTesseraOnTarwinAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/31-libtessera-on-tarwin")
 
-        DocText(#"""
-        §32 Limits — Partial (`tarwin/spec-audit/systems/32-limits`) — `spec-audit/systems/Section32LimitsAudit.swift`.
-        """#)
+        DocLink(title: "§32 Limits — Partial (`tarwin/spec-audit/systems/32-limits`) — `spec-audit/systems/Section32LimitsAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/32-limits")
 
-        DocText(#"""
-        §33 Versioning — Mechanism (`tarwin/spec-audit/systems/33-versioning`) — `spec-audit/systems/Section33VersioningAudit.swift`.
-        """#)
+        DocLink(title: "§33 Versioning — Mechanism (`tarwin/spec-audit/systems/33-versioning`) — `spec-audit/systems/Section33VersioningAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/33-versioning")
 
-        DocText(#"""
-        §34 Conformance and performance — Gap (`tarwin/spec-audit/systems/34-conformance-and-performance`) — `spec-audit/systems/Section34ConformanceAndPerformanceAudit.swift`.
-        """#)
+        DocLink(title: "§34 Conformance and performance — Gap (`tarwin/spec-audit/systems/34-conformance-and-performance`) — `spec-audit/systems/Section34ConformanceAndPerformanceAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/34-conformance-and-performance")
 
-        DocText(#"""
-        §35 Diagnostics — Partial (`tarwin/spec-audit/systems/35-diagnostics`) — `spec-audit/systems/Section35DiagnosticsAudit.swift`.
-        """#)
+        DocLink(title: "§35 Diagnostics — Partial (`tarwin/spec-audit/systems/35-diagnostics`) — `spec-audit/systems/Section35DiagnosticsAudit.swift`.", destination: "doc:tarwin/spec-audit/systems/35-diagnostics")
 
         DocText("Validation and operator guides").docHeading(2).tocID("catalogue-validation")
 
-        DocText(#"""
-        Tarwin validation, boot and hosted operation (`tarwin/validation`) — `validation/ValidationGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin validation, boot and hosted operation (`tarwin/validation`) — `validation/ValidationGuide.swift`.", destination: "doc:tarwin/validation")
 
-        DocText(#"""
-        Tarwin operator-guide conversion integrity (`tarwin/validation/conversion-integrity`) — `validation/ConversionIntegrity.swift`.
-        """#)
+        DocLink(title: "Tarwin operator-guide conversion integrity (`tarwin/validation/conversion-integrity`) — `validation/ConversionIntegrity.swift`.", destination: "doc:tarwin/validation/conversion-integrity")
 
-        DocText(#"""
-        Tarwin 26.11.1 acceptance (`tarwin/validation/acceptance`) — `validation/AcceptanceConformance.swift`.
-        """#)
+        DocLink(title: "Tarwin 26.11.1 acceptance (`tarwin/validation/acceptance`) — `validation/AcceptanceConformance.swift`.", destination: "doc:tarwin/validation/acceptance")
 
-        DocText(#"""
-        Conformance guest (`tarwin/validation/conformance-guest`) — `validation/ConformanceGuest.swift`.
-        """#)
+        DocLink(title: "Conformance guest (`tarwin/validation/conformance-guest`) — `validation/ConformanceGuest.swift`.", destination: "doc:tarwin/validation/conformance-guest")
 
-        DocText(#"""
-        HOSTED composition checks (`tarwin/validation/hosted-composition-checks`) — `validation/HostedCompositionChecks.swift`.
-        """#)
+        DocLink(title: "HOSTED composition checks (`tarwin/validation/hosted-composition-checks`) — `validation/HostedCompositionChecks.swift`.", destination: "doc:tarwin/validation/hosted-composition-checks")
 
-        DocText(#"""
-        Hosted conformance execution (`tarwin/validation/hosted-conformance-execution`) — `validation/HostedConformanceExecution.swift`.
-        """#)
+        DocLink(title: "Hosted conformance execution (`tarwin/validation/hosted-conformance-execution`) — `validation/HostedConformanceExecution.swift`.", destination: "doc:tarwin/validation/hosted-conformance-execution")
 
-        DocText(#"""
-        Hosted I/O acceptance: preflight and witnesses (`tarwin/validation/hosted-io-acceptance`) — `validation/HostedIOAcceptance.swift`.
-        """#)
+        DocLink(title: "Hosted I/O acceptance: preflight and witnesses (`tarwin/validation/hosted-io-acceptance`) — `validation/HostedIOAcceptance.swift`.", destination: "doc:tarwin/validation/hosted-io-acceptance")
 
-        DocText(#"""
-        Tarwin malformed-input harnesses (`tarwin/validation/malformed-input-harnesses`) — `validation/MalformedInputHarnesses.swift`.
-        """#)
+        DocLink(title: "Tarwin malformed-input harnesses (`tarwin/validation/malformed-input-harnesses`) — `validation/MalformedInputHarnesses.swift`.", destination: "doc:tarwin/validation/malformed-input-harnesses")
 
-        DocText(#"""
-        Tarwin massive-scale conformance (`tarwin/validation/massive-scale-conformance`) — `validation/MassiveScaleConformance.swift`.
-        """#)
+        DocLink(title: "Tarwin massive-scale conformance (`tarwin/validation/massive-scale-conformance`) — `validation/MassiveScaleConformance.swift`.", destination: "doc:tarwin/validation/massive-scale-conformance")
 
         DocText("Package-owned validation probes and hosted harnesses").docHeading(3).tocID("catalogue-package-owned-validation")
 
-        DocText(#"""
-        GuestController (`tarwin/validation/virtio-guest-controller`) — `package-owned/VirtioGuestControllerValidation.swift`.
-        """#)
+        DocLink(title: "GuestController (`tarwin/validation/virtio-guest-controller`) — `package-owned/VirtioGuestControllerValidation.swift`.", destination: "doc:tarwin/validation/virtio-guest-controller")
 
-        DocText(#"""
-        aarch64 transfer probe (`tarwin/validation/aarch64-transfer-probe`) — `package-owned/AArch64TransferProbeValidation.swift`.
-        """#)
+        DocLink(title: "aarch64 transfer probe (`tarwin/validation/aarch64-transfer-probe`) — `package-owned/AArch64TransferProbeValidation.swift`.", destination: "doc:tarwin/validation/aarch64-transfer-probe")
 
-        DocText(#"""
-        UEFI firmware interop (`tarwin/validation/uefi-firmware-interop`) — `package-owned/FirmwareProbeValidation.swift`.
-        """#)
+        DocLink(title: "UEFI firmware interop (`tarwin/validation/uefi-firmware-interop`) — `package-owned/FirmwareProbeValidation.swift`.", destination: "doc:tarwin/validation/uefi-firmware-interop")
 
-        DocText(#"""
-        rv64 transfer probe (`tarwin/validation/rv64-transfer-probe`) — `package-owned/RV64TransferProbeValidation.swift`.
-        """#)
+        DocLink(title: "rv64 transfer probe (`tarwin/validation/rv64-transfer-probe`) — `package-owned/RV64TransferProbeValidation.swift`.", destination: "doc:tarwin/validation/rv64-transfer-probe")
 
-        DocText(#"""
-        VHE host exception probe (`tarwin/validation/vhe-host-exception-probe`) — `package-owned/VHEProbeValidation.swift`.
-        """#)
+        DocLink(title: "VHE host exception probe (`tarwin/validation/vhe-host-exception-probe`) — `package-owned/VHEProbeValidation.swift`.", destination: "doc:tarwin/validation/vhe-host-exception-probe")
 
-        DocText(#"""
-        x64 transfer probe (`tarwin/validation/x64-transfer-probe`) — `package-owned/X64TransferProbeValidation.swift`.
-        """#)
+        DocLink(title: "x64 transfer probe (`tarwin/validation/x64-transfer-probe`) — `package-owned/X64TransferProbeValidation.swift`.", destination: "doc:tarwin/validation/x64-transfer-probe")
 
-        DocText(#"""
-        Hosted block device (H4) (`tarwin/validation/hosted-block-device`) — `package-owned/HostedBlockDeviceValidation.swift`.
-        """#)
+        DocLink(title: "Hosted block device (H4) (`tarwin/validation/hosted-block-device`) — `package-owned/HostedBlockDeviceValidation.swift`.", destination: "doc:tarwin/validation/hosted-block-device")
 
-        DocText(#"""
-        AArch64 stage-2 execution diagnostic (`tarwin/validation/aarch64-stage-two-execution`) — `package-owned/ArmStageTwoProbeValidation.swift`.
-        """#)
+        DocLink(title: "AArch64 stage-2 execution diagnostic (`tarwin/validation/aarch64-stage-two-execution`) — `package-owned/ArmStageTwoProbeValidation.swift`.", destination: "doc:tarwin/validation/aarch64-stage-two-execution")
 
-        DocText(#"""
-        Guest-entry and second-level translation diagnostics (§23.2–3) (`tarwin/validation/stage-two-translation-diagnostics`) — `package-owned/StageTwoHarnessValidation.swift`.
-        """#)
+        DocLink(title: "Guest-entry and second-level translation diagnostics (§23.2–3) (`tarwin/validation/stage-two-translation-diagnostics`) — `package-owned/StageTwoHarnessValidation.swift`.", destination: "doc:tarwin/validation/stage-two-translation-diagnostics")
 
-        DocText(#"""
-        The VMX machine monitor (§23.3, decision HV-026) (`tarwin/validation/vmx-machine-monitor`) — `package-owned/VMXMachineValidation.swift`.
-        """#)
+        DocLink(title: "The VMX machine monitor (§23.3, decision HV-026) (`tarwin/validation/vmx-machine-monitor`) — `package-owned/VMXMachineValidation.swift`.", destination: "doc:tarwin/validation/vmx-machine-monitor")
 
-        DocText(#"""
-        Hosted image loading (`tarwin/validation/hosted-image-loading`) — `package-owned/HostedImageLoadingValidation.swift`.
-        """#)
+        DocLink(title: "Hosted image loading (`tarwin/validation/hosted-image-loading`) — `package-owned/HostedImageLoadingValidation.swift`.", destination: "doc:tarwin/validation/hosted-image-loading")
 
-        DocText(#"""
-        Loader execution probe (`tarwin/validation/loader-execution-probe`) — `package-owned/LoaderExecutionProbeValidation.swift`.
-        """#)
+        DocLink(title: "Loader execution probe (`tarwin/validation/loader-execution-probe`) — `package-owned/LoaderExecutionProbeValidation.swift`.", destination: "doc:tarwin/validation/loader-execution-probe")
 
-        DocText(#"""
-        Disposable QEMU signing fixture (`tarwin/validation/qemu-signing-fixture`) — `package-owned/SignFixtureValidation.swift`.
-        """#)
+        DocLink(title: "Disposable QEMU signing fixture (`tarwin/validation/qemu-signing-fixture`) — `package-owned/SignFixtureValidation.swift`.", destination: "doc:tarwin/validation/qemu-signing-fixture")
 
-        DocText(#"""
-        Hosted Tarwin memory (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.
-        """#)
+        DocLink(title: "Hosted Tarwin memory (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.", destination: "doc:tarwin/validation/hosted-memory")
 
-        DocText(#"""
-        Hosted network endpoints and filtering (H4) (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.
-        """#)
+        DocLink(title: "Hosted network endpoints and filtering (H4) (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.", destination: "doc:tarwin/validation/hosted-network-endpoints")
 
-        DocText(#"""
-        tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15 (`tarwin/validation/net-adversarial-audit`) — `package-owned/TarwinNetAuditValidation.swift`.
-        """#)
+        DocLink(title: "tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15 (`tarwin/validation/net-adversarial-audit`) — `package-owned/TarwinNetAuditValidation.swift`.", destination: "doc:tarwin/validation/net-adversarial-audit")
 
-        DocText(#"""
-        Native hit probe (`tarwin/validation/native-hit-probe`) — `package-owned/NativeHitProbeValidation.swift`.
-        """#)
+        DocLink(title: "Native hit probe (`tarwin/validation/native-hit-probe`) — `package-owned/NativeHitProbeValidation.swift`.", destination: "doc:tarwin/validation/native-hit-probe")
 
-        DocText(#"""
-        Security execution probe (`tarwin/validation/security-execution-probe`) — `package-owned/SecurityExecutionProbeValidation.swift`.
-        """#)
+        DocLink(title: "Security execution probe (`tarwin/validation/security-execution-probe`) — `package-owned/SecurityExecutionProbeValidation.swift`.", destination: "doc:tarwin/validation/security-execution-probe")
 
-        DocText(#"""
-        Speculation execution probe (`tarwin/validation/speculation-execution-probe`) — `package-owned/SpeculationExecutionProbeValidation.swift`.
-        """#)
+        DocLink(title: "Speculation execution probe (`tarwin/validation/speculation-execution-probe`) — `package-owned/SpeculationExecutionProbeValidation.swift`.", destination: "doc:tarwin/validation/speculation-execution-probe")
 
-        DocText(#"""
-        Hosted gate protocol, version 1 (`tarwin/validation/hosted-gate-protocol`) — `package-owned/HostedGateProtocolValidation.swift`.
-        """#)
+        DocLink(title: "Hosted gate protocol, version 1 (`tarwin/validation/hosted-gate-protocol`) — `package-owned/HostedGateProtocolValidation.swift`.", destination: "doc:tarwin/validation/hosted-gate-protocol")
 
-        DocText(#"""
-        Execution code in a firmware guest (`tarwin/validation/execution-code-firmware-guest`) — `package-owned/ExecutionProbeValidation.swift`.
-        """#)
+        DocLink(title: "Execution code in a firmware guest (`tarwin/validation/execution-code-firmware-guest`) — `package-owned/ExecutionProbeValidation.swift`.", destination: "doc:tarwin/validation/execution-code-firmware-guest")
 
-        DocText(#"""
-        System calls from a user process, on a target (`tarwin/validation/user-trap-probe`) — `package-owned/UserTrapProbeValidation.swift`.
-        """#)
+        DocLink(title: "System calls from a user process, on a target (`tarwin/validation/user-trap-probe`) — `package-owned/UserTrapProbeValidation.swift`.", destination: "doc:tarwin/validation/user-trap-probe")
 
-        DocText(#"""
-        Hosted TRFS mount and shared folders (H4) (`tarwin/validation/hosted-trfs-mount-shared-folders`) — `package-owned/HostedTRFSValidation.swift`.
-        """#)
+        DocLink(title: "Hosted TRFS mount and shared folders (H4) (`tarwin/validation/hosted-trfs-mount-shared-folders`) — `package-owned/HostedTRFSValidation.swift`.", destination: "doc:tarwin/validation/hosted-trfs-mount-shared-folders")
 
-        DocText(#"""
-        Debug guest storage check (`tarwin/validation/debug-guest-storage-check`) — `package-owned/GuestIOValidation.swift`.
-        """#)
+        DocLink(title: "Debug guest storage check (`tarwin/validation/debug-guest-storage-check`) — `package-owned/GuestIOValidation.swift`.", destination: "doc:tarwin/validation/debug-guest-storage-check")
 
-        DocText(#"""
-        Platform implementation status — 26.11.1 (`tarwin/validation/platform-implementation-status`) — `package-owned/PlatformImplementationStatus.swift`.
-        """#)
+        DocLink(title: "Platform implementation status — 26.11.1 (`tarwin/validation/platform-implementation-status`) — `package-owned/PlatformImplementationStatus.swift`.", destination: "doc:tarwin/validation/platform-implementation-status")
 
-        DocText(#"""
-        Tarwin conformance harness (`tarwin/conformance/harness`) — `conformance/ConformanceHarness.swift`.
-        """#)
+        DocLink(title: "Tarwin conformance harness (`tarwin/conformance/harness`) — `conformance/ConformanceHarness.swift`.", destination: "doc:tarwin/conformance/harness")
 
-        DocText(#"""
-        Tarwin limit conformance (`tarwin/conformance/limits`) — `conformance/LimitEvidence.swift`.
-        """#)
+        DocLink(title: "Tarwin limit conformance (`tarwin/conformance/limits`) — `conformance/LimitEvidence.swift`.", destination: "doc:tarwin/conformance/limits")
 
-        DocText(#"""
-        Tarwin performance evidence (`tarwin/conformance/performance`) — `conformance/PerformanceEvidence.swift`.
-        """#)
+        DocLink(title: "Tarwin performance evidence (`tarwin/conformance/performance`) — `conformance/PerformanceEvidence.swift`.", destination: "doc:tarwin/conformance/performance")
 
         DocText("Boot and release-packaging operator contracts").docHeading(2).tocID("catalogue-package-owned")
 
-        DocText(#"""
-        Processor startup and machine security (`tarwin/boot/processor-startup`) — `tarwin-boot/ProcessorStartup.swift`.
-        """#)
+        DocLink(title: "Processor startup and machine security (`tarwin/boot/processor-startup`) — `tarwin-boot/ProcessorStartup.swift`.", destination: "doc:tarwin/boot/processor-startup")
 
-        DocText(#"""
-        Kernel boot handoff (`tarwin/boot/handoff`) — `tarwin-boot/BootHandoff.swift`.
-        """#)
+        DocLink(title: "Kernel boot handoff (`tarwin/boot/handoff`) — `tarwin-boot/BootHandoff.swift`.", destination: "doc:tarwin/boot/handoff")
 
-        DocText(#"""
-        Measured boot and firmware services (`tarwin/boot/measured-boot`) — `tarwin-boot/MeasuredBoot.swift`.
-        """#)
+        DocLink(title: "Measured boot and firmware services (`tarwin/boot/measured-boot`) — `tarwin-boot/MeasuredBoot.swift`.", destination: "doc:tarwin/boot/measured-boot")
 
-        DocText(#"""
-        Early debug console authority (`tarwin/boot/early-debug-console`) — `tarwin-boot/EarlyDebugConsole.swift`.
-        """#)
+        DocLink(title: "Early debug console authority (`tarwin/boot/early-debug-console`) — `tarwin-boot/EarlyDebugConsole.swift`.", destination: "doc:tarwin/boot/early-debug-console")
 
-        DocText(#"""
-        End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.
-        """#)
+        DocLink(title: "End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.", destination: "doc:tarwin/boot/end-to-end-validation")
 
-        DocText(#"""
-        tarboot raw payload for SoC boot chains (`tarwin/boot/soc-chain-operator-contract`) — `package-owned/SoCChainOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarboot raw payload for SoC boot chains (`tarwin/boot/soc-chain-operator-contract`) — `package-owned/SoCChainOperatorContract.swift`.", destination: "doc:tarwin/boot/soc-chain-operator-contract")
 
-        DocText(#"""
-        tarboot as a PE32+ UEFI application (`tarwin/boot/uefi-chain-operator-contract`) — `package-owned/UEFIChainOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarboot as a PE32+ UEFI application (`tarwin/boot/uefi-chain-operator-contract`) — `package-owned/UEFIChainOperatorContract.swift`.", destination: "doc:tarwin/boot/uefi-chain-operator-contract")
 
-        DocText(#"""
-        packaging (`tarwin/release-packaging`) — `package-owned/ReleasePackaging.swift`.
-        """#)
+        DocLink(title: "packaging (`tarwin/release-packaging`) — `package-owned/ReleasePackaging.swift`.", destination: "doc:tarwin/release-packaging")
 
         DocText("libtessera pages").docHeading(2).tocID("catalogue-libtessera")
 
-        DocText(#"""
-        LibTessera native architecture (`tarwin/libtessera/architecture`) — `libtessera/Architecture.swift`.
-        """#)
+        DocLink(title: "LibTessera native architecture (`tarwin/libtessera/architecture`) — `libtessera/Architecture.swift`.", destination: "doc:tarwin/libtessera/architecture")
 
-        DocText(#"""
-        LibTessera channel wire format (`tarwin/libtessera/wire-format`) — `libtessera/WireFormat.swift`.
-        """#)
+        DocLink(title: "LibTessera channel wire format (`tarwin/libtessera/wire-format`) — `libtessera/WireFormat.swift`.", destination: "doc:tarwin/libtessera/wire-format")
 
-        DocText(#"""
-        LibTessera submission rings (`tarwin/libtessera/submission-rings`) — `libtessera/SubmissionRings.swift`.
-        """#)
+        DocLink(title: "LibTessera submission rings (`tarwin/libtessera/submission-rings`) — `libtessera/SubmissionRings.swift`.", destination: "doc:tarwin/libtessera/submission-rings")
 
-        DocText(#"""
-        LibTessera System services (`tarwin/libtessera/system-services`) — `libtessera/SystemServices.swift`.
-        """#)
+        DocLink(title: "LibTessera System services (`tarwin/libtessera/system-services`) — `libtessera/SystemServices.swift`.", destination: "doc:tarwin/libtessera/system-services")
 
-        DocText(#"""
-        LibTessera startup and runtime (`tarwin/libtessera/startup-runtime`) — `libtessera/StartupAndRuntime.swift`.
-        """#)
+        DocLink(title: "LibTessera startup and runtime (`tarwin/libtessera/startup-runtime`) — `libtessera/StartupAndRuntime.swift`.", destination: "doc:tarwin/libtessera/startup-runtime")
 
-        DocText(#"""
-        LibTessera user trace rings (`tarwin/libtessera/trace-rings`) — `libtessera/TraceRings.swift`.
-        """#)
+        DocLink(title: "LibTessera user trace rings (`tarwin/libtessera/trace-rings`) — `libtessera/TraceRings.swift`.", destination: "doc:tarwin/libtessera/trace-rings")
 
-        DocText(#"""
-        LibTessera grants and presence (`tarwin/libtessera/grants-presence`) — `libtessera/GrantsAndPresence.swift`.
-        """#)
+        DocLink(title: "LibTessera grants and presence (`tarwin/libtessera/grants-presence`) — `libtessera/GrantsAndPresence.swift`.", destination: "doc:tarwin/libtessera/grants-presence")
 
-        DocText(#"""
-        LibTessera network endpoints (`tarwin/libtessera/network-endpoints`) — `libtessera/NetworkEndpoints.swift`.
-        """#)
+        DocLink(title: "LibTessera network endpoints (`tarwin/libtessera/network-endpoints`) — `libtessera/NetworkEndpoints.swift`.", destination: "doc:tarwin/libtessera/network-endpoints")
 
-        DocText(#"""
-        LibTessera stream formats (`tarwin/libtessera/stream-formats`) — `libtessera/StreamFormats.swift`.
-        """#)
+        DocLink(title: "LibTessera stream formats (`tarwin/libtessera/stream-formats`) — `libtessera/StreamFormats.swift`.", destination: "doc:tarwin/libtessera/stream-formats")
 
-        DocText(#"""
-        LibTessera performance sessions (`tarwin/libtessera/performance-sessions`) — `libtessera/PerformanceSessions.swift`.
-        """#)
+        DocLink(title: "LibTessera performance sessions (`tarwin/libtessera/performance-sessions`) — `libtessera/PerformanceSessions.swift`.", destination: "doc:tarwin/libtessera/performance-sessions")
 
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
 
-        DocText(#"""
-        Tarwin release packaging (`tarwin/packaging`) — `packaging/PackagingGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin release packaging (`tarwin/packaging`) — `packaging/PackagingGuide.swift`.", destination: "doc:tarwin/packaging")
 
-        DocText(#"""
-        Tarwin mirror distribution (`tarwin/packaging/mirror-distribution`) — `packaging/MirrorDistribution.swift`.
-        """#)
+        DocLink(title: "Tarwin mirror distribution (`tarwin/packaging/mirror-distribution`) — `packaging/MirrorDistribution.swift`.", destination: "doc:tarwin/packaging/mirror-distribution")
 
-        DocText(#"""
-        Tarwin packaging operations (`tarwin/packaging/operations`) — `packaging/PackagingOperations.swift`.
-        """#)
+        DocLink(title: "Tarwin packaging operations (`tarwin/packaging/operations`) — `packaging/PackagingOperations.swift`.", destination: "doc:tarwin/packaging/operations")
 
-        DocText(#"""
-        Tarwin release artifacts (`tarwin/packaging/release-artifacts`) — `packaging/ReleaseArtifacts.swift`.
-        """#)
+        DocLink(title: "Tarwin release artifacts (`tarwin/packaging/release-artifacts`) — `packaging/ReleaseArtifacts.swift`.", destination: "doc:tarwin/packaging/release-artifacts")
 
         DocText("tarboot boot chain").docHeading(2).tocID("catalogue-tarboot")
 
-        DocText(#"""
-        tarboot boot-chain architecture (`tarwin/tarboot/architecture`) — `tarboot/Architecture.swift`.
-        """#)
+        DocLink(title: "tarboot boot-chain architecture (`tarwin/tarboot/architecture`) — `tarboot/Architecture.swift`.", destination: "doc:tarwin/tarboot/architecture")
 
-        DocText(#"""
-        tarboot measured boot and handoff (`tarwin/tarboot/measured-boot-handoff`) — `tarboot/MeasuredBootHandoff.swift`.
-        """#)
+        DocLink(title: "tarboot measured boot and handoff (`tarwin/tarboot/measured-boot-handoff`) — `tarboot/MeasuredBootHandoff.swift`.", destination: "doc:tarwin/tarboot/measured-boot-handoff")
 
-        DocText(#"""
-        tarboot platform admission (`tarwin/tarboot/platform-admission`) — `tarboot/PlatformAdmission.swift`.
-        """#)
+        DocLink(title: "tarboot platform admission (`tarwin/tarboot/platform-admission`) — `tarboot/PlatformAdmission.swift`.", destination: "doc:tarwin/tarboot/platform-admission")
 
-        DocText(#"""
-        tarboot native-image admission evidence (`tarwin/tarboot/image-admission-evidence`) — `tarboot/BootImageAdmissionEvidence.swift`.
-        """#)
+        DocLink(title: "tarboot native-image admission evidence (`tarwin/tarboot/image-admission-evidence`) — `tarboot/BootImageAdmissionEvidence.swift`.", destination: "doc:tarwin/tarboot/image-admission-evidence")
 
-        DocText(#"""
-        tarboot kernel command options (`tarwin/tarboot/kernel-command-options`) — `tarboot/BootCommandOptions.swift`.
-        """#)
+        DocLink(title: "tarboot kernel command options (`tarwin/tarboot/kernel-command-options`) — `tarboot/BootCommandOptions.swift`.", destination: "doc:tarwin/tarboot/kernel-command-options")
 
-        DocText(#"""
-        tarboot kernel placement (`tarwin/tarboot/kernel-placement`) — `tarboot/KernelPlacement.swift`.
-        """#)
+        DocLink(title: "tarboot kernel placement (`tarwin/tarboot/kernel-placement`) — `tarboot/KernelPlacement.swift`.", destination: "doc:tarwin/tarboot/kernel-placement")
 
         DocText("Driver contracts").docHeading(2).tocID("catalogue-drivers")
 
-        DocText(#"""
-        Driver evidence and ownership (`tarwin/drivers/evidence-ownership`) — `drivers/DriverEvidenceModel.swift`.
-        """#)
+        DocLink(title: "Driver evidence and ownership (`tarwin/drivers/evidence-ownership`) — `drivers/DriverEvidenceModel.swift`.", destination: "doc:tarwin/drivers/evidence-ownership")
 
-        DocText(#"""
-        Zoned storage drivers (`tarwin/drivers/zoned-storage`) — `drivers/ZonedStorage.swift`.
-        """#)
+        DocLink(title: "Zoned storage drivers (`tarwin/drivers/zoned-storage`) — `drivers/ZonedStorage.swift`.", destination: "doc:tarwin/drivers/zoned-storage")
 
-        DocText(#"""
-        SCMI platform sensors (`tarwin/drivers/scmi-sensors`) — `drivers/SCMISensors.swift`.
-        """#)
+        DocLink(title: "SCMI platform sensors (`tarwin/drivers/scmi-sensors`) — `drivers/SCMISensors.swift`.", destination: "doc:tarwin/drivers/scmi-sensors")
 
-        DocText(#"""
-        ACPI thermal evidence (`tarwin/drivers/acpi-thermal-evidence`) — `drivers/ACPIThermalEvidence.swift`.
-        """#)
+        DocLink(title: "ACPI thermal evidence (`tarwin/drivers/acpi-thermal-evidence`) — `drivers/ACPIThermalEvidence.swift`.", destination: "doc:tarwin/drivers/acpi-thermal-evidence")
 
-        DocText(#"""
-        ACPI thermal relationships (`tarwin/drivers/acpi-thermal-relationships`) — `drivers/ACPIThermalRelationships.swift`.
-        """#)
+        DocLink(title: "ACPI thermal relationships (`tarwin/drivers/acpi-thermal-relationships`) — `drivers/ACPIThermalRelationships.swift`.", destination: "doc:tarwin/drivers/acpi-thermal-relationships")
 
-        DocText(#"""
-        SPI and the PL022 controller (`tarwin/drivers/spi-pl022`) — `drivers/PL022SPI.swift`.
-        """#)
+        DocLink(title: "SPI and the PL022 controller (`tarwin/drivers/spi-pl022`) — `drivers/PL022SPI.swift`.", destination: "doc:tarwin/drivers/spi-pl022")
 
-        DocText(#"""
-        DesignWare I2C high-speed mode (`tarwin/drivers/designware-i2c-high-speed`) — `drivers/DesignWareI2CHighSpeed.swift`.
-        """#)
+        DocLink(title: "DesignWare I2C high-speed mode (`tarwin/drivers/designware-i2c-high-speed`) — `drivers/DesignWareI2CHighSpeed.swift`.", destination: "doc:tarwin/drivers/designware-i2c-high-speed")
 
-        DocText(#"""
-        GPIO-controlled SPI chip selects (`tarwin/drivers/spi-gpio-chip-selects`) — `drivers/GPIOSPIChipSelects.swift`.
-        """#)
+        DocLink(title: "GPIO-controlled SPI chip selects (`tarwin/drivers/spi-gpio-chip-selects`) — `drivers/GPIOSPIChipSelects.swift`.", destination: "doc:tarwin/drivers/spi-gpio-chip-selects")
 
-        DocText(#"""
-        GPIO pin muxing (`tarwin/drivers/pin-control-gpio`) — `drivers/PinControlGPIO.swift`.
-        """#)
+        DocLink(title: "GPIO pin muxing (`tarwin/drivers/pin-control-gpio`) — `drivers/PinControlGPIO.swift`.", destination: "doc:tarwin/drivers/pin-control-gpio")
 
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
 
-        DocText(#"""
-        Tarwin aarch64 architecture (`tarwin/arch-aarch64`) — `tarwin-arch-aarch64/ArchitectureOverview.swift`.
-        """#)
+        DocLink(title: "Tarwin aarch64 architecture (`tarwin/arch-aarch64`) — `tarwin-arch-aarch64/ArchitectureOverview.swift`.", destination: "doc:tarwin/arch-aarch64")
 
-        DocText(#"""
-        aarch64 execution protection (`tarwin/arch-aarch64/execution-protection`) — `tarwin-arch-aarch64/ExecutionProtection.swift`.
-        """#)
+        DocLink(title: "aarch64 execution protection (`tarwin/arch-aarch64/execution-protection`) — `tarwin-arch-aarch64/ExecutionProtection.swift`.", destination: "doc:tarwin/arch-aarch64/execution-protection")
 
-        DocText(#"""
-        aarch64 firmware, power and hypervisor boundary (`tarwin/arch-aarch64/firmware-power-hypervisor`) — `tarwin-arch-aarch64/FirmwarePowerHypervisor.swift`.
-        """#)
+        DocLink(title: "aarch64 firmware, power and hypervisor boundary (`tarwin/arch-aarch64/firmware-power-hypervisor`) — `tarwin-arch-aarch64/FirmwarePowerHypervisor.swift`.", destination: "doc:tarwin/arch-aarch64/firmware-power-hypervisor")
 
-        DocText(#"""
-        aarch64 interrupts and time (`tarwin/arch-aarch64/interrupts-time`) — `tarwin-arch-aarch64/InterruptsAndTime.swift`.
-        """#)
+        DocLink(title: "aarch64 interrupts and time (`tarwin/arch-aarch64/interrupts-time`) — `tarwin-arch-aarch64/InterruptsAndTime.swift`.", destination: "doc:tarwin/arch-aarch64/interrupts-time")
 
-        DocText(#"""
-        aarch64 memory and translation (`tarwin/arch-aarch64/memory-translation`) — `tarwin-arch-aarch64/MemoryAndTranslation.swift`.
-        """#)
+        DocLink(title: "aarch64 memory and translation (`tarwin/arch-aarch64/memory-translation`) — `tarwin-arch-aarch64/MemoryAndTranslation.swift`.", destination: "doc:tarwin/arch-aarch64/memory-translation")
 
-        DocText(#"""
-        aarch64 stage-two translation control (`tarwin/arch-aarch64/stage-two-translation-control`) — `tarwin-arch-aarch64/HypervisorStageTwoTranslation.swift`.
-        """#)
+        DocLink(title: "aarch64 stage-two translation control (`tarwin/arch-aarch64/stage-two-translation-control`) — `tarwin-arch-aarch64/HypervisorStageTwoTranslation.swift`.", destination: "doc:tarwin/arch-aarch64/stage-two-translation-control")
 
-        DocText(#"""
-        aarch64 nested virtualization (`tarwin/arch-aarch64/nested-virtualization`) — `tarwin-arch-aarch64/NestedVirtualization.swift`.
-        """#)
+        DocLink(title: "aarch64 nested virtualization (`tarwin/arch-aarch64/nested-virtualization`) — `tarwin-arch-aarch64/NestedVirtualization.swift`.", destination: "doc:tarwin/arch-aarch64/nested-virtualization")
 
-        DocText(#"""
-        aarch64 Arm CCA realms (`tarwin/arch-aarch64/arm-cca-realms`) — `tarwin-arch-aarch64/ConfidentialComputing.swift`.
-        """#)
+        DocLink(title: "aarch64 Arm CCA realms (`tarwin/arch-aarch64/arm-cca-realms`) — `tarwin-arch-aarch64/ConfidentialComputing.swift`.", destination: "doc:tarwin/arch-aarch64/arm-cca-realms")
 
         DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
 
-        DocText(#"""
-        Hosted translation-cache validation (`tarwin/arch-hosted/memory-validation`) — `tarwin-arch-hosted/HostedMemoryValidation.swift`.
-        """#)
+        DocLink(title: "Hosted translation-cache validation (`tarwin/arch-hosted/memory-validation`) — `tarwin-arch-hosted/HostedMemoryValidation.swift`.", destination: "doc:tarwin/arch-hosted/memory-validation")
 
-        DocText(#"""
-        Hosted protected-memory validation (`tarwin/arch-hosted/protected-memory`) — `tarwin-arch-hosted/HostedProtectedMemoryValidation.swift`.
-        """#)
+        DocLink(title: "Hosted protected-memory validation (`tarwin/arch-hosted/protected-memory`) — `tarwin-arch-hosted/HostedProtectedMemoryValidation.swift`.", destination: "doc:tarwin/arch-hosted/protected-memory")
 
-        DocText(#"""
-        Hosted TPM protected-state validation (`tarwin/arch-hosted/tpm-protected-state`) — `tarwin-arch-hosted/HostedTPMProtectedStateValidation.swift`.
-        """#)
+        DocLink(title: "Hosted TPM protected-state validation (`tarwin/arch-hosted/tpm-protected-state`) — `tarwin-arch-hosted/HostedTPMProtectedStateValidation.swift`.", destination: "doc:tarwin/arch-hosted/tpm-protected-state")
 
-        DocText(#"""
-        Hosted device-interrupt validation (`tarwin/arch-hosted/device-interrupts`) — `tarwin-arch-hosted/HostedDeviceInterruptValidation.swift`.
-        """#)
+        DocLink(title: "Hosted device-interrupt validation (`tarwin/arch-hosted/device-interrupts`) — `tarwin-arch-hosted/HostedDeviceInterruptValidation.swift`.", destination: "doc:tarwin/arch-hosted/device-interrupts")
 
-        DocText(#"""
-        Hosted doorbell validation (`tarwin/arch-hosted/device-doorbells`) — `tarwin-arch-hosted/HostedDoorbellValidation.swift`.
-        """#)
+        DocLink(title: "Hosted doorbell validation (`tarwin/arch-hosted/device-doorbells`) — `tarwin-arch-hosted/HostedDoorbellValidation.swift`.", destination: "doc:tarwin/arch-hosted/device-doorbells")
 
-        DocText(#"""
-        Hosted firmware validation (`tarwin/arch-hosted/device-firmware`) — `tarwin-arch-hosted/HostedFirmwareValidation.swift`.
-        """#)
+        DocLink(title: "Hosted firmware validation (`tarwin/arch-hosted/device-firmware`) — `tarwin-arch-hosted/HostedFirmwareValidation.swift`.", destination: "doc:tarwin/arch-hosted/device-firmware")
 
-        DocText(#"""
-        Hosted serial-console validation (`tarwin/arch-hosted/serial-console`) — `tarwin-arch-hosted/HostedBootConsoleValidation.swift`.
-        """#)
+        DocLink(title: "Hosted serial-console validation (`tarwin/arch-hosted/serial-console`) — `tarwin-arch-hosted/HostedBootConsoleValidation.swift`.", destination: "doc:tarwin/arch-hosted/serial-console")
 
-        DocText(#"""
-        Hosted runtime-services validation (`tarwin/arch-hosted/runtime-services`) — `tarwin-arch-hosted/HostedRuntimeServicesValidation.swift`.
-        """#)
+        DocLink(title: "Hosted runtime-services validation (`tarwin/arch-hosted/runtime-services`) — `tarwin-arch-hosted/HostedRuntimeServicesValidation.swift`.", destination: "doc:tarwin/arch-hosted/runtime-services")
 
-        DocText(#"""
-        Hosted panic validation (`tarwin/arch-hosted/panic`) — `tarwin-arch-hosted/HostedPanicValidation.swift`.
-        """#)
+        DocLink(title: "Hosted panic validation (`tarwin/arch-hosted/panic`) — `tarwin-arch-hosted/HostedPanicValidation.swift`.", destination: "doc:tarwin/arch-hosted/panic")
 
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
 
-        DocText(#"""
-        Tarwin rv64 architecture port (`tarwin/arch/rv64`) — `tarwin-arch-rv64/ArchitecturePort.swift`.
-        """#)
+        DocLink(title: "Tarwin rv64 architecture port (`tarwin/arch/rv64`) — `tarwin-arch-rv64/ArchitecturePort.swift`.", destination: "doc:tarwin/arch/rv64")
 
-        DocText(#"""
-        rv64 control flow and hypervisor boundary (`tarwin/arch/rv64/control-flow-hypervisor`) — `tarwin-arch-rv64/ControlFlowHypervisor.swift`.
-        """#)
+        DocLink(title: "rv64 control flow and hypervisor boundary (`tarwin/arch/rv64/control-flow-hypervisor`) — `tarwin-arch-rv64/ControlFlowHypervisor.swift`.", destination: "doc:tarwin/arch/rv64/control-flow-hypervisor")
 
-        DocText(#"""
-        rv64 interrupts, time and power (`tarwin/arch/rv64/interrupts-time-power`) — `tarwin-arch-rv64/InterruptsTimePower.swift`.
-        """#)
+        DocLink(title: "rv64 interrupts, time and power (`tarwin/arch/rv64/interrupts-time-power`) — `tarwin-arch-rv64/InterruptsTimePower.swift`.", destination: "doc:tarwin/arch/rv64/interrupts-time-power")
 
-        DocText(#"""
-        rv64 translation and memory ownership (`tarwin/arch/rv64/translation`) — `tarwin-arch-rv64/TranslationMemory.swift`.
-        """#)
+        DocLink(title: "rv64 translation and memory ownership (`tarwin/arch/rv64/translation`) — `tarwin-arch-rv64/TranslationMemory.swift`.", destination: "doc:tarwin/arch/rv64/translation")
 
-        DocText(#"""
-        Tarwin rv64 IOMMU (`tarwin/arch/rv64/iommu`) — `tarwin-arch-rv64/IOMMU.swift`.
-        """#)
+        DocLink(title: "Tarwin rv64 IOMMU (`tarwin/arch/rv64/iommu`) — `tarwin-arch-rv64/IOMMU.swift`.", destination: "doc:tarwin/arch/rv64/iommu")
 
         DocText("x64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-x64")
 
-        DocText(#"""
-        Tarwin x64 architecture port (`tarwin/arch-x64`) — `tarwin-arch-x64/X64ArchitectureOverview.swift`.
-        """#)
+        DocLink(title: "Tarwin x64 architecture port (`tarwin/arch-x64`) — `tarwin-arch-x64/X64ArchitectureOverview.swift`.", destination: "doc:tarwin/arch-x64")
 
-        DocText(#"""
-        x64 instruction-cache publication (`tarwin/arch-x64/instruction-cache`) — `tarwin-arch-x64/X64InstructionCacheGuide.swift`.
-        """#)
+        DocLink(title: "x64 instruction-cache publication (`tarwin/arch-x64/instruction-cache`) — `tarwin-arch-x64/X64InstructionCacheGuide.swift`.", destination: "doc:tarwin/arch-x64/instruction-cache")
 
-        DocText(#"""
-        x64 cache maintenance (`tarwin/arch-x64/cache-maintenance`) — `tarwin-arch-x64/X64CacheMaintenanceGuide.swift`.
-        """#)
+        DocLink(title: "x64 cache maintenance (`tarwin/arch-x64/cache-maintenance`) — `tarwin-arch-x64/X64CacheMaintenanceGuide.swift`.", destination: "doc:tarwin/arch-x64/cache-maintenance")
 
-        DocText(#"""
-        x64 retired-instruction meter (`tarwin/arch-x64/instruction-meter`) — `tarwin-arch-x64/X64InstructionMeterGuide.swift`.
-        """#)
+        DocLink(title: "x64 retired-instruction meter (`tarwin/arch-x64/instruction-meter`) — `tarwin-arch-x64/X64InstructionMeterGuide.swift`.", destination: "doc:tarwin/arch-x64/instruction-meter")
 
-        DocText(#"""
-        x64 native-probe machine boundary (`tarwin/arch-x64/native-probes`) — `tarwin-arch-x64/X64NativeProbeGuide.swift`.
-        """#)
+        DocLink(title: "x64 native-probe machine boundary (`tarwin/arch-x64/native-probes`) — `tarwin-arch-x64/X64NativeProbeGuide.swift`.", destination: "doc:tarwin/arch-x64/native-probes")
 
-        DocText(#"""
-        x64 counters, stop stacks and translation evidence (`tarwin/arch-x64/counters-stacks-evidence`) — `tarwin-arch-x64/X64CounterStacksEvidenceGuide.swift`.
-        """#)
+        DocLink(title: "x64 counters, stop stacks and translation evidence (`tarwin/arch-x64/counters-stacks-evidence`) — `tarwin-arch-x64/X64CounterStacksEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/counters-stacks-evidence")
 
-        DocText(#"""
-        x64 confidential computing evidence (`tarwin/arch-x64/confidential-computing`) — `tarwin-arch-x64/X64ConfidentialComputingGuide.swift`.
-        """#)
+        DocLink(title: "x64 confidential computing evidence (`tarwin/arch-x64/confidential-computing`) — `tarwin-arch-x64/X64ConfidentialComputingGuide.swift`.", destination: "doc:tarwin/arch-x64/confidential-computing")
 
-        DocText(#"""
-        x64 virtualization activation (`tarwin/arch-x64/virtualization-activation`) — `tarwin-arch-x64/X64VirtualizationActivationGuide.swift`.
-        """#)
+        DocLink(title: "x64 virtualization activation (`tarwin/arch-x64/virtualization-activation`) — `tarwin-arch-x64/X64VirtualizationActivationGuide.swift`.", destination: "doc:tarwin/arch-x64/virtualization-activation")
 
-        DocText(#"""
-        x64 memory types and PAT publication (`tarwin/arch-x64/memory-types`) — `tarwin-arch-x64/X64MemoryTypeGuide.swift`.
-        """#)
+        DocLink(title: "x64 memory types and PAT publication (`tarwin/arch-x64/memory-types`) — `tarwin-arch-x64/X64MemoryTypeGuide.swift`.", destination: "doc:tarwin/arch-x64/memory-types")
 
-        DocText(#"""
-        x64 call-chain capture (`tarwin/arch-x64/call-chain-capture`) — `tarwin-arch-x64/X64CallChainCaptureGuide.swift`.
-        """#)
+        DocLink(title: "x64 call-chain capture (`tarwin/arch-x64/call-chain-capture`) — `tarwin-arch-x64/X64CallChainCaptureGuide.swift`.", destination: "doc:tarwin/arch-x64/call-chain-capture")
 
-        DocText(#"""
-        x64 frequency control (`tarwin/arch-x64/frequency-control`) — `tarwin-arch-x64/X64FrequencyControlGuide.swift`.
-        """#)
+        DocLink(title: "x64 frequency control (`tarwin/arch-x64/frequency-control`) — `tarwin-arch-x64/X64FrequencyControlGuide.swift`.", destination: "doc:tarwin/arch-x64/frequency-control")
 
-        DocText(#"""
-        x64 I/O permissions (`tarwin/arch-x64/io-permissions`) — `tarwin-arch-x64/X64IOPermissionsGuide.swift`.
-        """#)
+        DocLink(title: "x64 I/O permissions (`tarwin/arch-x64/io-permissions`) — `tarwin-arch-x64/X64IOPermissionsGuide.swift`.", destination: "doc:tarwin/arch-x64/io-permissions")
 
-        DocText(#"""
-        x64 nested virtualization evidence (`tarwin/arch-x64/nested-virtualization`) — `tarwin-arch-x64/X64NestedVirtualizationGuide.swift`.
-        """#)
+        DocLink(title: "x64 nested virtualization evidence (`tarwin/arch-x64/nested-virtualization`) — `tarwin-arch-x64/X64NestedVirtualizationGuide.swift`.", destination: "doc:tarwin/arch-x64/nested-virtualization")
 
-        DocText(#"""
-        x64 VT-d device isolation (`tarwin/arch-x64/vtd-isolation`) — `tarwin-arch-x64/X64VtdIsolationGuide.swift`.
-        """#)
+        DocLink(title: "x64 VT-d device isolation (`tarwin/arch-x64/vtd-isolation`) — `tarwin-arch-x64/X64VtdIsolationGuide.swift`.", destination: "doc:tarwin/arch-x64/vtd-isolation")
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
-        DocText(#"""
-        Tarwin block storage architecture (`tarwin/block/architecture`) — `tarwin-block/Architecture.swift`.
-        """#)
+        DocLink(title: "Tarwin block storage architecture (`tarwin/block/architecture`) — `tarwin-block/Architecture.swift`.", destination: "doc:tarwin/block/architecture")
 
-        DocText(#"""
-        Tarwin block QoS and kernel ports (`tarwin/block/qos-kernel-ports`) — `tarwin-block/QosAndKernelPorts.swift`.
-        """#)
+        DocLink(title: "Tarwin block QoS and kernel ports (`tarwin/block/qos-kernel-ports`) — `tarwin-block/QosAndKernelPorts.swift`.", destination: "doc:tarwin/block/qos-kernel-ports")
 
         DocText("DeviceKit and device access").docHeading(2).tocID("catalogue-tarwin-device")
 
-        DocText(#"""
-        Tarwin device subsystem (`tarwin/device`) — `tarwin-device/Index.swift`.
-        """#)
+        DocLink(title: "Tarwin device subsystem (`tarwin/device`) — `tarwin-device/Index.swift`.", destination: "doc:tarwin/device")
 
-        DocText(#"""
-        Tarwin device access (`tarwin/device/access`) — `tarwin-device/DeviceAccess.swift`.
-        """#)
+        DocLink(title: "Tarwin device access (`tarwin/device/access`) — `tarwin-device/DeviceAccess.swift`.", destination: "doc:tarwin/device/access")
 
-        DocText(#"""
-        Device hot-plug reconciliation (`tarwin/device/hotplug`) — `tarwin-device/Hotplug.swift`.
-        """#)
+        DocLink(title: "Device hot-plug reconciliation (`tarwin/device/hotplug`) — `tarwin-device/Hotplug.swift`.", destination: "doc:tarwin/device/hotplug")
 
-        DocText(#"""
-        DeviceKit kernel side (`tarwin/device/kernel`) — `tarwin-device/KernelSide.swift`.
-        """#)
+        DocLink(title: "DeviceKit kernel side (`tarwin/device/kernel`) — `tarwin-device/KernelSide.swift`.", destination: "doc:tarwin/device/kernel")
 
-        DocText(#"""
-        Transparent driver restart (`tarwin/device/restart`) — `tarwin-device/Restart.swift`.
-        """#)
+        DocLink(title: "Transparent driver restart (`tarwin/device/restart`) — `tarwin-device/Restart.swift`.", destination: "doc:tarwin/device/restart")
 
         DocText("GPU and acceleration").docHeading(2).tocID("catalogue-tarwin-gpu")
 
-        DocText(#"""
-        Tarwin GPU and acceleration (`tarwin/gpu`) — `tarwin-gpu/GpuAndAcceleration.swift`.
-        """#)
+        DocLink(title: "Tarwin GPU and acceleration (`tarwin/gpu`) — `tarwin-gpu/GpuAndAcceleration.swift`.", destination: "doc:tarwin/gpu")
 
-        DocText(#"""
-        GPU contexts, resources and programs (`tarwin/gpu/contexts-objects`) — `tarwin-gpu/ContextsResourcesPrograms.swift`.
-        """#)
+        DocLink(title: "GPU contexts, resources and programs (`tarwin/gpu/contexts-objects`) — `tarwin-gpu/ContextsResourcesPrograms.swift`.", destination: "doc:tarwin/gpu/contexts-objects")
 
-        DocText(#"""
-        GPU fences and doorbells (`tarwin/gpu/fences-doorbells`) — `tarwin-gpu/FencesAndDoorbells.swift`.
-        """#)
+        DocLink(title: "GPU fences and doorbells (`tarwin/gpu/fences-doorbells`) — `tarwin-gpu/FencesAndDoorbells.swift`.", destination: "doc:tarwin/gpu/fences-doorbells")
 
-        DocText(#"""
-        GPU memory charging and apertures (`tarwin/gpu/memory`) — `tarwin-gpu/MemoryChargingAndApertures.swift`.
-        """#)
+        DocLink(title: "GPU memory charging and apertures (`tarwin/gpu/memory`) — `tarwin-gpu/MemoryChargingAndApertures.swift`.", destination: "doc:tarwin/gpu/memory")
 
-        DocText(#"""
-        GPU submission and queues (`tarwin/gpu/queues`) — `tarwin-gpu/QueuesAndSubmission.swift`.
-        """#)
+        DocLink(title: "GPU submission and queues (`tarwin/gpu/queues`) — `tarwin-gpu/QueuesAndSubmission.swift`.", destination: "doc:tarwin/gpu/queues")
 
         DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
 
-        DocText(#"""
-        Tarwin hypervisor object and admission model (`tarwin/hv/model`) — `tarwin-hv/HypervisorModel.swift`.
-        """#)
+        DocLink(title: "Tarwin hypervisor object and admission model (`tarwin/hv/model`) — `tarwin-hv/HypervisorModel.swift`.", destination: "doc:tarwin/hv/model")
 
-        DocText(#"""
-        Tarwin nested virtualization architecture (`tarwin/hv/nested`) — `tarwin-hv/NestedVirtualization.swift`.
-        """#)
+        DocLink(title: "Tarwin nested virtualization architecture (`tarwin/hv/nested`) — `tarwin-hv/NestedVirtualization.swift`.", destination: "doc:tarwin/hv/nested")
 
-        DocText(#"""
-        Tarwin aarch64 virtual CPU run path (`tarwin/hv/arm-run-path`) — `tarwin-hv/ArmRunPath.swift`.
-        """#)
+        DocLink(title: "Tarwin aarch64 virtual CPU run path (`tarwin/hv/arm-run-path`) — `tarwin-hv/ArmRunPath.swift`.", destination: "doc:tarwin/hv/arm-run-path")
 
-        DocText(#"""
-        Tarwin rv64 virtual CPU run path (`tarwin/hv/rv-run-path`) — `tarwin-hv/RVRunPath.swift`.
-        """#)
+        DocLink(title: "Tarwin rv64 virtual CPU run path (`tarwin/hv/rv-run-path`) — `tarwin-hv/RVRunPath.swift`.", destination: "doc:tarwin/hv/rv-run-path")
 
         DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
 
-        DocText(#"""
-        Tarwin image and boot artifacts (`tarwin/image`) — `tarwin-image/TarwinImageDocumentation.swift`.
-        """#)
+        DocLink(title: "Tarwin image and boot artifacts (`tarwin/image`) — `tarwin-image/TarwinImageDocumentation.swift`.", destination: "doc:tarwin/image")
 
-        DocText(#"""
-        Boot-set composition and signing (`tarwin/image/composition`) — `tarwin-image/BootSetComposition.swift`.
-        """#)
+        DocLink(title: "Boot-set composition and signing (`tarwin/image/composition`) — `tarwin-image/BootSetComposition.swift`.", destination: "doc:tarwin/image/composition")
 
-        DocText(#"""
-        Kernel image memory model (`tarwin/image/kernel-memory-model`) — `tarwin-image/KernelMemoryModel.swift`.
-        """#)
+        DocLink(title: "Kernel image memory model (`tarwin/image/kernel-memory-model`) — `tarwin-image/KernelMemoryModel.swift`.", destination: "doc:tarwin/image/kernel-memory-model")
 
-        DocText(#"""
-        Boot options and kernel handoff (`tarwin/image/boot-options`) — `tarwin-image/BootOptionsHandoff.swift`.
-        """#)
+        DocLink(title: "Boot options and kernel handoff (`tarwin/image/boot-options`) — `tarwin-image/BootOptionsHandoff.swift`.", destination: "doc:tarwin/image/boot-options")
 
-        DocText(#"""
-        Tarwin native image format (`tarwin/image/format`) — `tarwin-image/NativeImageFormat.swift`.
-        """#)
+        DocLink(title: "Tarwin native image format (`tarwin/image/format`) — `tarwin-image/NativeImageFormat.swift`.", destination: "doc:tarwin/image/format")
 
-        DocText(#"""
-        Tarwin artifact verification pipeline (`tarwin/image/verification`) — `tarwin-image/ArtifactVerification.swift`.
-        """#)
+        DocLink(title: "Tarwin artifact verification pipeline (`tarwin/image/verification`) — `tarwin-image/ArtifactVerification.swift`.", destination: "doc:tarwin/image/verification")
 
-        DocText(#"""
-        tarwin-image (`tarwin/image/operator-contract`) — `package-owned/ImageOperatorContract.swift`.
-        """#)
+        DocLink(title: "Device-tree overlay staging (`tarwin/image/device-tree-overlay-staging`) — `tarwin-image/DeviceTreeOverlayStaging.swift`.", destination: "doc:tarwin/image/device-tree-overlay-staging")
+
+        DocLink(title: "tarwin-image (`tarwin/image/operator-contract`) — `package-owned/ImageOperatorContract.swift`.", destination: "doc:tarwin/image/operator-contract")
 
         DocText("Inter-process communication").docHeading(2).tocID("catalogue-tarwin-ipc")
 
-        DocText(#"""
-        Tarwin IPC (`tarwin/ipc`) — `tarwin-ipc/IPCOverview.swift`.
-        """#)
+        DocLink(title: "Tarwin IPC (`tarwin/ipc`) — `tarwin-ipc/IPCOverview.swift`.", destination: "doc:tarwin/ipc")
 
-        DocText(#"""
-        Tarwin IPC channels (`tarwin/ipc/channels`) — `tarwin-ipc/IPCChannels.swift`.
-        """#)
+        DocLink(title: "Tarwin IPC channels (`tarwin/ipc/channels`) — `tarwin-ipc/IPCChannels.swift`.", destination: "doc:tarwin/ipc/channels")
 
-        DocText(#"""
-        The Tarwin IPC kernel composition (`tarwin/ipc/kernel`) — `tarwin-ipc/IPCKernelComposition.swift`.
-        """#)
+        DocLink(title: "The Tarwin IPC kernel composition (`tarwin/ipc/kernel`) — `tarwin-ipc/IPCKernelComposition.swift`.", destination: "doc:tarwin/ipc/kernel")
 
-        DocText(#"""
-        Tarwin IPC large messages (`tarwin/ipc/large-messages`) — `tarwin-ipc/IPCLargeMessages.swift`.
-        """#)
+        DocLink(title: "Tarwin IPC large messages (`tarwin/ipc/large-messages`) — `tarwin-ipc/IPCLargeMessages.swift`.", destination: "doc:tarwin/ipc/large-messages")
 
-        DocText(#"""
-        Tarwin IPC observers and timers (`tarwin/ipc/observers`) — `tarwin-ipc/IPCObserversAndTimers.swift`.
-        """#)
+        DocLink(title: "Tarwin IPC observers and timers (`tarwin/ipc/observers`) — `tarwin-ipc/IPCObserversAndTimers.swift`.", destination: "doc:tarwin/ipc/observers")
 
-        DocText(#"""
-        Tarwin IPC ports and rings (`tarwin/ipc/ports-and-rings`) — `tarwin-ipc/IPCPortsAndRings.swift`.
-        """#)
+        DocLink(title: "Tarwin IPC ports and rings (`tarwin/ipc/ports-and-rings`) — `tarwin-ipc/IPCPortsAndRings.swift`.", destination: "doc:tarwin/ipc/ports-and-rings")
 
-        DocText(#"""
-        The Tarwin IPC round-trip gate (`tarwin/ipc/round-trip`) — `tarwin-ipc/IPCRoundTrip.swift`.
-        """#)
+        DocLink(title: "The Tarwin IPC round-trip gate (`tarwin/ipc/round-trip`) — `tarwin-ipc/IPCRoundTrip.swift`.", destination: "doc:tarwin/ipc/round-trip")
 
-        DocText(#"""
-        Tarwin kernel-started services (`tarwin/ipc/services`) — `tarwin-ipc/IPCServices.swift`.
-        """#)
+        DocLink(title: "Tarwin kernel-started services (`tarwin/ipc/services`) — `tarwin-ipc/IPCServices.swift`.", destination: "doc:tarwin/ipc/services")
 
-        DocText(#"""
-        Tarwin synchronous IPC (`tarwin/ipc/synchronous-calls`) — `tarwin-ipc/IPCSynchronousCalls.swift`.
-        """#)
+        DocLink(title: "Tarwin synchronous IPC (`tarwin/ipc/synchronous-calls`) — `tarwin-ipc/IPCSynchronousCalls.swift`.", destination: "doc:tarwin/ipc/synchronous-calls")
 
         DocText("Kernel core").docHeading(2).tocID("catalogue-kcore")
 
-        DocText(#"""
-        kcore kernel primitives (`tarwin/kcore/primitives`) — `kcore/KernelCorePrimitives.swift`.
-        """#)
+        DocLink(title: "kcore kernel primitives (`tarwin/kcore/primitives`) — `kcore/KernelCorePrimitives.swift`.", destination: "doc:tarwin/kcore/primitives")
 
-        DocText(#"""
-        kcore synchronization (`tarwin/kcore/synchronization`) — `kcore/KernelCoreSynchronization.swift`.
-        """#)
+        DocLink(title: "kcore synchronization (`tarwin/kcore/synchronization`) — `kcore/KernelCoreSynchronization.swift`.", destination: "doc:tarwin/kcore/synchronization")
 
-        DocText(#"""
-        Swift kernel profile (`tarwin/kcore/kernel-profile`) — `kcore/SwiftKernelProfile.swift`.
-        """#)
+        DocLink(title: "Swift kernel profile (`tarwin/kcore/kernel-profile`) — `kcore/SwiftKernelProfile.swift`.", destination: "doc:tarwin/kcore/kernel-profile")
 
         DocText("Tarwin loader pages").docHeading(2).tocID("catalogue-tarwin-loader")
 
-        DocText(#"""
-        Tarwin native image wire format (`tarwin/loader/image-wire`) — `tarwin-loader/ImageWireFormat.swift`.
-        """#)
+        DocLink(title: "Tarwin native image wire format (`tarwin/loader/image-wire`) — `tarwin-loader/ImageWireFormat.swift`.", destination: "doc:tarwin/loader/image-wire")
 
-        DocText(#"""
-        Tarwin image integrity and paging proofs (`tarwin/loader/integrity`) — `tarwin-loader/ImageIntegrity.swift`.
-        """#)
+        DocLink(title: "Tarwin image integrity and paging proofs (`tarwin/loader/integrity`) — `tarwin-loader/ImageIntegrity.swift`.", destination: "doc:tarwin/loader/integrity")
 
-        DocText(#"""
-        Tarwin sealed-code integrity (`tarwin/loader/sealed-code-integrity`) — `tarwin-loader/SealedCodeIntegrity.swift`.
-        """#)
+        DocLink(title: "Tarwin sealed-code integrity (`tarwin/loader/sealed-code-integrity`) — `tarwin-loader/SealedCodeIntegrity.swift`.", destination: "doc:tarwin/loader/sealed-code-integrity")
 
-        DocText(#"""
-        Tarwin process closure loading (`tarwin/loader/process-closure-loading`) — `tarwin-loader/ProcessClosureLoading.swift`.
-        """#)
+        DocLink(title: "Tarwin certificate chain verification (`tarwin/loader/certificate-chain-verification`) — `tarwin-loader/CertificateChainVerification.swift`.", destination: "doc:tarwin/loader/certificate-chain-verification")
 
-        DocText(#"""
-        Tarwin process startup (`tarwin/loader/process-startup`) — `tarwin-loader/ProcessStartup.swift`.
-        """#)
+        DocLink(title: "Tarwin process closure loading (`tarwin/loader/process-closure-loading`) — `tarwin-loader/ProcessClosureLoading.swift`.", destination: "doc:tarwin/loader/process-closure-loading")
+
+        DocLink(title: "Tarwin process startup (`tarwin/loader/process-startup`) — `tarwin-loader/ProcessStartup.swift`.", destination: "doc:tarwin/loader/process-startup")
 
         DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")
 
-        DocText(#"""
-        Tarwin memory management (`tarwin/memory`) — `tarwin-mm/MemoryManagement.swift`.
-        """#)
+        DocLink(title: "Tarwin memory management (`tarwin/memory`) — `tarwin-mm/MemoryManagement.swift`.", destination: "doc:tarwin/memory")
 
-        DocText(#"""
-        Tarwin reclaim pressure passes (`tarwin/memory/reclaim-pressure`) — `tarwin-mm/ReclaimPressure.swift`.
-        """#)
+        DocLink(title: "Tarwin reclaim pressure passes (`tarwin/memory/reclaim-pressure`) — `tarwin-mm/ReclaimPressure.swift`.", destination: "doc:tarwin/memory/reclaim-pressure")
 
-        DocText(#"""
-        Tarwin compressed backing formats (`tarwin/memory/compressed-backing`) — `tarwin-mm/CompressedBacking.swift`.
-        """#)
+        DocLink(title: "Tarwin compressed backing formats (`tarwin/memory/compressed-backing`) — `tarwin-mm/CompressedBacking.swift`.", destination: "doc:tarwin/memory/compressed-backing")
 
         DocText("Networking").docHeading(2).tocID("catalogue-tarwin-net")
 
-        DocText(#"""
-        Tarwin network architecture (`tarwin/net/architecture`) — `tarwin-net/NetworkingArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin network architecture (`tarwin/net/architecture`) — `tarwin-net/NetworkingArchitecture.swift`.", destination: "doc:tarwin/net/architecture")
 
-        DocText(#"""
-        Hosted Tarwin networking (`tarwin/net/hosted`) — `tarwin-net/HostedComposition.swift`.
-        """#)
+        DocLink(title: "Hosted Tarwin networking (`tarwin/net/hosted`) — `tarwin-net/HostedComposition.swift`.", destination: "doc:tarwin/net/hosted")
 
-        DocText(#"""
-        Tarwin transport protocols (`tarwin/net/transport`) — `tarwin-net/TransportProtocols.swift`.
-        """#)
+        DocLink(title: "Tarwin transport protocols (`tarwin/net/transport`) — `tarwin-net/TransportProtocols.swift`.", destination: "doc:tarwin/net/transport")
 
-        DocText(#"""
-        TCP Fast Open (`tarwin/net/tcp-fast-open`) — `tarwin-net/TcpFastOpen.swift`.
-        """#)
+        DocLink(title: "TCP Fast Open (`tarwin/net/tcp-fast-open`) — `tarwin-net/TcpFastOpen.swift`.", destination: "doc:tarwin/net/tcp-fast-open")
 
         DocText("Objects, handles and rights").docHeading(2).tocID("catalogue-tarwin-object")
 
-        DocText(#"""
-        Tarwin handles and rights (`tarwin/object-handles`) — `tarwin-object/HandlesAndRights.swift`.
-        """#)
+        DocLink(title: "Tarwin handles and rights (`tarwin/object-handles`) — `tarwin-object/HandlesAndRights.swift`.", destination: "doc:tarwin/object-handles")
 
-        DocText(#"""
-        Tarwin objects, signals and lifetime (`tarwin/object-model`) — `tarwin-object/ObjectModel.swift`.
-        """#)
+        DocLink(title: "Tarwin objects, signals and lifetime (`tarwin/object-model`) — `tarwin-object/ObjectModel.swift`.", destination: "doc:tarwin/object-model")
 
-        DocText(#"""
-        Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.
-        """#)
+        DocLink(title: "Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.", destination: "doc:tarwin/object-revocation")
 
-        DocText(#"""
-        Tarwin Ring objects (`tarwin/object-rings`) — `tarwin-object/RingObjects.swift`.
-        """#)
+        DocLink(title: "Tarwin Ring objects (`tarwin/object-rings`) — `tarwin-object/RingObjects.swift`.", destination: "doc:tarwin/object-rings")
 
         DocText("Panics, watchdogs and recovery").docHeading(2).tocID("catalogue-tarwin-panic")
 
-        DocText(#"""
-        Tarwin panic architecture (`tarwin/panic/architecture`) — `tarwin-panic/PanicArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin panic architecture (`tarwin/panic/architecture`) — `tarwin-panic/PanicArchitecture.swift`.", destination: "doc:tarwin/panic/architecture")
 
-        DocText(#"""
-        Critical-service supervision (`tarwin/panic/critical-services`) — `tarwin-panic/CriticalServiceSupervision.swift`.
-        """#)
+        DocLink(title: "Critical-service supervision (`tarwin/panic/critical-services`) — `tarwin-panic/CriticalServiceSupervision.swift`.", destination: "doc:tarwin/panic/critical-services")
 
-        DocText(#"""
-        Tarwin recovery operations (`tarwin/panic/recovery`) — `tarwin-panic/RecoveryOperations.swift`.
-        """#)
+        DocLink(title: "Tarwin recovery operations (`tarwin/panic/recovery`) — `tarwin-panic/RecoveryOperations.swift`.", destination: "doc:tarwin/panic/recovery")
 
-        DocText(#"""
-        Tarwin panic and recovery validation (`tarwin/panic/validation`) — `tarwin-panic/RecoveryValidation.swift`.
-        """#)
+        DocLink(title: "Tarwin panic and recovery validation (`tarwin/panic/validation`) — `tarwin-panic/RecoveryValidation.swift`.", destination: "doc:tarwin/panic/validation")
 
-        DocText(#"""
-        Tarwin recovery cable (`tarwin/panic/recovery-cable`) — `tarwin-panic/RecoveryCable.swift`.
-        """#)
+        DocLink(title: "Tarwin recovery cable (`tarwin/panic/recovery-cable`) — `tarwin-panic/RecoveryCable.swift`.", destination: "doc:tarwin/panic/recovery-cable")
 
-        DocText(#"""
-        tarwin-panic (`tarwin/panic/operator-contract`) — `package-owned/PanicRecoveryOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-panic (`tarwin/panic/operator-contract`) — `package-owned/PanicRecoveryOperatorContract.swift`.", destination: "doc:tarwin/panic/operator-contract")
 
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
 
-        DocText(#"""
-        Tarwin power architecture (`tarwin/power/architecture`) — `tarwin-power/PowerArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin power architecture (`tarwin/power/architecture`) — `tarwin-power/PowerArchitecture.swift`.", destination: "doc:tarwin/power/architecture")
 
-        DocText(#"""
-        Energy, clocks and firmware power (`tarwin/power/energy-clocks`) — `tarwin-power/EnergyClocks.swift`.
-        """#)
+        DocLink(title: "Energy, clocks and firmware power (`tarwin/power/energy-clocks`) — `tarwin-power/EnergyClocks.swift`.", destination: "doc:tarwin/power/energy-clocks")
 
-        DocText(#"""
-        Suspend and wake (`tarwin/power/suspend-wake`) — `tarwin-power/SuspendWake.swift`.
-        """#)
+        DocLink(title: "Suspend and wake (`tarwin/power/suspend-wake`) — `tarwin-power/SuspendWake.swift`.", destination: "doc:tarwin/power/suspend-wake")
 
-        DocText(#"""
-        Thermal zones and frequency (`tarwin/power/thermal-frequency`) — `tarwin-power/ThermalFrequency.swift`.
-        """#)
+        DocLink(title: "Thermal zones and frequency (`tarwin/power/thermal-frequency`) — `tarwin-power/ThermalFrequency.swift`.", destination: "doc:tarwin/power/thermal-frequency")
 
         DocText("Probes").docHeading(2).tocID("catalogue-tarwin-probe")
 
-        DocText(#"""
-        Tarwin probe kernel integration (`tarwin/probes/kernel-integration`) — `tarwin-probe/KernelIntegration.swift`.
-        """#)
+        DocLink(title: "Tarwin probe kernel integration (`tarwin/probes/kernel-integration`) — `tarwin-probe/KernelIntegration.swift`.", destination: "doc:tarwin/probes/kernel-integration")
 
-        DocText(#"""
-        Tarwin signed probe pipeline (`tarwin/probes/signed-pipeline`) — `tarwin-probe/SignedProbePipeline.swift`.
-        """#)
+        DocLink(title: "Tarwin signed probe pipeline (`tarwin/probes/signed-pipeline`) — `tarwin-probe/SignedProbePipeline.swift`.", destination: "doc:tarwin/probes/signed-pipeline")
 
-        DocText(#"""
-        Tarwin probe verification and trust (`tarwin/probes/verification-trust`) — `tarwin-probe/VerificationAndTrust.swift`.
-        """#)
+        DocLink(title: "Tarwin probe verification and trust (`tarwin/probes/verification-trust`) — `tarwin-probe/VerificationAndTrust.swift`.", destination: "doc:tarwin/probes/verification-trust")
 
         DocText("Scheduling").docHeading(2).tocID("catalogue-tarwin-sched")
 
-        DocText(#"""
-        Tarwin scheduler architecture (`tarwin/sched`) — `tarwin-sched/SchedulerArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin scheduler architecture (`tarwin/sched`) — `tarwin-sched/SchedulerArchitecture.swift`.", destination: "doc:tarwin/sched")
 
-        DocText(#"""
-        Tarwin scheduler kernel composition (`tarwin/sched/kernel`) — `tarwin-sched/KernelComposition.swift`.
-        """#)
+        DocLink(title: "Tarwin scheduler kernel composition (`tarwin/sched/kernel`) — `tarwin-sched/KernelComposition.swift`.", destination: "doc:tarwin/sched/kernel")
 
-        DocText(#"""
-        Tarwin scheduling placement and energy (`tarwin/sched/placement-energy`) — `tarwin-sched/PlacementEnergy.swift`.
-        """#)
+        DocLink(title: "Tarwin scheduling placement and energy (`tarwin/sched/placement-energy`) — `tarwin-sched/PlacementEnergy.swift`.", destination: "doc:tarwin/sched/placement-energy")
 
-        DocText(#"""
-        Tarwin scheduler ports and validation (`tarwin/sched/ports-validation`) — `tarwin-sched/PortsValidation.swift`.
-        """#)
+        DocLink(title: "Tarwin scheduler ports and validation (`tarwin/sched/ports-validation`) — `tarwin-sched/PortsValidation.swift`.", destination: "doc:tarwin/sched/ports-validation")
 
-        DocText(#"""
-        Tarwin scheduler idle ports (`tarwin/sched/idle-ports`) — `tarwin-sched/IdlePorts.swift`.
-        """#)
+        DocLink(title: "Tarwin scheduler idle ports (`tarwin/sched/idle-ports`) — `tarwin-sched/IdlePorts.swift`.", destination: "doc:tarwin/sched/idle-ports")
 
         DocText("Security").docHeading(2).tocID("catalogue-tarwin-security")
 
-        DocText(#"""
-        Tarwin security architecture (`tarwin/security`) — `tarwin-security/SecurityArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin security architecture (`tarwin/security`) — `tarwin-security/SecurityArchitecture.swift`.", destination: "doc:tarwin/security")
 
         DocText("Synchronization").docHeading(2).tocID("catalogue-tarwin-sync")
 
-        DocText(#"""
-        Tarwin synchronization architecture (`tarwin/sync/architecture`) — `tarwin-sync/SynchronizationArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin synchronization architecture (`tarwin/sync/architecture`) — `tarwin-sync/SynchronizationArchitecture.swift`.", destination: "doc:tarwin/sync/architecture")
 
-        DocText(#"""
-        Advanced Tarwin synchronization edges (`tarwin/sync/advanced`) — `tarwin-sync/AdvancedBlocking.swift`.
-        """#)
+        DocLink(title: "Advanced Tarwin synchronization edges (`tarwin/sync/advanced`) — `tarwin-sync/AdvancedBlocking.swift`.", destination: "doc:tarwin/sync/advanced")
 
-        DocText(#"""
-        Tarwin lock-free word rings (`tarwin/sync/lock-free-rings`) — `tarwin-sync/LockFreeRings.swift`.
-        """#)
+        DocLink(title: "Tarwin dynamic phase barriers (`tarwin/sync/dynamic-phases`) — `tarwin-sync/DynamicPhases.swift`.", destination: "doc:tarwin/sync/dynamic-phases")
 
-        DocText(#"""
-        Tarwin queued spinlocks (`tarwin/sync/queued-spinlocks`) — `tarwin-sync/QueuedSpinLocks.swift`.
-        """#)
+        DocLink(title: "Tarwin work groups (`tarwin/sync/work-groups`) — `tarwin-sync/WorkGroups.swift`.", destination: "doc:tarwin/sync/work-groups")
+
+        DocLink(title: "Tarwin lock-free word rings (`tarwin/sync/lock-free-rings`) — `tarwin-sync/LockFreeRings.swift`.", destination: "doc:tarwin/sync/lock-free-rings")
+
+        DocLink(title: "Tarwin queued spinlocks (`tarwin/sync/queued-spinlocks`) — `tarwin-sync/QueuedSpinLocks.swift`.", destination: "doc:tarwin/sync/queued-spinlocks")
 
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
 
-        DocText(#"""
-        Tarwin channel system calls (`tarwin/syscall/channels`) — `tarwin-syscall/ChannelCallsGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin channel system calls (`tarwin/syscall/channels`) — `tarwin-syscall/ChannelCallsGuide.swift`.", destination: "doc:tarwin/syscall/channels")
 
-        DocText(#"""
-        Tarwin system-call dispatch (`tarwin/syscall/dispatch`) — `tarwin-syscall/SyscallDispatchGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin system-call dispatch (`tarwin/syscall/dispatch`) — `tarwin-syscall/SyscallDispatchGuide.swift`.", destination: "doc:tarwin/syscall/dispatch")
 
-        DocText(#"""
-        Tarwin launch and diagnostics (`tarwin/syscall/launch-diagnostics`) — `tarwin-syscall/LaunchDiagnosticsGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin launch and diagnostics (`tarwin/syscall/launch-diagnostics`) — `tarwin-syscall/LaunchDiagnosticsGuide.swift`.", destination: "doc:tarwin/syscall/launch-diagnostics")
 
-        DocText(#"""
-        Tarwin exception control (`tarwin/syscall/exception-control`) — `tarwin-syscall/ExceptionControlGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin exception control (`tarwin/syscall/exception-control`) — `tarwin-syscall/ExceptionControlGuide.swift`.", destination: "doc:tarwin/syscall/exception-control")
 
-        DocText(#"""
-        Tarwin streams and work intervals (`tarwin/syscall/streams-work-intervals`) — `tarwin-syscall/StreamWorkIntervalGuide.swift`.
-        """#)
+        DocLink(title: "Tarwin streams and work intervals (`tarwin/syscall/streams-work-intervals`) — `tarwin-syscall/StreamWorkIntervalGuide.swift`.", destination: "doc:tarwin/syscall/streams-work-intervals")
 
         DocText("Tasks and threads").docHeading(2).tocID("catalogue-tarwin-task")
 
-        DocText(#"""
-        Job policy lifecycle (`tarwin/task/job-policy-lifecycle`) — `tarwin-task/JobPolicyLifecycle.swift`.
-        """#)
+        DocLink(title: "Job policy lifecycle (`tarwin/task/job-policy-lifecycle`) — `tarwin-task/JobPolicyLifecycle.swift`.", destination: "doc:tarwin/task/job-policy-lifecycle")
 
-        DocText(#"""
-        Thread execution registry (`tarwin/task/thread-execution-registry`) — `tarwin-task/ThreadExecutionRegistry.swift`.
-        """#)
+        DocLink(title: "Thread execution registry (`tarwin/task/thread-execution-registry`) — `tarwin-task/ThreadExecutionRegistry.swift`.", destination: "doc:tarwin/task/thread-execution-registry")
 
-        DocText(#"""
-        Process execution lifecycle (`tarwin/task/process-execution-lifecycle`) — `tarwin-task/ProcessExecutionLifecycle.swift`.
-        """#)
+        DocLink(title: "Thread creation geometry and machine context (`tarwin/task/thread-creation-geometry`) — `tarwin-task/ThreadCreationGeometry.swift`.", destination: "doc:tarwin/task/thread-creation-geometry")
 
-        DocText(#"""
-        Process shadow-stack configuration (`tarwin/task/process-shadow-stack-configuration`) — `tarwin-task/ProcessShadowStackConfiguration.swift`.
-        """#)
+        DocLink(title: "Process execution lifecycle (`tarwin/task/process-execution-lifecycle`) — `tarwin-task/ProcessExecutionLifecycle.swift`.", destination: "doc:tarwin/task/process-execution-lifecycle")
 
-        DocText(#"""
-        Exception backtrace capture (`tarwin/task/exception-backtrace-capture`) — `tarwin-task/ExceptionBacktraceCapture.swift`.
-        """#)
+        DocLink(title: "Process shadow-stack configuration (`tarwin/task/process-shadow-stack-configuration`) — `tarwin-task/ProcessShadowStackConfiguration.swift`.", destination: "doc:tarwin/task/process-shadow-stack-configuration")
 
-        DocText(#"""
-        Exception delivery lifecycle (`tarwin/task/exception-delivery-lifecycle`) — `tarwin-task/ExceptionDeliveryLifecycle.swift`.
-        """#)
+        DocLink(title: "Exception backtrace capture (`tarwin/task/exception-backtrace-capture`) — `tarwin-task/ExceptionBacktraceCapture.swift`.", destination: "doc:tarwin/task/exception-backtrace-capture")
 
-        DocText(#"""
-        Job freeze execution (`tarwin/task/job-freeze-execution`) — `tarwin-task/JobFreezeExecution.swift`.
-        """#)
+        DocLink(title: "Exception delivery lifecycle (`tarwin/task/exception-delivery-lifecycle`) — `tarwin-task/ExceptionDeliveryLifecycle.swift`.", destination: "doc:tarwin/task/exception-delivery-lifecycle")
 
-        DocText(#"""
-        Job termination lifecycle (`tarwin/task/job-termination-lifecycle`) — `tarwin-task/JobTerminationLifecycle.swift`.
-        """#)
+        DocLink(title: "Job freeze execution (`tarwin/task/job-freeze-execution`) — `tarwin-task/JobFreezeExecution.swift`.", destination: "doc:tarwin/task/job-freeze-execution")
+
+        DocLink(title: "Job termination lifecycle (`tarwin/task/job-termination-lifecycle`) — `tarwin-task/JobTerminationLifecycle.swift`.", destination: "doc:tarwin/task/job-termination-lifecycle")
 
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
 
-        DocText(#"""
-        Tarwin time architecture (`tarwin/time/architecture`) — `tarwin-time/TimeArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin time architecture (`tarwin/time/architecture`) — `tarwin-time/TimeArchitecture.swift`.", destination: "doc:tarwin/time/architecture")
 
-        DocText(#"""
-        Tarwin deep timers (`tarwin/time/deep-timers`) — `tarwin-time/DeepTimerArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin deep timers (`tarwin/time/deep-timers`) — `tarwin-time/DeepTimerArchitecture.swift`.", destination: "doc:tarwin/time/deep-timers")
 
-        DocText(#"""
-        Tarwin paravirtual timekeeping (`tarwin/time/paravirtual`) — `tarwin-time/ParavirtualTimekeeping.swift`.
-        """#)
+        DocLink(title: "Tarwin paravirtual timekeeping (`tarwin/time/paravirtual`) — `tarwin-time/ParavirtualTimekeeping.swift`.", destination: "doc:tarwin/time/paravirtual")
 
         DocText("Observability and tracing").docHeading(2).tocID("catalogue-tarwin-trace")
 
-        DocText(#"""
-        Tarwin observability and tracing (`tarwin/trace`) — `tarwin-trace/TraceIndex.swift`.
-        """#)
+        DocLink(title: "Tarwin observability and tracing (`tarwin/trace`) — `tarwin-trace/TraceIndex.swift`.", destination: "doc:tarwin/trace")
 
-        DocText(#"""
-        Tarwin observability architecture (`tarwin/trace/architecture`) — `tarwin-trace/TraceArchitecture.swift`.
-        """#)
+        DocLink(title: "Tarwin observability architecture (`tarwin/trace/architecture`) — `tarwin-trace/TraceArchitecture.swift`.", destination: "doc:tarwin/trace/architecture")
 
-        DocText(#"""
-        Counters, sampling and Perfetto export (`tarwin/trace/counters-export`) — `tarwin-trace/TraceCountersExport.swift`.
-        """#)
+        DocLink(title: "Counters, sampling and Perfetto export (`tarwin/trace/counters-export`) — `tarwin-trace/TraceCountersExport.swift`.", destination: "doc:tarwin/trace/counters-export")
 
-        DocText(#"""
-        Panic recovery, dumps and remote debugging (`tarwin/trace/debug-recovery`) — `tarwin-trace/TraceDebugRecovery.swift`.
-        """#)
+        DocLink(title: "Panic recovery, dumps and remote debugging (`tarwin/trace/debug-recovery`) — `tarwin-trace/TraceDebugRecovery.swift`.", destination: "doc:tarwin/trace/debug-recovery")
 
-        DocText(#"""
-        Tarwin trace wire formats (`tarwin/trace/wire-formats`) — `tarwin-trace/TraceWireFormats.swift`.
-        """#)
+        DocLink(title: "Tarwin trace wire formats (`tarwin/trace/wire-formats`) — `tarwin-trace/TraceWireFormats.swift`.", destination: "doc:tarwin/trace/wire-formats")
 
         DocText("Updates and soft reboot").docHeading(2).tocID("catalogue-tarwin-update")
 
-        DocText(#"""
-        Tarwin live activation (`tarwin/update/live-activation`) — `tarwin-update/LiveActivation.swift`.
-        """#)
+        DocLink(title: "Tarwin live activation (`tarwin/update/live-activation`) — `tarwin-update/LiveActivation.swift`.", destination: "doc:tarwin/update/live-activation")
 
-        DocText(#"""
-        Tarwin soft reboot and trampoline (`tarwin/update/soft-reboot`) — `tarwin-update/SoftReboot.swift`.
-        """#)
+        DocLink(title: "Tarwin soft reboot and trampoline (`tarwin/update/soft-reboot`) — `tarwin-update/SoftReboot.swift`.", destination: "doc:tarwin/update/soft-reboot")
 
-        DocText(#"""
-        Tarwin update trains (`tarwin/update/trains`) — `tarwin-update/UpdateTrains.swift`.
-        """#)
+        DocLink(title: "Tarwin update trains (`tarwin/update/trains`) — `tarwin-update/UpdateTrains.swift`.", destination: "doc:tarwin/update/trains")
 
-        DocText(#"""
-        tarwin-update (`tarwin/update/operator-contract`) — `package-owned/UpdateOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-update (`tarwin/update/operator-contract`) — `package-owned/UpdateOperatorContract.swift`.", destination: "doc:tarwin/update/operator-contract")
 
         DocText("TRFS storage").docHeading(2).tocID("catalogue-trfs")
 
-        DocText(#"""
-        TRFS storage (`tarwin/trfs`) — `trfs/TrfsDocumentationIndex.swift`.
-        """#)
+        DocLink(title: "TRFS storage (`tarwin/trfs`) — `trfs/TrfsDocumentationIndex.swift`.", destination: "doc:tarwin/trfs")
 
-        DocText(#"""
-        TRFS architecture (`tarwin/trfs/architecture`) — `trfs/Architecture.swift`.
-        """#)
+        DocLink(title: "TRFS architecture (`tarwin/trfs/architecture`) — `trfs/Architecture.swift`.", destination: "doc:tarwin/trfs/architecture")
 
-        DocText(#"""
-        TRFS encryption and block devices (`tarwin/trfs/block-encryption`) — `trfs/BlockEncryption.swift`.
-        """#)
+        DocLink(title: "TRFS encryption and block devices (`tarwin/trfs/block-encryption`) — `trfs/BlockEncryption.swift`.", destination: "doc:tarwin/trfs/block-encryption")
 
-        DocText(#"""
-        TRFS on-disk format and recovery (`tarwin/trfs/format`) — `trfs/Format.swift`.
-        """#)
+        DocLink(title: "TRFS on-disk format and recovery (`tarwin/trfs/format`) — `trfs/Format.swift`.", destination: "doc:tarwin/trfs/format")
 
-        DocText(#"""
-        TRFS kernel objects and memory (`tarwin/trfs/kernel-objects`) — `trfs/KernelObjects.swift`.
-        """#)
+        DocLink(title: "TRFS kernel objects and memory (`tarwin/trfs/kernel-objects`) — `trfs/KernelObjects.swift`.", destination: "doc:tarwin/trfs/kernel-objects")
 
-        DocText(#"""
-        TRFS server volumes and removable media (`tarwin/trfs/server-volumes`) — `trfs/ServerVolumes.swift`.
-        """#)
+        DocLink(title: "TRFS server volumes and removable media (`tarwin/trfs/server-volumes`) — `trfs/ServerVolumes.swift`.", destination: "doc:tarwin/trfs/server-volumes")
 
-        DocText(#"""
-        TRFS validation and scale evidence (`tarwin/trfs/validation`) — `trfs/Validation.swift`.
-        """#)
+        DocLink(title: "TRFS validation and scale evidence (`tarwin/trfs/validation`) — `trfs/Validation.swift`.", destination: "doc:tarwin/trfs/validation")
 
         DocText("Reference virtual machine monitor").docHeading(2).tocID("catalogue-tvmm")
 
-        DocText(#"""
-        TVMM architecture (`tarwin/tvmm/architecture`) — `tvmm/TVMMArchitecture.swift`.
-        """#)
+        DocLink(title: "TVMM architecture (`tarwin/tvmm/architecture`) — `tvmm/TVMMArchitecture.swift`.", destination: "doc:tarwin/tvmm/architecture")
 
-        DocText(#"""
-        TVMM measured boot (`tarwin/tvmm/measured-boot`) — `tvmm/TVMMMeasuredBoot.swift`.
-        """#)
+        DocLink(title: "TVMM measured boot (`tarwin/tvmm/measured-boot`) — `tvmm/TVMMMeasuredBoot.swift`.", destination: "doc:tarwin/tvmm/measured-boot")
 
-        DocText(#"""
-        TVMM snapshots and migration state (`tarwin/tvmm/snapshots`) — `tvmm/TVMMSnapshots.swift`.
-        """#)
+        DocLink(title: "TVMM snapshots and migration state (`tarwin/tvmm/snapshots`) — `tvmm/TVMMSnapshots.swift`.", destination: "doc:tarwin/tvmm/snapshots")
 
-        DocText(#"""
-        TVMM migration security (`tarwin/tvmm/migration-security`) — `tvmm/TVMMMigrationSecurity.swift`.
-        """#)
+        DocLink(title: "TVMM migration security (`tarwin/tvmm/migration-security`) — `tvmm/TVMMMigrationSecurity.swift`.", destination: "doc:tarwin/tvmm/migration-security")
 
-        DocText(#"""
-        TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.
-        """#)
+        DocLink(title: "TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.", destination: "doc:tarwin/tvmm/host-services")
 
-        DocText(#"""
-        TVMM live migration (`tarwin/tvmm/live-migration`) — `tvmm/TVMMLiveMigration.swift`.
-        """#)
+        DocLink(title: "TVMM live migration (`tarwin/tvmm/live-migration`) — `tvmm/TVMMLiveMigration.swift`.", destination: "doc:tarwin/tvmm/live-migration")
 
         DocText("Package-owned architecture, wire and decision-source conversions").docHeading(2).tocID("catalogue-package-owned-source-contracts")
 
-        DocText(#"""
-        Tarwin changes (`tarwin/changes`) — `package-owned/TarwinChangeHistory.swift`.
-        """#)
+        DocLink(title: "Tarwin changes (`tarwin/changes`) — `package-owned/TarwinChangeHistory.swift`.", destination: "doc:tarwin/changes")
 
-        DocText(#"""
-        Proposed decisions for the train ledger (`tarwin/boot/package-decision-proposals`) — `package-owned/TarwinBootPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Proposed decisions for the train ledger (`tarwin/boot/package-decision-proposals`) — `package-owned/TarwinBootPackageDecisionProposals.swift`.", destination: "doc:tarwin/boot/package-decision-proposals")
 
-        DocText(#"""
-        MosaicDisplay 1 — paravirtual presentation on Tarwin (`tarwin/gpu/mosaic-display-paravirtual-presentation`) — `package-owned/MosaicDisplayParavirtualPresentation.swift`.
-        """#)
+        DocLink(title: "MosaicDisplay 1 — paravirtual presentation on Tarwin (`tarwin/gpu/mosaic-display-paravirtual-presentation`) — `package-owned/MosaicDisplayParavirtualPresentation.swift`.", destination: "doc:tarwin/gpu/mosaic-display-paravirtual-presentation")
 
-        DocText(#"""
-        Tarwin native image v1 — producer, signer and loader contract (`tarwin/loader/native-image-wire-source-contract`) — `package-owned/NativeImageWireSourceContract.swift`.
-        """#)
+        DocLink(title: "Tarwin native image v1 — producer, signer and loader contract (`tarwin/loader/native-image-wire-source-contract`) — `package-owned/NativeImageWireSourceContract.swift`.", destination: "doc:tarwin/loader/native-image-wire-source-contract")
 
-        DocText(#"""
-        Executable page integrity (`tarwin/loader/executable-page-integrity-source-contract`) — `package-owned/ExecutablePageIntegritySourceContract.swift`.
-        """#)
+        DocLink(title: "Executable page integrity (`tarwin/loader/executable-page-integrity-source-contract`) — `package-owned/ExecutablePageIntegritySourceContract.swift`.", destination: "doc:tarwin/loader/executable-page-integrity-source-contract")
 
-        DocText(#"""
-        tarwin-net composition layer — skeleton design (`tarwin/net/composition-layer-source-contract`) — `package-owned/TarwinNetCompositionLayerSourceContract.swift`.
-        """#)
+        DocLink(title: "tarwin-net composition layer — skeleton design (`tarwin/net/composition-layer-source-contract`) — `package-owned/TarwinNetCompositionLayerSourceContract.swift`.", destination: "doc:tarwin/net/composition-layer-source-contract")
 
-        DocText(#"""
-        tarwin-net worker composition — design (`tarwin/net/worker-composition-source-contract`) — `package-owned/TarwinNetWorkerCompositionSourceContract.swift`.
-        """#)
+        DocLink(title: "tarwin-net worker composition — design (`tarwin/net/worker-composition-source-contract`) — `package-owned/TarwinNetWorkerCompositionSourceContract.swift`.", destination: "doc:tarwin/net/worker-composition-source-contract")
 
-        DocText(#"""
-        Object type decisions proposed for the train log (`tarwin/object/package-decision-proposals`) — `package-owned/TarwinObjectPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Object type decisions proposed for the train log (`tarwin/object/package-decision-proposals`) — `package-owned/TarwinObjectPackageDecisionProposals.swift`.", destination: "doc:tarwin/object/package-decision-proposals")
 
-        DocText(#"""
-        Panic, watchdog and recovery implementation decisions (`tarwin/panic/package-decision-proposals`) — `package-owned/TarwinPanicPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Panic, watchdog and recovery implementation decisions (`tarwin/panic/package-decision-proposals`) — `package-owned/TarwinPanicPackageDecisionProposals.swift`.", destination: "doc:tarwin/panic/package-decision-proposals")
 
-        DocText(#"""
-        Power and thermal implementation decisions (`tarwin/power/package-decision-proposals`) — `package-owned/TarwinPowerPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Power and thermal implementation decisions (`tarwin/power/package-decision-proposals`) — `package-owned/TarwinPowerPackageDecisionProposals.swift`.", destination: "doc:tarwin/power/package-decision-proposals")
 
-        DocText(#"""
-        tarwin-probe implementation decisions (`tarwin/probe/package-decision-proposals`) — `package-owned/TarwinProbePackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "tarwin-probe implementation decisions (`tarwin/probe/package-decision-proposals`) — `package-owned/TarwinProbePackageDecisionProposals.swift`.", destination: "doc:tarwin/probe/package-decision-proposals")
 
-        DocText(#"""
-        Security implementation decisions (`tarwin/security/package-decision-proposals`) — `package-owned/TarwinSecurityPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Security implementation decisions (`tarwin/security/package-decision-proposals`) — `package-owned/TarwinSecurityPackageDecisionProposals.swift`.", destination: "doc:tarwin/security/package-decision-proposals")
 
-        DocText(#"""
-        Synchronization decisions proposed for the train log (`tarwin/sync/package-decision-proposals`) — `package-owned/TarwinSyncPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Synchronization decisions proposed for the train log (`tarwin/sync/package-decision-proposals`) — `package-owned/TarwinSyncPackageDecisionProposals.swift`.", destination: "doc:tarwin/sync/package-decision-proposals")
 
-        DocText(#"""
-        Execution decisions proposed for the train log (`tarwin/syscall/package-decision-proposals`) — `package-owned/TarwinSyscallPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Execution decisions proposed for the train log (`tarwin/syscall/package-decision-proposals`) — `package-owned/TarwinSyscallPackageDecisionProposals.swift`.", destination: "doc:tarwin/syscall/package-decision-proposals")
 
-        DocText(#"""
-        Task decisions proposed for the train log (`tarwin/task/package-decision-proposals`) — `package-owned/TarwinTaskPackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Task decisions proposed for the train log (`tarwin/task/package-decision-proposals`) — `package-owned/TarwinTaskPackageDecisionProposals.swift`.", destination: "doc:tarwin/task/package-decision-proposals")
 
-        DocText(#"""
-        Time decisions proposed for the train log (`tarwin/time/package-decision-proposals`) — `package-owned/TarwinTimePackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Time decisions proposed for the train log (`tarwin/time/package-decision-proposals`) — `package-owned/TarwinTimePackageDecisionProposals.swift`.", destination: "doc:tarwin/time/package-decision-proposals")
 
-        DocText(#"""
-        tarwin-trace implementation decisions (`tarwin/trace/package-decision-proposals`) — `package-owned/TarwinTracePackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "tarwin-trace implementation decisions (`tarwin/trace/package-decision-proposals`) — `package-owned/TarwinTracePackageDecisionProposals.swift`.", destination: "doc:tarwin/trace/package-decision-proposals")
 
-        DocText(#"""
-        Update and versioning implementation decisions (`tarwin/update/package-decision-proposals`) — `package-owned/TarwinUpdatePackageDecisionProposals.swift`.
-        """#)
+        DocLink(title: "Update and versioning implementation decisions (`tarwin/update/package-decision-proposals`) — `package-owned/TarwinUpdatePackageDecisionProposals.swift`.", destination: "doc:tarwin/update/package-decision-proposals")
 
-        DocText(#"""
-        TRFS specification (`tarwin/trfs/specification-source-contract`) — `package-owned/TrfsSpecificationSourceContract.swift`.
-        """#)
+        DocLink(title: "TRFS specification (`tarwin/trfs/specification-source-contract`) — `package-owned/TrfsSpecificationSourceContract.swift`.", destination: "doc:tarwin/trfs/specification-source-contract")
 
-        DocText(#"""
-        Android window bridge (`tarwin/tvmm/android-window-bridge`) — `package-owned/TvmmAndroidWindowBridge.swift`.
-        """#)
+        DocLink(title: "Android window bridge (`tarwin/tvmm/android-window-bridge`) — `package-owned/TvmmAndroidWindowBridge.swift`.", destination: "doc:tarwin/tvmm/android-window-bridge")
 
         DocText("Package-owned operator contracts").docHeading(2).tocID("catalogue-package-owned-operator-contracts")
 
-        DocText(#"""
-        ACPI embedded controller (`tarwin/drivers/acpi-ec/operator-contract`) — `package-owned/TarwinDriversAcpiEcOperatorContract.swift`.
-        """#)
+        DocLink(title: "ACPI embedded controller (`tarwin/drivers/acpi-ec/operator-contract`) — `package-owned/TarwinDriversAcpiEcOperatorContract.swift`.", destination: "doc:tarwin/drivers/acpi-ec/operator-contract")
 
-        DocText(#"""
-        ACPI power devices (`tarwin/drivers/acpi-power/operator-contract`) — `package-owned/TarwinDriversAcpiPowerOperatorContract.swift`.
-        """#)
+        DocLink(title: "ACPI power devices (`tarwin/drivers/acpi-power/operator-contract`) — `package-owned/TarwinDriversAcpiPowerOperatorContract.swift`.", destination: "doc:tarwin/drivers/acpi-power/operator-contract")
 
-        DocText(#"""
-        ACPI thermal zones and fans (`tarwin/drivers/acpi-thermal/operator-contract`) — `package-owned/TarwinDriversAcpiThermalOperatorContract.swift`.
-        """#)
+        DocLink(title: "ACPI thermal zones and fans (`tarwin/drivers/acpi-thermal/operator-contract`) — `package-owned/TarwinDriversAcpiThermalOperatorContract.swift`.", destination: "doc:tarwin/drivers/acpi-thermal/operator-contract")
 
-        DocText(#"""
-        Adreno 740 GPU provider (`tarwin/drivers/adreno-gpu/operator-contract`) — `package-owned/TarwinDriversAdrenoGpuOperatorContract.swift`.
-        """#)
+        DocLink(title: "Adreno 740 GPU provider (`tarwin/drivers/adreno-gpu/operator-contract`) — `package-owned/TarwinDriversAdrenoGpuOperatorContract.swift`.", destination: "doc:tarwin/drivers/adreno-gpu/operator-contract")
 
-        DocText(#"""
-        GPIO (`tarwin/drivers/gpio/operator-contract`) — `package-owned/TarwinDriversGpioOperatorContract.swift`.
-        """#)
+        DocLink(title: "GPIO (`tarwin/drivers/gpio/operator-contract`) — `package-owned/TarwinDriversGpioOperatorContract.swift`.", destination: "doc:tarwin/drivers/gpio/operator-contract")
 
-        DocText(#"""
-        HID sensors (`tarwin/drivers/hid-sensors/operator-contract`) — `package-owned/TarwinDriversHidSensorsOperatorContract.swift`.
-        """#)
+        DocLink(title: "HID sensors (`tarwin/drivers/hid-sensors/operator-contract`) — `package-owned/TarwinDriversHidSensorsOperatorContract.swift`.", destination: "doc:tarwin/drivers/hid-sensors/operator-contract")
 
-        DocText(#"""
-        DesignWareI2C (`tarwin/drivers/i2c-designware/operator-contract`) — `package-owned/TarwinDriversI2cDesignwareOperatorContract.swift`.
-        """#)
+        DocLink(title: "DesignWareI2C (`tarwin/drivers/i2c-designware/operator-contract`) — `package-owned/TarwinDriversI2cDesignwareOperatorContract.swift`.", destination: "doc:tarwin/drivers/i2c-designware/operator-contract")
 
-        DocText(#"""
-        I2CHID (`tarwin/drivers/i2c-hid/operator-contract`) — `package-owned/TarwinDriversI2cHidOperatorContract.swift`.
-        """#)
+        DocLink(title: "I2CHID (`tarwin/drivers/i2c-hid/operator-contract`) — `package-owned/TarwinDriversI2cHidOperatorContract.swift`.", destination: "doc:tarwin/drivers/i2c-hid/operator-contract")
 
-        DocText(#"""
-        HID input driver (`tarwin/drivers/input/operator-contract`) — `package-owned/TarwinDriversInputOperatorContract.swift`.
-        """#)
+        DocLink(title: "HID input driver (`tarwin/drivers/input/operator-contract`) — `package-owned/TarwinDriversInputOperatorContract.swift`.", destination: "doc:tarwin/drivers/input/operator-contract")
 
-        DocText(#"""
-        mac-audio (`tarwin/drivers/mac-audio/operator-contract`) — `package-owned/TarwinDriversMacAudioOperatorContract.swift`.
-        """#)
+        DocLink(title: "mac-audio (`tarwin/drivers/mac-audio/operator-contract`) — `package-owned/TarwinDriversMacAudioOperatorContract.swift`.", destination: "doc:tarwin/drivers/mac-audio/operator-contract")
 
-        DocText(#"""
-        macOS MosaicDisplay output (`tarwin/drivers/mac-display/operator-contract`) — `package-owned/TarwinDriversMacDisplayOperatorContract.swift`.
-        """#)
+        DocLink(title: "macOS MosaicDisplay output (`tarwin/drivers/mac-display/operator-contract`) — `package-owned/TarwinDriversMacDisplayOperatorContract.swift`.", destination: "doc:tarwin/drivers/mac-display/operator-contract")
 
-        DocText(#"""
-        mac-hid / HostedDeviceWire (`tarwin/drivers/mac-hid/operator-contract`) — `package-owned/TarwinDriversMacHidOperatorContract.swift`.
-        """#)
+        DocLink(title: "mac-hid / HostedDeviceWire (`tarwin/drivers/mac-hid/operator-contract`) — `package-owned/TarwinDriversMacHidOperatorContract.swift`.", destination: "doc:tarwin/drivers/mac-hid/operator-contract")
 
-        DocText(#"""
-        mac-power (`tarwin/drivers/mac-power/operator-contract`) — `package-owned/TarwinDriversMacPowerOperatorContract.swift`.
-        """#)
+        DocLink(title: "mac-power (`tarwin/drivers/mac-power/operator-contract`) — `package-owned/TarwinDriversMacPowerOperatorContract.swift`.", destination: "doc:tarwin/drivers/mac-power/operator-contract")
 
-        DocText(#"""
-        Hosted Metal GPU (`tarwin/drivers/metal-gpu/operator-contract`) — `package-owned/TarwinDriversMetalGpuOperatorContract.swift`.
-        """#)
+        DocLink(title: "Hosted Metal GPU (`tarwin/drivers/metal-gpu/operator-contract`) — `package-owned/TarwinDriversMetalGpuOperatorContract.swift`.", destination: "doc:tarwin/drivers/metal-gpu/operator-contract")
 
-        DocText(#"""
-        NVMe block driver (`tarwin/drivers/nvme/operator-contract`) — `package-owned/TarwinDriversNvmeOperatorContract.swift`.
-        """#)
+        DocLink(title: "NVMe block driver (`tarwin/drivers/nvme/operator-contract`) — `package-owned/TarwinDriversNvmeOperatorContract.swift`.", destination: "doc:tarwin/drivers/nvme/operator-contract")
 
-        DocText(#"""
-        Pin control (`tarwin/drivers/pinctrl/operator-contract`) — `package-owned/TarwinDriversPinctrlOperatorContract.swift`.
-        """#)
+        DocLink(title: "Pin control (`tarwin/drivers/pinctrl/operator-contract`) — `package-owned/TarwinDriversPinctrlOperatorContract.swift`.", destination: "doc:tarwin/drivers/pinctrl/operator-contract")
 
-        DocText(#"""
-        Platform devices (`tarwin/drivers/platform/operator-contract`) — `package-owned/TarwinDriversPlatformOperatorContract.swift`.
-        """#)
+        DocLink(title: "Platform devices (`tarwin/drivers/platform/operator-contract`) — `package-owned/TarwinDriversPlatformOperatorContract.swift`.", destination: "doc:tarwin/drivers/platform/operator-contract")
 
-        DocText(#"""
-        PS2Input (`tarwin/drivers/ps2/operator-contract`) — `package-owned/TarwinDriversPs2OperatorContract.swift`.
-        """#)
+        DocLink(title: "PS2Input (`tarwin/drivers/ps2/operator-contract`) — `package-owned/TarwinDriversPs2OperatorContract.swift`.", destination: "doc:tarwin/drivers/ps2/operator-contract")
 
-        DocText(#"""
-        Real-time clock drivers (`tarwin/drivers/rtc/operator-contract`) — `package-owned/TarwinDriversRtcOperatorContract.swift`.
-        """#)
+        DocLink(title: "Real-time clock drivers (`tarwin/drivers/rtc/operator-contract`) — `package-owned/TarwinDriversRtcOperatorContract.swift`.", destination: "doc:tarwin/drivers/rtc/operator-contract")
 
-        DocText(#"""
-        SCMI (`tarwin/drivers/scmi/operator-contract`) — `package-owned/TarwinDriversScmiOperatorContract.swift`.
-        """#)
+        DocLink(title: "SCMI (`tarwin/drivers/scmi/operator-contract`) — `package-owned/TarwinDriversScmiOperatorContract.swift`.", destination: "doc:tarwin/drivers/scmi/operator-contract")
 
-        DocText(#"""
-        tvgpu guest driver (`tarwin/drivers/tvgpu/operator-contract`) — `package-owned/TarwinDriversTvgpuOperatorContract.swift`.
-        """#)
+        DocLink(title: "tvgpu guest driver (`tarwin/drivers/tvgpu/operator-contract`) — `package-owned/TarwinDriversTvgpuOperatorContract.swift`.", destination: "doc:tarwin/drivers/tvgpu/operator-contract")
 
-        DocText(#"""
-        UFS block driver (`tarwin/drivers/ufs/operator-contract`) — `package-owned/TarwinDriversUfsOperatorContract.swift`.
-        """#)
+        DocLink(title: "UFS block driver (`tarwin/drivers/ufs/operator-contract`) — `package-owned/TarwinDriversUfsOperatorContract.swift`.", destination: "doc:tarwin/drivers/ufs/operator-contract")
 
-        DocText(#"""
-        usb-audio (`tarwin/drivers/usb-audio/operator-contract`) — `package-owned/TarwinDriversUsbAudioOperatorContract.swift`.
-        """#)
+        DocLink(title: "usb-audio (`tarwin/drivers/usb-audio/operator-contract`) — `package-owned/TarwinDriversUsbAudioOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-audio/operator-contract")
 
-        DocText(#"""
-        UsbBluetooth (`tarwin/drivers/usb-bluetooth/operator-contract`) — `package-owned/TarwinDriversUsbBluetoothOperatorContract.swift`.
-        """#)
+        DocLink(title: "UsbBluetooth (`tarwin/drivers/usb-bluetooth/operator-contract`) — `package-owned/TarwinDriversUsbBluetoothOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-bluetooth/operator-contract")
 
-        DocText(#"""
-        UsbCcid (`tarwin/drivers/usb-ccid/operator-contract`) — `package-owned/TarwinDriversUsbCcidOperatorContract.swift`.
-        """#)
+        DocLink(title: "UsbCcid (`tarwin/drivers/usb-ccid/operator-contract`) — `package-owned/TarwinDriversUsbCcidOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-ccid/operator-contract")
 
-        DocText(#"""
-        UsbDfu (`tarwin/drivers/usb-dfu/operator-contract`) — `package-owned/TarwinDriversUsbDfuOperatorContract.swift`.
-        """#)
+        DocLink(title: "UsbDfu (`tarwin/drivers/usb-dfu/operator-contract`) — `package-owned/TarwinDriversUsbDfuOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-dfu/operator-contract")
 
-        DocText(#"""
-        UsbNetwork (`tarwin/drivers/usb-net/operator-contract`) — `package-owned/TarwinDriversUsbNetOperatorContract.swift`.
-        """#)
+        DocLink(title: "UsbNetwork (`tarwin/drivers/usb-net/operator-contract`) — `package-owned/TarwinDriversUsbNetOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-net/operator-contract")
 
-        DocText(#"""
-        UsbPrinter (`tarwin/drivers/usb-printer/operator-contract`) — `package-owned/TarwinDriversUsbPrinterOperatorContract.swift`.
-        """#)
+        DocLink(title: "UsbPrinter (`tarwin/drivers/usb-printer/operator-contract`) — `package-owned/TarwinDriversUsbPrinterOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-printer/operator-contract")
 
-        DocText(#"""
-        UsbSerial (`tarwin/drivers/usb-serial/operator-contract`) — `package-owned/TarwinDriversUsbSerialOperatorContract.swift`.
-        """#)
+        DocLink(title: "UsbSerial (`tarwin/drivers/usb-serial/operator-contract`) — `package-owned/TarwinDriversUsbSerialOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-serial/operator-contract")
 
-        DocText(#"""
-        USB mass storage (`tarwin/drivers/usb-storage/operator-contract`) — `package-owned/TarwinDriversUsbStorageOperatorContract.swift`.
-        """#)
+        DocLink(title: "USB mass storage (`tarwin/drivers/usb-storage/operator-contract`) — `package-owned/TarwinDriversUsbStorageOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-storage/operator-contract")
 
-        DocText(#"""
-        USB Type-C (`tarwin/drivers/usb-typec/operator-contract`) — `package-owned/TarwinDriversUsbTypecOperatorContract.swift`.
-        """#)
+        DocLink(title: "USB Type-C (`tarwin/drivers/usb-typec/operator-contract`) — `package-owned/TarwinDriversUsbTypecOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-typec/operator-contract")
 
-        DocText(#"""
-        usb-video (`tarwin/drivers/usb-video/operator-contract`) — `package-owned/TarwinDriversUsbVideoOperatorContract.swift`.
-        """#)
+        DocLink(title: "usb-video (`tarwin/drivers/usb-video/operator-contract`) — `package-owned/TarwinDriversUsbVideoOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb-video/operator-contract")
 
-        DocText(#"""
-        USB host: xHCI and the USB core (`tarwin/drivers/usb/operator-contract`) — `package-owned/TarwinDriversUsbOperatorContract.swift`.
-        """#)
+        DocLink(title: "USB host: xHCI and the USB core (`tarwin/drivers/usb/operator-contract`) — `package-owned/TarwinDriversUsbOperatorContract.swift`.", destination: "doc:tarwin/drivers/usb/operator-contract")
 
-        DocText(#"""
-        USB4 and Thunderbolt routers (`tarwin/drivers/usb4/operator-contract`) — `package-owned/TarwinDriversUsb4OperatorContract.swift`.
-        """#)
+        DocLink(title: "USB4 and Thunderbolt routers (`tarwin/drivers/usb4/operator-contract`) — `package-owned/TarwinDriversUsb4OperatorContract.swift`.", destination: "doc:tarwin/drivers/usb4/operator-contract")
 
-        DocText(#"""
-        virtio guest driver (`tarwin/drivers/virtio/operator-contract`) — `package-owned/TarwinDriversVirtioOperatorContract.swift`.
-        """#)
+        DocLink(title: "virtio guest driver (`tarwin/drivers/virtio/operator-contract`) — `package-owned/TarwinDriversVirtioOperatorContract.swift`.", destination: "doc:tarwin/drivers/virtio/operator-contract")
 
-        DocText(#"""
-        LibTessera on Tarwin (`tarwin/libtessera/operator-contract`) — `package-owned/TarwinLibtesseraOperatorContract.swift`.
-        """#)
+        DocLink(title: "LibTessera on Tarwin (`tarwin/libtessera/operator-contract`) — `package-owned/TarwinLibtesseraOperatorContract.swift`.", destination: "doc:tarwin/libtessera/operator-contract")
 
-        DocText(#"""
-        Hosted layer zero (`tarwin/arch-hosted/operator-contract`) — `package-owned/TarwinArchHostedOperatorContract.swift`.
-        """#)
+        DocLink(title: "Hosted layer zero (`tarwin/arch-hosted/operator-contract`) — `package-owned/TarwinArchHostedOperatorContract.swift`.", destination: "doc:tarwin/arch-hosted/operator-contract")
 
-        DocText(#"""
-        tarwin-block (`tarwin/block/operator-contract`) — `package-owned/TarwinBlockOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-block (`tarwin/block/operator-contract`) — `package-owned/TarwinBlockOperatorContract.swift`.", destination: "doc:tarwin/block/operator-contract")
 
-        DocText(#"""
-        tarwin-block/kernel-ports — TarwinBlockKernel (`tarwin/block/kernel-ports/operator-contract`) — `package-owned/TarwinBlockKernelPortsOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-block/kernel-ports — TarwinBlockKernel (`tarwin/block/kernel-ports/operator-contract`) — `package-owned/TarwinBlockKernelPortsOperatorContract.swift`.", destination: "doc:tarwin/block/kernel-ports/operator-contract")
 
-        DocText(#"""
-        tarwin-block/qos — TarwinBlockQos (`tarwin/block/qos/operator-contract`) — `package-owned/TarwinBlockQosOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-block/qos — TarwinBlockQos (`tarwin/block/qos/operator-contract`) — `package-owned/TarwinBlockQosOperatorContract.swift`.", destination: "doc:tarwin/block/qos/operator-contract")
 
-        DocText(#"""
-        tarwin-block/qos/kernel — TarwinBlockQosKernel (`tarwin/block/qos/kernel/operator-contract`) — `package-owned/TarwinBlockQosKernelOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-block/qos/kernel — TarwinBlockQosKernel (`tarwin/block/qos/kernel/operator-contract`) — `package-owned/TarwinBlockQosKernelOperatorContract.swift`.", destination: "doc:tarwin/block/qos/kernel/operator-contract")
 
-        DocText(#"""
-        tarwin-block/qos/lifecycle-consumer — TarwinBlockQosLifecycle (`tarwin/block/qos/lifecycle-consumer/operator-contract`) — `package-owned/TarwinBlockQosLifecycleConsumerOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-block/qos/lifecycle-consumer — TarwinBlockQosLifecycle (`tarwin/block/qos/lifecycle-consumer/operator-contract`) — `package-owned/TarwinBlockQosLifecycleConsumerOperatorContract.swift`.", destination: "doc:tarwin/block/qos/lifecycle-consumer/operator-contract")
 
-        DocText(#"""
-        Tarwin device mechanisms (26.11.1) (`tarwin/device/operator-contract`) — `package-owned/TarwinDeviceOperatorContract.swift`.
-        """#)
+        DocLink(title: "Tarwin device mechanisms (26.11.1) (`tarwin/device/operator-contract`) — `package-owned/TarwinDeviceOperatorContract.swift`.", destination: "doc:tarwin/device/operator-contract")
 
-        DocText(#"""
-        tarwin-device/device-memory (`tarwin/device/device-memory/operator-contract`) — `package-owned/TarwinDeviceDeviceMemoryOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-device/device-memory (`tarwin/device/device-memory/operator-contract`) — `package-owned/TarwinDeviceDeviceMemoryOperatorContract.swift`.", destination: "doc:tarwin/device/device-memory/operator-contract")
 
-        DocText(#"""
-        tarwin-device/restart-paths (`tarwin/device/restart-paths/operator-contract`) — `package-owned/TarwinDeviceRestartPathsOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-device/restart-paths (`tarwin/device/restart-paths/operator-contract`) — `package-owned/TarwinDeviceRestartPathsOperatorContract.swift`.", destination: "doc:tarwin/device/restart-paths/operator-contract")
 
-        DocText(#"""
-        TarwinDeviceRestart (`tarwin/device/restart/operator-contract`) — `package-owned/TarwinDeviceRestartOperatorContract.swift`.
-        """#)
+        DocLink(title: "TarwinDeviceRestart (`tarwin/device/restart/operator-contract`) — `package-owned/TarwinDeviceRestartOperatorContract.swift`.", destination: "doc:tarwin/device/restart/operator-contract")
 
-        DocText(#"""
-        tarwin-gpu (`tarwin/gpu/operator-contract`) — `package-owned/TarwinGpuOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-gpu (`tarwin/gpu/operator-contract`) — `package-owned/TarwinGpuOperatorContract.swift`.", destination: "doc:tarwin/gpu/operator-contract")
 
-        DocText(#"""
-        kmetal-driver (`tarwin/gpu/kmetal-driver/operator-contract`) — `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.
-        """#)
+        DocLink(title: "kmetal-driver (`tarwin/gpu/kmetal-driver/operator-contract`) — `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.", destination: "doc:tarwin/gpu/kmetal-driver/operator-contract")
 
-        DocText(#"""
-        tarwin-ipc (`tarwin/ipc/operator-contract`) — `package-owned/TarwinIpcOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-ipc (`tarwin/ipc/operator-contract`) — `package-owned/TarwinIpcOperatorContract.swift`.", destination: "doc:tarwin/ipc/operator-contract")
 
-        DocText(#"""
-        tarwin-ipc/ring-memory (`tarwin/ipc/ring-memory/operator-contract`) — `package-owned/TarwinIpcRingMemoryOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-ipc/ring-memory (`tarwin/ipc/ring-memory/operator-contract`) — `package-owned/TarwinIpcRingMemoryOperatorContract.swift`.", destination: "doc:tarwin/ipc/ring-memory/operator-contract")
 
-        DocText(#"""
-        Stage-0 QEMU verification (`tarwin/loader/w0/operator-contract`) — `package-owned/TarwinLoaderW0OperatorContract.swift`.
-        """#)
+        DocLink(title: "Stage-0 QEMU verification (`tarwin/loader/w0/operator-contract`) — `package-owned/TarwinLoaderW0OperatorContract.swift`.", destination: "doc:tarwin/loader/w0/operator-contract")
 
-        DocText(#"""
-        tarwin-net (`tarwin/net/operator-contract`) — `package-owned/TarwinNetOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-net (`tarwin/net/operator-contract`) — `package-owned/TarwinNetOperatorContract.swift`.", destination: "doc:tarwin/net/operator-contract")
 
-        DocText(#"""
-        tarwin-power (`tarwin/power/operator-contract`) — `package-owned/TarwinPowerOperatorContract.swift`.
-        """#)
+        DocLink(title: "tarwin-power (`tarwin/power/operator-contract`) — `package-owned/TarwinPowerOperatorContract.swift`.", destination: "doc:tarwin/power/operator-contract")
 
-        DocText(#"""
-        Tarwin random (`tarwin/security/random/operator-contract`) — `package-owned/TarwinSecurityRandomOperatorContract.swift`.
-        """#)
+        DocLink(title: "Tarwin random (`tarwin/security/random/operator-contract`) — `package-owned/TarwinSecurityRandomOperatorContract.swift`.", destination: "doc:tarwin/security/random/operator-contract")
 
-        DocText(#"""
-        Hosted task command protocol, version 3 (`tarwin/task/operator-contract`) — `package-owned/TarwinTaskOperatorContract.swift`.
-        """#)
+        DocLink(title: "Hosted task command protocol, version 3 (`tarwin/task/operator-contract`) — `package-owned/TarwinTaskOperatorContract.swift`.", destination: "doc:tarwin/task/operator-contract")
 
-        DocText(#"""
-        trfs (`tarwin/trfs/operator-contract`) — `package-owned/TarwinTrfsOperatorContract.swift`.
-        """#)
+        DocLink(title: "trfs (`tarwin/trfs/operator-contract`) — `package-owned/TarwinTrfsOperatorContract.swift`.", destination: "doc:tarwin/trfs/operator-contract")
 
-        DocText(#"""
-        TRFS external-reference tests (`tarwin/trfs/external-reference/operator-contract`) — `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift`.
-        """#)
+        DocLink(title: "TRFS external-reference tests (`tarwin/trfs/external-reference/operator-contract`) — `package-owned/TarwinTrfsExternalReferenceOperatorContract.swift`.", destination: "doc:tarwin/trfs/external-reference/operator-contract")
 
-        DocText(#"""
-        TRFS journal (`tarwin/trfs/journal/operator-contract`) — `package-owned/TarwinTrfsJournalOperatorContract.swift`.
-        """#)
+        DocLink(title: "TRFS journal (`tarwin/trfs/journal/operator-contract`) — `package-owned/TarwinTrfsJournalOperatorContract.swift`.", destination: "doc:tarwin/trfs/journal/operator-contract")
 
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page exists in this tree with the source's full content; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted tree end-to-end with zero diagnostics, so the render precondition for deleting markdown originals is satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,664 ordered nonheading content lines, 119 exact first-heading page titles and 349 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,532 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted page tree end-to-end with zero diagnostics, with executable `verification` host-tool packages excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals is therefore satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 19,774 ordered nonheading content lines, 119 exact first-heading page titles and 351 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,537 page units with zero diagnostics.
         """#)
 
         DocText(#"""
-        The audit contract is executable through the Swift host tool in `validation/verification`. `verify-tarwin-documentation-index` rechecks every source/page event stream, the per-source and aggregate counts above, the completeness of this markdown inventory, the non-decision page catalogue and the additive decision-shard counts. A documentation lane that lands or renames a page without updating this catalogue, or that edits a markdown source without moving its conversion and counts in the same request, fails that audit rather than relying on later manual reconciliation.
+        Markdown inventory state counts at this ledger revision: 122 sources, 121 converted, 1 in progress, 0 pending. Of the converted sources, 119 use the line-preserving source-pair contract; the coverage and decision ledgers use their shard-specific conversion-integrity contracts because one source unfolds into many pages.
         """#)
 
         DocText(#"""
-        `docs/README.md` — converted into this index page, `tarwin`. Conversion note: the first heading is the page title, `Status discipline` is a typed DocKit heading, and every remaining nonblank source line is preserved contiguously and in order in DocKit markdown nodes, including the original markdown links and line wrapping. A separate conversion note after the complete source explains how the linked package-owned contracts are represented in this tree; no source statement is intentionally dropped.
+        The validation and operator-guide conversion scope is complete at this revision: `docs/README.md`, `docs/validation.md`, every conformance operator guide including `conformance/e2e/README.md`, `packaging/README.md` and every package-owned validation or operator markdown source named below has a full-fidelity DocKit conversion. The single remaining in-progress markdown source is the central `docs/spec-audit.md` historical audit rather than an operator guide; its unrepresented ranges are recorded explicitly in its ledger entry.
+        """#)
+
+        DocText(#"""
+        The audit contract is executable through the Swift host tool in `validation/verification`. `verify-tarwin-documentation-index` rechecks every source/page event stream, requires every converted typed heading to carry the deterministic DocKit slug as its stable `.tocID`, rejects additive prose or structural nodes interleaved before a complete converted source stream and rechecks the per-source and aggregate counts above, the completeness and state machine of this markdown inventory, the exact title, visible DocKit path, typed navigation destination and source-file provenance named by every individual non-decision, decision-root or decision-gateway catalogue row, malformed page annotations, misplaced decision-shard pages, duplicate DocKit page paths, unannotated swift sources outside the `verification` host-tool packages and the root, gateway and additive decision-shard counts, while never counting host-tool files under `verification` directories carrying a `Package.swift` manifest as documentation pages and rejecting a stray `verification` directory without that package boundary. Its `--benchmark` mode reports the complete audit's elapsed time together with page-unit, markdown-source, strict-pair and carried-line dimensions, giving the validation operation measurable scale evidence without embedding a machine-specific time budget. A converted source outside the strict source-pair map must be named by a conversion-integrity page owning its shard-specific contract. A documentation lane that lands or renames a page without updating this catalogue, or that edits a markdown source without moving its conversion and counts in the same request, fails that audit rather than relying on later manual reconciliation.
+        """#)
+
+        DocText(#"""
+        `docs/README.md` — converted into this index page, `tarwin`, in `TarwinDocumentationIndex.swift`. Conversion note: the first heading is the page title, `Status discipline` is a typed DocKit heading, and every remaining nonblank source line is preserved contiguously and in order in DocKit markdown nodes, including the original markdown links and line wrapping. A separate conversion note after the complete source explains how the linked package-owned contracts are represented in this tree; no source statement is intentionally dropped.
         """#)
 
         DocText(#"""
@@ -1957,7 +1257,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        `docs/spec-audit.md` — in progress. The foundation and systems shards cover the normative ledger sections §1–§35; the historical fold narrative before the ledger and the trailing boundary-protocol, specification-correction and open-question appendices are not yet fully represented in the shard, so the source is not marked converted.
+        `docs/spec-audit.md` — in progress. The foundation and systems shards cover the normative ledger sections §1–§35. The unrepresented source material is the historical fold narrative before `Editing this file`; the editing-rules, status-word and overall-status front matter; ledger sections §36 Implementation plan, §37 Appendix A: layouts and §38 Appendix B: decisions; and the trailing boundary-protocol, specification-correction and open-question appendices. Because those ranges are not fully represented in the shard, the source is not marked converted.
         """#)
 
         DocText("Unreconciled package-owned markdown inventory").docHeading(2).tocID("unreconciled-package-owned-markdown")

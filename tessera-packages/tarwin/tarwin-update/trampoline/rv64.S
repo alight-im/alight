@@ -7,7 +7,11 @@
  * page holding this code mapped at its physical address.  It leaves the hart
  * in the kernel entry state of section 6.6: S-mode, satp = 0, interrupts
  * disabled, a0 = hart identifier, a1 = physical address of the boot
- * information block.  The jump is made through t2, the software-guarded
+ * information block.  Trap-vector, interrupt-enable, control-flow,
+ * hypervisor and supervisor-access control of the kernel being replaced is
+ * neutralized before the branch, and the branch history and return-stack
+ * predictions trained before the jump are overwritten by the trampoline's
+ * own bounded instruction sequence.  The jump is made through t2, the software-guarded
  * register, so it needs no landing pad at the new kernel's entry.
  *
  * The code is position independent and uses no stack or data, so the kernel
@@ -16,6 +20,7 @@
  */
 .option norelax
 .option norvc
+#include "rv64-predictor.inc"
 
 .section .text.tarwin_soft_reboot,"ax",@progbits
 .balign 4
@@ -25,6 +30,18 @@ tarwin_soft_reboot_trampoline:
     .4byte 0x00000017             /* lpad 0 */
     csrci sstatus, 2              /* SIE */
     csrw sie, zero
+    /* The trap vector and interrupt-enable file are execution-control
+     * residue of the kernel being replaced.  sstatus.SIE alone does not make
+     * sie inert: its nonzero bits are the old kernel's policy over which
+     * pending interrupt becomes deliverable first, while stvec chooses where
+     * every synchronous exception transfers control even with interrupts
+     * globally disabled.  Clear both before any later copied instruction can
+     * trap.  A zero vector is fail-closed rather than serviceable state: an
+     * unexpected exception before the entered kernel publishes its own trap
+     * composition cannot meaningfully resume and must never enter memory the
+     * handoff has released.  sip is not control state and is owned at its
+     * device or timer source by quiesce. */
+    csrw stvec, zero
     /* senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE) are the user
      * pointer-masking and supervisor control-flow enables of the kernel being
      * replaced; sstatus.SUM is its supervisor access to user memory.  Clear
@@ -65,8 +82,40 @@ tarwin_soft_reboot_trampoline:
     csrw henvcfg, zero
     csrw hgeie, zero
     csrw htimedelta, zero
+    /* scounteren is the supervisor half of counter-access policy, distinct
+     * from hcounteren's hypervisor half above: its time/cycle/instret grants
+     * belong to the kernel being replaced.  Zero fails closed until the
+     * entered kernel publishes its own grant. */
+    csrw scounteren, zero
     csrw satp, zero
     sfence.vma
+    /* RISC-V has no predictor-barrier instruction or persistent control
+     * register whose value the entered kernel could prove.  Predictions
+     * trained by the old system's user and kernel execution would otherwise
+     * steer the indirect branch into the entered kernel and its first
+     * returns, something a boot through firmware does not carry.  Overwrite
+     * the two predictor structures with this trampoline's own bounded
+     * history instead.  The counts are the conservative unidentified-model
+     * form of the architecture package's train-versioned section 25.8
+     * table: 256 iterations of two taken branches for branch history and 64
+     * calls never returned from for the return stack.  Every model the
+     * train admits either needs no overwrite or is covered by that longest
+     * form; models whose indirect-target prediction cannot be overwritten
+     * are not admitted.  Each branch-loop iteration retires its jump, its
+     * decrement and its loop branch.  Each call-loop iteration links to the
+     * decrement rather than returning, so the predicted return address left
+     * in the stack is the self-contained tight loop at 4f.  No memory,
+     * stack or model-specific input is needed, and ra/t5 are cleared with
+     * the other integer registers below. */
+    li t5, TARWIN_RV64_SOFT_REBOOT_BRANCH_HISTORY
+1:  j 2f
+2:  addi t5, t5, -1
+    bnez t5, 1b
+    li t5, TARWIN_RV64_SOFT_REBOOT_RETURN_STACK
+3:  jal ra, 5f
+4:  j 4b
+5:  addi t5, t5, -1
+    bnez t5, 3b
     mv t2, a0
     mv a0, a2
     mv ra, zero

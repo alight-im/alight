@@ -77,12 +77,29 @@ private struct Bits {
     return Int32(out)
   }
 }
+/// Pinned `Int32` words `verifyMLDSA65` uses as scratch. Callers may lend a
+/// larger area; the primitive's own writes stay in this prefix, while the
+/// whole lent interval must still be disjoint evidence memory because the
+/// caller has made it mutable scratch.
+public let mldsa65VerificationWorkCount = 2048
+
+/// Verify one ML-DSA-65 pure signature. The key, message, context and
+/// signature are read-only evidence for the whole operation; `work` is
+/// writable scratch and is therefore required to be disjoint from every one
+/// of them before verification begins. False for wrong sizes, malformed
+/// signature encoding, overlapping scratch or a signature that does not
+/// verify. Inputs may share memory with one another because none is written.
 public func verifyMLDSA65(
   key: UnsafeRawBufferPointer, message: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
   signature: UnsafeRawBufferPointer, work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
   guard key.count == 1952, signature.count == 3309, context.count <= 255,
-    work.count >= 2048, let z = work.baseAddress
+    work.count >= mldsa65VerificationWorkCount,
+    memoryMutableBufferDisjoint(work, from: key),
+    memoryMutableBufferDisjoint(work, from: message),
+    memoryMutableBufferDisjoint(work, from: context),
+    memoryMutableBufferDisjoint(work, from: signature),
+    let z = work.baseAddress
   else { return false }
   let c = z + 1280
   let w = c + 256

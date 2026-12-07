@@ -50,7 +50,11 @@ public func x64TSSDescriptor(base: UInt64, limit: UInt32) -> (low: UInt64, high:
 
 /// Mutable writer for the 104-byte x64-64 task state segment. All multi-byte
 /// fields are little-endian at their architectural offsets, including the
-/// deliberately unaligned RSP/IST slots.
+/// deliberately unaligned RSP/IST slots. The I/O-map base is architectural
+/// permission state, not a free field: only the two publishable Tarwin values
+/// of `X64TSSIOMapBase` are serialized. The default activates the in-segment
+/// bitmap, which a complete-TSS composition initializes fail-closed; the
+/// deny-all base serializes a TSS that never consults permission bits.
 // Invariant: The first guard proved 104 bytes at a non-nil base. The zero
 // fill covers 0...103; `write64` is called with offsets 4...84 and `write16`
 // with 100 and 102, so every byte stored is below 104.
@@ -59,7 +63,7 @@ public func x64WriteTSS(
   into storage: UnsafeMutableRawBufferPointer,
   rsp0: UInt64,
   ist: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64),
-  ioMapBase: UInt16 = 104,
+  ioMapBase: UInt16 = X64TSSIOMapBase.bitmap,
   la57: Bool = false
 ) -> Bool {
   guard storage.count >= 104, let base = storage.baseAddress else { return false }
@@ -71,7 +75,7 @@ public func x64WriteTSS(
     x64CanonicalKernelAddress(ist.4, la57: la57),
     x64CanonicalKernelAddress(ist.5, la57: la57),
     x64CanonicalKernelAddress(ist.6, la57: la57),
-    ioMapBase >= 104
+    X64TSSIOMapBase.publishable(ioMapBase)
   else { return false }
   for i in 0..<104 { unsafe base.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self) }
   @_semantics("tarwin.context.any")

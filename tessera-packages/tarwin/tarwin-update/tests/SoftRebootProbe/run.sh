@@ -29,7 +29,11 @@ for isa in "$@"; do
       # Tarwin's rv64 supervisor profile includes the hypervisor extension,
       # environment-control CSR and control-flow mechanisms the trampoline
       # neutralises. `max` is the reference machine's complete implementation.
-      set -- qemu-system-riscv64 -machine virt -cpu max ;;
+      # icount makes instret exact, so the entered kernel can prove the
+      # memory-free predictor overwrite loops retired their bounded branch
+      # history and return-stack iterations rather than merely existing in
+      # the copied instruction stream.
+      set -- qemu-system-riscv64 -machine virt -cpu max -icount shift=0 ;;
   esac
   set +e
   # shellcheck disable=SC2086

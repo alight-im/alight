@@ -13,10 +13,12 @@
 /// semantics no driver policy should depend on, and refusing them is the
 /// composition-visible behavior of an absent bit.
 ///
-/// Port ownership, per-thread permission policy, IOPL and the context-switch
-/// decision to install another thread's bitmap remain composition work. These
-/// operations only serialize, validate, mutate and copy the architecture's
-/// exact bitmap without allocation.
+/// Port ownership and per-thread permission policy remain composition work;
+/// the thread-switch publication of a thread's bitmap into the CPU's task-state
+/// segment is `IOPortSwitch.swift`, and the impossibility of an IOPL bypass is
+/// proved at user resume by `X64TrapFrame.canResumeUser`. These operations
+/// only serialize, validate, mutate and copy the architecture's exact bitmap
+/// without allocation.
 public enum X64IOPermissionLayout {
   /// Bytes of the architecturally required long-mode TSS before the bitmap.
   public static let tssBytes = 104
@@ -94,7 +96,7 @@ public func x64SetIOPortPermission(
   port: UInt16,
   allowed: Bool
 ) -> Bool {
-  x64SetIOPortRangePermission(in: bitmap, start: port, count: 1, allowed: allowed)
+  unsafe x64SetIOPortRangePermission(in: bitmap, start: port, count: 1, allowed: allowed)
 }
 
 /// Set a contiguous port range's permissions in whole bytes where possible.
@@ -111,7 +113,7 @@ public func x64SetIOPortRangePermission(
 ) -> Bool {
   guard bitmap.count == X64IOPermissionLayout.totalBitmapBytes,
     let base = bitmap.baseAddress,
-    x64IOPermissionTerminatorSet(UnsafeRawPointer(base))
+    unsafe x64IOPermissionTerminatorSet(UnsafeRawPointer(base))
   else { return false }
   if count == 0 { return true }
   guard count <= X64IOPermissionLayout.portCount,
@@ -148,7 +150,7 @@ public func x64IOPortAllowed(
 ) -> Bool? {
   guard bitmap.count == X64IOPermissionLayout.totalBitmapBytes,
     let base = bitmap.baseAddress,
-    x64IOPermissionTerminatorSet(base)
+    unsafe x64IOPermissionTerminatorSet(base)
   else { return nil }
   let location = X64IOPermissionLayout.byteAndMask(port: port)
   let byte = unsafe base.loadUnaligned(fromByteOffset: location.byte, as: UInt8.self)
@@ -170,7 +172,7 @@ public func x64IOPortAccessAllowed(
   guard x64PortAccessValid(port, width: width),
     bitmap.count == X64IOPermissionLayout.totalBitmapBytes,
     let base = bitmap.baseAddress,
-    x64IOPermissionTerminatorSet(base)
+    unsafe x64IOPermissionTerminatorSet(base)
   else { return nil }
   var offset: UInt8 = 0
   while offset < width {
@@ -196,7 +198,7 @@ public func x64CopyIOPermissionBitmap(
     destination.count == X64IOPermissionLayout.totalBitmapBytes,
     let sourceBase = source.baseAddress,
     let destinationBase = destination.baseAddress,
-    x64IOPermissionTerminatorSet(sourceBase)
+    unsafe x64IOPermissionTerminatorSet(sourceBase)
   else { return false }
 
   let sourceAddress = UInt(bitPattern: sourceBase)
@@ -239,12 +241,12 @@ public func x64WriteTSSWithIOPermissions(
   // an invalid canonical stack or I/O-map base, while the bitmap initializer
   // below cannot fail once the count and base guards above have passed; a
   // refusal therefore never leaves a half-serialized image.
-  guard x64WriteTSS(
+  guard unsafe x64WriteTSS(
     into: storage, rsp0: rsp0, ist: ist,
     ioMapBase: X64IOPermissionLayout.ioMapBase, la57: la57)
   else { return false }
   let bitmap = unsafe UnsafeMutableRawBufferPointer(
     start: base.advanced(by: X64IOPermissionLayout.tssBytes),
     count: X64IOPermissionLayout.totalBitmapBytes)
-  return x64InitializeIOPermissionBitmap(into: bitmap)
+  return unsafe x64InitializeIOPermissionBitmap(into: bitmap)
 }

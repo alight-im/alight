@@ -183,10 +183,14 @@ import TarwinArchX64
       eptVpidCapability: 0, svmCPUID: true,
       svmFeaturesEDX: complete ? UInt64(1) | (UInt64(1) << 13) : 0)
   }
-  func target(pks: Bool, la57: Bool, ibpb: Bool, dropX2APIC: Bool = false) -> X64TargetFeatures {
-    var snapshot = [UInt64](repeating: 0, count: 32)
+  func target(
+    pks: Bool, la57: Bool, ibpb: Bool, dropX2APIC: Bool = false,
+    physical: UInt8 = 46, linear: UInt8 = 57
+  ) -> X64TargetFeatures {
+    var snapshot = [UInt64](repeating: 0, count: 40)
     snapshot[0] = 13
-    snapshot[4] = 0x80000007
+    snapshot[4] = 0x80000008
+    snapshot[36] = UInt64(physical) | UInt64(linear) << 8
     let required = [
       (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
       (11, [4, 5, 9, 16]),
@@ -213,6 +217,12 @@ import TarwinArchX64
   #expect(machine.cpuCount == 2)
   #expect(machine.supportsTarwin)
   #expect(machine.machineWideHypervisorInterface)
+  #expect(machine.minimumPhysicalAddressBits == 46)
+  #expect(machine.minimumLinearAddressBits == 57)
+  #expect(machine.machineWideAddressWidths
+    == X64ProcessorAddressWidths(physicalAddressBits: 46, linearAddressBits: 57))
+  #expect(machine.admitsMachineWidePagingMode(la57: false))
+  #expect(machine.admitsMachineWidePagingMode(la57: true))
   #expect(!machine.featureIsMachineWide(.supervisorProtectionKeys))
   #expect(machine.featureIsMachineWide(.la57))
   #expect(machine.featureIsMachineWide(.indirectBranchPredictionBarrier))
@@ -270,4 +280,312 @@ import TarwinArchX64
 
   machine.insert(X64CPUFeatureEvidence(target: target(lineUnits: nil), hypervisor: noHypervisor))
   #expect(machine.commonCacheLineMaintenance == nil)
+}
+
+@Test func addressWidthEvidenceDecodesExactRowsAndRefusesMalformedWidths() {
+  func snapshot(_ row: UInt64?, count: Int = 40, extendedMaximum: UInt64 = 0x80000008)
+    -> X64TargetFeatures
+  {
+    var words = [UInt64](repeating: 0, count: count)
+    words[0] = 13
+    words[4] = extendedMaximum
+    if let row, count > 36 { words[36] = row }
+    return words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+
+  let measured = snapshot(46 | 48 << 8)
+  #expect(measured.addressWidthEvidence
+    == .measured(X64ProcessorAddressWidths(physicalAddressBits: 46, linearAddressBits: 48)!))
+  #expect(measured.physicalAddressBits == 46)
+  #expect(measured.linearAddressBits == 48)
+
+  #expect(snapshot(nil, count: 36).addressWidthEvidence == .absent)
+  #expect(snapshot(nil, extendedMaximum: 0x80000007).addressWidthEvidence == .absent)
+  #expect(snapshot(31 | 48 << 8).addressWidthEvidence
+    == .malformed(physicalAddressBits: 31, linearAddressBits: 48))
+  #expect(snapshot(46 | 49 << 8).addressWidthEvidence
+    == .malformed(physicalAddressBits: 46, linearAddressBits: 49))
+  #expect(snapshot((UInt64(1) << 16) | 46 | 48 << 8).addressWidthEvidence
+    == .malformed(physicalAddressBits: 46, linearAddressBits: 48))
+  #expect(snapshot((UInt64(1) << 32) | 46 | 48 << 8).addressWidthEvidence
+    == .malformed(physicalAddressBits: 46, linearAddressBits: 48))
+  #expect(snapshot(nil).addressWidthEvidence
+    == .malformed(physicalAddressBits: 0, linearAddressBits: 0))
+}
+
+@Test func machineWideAddressWidthsNarrowAndPagingModesRemainExact() {
+  func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
+    var result: UInt64 = 0
+    for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
+    return result
+  }
+  let hypervisor = X64HypervisorEvidence(
+    vmxCPUID: true,
+    pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
+    secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
+    svmCPUID: false, svmFeaturesEDX: 0)
+
+  func target(physical: UInt8, linear: UInt8, la57: Bool, includeWidths: Bool = true) -> X64TargetFeatures {
+    var words = [UInt64](repeating: 0, count: includeWidths ? 40 : 32)
+    words[0] = 13
+    words[4] = includeWidths ? 0x80000008 : 0x80000007
+    let required = [
+      (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
+      (11, [4, 5, 9, 16]),
+      (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
+      (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
+    ]
+    for (row, bits) in required {
+      for bit in bits { words[row] |= UInt64(1) << UInt64(bit) }
+    }
+    if la57 { words[14] |= UInt64(1) << 16 }
+    if includeWidths { words[36] = UInt64(physical) | UInt64(linear) << 8 }
+    return words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+  func evidence(_ target: X64TargetFeatures) -> X64CPUFeatureEvidence {
+    X64CPUFeatureEvidence(target: target, hypervisor: hypervisor)
+  }
+
+  var machine = X64ProcessorSetFeatures()
+  machine.insert(evidence(target(physical: 52, linear: 57, la57: true)))
+  machine.insert(evidence(target(physical: 46, linear: 48, la57: false)))
+  #expect(machine.supportsTarwin)
+  #expect(machine.machineWideAddressWidths
+    == X64ProcessorAddressWidths(physicalAddressBits: 46, linearAddressBits: 48))
+  #expect(machine.admitsMachineWidePagingMode(la57: false))
+  #expect(!machine.admitsMachineWidePagingMode(la57: true))
+
+  var la57Machine = X64ProcessorSetFeatures()
+  la57Machine.insert(evidence(target(physical: 52, linear: 57, la57: true)))
+  la57Machine.insert(evidence(target(physical: 48, linear: 57, la57: true)))
+  #expect(la57Machine.admitsMachineWidePagingMode(la57: true))
+
+  var widthless = X64ProcessorSetFeatures()
+  widthless.insert(evidence(target(physical: 52, linear: 57, la57: true)))
+  widthless.insert(evidence(target(physical: 52, linear: 57, la57: true, includeWidths: false)))
+  #expect(!widthless.supportsTarwin)
+  #expect(widthless.machineWideAddressWidths == nil)
+}
+
+@Test func machineWidthReductionIsConstantCostAtProcessorScale() {
+  func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
+    var result: UInt64 = 0
+    for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
+    return result
+  }
+  let hypervisor = X64HypervisorEvidence(
+    vmxCPUID: true,
+    pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
+    secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
+    svmCPUID: false, svmFeaturesEDX: 0)
+  var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
+  words[0] = 13
+  words[4] = 0x80000008
+  words[44] = 46 | 57 << 8
+  let target = words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  let evidence = X64CPUFeatureEvidence(target: target, hypervisor: hypervisor)
+  var machine = X64ProcessorSetFeatures()
+  let start = ContinuousClock.now
+  for _ in 0..<100_000 { machine.insert(evidence) }
+  let elapsed = ContinuousClock.now - start
+  #expect(machine.cpuCount == 100_000)
+  #expect(machine.minimumPhysicalAddressBits == 46)
+  print("x64 processor width reduction: 100000 insertions in \(elapsed)")
+}
+
+@Test func modernRuntimeSnapshotDecodesOptionalRowsWidthsAndCoverage() {
+  var base = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
+  base[0] = 0x24
+  base[4] = 0x80000008
+  base[12] = 1 // CPUID.7:0 EAX: subleaf 1 is implemented.
+  base[13] = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 21)
+    | (UInt64(1) << 28) | (UInt64(1) << 30) | (UInt64(1) << 31)
+  base[14] = (UInt64(1) << 1) | (UInt64(1) << 6) | (UInt64(1) << 11)
+    | (UInt64(1) << 12) | (UInt64(1) << 14)
+  base[15] = (UInt64(1) << 22) | (UInt64(1) << 23) | (UInt64(1) << 24) | (UInt64(1) << 25)
+  base[24] = x64XSaveEagerAVX512Mask | x64XSaveAMXComponentMask | x64XSaveAPXComponentMask
+  base[32] = (UInt64(1) << 5) | (UInt64(1) << 6) | (UInt64(1) << 17)
+  base[35] = (UInt64(1) << 19) | (UInt64(1) << 21)
+  base[37] = 2 | (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
+  base[44] = 46 | 57 << 8
+  base[45] = UInt64(1) << 12
+  base[48] = UInt64(1) << 4
+
+  func read(_ words: [UInt64]) -> X64TargetFeatures? {
+    words.withUnsafeBufferPointer { X64TargetFeatures($0) }
+  }
+
+  let full = read(base)!
+  #expect(full.addressWidthEvidence
+    == .measured(X64ProcessorAddressWidths(physicalAddressBits: 46, linearAddressBits: 57)!))
+  #expect(full.indirectBranchPredictionBarrier)
+  #expect(full.optionalMachineFeatures.apx.usableEagerState)
+  #expect(full.optionalMachineFeatures.amx.usableLazyAMX)
+  #expect(full.optionalMachineFeatures.tesseraAVX102PublicationClosure)
+  #expect(full.optionalFeatures.contains(.linearAddressSpaceSeparation))
+  #expect(full.optionalFeatures.contains(.flexibleReturnAndEventDelivery))
+
+  // Tarboot's stable 44-word contract carries APX/AVX10 rows but neither the
+  // runtime width row nor XFD. The decoder treats those as absent evidence,
+  // conservatively refusing lazy AMX without erasing the rows it does have.
+  let boot = read(Array(base.prefix(x64BootProcessorFeatureSnapshotWordCount)))!
+  #expect(boot.addressWidthEvidence == .absent)
+  #expect(boot.optionalMachineFeatures.apx.usableEagerState)
+  #expect(boot.optionalMachineFeatures.tesseraAVX102PublicationClosure)
+  #expect(!boot.optionalMachineFeatures.amx.usableLazyAMX)
+
+  let widthOnly = read(Array(base.prefix(48)))!
+  #expect(widthOnly.addressWidthEvidence.widths?.linearAddressBits == 57)
+  #expect(!widthOnly.optionalMachineFeatures.amx.usableLazyAMX)
+
+  // A count between recognized layouts is ambiguous evidence, not a reason
+  // to guess which row moved.
+  #expect(read(Array(base.prefix(45))) == nil)
+  #expect(read(Array(base.prefix(51))) == nil)
+  var nonzeroReserved = base
+  nonzeroReserved[42] = 1
+  #expect(read(nonzeroReserved) == nil)
+  nonzeroReserved[42] = 0
+  nonzeroReserved[43] = 1
+  #expect(read(nonzeroReserved) == nil)
+
+  // Leaf coverage is architectural evidence. Nonzero bytes in an uncovered
+  // row cannot manufacture APX, AVX10, LASS or FRED.
+  var uncoveredSubleaf = base
+  uncoveredSubleaf[12] = 0
+  let noSubleaf = read(uncoveredSubleaf)!
+  #expect(!noSubleaf.optionalMachineFeatures.apx.foundation)
+  #expect(!noSubleaf.optionalMachineFeatures.avx10.usableInstructions)
+  #expect(!noSubleaf.optionalFeatures.contains(.linearAddressSpaceSeparation))
+  #expect(!noSubleaf.optionalFeatures.contains(.flexibleReturnAndEventDelivery))
+
+  var uncoveredLeaf24 = base
+  uncoveredLeaf24[0] = 0x13
+  #expect(!read(uncoveredLeaf24)!.optionalMachineFeatures.avx10.usableInstructions)
+
+  var malformedWidth = base
+  malformedWidth[44] |= UInt64(1) << 16
+  #expect(read(malformedWidth)!.addressWidthEvidence
+    == .malformed(physicalAddressBits: 46, linearAddressBits: 57))
+}
+
+@Test func processorSetIntersectsRuntimeOptionalMachineEvidenceExactly() {
+  func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
+    var result: UInt64 = 0
+    for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
+    return result
+  }
+  let hypervisor = X64HypervisorEvidence(
+    vmxCPUID: true,
+    pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
+    secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
+    svmCPUID: false, svmFeaturesEDX: 0)
+
+  func target(apxState: Bool, avx10Version: UInt64, fred: Bool) -> X64TargetFeatures {
+    var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
+    words[0] = 0x24
+    words[4] = 0x80000008
+    words[12] = 1
+    words[44] = 46 | 48 << 8
+    let required = [
+      (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
+      (11, [4, 5, 9, 16]),
+      (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
+      (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
+    ]
+    for (row, bits) in required {
+      for bit in bits { words[row] |= UInt64(1) << UInt64(bit) }
+    }
+    words[13] |= (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 21)
+      | (UInt64(1) << 28) | (UInt64(1) << 30) | (UInt64(1) << 31)
+    words[14] |= (UInt64(1) << 1) | (UInt64(1) << 6) | (UInt64(1) << 11)
+      | (UInt64(1) << 12) | (UInt64(1) << 14)
+    words[15] |= (UInt64(1) << 22) | (UInt64(1) << 23) | (UInt64(1) << 24) | (UInt64(1) << 25)
+    var xsave = x64XSaveEagerAVX512Mask | x64XSaveAMXComponentMask | x64XSaveAPXComponentMask
+    if !apxState { xsave &= ~x64XSaveAPXComponentMask }
+    words[24] |= xsave
+    words[32] = (UInt64(1) << 5) | (UInt64(1) << 6) | (fred ? UInt64(1) << 17 : 0)
+    words[35] = (UInt64(1) << 19) | (UInt64(1) << 21)
+    words[37] = avx10Version | (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
+    words[48] = UInt64(1) << 4
+    return words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+  func evidence(_ target: X64TargetFeatures) -> X64CPUFeatureEvidence {
+    X64CPUFeatureEvidence(target: target, hypervisor: hypervisor)
+  }
+
+  var machine = X64ProcessorSetFeatures()
+  machine.insert(evidence(target(apxState: true, avx10Version: 3, fred: true)))
+  #expect(machine.usableAPXEagerStateOnEveryCPU)
+  #expect(machine.usableLazyAMXOnEveryCPU)
+  #expect(machine.tesseraAVX102PublicationClosureOnEveryCPU)
+  #expect(machine.featureIsMachineWide(.flexibleReturnAndEventDelivery))
+
+  machine.insert(evidence(target(apxState: false, avx10Version: 1, fred: false)))
+  #expect(machine.supportsTarwin)
+  #expect(!machine.usableAPXEagerStateOnEveryCPU)
+  #expect(!machine.tesseraAVX102PublicationClosureOnEveryCPU)
+  #expect(!machine.featureIsMachineWide(.flexibleReturnAndEventDelivery))
+  #expect(machine.machineWideOptionalMachineFeatures?.amx.usableLazyAMX == true)
+  #expect(machine.machineWideOptionalMachineFeatures?.lass == true)
+}
+
+@Test func runtimeSnapshotDecodeIsConstantCostAtProcessorScale() {
+  var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
+  words[0] = 0x24
+  words[4] = 0x80000008
+  words[12] = 1
+  words[24] = x64XSaveAPXComponentMask
+  words[35] = UInt64(1) << 21
+  words[44] = 46 | 48 << 8
+
+  var decoded = 0
+  let start = ContinuousClock.now
+  for _ in 0..<100_000 {
+    let target = words.withUnsafeBufferPointer { X64TargetFeatures($0) }
+    if target?.optionalMachineFeatures.apx.usableEagerState == true { decoded += 1 }
+  }
+  let elapsed = ContinuousClock.now - start
+  #expect(decoded == 100_000)
+  print("x64 runtime feature snapshot decode: 100000 decodes in \(elapsed)")
+}
+
+@Test func totalMemoryEncryptionEvidenceIntersectsAcrossProcessors() {
+  func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
+    var result: UInt64 = 0
+    for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
+    return result
+  }
+  func target(tme: Bool) -> X64TargetFeatures {
+    var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
+    words[0] = 13
+    words[4] = 0x80000008
+    words[44] = 46 | 48 << 8
+    let required = [
+      (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
+      (11, [4, 5, 9, 16]),
+      (13, [3, 5, 7, 8, 9, 18, 20]), (14, [2, 7, 9, 10]), (15, [20]),
+      (18, [0, 5]), (23, [8]), (24, [0, 1, 2]),
+    ]
+    for (row, bits) in required {
+      for bit in bits { words[row] |= UInt64(1) << UInt64(bit) }
+    }
+    if tme { words[14] |= X64IntelTMEProcessorFeature.cpuid7ECXBit }
+    return words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+  let hypervisor = X64HypervisorEvidence(
+    vmxCPUID: true,
+    pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
+    secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
+    svmCPUID: false, svmFeaturesEDX: 0)
+  let withTME = target(tme: true)
+  #expect(withTME.totalMemoryEncryption)
+  #expect(withTME.optionalFeatures.contains(.totalMemoryEncryption))
+  #expect(!target(tme: false).totalMemoryEncryption)
+
+  var machine = X64ProcessorSetFeatures()
+  machine.insert(X64CPUFeatureEvidence(target: withTME, hypervisor: hypervisor))
+  #expect(machine.featureIsMachineWide(.totalMemoryEncryption))
+  machine.insert(X64CPUFeatureEvidence(target: target(tme: false), hypervisor: hypervisor))
+  #expect(!machine.featureIsMachineWide(.totalMemoryEncryption))
 }

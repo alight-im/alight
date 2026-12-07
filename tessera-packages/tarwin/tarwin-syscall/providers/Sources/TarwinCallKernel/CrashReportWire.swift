@@ -66,12 +66,15 @@ public struct CrashReportWireMessage {
 }
 
 /// Exact serialized length of a crash report with these vector lengths in
-/// words, or nil when it cannot fit the §16.1 maximum channel message. The
-/// 64 bytes before vector elements are the 24-byte channel header, the
-/// thread/reason/fault scalar field block (including its alignment padding),
+/// words, or nil when they are impossible for a canonical report (no
+/// architectural register word or a negative count) or cannot fit the §16.1
+/// maximum channel message. The 64 bytes before vector elements are the
+/// 24-byte channel header, the thread/reason/fault scalar field block
+/// (including its alignment padding),
 /// and the two vector count words. Register bytes are whole u64 words, so no
 /// additional byte padding occurs in the canonical kernel representation.
 public func crashReportWireByteCount(registers: Int, backtrace: Int) -> Int? {
+  guard registers > 0, backtrace >= 0 else { return nil }
   let (registerBytes, registerOverflow) = registers.multipliedReportingOverflow(by: 8)
   let (backtraceBytes, backtraceOverflow) = backtrace.multipliedReportingOverflow(by: 8)
   let (vectors, vectorOverflow) = registerBytes.addingReportingOverflow(backtraceBytes)
@@ -103,30 +106,58 @@ public func encodeCrashReport(
   _ message: borrowing ExceptionMessage, cause: CrashReportCause,
   into out: UnsafeMutableRawBufferPointer
 ) -> Int? {
-  guard message.threadKoid != 0, message.processKoid != 0, !message.registers.isEmpty,
-    let count = crashReportWireByteCount(
-      registers: message.registers.count, backtrace: message.backtrace.count),
-    out.count >= count, out.baseAddress != nil
+  guard message.threadKoid != 0, message.processKoid != 0
   else { return nil }
   if case .exception(.tirTrap(let code)) = cause, code == 0 { return nil }
+  return encodeCrashReportFields(
+    threadKoid: message.threadKoid, faultingAddress: message.faultingAddress,
+    registers: message.registers, backtrace: message.backtrace, cause: cause, into: out)
+}
+
+/// Encode the MemoryError report of one terminated process. This is the
+/// §18.5 form of the same wire event: the retired system physical page is
+/// the report's faulting address and the cause is exactly `memoryError`.
+// Invariant: as `encodeCrashReport`.
+public func encodeMemoryErrorCrashReport(
+  _ evidence: borrowing MemoryErrorCrashEvidence, into out: UnsafeMutableRawBufferPointer
+) -> Int? {
+  encodeCrashReportFields(
+    threadKoid: evidence.threadKoid, faultingAddress: evidence.retiredPage,
+    registers: evidence.registers, backtrace: evidence.backtrace, cause: .memoryError,
+    into: out)
+}
+
+// Invariant: every store is preceded by the total-size guard, and each
+// offset is a constant or derived from counts included in that guard. The
+// input buffers are pinned by the caller for the call.
+private func encodeCrashReportFields(
+  threadKoid: UInt64, faultingAddress: UInt64,
+  registers: UnsafeBufferPointer<UInt64>, backtrace: UnsafeBufferPointer<UInt64>,
+  cause: CrashReportCause, into out: UnsafeMutableRawBufferPointer
+) -> Int? {
+  guard !registers.isEmpty,
+    let count = crashReportWireByteCount(
+      registers: registers.count, backtrace: backtrace.count),
+    out.count >= count, out.baseAddress != nil
+  else { return nil }
 
   put64(0, into: out, at: 0)
   put64(crashReportWireOrdinal(), into: out, at: 8)
   put32(1 << 2, into: out, at: 16)
   put32(crashReportWireInterfaceVersion, into: out, at: 20)
-  put64(message.threadKoid, into: out, at: 24)
+  put64(threadKoid, into: out, at: 24)
   put32(crashReportReasonCode(cause), into: out, at: 32)
   put32(0, into: out, at: 36)
-  put64(message.faultingAddress, into: out, at: 40)
-  put64(UInt64(message.registers.count * 8), into: out, at: 48)
+  put64(faultingAddress, into: out, at: 40)
+  put64(UInt64(registers.count * 8), into: out, at: 48)
   var offset = 56
-  for word in unsafe message.registers {
+  for word in unsafe registers {
     put64(word, into: out, at: offset)
     offset += 8
   }
-  put64(UInt64(message.backtrace.count), into: out, at: offset)
+  put64(UInt64(backtrace.count), into: out, at: offset)
   offset += 8
-  for word in unsafe message.backtrace {
+  for word in unsafe backtrace {
     put64(word, into: out, at: offset)
     offset += 8
   }

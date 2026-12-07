@@ -111,4 +111,112 @@ final class ProviderRouterTests: XCTestCase {
     XCTAssertEqual(router.first.invoked, 0)
     XCTAssertEqual(router.second.invoked, 0)
   }
+
+  /// Ownership evidence distinguishes the three composition outcomes instead
+  /// of collapsing every unusable number into the unsupported answer dispatch
+  /// rightly returns to user code.
+  func testRecursiveOwnershipEvidence() {
+    let disjoint = CallProviderRouter(
+      first: RegisterOnlyProvider(), second: TailCopyProvider())
+    XCTAssertEqual(disjoint.ownership(of: TarwinCall.handleClose), .unique)
+    XCTAssertEqual(disjoint.ownership(of: TarwinCall.handleCloseMany), .unique)
+    XCTAssertEqual(disjoint.ownership(of: TarwinCall.eventCreate), .absent)
+
+    let duplicated = CallProviderRouter(
+      first: RegisterOnlyProvider(), second: RegisterOnlyProvider())
+    XCTAssertEqual(duplicated.ownership(of: TarwinCall.handleClose), .duplicated)
+
+    // A duplicate inside one branch remains evidence even when the outer
+    // branch beside it implements nothing. Hiding it at dispatch is correct;
+    // forgetting it at composition validation is not.
+    let nested = CallProviderRouter(first: duplicated, second: TailCopyProvider())
+    XCTAssertEqual(nested.ownership(of: TarwinCall.handleClose), .duplicated)
+    XCTAssertEqual(nested.ownership(of: TarwinCall.handleCloseMany), .unique)
+  }
+
+  /// An exact complementary composition validates every expected number and
+  /// emits rows in the caller's expectation order.
+  func testCompositionInventoryAcceptsAnExactComposition() {
+    let provider = CallProviderRouter(
+      first: RegisterOnlyProvider(), second: TailCopyProvider())
+    let expected: [UInt64] = [TarwinCall.handleCloseMany, TarwinCall.handleClose]
+    var bits = [UInt64](repeating: 0, count: 1)
+    var rows: [CallProviderExpectation] = []
+    let inventory = expected.withUnsafeBufferPointer { numbers in
+      bits.withUnsafeMutableBufferPointer { scratch in
+        CallProviderCompositionInventory.inspect(
+          expected: numbers, provider: provider, uniquenessWords: scratch
+        ) { rows.append($0) }
+      }
+    }
+
+    XCTAssertTrue(inventory.exact)
+    XCTAssertEqual(inventory.expectedCount, 2)
+    XCTAssertEqual(inventory.uniqueProviderCount, 2)
+    XCTAssertEqual(
+      rows,
+      [
+        CallProviderExpectation(number: TarwinCall.handleCloseMany, state: .unique),
+        CallProviderExpectation(number: TarwinCall.handleClose, state: .unique),
+      ])
+  }
+
+  /// Missing support, ambiguous ownership, foreign numbers and repeated
+  /// expectations are separate fail-closed evidence rows with first-number
+  /// summaries for boot diagnostics.
+  func testCompositionInventoryClassifiesEveryDefect() {
+    let duplicated = CallProviderRouter(
+      first: RegisterOnlyProvider(), second: RegisterOnlyProvider())
+    let provider = CallProviderRouter(first: duplicated, second: TailCopyProvider())
+    let unassigned = TarwinCall.watchRead + 1
+    let expected: [UInt64] = [
+      TarwinCall.handleClose, TarwinCall.eventCreate, unassigned,
+      TarwinCall.handleCloseMany, unassigned,
+    ]
+    var bits = [UInt64](repeating: 0, count: 3)
+    var rows: [CallProviderExpectation] = []
+    let inventory = expected.withUnsafeBufferPointer { numbers in
+      bits.withUnsafeMutableBufferPointer { scratch in
+        CallProviderCompositionInventory.inspect(
+          expected: numbers, provider: provider, uniquenessWords: scratch
+        ) { rows.append($0) }
+      }
+    }
+
+    XCTAssertFalse(inventory.exact)
+    XCTAssertEqual(inventory.expectedCount, 5)
+    XCTAssertEqual(inventory.uniqueProviderCount, 1)
+    XCTAssertEqual(inventory.duplicatedProviderCount, 1)
+    XCTAssertEqual(inventory.missingProviderCount, 1)
+    XCTAssertEqual(inventory.unassignedExpectationCount, 1)
+    XCTAssertEqual(inventory.repeatedExpectationCount, 1)
+    XCTAssertEqual(inventory.firstDuplicatedNumber, TarwinCall.handleClose)
+    XCTAssertEqual(inventory.firstMissingNumber, TarwinCall.eventCreate)
+    XCTAssertEqual(inventory.firstUnassignedNumber, unassigned)
+    XCTAssertEqual(inventory.firstRepeatedNumber, unassigned)
+    XCTAssertEqual(rows.map(\.state), [
+      .duplicatedProvider, .missingProvider, .unassignedExpectation, .unique,
+      .repeatedExpectation,
+    ])
+  }
+
+  /// Scratch too small for the largest expectation is no partial validation:
+  /// no rows are emitted and the summary is inexact.
+  func testCompositionInventoryFailsClosedWhenUniquenessScratchIsTooSmall() {
+    let expected: [UInt64] = [TarwinCall.debugUnbindException]
+    var bits = [UInt64](repeating: 0, count: 1)
+    var rows: [CallProviderExpectation] = []
+    let inventory = expected.withUnsafeBufferPointer { numbers in
+      bits.withUnsafeMutableBufferPointer { scratch in
+        CallProviderCompositionInventory.inspect(
+          expected: numbers, provider: RegisterOnlyProvider(), uniquenessWords: scratch
+        ) { rows.append($0) }
+      }
+    }
+
+    XCTAssertFalse(inventory.scratchSufficient)
+    XCTAssertFalse(inventory.exact)
+    XCTAssertEqual(inventory.expectedCount, 0)
+    XCTAssertTrue(rows.isEmpty)
+  }
 }

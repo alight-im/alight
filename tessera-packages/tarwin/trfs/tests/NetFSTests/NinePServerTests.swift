@@ -6,7 +6,7 @@ import XCTest
 /// A complete in-memory writable volume used only as the backing filesystem
 /// beneath the production 9P server. The tests interact with it exclusively
 /// through 9P wire operations, never by pre-arranging server answers.
-private final class MemoryWritableVolume: WritableVolume {
+final class MemoryWritableVolume: WritableVolume {
   final class Object {
     let id: UInt64
     let type: FsNodeType
@@ -261,6 +261,48 @@ final class NinePServerTests: XCTestCase {
     return (volume, backing, clientEnd)
   }
 
+  private func rawMounted() -> (MemoryWritableVolume, ServerTestClientTransport) {
+    let backing = MemoryWritableVolume()
+    let clientEnd = ServerTestClientTransport()
+    let serverEnd = ServerTestServerTransport()
+    clientEnd.server = NinePServer(volume: backing, transport: serverEnd)
+    serverEnd.client = clientEnd
+    return (backing, clientEnd)
+  }
+
+  @discardableResult
+  private func rpc(
+    _ endpoint: ServerTestClientTransport, _ type: NinePMessageType, tag: UInt16, payload: [UInt8]
+  ) throws -> (NinePMessageType, [UInt8]) {
+    guard endpoint.writeAll(try NinePWire.frame(type, tag: tag, payload: payload)),
+      let head = endpoint.readAll(4)
+    else { throw FsFailure(.io) }
+    let length = Int(NinePWire.readU32(head, 0))
+    guard length >= 7, let rest = endpoint.readAll(length - 4) else { throw FsFailure(.io) }
+    let (replyType, _, replyPayload) = try NinePWire.frameTypeTagPayload(head + rest)
+    return (replyType, replyPayload)
+  }
+
+  private func rawLinuxAttach(_ endpoint: ServerTestClientTransport, fid: UInt32) throws -> NinePQid {
+    _ = try rpc(
+      endpoint, .tVersion, tag: 1,
+      payload: NinePWire.u32(8192) + (try NinePWire.string(Array(NineP.linuxVersion.utf8))))
+    var payload = NinePWire.u32(fid) + NinePWire.u32(NineP.noFid)
+    payload += try NinePWire.string(Array("u".utf8))
+    payload += try NinePWire.string([])
+    payload += NinePWire.u32(0)
+    let (type, answer) = try rpc(endpoint, .tAttach, tag: 2, payload: payload)
+    XCTAssertEqual(type, .rAttach)
+    return try NinePWire.readQid(answer, 0)
+  }
+
+  private func qidPaths(_ payload: [UInt8]) -> [UInt64] {
+    guard payload.count >= 2 else { return [] }
+    let count = Int(NinePWire.readU16(payload, 0))
+    guard payload.count == 2 + count * 13 else { return [] }
+    return (0..<count).map { NinePWire.readU64(payload, 2 + $0 * 13 + 5) }
+  }
+
   /// The production client and server meet only in frames. This exercises
   /// Linux dialect negotiation, creation, positioned I/O, enumeration,
   /// replacement rename, hard-link identity, xattrs, symlink bytes and fsync
@@ -278,7 +320,8 @@ final class NinePServerTests: XCTestCase {
 
     try volume.link(file, into: 1, name: Array("alias".utf8))
     XCTAssertEqual(try volume.lookup(parent: 1, name: Array("alias".utf8)), file)
-    try volume.symbolicLink(parent: 1, name: Array("link".utf8), target: Array("dir/file".utf8))
+    let madeSymlink = try volume.symbolicLink(parent: 1, name: Array("link".utf8), target: Array("dir/file".utf8))
+    XCTAssertNotEqual(madeSymlink, 0)
     let symlink = try volume.lookup(parent: 1, name: Array("link".utf8))
     XCTAssertEqual(try volume.readLink(symlink), Array("dir/file".utf8))
 
@@ -330,9 +373,9 @@ final class NinePServerTests: XCTestCase {
     var payload = NinePWire.u32(root) + NinePWire.u32(clone) + NinePWire.u16(2)
     payload += try NinePWire.string(Array("exists".utf8))
     payload += try NinePWire.string(Array("missing".utf8))
-    endpoint.writeAll(try NinePWire.frame(.tAttach, tag: 1,
+    XCTAssertTrue(endpoint.writeAll(try NinePWire.frame(.tAttach, tag: 1,
       payload: NinePWire.u32(root) + NinePWire.u32(NineP.noFid)
-        + (try NinePWire.string(Array("u".utf8))) + (try NinePWire.string([])) + NinePWire.u32(0)))
+        + (try NinePWire.string(Array("u".utf8))) + (try NinePWire.string([])) + NinePWire.u32(0))))
     _ = endpoint.readAll(4)
     endpoint.serverToClient.removeAll()
     XCTAssertTrue(endpoint.writeAll(try NinePWire.frame(.tWalk, tag: 2, payload: payload)))
@@ -391,5 +434,99 @@ final class NinePServerTests: XCTestCase {
     _ = try volume.create(parent: directory, name: Array("later".utf8), directory: false)
     let afterMutation = try scanNames()
     XCTAssertTrue(afterMutation.contains(Array("later".utf8)))
+  }
+
+  /// Dot and dot-dot are protocol walk components, not backing-store names.
+  /// They follow the fid's exact ancestry and the export root's parent is
+  /// itself, so a client can normalize paths without ever escaping the root.
+  func testWalkDotAndDotDotFollowFidAncestryInsideExportRoot() throws {
+    let (backing, endpoint) = rawMounted()
+    let outer = try backing.create(parent: 1, name: Array("outer".utf8), directory: true)
+    _ = try backing.create(parent: outer, name: Array("inner".utf8), directory: true)
+    let rootQid = try rawLinuxAttach(endpoint, fid: 10)
+
+    var payload = NinePWire.u32(10) + NinePWire.u32(11) + NinePWire.u16(5)
+    for name in ["outer", "inner", "..", "..", "."] {
+      payload += try NinePWire.string(Array(name.utf8))
+    }
+    let (type, answer) = try rpc(endpoint, .tWalk, tag: 3, payload: payload)
+    XCTAssertEqual(type, .rWalk)
+    let paths = qidPaths(answer)
+    XCTAssertEqual(paths.count, 5)
+    XCTAssertEqual(paths[2], paths[0])
+    XCTAssertEqual(paths[3], rootQid.path)
+    XCTAssertEqual(paths[4], rootQid.path)
+  }
+
+  /// Renaming a directory rewrites the matching component inside every
+  /// descendant fid's lineage. A fid acquired before the move can still
+  /// remove exactly the object it names at its post-move entry, rather than
+  /// becoming stale merely because an ancestor moved.
+  func testDescendantFidLineageSurvivesDirectoryRenameForExactRemoval() throws {
+    let (backing, endpoint) = rawMounted()
+    let outer = try backing.create(parent: 1, name: Array("outer".utf8), directory: true)
+    _ = try backing.create(parent: outer, name: Array("child".utf8), directory: false)
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+
+    var walkPayload = NinePWire.u32(10) + NinePWire.u32(20) + NinePWire.u16(2)
+    walkPayload += try NinePWire.string(Array("outer".utf8))
+    walkPayload += try NinePWire.string(Array("child".utf8))
+    let (walkType, _) = try rpc(endpoint, .tWalk, tag: 3, payload: walkPayload)
+    XCTAssertEqual(walkType, .rWalk)
+
+    var renamePayload = NinePWire.u32(10) + (try NinePWire.string(Array("outer".utf8)))
+    renamePayload += NinePWire.u32(10) + (try NinePWire.string(Array("moved".utf8)))
+    let (renameType, _) = try rpc(endpoint, .tRenameat, tag: 4, payload: renamePayload)
+    XCTAssertEqual(renameType, .rRenameat)
+
+    let (removeType, _) = try rpc(endpoint, .tRemove, tag: 5, payload: NinePWire.u32(20))
+    XCTAssertEqual(removeType, .rRemove)
+
+    var movedWalk = NinePWire.u32(10) + NinePWire.u32(21) + NinePWire.u16(1)
+    movedWalk += try NinePWire.string(Array("moved".utf8))
+    let (movedType, _) = try rpc(endpoint, .tWalk, tag: 6, payload: movedWalk)
+    XCTAssertEqual(movedType, .rWalk)
+    var childWalk = NinePWire.u32(21) + NinePWire.u32(22) + NinePWire.u16(1)
+    childWalk += try NinePWire.string(Array("child".utf8))
+    let (childType, _) = try rpc(endpoint, .tWalk, tag: 7, payload: childWalk)
+    XCTAssertEqual(childType, .rLError)
+  }
+
+  /// A fid is object authority, not authority over whatever replacement
+  /// later occupies the same name. Base `Tremove` still clunks the fid when
+  /// the exact entry is stale, but it must not remove the replacement.
+  func testStaleFidRemoveCannotConsumeReplacementAtSameName() throws {
+    let (backing, endpoint) = rawMounted()
+    _ = try backing.create(parent: 1, name: Array("victim".utf8), directory: false)
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+
+    var firstWalk = NinePWire.u32(10) + NinePWire.u32(11) + NinePWire.u16(1)
+    firstWalk += try NinePWire.string(Array("victim".utf8))
+    let (firstType, _) = try rpc(endpoint, .tWalk, tag: 3, payload: firstWalk)
+    XCTAssertEqual(firstType, .rWalk)
+
+    var unlink = NinePWire.u32(10) + (try NinePWire.string(Array("victim".utf8)))
+    unlink += NinePWire.u32(0)
+    let (unlinkType, _) = try rpc(endpoint, .tUnlinkat, tag: 4, payload: unlink)
+    XCTAssertEqual(unlinkType, .rUnlinkat)
+
+    let clone = NinePWire.u32(10) + NinePWire.u32(12) + NinePWire.u16(0)
+    let (cloneType, _) = try rpc(endpoint, .tWalk, tag: 5, payload: clone)
+    XCTAssertEqual(cloneType, .rWalk)
+    var create = NinePWire.u32(12) + (try NinePWire.string(Array("victim".utf8)))
+    create += NinePWire.u32(2) + NinePWire.u32(0) + NinePWire.u32(0)
+    let (createType, createAnswer) = try rpc(endpoint, .tLCreate, tag: 6, payload: create)
+    XCTAssertEqual(createType, .rLCreate)
+    let replacementPath = try NinePWire.readQid(createAnswer, 0).path
+
+    let (removeType, _) = try rpc(endpoint, .tRemove, tag: 7, payload: NinePWire.u32(11))
+    XCTAssertEqual(removeType, .rLError)
+
+    var replacementWalk = NinePWire.u32(10) + NinePWire.u32(14) + NinePWire.u16(1)
+    replacementWalk += try NinePWire.string(Array("victim".utf8))
+    let (replacementType, replacementAnswer) = try rpc(endpoint, .tWalk, tag: 8, payload: replacementWalk)
+    XCTAssertEqual(replacementType, .rWalk)
+    XCTAssertEqual(qidPaths(replacementAnswer), [replacementPath])
+    XCTAssertNil(endpoint.failure)
   }
 }

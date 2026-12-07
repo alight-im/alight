@@ -150,12 +150,13 @@ public func x64DirtySealedReadOnlyEntry(
 /// memory manager owns that conservative accounting decision.
 @_semantics("tarwin.context.any")
 public func x64UserDirtyTrackedPageCached(
-  _ pa: UInt64, paBits: UInt8, cachePolicy: MemoryCachePolicy, protectionKey: UInt8 = 0
+  _ pa: UInt64, paBits: UInt8, cachePolicy: MemoryCachePolicy, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   guard cachePolicy != .device else { return 0 }
   let leaf = x64UserPageCached(
     pa, paBits: paBits, write: true, execute: false, cachePolicy: cachePolicy,
-    protectionKey: protectionKey)
+    protectionKey: protectionKey, encryption: encryption)
   guard leaf != 0 else { return 0 }
   return leaf | X64TranslationEvidence.accessedBit
 }
@@ -163,10 +164,12 @@ public func x64UserDirtyTrackedPageCached(
 /// Write-back form of `x64UserDirtyTrackedPageCached`.
 @_semantics("tarwin.context.any")
 public func x64UserDirtyTrackedPage(
-  _ pa: UInt64, paBits: UInt8, protectionKey: UInt8 = 0
+  _ pa: UInt64, paBits: UInt8, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   x64UserDirtyTrackedPageCached(
-    pa, paBits: paBits, cachePolicy: .writeBack, protectionKey: protectionKey)
+    pa, paBits: paBits, cachePolicy: .writeBack, protectionKey: protectionKey,
+    encryption: encryption)
 }
 
 /// A transparent 2 MiB or 1 GiB user leaf with machine-tracked dirty
@@ -175,12 +178,13 @@ public func x64UserDirtyTrackedPage(
 @_semantics("tarwin.context.any")
 public func x64UserDirtyTrackedLargePageCached(
   _ pa: UInt64, paBits: UInt8, cachePolicy: MemoryCachePolicy,
-  level: X64LargePageLevel, protectionKey: UInt8 = 0
+  level: X64LargePageLevel, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   guard cachePolicy != .device else { return 0 }
   let leaf = x64UserLargePageCached(
     pa, paBits: paBits, write: true, execute: false, cachePolicy: cachePolicy,
-    level: level, protectionKey: protectionKey)
+    level: level, protectionKey: protectionKey, encryption: encryption)
   guard leaf != 0 else { return 0 }
   return leaf | X64TranslationEvidence.accessedBit
 }
@@ -188,9 +192,10 @@ public func x64UserDirtyTrackedLargePageCached(
 /// Write-back form of `x64UserDirtyTrackedLargePageCached`.
 @_semantics("tarwin.context.any")
 public func x64UserDirtyTrackedLargePage(
-  _ pa: UInt64, paBits: UInt8, level: X64LargePageLevel, protectionKey: UInt8 = 0
+  _ pa: UInt64, paBits: UInt8, level: X64LargePageLevel, protectionKey: UInt8 = 0,
+  encryption: X64MemoryEncryptionEncoding? = nil
 ) -> UInt64 {
   x64UserDirtyTrackedLargePageCached(
     pa, paBits: paBits, cachePolicy: .writeBack, level: level,
-    protectionKey: protectionKey)
+    protectionKey: protectionKey, encryption: encryption)
 }
