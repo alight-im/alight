@@ -253,6 +253,21 @@ public actor Database: DatabaseSession {
   /// Reads every block of the next table (``Store/scrubNext()``).
   public func scrubNext() async throws -> ScrubStep { try await store.scrubNext() }
 
+  /// Whether a database is open on `directory` now, in this process or
+  /// another: its directory lock is held. A tool that removes a folder of
+  /// old stores checks every store in it first, so a live one is never
+  /// removed.
+  public static func isOpen(directory: URL) throws -> Bool {
+    let lock: StoreDirectoryLock
+    do {
+      lock = try StoreDirectoryLock(directory: directory)
+    } catch KwiftDBError.io(let message) where message.hasPrefix("database directory is already open") {
+      return true
+    }
+    try lock.close()
+    return false
+  }
+
   /// Writes a consistent copy of the database's files into `destination`
   /// (``Store/checkpoint(into:)``).
   public func checkpoint(into destination: URL) async throws {
