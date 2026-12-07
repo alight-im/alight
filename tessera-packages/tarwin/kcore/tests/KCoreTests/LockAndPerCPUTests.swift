@@ -24,9 +24,9 @@ import Testing
 @Test func perCPUSlotsAreIndependentAndBounded() {
   var raw = [UInt64](repeating: 0, count: 4)
   raw.withUnsafeMutableBufferPointer { storage in
-    guard let cpu = PerCPUVariable(storage: storage, cpuCount: 3) else { Issue.record(); return }
-    let rejectedZero = PerCPUVariable(storage: storage, cpuCount: 0) == nil
-    let rejectedOversize = PerCPUVariable(storage: storage, cpuCount: 5) == nil
+    guard let cpu = PerCPUArray(storage: storage, cpuCount: 3) else { Issue.record(); return }
+    let rejectedZero = PerCPUArray(storage: storage, cpuCount: 0) == nil
+    let rejectedOversize = PerCPUArray(storage: storage, cpuCount: 5) == nil
     #expect(rejectedZero)
     #expect(rejectedOversize)
     let wroteZero = cpu.withSlot(forCPU: 0) { slot -> Bool in
