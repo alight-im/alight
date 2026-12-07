@@ -11,6 +11,11 @@ let package = Package(
     .library(name: "CairnMerge", targets: ["CairnMerge"]),
     .library(name: "CairnCompression", targets: ["CairnCompression"]),
     .library(name: "CairnExternalUI", targets: ["CairnExternalUI"]),
+    // The iPhone and iPad app's models (paged lists, sign-in, review) and
+    // its plain SwiftUI screens; the private app draws the same screens
+    // inside its own design system.
+    .library(name: "CairnMobileExternalFramework", targets: ["CairnMobileExternalFramework"]),
+    .library(name: "CairnMobileExternalUI", targets: ["CairnMobileExternalUI"]),
     // Not "Cairn": beside the "cairn" command line, the two products share
     // one intermediates folder on a case-insensitive volume and corrupt
     // each other's build.
@@ -18,9 +23,11 @@ let package = Package(
     .executable(name: "cairn", targets: ["CairnExternalApp"]),
     .executable(name: "cairnd", targets: ["CairnDaemonExternalApp"]),
     .executable(name: "cairn-bench", targets: ["cairn-bench"]),
+    .executable(name: "CairnMobile", targets: ["CairnMobileExternalApp"]),
   ],
   dependencies: [
     .package(path: "../../swift-packages/kten"),
+    .package(path: "../../swift-packages/kwift-log"),
     .package(path: "ThirdParty/blake3-swift"),
   ],
   targets: [
@@ -57,6 +64,15 @@ let package = Package(
     .target(name: "CairnCloudFiles", cxxSettings: [.headerSearchPath("include")]),
     .target(name: "CairnExternalUI", dependencies: ["CairnAPIExternalFramework"]),
     .executableTarget(name: "CairnUIExternalApp", dependencies: ["CairnExternalUI"]),
+    .target(
+      name: "CairnMobileExternalFramework",
+      dependencies: ["CairnAPIExternalFramework", .product(name: "KwiftLog", package: "kwift-log")]
+    ),
+    .target(name: "CairnMobileExternalUI", dependencies: ["CairnMobileExternalFramework"]),
+    .executableTarget(
+      name: "CairnMobileExternalApp",
+      dependencies: ["CairnMobileExternalFramework", "CairnMobileExternalUI"]
+    ),
     .executableTarget(name: "CairnExternalApp", dependencies: ["CairnExternalFramework"]),
     .executableTarget(name: "CairnDaemonExternalApp", dependencies: ["CairnExternalFramework"]),
     .executableTarget(name: "cairn-bench", dependencies: ["CairnExternalFramework"]),
@@ -64,6 +80,10 @@ let package = Package(
     .testTarget(
       name: "CairnClientTests",
       dependencies: ["CairnExternalFramework", "CairnAPIExternalFramework", "CairnClient", "CairnCompression"]
+    ),
+    .testTarget(
+      name: "CairnMobileExternalFrameworkTests",
+      dependencies: ["CairnMobileExternalFramework", "CairnAPIExternalFramework"]
     ),
     .testTarget(name: "CairnCompressionTests", dependencies: ["CairnCompression", "CLZFSE"]),
   ]

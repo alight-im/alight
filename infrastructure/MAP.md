@@ -8,6 +8,10 @@ The infrastructure the public mirror publishes.
 `cairnd`, the workspace daemon, and client libraries for the HTTP API,
 workspace operations, and three-way merge. Linux uses FUSE and Windows
 uses Cloud Files. The `Apple/` package builds the FSKit extension locally.
+`CairnMobileExternalFramework` and `CairnMobileExternalUI` are the iPhone
+and iPad app: the server's answers as types, paged lists, sign-in, review
+and landing, and every screen in plain SwiftUI; `CairnMobile` is the app
+over them.
 
 ## meshscale/
 
