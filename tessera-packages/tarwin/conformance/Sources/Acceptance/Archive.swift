@@ -1,5 +1,5 @@
 import Foundation
-import ProcessControl
+import QemuExecutionEvidence
 
 extension Reference {
   var row: String {
@@ -34,8 +34,9 @@ func archiveID(_ root: String, _ refs: [Reference], create: Bool) -> UUID? {
     return id
   }
   guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
-    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-    info.isRegularFile == true, info.fileSize == 37 + manifest.utf8.count,
+    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .linkCountKey]),
+    info.isRegularFile == true, info.linkCount == 1,
+    info.fileSize == 37 + manifest.utf8.count,
     let text = try? String(contentsOf: url, encoding: .utf8),
     let id = UUID(uuidString: String(text.prefix(36))),
     text == id.uuidString + "\n" + manifest
@@ -43,60 +44,48 @@ func archiveID(_ root: String, _ refs: [Reference], create: Bool) -> UUID? {
   return id
 }
 
-// The digest tool is discovered on the machine running the controller. No
-// host layout is baked into the harness: a lab may keep its audited coreutils
-// or perl shasum in its own PATH component.
-func sha256Executable(environment: [String: String]) -> String? {
-  let path = environment["PATH"] ?? ""
-  #if os(macOS)
-    return executableInSearchPath("shasum", path: path)
-  #else
-    return executableInSearchPath("sha256sum", path: path)
-  #endif
-}
-
+// Collection receipt digests are controller-owned evidence operations, not
+// host-tool output. Streaming every artifact through the same SHA-256
+// implementation as the rest of the harness keeps very large captures bounded
+// in memory and removes any dependence on PATH, a platform-specific digest
+// executable or the exact option dialect of that executable. The emitted rows
+// retain the established `hex *path` receipt format byte for byte.
 func captureHashes(
-  _ root: String, _ ref: Reference, _ plan: [Sample],
-  environment: [String: String] = ProcessInfo.processInfo.environment
+  _ root: String, _ ref: Reference, _ plan: [Sample], collection: UUID
 ) -> Data? {
   let dir = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial)
   let samplePaths = plan.flatMap { [$0.stem + ".tsv", $0.stem + ".log"] }
   let referencePaths = ref.target == .physical ? referenceEvidenceRelativePaths() : []
-  let paths = referencePaths + samplePaths
+  let executionPaths = ref.target == .qemuSuite ? QemuExecutionEvidenceFormat.relativePaths : []
+  let paths = referencePaths + executionPaths + samplePaths
   for path in paths {
     let url = dir.appendingPathComponent(path)
     let exists =
       path.hasPrefix("reference/") && path != "reference/evidence.tsv"
       ? referenceArtifactExists(url)
-      : captureExists(url)
+      : captureExists(url, allowEmpty: path == "qemu/process.log")
     guard exists else { return nil }
   }
-  guard let executable = sha256Executable(environment: environment) else { return nil }
-  let child = Process()
-  child.executableURL = URL(fileURLWithPath: executable)
-  #if os(macOS)
-    child.arguments = ["-a", "256", "-b", "--"] + paths
-  #else
-    child.arguments = ["-b", "--"] + paths
-  #endif
-  child.currentDirectoryURL = dir
-  child.environment = ["LC_ALL": "C"]
-  child.standardInput = FileHandle.nullDevice
-  let out = Pipe()
-  child.standardOutput = out
-  guard (try? child.run()) != nil else { return nil }
-  let data = out.fileHandleForReading.readDataToEndOfFile()
-  child.waitUntilExit()
-  guard child.terminationReason == .exit, child.terminationStatus == 0,
-    let text = String(data: data, encoding: .utf8)
-  else { return nil }
-  let lines = text.split(separator: "\n")
-  guard lines.count == paths.count else { return nil }
-  for (line, path) in zip(lines, paths) {
-    guard line.count == 66 + path.count, line.hasSuffix(" *" + path),
-      line.prefix(64).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+  // The execution record is semantic evidence, not merely four hashed files.
+  // Validate its inventory binding, machine width and embedded digests before
+  // the controller seals the collection receipt.
+  if ref.target == .qemuSuite {
+    guard qemuExecutionEvidence(
+      root: root, ref: ref, collection: collection, validateTranscript: false) != nil
     else { return nil }
+  }
+  var data = Data()
+  data.reserveCapacity(paths.count * 128)
+  for path in paths {
+    guard let digest = QemuExecutionEvidenceFormat.sha256Hex(
+      contentsOf: dir.appendingPathComponent(path))
+    else { return nil }
+    data.append(contentsOf: digest.utf8)
+    data.append(0x20)  // space
+    data.append(0x2a)  // asterisk: the binary-file marker of the receipt format
+    data.append(contentsOf: path.utf8)
+    data.append(0x0a)
   }
   return data
 }

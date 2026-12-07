@@ -50,6 +50,16 @@ func reference(_ line: String) -> Reference? {
     storage: storage)
 }
 
+/// Whether a physical inventory row is complete enough for collection. Native
+/// storage must be explicitly inventoried even when the explicit answer is
+/// `storage=none`, and x64 must identify VMX or SVM because those mandatory
+/// reference-ISA feature populations are architecturally distinct. Scoring and
+/// adapter tooling share this one admission rule rather than maintaining
+/// parallel interpretations of the inventory.
+func admissiblePhysicalReference(_ ref: Reference) -> Bool {
+  ref.storage != nil && (ref.arch != "x64" || ref.backend != nil)
+}
+
 // W0 is explicitly the Arm QEMU machine. Use the same target for the W1
 // object and IPC suites, never the synthetic guest used in the HV probes.
 func qemuReference(_ line: String) -> Reference? {
@@ -83,13 +93,25 @@ func qemuSuiteReference(_ line: String) -> Reference? {
     storage: nil)
 }
 
-func captureExists(_ file: URL) -> Bool {
+func captureExists(_ file: URL, allowEmpty: Bool = false) -> Bool {
   guard file.resolvingSymlinksInPath().standardizedFileURL.path == file.path,
-    let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-    info.isRegularFile == true, let size = info.fileSize, size > 0
+    let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .linkCountKey]),
+    info.isRegularFile == true, info.linkCount == 1,
+    let size = info.fileSize, size > 0 || allowEmpty
   else { return false }
-  return file.pathExtension == "log" || size <= 2048
+  // Result rows are small structural records, but a performance row also
+  // carries the exact positional measurement and its sealed unit. The value
+  // alone may occupy the measurement wire format's 2,048 digits; the row's
+  // machine, build and unit binding needs bounded room beyond those digits.
+  // Keeping the row cap explicit prevents unbounded adapter output without
+  // truncating the largest measurement the wire contract accepts.
+  return file.pathExtension == "log" || size <= resultRowMaximumBytes
 }
+
+/// Maximum bytes of one structural result row. Exact positional measurements
+/// consume most of this bound; the rest is their machine, build, trial and unit
+/// binding. Logs are bounded by their case-specific evidence format instead.
+let resultRowMaximumBytes = 4096
 
 // The build column binds a result to the measured software. Only the Tarwin
 // rows carry the Tarwin build identifier. The hypervisor `bare-metal`
@@ -162,19 +184,52 @@ enum Verdict: String {
   case missing = "NOT VERIFIED"
 }
 
-func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collection: UUID) -> Verdict {
+/// Selects the stronger independently measured Linux file-system comparator
+/// for one metadata operation. The operation is already fixed by the budget
+/// key; this comparison chooses ext4 or btrfs by the exact tenth-power form
+/// of its ten-run geometric mean, never by a rounded host floating-point
+/// mean. For a throughput gate the stronger comparator is the larger product;
+/// for a latency or power gate it is the smaller one.
+func bestFilesystemBaseline(
+  ext4: [ExactDecimalMeasurement], btrfs: [ExactDecimalMeasurement], lowerIsBetter: Bool
+) -> [ExactDecimalMeasurement]? {
+  guard let ext4Product = exactMeasurementProduct(ext4),
+    let btrfsProduct = exactMeasurementProduct(btrfs)
+  else { return nil }
+  let ordering = ExactDecimalMeasurement.compare(ext4Product, btrfsProduct)
+  if ordering == .equal { return ext4 }
+  let ext4IsStronger = lowerIsBetter ? ordering == .less : ordering == .greater
+  return ext4IsStronger ? ext4 : btrfs
+}
+
+/// Cross-row performance evidence inspection shared by final scoring and
+/// laboratory preflight. `.valid` means the complete ten-trial population is
+/// structurally present and uses one contradictions-free measurement method;
+/// whether its exact geometric mean meets the budget remains a separate
+/// scoring decision.
+enum PerformanceSeriesInspection {
+  case missing
+  case methodFailed
+  case valid([String: [ExactDecimalMeasurement]])
+}
+
+func inspectPerformanceSeries(
+  root: String, ref: Reference, budget: Budget, collection: UUID
+) -> PerformanceSeriesInspection {
   let comparators =
     budget.baseline == "best-fs"
     ? ["linux-ext4", "linux-btrfs"]
     : budget.baseline == "absolute" ? [] : [budget.baseline]
   let systems = ["tarwin"] + comparators
   guard ref.target == .physical,
-    let methodFacts = performanceMethodFacts(root: root, ref: ref, collection: collection)
+    let methodFacts = performanceMethodFacts(root: root, ref: ref, collection: collection),
+    linuxComparatorEvidence(root: root, ref: ref, collection: collection) != nil
   else {
     // Physical performance rows are meaningless apart from the sealed method
-    // artifacts. Scoring still reports this as missing evidence rather than a
-    // failed measurement because the contradiction-free method table itself
-    // is absent or malformed.
+    // artifacts and the digest-bound mainline-Linux comparator provenance.
+    // Scoring still reports this as missing evidence rather than a failed
+    // measurement because the contradiction-free method table itself is
+    // absent or malformed.
     return .missing
   }
   guard let method = methodFacts[budget.name],
@@ -208,16 +263,25 @@ func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collectio
   guard !missing else { return .missing }
   guard !methodFailed, performanceSeriesConsistent(healths),
     performanceSeriesHasIndependentExecutions(healths)
-  else { return .missed }
+  else { return .methodFailed }
+  return .valid(values)
+}
+
+func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collection: UUID) -> Verdict {
+  let values: [String: [ExactDecimalMeasurement]]
+  switch inspectPerformanceSeries(root: root, ref: ref, budget: budget, collection: collection) {
+  case .missing: return .missing
+  case .methodFailed: return .missed
+  case .valid(let inspected): values = inspected
+  }
   guard let measured = values["tarwin"] else { return .missing }
   var baseline = [ExactDecimalMeasurement](repeating: .one, count: 10)
   if budget.baseline == "best-fs" {
     guard let ext = values["linux-ext4"], let btrfs = values["linux-btrfs"],
-      let extProduct = exactMeasurementProduct(ext),
-      let btrfsProduct = exactMeasurementProduct(btrfs)
+      let selected = bestFilesystemBaseline(
+        ext4: ext, btrfs: btrfs, lowerIsBetter: budget.lower)
     else { return .missing }
-    baseline =
-      ExactDecimalMeasurement.compare(extProduct, btrfsProduct) == .less ? btrfs : ext
+    baseline = selected
   } else if budget.baseline != "absolute" {
     guard let value = values[budget.baseline] else { return .missing }
     baseline = value

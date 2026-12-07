@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import QemuExecutionEvidence
 
 @testable import Acceptance
 
@@ -75,22 +76,38 @@ import Testing
   #expect(!successfulLog.contains("adapter-stdout"))
 }
 
-@Test func digestToolIsDiscoveredThroughPathRatherThanAFixedHostLayout() throws {
-  #if os(macOS)
-    let toolName = "shasum"
-  #else
-    let toolName = "sha256sum"
-  #endif
+@Test func captureHashingIsControllerOwnedAndPreservesTheCanonicalReceiptRows() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  let bin = root.appendingPathComponent("bin")
-  try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
   defer { try? FileManager.default.removeItem(at: root) }
-  let tool = bin.appendingPathComponent(toolName)
-  try Data("#!/bin/sh\nexit 0\n".utf8).write(to: tool)
-  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
-  #expect(sha256Executable(environment: ["PATH": bin.path]) == tool.path)
-  #expect(sha256Executable(environment: ["PATH": root.path]) == nil)
-  #expect(sha256Executable(environment: [:]) == nil)
+  let ref = try #require(qemuReference("qemu\taarch64\tboard\tt1"))
+  let plan = samples(ref)
+  let streamedInput = Data(repeating: 97, count: 2 * 1024 * 1024 + 1)
+  for (index, sample) in plan.enumerated() {
+    let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(sample.stem)
+    try FileManager.default.createDirectory(
+      at: stem.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("abc".utf8).write(to: stem.appendingPathExtension("tsv"))
+    try (index == 0 ? streamedInput : Data("abc".utf8)).write(
+      to: stem.appendingPathExtension("log"))
+  }
+
+  let data = try #require(captureHashes(root.path, ref, plan, collection: UUID()))
+  let text = try #require(String(data: data, encoding: .utf8))
+  let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+  #expect(lines.count == plan.count * 2 + 1)
+  #expect(lines.last == "")
+  // SHA-256 of the three-byte reference input `abc`; using the published
+  // digest vector here is parity evidence rather than a self-consistency check.
+  let abcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let streamedDigest = QemuExecutionEvidenceFormat.sha256Hex(streamedInput)
+  for (index, sample) in plan.enumerated() {
+    for (offset, ext) in ["tsv", "log"].enumerated() {
+      let path = sample.stem + "." + ext
+      let digest = index == 0 && ext == "log" ? streamedDigest : abcDigest
+      #expect(String(lines[index * 2 + offset]) == digest + " *" + path)
+    }
+  }
 
   let source = try String(
     contentsOf: URL(fileURLWithPath: #filePath)
@@ -98,9 +115,9 @@ import Testing
       .deletingLastPathComponent()
       .deletingLastPathComponent()
       .appendingPathComponent("Sources/Acceptance/Archive.swift"), encoding: .utf8)
-  #expect(!source.contains("/usr/bin/"))
-  #expect(!source.contains("/bin/sha256sum"))
-  #expect(!source.contains("/bin/shasum"))
+  #expect(!source.contains("shasum"))
+  #expect(!source.contains("sha256sum"))
+  #expect(!source.contains("Process()"))
 }
 
 @Test func inventoryIsBoundAcrossAllDevicesIndependentOfRowOrder() throws {

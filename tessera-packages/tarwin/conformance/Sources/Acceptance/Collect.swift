@@ -75,9 +75,19 @@ func samples(_ ref: Reference) -> [Sample] {
 // They are data input, not evidence: collection seals their exact bytes so a
 // definition cannot be weakened before, during or after the run.
 func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
-  var lines = ["tarwin-conformance-definitions\tv7\t26.11.1\t" + run.uuidString]
+  var lines = ["tarwin-conformance-definitions\tv8\t26.11.1\t" + run.uuidString]
   let keys = ref.target == .physical ? requiredCases(ref) + [roleKey] : requiredCases(ref)
   for key in keys { lines.append("case\t" + key) }
+  if ref.target == .qemuSuite {
+    lines.append(
+      "qemu-execution-artifact\tqemu/execution.tsv\ttarwin-qemu-execution\tv1\tinventory-bound\tcanonical-order\tmachine-width-started-exact\tinput-output-digests\tclean-qemu-exit")
+    lines.append(
+      "qemu-execution-file\tqemu/machine.tsv\tmachine-description-copy\tsha256-cross-bound")
+    lines.append(
+      "qemu-execution-file\tqemu/serial.log\traw-transcript\tsha256-cross-bound")
+    lines.append(
+      "qemu-execution-file\tqemu/process.log\temulator-output\tsha256-cross-bound\tmay-be-empty")
+  }
   let required = Set(keys)
   if required.contains("objects.types-rights-signals") {
     lines.append(
@@ -118,86 +128,29 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "coverage\t\(diagnostic.key)\ttarwin-diagnostic-health\tv1\tdiagnostic:required-response")
     lines.append(diagnostic.row)
   }
-  if required.contains("boot.ab-fallback") {
-    lines.append(
-      "coverage\tboot.ab-fallback\ttarwin-boot-ab-fallback-health\tv1\tboot-ab-fallback:completed-passed")
-    for behavior in bootABFallbackBehaviors {
-      lines.append(["boot-ab-fallback", behavior, "required"].joined(separator: "\t"))
-    }
-  }
-  for (key, behavior) in allocatorBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
-    lines.append(
-      "coverage\t\(key)\ttarwin-allocator-health\tv1\tallocator-behavior:completed-passed")
-    lines.append(["allocator-behavior", behavior, "required"].joined(separator: "\t"))
-  }
-  for (key, behavior) in memoryBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
-    lines.append(
-      "coverage\t\(key)\ttarwin-memory-health\tv1\tmemory-behavior:completed-passed")
-    lines.append(["memory-behavior", behavior, "required"].joined(separator: "\t"))
-  }
+  appendBehaviorDefinition(lines: &lines, required: required, key: "boot.ab-fallback")
+  appendBehaviorDefinitions(lines: &lines, required: required, names: allocatorBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: memoryBehaviorNames)
   for key in required.filter({ $0.hasPrefix("storage.") }).sorted() {
-    guard let behavior = storageBehaviorName(key) else { continue }
-    lines.append(
-      "coverage\t\(key)\ttarwin-storage-health\tv1\tstorage-behavior:completed-passed")
-    lines.append(["storage-behavior", behavior, "required"].joined(separator: "\t"))
+    appendBehaviorDefinition(lines: &lines, required: required, key: key)
   }
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: securityBehaviorNames,
-    rowKind: "security-behavior", health: "tarwin-security-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: platformBehaviorNames,
-    rowKind: "platform-behavior", health: "tarwin-platform-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: trainBehaviorNames,
-    rowKind: "train-behavior", health: "tarwin-train-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: traceBehaviorNames,
-    rowKind: "trace-behavior", health: "tarwin-trace-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: objectIPCBehaviorNames,
-    rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: schedulingBehaviorNames,
-    rowKind: "scheduling-behavior", health: "tarwin-scheduling-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: deviceBehaviorNames,
-    rowKind: "device-behavior", health: "tarwin-device-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: gpuBehaviorNames,
-    rowKind: "gpu-behavior", health: "tarwin-gpu-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: networkBehaviorNames,
-    rowKind: "network-behavior", health: "tarwin-network-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: hypervisorBehaviorNames,
-    rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: powerBehaviorNames,
-    rowKind: "power-behavior", health: "tarwin-power-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: probeBehaviorNames,
-    rowKind: "probe-behavior", health: "tarwin-probe-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: tvmmBehaviorNames,
-    rowKind: "tvmm-behavior", health: "tarwin-tvmm-health")
-  appendBehaviorDefinitions(
-    lines: &lines, required: required, names: androidBehaviorNames,
-    rowKind: "android-behavior", health: "tarwin-android-health")
-  for (key, behavior) in loaderBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
-    lines.append(
-      "coverage\t\(key)\ttarwin-loader-health\tv1\tloader-behavior:completed-passed")
-    lines.append(["loader-behavior", behavior, "required"].joined(separator: "\t"))
-  }
-  for (key, behavior) in timeBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
-    lines.append(
-      "coverage\t\(key)\ttarwin-time-health\tv1\ttime-behavior:completed-passed")
-    lines.append(["time-behavior", behavior, "required"].joined(separator: "\t"))
-  }
-  for (key, behavior) in bootUpdateBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
-    lines.append(
-      "coverage\t\(key)\ttarwin-boot-update-health\tv1\tboot-update-behavior:completed-passed")
-    lines.append(["boot-update-behavior", behavior, "required"].joined(separator: "\t"))
-  }
+  appendBehaviorDefinitions(lines: &lines, required: required, names: securityBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: platformBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: trainBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: traceBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: objectIPCBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: schedulingBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: deviceBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: gpuBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: networkBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: hypervisorBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: powerBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: probeBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: tvmmBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: androidBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: loaderBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: timeBehaviorNames)
+  appendBehaviorDefinitions(lines: &lines, required: required, names: bootUpdateBehaviorNames)
   for limit in limitRequirements where required.contains(limit.key) {
     lines.append("limit\t" + limit.row)
     lines.append(limitEvidenceRow(limit))
@@ -244,6 +197,16 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "reference-platform-requirement\tentropy\tisa-bound-direct-source-or-platform-device")
     lines.append(
       [
+        "form-factor-format", "tarwin-form-factor-health", "v1",
+        "collection-key-arch-serial-build-machine-identity-bound", "canonical-row-order",
+        "result-role-consistent",
+        "observation-complete", "nonempty-raw-evidence",
+      ].joined(separator: "\t"))
+    for role in platformFormFactorRoles {
+      lines.append(["form-factor-role", role, "allowed"].joined(separator: "\t"))
+    }
+    lines.append(
+      [
         "performance-method-artifact", "workload-versions", "workload-versions.tsv",
         "tarwin-workload-versions", "v1", "collection-arch-serial-bound",
         "canonical-budget-population", "budget-key-workload-version",
@@ -260,6 +223,16 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
         "tarwin-compiler-options", "v1", "collection-arch-serial-bound",
         "canonical-budget-population", "budget-key-compiler-options-sha256-payload-options-utf8-hex",
       ].joined(separator: "\t"))
+    lines.append(
+      [
+        "linux-comparator-format", "tarwin-linux-comparator-evidence", "v1",
+        "collection-arch-serial-linux-build-bound", "canonical-row-order",
+        "kernel-series-mainline-stable", "kernel-version-decimal-mainline",
+        "kernel-configuration-sha256-payload-configuration-utf8-hex",
+        "compiler-options-sha256-payload-options-utf8-hex",
+      ].joined(separator: "\t"))
+    lines.append(
+      "linux-comparator-requirement\tlatest-stable-mainline\tsame-hardware\tconfigured-per-workload\treviewable-release-configuration-toolchain")
     if let backend = ref.backend {
       lines.append(["reference-isa-backend", backend].joined(separator: "\t"))
     }
@@ -284,11 +257,12 @@ private func definitionsURL(_ root: String, _ ref: Reference) -> URL {
     .appendingPathComponent(ref.serial + ".definitions.tsv")
 }
 
-private func readExactDefinitions(_ root: String, _ ref: Reference, run: UUID) -> Data? {
+func readExactDefinitions(_ root: String, _ ref: Reference, run: UUID) -> Data? {
   let url = definitionsURL(root, ref)
   guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
-    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-    info.isRegularFile == true, let size = info.fileSize, size <= 1 << 20,
+    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .linkCountKey]),
+    info.isRegularFile == true, info.linkCount == 1,
+    let size = info.fileSize, size <= 1 << 20,
     let data = try? Data(contentsOf: url), data == Data(requiredDefinitions(ref, run: run).utf8)
   else { return nil }
   return data
@@ -305,7 +279,7 @@ private func receiptURL(_ root: String, _ ref: Reference) -> URL {
 private func receipt(_ root: String, _ ref: Reference, _ run: UUID) -> Data? {
   let plan = samples(ref)
   guard let definitions = readExactDefinitions(root, ref, run: run),
-    let hashes = captureHashes(root, ref, plan)
+    let hashes = captureHashes(root, ref, plan, collection: run)
   else { return nil }
   var data = Data(("v6\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
   data.append(definitions)
@@ -316,8 +290,9 @@ private func receipt(_ root: String, _ ref: Reference, _ run: UUID) -> Data? {
 func completedCollection(_ root: String, _ ref: Reference, _ run: UUID) -> Bool {
   let url = receiptURL(root, ref)
   guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
-    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-    info.isRegularFile == true, let size = info.fileSize, size <= 1 << 20,
+    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .linkCountKey]),
+    info.isRegularFile == true, info.linkCount == 1,
+    let size = info.fileSize, size <= 1 << 20,
     let expected = receipt(root, ref, run), size == expected.count
   else { return false }
   return (try? Data(contentsOf: url)) == expected

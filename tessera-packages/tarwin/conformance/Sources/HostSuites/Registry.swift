@@ -295,6 +295,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "conformance.limits", suite: "limits", package: "conformance",
     filter: "LimitsConformanceTests", relatedCases: limitCases),
   HostSuiteEntry(
+    "conformance.limit-search", suite: "limits", package: "conformance",
+    filter: "LimitSearchTests", relatedCases: limitCases),
+  HostSuiteEntry(
     "scale.massive", suite: "scale", package: "conformance/scale",
     filter: "ScaleConformanceTests",
     relatedCases: objectCases + ipcCases + schedulerCases + memoryCases + limitCases,
@@ -348,6 +351,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "sync.core", suite: "scheduling", package: "tarwin-sync",
     filter: "TarwinSyncTests",
     relatedCases: ["sched.inheritance-donation", "ipc.cancel"]),
+  HostSuiteEntry(
+    "sync.hosted", suite: "scheduling", package: "tarwin-sync/hosted",
+    filter: "TarwinSyncHostedTests",
+    relatedCases: ["sched.inheritance-donation", "ipc.cancel"],
+    additionalSuites: ["platform"]),
   HostSuiteEntry(
     "syscall.core", suite: "system-calls", package: "tarwin-syscall",
     filter: "TarwinSyscallTests", relatedCases: syscallCases),
@@ -498,6 +506,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: storageCases),
   HostSuiteEntry(
     "storage.removable-archives", suite: "storage", package: "trfs", filter: "FATTests",
+    relatedCases: storageCases),
+  HostSuiteEntry(
+    "storage.netfs", suite: "storage", package: "trfs", filter: "NetFSTests",
     relatedCases: storageCases),
   HostSuiteEntry(
     "storage.hosted", suite: "storage", package: "trfs/hosted/trfs-hosted",
@@ -735,6 +746,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "trace.panic-hosted", suite: "probes", package: "tarwin-panic/tests/HostedPanic",
     filter: "HostedPanicTests", relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
   HostSuiteEntry(
+    "trace.panic-critical-entry", suite: "probes", package: "tarwin-panic",
+    filter: "TarwinCriticalEntryTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report", "trace.stop-all"]),
+  HostSuiteEntry(
     "power.devices", suite: "power", package: "tarwin-power",
     filter: "TarwinPowerDevicesTests", relatedCases: ["power.10000-cycles", "power.wake"]),
   HostSuiteEntry(
@@ -785,6 +800,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "drivers.usb4", suite: "devices", package: "drivers/usb4", filter: "Usb4Tests",
     relatedCases: ["device.hotplug-removal", "device.interrupts"]),
+  HostSuiteEntry(
+    "drivers.usb-debug", suite: "devices", package: "drivers/usb", filter: "UsbDebugTests",
+    relatedCases: ["device.interrupts", "device.restart-under-load"]),
   HostSuiteEntry(
     "drivers.platform", suite: "devices", package: "drivers/platform",
     filter: "PlatformDevicesTests", relatedCases: ["device.interrupts", "device.restart-under-load"]),
@@ -1338,9 +1356,27 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform", "boot-update"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.x64.system-reset", suite: "power",
+    path: "tarwin-arch-x64/tests/SystemResetProbe/run.sh",
+    relatedCases: ["boot.soft-reboot"],
+    additionalSuites: ["platform", "boot-update"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.aarch64.user-counter", suite: "scheduling",
     path: "tarwin-arch-aarch64/tests/UserCounterProbe/run.sh",
     relatedCases: ["trace.monotonic"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.instruction-meter", suite: "probes",
+    path: "tarwin-arch-aarch64/tests/InstructionMeterProbe/run.sh",
+    relatedCases: ["probes.hooks", "limits.probe-instructions"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.instruction-meter", suite: "probes",
+    path: "tarwin-arch-rv64/tests/InstructionMeterProbe/run.sh",
+    relatedCases: ["probes.hooks", "limits.probe-instructions"],
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
@@ -1352,6 +1388,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.aarch64.hardware-access", suite: "memory",
     path: "tarwin-arch-aarch64/tests/HardwareAccessProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.hardware-dirty", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/HardwareDirtyProbe/run.sh",
     relatedCases: ["memory.large-pages"],
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
@@ -1920,6 +1962,15 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["platform.driver-boundary", "device.interrupts"],
     additionalSuites: ["platform"]),
   HostSuiteEntry(
+    "arch-hosted.memory", suite: "memory", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedMMTests", relatedCases: memoryCases,
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "arch-hosted.panic", suite: "probes", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedPanicTests",
+    relatedCases: ["trace.panic-warm-reset", "trace.crash-report", "trace.debug-dump"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
     "power.net-wake", suite: "power", package: "tarwin-power/net-wake",
     filter: "TarwinPowerNetWakeTests", relatedCases: ["power.wake", "net.filters"],
     additionalSuites: ["network"]),
@@ -1970,6 +2021,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "block.qos-kernel", suite: "storage", package: "tarwin-block/qos/kernel",
     filter: "TarwinBlockQosKernelTests", relatedCases: ["storage.qos"],
+    additionalSuites: ["scheduling"]),
+  HostSuiteEntry(
+    "block.qos-lifecycle", suite: "storage", package: "tarwin-block/qos/lifecycle-consumer",
+    filter: "TarwinBlockQosLifecycleTests", relatedCases: ["storage.qos"],
     additionalSuites: ["scheduling"]),
   HostSuiteEntry(
     "device.restart-manager", suite: "devices", package: "tarwin-device/restart",
@@ -2152,6 +2207,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.aarch64.hard-lockup", suite: "devices",
     path: "tarwin-arch-aarch64/tests/HardLockupProbe/run.sh",
+    relatedCases: ["diagnostic.TARWIN-P0006", "train.diagnostics"],
+    additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.generic-watchdog", suite: "devices",
+    path: "tarwin-arch-aarch64/tests/GenericWatchdogProbe/run.sh",
     relatedCases: ["diagnostic.TARWIN-P0006", "train.diagnostics"],
     additionalSuites: ["platform"], requirements: [.qemu, .timeout]),
   HostSuiteEntry(

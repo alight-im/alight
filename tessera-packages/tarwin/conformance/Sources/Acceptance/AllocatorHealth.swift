@@ -12,11 +12,6 @@ let allocatorBehaviorNames = [
 func allocatorCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
-  guard let behavior = allocatorBehaviorNames[key] else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: "allocator-behavior",
-    header: "tarwin-allocator-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-allocator-health",
-    behaviors: [behavior])
+  guard allocatorBehaviorNames[key] != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }

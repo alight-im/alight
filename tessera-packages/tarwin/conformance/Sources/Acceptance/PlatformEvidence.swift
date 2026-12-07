@@ -38,6 +38,68 @@ struct PlatformCapabilityEvidence: Equatable {
   }
 }
 
+/// Phone, tablet and laptop reference machines are battery devices by
+/// definition. The inventory's battery flag controls whether the §34.2
+/// battery power gates enter the collection plan, so the controller must not
+/// let those roles opt out through `battery no` while independently sealed
+/// form-factor evidence calls the machine a battery form factor.
+func platformRoleRequiresBattery(_ role: String) -> Bool {
+  role == "phone" || role == "tablet" || role == "laptop"
+}
+
+/// The complete machine-role vocabulary §36.2/W10 can classify. A capture
+/// may use `other`, but it may not invent a narrower or broader role outside
+/// the controller-sealed population.
+let platformFormFactorRoles = [
+  "desktop", "laptop", "development-board", "server", "phone", "tablet", "console", "other",
+]
+
+/// The canonical strict prefix of one physical form-factor capture. The TSV
+/// result row already says which role the adapter claims; this prefix binds
+/// that same claim to the collection, architecture, Tarwin build and approved
+/// machine identity. The inventory serial is that approved identity: it is
+/// the stable physical-machine name the train owner approved across reboots,
+/// not a decorative hostname inferred after the fact. `observation complete`
+/// certifies that the laboratory finished the finite physical inspection or
+/// inventory observation before archiving it; raw machine notes must follow
+/// the terminator so a header-only fixture cannot masquerade as a capture.
+func requiredFormFactorEvidence(
+  ref: Reference, collection: UUID, role: String
+) -> String {
+  [
+    "tarwin-form-factor-health\tv1\t26.11.1",
+    "collection\t" + collection.uuidString,
+    "key\t" + roleKey,
+    "arch\t" + ref.arch,
+    "serial\t" + ref.serial,
+    "build\t" + ref.tarwin,
+    "machine-identity\t" + ref.serial,
+    "form-factor\t" + role,
+    "observation\tcomplete",
+    "end\ttarwin-form-factor-health",
+  ].joined(separator: "\n") + "\n"
+}
+
+/// Validates the machine-readable half of the form-factor capture and
+/// cross-binds it to the TSV result row. The controller cannot prove what the
+/// laboratory saw, but it can prevent the role used for W10, memory-floor and
+/// battery-gate scoring from being a free-floating result beside unrelated or
+/// header-only capture bytes. Malformed or contradictory capture structure is
+/// missing evidence; once the role is established, a platform minimum that
+/// contradicts it is a failure scored by the caller.
+func formFactorEvidence(root: String, ref: Reference, collection: UUID) -> String? {
+  guard ref.target == .physical,
+    let result = evidence(root, ref, roleKey, "tarwin", 1),
+    platformFormFactorRoles.contains(result)
+  else { return nil }
+  guard let text = strictCapturePrefixText(
+    root: root, ref: ref, key: roleKey, marker: "end\ttarwin-form-factor-health",
+    maximumBytes: 16 * 1024, requiresRawSuffix: true)
+  else { return nil }
+  return text == requiredFormFactorEvidence(ref: ref, collection: collection, role: result)
+    ? result : nil
+}
+
 private func platformDecimal(_ text: String) -> UInt64? {
   guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }),
     text == "0" || !text.hasPrefix("0")

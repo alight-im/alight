@@ -11,11 +11,6 @@ let timeBehaviorNames = [
 func timeCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
-  guard let behavior = timeBehaviorNames[key] else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: "time-behavior",
-    header: "tarwin-time-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-time-health",
-    behaviors: [behavior])
+  guard timeBehaviorNames[key] != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }

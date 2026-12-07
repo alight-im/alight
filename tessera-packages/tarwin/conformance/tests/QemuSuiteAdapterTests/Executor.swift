@@ -7,6 +7,7 @@ import Testing
   import Darwin
 #endif
 
+import QemuExecutionEvidence
 @testable import QemuSuiteAdapter
 
 private func makeTranscript(
@@ -83,7 +84,7 @@ private func adapterFixture(
   let keys = ["ipc.channel", "hv.reject-nested", "hv.reject-confidential", "hv.vmx-ept"]
   let planText = keys.map { $0 + "\ttarwin\t1" }.joined(separator: "\n") + "\n"
   let id = UUID()
-  let definitionsText = "tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString + "\n"
+  let definitionsText = "tarwin-conformance-definitions\tv8\t26.11.1\t" + id.uuidString + "\n"
     + keys.map { "case\t" + $0 }.joined(separator: "\n") + "\n"
   let planURL = root.appendingPathComponent(serial + ".plan.tsv")
   try Data(planText.utf8).write(to: planURL)
@@ -121,9 +122,18 @@ private func adapterFixture(
       try String(contentsOf: stem.appendingPathExtension("log"), encoding: .utf8)
         == "capture for " + key)
   }
-  #expect(
-    FileManager.default.fileExists(
-      atPath: fixture.root.appendingPathComponent("serial1.qemu-process.log").path))
+  let qemu = fixture.root.appendingPathComponent("serial1/qemu")
+  for name in ["execution.tsv", "machine.tsv", "serial.log", "process.log"] {
+    #expect(FileManager.default.fileExists(atPath: qemu.appendingPathComponent(name).path))
+  }
+  let executionText = try String(contentsOf: qemu.appendingPathComponent("execution.tsv"), encoding: .utf8)
+  let collectionID = try #require(
+    UUID(uuidString: executionText.components(separatedBy: "\n")[1].components(separatedBy: "\t")[1]))
+  let execution = QemuExecutionEvidenceFormat.parse(
+    executionText, collection: collectionID, arch: "x64", serial: "serial1",
+    build: "train1", nested: false, confidential: false, backend: "vmx")
+  #expect(execution?.machineProcessors == 4)
+  #expect(execution?.accelerator == "kvm")
 }
 
 @Test func adapterRejectsAFailedEmulatorEvenWhenTheSerialTranscriptIsComplete() throws {
@@ -133,6 +143,9 @@ private func adapterFixture(
   #expect(
     !FileManager.default.fileExists(
       atPath: fixture.root.appendingPathComponent("serial1/ipc.channel/tarwin-1.tsv").path))
+  #expect(
+    !FileManager.default.fileExists(
+      atPath: fixture.root.appendingPathComponent("serial1/qemu/execution.tsv").path))
 }
 
 @Test func adapterRejectsATranscriptBoundToAnotherArchitectureBeforeWritingEvidence() throws {
@@ -162,6 +175,9 @@ private func adapterFixture(
   #expect(
     !FileManager.default.fileExists(
       atPath: partial.root.appendingPathComponent("serial1/ipc.channel/tarwin-1.tsv").path))
+  #expect(
+    !FileManager.default.fileExists(
+      atPath: partial.root.appendingPathComponent("serial1/qemu/execution.tsv").path))
 
   let wrongCount = try adapterFixture(machineProcessors: 3, startedProcessors: 3)
   defer { try? FileManager.default.removeItem(at: wrongCount.cleanup) }
@@ -180,5 +196,5 @@ private func adapterFixture(
   #expect(runQemuSuiteAdapter(arguments: fixture.arguments, environment: fixture.environment) == 2)
   #expect(
     !FileManager.default.fileExists(
-      atPath: fixture.root.appendingPathComponent("serial1.qemu-serial.log").path))
+      atPath: fixture.root.appendingPathComponent("serial1/qemu/serial.log").path))
 }

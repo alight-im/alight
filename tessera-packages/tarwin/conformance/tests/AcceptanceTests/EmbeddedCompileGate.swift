@@ -108,6 +108,66 @@ import Testing
   #expect(script.contains("-module-name Tarboot"))
   #expect(script.contains("TARBOOT_EFI_PE_COFF"))
 
+  // The guest's exact limit search is compiled from the one shared source
+  // rather than copied into GuestCases, because host behavioral tests and the
+  // freestanding evidence generator must measure the same boundary algorithm.
+  let guestScript = try String(
+    contentsOf: scriptURL.deletingLastPathComponent().appendingPathComponent("guest/build.sh"),
+    encoding: .utf8)
+  #expect(guestScript.contains("../Sources/LimitSearch/*.swift"))
+
+  // The guest frame registry must expose the generic Hypervisor mechanism
+  // cases whose behavior vocabulary the controller already seals. Otherwise a
+  // plan that names them receives no frame and reports incomplete rather than
+  // executing the state machines on target.
+  let guestCases = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/Cases.swift"), encoding: .utf8)
+  #expect(guestCases.contains("cases.append(contentsOf: hypervisorCases())"))
+  let hypervisorCases = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/Hypervisor.swift"), encoding: .utf8)
+  for key in [
+    "hv.access", "hv.creator-thread", "hv.cancel-running", "hv.timer-offset", "hv.dirty-log",
+    "hv.map-protect-unmap", "hv.device-assignment",
+  ] {
+    #expect(hypervisorCases.contains("GuestCase(\"" + key + "\""), Comment(rawValue: key))
+  }
+  #expect(hypervisorCases.contains("health: \"tarwin-hypervisor-health\""))
+  #expect(hypervisorCases.contains("hypervisorExitCases()"))
+
+  // The exit-decoding, register-transfer and interrupt-routing mechanism
+  // cases live beside the lifecycle cases so every architecture-independent
+  // hypervisor decoder the controller seals has an on-target frame.
+  let hypervisorExitCases = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/HypervisorExits.swift"), encoding: .utf8)
+  for key in [
+    "hv.register-sets", "hv.interrupt-routing", "hv.remote-shootdown", "hv.exit.mmio", "hv.exit.hypercall",
+    "hv.exit.system-register", "hv.exit.wait", "hv.exit.shutdown-reset",
+  ] {
+    #expect(hypervisorExitCases.contains("GuestCase(\"" + key + "\""), Comment(rawValue: key))
+  }
+
+  // The simultaneous measurement must saturate the mechanism before any
+  // actor probes one beyond it, and every probe must finish before release.
+  // Without those happens-before edges an early probe can succeed while
+  // another actor is still legitimately filling the mechanism, making a
+  // correct kernel look overcommitted and leaking the extra admission.
+  let limitEngine = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/LimitEngine.swift"),
+    encoding: .utf8)
+  let admissionsBarrier = try #require(
+    limitEngine.range(of: "while admissionsFinished.loadAcquire() < UInt32(actors)"))
+  let beyondProbe = try #require(limitEngine.range(of: "let beyond = admit(1)"))
+  let probeBarrier = try #require(
+    limitEngine.range(of: "while probesFinished.loadAcquire() < UInt32(actors)"))
+  let concurrentRelease = try #require(limitEngine.range(of: "var left = mine"))
+  #expect(admissionsBarrier.lowerBound < beyondProbe.lowerBound)
+  #expect(beyondProbe.lowerBound < probeBarrier.lowerBound)
+  #expect(probeBarrier.lowerBound < concurrentRelease.lowerBound)
+
   for hosted in [
     "tarwin-task/Sources/TarwinTaskTransport",
     "tarwin-task/Sources/TarwinTaskHost",

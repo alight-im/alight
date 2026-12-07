@@ -4,29 +4,59 @@ struct CoverageHealth: Equatable {
   let healthy: Bool
 }
 
-func coveragePrefixLines(root: String, ref: Reference, key: String, marker: String) -> [String]? {
+/// Reads the exact machine-readable prefix of one capture. The terminator is
+/// structural only when it is a complete LF-terminated line, never when the
+/// same bytes occur as a suffix or inside another line. Raw target output is
+/// opaque audit material and may contain arbitrary binary bytes or control
+/// characters, so the scan is byte-based and only the prefix is decoded as
+/// UTF-8. Evidence families whose contract says observations follow the
+/// terminator require at least one such byte; no evidence family may use a
+/// header-only capture as an executed observation merely because the bytes
+/// happen to decode.
+func strictCapturePrefixText(
+  captureURL url: URL, marker: String,
+  maximumBytes: Int, requiresRawSuffix: Bool
+) -> String? {
+  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+  defer { try? handle.close() }
+  guard let data = try? handle.read(upToCount: maximumBytes), !data.isEmpty else { return nil }
+  let markerBytes = Array(marker.utf8)
+  var lineStart = data.startIndex
+  while lineStart < data.endIndex {
+    guard let lineEnd = data[lineStart...].firstIndex(of: 0x0a) else { return nil }
+    if lineEnd - lineStart == markerBytes.count,
+      data[lineStart..<lineEnd].elementsEqual(markerBytes)
+    {
+      let rawStart = data.index(after: lineEnd)
+      guard !requiresRawSuffix || rawStart < data.endIndex,
+        let text = String(data: data[..<rawStart], encoding: .utf8)
+      else { return nil }
+      return text
+    }
+    lineStart = data.index(after: lineEnd)
+  }
+  return nil
+}
+
+func strictCapturePrefixText(
+  root: String, ref: Reference, key: String, marker: String,
+  maximumBytes: Int, requiresRawSuffix: Bool
+) -> String? {
   let url = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial).appendingPathComponent(key)
     .appendingPathComponent("tarwin-1.log")
-  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-  defer { try? handle.close() }
-  // The machine-readable prefix is bounded input; raw target output may
-  // follow it. The terminator still has to be an exact LF-terminated line:
-  // a byte substring embedded in another line, a suffix, or a final line
-  // without LF is not a terminated capture.
-  guard let data = try? handle.read(upToCount: 256 * 1024), !data.isEmpty,
-    let text = String(data: data, encoding: .utf8)
-  else { return nil }
-  var position = text.startIndex
-  while position < text.endIndex {
-    let lineEnd = text[position...].firstIndex(of: "\n") ?? text.endIndex
-    if lineEnd != text.endIndex, text[position..<lineEnd] == marker {
-      return String(text[...lineEnd]).components(separatedBy: "\n")
-    }
-    guard lineEnd != text.endIndex else { break }
-    position = text.index(after: lineEnd)
-  }
-  return nil
+  return strictCapturePrefixText(
+    captureURL: url, marker: marker,
+    maximumBytes: maximumBytes, requiresRawSuffix: requiresRawSuffix)
+}
+
+func coveragePrefixLines(root: String, ref: Reference, key: String, marker: String) -> [String]? {
+  // The machine-readable coverage prefix is bounded input; nonempty raw
+  // target output must follow it.
+  strictCapturePrefixText(
+    root: root, ref: ref, key: key, marker: marker,
+    maximumBytes: 256 * 1024, requiresRawSuffix: true)?
+    .components(separatedBy: "\n")
 }
 
 func commonCoverageFields(

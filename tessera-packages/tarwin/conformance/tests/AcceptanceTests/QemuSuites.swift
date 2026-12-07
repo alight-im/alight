@@ -1,4 +1,5 @@
 import Foundation
+import QemuExecutionEvidence
 import Testing
 
 @testable import Acceptance
@@ -140,6 +141,7 @@ import Testing
     }
     try makePowerCapture(root: root, ref: ref, collection: id)
     try makeTraceBoundCapture(root: root, ref: ref, collection: id)
+    try writeQemuExecutionEvidence(root: root, ref: ref, collection: id)
     #expect(collect(try acceptanceTool("true"), root.path, ref, id))
   }
   #expect(run(args) == 0)
@@ -157,4 +159,123 @@ import Testing
   try Data((ref.row + "\n").utf8).write(to: inventory)
   _ = try #require(archiveID(root.path, [ref], create: true))
   #expect(run(["--qemu-suites", inventory.path, root.path]) == 1)
+}
+
+@Test func qemuExecutionEvidenceIsInventoryBoundAndRehashed() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(qemuSuiteReference("qemu-suite\tx64\tvirt\ttrain\tyes\tno\tvmx"))
+  let id = UUID()
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id)
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id)?.machineProcessors == 2)
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: UUID()) == nil)
+  let other = try #require(qemuSuiteReference("qemu-suite\tx64\tvirt\ttrain\tyes\tno\tsvm"))
+  #expect(qemuExecutionEvidence(root: root.path, ref: other, collection: id) == nil)
+
+  let serial = root.appendingPathComponent("virt/qemu/serial.log")
+  let original = try Data(contentsOf: serial)
+  try Data("replaced transcript\n".utf8).write(to: serial)
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) == nil)
+  try original.write(to: serial)
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) != nil)
+
+  let link = root.appendingPathComponent("linked-serial")
+  try original.write(to: link)
+  try FileManager.default.removeItem(at: serial)
+  try FileManager.default.linkItem(at: serial, to: link)
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) == nil)
+}
+
+@Test func qemuTranscriptMissingCompletionTerminatorIsNotExecutionEvidence() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(qemuSuiteReference("qemu-suite\taarch64\tvirt\ttrain\tyes\tno"))
+  let id = UUID()
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id)
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) != nil)
+  try mutateQemuTranscript(root: root, ref: ref) { transcript in
+    let terminator = Data("end\ttarwin-qemu-suite\tcomplete\n".utf8)
+    if transcript.count >= terminator.count {
+      transcript.removeLast(terminator.count)
+    }
+  }
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) == nil)
+}
+
+@Test func qemuTranscriptFrameCaptureMustEqualTheArchivedCaseCapture() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(qemuSuiteReference("qemu-suite\taarch64\tvirt\ttrain\tyes\tno"))
+  let id = UUID()
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id)
+  try mutateQemuTranscript(root: root, ref: ref) { transcript in
+    // Flip one byte inside the first frame's capture region: just after the
+    // first case-begin control line. The archived case .log keeps its original
+    // bytes, so the frame no longer reproduces the capture the scorer reads.
+    guard let begin = transcript.range(of: Data("case-begin\t".utf8)),
+      let newline = transcript[begin.lowerBound...].firstIndex(of: 0x0a),
+      newline + 1 < transcript.count
+    else { return }
+    transcript[newline + 1] ^= 0x01
+  }
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) == nil)
+}
+
+@Test func qemuTranscriptFrameResultMustEqualTheArchivedResultRow() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(qemuSuiteReference("qemu-suite\taarch64\tvirt\ttrain\tyes\tno"))
+  let id = UUID()
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id)
+  try mutateQemuTranscript(root: root, ref: ref) { transcript in
+    // pass and fail are the same width, so the frame structure is unchanged;
+    // only the claimed outcome now contradicts the archived result row.
+    guard let range = transcript.range(of: Data("\tpass\t".utf8)) else { return }
+    transcript.replaceSubrange(range, with: Data("\tfail\t".utf8))
+  }
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) == nil)
+}
+
+@Test func qemuTranscriptMachineWidthMustMatchTheSealedRecord() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let ref = try #require(qemuSuiteReference("qemu-suite\taarch64\tvirt\ttrain\tyes\tno"))
+  let id = UUID()
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id, machineProcessors: 2)
+  try mutateQemuTranscript(root: root, ref: ref) { transcript in
+    guard let range = transcript.range(of: Data("machine-processors\t2\n".utf8)) else { return }
+    transcript.replaceSubrange(range, with: Data("machine-processors\t3\n".utf8))
+  }
+  #expect(qemuExecutionEvidence(root: root.path, ref: ref, collection: id) == nil)
+}
+
+@Test func qemuExecutionEvidenceRequiresCanonicalDecimalPopulations() throws {
+  let zeroes = String(repeating: "0", count: 64)
+  let record = QemuExecutionEvidenceRecord(
+    machineProcessors: 2, startedProcessors: 2, memoryMiB: 512,
+    accelerator: "tcg", nested: true, confidential: false, backend: nil,
+    imageSHA256: zeroes, machineDescriptionSHA256: zeroes, planSHA256: zeroes,
+    definitionsSHA256: zeroes, transcriptSHA256: zeroes, processLogSHA256: zeroes)
+  let collection = UUID()
+  let canonical = QemuExecutionEvidenceFormat.artifactText(
+    collection: collection, arch: "aarch64", serial: "virt", build: "train", record: record)
+  func parse(_ text: String) -> QemuExecutionEvidenceRecord? {
+    QemuExecutionEvidenceFormat.parse(
+      text, collection: collection, arch: "aarch64", serial: "virt", build: "train",
+      nested: true, confidential: false, backend: nil)
+  }
+  #expect(parse(canonical) == record)
+  for (row, value) in [
+    ("machine-processors", "2"), ("started-processors", "2"), ("memory-mib", "512"),
+  ] {
+    let mutated = canonical.replacingOccurrences(
+      of: row + "\t" + value + "\n", with: row + "\t0" + value + "\n")
+    #expect(mutated != canonical)
+    #expect(parse(mutated) == nil)
+  }
 }

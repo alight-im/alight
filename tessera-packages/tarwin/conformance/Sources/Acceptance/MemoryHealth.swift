@@ -16,11 +16,6 @@ let memoryBehaviorNames = [
 func memoryCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
-  guard let behavior = memoryBehaviorNames[key] else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: "memory-behavior",
-    header: "tarwin-memory-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-memory-health",
-    behaviors: [behavior])
+  guard memoryBehaviorNames[key] != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }

@@ -111,6 +111,11 @@ enum TarwinArchRv64Overview {
         )
 
         DocLink(
+            title: "rv64 later profile extensions — `tarwin/arch/rv64/later-profile-extensions`.",
+            destination: "doc:tarwin/arch/rv64/later-profile-extensions"
+        )
+
+        DocLink(
             title: "rv64 supervisor-domain memory protection — `tarwin/arch/rv64/supervisor-domains`.",
             destination: "doc:tarwin/arch/rv64/supervisor-domains"
         )

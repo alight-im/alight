@@ -51,19 +51,21 @@ private func hash(_ text: String) -> String {
   let id = UUID()
   #expect(
     qemuSuiteDefinitionsCollection(
-      "tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString + "\ncase\tx\n") == id)
+      "tarwin-conformance-definitions\tv8\t26.11.1\t" + id.uuidString + "\ncase\tx\n") == id)
+  for stale in ["v4", "v7"] {
+    #expect(
+      qemuSuiteDefinitionsCollection(
+        "tarwin-conformance-definitions\t" + stale + "\t26.11.1\t" + id.uuidString + "\n") == nil)
+  }
   #expect(
     qemuSuiteDefinitionsCollection(
-      "tarwin-conformance-definitions\tv4\t26.11.1\t" + id.uuidString + "\n") == nil)
-  #expect(
-    qemuSuiteDefinitionsCollection(
-      "tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString.lowercased() + "\n") == nil)
+      "tarwin-conformance-definitions\tv8\t26.11.1\t" + id.uuidString.lowercased() + "\n") == nil)
 }
 
 @Test func transcriptParserBindsLengthFramedBinaryCapturesExactly() throws {
   let id = UUID()
   let planText = "ipc.channel\ttarwin\t1\nipc.port\ttarwin\t1\n"
-  let definitionsText = "tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString + "\n"
+  let definitionsText = "tarwin-conformance-definitions\tv8\t26.11.1\t" + id.uuidString + "\n"
   let binary = Data([0, 1, 10, 0xff, 0])
   let bytes = transcript(
     collection: id, planHash: hash(planText), definitionsHash: hash(definitionsText),
@@ -86,7 +88,7 @@ private func hash(_ text: String) -> String {
 @Test func transcriptParserRejectsNoiseTruncationWrongOrderAndReplayedInputs() throws {
   let id = UUID()
   let planText = "ipc.channel\ttarwin\t1\nipc.port\ttarwin\t1\n"
-  let definitionsText = "tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString + "\n"
+  let definitionsText = "tarwin-conformance-definitions\tv8\t26.11.1\t" + id.uuidString + "\n"
   let valid = transcript(
     collection: id, planHash: hash(planText), definitionsHash: hash(definitionsText),
     frames: [
@@ -195,7 +197,7 @@ private func hash(_ text: String) -> String {
 @Test func firmwarePreambleIsSkippedOnlyWhereFirmwareOwnsTheSerialPortFirst() throws {
   let id = UUID()
   let planText = "ipc.channel\ttarwin\t1\n"
-  let definitionsText = "tarwin-conformance-definitions\tv7\t26.11.1\t" + id.uuidString + "\n"
+  let definitionsText = "tarwin-conformance-definitions\tv8\t26.11.1\t" + id.uuidString + "\n"
   let body = transcript(
     collection: id, arch: "rv64", planHash: hash(planText), definitionsHash: hash(definitionsText),
     frames: [("ipc.channel", "pass", Data("one".utf8))])

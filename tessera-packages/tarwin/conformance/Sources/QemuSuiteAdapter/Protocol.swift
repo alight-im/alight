@@ -1,14 +1,15 @@
 import Foundation
+import QemuExecutionEvidence
 import TarwinSecurity
 
 // The emulator protocol is deliberately length-framed. A case capture is the
 // exact byte string the on-target conformance composition emitted; the adapter
 // must not reformat it into a stricter health header or invent missing rows.
-let qemuSuiteProtocolHeader = "tarwin-qemu-suite\tv2\t26.11.1"
-let qemuSuiteMaximumTranscriptBytes = 64 * 1024 * 1024
-let qemuSuiteMaximumCaseCaptureBytes = 4 * 1024 * 1024
-let qemuSuiteMaximumCaseCount = 4_096
-let qemuSuiteMaximumFirmwarePreambleBytes = 64 * 1024
+let qemuSuiteProtocolHeader = QemuExecutionEvidenceFormat.transcriptHeader
+let qemuSuiteMaximumTranscriptBytes = QemuExecutionEvidenceFormat.maximumTranscriptBytes
+let qemuSuiteMaximumCaseCaptureBytes = QemuExecutionEvidenceFormat.maximumCaseCaptureBytes
+let qemuSuiteMaximumCaseCount = QemuExecutionEvidenceFormat.maximumCaseCount
+let qemuSuiteMaximumFirmwarePreambleBytes = QemuExecutionEvidenceFormat.maximumFirmwarePreambleBytes
 
 func qemuSuiteSafeToken(_ value: String, maximum: Int = 128) -> Bool {
   !value.isEmpty && value.utf8.count <= maximum && value != "." && value != ".."
@@ -94,7 +95,7 @@ func qemuSuiteDefinitionsCollection(_ text: String) -> UUID? {
   guard let first = text.components(separatedBy: "\n").first else { return nil }
   let fields = first.components(separatedBy: "\t")
   guard fields.count == 4,
-    fields[0] == "tarwin-conformance-definitions", fields[1] == "v7", fields[2] == "26.11.1",
+    fields[0] == "tarwin-conformance-definitions", fields[1] == "v8", fields[2] == "26.11.1",
     let id = UUID(uuidString: fields[3]), fields[3] == id.uuidString
   else { return nil }
   return id
@@ -230,11 +231,11 @@ func parseQemuSuiteTranscript(
     guard let endLine = line(), endLine == "case-end\t" + fields[1] else { return nil }
     frames.append(QemuSuiteCaseFrame(key: fields[1], result: result, capture: capture))
   }
-  guard completion != nil, position == data.endIndex else { return nil }
+  guard let completion, position == data.endIndex else { return nil }
   return QemuSuiteTranscript(
     collection: collection, arch: arch, build: build, planSHA256: planHash,
     definitionsSHA256: definitionsHash, machineProcessors: machineProcessors,
-    startedProcessors: startedProcessors, cases: frames, completion: completion!)
+    startedProcessors: startedProcessors, cases: frames, completion: completion)
 }
 
 // Binds the guest transcript to the controller's exact dynamic inputs and the

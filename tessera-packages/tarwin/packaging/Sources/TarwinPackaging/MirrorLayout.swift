@@ -136,16 +136,15 @@ private func compareLayoutObject(
 ) throws -> UInt64 {
   let expectedURL = mirrorLayoutObjectURL(extraction, relative)
   let actualURL = mirrorLayoutObjectURL(mirror, relative)
-  guard FileManager.default.fileExists(atPath: actualURL.path) else {
+  guard atomicOutputExists(at: actualURL) else {
     throw TrainMirrorLayoutError.missingObject(relative)
   }
-  guard regularFile(actualURL),
-    let expected = try? FileHandle(forReadingFrom: expectedURL),
+  guard regularFile(actualURL) else {
+    throw TrainMirrorLayoutError.nonRegularObject(relative)
+  }
+  guard let expected = try? FileHandle(forReadingFrom: expectedURL),
     let actual = try? FileHandle(forReadingFrom: actualURL)
   else {
-    if FileManager.default.fileExists(atPath: actualURL.path), !regularFile(actualURL) {
-      throw TrainMirrorLayoutError.nonRegularObject(relative)
-    }
     throw TrainMirrorLayoutError.unreadable(relative)
   }
   defer {

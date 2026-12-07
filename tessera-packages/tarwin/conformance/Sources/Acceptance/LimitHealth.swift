@@ -17,7 +17,14 @@ struct LimitHealth: Equatable {
   let rangeAboveRejected: UInt64?
   let rangeNonPowerRejected: UInt64?
 
-  func healthy(_ requirement: LimitRequirement) -> Bool {
+  /// Whether the capture is an internally consistent execution of the
+  /// required measurement method. Unlike `healthy`, this deliberately does
+  /// not compare the observed boundary with the specification: a wrong
+  /// boundary is durable FAIL evidence, not malformed methodology. Method
+  /// consistency does require the beyond rows to be the one-beyond probes of
+  /// the measured boundary, because otherwise the capture did not execute the
+  /// sealed experiment it claims to describe.
+  func methodConsistent(_ requirement: LimitRequirement) -> Bool {
     guard cleanupComplete, partialSuccessNone, concurrentUseExercised,
       concurrentOvercommitNone, concurrentCleanupComplete,
       machineProcessors >= 2, machineProcessors <= referenceMaximumLogicalCPUs,
@@ -28,17 +35,33 @@ struct LimitHealth: Equatable {
       || requirement.key == "limits.queue-option"
     guard overrideExercised == needsOverride else { return false }
     if requirement.rule == "maximum" {
-      guard let boundary = UInt64(requirement.first), let rejected = UInt64(requirement.first)
+      guard let accepted = maximumBoundaryAccepted, let rejected = maximumBeyondRejected,
+        accepted < UInt64.max
       else { return false }
-      return maximumBoundaryAccepted == boundary && maximumBeyondRejected == rejected + 1
+      return rejected == accepted + 1
     }
     guard requirement.rule == "inclusive-power-of-two-range",
-      let lower = UInt64(requirement.first), let upper = UInt64(requirement.second),
-      let nonPower = rangeNonPowerRejected, nonPower >= lower, nonPower <= upper,
+      let lower = rangeLowerAccepted, let upper = rangeUpperAccepted,
+      let below = rangeBelowRejected, let above = rangeAboveRejected,
+      let nonPower = rangeNonPowerRejected,
+      lower > 0, lower <= upper, below < UInt64.max, below + 1 == lower,
+      upper < UInt64.max,
+      above == upper + 1, nonPower >= lower, nonPower <= upper,
       (nonPower & (nonPower - 1)) != 0
     else { return false }
+    return true
+  }
+
+  func healthy(_ requirement: LimitRequirement) -> Bool {
+    guard methodConsistent(requirement) else { return false }
+    if requirement.rule == "maximum" {
+      guard let boundary = UInt64(requirement.first) else { return false }
+      return maximumBoundaryAccepted == boundary
+    }
+    guard requirement.rule == "inclusive-power-of-two-range",
+      let lower = UInt64(requirement.first), let upper = UInt64(requirement.second)
+    else { return false }
     return rangeLowerAccepted == lower && rangeUpperAccepted == upper
-      && rangeBelowRejected == lower - 1 && rangeAboveRejected == upper + 1
   }
 }
 
@@ -56,13 +79,9 @@ private func limitDecimal(_ text: String) -> UInt64? {
   return value
 }
 
-private func limitLogURL(_ root: String, _ ref: Reference, _ key: String) -> URL {
-  URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
-    .appendingPathComponent(ref.serial).appendingPathComponent(key)
-    .appendingPathComponent("tarwin-1.log")
-}
-
-// Parses the machine-readable prefix of one §32 limit capture. The expected
+// Parses the machine-readable prefix of one §32 limit capture. Field rows
+// are positional in exactly the sequence sealed beside each decimal limit;
+// reordering is malformed even when the same names are present. The expected
 // numeric boundaries come from the controller's sealed definitions; the
 // capture must state which actual count was accepted or rejected, whether a
 // specified policy/option override was exercised, that rejection cleaned up
@@ -70,35 +89,27 @@ private func limitLogURL(_ root: String, _ ref: Reference, _ key: String) -> URL
 // processor exercised the limit without overcommit or leaked cleanup. Raw
 // target output may follow the terminator.
 func limitHealth(root: String, ref: Reference, key: String, collection: UUID) -> LimitHealth? {
+  guard limitRequirements.contains(where: { $0.key == key }) else { return nil }
+  guard let text = strictCapturePrefixText(
+    root: root, ref: ref, key: key, marker: "end\ttarwin-limit-health",
+    maximumBytes: 64 * 1024, requiresRawSuffix: true)
+  else { return nil }
+  return limitHealth(text: text, ref: ref, key: key, collection: collection)
+}
+
+/// Parses exactly one canonical health prefix already separated from any raw
+/// target bytes. This text-level operation is shared by the archival parser
+/// and adapter-facing canonical serializer, so neither side can drift into a
+/// parallel interpretation of strict limit evidence.
+func limitHealth(text: String, ref: Reference, key: String, collection: UUID) -> LimitHealth? {
   guard let requirement = limitRequirements.first(where: { $0.key == key }) else { return nil }
-  let url = limitLogURL(root, ref, key)
-  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-  defer { try? handle.close() }
-  guard let data = try? handle.read(upToCount: 64 * 1024), !data.isEmpty else { return nil }
-  let marker = Data("end\ttarwin-limit-health\n".utf8)
-  guard let end = data.range(of: marker) else { return nil }
-  guard let text = String(data: data.prefix(end.upperBound), encoding: .utf8) else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
   guard lines.next() == "tarwin-limit-health\tv3\t26.11.1" else { return nil }
 
   var singles: [String: String] = [:]
   var terminated = false
-  while let line = lines.next() {
-    if line == "end\ttarwin-limit-health" {
-      terminated = true
-      break
-    }
-    let fields = line.components(separatedBy: "\t")
-    guard fields.count == 2, singles[fields[0]] == nil else { return nil }
-    singles[fields[0]] = fields[1]
-  }
-  guard terminated else { return nil }
-
-  let common = [
-    "collection", "key", "arch", "build", "rule", "unit", "override", "cleanup",
-    "partial-success", "machine-processors", "concurrent-actors", "concurrent-use",
-    "concurrent-overcommit", "concurrent-cleanup",
-  ]
+  var position = 0
+  let identity = ["collection", "key", "arch", "build", "rule", "unit"]
   let numeric: [String]
   if requirement.rule == "maximum" {
     numeric = ["boundary-accepted", "beyond-rejected"]
@@ -108,7 +119,25 @@ func limitHealth(root: String, ref: Reference, key: String, collection: UUID) ->
       "above-range-rejected", "non-power-rejected",
     ]
   }
-  guard Set(singles.keys) == Set(common + numeric),
+  let health = [
+    "override", "cleanup", "partial-success", "machine-processors", "concurrent-actors",
+    "concurrent-use", "concurrent-overcommit", "concurrent-cleanup",
+  ]
+  let names = identity + numeric + health
+  while let line = lines.next() {
+    if line == "end\ttarwin-limit-health" {
+      terminated = true
+      break
+    }
+    guard position < names.count, line.hasPrefix(names[position] + "\t") else { return nil }
+    let fields = line.components(separatedBy: "\t")
+    guard fields.count == 2, singles[fields[0]] == nil else { return nil }
+    singles[fields[0]] = fields[1]
+    position += 1
+  }
+  guard terminated, position == names.count else { return nil }
+
+  guard Set(singles.keys) == Set(names),
     singles["collection"] == collection.uuidString,
     singles["key"] == key,
     singles["arch"] == ref.arch,
@@ -156,7 +185,10 @@ func limitHealth(root: String, ref: Reference, key: String, collection: UUID) ->
     rangeNonPowerRejected: values["non-power-rejected"])
 }
 
-func limitVerdict(root: String, ref: Reference, key: String, collection: UUID) -> Verdict {
+func limitVerdict(
+  root: String, ref: Reference, key: String, collection: UUID,
+  qemuMachineProcessors: UInt64? = nil
+) -> Verdict {
   guard let value = evidence(root, ref, key, "tarwin", 1) else { return .missing }
   if value == "fail" { return .missed }
   guard value == "pass" else { return .missing }
@@ -172,6 +204,19 @@ func limitVerdict(root: String, ref: Reference, key: String, collection: UUID) -
     guard let machineProcessors = referenceLogicalCPUs(root: root, ref: ref, collection: collection)
     else { return .missing }
     guard health.machineProcessors == machineProcessors else { return .missed }
+  }
+  if ref.target == .qemuSuite {
+    // In the conformance-owned emulator the machine population is likewise
+    // external to a case capture: it is the QEMU SMP width sealed in the
+    // execution artifact. Cross-binding it here prevents a case from claiming
+    // all-machine concurrency on a different machine shape.
+    if let qemuMachineProcessors {
+      guard health.machineProcessors == qemuMachineProcessors else { return .missed }
+    } else {
+      guard let execution = qemuExecutionEvidence(root: root, ref: ref, collection: collection)
+      else { return .missing }
+      guard health.machineProcessors == execution.machineProcessors else { return .missed }
+    }
   }
   return .passed
 }

@@ -274,6 +274,11 @@ private struct RvPrivateRoot: ~Copyable {
 public struct RvUserTranslation: ~Copyable {
   private var root: RvPrivateRoot
   public let sv57: Bool
+  /// Machine-wide Svrsw60t59b evidence for this address-space builder. It is
+  /// machine state rather than per-process policy: when false, even nominal
+  /// clear software metadata cannot be published because nonzero bits 60:59
+  /// would be malformed on any hart lacking the extension.
+  public let extendedSoftwareBits: Bool
   @_semantics("tarwin.context.any")
   public var physicalRoot: UInt64 { root.physicalRoot }
   @_semantics("tarwin.context.any")
@@ -295,12 +300,16 @@ public struct RvUserTranslation: ~Copyable {
   // lifetime and at `physical`.
   @_semantics("tarwin.context.any")
   @unsafe public init?(
-    backing: UnsafeMutableRawBufferPointer, physical: UInt64, sv57: Bool = false
+    backing: UnsafeMutableRawBufferPointer,
+    physical: UInt64,
+    sv57: Bool = false,
+    extendedSoftwareBits: Bool = false
   ) {
     guard let root = unsafe RvPrivateRoot(backing: backing, physical: physical, sv57: sv57)
     else { return nil }
     self.root = root
     self.sv57 = sv57
+    self.extendedSoftwareBits = extendedSoftwareBits
   }
 
   @_semantics("tarwin.context.any")
@@ -334,6 +343,49 @@ public struct RvUserTranslation: ~Copyable {
       virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack)
   }
 
+  /// Insert one ordinary 4 KiB user leaf carrying Svrsw60t59b metadata.
+  /// Publication is separate from the permission encoder because metadata is
+  /// an ownership payload rather than a permission. Machine-wide evidence is
+  /// required even for a nominal clear value; without it the architecture has
+  /// no metadata ownership contract to preserve.
+  @_semantics("tarwin.context.any")
+  public mutating func insertCachedWithExtendedMetadata(
+    virtual: UInt64,
+    physical: UInt64,
+    write: Bool,
+    execute: Bool,
+    cachePolicy: MemoryCachePolicy,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    guard extendedSoftwareBits, userVirtualValid(virtual) else { return false }
+    let plain = rvUserPageCached(
+      physical, write: write, execute: execute, cachePolicy: cachePolicy)
+    guard plain != 0,
+      let leaf = rvExtendedPTEMetadataWrite(
+        metadata, into: plain, extendedSoftwareBits: true)
+    else { return false }
+    return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// Default physical-memory-attribute form of
+  /// `insertCachedWithExtendedMetadata`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertWithExtendedMetadata(
+    virtual: UInt64,
+    physical: UInt64,
+    write: Bool,
+    execute: Bool,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    insertCachedWithExtendedMetadata(
+      virtual: virtual,
+      physical: physical,
+      write: write,
+      execute: execute,
+      cachePolicy: .writeBack,
+      metadata: metadata)
+  }
+
   /// Insert one dirty-tracked writable 4 KiB user leaf. This is a distinct
   /// publication operation rather than a write/execute flag combination
   /// because the A/D publication state is memory-management ownership
@@ -353,6 +405,39 @@ public struct RvUserTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertDirtyTracked(virtual: UInt64, physical: UInt64) -> Bool {
     insertDirtyTrackedCached(virtual: virtual, physical: physical, cachePolicy: .writeBack)
+  }
+
+  /// Insert one dirty-tracked writable 4 KiB user leaf carrying
+  /// Svrsw60t59b metadata. The low RSW marker remains Tarwin's first-write
+  /// ownership evidence while bits 60:59 carry opaque composition metadata;
+  /// both are preserved by the architectural A/D transitions.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedCachedWithExtendedMetadata(
+    virtual: UInt64,
+    physical: UInt64,
+    cachePolicy: MemoryCachePolicy,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    guard extendedSoftwareBits, userVirtualValid(virtual) else { return false }
+    let plain = rvUserDirtyTrackedPageCached(
+      physical, cachePolicy: cachePolicy, sv57: sv57)
+    guard plain != 0,
+      let leaf = rvExtendedPTEMetadataWrite(
+        metadata, into: plain, extendedSoftwareBits: true)
+    else { return false }
+    return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// Default physical-memory-attribute form of
+  /// `insertDirtyTrackedCachedWithExtendedMetadata`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedWithExtendedMetadata(
+    virtual: UInt64,
+    physical: UInt64,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    insertDirtyTrackedCachedWithExtendedMetadata(
+      virtual: virtual, physical: physical, cachePolicy: .writeBack, metadata: metadata)
   }
 
   /// Insert one dirty-tracked writable large user leaf. The composition must

@@ -480,4 +480,7 @@ private func writeSeries(
     $0.contains("compiler-options\tcompiler-options.txt\ttarwin-compiler-options\tv1\tcollection-arch-serial-bound\tcanonical-budget-population")
       && $0.contains("compiler-options-sha256-payload-options-utf8-hex")
   })
+  #expect(text.contains(
+    "linux-comparator-format\ttarwin-linux-comparator-evidence\tv1\tcollection-arch-serial-linux-build-bound\tcanonical-row-order\tkernel-series-mainline-stable\tkernel-version-decimal-mainline\tkernel-configuration-sha256-payload-configuration-utf8-hex\tcompiler-options-sha256-payload-options-utf8-hex"))
+  #expect(text.contains("linux-comparator-requirement\tlatest-stable-mainline\tsame-hardware\tconfigured-per-workload\treviewable-release-configuration-toolchain"))
 }

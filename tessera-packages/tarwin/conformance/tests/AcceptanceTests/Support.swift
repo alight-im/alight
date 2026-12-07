@@ -2,6 +2,7 @@ import Foundation
 import Testing
 
 import ProcessControl
+import QemuExecutionEvidence
 
 @testable import Acceptance
 
@@ -122,6 +123,8 @@ func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws 
     case "workload-versions": contents = workloadVersions
     case "workload-configuration": contents = workloadConfiguration
     case "compiler-options": contents = compilerOptions
+    case "linux-comparator-build":
+      contents = requiredLinuxComparatorEvidence(ref: ref, collection: collection)
     default: contents = artifact.role + " fixture\n"
     }
     try Data(contents.utf8).write(to: directory.appendingPathComponent(artifact.file))
@@ -196,4 +199,133 @@ func writePerformanceCapture(
     evidenceBuild(ref, system: system), String(trial), String(value), budget.unit,
   ].joined(separator: "\t")
   try Data(row.utf8).write(to: stem.appendingPathExtension("tsv"))
+}
+
+/// Writes the complete ten-trial system population required for one budget.
+/// Tests use this as scale-shaped evidence: the controller and adapter
+/// preflight both inspect every Tarwin and comparator trial rather than a
+/// convenient one-row sample. Values stay strings because positional decimal
+/// representation is itself part of the wire contract.
+func writeFullPerformanceSeries(
+  root: URL, ref: Reference, budget: Budget, collection: UUID,
+  tarwinValue: String, comparatorValue: String = "1"
+) throws {
+  let systems =
+    budget.baseline == "best-fs"
+    ? ["linux-ext4", "linux-btrfs"]
+    : budget.baseline == "absolute" ? [] : [budget.baseline]
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial,
+      value: tarwinValue, collection: collection)
+    for system in systems {
+      try writePerformanceCapture(
+        root: root, ref: ref, budget: budget, system: system, trial: trial,
+        value: comparatorValue, collection: collection)
+    }
+  }
+}
+
+/// Writes a syntactically and digest-valid QEMU execution artifact for an
+/// archive fixture. The fixture is synthetic, but it exercises the same
+/// canonical-plan, definitions, transcript and process-log cross-binding the
+/// scorer applies to adapter output.
+func writeQemuExecutionEvidence(
+  root: URL, ref: Reference, collection: UUID, machineProcessors: UInt64 = 2,
+  processOutput: String = ""
+) throws {
+  let serialDirectory = root.appendingPathComponent(ref.serial)
+  let directory = serialDirectory.appendingPathComponent("qemu")
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  var machineLines = [
+    "tarwin-qemu-machine\tv1",
+    "nested\t" + (ref.nested ? "yes" : "no"),
+    "confidential\t" + (ref.confidential ? "yes" : "no"),
+  ]
+  if let backend = ref.backend { machineLines.append("backend\t" + backend) }
+  machineLines.append("end\ttarwin-qemu-machine")
+  let machineData = Data((machineLines.joined(separator: "\n") + "\n").utf8)
+  let processData = Data(processOutput.utf8)
+  let canonicalPlan = samples(ref).map(\.row).joined()
+  let canonicalDefinitions = requiredDefinitions(ref, run: collection)
+  let planHash = QemuExecutionEvidenceFormat.sha256Hex(Data(canonicalPlan.utf8))
+  let definitionsHash = QemuExecutionEvidenceFormat.sha256Hex(Data(canonicalDefinitions.utf8))
+
+  var transcriptData = Data(
+    (QemuExecutionEvidenceFormat.transcriptHeader + "\n"
+      + "collection\t" + collection.uuidString + "\n"
+      + "arch\t" + ref.arch + "\n"
+      + "build\t" + ref.tarwin + "\n"
+      + "plan-sha256\t" + planHash + "\n"
+      + "definitions-sha256\t" + definitionsHash + "\n"
+      + "machine-processors\t" + String(machineProcessors) + "\n"
+      + "started-processors\t" + String(machineProcessors) + "\n"
+      + "begin\ttarwin-qemu-suite\n").utf8)
+  for sample in samples(ref) {
+    let stem = serialDirectory.appendingPathComponent(sample.stem)
+    try FileManager.default.createDirectory(
+      at: stem.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if !FileManager.default.fileExists(atPath: stem.appendingPathExtension("log").path) {
+      try Data("fixture capture".utf8).write(to: stem.appendingPathExtension("log"))
+    }
+    if !FileManager.default.fileExists(atPath: stem.appendingPathExtension("tsv").path) {
+      let row = [
+        "26.11.1", ref.target.rawValue, ref.arch, ref.serial, sample.key, sample.system,
+        ref.tarwin, String(sample.trial), "pass",
+      ].joined(separator: "\t")
+      try Data(row.utf8).write(to: stem.appendingPathExtension("tsv"))
+    }
+    let capture = try Data(contentsOf: stem.appendingPathExtension("log"))
+    let tsv = try String(contentsOf: stem.appendingPathExtension("tsv"), encoding: .utf8)
+    var lines = tsv.components(separatedBy: "\n")
+    if lines.count == 2 && lines[1].isEmpty { lines.removeLast() }
+    let result = lines.count == 1 ? lines[0].components(separatedBy: "\t").last ?? "fail" : "fail"
+    transcriptData.append(
+      Data(("case-begin\t" + sample.key + "\t" + result + "\t" + String(capture.count) + "\n").utf8))
+    transcriptData.append(capture)
+    transcriptData.append(Data(("\ncase-end\t" + sample.key + "\n").utf8))
+  }
+  transcriptData.append(Data("end\ttarwin-qemu-suite\tcomplete\n".utf8))
+
+  try machineData.write(to: directory.appendingPathComponent("machine.tsv"))
+  try transcriptData.write(to: directory.appendingPathComponent("serial.log"))
+  try processData.write(to: directory.appendingPathComponent("process.log"))
+  let record = QemuExecutionEvidenceRecord(
+    machineProcessors: machineProcessors, startedProcessors: machineProcessors,
+    memoryMiB: 512, accelerator: ref.arch == "x64" ? "kvm" : "tcg",
+    nested: ref.nested, confidential: ref.confidential, backend: ref.backend,
+    imageSHA256: String(repeating: "0", count: 64),
+    machineDescriptionSHA256: QemuExecutionEvidenceFormat.sha256Hex(machineData),
+    planSHA256: planHash,
+    definitionsSHA256: definitionsHash,
+    transcriptSHA256: QemuExecutionEvidenceFormat.sha256Hex(transcriptData),
+    processLogSHA256: QemuExecutionEvidenceFormat.sha256Hex(processData))
+  let artifact = QemuExecutionEvidenceFormat.artifactText(
+    collection: collection, arch: ref.arch, serial: ref.serial, build: ref.tarwin,
+    record: record)
+  try Data(artifact.utf8).write(to: directory.appendingPathComponent("execution.tsv"))
+}
+
+/// Rewrites the fixture transcript of one QEMU-suite archive through a
+/// mutation and rebinds the execution artifact to the mutated digest. The
+/// scorer's receipt recomputation therefore still matches: a nil verdict
+/// after this mutation can only come from the deep length-framed transcript
+/// validation itself, never from a trivially stale digest.
+func mutateQemuTranscript(
+  root: URL, ref: Reference, mutate: (inout Data) -> Void
+) throws {
+  let directory = root.appendingPathComponent(ref.serial).appendingPathComponent("qemu")
+  let serialURL = directory.appendingPathComponent("serial.log")
+  let executionURL = directory.appendingPathComponent("execution.tsv")
+  var transcript = try Data(contentsOf: serialURL)
+  let originalDigest = QemuExecutionEvidenceFormat.sha256Hex(transcript)
+  mutate(&transcript)
+  try transcript.write(to: serialURL)
+  let mutatedDigest = QemuExecutionEvidenceFormat.sha256Hex(transcript)
+  var artifact = try String(contentsOf: executionURL, encoding: .utf8)
+  guard artifact.contains(originalDigest) else {
+    throw NSError(domain: "mutateQemuTranscript", code: 1)
+  }
+  artifact = artifact.replacingOccurrences(of: originalDigest, with: mutatedDigest)
+  try Data(artifact.utf8).write(to: executionURL)
 }

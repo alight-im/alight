@@ -6,7 +6,7 @@ import Testing
 func makePowerCapture(
   root: URL, ref: Reference, collection: UUID, result: String = "pass",
   collectionField: String? = nil, successful: String = "10000", failed: String = "0",
-  terminator: Bool = true
+  terminator: Bool = true, rawSuffix: Bool = true
 ) throws {
   let key = "power.10000-cycles"
   var lines = [
@@ -19,7 +19,7 @@ func makePowerCapture(
     "failed-cycles\t" + failed,
   ]
   if terminator { lines.append("end\ttarwin-power-cycles") }
-  lines.append("raw power transcript follows")
+  lines.append(rawSuffix ? "raw power transcript follows" : "")
   let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(key)
     .appendingPathComponent("tarwin-1")
   try FileManager.default.createDirectory(
@@ -63,6 +63,8 @@ private func powerFixture() throws -> (URL, Reference, UUID) {
   #expect(suiteVerdict(root: root.path, ref: ref, key: "power.10000-cycles", collection: id) == .missing)
   try makePowerCapture(root: root, ref: ref, collection: id, terminator: false)
   #expect(suiteVerdict(root: root.path, ref: ref, key: "power.10000-cycles", collection: id) == .missing)
+  try makePowerCapture(root: root, ref: ref, collection: id, rawSuffix: false)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: "power.10000-cycles", collection: id) == .missing)
   let key = "power.10000-cycles"
   try makePowerCapture(root: root, ref: ref, collection: id)
   let log = root.appendingPathComponent(ref.serial).appendingPathComponent(key)
@@ -72,6 +74,14 @@ private func powerFixture() throws -> (URL, Reference, UUID) {
     of: "end\ttarwin-power-cycles\n", with: "end\ttarwin-power-cycles-suffix\n").utf8)
     .write(to: log)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
+
+  // Raw target output is opaque audit bytes, not UTF-8 evidence syntax.
+  try makePowerCapture(root: root, ref: ref, collection: id)
+  var opaque = try Data(contentsOf: log)
+  opaque.append(contentsOf: [0xff, 0x00, 0x0a])
+  try opaque.write(to: log)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
+
   try makePowerCapture(root: root, ref: ref, collection: id, result: "fail")
   #expect(suiteVerdict(root: root.path, ref: ref, key: "power.10000-cycles", collection: id) == .missed)
 }

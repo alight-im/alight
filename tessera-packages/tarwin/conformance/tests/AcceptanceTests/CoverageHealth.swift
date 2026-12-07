@@ -177,6 +177,15 @@ private func coverageFixture() throws -> (URL, Reference, UUID) {
   // the terminator itself still requires its LF.
   try Data((validText + "guest-controlled trailing output\n").utf8).write(to: log)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
+
+  // Raw target output is opaque audit material, not UTF-8 evidence structure.
+  // Invalid UTF-8 after the terminator cannot make an otherwise complete
+  // capture malformed.
+  var binaryRaw = Data(validText.utf8)
+  binaryRaw.append(contentsOf: [0xff, 0xfe, 0x00, 0x1b])
+  try binaryRaw.write(to: log)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
+
   try Data(validText.replacingOccurrences(
     of: "\nraw target coverage transcript follows", with: "").utf8).write(to: log)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)

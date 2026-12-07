@@ -14,11 +14,6 @@ let loaderBehaviorNames = [
 func loaderBehaviorCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
-  guard let behavior = loaderBehaviorNames[key] else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: "loader-behavior",
-    header: "tarwin-loader-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-loader-health",
-    behaviors: [behavior])
+  guard loaderBehaviorNames[key] != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }

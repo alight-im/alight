@@ -951,6 +951,26 @@ final class MirrorValidationTests: XCTestCase {
     }
   }
 
+  func testMirrorLayoutTreatsDanglingSymbolicLinkAsNonRegularObject() throws {
+    #if !os(Windows) && !os(WASI)
+      let fixture = try prepareMirrorPackage()
+      defer { removeMirrorFixture(fixture) }
+      let mirror = try copyMirrorFixtureTree(fixture)
+      defer { try? FileManager.default.removeItem(at: mirror) }
+      let object = mirror.appendingPathComponent("BOOT-A.TIR")
+      try FileManager.default.removeItem(at: object)
+      try FileManager.default.createSymbolicLink(
+        at: object, withDestinationURL: mirror.appendingPathComponent("absent-target"))
+
+      XCTAssertThrowsError(
+        try validateTrainMirrorLayout(
+          package: fixture.archive, mirror: mirror.path, authority: fixture.authority)
+      ) { error in
+        XCTAssertEqual(error as? TrainMirrorLayoutError, .nonRegularObject("BOOT-A.TIR"))
+      }
+    #endif
+  }
+
   func testMirrorLayoutRejectsMissingDeltaObject() throws {
     let fixture = try prepareMirrorPackage()
     defer { removeMirrorFixture(fixture) }

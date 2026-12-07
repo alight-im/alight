@@ -25,11 +25,6 @@ func storageBehaviorName(_ key: String) -> String? {
 func storageCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
-  guard let behavior = storageBehaviorName(key) else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: "storage-behavior",
-    header: "tarwin-storage-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-storage-health",
-    behaviors: [behavior])
+  guard storageBehaviorName(key) != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }

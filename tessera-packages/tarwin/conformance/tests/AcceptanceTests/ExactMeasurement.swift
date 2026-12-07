@@ -13,26 +13,6 @@ private func exactFixture(key: String) throws -> (URL, Reference, Budget, UUID) 
   return (root, ref, budget, collection)
 }
 
-private func writeExactSeries(
-  root: URL, ref: Reference, budget: Budget, collection: UUID, tarwin: String,
-  comparator: String = "0.20"
-) throws {
-  let systems =
-    budget.baseline == "best-fs"
-    ? ["linux-ext4", "linux-btrfs"]
-    : budget.baseline == "absolute" ? [] : [budget.baseline]
-  for trial in 1...10 {
-    try writePerformanceCapture(
-      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial,
-      value: tarwin, collection: collection)
-    for system in systems {
-      try writePerformanceCapture(
-        root: root, ref: ref, budget: budget, system: system, trial: trial,
-        value: comparator, collection: collection)
-    }
-  }
-}
-
 @Test func positionalMeasurementsCompareWithoutBinaryRounding() throws {
   func value(_ text: String) throws -> ExactDecimalMeasurement {
     try #require(exactPositiveMeasurement(text))
@@ -48,11 +28,28 @@ private func writeExactSeries(
   }
 }
 
+@Test func fileSystemComparatorSelectionUsesTheStrongerExactMeanForTheGateDirection() throws {
+  func series(_ text: String) throws -> [ExactDecimalMeasurement] {
+    Array(repeating: try #require(exactPositiveMeasurement(text)), count: 10)
+  }
+  let smaller = try series("0.1")
+  let larger = try series("0.2")
+  #expect(
+    bestFilesystemBaseline(ext4: smaller, btrfs: larger, lowerIsBetter: false) == larger)
+  #expect(
+    bestFilesystemBaseline(ext4: smaller, btrfs: larger, lowerIsBetter: true) == smaller)
+  #expect(
+    bestFilesystemBaseline(ext4: smaller, btrfs: smaller, lowerIsBetter: true) == smaller)
+  #expect(
+    bestFilesystemBaseline(
+      ext4: Array(smaller.dropLast()), btrfs: larger, lowerIsBetter: false) == nil)
+}
+
 @Test func throughputBoundaryUsesExactRatio() throws {
   let (root, ref, budget, collection) = try exactFixture(key: "metadata.lookup")
   defer { try? FileManager.default.removeItem(at: root) }
-  try writeExactSeries(
-    root: root, ref: ref, budget: budget, collection: collection, tarwin: "0.19")
+  try writeFullPerformanceSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwinValue: "0.19", comparatorValue: "0.20")
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 
   // Every other trial is exactly on the 95% boundary. This trial is beneath
@@ -66,11 +63,38 @@ private func writeExactSeries(
 }
 
 
+@Test func metadataGateIsScoredAgainstTheStrongerFileSystemComparator() throws {
+  let (root, ref, budget, collection) = try exactFixture(key: "metadata.lookup")
+  defer { try? FileManager.default.removeItem(at: root) }
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial,
+      value: "0.19", collection: collection)
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "linux-ext4", trial: trial,
+      value: "0.20", collection: collection)
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "linux-btrfs", trial: trial,
+      value: "0.21", collection: collection)
+  }
+  // 0.19 exceeds 95% of ext4's 0.20 but is beneath 95% of btrfs's stronger
+  // 0.21. Picking either filesystem by habit rather than the better measured
+  // comparator would invert this verdict.
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  for trial in 1...10 {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: trial,
+      value: "0.1995", collection: collection)
+  }
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+}
+
 @Test func nonuniformSeriesCanMeetAnExactGeometricBoundary() throws {
   let (root, ref, budget, collection) = try exactFixture(key: "metadata.lookup")
   defer { try? FileManager.default.removeItem(at: root) }
-  try writeExactSeries(
-    root: root, ref: ref, budget: budget, collection: collection, tarwin: "0.19")
+  try writeFullPerformanceSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwinValue: "0.19", comparatorValue: "0.20")
   for trial in 1...10 {
     try writePerformanceCapture(
       root: root, ref: ref, budget: budget, system: "tarwin", trial: trial,
@@ -89,8 +113,8 @@ private func writeExactSeries(
 @Test func absoluteLatencyBoundaryUsesExactTenthPowerComparison() throws {
   let (root, ref, budget, collection) = try exactFixture(key: "interactive.wake-p99-us")
   defer { try? FileManager.default.removeItem(at: root) }
-  try writeExactSeries(
-    root: root, ref: ref, budget: budget, collection: collection, tarwin: "50")
+  try writeFullPerformanceSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwinValue: "50")
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 
   try writePerformanceCapture(
@@ -108,21 +132,33 @@ private func writeExactSeries(
   let (root, ref, budget, collection) = try exactFixture(key: "fault.anon")
   defer { try? FileManager.default.removeItem(at: root) }
   let huge = String(repeating: "1234567890", count: 59) + "12345678901"
-  try writeExactSeries(
-    root: root, ref: ref, budget: budget, collection: collection, tarwin: huge,
-    comparator: huge)
+  try writeFullPerformanceSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwinValue: huge,
+    comparatorValue: huge)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 
   let tiny =
     "0." + String(repeating: "0", count: 400)
       + String(repeating: "1234567890", count: 29) + "12345678901"
-  try writeExactSeries(
-    root: root, ref: ref, budget: budget, collection: collection, tarwin: tiny,
-    comparator: tiny)
+  try writeFullPerformanceSeries(
+    root: root, ref: ref, budget: budget, collection: collection, tarwinValue: tiny,
+    comparatorValue: tiny)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 
   try writePerformanceCapture(
     root: root, ref: ref, budget: budget, system: "tarwin", trial: 1,
     value: "1e2", collection: collection)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missing)
+}
+
+@Test func theLargestWireMeasurementSurvivesItsResultRowBinding() throws {
+  let (root, ref, budget, collection) = try exactFixture(key: "fault.anon")
+  defer { try? FileManager.default.removeItem(at: root) }
+  let largest = String(repeating: "9", count: 2048)
+  #expect(exactPositiveMeasurement(largest) != nil)
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 1,
+    value: largest, collection: collection)
+  #expect(
+    measurementEvidence(root.path, ref, budget.name, "tarwin", 1, unit: budget.unit) == largest)
 }

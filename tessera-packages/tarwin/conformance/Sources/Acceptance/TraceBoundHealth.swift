@@ -25,12 +25,13 @@ let traceBoundRequirements = [
 
 struct TraceBoundHealth: Equatable {
   let samples: Int
-  let worst: Double
+  let worst: ExactDecimalMeasurement
   let violations: Int
-  let bound: Double
+  let bound: ExactDecimalMeasurement
 
   var healthy: Bool {
-    samples > 0 && violations == 0 && worst <= bound
+    samples > 0 && violations == 0
+      && ExactDecimalMeasurement.compare(worst, bound) != .greater
   }
 }
 
@@ -40,9 +41,12 @@ private func traceBoundInteger(_ text: String, positive: Bool) -> Int? {
   return positive ? (value > 0 ? value : nil) : value
 }
 
-private func traceBoundMeasurement(_ text: String) -> Double? {
-  guard let value = Double(text), value >= 0, value.isFinite else { return nil }
-  return value
+private func traceBoundMeasurement(_ text: String) -> ExactDecimalMeasurement? {
+  exactNonnegativeMeasurement(text)
+}
+
+private func traceBoundPositiveMeasurement(_ text: String) -> ExactDecimalMeasurement? {
+  exactPositiveMeasurement(text)
 }
 
 private func traceBoundRequirement(_ key: String) -> TraceBoundRequirement? {
@@ -56,16 +60,10 @@ func traceBoundHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> TraceBoundHealth? {
   guard let requirement = traceBoundRequirement(key) else { return nil }
-  let url = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
-    .appendingPathComponent(ref.serial).appendingPathComponent(key)
-    .appendingPathComponent("tarwin-1.log")
-  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url)
+  guard let text = strictCapturePrefixText(
+    root: root, ref: ref, key: key, marker: "end\ttarwin-trace-bound-health",
+    maximumBytes: 64 * 1024, requiresRawSuffix: true)
   else { return nil }
-  defer { try? handle.close() }
-  guard let data = try? handle.read(upToCount: 64 * 1024), !data.isEmpty else { return nil }
-  let marker = Data("end\ttarwin-trace-bound-health\n".utf8)
-  guard let end = data.range(of: marker) else { return nil }
-  guard let text = String(data: data.prefix(end.upperBound), encoding: .utf8) else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
   guard lines.next() == "tarwin-trace-bound-health\tv1\t26.11.1" else { return nil }
 
@@ -94,7 +92,7 @@ func traceBoundHealth(
     singles["measurement"] == requirement.measurement,
     singles["unit"] == requirement.unit,
     singles["bound"] == requirement.bound,
-    let bound = traceBoundMeasurement(requirement.bound),
+    let bound = traceBoundPositiveMeasurement(requirement.bound),
     let samples = singles["samples"].flatMap({ traceBoundInteger($0, positive: true) }),
     let worst = singles["worst"].flatMap(traceBoundMeasurement),
     let violations = singles["violations"].flatMap({ traceBoundInteger($0, positive: false) })

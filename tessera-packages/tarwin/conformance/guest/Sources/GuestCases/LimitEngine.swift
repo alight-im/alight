@@ -25,6 +25,7 @@ struct LimitMeasurement {
   var accepted: UInt64 = 0
   var rejected: UInt64 = 0
   var bounded = false
+  var admissionOperationsExact = true
   var refusalLeftStateUnchanged = false
   var released = false
   var emptyAfterRelease = false
@@ -36,15 +37,6 @@ struct LimitMeasurement {
   var heapRestored = false
 }
 
-/// A kernel mechanism as the engine drives it. Amounts are multiples of
-/// `granule`, except the single probe one unit beyond the boundary;
-/// `largestStep` is the most one operation may move, 1 for mechanisms that
-/// admit one thing at a time.
-struct LimitShape {
-  var granule: UInt64 = 1
-  var largestStep: UInt64 = 1 << 62
-}
-
 // More single admissions than any §32 limit; a mechanism that is still
 // admitting here has no limit.
 private let unboundedSteps: UInt64 = 1 << 28
@@ -53,55 +45,20 @@ private func measureAlone(
   _ mechanism: LimitShape, admit: (UInt64) -> Bool, release: (UInt64) -> Bool,
   population: () -> UInt64, _ result: inout LimitMeasurement
 ) {
-  var total: UInt64 = 0
-  var step = mechanism.granule
-  var steps: UInt64 = 0
-  var refused = false
-  // Grow while admitted, then close in on the boundary.
-  while steps < unboundedSteps {
-    steps &+= 1
-    if admit(step) {
-      total &+= step
-      if step < mechanism.largestStep {
-        step &*= 2
-        if step > mechanism.largestStep { step = mechanism.largestStep }
-      } else if mechanism.largestStep == 1 << 62 {
-        break
-      }
-    } else {
-      refused = true
-      break
-    }
-  }
-  guard refused else { return }
-  while step > mechanism.granule {
-    step = step / 2 / mechanism.granule * mechanism.granule
-    if step < mechanism.granule { step = mechanism.granule }
-    if admit(step) { total &+= step }
-  }
-  result.bounded = true
-  result.accepted = total
-  // One unit beyond, and one granule beyond, are both refused and neither
-  // changes what is admitted.
-  let beyondUnit = admit(1)
-  let beyondGranule = admit(mechanism.granule)
-  if !beyondUnit { result.rejected = total &+ 1 }
-  result.refusalLeftStateUnchanged =
-    !beyondUnit && !beyondGranule && population() == total
-
-  var left = total
-  var releasedAll = true
-  while left > 0 {
-    let amount = left < mechanism.largestStep ? left : mechanism.largestStep
-    if !release(amount) {
-      releasedAll = false
-      break
-    }
-    left &-= amount
-  }
-  result.released = releasedAll
-  result.emptyAfterRelease =
-    releasedAll && population() == 0 && !release(mechanism.granule)
+  // The exact search is shared with host conformance tests. Copy its
+  // solitary measurement rather than duplicating boundary arithmetic here:
+  // a geometric-growth approximation would make the guest certify the wrong
+  // count even when the kernel mechanism itself is correct.
+  let solitary = measureSolitaryLimit(
+    mechanism, unboundedSteps: unboundedSteps,
+    admit: admit, release: release, population: population)
+  result.bounded = solitary.bounded
+  result.accepted = solitary.accepted
+  result.rejected = solitary.rejected
+  result.admissionOperationsExact = solitary.admissionOperationsExact
+  result.refusalLeftStateUnchanged = solitary.refusalLeftStateUnchanged
+  result.released = solitary.released
+  result.emptyAfterRelease = solitary.emptyAfterRelease
 }
 
 private func measureTogether(
@@ -112,15 +69,19 @@ private func measureTogether(
   guard actors >= 2, result.bounded else { return }
   let lock = RawSpinLock()
   let ready = KernelAtomicUInt32(0)
-  let releasing = KernelAtomicUInt32(0)
+  let admissionsFinished = KernelAtomicUInt32(0)
+  let probesFinished = KernelAtomicUInt32(0)
   let refusedBeyond = KernelAtomicUInt32(0)
   let releaseFailures = KernelAtomicUInt32(0)
   let claims = UnsafeMutablePointer<UInt64>.allocate(capacity: actors)
   claims.initialize(repeating: 0, count: actors)
   defer { claims.deallocate() }
+  guard let largestStep = limitAlignedLargestStep(
+    granule: mechanism.granule, largestStep: mechanism.largestStep)
+  else { return }
   var share = result.accepted / UInt64(actors) / 16 / mechanism.granule * mechanism.granule
   if share < mechanism.granule { share = mechanism.granule }
-  if share > mechanism.largestStep { share = mechanism.largestStep }
+  if share > largestStep { share = largestStep }
   let firstStep = share
 
   guestConcurrently(actors: actors) { index in
@@ -142,18 +103,43 @@ private func measureTogether(
         if step < mechanism.granule { step = mechanism.granule }
       }
     }
+    claims[index] = mine
+
+    // Hold what was admitted until every actor has stopped admitting. Only
+    // then probe one beyond the shared boundary: probing earlier would race
+    // another actor's still-unfinished admissions and could make a correct
+    // mechanism look overcommitted. The probe count is separate from `mine`
+    // so a bad mechanism's extra admission neither inflates the measured
+    // boundary nor escapes cleanup.
+    _ = admissionsFinished.wrappingAddRelease(1)
+    while admissionsFinished.loadAcquire() < UInt32(actors) { guestRelax() }
     lock.lock(pause: guestRelax)
     let beyond = admit(1)
     lock.unlock()
     if !beyond { _ = refusedBeyond.wrappingAddRelease(1) }
-    claims[index] = mine
 
-    // Hold what was admitted until every actor has stopped admitting, then
-    // release it together.
-    _ = releasing.wrappingAddRelease(1)
-    while releasing.loadAcquire() < UInt32(actors) { guestRelax() }
-    while mine > 0 {
-      let amount = mine < mechanism.largestStep ? mine : mechanism.largestStep
+    // A refusal observed by one actor does not prove every actor observed
+    // refusal. Keep the successful one-unit admissions owned per actor, wait
+    // for every probe to finish, then release normal and beyond-boundary
+    // admissions together.
+    _ = probesFinished.wrappingAddRelease(1)
+    while probesFinished.loadAcquire() < UInt32(actors) { guestRelax() }
+    var left = mine
+    if beyond {
+      let (next, overflow) = left.addingReportingOverflow(1)
+      if overflow {
+        _ = releaseFailures.wrappingAddRelease(1)
+      } else {
+        left = next
+      }
+    }
+    while left > 0 {
+      guard let amount = limitReleaseAmount(
+        left: left, granule: mechanism.granule, largestStep: largestStep)
+      else {
+        _ = releaseFailures.wrappingAddRelease(1)
+        break
+      }
       lock.lock(pause: guestRelax)
       let released = release(amount)
       lock.unlock()
@@ -161,7 +147,7 @@ private func measureTogether(
         _ = releaseFailures.wrappingAddRelease(1)
         break
       }
-      mine &-= amount
+      left &-= amount
     }
   }
 
@@ -258,9 +244,7 @@ private func observation(_ capture: inout Capture, _ name: StaticString, _ holds
   capture.byte(10)
 }
 
-private func prefix(
-  _ context: inout CaseContext, rule: StaticString, unit: StaticString, override: Bool
-) {
+private func prefix(_ context: inout CaseContext, rule: StaticString, unit: StaticString) {
   context.capture.text("tarwin-limit-health\tv3\t26.11.1\n")
   context.capture.row("collection", context.collection)
   context.capture.row("key", context.key)
@@ -268,7 +252,6 @@ private func prefix(
   context.capture.row("build", context.build)
   context.capture.row("rule", rule)
   context.capture.row("unit", unit)
-  context.capture.row("override", override ? "exercised" : "not-applicable")
 }
 
 /// Writes a `maximum`-rule capture: the strict health prefix the controller
@@ -281,18 +264,21 @@ func reportMaximum(
   let cleanup = result.released && result.emptyAfterRelease && result.heapRestored
   let concurrentUse = result.actors == context.machineProcessors && result.actorsRanTogether
   let noOvercommit = result.concurrentTotalExact && result.concurrentRefusedBeyond
-  prefix(&context, rule: "maximum", unit: unit, override: override)
+  prefix(&context, rule: "maximum", unit: unit)
+  context.capture.row("boundary-accepted", result.accepted)
+  context.capture.row("beyond-rejected", result.rejected)
+  context.capture.row("override", override ? "exercised" : "not-applicable")
   context.capture.row("cleanup", verdict(cleanup, "complete", "incomplete"))
   context.capture.row(
-    "partial-success", verdict(result.refusalLeftStateUnchanged, "none", "present"))
+    "partial-success",
+    verdict(
+      result.admissionOperationsExact && result.refusalLeftStateUnchanged, "none", "present"))
   context.capture.row("machine-processors", UInt64(context.machineProcessors))
   context.capture.row("concurrent-actors", UInt64(result.actors))
   context.capture.row("concurrent-use", verdict(concurrentUse, "exercised", "not-exercised"))
   context.capture.row("concurrent-overcommit", verdict(noOvercommit, "none", "present"))
   context.capture.row(
     "concurrent-cleanup", verdict(result.concurrentReleased, "complete", "incomplete"))
-  context.capture.row("boundary-accepted", result.accepted)
-  context.capture.row("beyond-rejected", result.rejected)
   context.capture.text("end\ttarwin-limit-health\n")
 
   observation(&context.capture, "the mechanism refused before admitting without bound", result.bounded)
@@ -317,7 +303,8 @@ func reportMaximum(
     observation(&context.capture, name, holds)
     if !holds { extrasHold = false }
   }
-  if !(result.bounded && cleanup && result.refusalLeftStateUnchanged && concurrentUse
+  if !(result.bounded && cleanup && result.admissionOperationsExact
+    && result.refusalLeftStateUnchanged && concurrentUse
     && noOvercommit && result.concurrentReleased && extrasHold)
   {
     context.markFailed()
@@ -415,7 +402,13 @@ func measureRange(actors: Int, accepts: (UInt32) -> Bool) -> RangeMeasurement {
 func reportRange(_ context: inout CaseContext, unit: StaticString, _ result: RangeMeasurement) {
   let exact = result.contiguous && result.onlyPowersAccepted
   let concurrentUse = result.actors == context.machineProcessors && result.actorsRanTogether
-  prefix(&context, rule: "inclusive-power-of-two-range", unit: unit, override: false)
+  prefix(&context, rule: "inclusive-power-of-two-range", unit: unit)
+  context.capture.row("lower-boundary-accepted", result.lower)
+  context.capture.row("upper-boundary-accepted", result.upper)
+  context.capture.row("below-range-rejected", result.below)
+  context.capture.row("above-range-rejected", result.above)
+  context.capture.row("non-power-rejected", result.nonPower)
+  context.capture.row("override", "not-applicable")
   context.capture.row("cleanup", verdict(result.heapRestored, "complete", "incomplete"))
   context.capture.row("partial-success", verdict(exact, "none", "present"))
   context.capture.row("machine-processors", UInt64(context.machineProcessors))
@@ -424,11 +417,6 @@ func reportRange(_ context: inout CaseContext, unit: StaticString, _ result: Ran
   context.capture.row("concurrent-overcommit", verdict(result.actorsAgreed, "none", "present"))
   context.capture.row(
     "concurrent-cleanup", verdict(result.heapRestored, "complete", "incomplete"))
-  context.capture.row("lower-boundary-accepted", result.lower)
-  context.capture.row("upper-boundary-accepted", result.upper)
-  context.capture.row("below-range-rejected", result.below)
-  context.capture.row("above-range-rejected", result.above)
-  context.capture.row("non-power-rejected", result.nonPower)
   context.capture.text("end\ttarwin-limit-health\n")
 
   observation(&context.capture, "the accepted powers of two are contiguous", result.contiguous)

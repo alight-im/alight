@@ -268,10 +268,6 @@ final class TrainPackageArchiveTests: XCTestCase {
   }
 
   func testExtractionNeverMergesHostNamespaceCollisions() throws {
-    let archive = try writeArchive(objects: [("A", [1]), ("a", [2])])
-    defer { try? FileManager.default.removeItem(atPath: archive) }
-    try verifyTrainPackage(path: archive)
-
     let probeRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: probeRoot, withIntermediateDirectories: true)
@@ -280,18 +276,30 @@ final class TrainPackageArchiveTests: XCTestCase {
     let hostCollapsesCase = FileManager.default.fileExists(
       atPath: probeRoot.appendingPathComponent("case-probe").path)
 
-    let extraction = FileManager.default.temporaryDirectory
-      .appendingPathComponent(UUID().uuidString).path
-    defer { try? FileManager.default.removeItem(atPath: extraction) }
-    if hostCollapsesCase {
-      XCTAssertThrowsError(try extractTrainPackage(path: archive, directory: extraction)) {
-        XCTAssertEqual($0 as? TrainPackageArchiveError, .unrepresentableObjectPath("a"))
+    let collisionCases: [(objects: [(path: String, bytes: [UInt8])], collidingPath: String)] = [
+      ([(path: "A", bytes: [1]), (path: "a", bytes: [2])], "a"),
+      ([(path: "A", bytes: [1]), (path: "a/B", bytes: [2])], "a"),
+    ]
+    for (objects, collidingPath) in collisionCases {
+      let archive = try writeArchive(objects: objects)
+      defer { try? FileManager.default.removeItem(atPath: archive) }
+      try verifyTrainPackage(path: archive)
+      let extraction = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString).path
+      defer { try? FileManager.default.removeItem(atPath: extraction) }
+      if hostCollapsesCase {
+        XCTAssertThrowsError(try extractTrainPackage(path: archive, directory: extraction)) {
+          XCTAssertEqual(
+            $0 as? TrainPackageArchiveError, .unrepresentableObjectPath(collidingPath))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: extraction))
+      } else {
+        try extractTrainPackage(path: archive, directory: extraction)
+        for object in objects {
+          XCTAssertEqual(
+            FileManager.default.contents(atPath: extraction + "/" + object.path), Data(object.bytes))
+        }
       }
-      XCTAssertFalse(FileManager.default.fileExists(atPath: extraction))
-    } else {
-      try extractTrainPackage(path: archive, directory: extraction)
-      XCTAssertEqual(FileManager.default.contents(atPath: extraction + "/A"), Data([1]))
-      XCTAssertEqual(FileManager.default.contents(atPath: extraction + "/a"), Data([2]))
     }
   }
 

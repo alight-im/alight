@@ -1,5 +1,6 @@
 import Foundation
 import ProcessControl
+import QemuExecutionEvidence
 
 struct QemuSuiteAdapterInvocation: Equatable {
   let arch: String
@@ -408,17 +409,20 @@ func runQemuSuiteAdapter(
     return 2
   }
 
-  let serialURL = root.appendingPathComponent(invocation.serial + ".qemu-serial.log")
-  let processLogURL = root.appendingPathComponent(invocation.serial + ".qemu-process.log")
-  guard !FileManager.default.fileExists(atPath: serialURL.path),
-    !FileManager.default.fileExists(atPath: processLogURL.path),
+  let serialDirectory = root.appendingPathComponent(invocation.serial)
+  let qemuDirectory = serialDirectory.appendingPathComponent("qemu")
+  let serialURL = qemuDirectory.appendingPathComponent("serial.log")
+  let processLogURL = qemuDirectory.appendingPathComponent("process.log")
+  let machineCopyURL = qemuDirectory.appendingPathComponent("machine.tsv")
+  let executionURL = qemuDirectory.appendingPathComponent("execution.tsv")
+  guard !FileManager.default.fileExists(atPath: serialDirectory.path),
+    (try? FileManager.default.createDirectory(at: qemuDirectory, withIntermediateDirectories: true)) != nil,
     FileManager.default.createFile(atPath: processLogURL.path, contents: nil),
     let processLog = try? FileHandle(forWritingTo: processLogURL)
   else {
     print("qemu-suite-adapter: cannot create QEMU logs")
     return 2
   }
-  defer { try? processLog.close() }
 
   // x64 VMX/SVM are architectural CPU evidence, not behavior QEMU may
   // silently omit under TCG. Those suites use KVM so a backend mismatch or
@@ -452,6 +456,7 @@ func runQemuSuiteAdapter(
     terminationGrace: 5,
     stopWhen: { probe.complete() })
 
+  try? processLog.close()
   guard let imageHashAfter = sha256Hex(contentsOf: artifact), imageHashAfter == imageHashBefore else {
     print("qemu-suite-adapter: conformance image changed during execution")
     return 1
@@ -489,9 +494,28 @@ func runQemuSuiteAdapter(
         : "qemu-suite-adapter: QEMU did not finish cleanly")
     return 1
   }
-  guard writeQemuSuiteEvidence(
-    root: root, serial: invocation.serial, frames: transcript.cases,
-    arch: invocation.arch, build: invocation.build)
+  guard let transcriptHash = QemuExecutionEvidenceFormat.sha256Hex(contentsOf: serialURL),
+    let processLogHash = QemuExecutionEvidenceFormat.sha256Hex(contentsOf: processLogURL),
+    (try? machineData.write(to: machineCopyURL, options: .withoutOverwriting)) != nil
+  else {
+    print("qemu-suite-adapter: cannot seal QEMU execution artifacts")
+    return 1
+  }
+  let executionRecord = QemuExecutionEvidenceRecord(
+    machineProcessors: UInt64(smp), startedProcessors: UInt64(transcript.startedProcessors),
+    memoryMiB: UInt64(memory), accelerator: accelerator,
+    nested: machineDescription.nested, confidential: machineDescription.confidential,
+    backend: machineDescription.backend, imageSHA256: imageHashBefore,
+    machineDescriptionSHA256: sha256Hex(machineData), planSHA256: planHash,
+    definitionsSHA256: definitionsHash, transcriptSHA256: transcriptHash,
+    processLogSHA256: processLogHash)
+  let executionText = QemuExecutionEvidenceFormat.artifactText(
+    collection: collection, arch: invocation.arch, serial: invocation.serial,
+    build: invocation.build, record: executionRecord)
+  guard (try? executionText.write(to: executionURL, atomically: false, encoding: .utf8)) != nil,
+    writeQemuSuiteEvidence(
+      root: root, serial: invocation.serial, frames: transcript.cases,
+      arch: invocation.arch, build: invocation.build)
   else {
     print("qemu-suite-adapter: cannot write evidence rows")
     return 1

@@ -14,6 +14,20 @@ import Foundation
   import WASILibc
 #endif
 
+#if canImport(Darwin)
+@_silgen_name("renameatx_np")
+private func darwinRenameNoReplace(
+  _ fromFD: Int32, _ from: UnsafePointer<CChar>, _ toFD: Int32, _ to: UnsafePointer<CChar>,
+  _ flags: UInt32
+) -> Int32
+#elseif canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+@_silgen_name("renameat2")
+private func linuxRenameNoReplace(
+  _ fromFD: Int32, _ from: UnsafePointer<CChar>, _ toFD: Int32, _ to: UnsafePointer<CChar>,
+  _ flags: UInt32
+) -> Int32
+#endif
+
 // Release artifacts are operator-visible outputs: a partially written archive,
 // metadata record or extracted tree must never appear under its final name.
 // Outputs are therefore written below a random sibling and renamed only after
@@ -156,6 +170,61 @@ func synchronizeAtomicTree(
   return true
 }
 
+private func withAtomicOutputFileSystemPaths<R>(
+  _ staging: URL, _ final: URL,
+  _ body: (UnsafePointer<CChar>, UnsafePointer<CChar>) -> R
+) -> R? {
+  staging.withUnsafeFileSystemRepresentation { stagingPath in
+    guard let stagingPath else { return nil }
+    return final.withUnsafeFileSystemRepresentation { finalPath in
+      guard let finalPath else { return nil }
+      return body(stagingPath, finalPath)
+    }
+  }
+}
+
+#if os(Windows)
+private func windowsWidePath(_ url: URL) -> String? {
+  url.withUnsafeFileSystemRepresentation { path in
+    guard let path else { return nil }
+    return String(cString: path)
+  }
+}
+#endif
+
+/// Rename without replacement using the host's atomic namespace operation.
+/// The initial existence check only rejects the common conflict early; this
+/// syscall is the actual race-free boundary. Platforms without an atomic
+/// no-replace operation fall back to Foundation's documented non-replacing
+/// move rather than weakening the result type seen by callers.
+private func renameAtomicOutputNoReplace(staging: URL, final: URL) -> Bool {
+  #if os(Windows)
+    guard let stagingPath = windowsWidePath(staging), let finalPath = windowsWidePath(final)
+    else { return false }
+    return stagingPath.withCString(encodedAs: UTF16.self) { stagingWide in
+      finalPath.withCString(encodedAs: UTF16.self) { finalWide in
+        MoveFileExW(stagingWide, finalWide, 0)
+      }
+    }
+  #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
+    let renamed: Int32? = withAtomicOutputFileSystemPaths(staging, final) { stagingPath, finalPath in
+      #if canImport(Darwin)
+        // RENAME_EXCL.
+        return darwinRenameNoReplace(AT_FDCWD, stagingPath, AT_FDCWD, finalPath, 4)
+      #else
+        // RENAME_NOREPLACE.
+        return linuxRenameNoReplace(AT_FDCWD, stagingPath, AT_FDCWD, finalPath, 1)
+      #endif
+    }
+    guard let renamed else { return false }
+    return renamed == 0
+  #else
+    do { try FileManager.default.moveItem(at: staging, to: final) }
+    catch { return false }
+    return true
+  #endif
+}
+
 /// Move a complete output into place and synchronize the directory chain that
 /// names it. The caller has synchronized the output's own bytes already. If
 /// the post-rename barrier fails, the operation fails even when the complete
@@ -165,8 +234,7 @@ func synchronizeAtomicTree(
 /// have replaced.
 func moveAtomicOutputIntoPlace(staging: URL, final: URL) -> Bool {
   guard !atomicOutputExists(at: final) else { return false }
-  do { try FileManager.default.moveItem(at: staging, to: final) }
-  catch { return false }
+  guard renameAtomicOutputNoReplace(staging: staging, final: final) else { return false }
   return synchronizeAtomicDirectoryChain(at: final.deletingLastPathComponent())
 }
 

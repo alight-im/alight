@@ -67,6 +67,8 @@ for symbol in \
   tarwin_rv64_write_scounteren \
   tarwin_rv64_read_senvcfg \
   tarwin_rv64_write_senvcfg \
+  tarwin_rv64_read_srmcfg \
+  tarwin_rv64_write_srmcfg \
   tarwin_rv64_fence_i \
   tarwin_rv64_mask_interrupts \
   tarwin_rv64_restore_interrupts \

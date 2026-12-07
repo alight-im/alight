@@ -1308,6 +1308,17 @@ count and the directory pass by path depth, so durability adds release-time
 work proportional to the objects being published rather than to mirror or
 release history.
 
+Existing outputs are never replaced. The early existence check rejects the
+common conflict, including a dangling symbolic link, and the publication rename
+itself uses the host's atomic no-replace namespace operation on macOS, Linux
+and Windows rather than trusting that check after concurrent output can race
+it. An output conflict is part of the contract rather than a convenience
+overwrite, because release automation must not lose the only copy of a
+previously authenticated artifact or mistake a stale artifact for the one just
+produced. Private staging directories are removed on failure; an
+operator-visible output appears only after authentication and production
+complete.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the

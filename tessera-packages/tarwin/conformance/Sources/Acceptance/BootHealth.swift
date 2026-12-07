@@ -13,10 +13,6 @@ let bootABFallbackBehaviors = [
 ]
 
 func bootABFallbackCoverageHealth(root: String, ref: Reference, collection: UUID) -> CoverageHealth? {
-  behaviorCoverageHealth(
-    root: root, ref: ref, key: "boot.ab-fallback", collection: collection,
-    rowKind: "boot-ab-fallback",
-    header: "tarwin-boot-ab-fallback-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-boot-ab-fallback-health",
-    behaviors: bootABFallbackBehaviors)
+  catalogBehaviorCoverageHealth(
+    root: root, ref: ref, key: "boot.ab-fallback", collection: collection)
 }

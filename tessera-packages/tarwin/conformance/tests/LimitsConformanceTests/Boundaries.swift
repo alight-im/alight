@@ -1,3 +1,4 @@
+import LimitSearch
 import TarwinArchHostedMachine
 import TarwinHV
 import TarwinIPC
@@ -102,6 +103,47 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   let postedBeyond = beyond.postUser()
   #expect(!reservedBeyond)
   #expect(!postedBeyond)
+}
+
+
+// The guest evidence engine and the kernel mechanism must agree at the real
+// §32 population, not only on a small synthetic model. Drive the actual port
+// credit account with a deliberately narrow operation width: geometric growth
+// cannot land on the boundary, so only the exact closing search can reach
+// 65,536 and prove one beyond. Each amount is atomic at the mechanism
+// boundary; release consumes pending completions through the same complete/
+// dequeue accounting path a port uses.
+@Test func exactLimitSearchAgreesWithPortCreditAccountingAtScale() {
+  var credits = PortCredits(capacity: 65_536, pending: 0, available: 0)
+  let measurement = measureSolitaryLimit(
+    LimitShape(granule: 1, largestStep: 17), unboundedSteps: 1 << 20,
+    admit: { amount in
+      guard amount <= UInt64(credits.free()) else { return false }
+      var remaining = amount
+      while remaining > 0 {
+        guard credits.reserve() else { return false }
+        remaining &-= 1
+      }
+      return true
+    },
+    release: { amount in
+      guard amount <= UInt64(credits.pending) else { return false }
+      var remaining = amount
+      while remaining > 0 {
+        guard credits.complete(), credits.take() else { return false }
+        remaining &-= 1
+      }
+      return true
+    },
+    population: { UInt64(credits.pending) + UInt64(credits.available) })
+  #expect(measurement.bounded)
+  #expect(measurement.accepted == 65_536)
+  #expect(measurement.rejected == 65_537)
+  #expect(measurement.refusalLeftStateUnchanged)
+  #expect(measurement.released)
+  #expect(measurement.emptyAfterRelease)
+  #expect(credits.pending == 0)
+  #expect(credits.available == 0)
 }
 
 @Test func ringEntryRangeAndPowerOfTwoRuleAreSpecExact() {

@@ -12,7 +12,7 @@ func makeLimitCapture(
   machineProcessors: String = "2", concurrentActors: String = "2",
   concurrentUse: String = "exercised",
   concurrentOvercommit: String = "none", concurrentCleanup: String = "complete",
-  terminator: Bool = true
+  terminator: Bool = true, rawOutput: Bool = true
 ) throws {
   let requirement = try #require(limitRequirements.first { $0.key == key })
   let needsOverride =
@@ -51,7 +51,7 @@ func makeLimitCapture(
     "concurrent-cleanup\t" + concurrentCleanup,
   ]
   if terminator { lines.append("end\ttarwin-limit-health") }
-  lines.append("raw target counter output follows")
+  if rawOutput { lines.append("raw target counter output follows") }
 
   let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(key)
     .appendingPathComponent("tarwin-1")
@@ -62,13 +62,21 @@ func makeLimitCapture(
     "26.11.1", ref.target.rawValue, ref.arch, ref.serial, key, "tarwin", ref.tarwin, "1", result,
   ].joined(separator: "\t")
   try Data(row.utf8).write(to: stem.appendingPathExtension("tsv"))
+  if ref.target == .qemuSuite,
+    FileManager.default.fileExists(
+      atPath: root.appendingPathComponent(ref.serial).appendingPathComponent("qemu/execution.tsv").path)
+  {
+    try writeQemuExecutionEvidence(root: root, ref: ref, collection: collection)
+  }
 }
 
 private func limitFixture() throws -> (URL, Reference, UUID) {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
   let ref = try #require(qemuSuiteReference("qemu-suite\tx64\tvirt\ttrain\tyes\tno\tvmx"))
-  return (root, ref, UUID())
+  let id = UUID()
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id)
+  return (root, ref, id)
 }
 
 @Test func maximumLimitPassRequiresExactBoundaryCleanupAndOverrideEvidence() throws {
@@ -178,6 +186,8 @@ private func limitFixture() throws -> (URL, Reference, UUID) {
   let key = "limits.port-packets"
   try makeLimitCapture(root: root, ref: ref, key: key, collection: id, terminator: false)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id, rawOutput: false)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
   try makeLimitCapture(
     root: root, ref: ref, key: key, collection: id, collectionField: UUID().uuidString)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
@@ -190,5 +200,31 @@ private func limitFixture() throws -> (URL, Reference, UUID) {
     .write(to: log)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
   try makeLimitCapture(root: root, ref: ref, key: key, collection: id, result: "fail")
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
+}
+
+@Test func reorderedLimitHealthFieldsAreMalformedEvidence() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let key = "limits.channel-handles"
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id)
+  let log = root.appendingPathComponent(ref.serial).appendingPathComponent(key)
+    .appendingPathComponent("tarwin-1.log")
+  var lines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+  // The sealed field list is positional: moving a numeric observation after
+  // the override row is not an equivalent encoding even though every field is
+  // still present exactly once.
+  lines.swapAt(7, 9)
+  try Data(lines.joined(separator: "\n").utf8).write(to: log)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missing)
+}
+
+@Test func qemuLimitPopulationIsCrossBoundToTheSealedMachineWidth() throws {
+  let (root, ref, id) = try limitFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let key = "limits.channel-handles"
+  try makeLimitCapture(root: root, ref: ref, key: key, collection: id)
+  #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .passed)
+  try writeQemuExecutionEvidence(root: root, ref: ref, collection: id, machineProcessors: 3)
   #expect(suiteVerdict(root: root.path, ref: ref, key: key, collection: id) == .missed)
 }

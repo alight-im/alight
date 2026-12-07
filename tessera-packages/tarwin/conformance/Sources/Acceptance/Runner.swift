@@ -86,7 +86,7 @@ private func score(
     return 1
   }
   func admissible(_ ref: Reference) -> Bool {
-    (!physical || ref.storage != nil) && (!physical || ref.arch != "x64" || ref.backend != nil)
+    !physical || admissiblePhysicalReference(ref)
   }
   var failed = Set<String>()
   if let adapter {
@@ -116,22 +116,34 @@ private func score(
       unknown(ref.arch, ref)
       continue
     }
+    let qemuExecution = target == .qemuSuite
+      ? qemuExecutionEvidence(root: root, ref: ref, collection: id) : nil
+    if target == .qemuSuite && qemuExecution == nil {
+      report("qemu execution evidence binding: " + ref.serial, .missing)
+      unknown(ref.arch, ref)
+      continue
+    }
     if failed.contains(ref.serial) || !completedCollection(root, ref, id) {
       report("lab collection: " + ref.serial, .missing)
       unknown(ref.arch, ref)
       continue
     }
     for key in requiredCases(ref) {
-      report(key, suiteVerdict(root: root, ref: ref, key: key, collection: id))
+      report(
+        key,
+        suiteVerdict(
+          root: root, ref: ref, key: key, collection: id,
+          qemuMachineProcessors: qemuExecution?.machineProcessors))
     }
     if !physical { continue }
     // W10 needs at least one actual x64 desktop and an Arm laptop or
     // development board. Do not infer those from serial strings or battery flags.
-    let role = evidence(root, ref, roleKey, "tarwin", 1) ?? ""
-    if ["desktop", "laptop", "development-board", "server", "phone", "tablet", "console", "other"]
-      .contains(role)
-    {
+    let role = formFactorEvidence(root: root, ref: ref, collection: id) ?? ""
+    if platformFormFactorRoles.contains(role) {
       report(roleKey + ": " + role, .passed)
+      if platformRoleRequiresBattery(role) {
+        report("battery device inventory: " + ref.serial, ref.battery ? .passed : .missing)
+      }
       if (ref.arch == "x64" && role == "desktop")
         || (ref.arch == "aarch64" && ["laptop", "development-board"].contains(role))
       {
@@ -140,9 +152,7 @@ private func score(
     } else {
       report(roleKey, .missing)
     }
-    if ["desktop", "laptop", "development-board", "server", "phone", "tablet", "console", "other"]
-      .contains(role)
-    {
+    if platformFormFactorRoles.contains(role) {
       if let platform = platformCapabilityEvidence(root: root, ref: ref, collection: id),
         platform.memorySufficient(role: role)
       {

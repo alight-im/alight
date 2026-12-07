@@ -18,16 +18,10 @@ private func powerDecimalInteger(_ text: String) -> Int? {
 // whatever raw suspend/resume transcript follows the terminator.
 func powerCycleHealth(root: String, ref: Reference, collection: UUID) -> PowerCycleHealth? {
   let key = "power.10000-cycles"
-  let url = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
-    .appendingPathComponent(ref.serial).appendingPathComponent(key)
-    .appendingPathComponent("tarwin-1.log")
-  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url)
+  guard let text = strictCapturePrefixText(
+    root: root, ref: ref, key: key, marker: "end\ttarwin-power-cycles",
+    maximumBytes: 64 * 1024, requiresRawSuffix: true)
   else { return nil }
-  defer { try? handle.close() }
-  guard let data = try? handle.read(upToCount: 64 * 1024), !data.isEmpty else { return nil }
-  let marker = Data("end\ttarwin-power-cycles\n".utf8)
-  guard let end = data.range(of: marker) else { return nil }
-  guard let text = String(data: data.prefix(end.upperBound), encoding: .utf8) else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
   guard lines.next() == "tarwin-power-cycles\tv1\t26.11.1" else { return nil }
 

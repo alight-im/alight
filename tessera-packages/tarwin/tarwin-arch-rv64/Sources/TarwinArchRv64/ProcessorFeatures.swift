@@ -105,6 +105,12 @@ public enum RvExtensionBit {
   public static let shgatpa: UInt64 = 74
   public static let svinval: UInt64 = 75
   public static let svadu: UInt64 = 76
+
+  // Later profile extensions whose architectural state or PTE encoding the
+  // package implements explicitly. They remain optional: discovery never
+  // infers them from the RVA23 profile closure.
+  public static let ssqosid: UInt64 = 77
+  public static let svrsw60t59b: UInt64 = 78
 }
 
 /// Optional rv64 CPU features exactly as Tarwin uses them. The raw bits are a
@@ -122,6 +128,12 @@ public struct RvOptionalProcessorFeatures: OptionSet, Sendable {
   /// Svadu hardware accessed/dirty PTE updates. Use still requires the
   /// firmware ADUE evidence decoded by `rvAccessDirtyUpdateMode`.
   public static let hardwareAccessDirtyUpdate = Self(rawValue: 1 << 5)
+  /// Ssqosid resource-control and monitoring identifiers in `srmcfg`.
+  /// Use additionally requires proof that firmware delegates supervisor
+  /// access to the CSR; the feature bit alone is not that proof.
+  public static let qualityOfServiceIdentifiers = Self(rawValue: 1 << 6)
+  /// Svrsw60t59b PTE bits 60:59 reserved for supervisor software.
+  public static let extendedSoftwarePageTableBits = Self(rawValue: 1 << 7)
 }
 
 /// What the platform description says about one hart's place in the
@@ -189,6 +201,13 @@ public struct RvProcessorFeatures {
   /// Svadu is implemented on this hart. The feature says the ADUE control
   /// is writable; it does not itself say firmware enabled hardware updates.
   public let svadu: Bool
+  /// Ssqosid is implemented on this hart. The feature says the architectural
+  /// `srmcfg` interface exists; it does not prove firmware permits S-mode to
+  /// reach it through `mstateen0.SRMCFG`.
+  public let qualityOfServiceIdentifiers: Bool
+  /// PTE bits 60:59 are reserved for supervisor software rather than being
+  /// nonzero-reserved encodings that must fault.
+  public let extendedSoftwarePageTableBits: Bool
 
   /// Architectural bytes in one vector register on this hart. It is discovery
   /// evidence, not an optional feature width: rv64.base contains RVV, so the
@@ -292,6 +311,8 @@ public struct RvProcessorFeatures {
       && has(RvExtensionBit.zfh) && has(RvExtensionBit.zvfh)
     svvptc = has(RvExtensionBit.svvptc)
     svadu = has(RvExtensionBit.svadu)
+    qualityOfServiceIdentifiers = has(RvExtensionBit.ssqosid)
+    extendedSoftwarePageTableBits = has(RvExtensionBit.svrsw60t59b)
     var optional = RvOptionalProcessorFeatures()
     if sv57 { optional.insert(.sv57) }
     if smmtt { optional.insert(.smmtt) }
@@ -299,6 +320,8 @@ public struct RvProcessorFeatures {
     if vectorCrypto { optional.insert(.vectorCrypto) }
     if svvptc { optional.insert(.svvptc) }
     if svadu { optional.insert(.hardwareAccessDirtyUpdate) }
+    if qualityOfServiceIdentifiers { optional.insert(.qualityOfServiceIdentifiers) }
+    if extendedSoftwarePageTableBits { optional.insert(.extendedSoftwarePageTableBits) }
     optionalFeatures = optional
     vectorLengthBytes = unsafe v[6]
 

@@ -62,6 +62,7 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   #expect(RvExtensionBit.supm == 50)
   #expect(RvExtensionBit.ssaia == 52 && RvExtensionBit.svinval == 75)
   #expect(RvExtensionBit.shgatpa == 74)
+  #expect(RvExtensionBit.ssqosid == 77 && RvExtensionBit.svrsw60t59b == 78)
 }
 
 @Test func mandatoryCompleteRequiresEveryFact() {
@@ -145,6 +146,8 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   snapshot[1 + Int(RvExtensionBit.svvptc / 64)] |= UInt64(1) << (RvExtensionBit.svvptc % 64)
   snapshot[1 + Int(RvExtensionBit.svadu / 64)] |= UInt64(1) << (RvExtensionBit.svadu % 64)
   snapshot[1 + Int(RvExtensionBit.smmtt / 64)] |= UInt64(1) << (RvExtensionBit.smmtt % 64)
+  snapshot[1 + Int(RvExtensionBit.ssqosid / 64)] |= UInt64(1) << (RvExtensionBit.ssqosid % 64)
+  snapshot[1 + Int(RvExtensionBit.svrsw60t59b / 64)] |= UInt64(1) << (RvExtensionBit.svrsw60t59b % 64)
   snapshot[5] |= 2  // sv57
   let features = read(snapshot)
   #expect(features?.hardwareEntropy == true)
@@ -152,6 +155,10 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   #expect(features?.svvptc == true)
   #expect(features?.svadu == true)
   #expect(features?.smmtt == true)
+  #expect(features?.qualityOfServiceIdentifiers == true)
+  #expect(features?.extendedSoftwarePageTableBits == true)
+  #expect(features?.optionalFeatures.contains(.qualityOfServiceIdentifiers) == true)
+  #expect(features?.optionalFeatures.contains(.extendedSoftwarePageTableBits) == true)
   #expect(features?.sv57 == true)
   #expect(features?.mandatoryComplete(interrupts: completeInterrupts) == true)
 
@@ -210,8 +217,9 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
 
   let zkr = RvExtensionBit.zkr
   let svadu = RvExtensionBit.svadu
-  let first = features(optionalBits: [zkr, svadu], vectorLength: 16)
-  let second = features(optionalBits: [svadu], vectorLength: 16)
+  let qos = RvExtensionBit.ssqosid
+  let first = features(optionalBits: [zkr, svadu, qos], vectorLength: 16)
+  let second = features(optionalBits: [svadu, qos], vectorLength: 16)
   var machine = RvProcessorSetFeatures()
   machine.insert(first, interrupts: completeInterrupts)
   #expect(machine.featureIsMachineWide(.hardwareEntropy))
@@ -221,6 +229,7 @@ private let completeInterrupts = RvInterruptEvidence(interruptFile: true, wiredD
   #expect(machine.supportsTarwin)
   #expect(!machine.featureIsMachineWide(.hardwareEntropy))
   #expect(machine.featureIsMachineWide(.hardwareAccessDirtyUpdate))
+  #expect(machine.featureIsMachineWide(.qualityOfServiceIdentifiers))
   #expect(machine.uniformVectorLengthBytes == 16)
 
   var heterogeneous = RvProcessorSetFeatures()

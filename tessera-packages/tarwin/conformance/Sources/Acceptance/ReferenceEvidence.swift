@@ -18,10 +18,11 @@ let referenceEvidenceArtifacts: [(role: String, file: String)] = [
   ("workload-versions", "workload-versions.tsv"),
   ("workload-configuration", "workload-configuration.tsv"),
   ("compiler-options", "compiler-options.txt"),
+  ("linux-comparator-build", "linux-comparator-build.tsv"),
 ]
 
 /// Maximum byte count of one bounded review artifact. The same value is
-/// sealed in v7 definitions so the laboratory adapter knows the archival
+/// sealed in v8 definitions so the laboratory adapter knows the archival
 /// contract before collection starts.
 let referenceEvidenceArtifactMaximumBytes = 64 * 1024 * 1024
 
@@ -116,7 +117,7 @@ private func referenceDecimal(_ text: String) -> UInt64? {
   return value
 }
 
-private func referenceLowerHexDigest(_ text: String) -> Bool {
+func referenceLowerHexDigest(_ text: String) -> Bool {
   text.utf8.count == 64
     && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }
@@ -141,7 +142,7 @@ private func referenceHexNibble(_ byte: UInt8) -> UInt8? {
 /// Decodes the canonical lowercase-hex payload after shape validation. A
 /// payload carries reviewable UTF-8 configuration bytes without admitting tab
 /// or newline structure into the TSV artifact.
-private func referenceHexPayloadBytes(_ text: String) -> [UInt8]? {
+func referenceHexPayloadBytes(_ text: String) -> [UInt8]? {
   guard referenceHexPayload(text) else { return nil }
   let hex = Array(text.utf8)
   var bytes: [UInt8] = []
@@ -154,7 +155,7 @@ private func referenceHexPayloadBytes(_ text: String) -> [UInt8]? {
   return bytes
 }
 
-private func referenceLowerHex(_ bytes: [UInt8]) -> String {
+func referenceLowerHex(_ bytes: [UInt8]) -> String {
   let digits = Array("0123456789abcdef".utf8)
   var output = ""
   output.reserveCapacity(bytes.count * 2)
@@ -259,7 +260,7 @@ func referenceEvidenceRelativePaths() -> [String] {
     + referenceEvidenceArtifacts.map { "reference/" + $0.file }
 }
 
-private func regularUnlinkedFile(_ url: URL, maximum: Int) -> Bool {
+func regularUnlinkedFile(_ url: URL, maximum: Int) -> Bool {
   guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
     let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .linkCountKey]),
     info.isRegularFile == true, info.linkCount == 1,
@@ -321,15 +322,10 @@ private func performanceArtifactRows(
 /// budget, use a substitute for a workload §34.2 names, or leave a
 /// compiler-bound benchmark without toolchain evidence.
 func performanceMethodFacts(
-  root: String, ref: Reference, collection: UUID
+  versionsText: String, configurationsText: String, compilersText: String,
+  ref: Reference, collection: UUID
 ) -> [String: PerformanceMethodFacts]? {
-  guard ref.target == .physical else { return nil }
-  let directory = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
-    .appendingPathComponent(ref.serial).appendingPathComponent("reference")
-  guard
-    let versionsText = referenceArtifactText(directory, "workload-versions.tsv"),
-    let configurationsText = referenceArtifactText(directory, "workload-configuration.tsv"),
-    let compilersText = referenceArtifactText(directory, "compiler-options.txt"),
+  guard ref.target == .physical,
     let versionRows = performanceArtifactRows(
       versionsText, name: "tarwin-workload-versions", ref: ref, collection: collection),
     let configurationRows = performanceArtifactRows(
@@ -398,12 +394,31 @@ func performanceMethodFacts(
   return facts
 }
 
-/// Parses and validates the canonical reference-evidence record. The record
-/// itself is intentionally small and exact: the variable audit material lives
-/// in the artifact files it names by role. A malformed record, a wrong
-/// collection/machine/build binding, a missing artifact or a symlink is not
-/// evidence; the controller never guesses which omission was accidental.
-func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> Bool {
+/// Reads and parses the three sealed performance-method artifacts for one
+/// physical reference. Keeping the text parser separate lets canonical
+/// serializers round-trip their output through exactly the controller's
+/// semantic checks without writing temporary evidence.
+func performanceMethodFacts(
+  root: String, ref: Reference, collection: UUID
+) -> [String: PerformanceMethodFacts]? {
+  guard ref.target == .physical else { return nil }
+  let directory = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
+    .appendingPathComponent(ref.serial).appendingPathComponent("reference")
+  guard
+    let versionsText = referenceArtifactText(directory, "workload-versions.tsv"),
+    let configurationsText = referenceArtifactText(directory, "workload-configuration.tsv"),
+    let compilersText = referenceArtifactText(directory, "compiler-options.txt")
+  else { return nil }
+  return performanceMethodFacts(
+    versionsText: versionsText, configurationsText: configurationsText,
+    compilersText: compilersText, ref: ref, collection: collection)
+}
+
+/// Validates only the small canonical reference-evidence record. Keeping this
+/// validation separate lets the complete controller gate and the laboratory
+/// preflight use one implementation while still reporting whether failure is
+/// the binding record itself or one of the artifacts it names.
+func validReferenceEvidenceRecord(root: String, ref: Reference, collection: UUID) -> Bool {
   guard ref.target == .physical else { return true }
   let directory = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial).appendingPathComponent("reference")
@@ -426,8 +441,19 @@ func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> B
   ]
   expected += referenceEvidenceArtifacts.map { "artifact\t" + $0.role }
   expected.append("end\ttarwin-reference-evidence")
-  guard lines == expected else { return false }
-  guard !referenceISAFeatures(arch: ref.arch, backend: ref.backend).isEmpty,
+  return lines == expected
+}
+
+/// Parses and validates the canonical reference-evidence record and every
+/// artifact it names. A malformed record, a wrong collection/machine/build
+/// binding, a missing artifact or a symlink is not evidence; the controller
+/// never guesses which omission was accidental.
+func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> Bool {
+  guard ref.target == .physical else { return true }
+  let directory = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
+    .appendingPathComponent(ref.serial).appendingPathComponent("reference")
+  guard validReferenceEvidenceRecord(root: root, ref: ref, collection: collection),
+    !referenceISAFeatures(arch: ref.arch, backend: ref.backend).isEmpty,
     referenceEvidenceArtifacts.allSatisfy({
       referenceArtifactExists(directory.appendingPathComponent($0.file))
     }), let isaText = try? String(
@@ -436,5 +462,6 @@ func validReferenceEvidence(root: String, ref: Reference, collection: UUID) -> B
   return validReferenceISAFeatureEvidence(isaText, ref: ref, collection: collection)
     && performanceMethodFacts(root: root, ref: ref, collection: collection) != nil
     && platformCapabilityEvidence(root: root, ref: ref, collection: collection) != nil
+    && linuxComparatorEvidence(root: root, ref: ref, collection: collection) != nil
     && validApprovedInventoryArtifact(root: root, ref: ref)
 }

@@ -27,9 +27,16 @@ private let rv64GuestLeafIdentityMask: UInt64 = 0xe03f_ffff_ffff_fc00
 
 @_semantics("tarwin.context.any")
 private func rv64GuestLiveEntryKind(
-  _ entry: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ entry: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool
 ) -> Rv64GuestEntryKind? {
-  let kind = rv64GuestEntryKind(entry, levelFromLeaf: levelFromLeaf, mode: mode)
+  let kind = rv64GuestEntryKind(
+    entry,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits)
   return kind == .malformed ? nil : kind
 }
 
@@ -45,10 +52,19 @@ public func rv64GuestLiveEdit(
   new: UInt64,
   levelFromLeaf: UInt8,
   mode: Rv64GuestTranslationMode,
-  svvptc: Bool
+  svvptc: Bool,
+  extendedSoftwareBits: Bool = false
 ) -> Rv64GuestLiveEdit? {
-  guard let oldKind = rv64GuestLiveEntryKind(old, levelFromLeaf: levelFromLeaf, mode: mode),
-    let newKind = rv64GuestLiveEntryKind(new, levelFromLeaf: levelFromLeaf, mode: mode)
+  guard let oldKind = rv64GuestLiveEntryKind(
+    old,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits),
+    let newKind = rv64GuestLiveEntryKind(
+      new,
+      levelFromLeaf: levelFromLeaf,
+      mode: mode,
+      extendedSoftwareBits: extendedSoftwareBits)
   else { return nil }
   if old == new { return .unchanged }
   switch (oldKind, newKind) {
@@ -145,12 +161,22 @@ public struct Rv64GuestLiveEditSequence: Equatable, Sendable {
     mode: Rv64GuestTranslationMode,
     vmid: UInt16,
     allocator: borrowing Rv64VMIDAllocator,
-    svvptc: Bool
+    svvptc: Bool,
+    extendedSoftwareBits: Bool = false
   ) {
     guard allocator.owns(vmid),
       let edit = rv64GuestLiveEdit(
-      old: old, new: new, levelFromLeaf: levelFromLeaf, mode: mode, svvptc: svvptc),
-      let oldKind = rv64GuestLiveEntryKind(old, levelFromLeaf: levelFromLeaf, mode: mode),
+        old: old,
+        new: new,
+        levelFromLeaf: levelFromLeaf,
+        mode: mode,
+        svvptc: svvptc,
+        extendedSoftwareBits: extendedSoftwareBits),
+      let oldKind = rv64GuestLiveEntryKind(
+        old,
+        levelFromLeaf: levelFromLeaf,
+        mode: mode,
+        extendedSoftwareBits: extendedSoftwareBits),
       let invalidation = rv64GuestLiveEditInvalidation(
         guestPhysical: guestPhysical, levelFromLeaf: levelFromLeaf,
         replaced: oldKind, mode: mode, vmid: vmid),

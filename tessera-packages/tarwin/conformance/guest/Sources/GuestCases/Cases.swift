@@ -28,5 +28,6 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: systemCallCases())
   cases.append(contentsOf: networkCases())
   cases.append(contentsOf: storageCases())
+  cases.append(contentsOf: hypervisorCases())
   return cases
 }

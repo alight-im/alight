@@ -141,104 +141,79 @@ let probeBehaviorNames = [
 
 func singleBehaviorHealth(
   root: String, ref: Reference, key: String, collection: UUID,
-  names: [String: String], rowKind: String, health: String
+  names: [String: String]
 ) -> CoverageHealth? {
-  guard let behavior = names[key] else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: rowKind,
-    header: health + "\tv1\t26.11.1",
-    terminator: "end\t" + health,
-    behaviors: [behavior])
+  guard names[key] != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }
 
 func objectIPCCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: objectIPCBehaviorNames, rowKind: "object-ipc-behavior",
-    health: "tarwin-object-ipc-health")
+    root: root, ref: ref, key: key, collection: collection, names: objectIPCBehaviorNames)
 }
 
 func schedulingCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: schedulingBehaviorNames, rowKind: "scheduling-behavior",
-    health: "tarwin-scheduling-health")
+    root: root, ref: ref, key: key, collection: collection, names: schedulingBehaviorNames)
 }
 
 func deviceCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: deviceBehaviorNames, rowKind: "device-behavior",
-    health: "tarwin-device-health")
+    root: root, ref: ref, key: key, collection: collection, names: deviceBehaviorNames)
 }
 
 func gpuCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: gpuBehaviorNames, rowKind: "gpu-behavior",
-    health: "tarwin-gpu-health")
+    root: root, ref: ref, key: key, collection: collection, names: gpuBehaviorNames)
 }
 
 func networkCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: networkBehaviorNames, rowKind: "network-behavior",
-    health: "tarwin-network-health")
+    root: root, ref: ref, key: key, collection: collection, names: networkBehaviorNames)
 }
 
 func hypervisorCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: hypervisorBehaviorNames, rowKind: "hypervisor-behavior",
-    health: "tarwin-hypervisor-health")
+    root: root, ref: ref, key: key, collection: collection, names: hypervisorBehaviorNames)
 }
 
 func powerCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: powerBehaviorNames, rowKind: "power-behavior",
-    health: "tarwin-power-health")
+    root: root, ref: ref, key: key, collection: collection, names: powerBehaviorNames)
 }
 
 func probeCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: probeBehaviorNames, rowKind: "probe-behavior",
-    health: "tarwin-probe-health")
+    root: root, ref: ref, key: key, collection: collection, names: probeBehaviorNames)
 }
 
 func tvmmCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: tvmmBehaviorNames, rowKind: "tvmm-behavior",
-    health: "tarwin-tvmm-health")
+    root: root, ref: ref, key: key, collection: collection, names: tvmmBehaviorNames)
 }
 
 func androidCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: androidBehaviorNames, rowKind: "android-behavior",
-    health: "tarwin-android-health")
+    root: root, ref: ref, key: key, collection: collection, names: androidBehaviorNames)
 }
 

@@ -156,11 +156,12 @@ let limitRequirements = [
 private let limitCases = limitRequirements.map(\.key)
 
 // The adapter must not transcribe the health-prefix contract from prose. The
-// sealed definitions therefore carry the exact header/version and field
-// population for every limit. The numeric field names differ between a plain
-// maximum and the ring's inclusive power-of-two range; the strict parser still
+// sealed definitions therefore carry the exact header/version and positional
+// field sequence for every limit. The numeric field names differ between a
+// plain maximum and the ring's inclusive power-of-two range; the strict parser
 // binds their values to the decimal boundaries in the corresponding `limit`
-// row rather than trusting the capture.
+// row rather than trusting the capture. Reordering these names is malformed
+// evidence even when the population is otherwise complete.
 func limitEvidenceFields(_ rule: String) -> String {
   let identity = ["collection", "key", "arch", "build", "rule", "unit"]
   let numeric =

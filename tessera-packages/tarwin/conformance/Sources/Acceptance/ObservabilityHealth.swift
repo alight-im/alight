@@ -61,25 +61,19 @@ func platformCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: platformBehaviorNames, rowKind: "platform-behavior",
-    health: "tarwin-platform-health")
+    root: root, ref: ref, key: key, collection: collection, names: platformBehaviorNames)
 }
 
 func trainCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: trainBehaviorNames, rowKind: "train-behavior",
-    health: "tarwin-train-health")
+    root: root, ref: ref, key: key, collection: collection, names: trainBehaviorNames)
 }
 
 func traceCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
   singleBehaviorHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    names: traceBehaviorNames, rowKind: "trace-behavior",
-    health: "tarwin-trace-health")
+    root: root, ref: ref, key: key, collection: collection, names: traceBehaviorNames)
 }

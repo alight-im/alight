@@ -298,7 +298,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     } > "$dir/CallTable.swift"
     compile -O -module-name GuestCases -emit-module \
         -emit-module-path "$dir/GuestCases.swiftmodule" "$here"/Sources/GuestCases/*.swift \
-        "$dir/CallTable.swift"
+        "$here"/../Sources/LimitSearch/*.swift "$dir/CallTable.swift"
     printf 'public let guestBuild: StaticString = "%s"\n' "$build" > "$dir/Build.swift"
     compile -O -module-name GuestMain -c "$here"/Sources/GuestMain/*.swift "$dir/Build.swift" \
         -o "$dir/GuestMain.o"

@@ -451,3 +451,74 @@ private func referenceFixture() throws -> (URL, Reference, UUID) {
   let mixedGeneration = ufs.replacingOccurrences(of: "storage-version\t4.0", with: "storage-version\t3.1")
   #expect(platformCapabilityEvidence(mixedGeneration, ref: ref, collection: collection) == nil)
 }
+
+@Test func linuxComparatorArtifactBindsKernelConfigurationAndToolchain() throws {
+  let (root, ref, collection) = try referenceFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let artifact = root.appendingPathComponent("board/reference/linux-comparator-build.tsv")
+  let exact = try String(contentsOf: artifact, encoding: .utf8)
+  let evidence = try #require(linuxComparatorEvidence(exact, ref: ref, collection: collection))
+  #expect(evidence.kernelVersion == "6.18.0")
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  let wrongBuild = exact.replacingOccurrences(of: "linux-build\tlinux-build", with: "linux-build\tother-linux")
+  #expect(linuxComparatorEvidence(wrongBuild, ref: ref, collection: collection) == nil)
+  try wrongBuild.write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(!validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+
+  for replacement in [
+    ("kernel-series\tmainline-stable", "kernel-series\tdistribution"),
+    ("kernel-version\t6.18.0", "kernel-version\tlinux-6.18.0"),
+    ("kernel-version\t6.18.0", "kernel-version\t6.18.0-rc1"),
+  ] {
+    let malformed = exact.replacingOccurrences(of: replacement.0, with: replacement.1)
+    #expect(linuxComparatorEvidence(malformed, ref: ref, collection: collection) == nil)
+  }
+
+  // An empty payload is not a reviewable kernel configuration or upstream
+  // provenance reference, even when its empty-string digest is arithmetically
+  // consistent. This rejects evidence that omits the very artifact review is
+  // supposed to inspect.
+  func payloadBlanked(_ prefix: String, digestAware: Bool) -> String {
+    exact.components(separatedBy: "\n").map { line in
+      guard line.hasPrefix(prefix + "\t") else { return line }
+      var fields = line.components(separatedBy: "\t")
+      if digestAware, fields.count == 4 {
+        fields[1] = Data().withUnsafeBytes { performanceSHA256Hex($0) }
+        fields[2] = ""
+      } else if !digestAware, fields.count == 3 {
+        fields[1] = ""
+      }
+      return fields.joined(separator: "\t")
+    }.joined(separator: "\n")
+  }
+  #expect(linuxComparatorEvidence(
+    payloadBlanked("kernel-configuration", digestAware: true), ref: ref, collection: collection) == nil)
+  for prefix in ["kernel-release-reference", "kernel-configuration-reference"] {
+    #expect(linuxComparatorEvidence(
+      payloadBlanked(prefix, digestAware: false), ref: ref, collection: collection) == nil)
+  }
+
+  // The digest is evidence about the decoded canonical bytes, not an opaque
+  // adapter label. A valid-looking but nonmatching digest invalidates the
+  // artifact even if every row otherwise keeps its shape.
+  let row = try #require(exact.components(separatedBy: "\n").first {
+    $0.hasPrefix("kernel-configuration\t")
+  })
+  let digest = try #require(row.components(separatedBy: "\t").dropFirst().first)
+  let mismatched = exact.replacingOccurrences(
+    of: "kernel-configuration\t" + digest,
+    with: "kernel-configuration\t" + String(repeating: "c", count: 64))
+  #expect(linuxComparatorEvidence(mismatched, ref: ref, collection: collection) == nil)
+  try exact.write(to: artifact, atomically: true, encoding: .utf8)
+  #expect(validReferenceEvidence(root: root.path, ref: ref, collection: collection))
+}
+
+@Test func batteryFormFactorsCannotOptOutOfBatteryGates() {
+  for role in ["phone", "tablet", "laptop"] {
+    #expect(platformRoleRequiresBattery(role))
+  }
+  for role in ["desktop", "development-board", "server", "console", "other", ""] {
+    #expect(!platformRoleRequiresBattery(role))
+  }
+}

@@ -84,6 +84,10 @@ public struct Rv64GuestTranslationCapabilities: Equatable, Sendable {
   public let sv57x4: Bool
   /// Whether Svnapot is implemented for the machine's translation formats.
   public let svnapot: Bool
+  /// Whether Svrsw60t59b is implemented machine-wide, allowing leaf PTE
+  /// bits 60:59 to carry supervisor software metadata. Without this evidence
+  /// those bits are malformed and every validator in this file fails closed.
+  public let extendedSoftwareBits: Bool
 
   @_semantics("tarwin.context.any")
   public init?(
@@ -91,7 +95,8 @@ public struct Rv64GuestTranslationCapabilities: Equatable, Sendable {
     sv39x4: Bool,
     sv48x4: Bool,
     sv57x4: Bool,
-    svnapot: Bool = true
+    svnapot: Bool = true,
+    extendedSoftwareBits: Bool = false
   ) {
     guard physicalAddressBits >= 32, physicalAddressBits <= 56,
       sv39x4 || sv48x4 || sv57x4
@@ -101,20 +106,23 @@ public struct Rv64GuestTranslationCapabilities: Equatable, Sendable {
     self.sv48x4 = sv48x4
     self.sv57x4 = sv57x4
     self.svnapot = svnapot
+    self.extendedSoftwareBits = extendedSoftwareBits
   }
 
   /// Derive the translation-only facts from hypervisor execution evidence.
   @_semantics("tarwin.context.any")
   public init?(
     hypervisor capabilities: Rv64HypervisorExecutionCapabilities,
-    svnapot: Bool = true
+    svnapot: Bool = true,
+    extendedSoftwareBits: Bool = false
   ) {
     self.init(
       physicalAddressBits: capabilities.physicalAddressBits,
       sv39x4: capabilities.sv39x4,
       sv48x4: capabilities.sv48x4,
       sv57x4: capabilities.sv57x4,
-      svnapot: svnapot)
+      svnapot: svnapot,
+      extendedSoftwareBits: extendedSoftwareBits)
   }
 
   @_semantics("tarwin.context.any")
@@ -245,7 +253,8 @@ public enum Rv64GuestEntryKind: UInt8, Equatable, Sendable {
 public func rv64GuestEntryKind(
   _ entry: UInt64,
   levelFromLeaf: UInt8,
-  mode: Rv64GuestTranslationMode
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> Rv64GuestEntryKind {
   guard let top = Rv64GuestTranslationGeometry.topLevel(mode),
     levelFromLeaf <= top
@@ -277,7 +286,13 @@ public func rv64GuestEntryKind(
     let lowPpnMask = ((UInt64(1) << lowPpnBits) - 1) << 10
     guard entry & lowPpnMask == 0 else { return .malformed }
   }
-  guard (entry >> 61) & 3 != 3 else { return .malformed }
+  // PBMT value three is reserved. Bits 58:54 are always reserved; bits
+  // 60:59 are software metadata only with machine-wide Svrsw60t59b evidence.
+  // Hardware ignores that metadata, so it never changes leaf kind.
+  guard (entry >> 61) & 3 != 3,
+    RvExtendedPTEMetadataEncoding.highBitsValid(
+      entry, extendedSoftwareBits: extendedSoftwareBits)
+  else { return .malformed }
   return .leaf
 }
 
@@ -293,9 +308,16 @@ public enum Rv64GuestDirtyState: UInt8, Equatable, Sendable {
 
 @_semantics("tarwin.context.any")
 private func rv64GuestDirtyTrackableLeaf(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool
 ) -> Bool {
-  rv64GuestEntryKind(leaf, levelFromLeaf: levelFromLeaf, mode: mode) == .leaf
+  rv64GuestEntryKind(
+    leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits) == .leaf
     && leaf & 0x12 == 0x12
     && leaf & 0x28 == 0
     && (leaf >> 61) & 3 != rvCachePbmt(.device)
@@ -305,9 +327,16 @@ private func rv64GuestDirtyTrackableLeaf(
 /// outside ordinary guest data ownership; it is never silently treated as clean.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtyState(
-  of leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  of leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> Rv64GuestDirtyState? {
-  guard rv64GuestDirtyTrackableLeaf(leaf, levelFromLeaf: levelFromLeaf, mode: mode),
+  guard rv64GuestDirtyTrackableLeaf(
+    leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits),
     leaf & RvPageTableAccessDirty.dirtyTracked != 0
   else { return nil }
   if leaf & 4 == 0 { return .readOnly }
@@ -320,9 +349,16 @@ public func rv64GuestDirtyState(
 /// evidence without fabricating access history.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtyTrackingInitialEntry(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> UInt64 {
-  guard rv64GuestDirtyTrackableLeaf(leaf, levelFromLeaf: levelFromLeaf, mode: mode),
+  guard rv64GuestDirtyTrackableLeaf(
+    leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits),
     leaf & 4 != 0,
     leaf & RvPageTableAccessDirty.accessed != 0,
     leaf & (RvPageTableAccessDirty.dirty | RvPageTableAccessDirty.dirtyTracked) == 0
@@ -338,9 +374,16 @@ public func rv64GuestDirtyTrackingInitialEntry(
 /// requires HFENCE before the new accounting discipline is relied on.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtyTrackingAdoptedEntry(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> UInt64 {
-  guard rv64GuestDirtyTrackableLeaf(leaf, levelFromLeaf: levelFromLeaf, mode: mode),
+  guard rv64GuestDirtyTrackableLeaf(
+    leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits),
     leaf & 4 != 0,
     leaf & RvPageTableAccessDirty.dirtyTracked == 0
   else { return 0 }
@@ -362,7 +405,11 @@ public func rv64GuestDirtyTrackedPageCached(
     physical, read: true, write: true, execute: false,
     cachePolicy: cachePolicy, capabilities: capabilities)
   leaf &= ~RvPageTableAccessDirty.dirty
-  return rv64GuestDirtyTrackingInitialEntry(leaf, levelFromLeaf: 0, mode: mode)
+  return rv64GuestDirtyTrackingInitialEntry(
+    leaf,
+    levelFromLeaf: 0,
+    mode: mode,
+    extendedSoftwareBits: capabilities.extendedSoftwareBits)
 }
 
 /// A dirty-tracked writable non-NAPOT large G-stage leaf. Dirty evidence is
@@ -382,7 +429,10 @@ public func rv64GuestDirtyTrackedLargePageCached(
     cachePolicy: cachePolicy, level: level, capabilities: capabilities)
   leaf &= ~RvPageTableAccessDirty.dirty
   return rv64GuestDirtyTrackingInitialEntry(
-    leaf, levelFromLeaf: level.rawValue, mode: mode)
+    leaf,
+    levelFromLeaf: level.rawValue,
+    mode: mode,
+    extendedSoftwareBits: capabilities.extendedSoftwareBits)
 }
 
 /// A dirty-tracked writable Svnapot 64 KiB G-stage leaf. Every one of the
@@ -400,7 +450,11 @@ public func rv64GuestDirtyTrackedNapot64KiBPageCached(
     physical, read: true, write: true, execute: false,
     cachePolicy: cachePolicy, capabilities: capabilities)
   leaf &= ~RvPageTableAccessDirty.dirty
-  return rv64GuestDirtyTrackingInitialEntry(leaf, levelFromLeaf: 0, mode: mode)
+  return rv64GuestDirtyTrackingInitialEntry(
+    leaf,
+    levelFromLeaf: 0,
+    mode: mode,
+    extendedSoftwareBits: capabilities.extendedSoftwareBits)
 }
 
 /// The exact leaf transition produced by a write that is otherwise
@@ -408,9 +462,16 @@ public func rv64GuestDirtyTrackedNapot64KiBPageCached(
 /// unmarked or non-writable input rather than an invented permission change.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtyAfterWriteEntry(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> UInt64 {
-  guard let state = rv64GuestDirtyState(of: leaf, levelFromLeaf: levelFromLeaf, mode: mode),
+  guard let state = rv64GuestDirtyState(
+    of: leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits),
     state == .writableClean || state == .writableDirty
   else { return 0 }
   return leaf | RvPageTableAccessDirty.accessed | RvPageTableAccessDirty.dirty
@@ -421,9 +482,16 @@ public func rv64GuestDirtyAfterWriteEntry(
 /// before absence of another fault can be interpreted as absence of writes.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtyRearmedEntry(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> UInt64 {
-  guard rv64GuestDirtyState(of: leaf, levelFromLeaf: levelFromLeaf, mode: mode) == .writableDirty,
+  guard rv64GuestDirtyState(
+    of: leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits) == .writableDirty,
     leaf & RvPageTableAccessDirty.accessed != 0
   else { return 0 }
   return leaf & ~RvPageTableAccessDirty.dirty
@@ -432,9 +500,16 @@ public func rv64GuestDirtyRearmedEntry(
 /// Withdraw write access while preserving already observed dirty evidence.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtySealedReadOnlyEntry(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> UInt64 {
-  guard let state = rv64GuestDirtyState(of: leaf, levelFromLeaf: levelFromLeaf, mode: mode),
+  guard let state = rv64GuestDirtyState(
+    of: leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits),
     state == .writableClean || state == .writableDirty
   else { return 0 }
   return leaf & ~UInt64(4)
@@ -444,9 +519,16 @@ public func rv64GuestDirtySealedReadOnlyEntry(
 /// or dirty leaf is refused because either state can still lose evidence.
 @_semantics("tarwin.context.any")
 public func rv64GuestDirtyTrackingReleasedEntry(
-  _ leaf: UInt64, levelFromLeaf: UInt8, mode: Rv64GuestTranslationMode
+  _ leaf: UInt64,
+  levelFromLeaf: UInt8,
+  mode: Rv64GuestTranslationMode,
+  extendedSoftwareBits: Bool = false
 ) -> UInt64 {
-  guard rv64GuestDirtyState(of: leaf, levelFromLeaf: levelFromLeaf, mode: mode) == .readOnly,
+  guard rv64GuestDirtyState(
+    of: leaf,
+    levelFromLeaf: levelFromLeaf,
+    mode: mode,
+    extendedSoftwareBits: extendedSoftwareBits) == .readOnly,
     leaf & RvPageTableAccessDirty.dirty == 0
   else { return 0 }
   return leaf & ~RvPageTableAccessDirty.dirtyTracked
@@ -636,7 +718,11 @@ private struct Rv64GuestPrivateRoot: ~Copyable {
     capabilities: Rv64GuestTranslationCapabilities
   ) -> Bool {
     guard guestPhysical & 4095 == 0,
-      rv64GuestEntryKind(leaf, levelFromLeaf: targetLevel, mode: mode) == .leaf,
+      rv64GuestEntryKind(
+      leaf,
+      levelFromLeaf: targetLevel,
+      mode: mode,
+      extendedSoftwareBits: capabilities.extendedSoftwareBits) == .leaf,
       let missing = missingTablesForInsert(guestPhysical: guestPhysical, targetLevel: targetLevel),
       missing <= freeTableFrames
     else { return false }
@@ -679,7 +765,11 @@ private struct Rv64GuestPrivateRoot: ~Copyable {
     capabilities: Rv64GuestTranslationCapabilities
   ) -> Bool {
     guard count != 0, count <= UInt64.max / 4096,
-      rv64GuestEntryKind(firstLeaf, levelFromLeaf: 0, mode: mode) == .leaf,
+      rv64GuestEntryKind(
+      firstLeaf,
+      levelFromLeaf: 0,
+      mode: mode,
+      extendedSoftwareBits: capabilities.extendedSoftwareBits) == .leaf,
       let missing = missingTablesForRun(
         guestPhysical: guestPhysical, count: count, targetLevel: 0),
       missing <= freeTableFrames,
@@ -737,7 +827,11 @@ private struct Rv64GuestPrivateRoot: ~Copyable {
   ) -> Bool {
     guard capabilities.svnapot,
       guestPhysical & 65_535 == 0,
-      rv64GuestEntryKind(leaf, levelFromLeaf: 0, mode: mode) == .leaf,
+      rv64GuestEntryKind(
+      leaf,
+      levelFromLeaf: 0,
+      mode: mode,
+      extendedSoftwareBits: capabilities.extendedSoftwareBits) == .leaf,
       leaf & (UInt64(1) << 63) != 0,
       let missing = missingTablesForInsert(guestPhysical: guestPhysical, targetLevel: 0),
       missing <= freeTableFrames,
@@ -941,6 +1035,54 @@ public struct Rv64GuestTranslation: ~Copyable {
       write: write, execute: execute, cachePolicy: .writeBack)
   }
 
+  /// Insert one ordinary 4 KiB guest leaf carrying Svrsw60t59b metadata.
+  /// This is a separate publication operation rather than a boolean on the
+  /// permission encoder because metadata is an ownership payload: it is
+  /// accepted only when machine-wide capabilities already prove the
+  /// extension, and even a nominal clear value cannot be published without
+  /// that proof. The encoded metadata changes no translation, permission,
+  /// cache or accounting bit interpreted by hardware.
+  @_semantics("tarwin.context.any")
+  public mutating func insertCachedWithExtendedMetadata(
+    guestPhysical: UInt64,
+    physical: UInt64,
+    read: Bool,
+    write: Bool,
+    execute: Bool,
+    cachePolicy: MemoryCachePolicy,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    guard capabilities.extendedSoftwareBits,
+      guestRangeValid(guestPhysical, bytes: 4096), guestPhysical & 4095 == 0,
+      physical & 4095 == 0
+    else { return false }
+    let plain = rv64GuestPageCached(
+      physical, read: read, write: write, execute: execute,
+      cachePolicy: cachePolicy, capabilities: capabilities)
+    guard plain != 0,
+      let leaf = rvExtendedPTEMetadataWrite(
+        metadata, into: plain, extendedSoftwareBits: true)
+    else { return false }
+    return root.insert(
+      guestPhysical: guestPhysical, physical: physical, leaf: leaf,
+      targetLevel: 0, capabilities: capabilities)
+  }
+
+  /// Write-back form of `insertCachedWithExtendedMetadata`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertWithExtendedMetadata(
+    guestPhysical: UInt64,
+    physical: UInt64,
+    read: Bool,
+    write: Bool,
+    execute: Bool,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    insertCachedWithExtendedMetadata(
+      guestPhysical: guestPhysical, physical: physical, read: read,
+      write: write, execute: execute, cachePolicy: .writeBack, metadata: metadata)
+  }
+
   /// Insert a contiguous ordinary guest-memory range as final-level pages.
   /// This is the hypervisor's normal RAM population primitive: both ends are
   /// page aligned, byte count is nonzero and page-granular, host physical
@@ -1111,6 +1253,45 @@ public struct Rv64GuestTranslation: ~Copyable {
       guestPhysical: guestPhysical, physical: physical, cachePolicy: .writeBack)
   }
 
+  /// Insert one dirty-tracked writable 4 KiB guest leaf carrying
+  /// Svrsw60t59b metadata. First-write accounting and metadata ownership are
+  /// independent: the low RSW marker remains Tarwin's dirty-tracking evidence
+  /// while bits 60:59 remain opaque composition payload. Both are preserved
+  /// exactly through the A/D transitions.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedCachedWithExtendedMetadata(
+    guestPhysical: UInt64,
+    physical: UInt64,
+    cachePolicy: MemoryCachePolicy,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    guard capabilities.extendedSoftwareBits,
+      guestRangeValid(guestPhysical, bytes: 4096), guestPhysical & 4095 == 0,
+      physical & 4095 == 0
+    else { return false }
+    let plain = rv64GuestDirtyTrackedPageCached(
+      physical, cachePolicy: cachePolicy, capabilities: capabilities, mode: mode)
+    guard plain != 0,
+      let leaf = rvExtendedPTEMetadataWrite(
+        metadata, into: plain, extendedSoftwareBits: true)
+    else { return false }
+    return root.insert(
+      guestPhysical: guestPhysical, physical: physical, leaf: leaf,
+      targetLevel: 0, capabilities: capabilities)
+  }
+
+  /// Write-back form of `insertDirtyTrackedCachedWithExtendedMetadata`.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDirtyTrackedWithExtendedMetadata(
+    guestPhysical: UInt64,
+    physical: UInt64,
+    metadata: RvExtendedPTEMetadata
+  ) -> Bool {
+    insertDirtyTrackedCachedWithExtendedMetadata(
+      guestPhysical: guestPhysical, physical: physical,
+      cachePolicy: .writeBack, metadata: metadata)
+  }
+
   /// Insert one dirty-tracked writable non-NAPOT large leaf.
   @_semantics("tarwin.context.any")
   public mutating func insertDirtyTrackedLargeCached(
@@ -1203,7 +1384,11 @@ public struct Rv64GuestTranslation: ~Copyable {
   public func largeLeaf(_ guestPhysical: UInt64, level: RvLargePageLevel) -> UInt64? {
     guard let leaf = root.leafValue(
       guestPhysical: guestPhysical, targetLevel: level.rawValue),
-      rv64GuestEntryKind(leaf, levelFromLeaf: level.rawValue, mode: mode) == .leaf
+      rv64GuestEntryKind(
+        leaf,
+        levelFromLeaf: level.rawValue,
+        mode: mode,
+        extendedSoftwareBits: capabilities.extendedSoftwareBits) == .leaf
     else { return nil }
     return leaf
   }

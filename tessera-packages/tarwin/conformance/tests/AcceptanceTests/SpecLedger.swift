@@ -9,6 +9,7 @@ private func normativeSpecification() throws -> String {
     .deletingLastPathComponent()  // tests
     .deletingLastPathComponent()  // conformance
     .deletingLastPathComponent()  // tarwin
+    .deletingLastPathComponent()  // tessera-packages
     .appendingPathComponent("tessera/roadmap/Tarwin.md")
   return try String(contentsOf: url, encoding: .utf8)
 }

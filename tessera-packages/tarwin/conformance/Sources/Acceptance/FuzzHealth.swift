@@ -25,12 +25,6 @@ private func fuzzRequirement(_ key: String) -> FuzzRequirement? {
   fuzzRequirements.first { $0.key == key }
 }
 
-private func fuzzLogURL(_ root: String, _ ref: Reference, _ key: String) -> URL {
-  URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
-    .appendingPathComponent(ref.serial).appendingPathComponent(key)
-    .appendingPathComponent("tarwin-1.log")
-}
-
 // Parses the machine-readable health prefix of a continuous-fuzz capture.
 // The prefix is deliberately strict: unknown or duplicated keys make the
 // capture unverifiable instead of letting a prose log accidentally satisfy a
@@ -39,20 +33,15 @@ func continuousFuzzHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> FuzzHealth? {
   guard let requirement = fuzzRequirement(key) else { return nil }
-  let url = fuzzLogURL(root, ref, key)
-  guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url)
-  else { return nil }
-  defer { try? handle.close() }
   // The health header belongs at the start of the capture. Bounding the read
   // keeps a multi-gigabyte fuzzer transcript from becoming a scoring cost.
-  guard let data = try? handle.read(upToCount: 64 * 1024), !data.isEmpty
+  // Raw fuzzer transcripts may be binary and are optional in this evidence
+  // family; the terminator itself still has to be one exact LF-terminated
+  // line rather than a byte substring in surrounding output.
+  guard let text = strictCapturePrefixText(
+    root: root, ref: ref, key: key, marker: "end\ttarwin-fuzz-health",
+    maximumBytes: 64 * 1024, requiresRawSuffix: false)
   else { return nil }
-  // Raw fuzzer transcripts may be binary. Decode only through the ASCII
-  // terminator; bytes after it are preserved in the archive but are not part
-  // of the machine-readable health prefix.
-  let marker = Data("end\ttarwin-fuzz-health\n".utf8)
-  guard let end = data.range(of: marker) else { return nil }
-  guard let text = String(data: data.prefix(end.upperBound), encoding: .utf8) else { return nil }
   var lines = text.components(separatedBy: .newlines).makeIterator()
   guard lines.next() == "tarwin-fuzz-health\tv1\t26.11.1" else { return nil }
 
@@ -142,12 +131,17 @@ private func coverageVerdict(
   return health.healthy ? .passed : .missed
 }
 
-func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -> Verdict {
+func suiteVerdict(
+  root: String, ref: Reference, key: String, collection: UUID,
+  qemuMachineProcessors: UInt64? = nil
+) -> Verdict {
   if key == "power.10000-cycles" {
     return powerCycleVerdict(root: root, ref: ref, collection: collection)
   }
   if limitRequirements.contains(where: { $0.key == key }) {
-    return limitVerdict(root: root, ref: ref, key: key, collection: collection)
+    return limitVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      qemuMachineProcessors: qemuMachineProcessors)
   }
   if traceBoundRequirements.contains(where: { $0.key == key }) {
     return traceBoundVerdict(root: root, ref: ref, key: key, collection: collection)

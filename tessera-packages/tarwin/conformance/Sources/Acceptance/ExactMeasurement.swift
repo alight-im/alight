@@ -8,6 +8,11 @@
 /// significand stored as a positive arbitrary-precision decimal integer. This
 /// is only a scoring representation inside the acceptance harness; target
 /// adapters still write ordinary text rows and never share this type.
+/// Maximum UTF-8 bytes of one positional measurement value in the sealed
+/// measurement wire format. The row that carries it has separate bounded room
+/// for machine, build, trial and unit binding.
+let exactPositionalMeasurementMaximumBytes = 2048
+
 struct ExactUnsignedInteger: Equatable {
   private static let base: UInt64 = 1_000_000_000
   /// Base-10^9 limbs, least significant first. The final limb is nonzero.
@@ -166,8 +171,8 @@ struct ExactDecimalMeasurement: Equatable {
     if normalize { normalizeTrailingDecimalZeroes() }
   }
 
-  init?(positionalDecimal text: String) {
-    guard !text.isEmpty, text.utf8.count <= 2048 else { return nil }
+  init?(positionalDecimal text: String, allowZero: Bool = false) {
+    guard !text.isEmpty, text.utf8.count <= exactPositionalMeasurementMaximumBytes else { return nil }
     var integerDigits: [UInt8] = []
     var fractionDigits: [UInt8] = []
     var inFraction = false
@@ -187,8 +192,12 @@ struct ExactDecimalMeasurement: Equatable {
     let digits = integerDigits + fractionDigits
     significand = ExactUnsignedInteger(decimalDigits: digits)
     exponent = -fractionDigits.count
-    guard !significand.isZero else { return nil }
-    normalizeTrailingDecimalZeroes()
+    if significand.isZero {
+      guard allowZero else { return nil }
+      exponent = 0
+    } else {
+      normalizeTrailingDecimalZeroes()
+    }
   }
 
   private mutating func normalizeTrailingDecimalZeroes() {
@@ -238,6 +247,15 @@ struct ExactDecimalMeasurement: Equatable {
 /// measured positional value rather than a rounded scientific rendering.
 func exactPositiveMeasurement(_ text: String) -> ExactDecimalMeasurement? {
   ExactDecimalMeasurement(positionalDecimal: text)
+}
+
+/// Parses an exact nonnegative positional decimal. Zero is meaningful for a
+/// hard-latency worst-case trace (no violating section was observed), while
+/// performance measurements continue to use the strictly positive parser
+/// above. Scientific notation, signs, grouping characters and rounded host
+/// floating-point spellings remain outside the wire vocabulary.
+func exactNonnegativeMeasurement(_ text: String) -> ExactDecimalMeasurement? {
+  ExactDecimalMeasurement(positionalDecimal: text, allowZero: true)
 }
 
 /// The exact product of the ten measurements in one geometric-mean series.

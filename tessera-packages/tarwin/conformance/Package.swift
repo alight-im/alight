@@ -4,6 +4,11 @@ import PackageDescription
 let package = Package(
   name: "TarwinConformance",
   platforms: [.macOS(.v26)],
+  products: [
+    // Trusted laboratory adapters consume ReferenceEvidenceKit as a library;
+    // the acceptance controller itself remains the executable below.
+    .library(name: "TarwinReferenceEvidence", targets: ["Acceptance"]),
+  ],
   dependencies: [
     .package(path: "../tarwin-arch-aarch64"),
     .package(path: "../tarwin-arch-x64"),
@@ -27,16 +32,20 @@ let package = Package(
     .target(
       name: "Acceptance",
       dependencies: [
-        "ProcessControl",
+        "QemuExecutionEvidence",
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
     .target(name: "ProcessControl"),
+    .target(name: "LimitSearch"),
+    .target(
+      name: "QemuExecutionEvidence",
+      dependencies: [.product(name: "TarwinSecurity", package: "tarwin-security")]),
     .target(name: "HostSuites", dependencies: ["ProcessControl"]),
     .target(name: "QemuMatrix", dependencies: ["ProcessControl"]),
     .target(
       name: "QemuSuiteAdapter",
       dependencies: [
-        "ProcessControl",
+        "ProcessControl", "QemuExecutionEvidence",
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
     .target(
@@ -50,9 +59,13 @@ let package = Package(
     .executableTarget(name: "tarwin-host-suites", dependencies: ["HostSuites"]),
     .executableTarget(name: "tarwin-qemu-matrix", dependencies: ["QemuMatrix"]),
     .executableTarget(name: "tarwin-qemu-suite-adapter", dependencies: ["QemuSuiteAdapter"]),
+    .executableTarget(name: "tarwin-reference-preflight", dependencies: ["Acceptance"]),
+    .executableTarget(name: "tarwin-qemu-evidence-preflight", dependencies: ["Acceptance"]),
     .executableTarget(name: "ring-fuzz", dependencies: ["RingFuzz"]),
     .testTarget(
-      name: "AcceptanceTests", dependencies: ["Acceptance", "ProcessControl"], path: "tests/AcceptanceTests"),
+      name: "AcceptanceTests", dependencies: ["Acceptance", "ProcessControl", "QemuExecutionEvidence"], path: "tests/AcceptanceTests"),
+    .testTarget(
+      name: "LimitSearchTests", dependencies: ["LimitSearch"], path: "tests/LimitSearchTests"),
     .testTarget(
       name: "HostSuitesTests", dependencies: ["Acceptance", "HostSuites"],
       path: "tests/HostSuitesTests"),
@@ -100,6 +113,7 @@ let package = Package(
     .testTarget(
       name: "LimitsConformanceTests",
       dependencies: [
+        "LimitSearch",
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
@@ -145,6 +159,6 @@ let package = Package(
       name: "QemuMatrixTests", dependencies: ["ProcessControl", "QemuMatrix"],
       path: "tests/QemuMatrixTests"),
     .testTarget(
-      name: "QemuSuiteAdapterTests", dependencies: ["QemuSuiteAdapter", "ProcessControl"],
+      name: "QemuSuiteAdapterTests", dependencies: ["QemuSuiteAdapter", "ProcessControl", "QemuExecutionEvidence"],
       path: "tests/QemuSuiteAdapterTests"),
   ])

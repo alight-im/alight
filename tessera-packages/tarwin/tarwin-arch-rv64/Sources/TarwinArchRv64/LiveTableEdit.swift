@@ -11,17 +11,28 @@ public enum RvEntryKind: UInt8, Equatable, Sendable {
 /// Classify `entry` at `level`. nil is an encoding the architecture
 /// reserves (a table pointer at level 0 or with U, A or D set, write
 /// without read other than the Zicfiss shadow-stack page, a misaligned
-/// superpage, a NAPOT pattern other than 64 KiB, bits 60:54) or a level the
-/// mode does not have.
+/// superpage, a NAPOT pattern other than 64 KiB, bits 58:54, or bits 60:59
+/// when machine-wide Svrsw60t59b evidence is absent) or a level the mode
+/// does not have. Tarwin keeps extended metadata out of branch entries; the
+/// parameter admits it in leaves, where hardware ignores it.
 @_semantics("tarwin.context.any")
-public func rvEntryKind(_ entry: UInt64, level: UInt8, sv57: Bool) -> RvEntryKind? {
+public func rvEntryKind(
+  _ entry: UInt64,
+  level: UInt8,
+  sv57: Bool,
+  extendedSoftwareBits: Bool = false
+) -> RvEntryKind? {
   guard level <= (sv57 ? 4 : 3) else { return nil }
   if entry & 1 == 0 { return .invalid }
-  guard (entry >> 54) & 0x7f == 0 else { return nil }
+  guard RvExtendedPTEMetadataEncoding.highBitsValid(
+    entry, extendedSoftwareBits: extendedSoftwareBits)
+  else { return nil }
   let rwx = (entry >> 1) & 7
   let ppn = (entry >> 10) & ((UInt64(1) << 44) - 1)
   if rwx == 0 {
-    guard level > 0, entry & 0xd0 == 0, entry >> 61 == 0 else { return nil }
+    guard level > 0, entry & 0xd0 == 0, entry >> 61 == 0,
+      entry & RvExtendedPTEMetadataEncoding.mask == 0
+    else { return nil }
     return .table
   }
   // W without R: reserved with X, the shadow-stack page alone at level 0.
@@ -81,10 +92,17 @@ private let rvLeafIdentityMask: UInt64 = 0xe03f_ffff_ffff_fc20
 /// level.
 @_semantics("tarwin.context.any")
 public func rvLiveEdit(
-  old: UInt64, new: UInt64, level: UInt8, sv57: Bool, svvptc: Bool
+  old: UInt64,
+  new: UInt64,
+  level: UInt8,
+  sv57: Bool,
+  svvptc: Bool,
+  extendedSoftwareBits: Bool = false
 ) -> RvLiveEdit? {
-  guard let oldKind = rvEntryKind(old, level: level, sv57: sv57),
-    let newKind = rvEntryKind(new, level: level, sv57: sv57)
+  guard let oldKind = rvEntryKind(
+    old, level: level, sv57: sv57, extendedSoftwareBits: extendedSoftwareBits),
+    let newKind = rvEntryKind(
+      new, level: level, sv57: sv57, extendedSoftwareBits: extendedSoftwareBits)
   else { return nil }
   if old == new { return .unchanged }
   switch (oldKind, newKind) {
@@ -161,12 +179,28 @@ public struct RvLiveEditSequence: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   public init?(
-    old: UInt64, new: UInt64, virtual: UInt64, level: UInt8, global: Bool, sv57: Bool,
-    svvptc: Bool
+    old: UInt64,
+    new: UInt64,
+    virtual: UInt64,
+    level: UInt8,
+    global: Bool,
+    sv57: Bool,
+    svvptc: Bool,
+    extendedSoftwareBits: Bool = false
   ) {
     guard
-      let edit = rvLiveEdit(old: old, new: new, level: level, sv57: sv57, svvptc: svvptc),
-      let oldKind = rvEntryKind(old, level: level, sv57: sv57),
+      let edit = rvLiveEdit(
+        old: old,
+        new: new,
+        level: level,
+        sv57: sv57,
+        svvptc: svvptc,
+        extendedSoftwareBits: extendedSoftwareBits),
+      let oldKind = rvEntryKind(
+        old,
+        level: level,
+        sv57: sv57,
+        extendedSoftwareBits: extendedSoftwareBits),
       let invalidation = rvLiveEditInvalidation(
         virtual: virtual, level: level, replaced: oldKind, global: global, sv57: sv57),
       let afterInvalid = rvLiveEditInvalidation(

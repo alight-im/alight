@@ -2421,6 +2421,20 @@ tarwin_imsic_claim:
     csrrw a0, 0x15c, zero
     ret
 
+/* Ssqosid srmcfg (CSR 0x181). Numeric CSR operands keep this primitive
+   independent of assembler extension-version spelling; composition calls it
+   only after machine-wide Ssqosid and mstateen0.SRMCFG delegation evidence. */
+.globl tarwin_rv64_read_srmcfg
+tarwin_rv64_read_srmcfg:
+    lpad 0
+    csrr a0, 0x181
+    ret
+.globl tarwin_rv64_write_srmcfg
+tarwin_rv64_write_srmcfg:
+    lpad 0
+    csrw 0x181, a0
+    ret
+
 /* MMIO scalar accesses carry the minimum architectural cross-domain fences:
    an input access is ordered before dependent/following device input and
    ordinary-memory reads, while prior ordinary-memory writes are ordered before

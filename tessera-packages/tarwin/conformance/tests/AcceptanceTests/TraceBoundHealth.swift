@@ -10,7 +10,7 @@ func makeTraceBoundCapture(
   collectionField: String? = nil, measurement: String = "preemption-disabled-critical-section-maximum",
   unit: String = "microseconds", bound: String = "20", samples: String = "4096",
   worst: String = "20", violations: String = "0", terminator: Bool = true,
-  extraField: Bool = false
+  rawSuffix: Bool = true, extraField: Bool = false
 ) throws {
   var lines = [
     "tarwin-trace-bound-health\tv1\t26.11.1",
@@ -27,7 +27,7 @@ func makeTraceBoundCapture(
   ]
   if extraField { lines.append("unexpected\ttrue") }
   if terminator { lines.append("end\ttarwin-trace-bound-health") }
-  lines.append("raw scheduler trace follows")
+  lines.append(rawSuffix ? "raw scheduler trace follows" : "")
   let stem = root.appendingPathComponent(ref.serial).appendingPathComponent(preemptionKey)
     .appendingPathComponent("tarwin-1")
   try FileManager.default.createDirectory(
@@ -68,6 +68,26 @@ private func preemptionVerdict(root: URL, ref: Reference, collection: UUID) -> V
   }
 }
 
+@Test func preemptionTraceComparesItsWorstCaseExactly() throws {
+  let (root, ref, id) = try traceBoundFixture()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  // Binary floating point rounds both of these spellings to twenty. A hard
+  // maximum is a boundary contract, so the first is a violation rather than a
+  // rounded pass and the second remains exactly within it.
+  try makeTraceBoundCapture(
+    root: root, ref: ref, collection: id, worst: "20.0000000000000000000001")
+  #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .missed)
+  try makeTraceBoundCapture(
+    root: root, ref: ref, collection: id, worst: "19.9999999999999999999999")
+  #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .passed)
+
+  for malformed in ["2e1", "+20", "-0", "nan", "inf", "20 "] {
+    try makeTraceBoundCapture(root: root, ref: ref, collection: id, worst: malformed)
+    #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .missing)
+  }
+}
+
 @Test func preemptionTraceEvidenceMustBindCollectionMeasurementAndTerminatorExactly() throws {
   let (root, ref, id) = try traceBoundFixture()
   defer { try? FileManager.default.removeItem(at: root) }
@@ -80,6 +100,8 @@ private func preemptionVerdict(root: URL, ref: Reference, collection: UUID) -> V
   try makeTraceBoundCapture(root: root, ref: ref, collection: id, bound: "20.0")
   #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .missing)
   try makeTraceBoundCapture(root: root, ref: ref, collection: id, terminator: false)
+  #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .missing)
+  try makeTraceBoundCapture(root: root, ref: ref, collection: id, rawSuffix: false)
   #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .missing)
   try makeTraceBoundCapture(root: root, ref: ref, collection: id, extraField: true)
   #expect(preemptionVerdict(root: root, ref: ref, collection: id) == .missing)

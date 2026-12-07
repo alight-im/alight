@@ -454,5 +454,150 @@ func securityCases() -> [GuestCase] {
         keyIsolation(&checks)
       }
     },
+    GuestCase("security.gated-writer") { context in
+      measuredSecurityBehavior(&context, behavior: "page-table-tampering-through-gated-writer") {
+        checks in
+        gatedWriter(&checks)
+      }
+    },
   ]
+}
+
+// MARK: security.gated-writer
+
+// The gated writer is the only path that may ever mutate protected kernel
+// state, and it exists because ordinary mappings of that state must stay
+// non-writable. The case proves the admission predicates by protected role
+// and the writer's exact mask/open/validate/write/close/unmask ordering,
+// including that a close failure is never reported as a write and never
+// restores interrupts beside a possibly open alias.
+private func gatedWriter(_ checks: inout Observations) -> Bool {
+  let rx = MappingRights(writable: false, executable: true, user: false)
+  let rw = MappingRights(writable: true, executable: false, user: false)
+  let rwx = MappingRights(writable: true, executable: true, user: false)
+  let userRX = MappingRights(writable: false, executable: true, user: true)
+  checks.expect(
+    protectedWriteAllowed(.pageTableEntry, role: .kernelCode, mapping: rx),
+    "kernel code may be read-executed in the kernel")
+  checks.expect(
+    !protectedWriteAllowed(.pageTableEntry, role: .kernelCode, mapping: rw),
+    "kernel code is never writable")
+  checks.expect(
+    !protectedWriteAllowed(.pageTableEntry, role: .anonymous, mapping: rwx),
+    "no role is ever writable and executable at once")
+  checks.expect(
+    !protectedWriteAllowed(.pageTableEntry, role: .kernelData, mapping: rx),
+    "kernel data is never executable")
+  checks.expect(
+    protectedWriteAllowed(.pageTableEntry, role: .signedImageCode, mapping: userRX),
+    "signed image code is executable only in user mode")
+  checks.expect(
+    !protectedWriteAllowed(.pageTableEntry, role: .signedImageCode, mapping: rx),
+    "signed image code is not kernel-executable")
+  checks.expect(
+    !protectedWriteAllowed(.pageTableEntry, role: .pageTable, mapping: rw),
+    "a page-table page is never writable through a normal mapping")
+  checks.expect(
+    !protectedWriteAllowed(.pageTableEntry, role: .guestRam, mapping: rx),
+    "guest memory is never executable")
+  checks.expect(
+    protectedWriteAllowed(
+      .handleRights, role: .anonymous, mapping: rw, oldRights: 0b1111, newRights: 0b0101),
+    "handle rights may narrow to a subset")
+  checks.expect(
+    !protectedWriteAllowed(
+      .handleRights, role: .anonymous, mapping: rw, oldRights: 0b0101, newRights: 0b0111),
+    "handle rights may never widen through the writer")
+  checks.expect(
+    !protectedWriteAllowed(
+      .entitlementRecord, role: .anonymous, mapping: rw, oldRights: 0, newRights: 1),
+    "an entitlement record cannot gain a bit it never held")
+  checks.expect(
+    protectedWriteAllowed(
+      .codeSigningState, role: .anonymous, mapping: rw, codeStateValid: true),
+    "code-signing state writes need the owner's exact validation")
+  checks.expect(
+    !protectedWriteAllowed(
+      .codeSigningState, role: .anonymous, mapping: rw, codeStateValid: false),
+    "unvalidated code-signing state is never written")
+
+  // The writer masks interrupts before inspecting its reentrancy state and
+  // restores exactly the token the mask returned, even for a nested refusal.
+  var sequence: UInt64 = 0
+  var operations: UInt64 = 0
+  func operation(_ code: UInt64) {
+    sequence |= code << (operations * 8)
+    operations &+= 1
+  }
+  var writer = GatedWriter()
+  let written = writer.write(
+    validate: {
+      operation(3)
+      return true
+    },
+    maskInterrupts: {
+      operation(1)
+      return 41
+    },
+    openAlias: {
+      operation(2)
+      return true
+    },
+    writeBytes: {
+      operation(4)
+      return true
+    },
+    closeAlias: {
+      operation(5)
+      return true
+    },
+    unmaskInterrupts: { token in
+      if token == 41 { operation(6) }
+    })
+  checks.expect(written == .written, "a validated write completes")
+  checks.expect(
+    operations == 6 && sequence == 0x060504030201,
+    "the writer masks, opens, validates, writes, closes and only then unmasks")
+
+  operations = 0
+  sequence = 0
+  let invalid = writer.write(
+    validate: { false },
+    maskInterrupts: { 7 },
+    openAlias: { true },
+    writeBytes: {
+      operation(9)
+      return true
+    },
+    closeAlias: { true },
+    unmaskInterrupts: { _ in })
+  checks.expect(invalid == .invalid, "a failed validation is not a write")
+  checks.expect(operations == 0, "a failed validation never reaches the write")
+
+  operations = 0
+  sequence = 0
+  let closeFails = writer.write(
+    validate: { true },
+    maskInterrupts: { 3 },
+    openAlias: { true },
+    writeBytes: { true },
+    closeAlias: { false },
+    unmaskInterrupts: { _ in operation(9) })
+  checks.expect(closeFails == .aliasCloseFailed, "a close failure is its own outcome")
+  checks.expect(
+    operations == 0,
+    "a close failure never restores interrupts beside a possibly open alias")
+  operations = 0
+  sequence = 0
+  let afterFatal = writer.write(
+    validate: { true },
+    maskInterrupts: { 3 },
+    openAlias: { true },
+    writeBytes: { true },
+    closeAlias: { true },
+    unmaskInterrupts: { _ in })
+  checks.expect(
+    afterFatal == .busy,
+    "the writer stays busy after a fatal close failure rather than racing the unknown alias")
+  return true
 }

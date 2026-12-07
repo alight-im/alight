@@ -13,11 +13,6 @@ let bootUpdateBehaviorNames = [
 func bootUpdateCoverageHealth(
   root: String, ref: Reference, key: String, collection: UUID
 ) -> CoverageHealth? {
-  guard let behavior = bootUpdateBehaviorNames[key] else { return nil }
-  return behaviorCoverageHealth(
-    root: root, ref: ref, key: key, collection: collection,
-    rowKind: "boot-update-behavior",
-    header: "tarwin-boot-update-health\tv1\t26.11.1",
-    terminator: "end\ttarwin-boot-update-health",
-    behaviors: [behavior])
+  guard bootUpdateBehaviorNames[key] != nil else { return nil }
+  return catalogBehaviorCoverageHealth(root: root, ref: ref, key: key, collection: collection)
 }
