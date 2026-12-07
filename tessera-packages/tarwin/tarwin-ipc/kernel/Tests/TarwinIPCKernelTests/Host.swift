@@ -266,6 +266,9 @@ final class Host: @unchecked Sendable {
     return (name, pages)
   }
 
+  /// Times test memory handed a writable response span to kernel composition.
+  var writableAccesses = 0
+
   /// Ranges pinned for port rings and not yet returned.
   var ringPinCount: Int {
     condition.lock()
@@ -613,7 +616,8 @@ struct Memory: ChannelUserInput, ChannelUserOutput {
     bytes: Range<UInt64>, names: Range<UInt64>,
     _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> CallResult
   ) -> CallResult? {
-    body(raw(bytes), raw(names).bindMemory(to: UInt64.self))
+    host.writableAccesses += 1
+    return body(raw(bytes), raw(names).bindMemory(to: UInt64.self))
   }
 }
 

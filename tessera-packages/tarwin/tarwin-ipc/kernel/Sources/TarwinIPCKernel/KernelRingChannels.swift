@@ -219,7 +219,11 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
 /// is carried out and its completion finished under the channel's lock and
 /// then the port's, unless it was cancelled first; a cancelled operation
 /// (`Port.cancel`, or its handle name closed) is never also carried out, and
-/// completes as Cancelled. A thread whose turn found nothing to return is
+/// completes as Cancelled. A successful write is routed through the joined
+/// asynchronous-call table before the channel is unlocked, so a service
+/// response submitted through a ring ends its `Channel.call` exactly as one
+/// written by the system call does. A thread whose turn found nothing to
+/// return is
 /// already enrolled as a sleeper by then, and is woken by the completions
 /// it produces itself; one that may not sleep takes its turn again, so
 /// `Port.enter` never reports that nothing is ready while the operations it
@@ -403,6 +407,9 @@ public struct KernelRingPortContext<
     var transfers = self.transfers
     var lifecycle = self.lifecycle
     var preparedCapture = false
+    let routing = self.routing
+    let objects = unsafe ports.calls.space
+    let machine = ports.calls.machine
     defer { self.transfers = transfers }
     if count > 64 {
       refusal = 6
@@ -469,6 +476,7 @@ public struct KernelRingPortContext<
             }
           }
           settled = true
+          var published = false
           finish(operation, port: koid) {
             let status: ChannelStatus
             if copyOnWrite {
@@ -497,10 +505,24 @@ public struct KernelRingPortContext<
               }
             }
             guard status == .ok else { return failed(channelError(status)) }
+            published = true
             var packet = PortPacket()
             packet.result0 = length
             packet.result1 = count
             return packet
+          }
+          // A ring write is the same channel mutation as the system-call
+          // form. In particular a service response it publishes can be the
+          // head reply of an asynchronous Channel.call; route that call to
+          // its completion port before this pair is unlocked. Doing it after
+          // `finish` rather than inside its packet closure keeps the port
+          // lock nesting one deep: the write operation's completion is
+          // finished first, then routing may park separate reply work on
+          // the caller's port.
+          if published, let routing {
+            unsafe routing.route(
+              &pair, objects: objects, machine: machine, transfers: &transfers,
+              retire: { unsafe lifecycle.retire($0) }, notify: notify)
           }
           return CallResult()
         }

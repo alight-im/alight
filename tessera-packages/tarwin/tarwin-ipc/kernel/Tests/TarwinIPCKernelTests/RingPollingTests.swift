@@ -324,6 +324,7 @@ private struct HostRingPollComposition: KernelRingPollComposition {
 
   let host: Host
   var routing: KernelCallRouting? = nil
+  var bufferAccounts: [UInt64: UInt64] = [:]
   var channels: UnsafePointer<KernelChannelSpace> { UnsafePointer(host.channels) }
 
   func transfers(for calls: KernelCallContext<Host.Machine>) -> ChannelWriteNoPageTransfers {
@@ -335,20 +336,25 @@ private struct HostRingPollComposition: KernelRingPollComposition {
   ) -> HostUserMemory {
     HostUserMemory(host: host)
   }
+
+  func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
+    bufferAccounts[process.pointee.koid] ?? 0
+  }
 }
 
 private typealias PollChannels = KernelRingChannelComposition<HostRingPollComposition>
 
-private func channelPoller(_ host: Host, routing: KernelCallRouting? = nil)
-  -> KernelRingChannelPoller<PollChannels>
-{
+private func channelPoller(
+  _ host: Host, routing: KernelCallRouting? = nil, bufferAccounts: [UInt64: UInt64] = [:]
+) -> KernelRingChannelPoller<PollChannels> {
   KernelRingChannelPoller(
     polling: UnsafePointer(host.polling!), cpu: 0,
     machine: Host.Machine(
       host: host, threadSlot: host.threadCount - 1, cpuSlot: host.threadCount - 1,
       objectWait: false),
     channels: PollChannels(
-      composition: HostRingPollComposition(host: host, routing: routing)))
+      composition: HostRingPollComposition(
+        host: host, routing: routing, bufferAccounts: bufferAccounts)))
 }
 
 private func grant(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
@@ -400,6 +406,31 @@ final class KernelRingChannelPollingTests: XCTestCase {
     XCTAssertEqual(user.kernel.take(b).bytes, [4, 5, 6])
     XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 0))
     XCTAssertEqual(user.completions(), [])
+  }
+
+  /// The polling thread has no user footprint of its own: copied bytes a
+  /// service queues through its rings are charged to that service's buffer
+  /// account exactly as a `Channel.write` entered by one of its threads.
+  func testPolledChannelBytesAreChargedToTheService() {
+    let host = Host(channels: 2, messages: 4, portCapacity: 16, pollCPUs: 1)
+    let process = host.process(handles: 16)
+    let account = host.channels.pointee.accounts!.open(0)!
+    let user = ChannelRingUser(host, process)
+    let (a, b) = user.kernel.createPair()
+    XCTAssertTrue(grant(host, process))
+    var cpu = channelPoller(host, bufferAccounts: [process.pointee.koid: account])
+
+    user.store([1, 2, 3, 4, 5])
+    user.write(key: 1, a, count: 5)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 1))
+    XCTAssertEqual(user.completions().map(\.error), [0])
+    XCTAssertEqual(host.channels.pointee.accounts!.bytes(account), 5)
+
+    user.read(key: 2, b, offset: 1600, capacity: 8)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 1))
+    XCTAssertEqual(user.completions().map(\.error), [0])
+    XCTAssertEqual(user.load(5, at: 1600), [1, 2, 3, 4, 5])
+    XCTAssertEqual(host.channels.pointee.accounts!.bytes(account), 0)
   }
 
   /// A message's handles move through a polled ring as through the calls.

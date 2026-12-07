@@ -180,11 +180,12 @@ and the port space's settling withdraws a port when it shuts it.
   joined `Channel.call` records as a `Port.enter` turn does, and after each
   turn, with no lock held, it carries out what is parked on the port
   (`KernelRingPortContext.drain`): the operations just consumed and the
-  replies of earlier calls. The composition supplies `RingPollChannels`,
-  which builds the service's ring port context on the polling thread: the
-  channel space, transfers and call routing its own threads have, and user
-  memory that reaches the service's address space from a thread that runs
-  in none.
+  replies of earlier calls. `KernelRingChannelComposition` is the production
+  `RingPollChannels` adapter; its composition supplies the channel space,
+  transfers, call routing and buffer-account stamp the service's own threads
+  have, plus user memory that reaches the service's address space from a
+  thread that runs in none. Ring writes are therefore charged to the
+  service's footprint exactly as writes entered by its threads are.
 
 `KernelRingPoller`'s turns use `CorePortRingWork` over the machine's ring
 backend alone; it is for a kernel that composes `Port.enter` over
@@ -508,9 +509,14 @@ first, so the messages of a channel are written in submission order
 whichever thread entered. Each operation is carried out and finished under
 the table, the pair and the port; one that `Port.cancel` or the close of
 its handle name reached first is not carried out and completes as
-Cancelled. Completions carry what the calls return: byte and handle counts
-in the two result words, and for BufferTooSmall the bytes the message needs
-in the detail word and its handles in the second result word.
+Cancelled. A write that publishes a message is routed through the joined
+asynchronous-call table before its pair is unlocked, so a service response
+written through the ring completes the caller's `Channel.call` exactly as a
+response written by the system call does; the write surface does not strand
+a matched reply as ordinary queued input. Completions carry what the calls
+return: byte and handle counts in the two result words, and for
+BufferTooSmall the bytes the message needs in the detail word and its
+handles in the second result word.
 
 A read's byte and handle counts are output capacities, not input dimensions:
 the drain narrows them to one maximum legal message (65,536 bytes and 64
@@ -652,6 +658,21 @@ closes them all, so a refused batch moves nothing and a repeated object
 identifier correctly arrives as two independent capabilities to the same
 object. Directory registration, lookup and withdrawal walk one hash chain
 and are scale-benchmarked with 16 and 16,384 unrelated objects.
+
+The same package carries the production service endpoint runtimes. On the
+server, `ServiceLoop` validates the wire header, dispatches only the body
+and handles to generated service code, owns the response header and exact
+error body, and uses the fused reply-and-receive operation whenever the
+transport has it. On the client, `ServiceClient` is the fixed-storage
+runtime generated RIDL clients use over blocking `Channel.call`: it writes the
+request header apart from the transaction LibTessera owns, supplies canonical
+padding, enters the transport once, matches the response transaction and
+ordinal against the transaction actually sent, validates exact error replies
+and closes handles attached to a response too malformed to dispatch. Method
+argument and result coding remains generated; the runtime owns the transport
+identity and ownership rules no generated method may reinterpret.
+`ServiceClientBenchmarkTests` measures repeated calls at small and large
+completed-call history and fails when their cost grows.
 
 ```sh
 cd services

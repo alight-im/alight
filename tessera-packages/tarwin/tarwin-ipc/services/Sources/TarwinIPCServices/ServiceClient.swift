@@ -1,0 +1,246 @@
+import TarwinIPC
+
+/// What the blocking channel transport reports for one entered call.
+///
+/// A user-space implementation of this protocol is the direct adapter over
+/// LibTessera's blocking `Channel.call`. `response` means the transport
+/// copied a response into the supplied buffers; `serviceError` means the
+/// kernel already recognized an exact error reply and copied its structured
+/// error into the completion rather than copying response body bytes;
+/// `failure` means the call itself ended without a usable response. The
+/// structured value is transport evidence in all three cases: this package
+/// validates the service-error edge before exposing it.
+public enum ServiceClientTransportOutcome: Equatable {
+  case response(bytes: Int, handles: Int)
+  case serviceError(ServiceWireError)
+  case failure(ServiceWireError)
+}
+
+/// The channel edge one blocking service client uses. The runtime owns the
+/// fixed wire header apart from the transaction, canonical padding and
+/// response identity validation; the conformance owns transaction freshness,
+/// entry into the channel and ownership of handles that arrive attached to a
+/// response the runtime refuses to dispatch.
+public protocol ServiceClientChannel: ~Copyable {
+  /// Perform one blocking `Channel.call`. The implementation is the
+  /// transport specified by LibTessera: before entering the kernel it writes
+  /// a fresh nonzero transaction identifier into the first eight bytes of
+  /// `request`, and the kernel matches the reply to that transaction. Request
+  /// handles are under the channel's ordinary ownership rules once this
+  /// operation is entered. The response buffers are caller-pinned for the
+  /// operation and are never retained by the transport.
+  mutating func call(
+    request: UnsafeMutableRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<UInt64>,
+    response: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceClientTransportOutcome
+
+  /// Close response handles the runtime will not hand to generated decoding.
+  /// A malformed response can still have moved capabilities into the client;
+  /// neither silently keeping them nor dispatching them as though the message
+  /// were understood preserves ownership. The transport knows how to close
+  /// names in this process's table.
+  mutating func closeUndispatchedResponseHandles(
+    _ handles: UnsafeMutableBufferPointer<UInt64>, count: Int)
+}
+
+/// The body encoding edge of one generated service method. The encoder
+/// writes only bytes after the 24-byte wire header, stages handles in field
+/// order and returns exact counts. Nil means the arguments or output shape
+/// are invalid; nothing is then offered to the channel and the handles remain
+/// the caller's responsibility.
+public protocol ServiceClientRequestEncoder {
+  mutating func encodeRequestBody(
+    into body: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<UInt64>
+  ) -> (bytes: Int, handles: Int)?
+}
+
+/// Why one call cannot produce a typed service reply. Transport errors keep
+/// their structured kernel error exactly. Malformed generated requests never
+/// enter the channel; malformed transport or response evidence is not decoded
+/// as a service result by partial-header guessing.
+public enum ServiceClientFailure: Equatable {
+  case malformedRequest
+  case malformedTransport
+  case malformedResponse
+  case responseIdentityMismatch
+  case transport(ServiceWireError)
+}
+
+/// The validated outcome of one blocking service call. A successful reply
+/// exposes the response version and only the protocol-defined high flag bits
+/// because method versioning belongs to generated code, while the transaction,
+/// ordinal and low transport shape have already been proved. The body count
+/// is the canonical padded body byte count after the fixed header; generated
+/// decoding reads from the caller's response buffer and still performs its
+/// own field and trailing-padding validation.
+public enum ServiceClientOutcome: Equatable {
+  case reply(version: UInt32, flags: UInt32, bodyBytes: Int, handles: Int)
+  case serviceError(ServiceWireError)
+  case failed(ServiceClientFailure)
+}
+
+/// Fixed-storage client half of the synchronous service transport (Tarwin
+/// §16.4 rule 5, LibTessera §10.3).
+///
+/// Generated RIDL clients supply method-specific body encoding and decoding.
+/// This runtime supplies the parts no generated method may reinterpret: the
+/// fixed request header apart from the transaction LibTessera owns, canonical
+/// zero final padding, one entry into the blocking channel transport,
+/// response transaction and ordinal matching against the transaction the
+/// transport actually sent, rejection of request/event contamination, exact
+/// error-reply shape and ownership cleanup for handles attached to a response
+/// that cannot be dispatched. It allocates nothing and keeps no message
+/// history.
+public enum ServiceClient {
+
+  /// Close only the handle-prefix evidence that can legally be closed. Counts
+  /// outside the transport buffer are malformed before this point; clamping
+  /// here is containment of bad transport evidence, not acceptance of it.
+  private static func closeResponseHandles<Channel: ServiceClientChannel & ~Copyable>(
+    channel: inout Channel,
+    handles: UnsafeMutableBufferPointer<UInt64>,
+    count: Int
+  ) {
+    let closable = max(0, min(count, handles.count))
+    if closable != 0 {
+      unsafe channel.closeUndispatchedResponseHandles(handles, count: closable)
+    }
+  }
+
+  /// Encode, send and validate one blocking request–reply call.
+  ///
+  /// `request` and `response` are independent caller-pinned message buffers,
+  /// each at least the fixed 24-byte header and no larger than one channel
+  /// message. `requestHandles` and `responseHandles` are the matching fixed
+  /// transport arrays. `protocolFlags` carries only the protocol-defined
+  /// bits above the wire format's three transport bits; setting a low bit is
+  /// a malformed generated request because response, error and event routing
+  /// are never method data. The generated encoder runs before the channel is
+  /// entered; if its counts are impossible, no request handles move and the
+  /// result is `.failed(.malformedRequest)`.
+  ///
+  /// Once the transport is entered, request-handle ownership is exactly the
+  /// channel's contract. A well-formed service error is returned as structured
+  /// service evidence whether the transport classified it directly or the
+  /// response carried the exact wire error reply. Every other response shape
+  /// is validated before generated decoding may consume it; handles attached
+  /// to malformed evidence are closed through the transport.
+  @_semantics("tarwin.context.any")
+  public static func call<
+    Channel: ServiceClientChannel & ~Copyable,
+    Encoder: ServiceClientRequestEncoder
+  >(
+    channel: inout Channel,
+    ordinal: UInt64,
+    version: UInt32,
+    protocolFlags: UInt32 = 0,
+    encoder: inout Encoder,
+    request: UnsafeMutableRawBufferPointer,
+    requestHandles: UnsafeMutableBufferPointer<UInt64>,
+    response: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceClientOutcome {
+    precondition(request.count >= ServiceWireFormat.headerBytes && request.count <= 65_536)
+    precondition(response.count >= ServiceWireFormat.headerBytes && response.count <= 65_536)
+    precondition(requestHandles.count <= 64)
+    precondition(responseHandles.count <= 64)
+
+    // Transaction zero is not a publishable request; it is only the
+    // deterministic scratch value in this pre-transport header. LibTessera's
+    // `Channel.call` owns freshness and replaces these eight bytes before
+    // entering the kernel, which is why this runtime never mints a second
+    // transaction of its own. The low three flag bits are transport shape and
+    // likewise stay owned here; generated protocols may use only the high
+    // bits the wire format preserves for protocol data.
+    guard protocolFlags & ServiceWireFormat.definedFlags == 0 else {
+      return .failed(.malformedRequest)
+    }
+    var headerWriter = unsafe ServiceWireWriter(into: request)
+    guard headerWriter.writeUInt64(0), headerWriter.writeUInt64(ordinal),
+      headerWriter.writeUInt32(protocolFlags), headerWriter.writeUInt32(version),
+      headerWriter.position == ServiceWireFormat.headerBytes
+    else { return .failed(.malformedRequest) }
+
+    let requestBodyCapacity = request.count - ServiceWireFormat.headerBytes
+    guard let encoded = unsafe encoder.encodeRequestBody(
+      into: UnsafeMutableRawBufferPointer(
+        start: request.baseAddress?.advanced(by: ServiceWireFormat.headerBytes),
+        count: requestBodyCapacity),
+      handles: requestHandles)
+    else { return .failed(.malformedRequest) }
+    guard encoded.bytes >= 0, encoded.bytes <= requestBodyCapacity,
+      encoded.handles >= 0, encoded.handles <= requestHandles.count,
+      let padding = ServiceWireFormat.padding(before: encoded.bytes, alignment: 8),
+      encoded.bytes + padding <= requestBodyCapacity
+    else { return .failed(.malformedRequest) }
+    for index in encoded.bytes..<(encoded.bytes + padding) {
+      unsafe request[ServiceWireFormat.headerBytes + index] = 0
+    }
+
+    let requestBytes = ServiceWireFormat.headerBytes + encoded.bytes + padding
+    let outcome = unsafe channel.call(
+      request: UnsafeMutableRawBufferPointer(start: request.baseAddress, count: requestBytes),
+      requestHandles: UnsafeBufferPointer(
+        start: requestHandles.baseAddress, count: encoded.handles),
+      response: response,
+      responseHandles: responseHandles)
+
+    switch outcome {
+    case .failure(let error):
+      return .failed(.transport(error))
+    case .serviceError(let error):
+      return error.isWireExact ? .serviceError(error) : .failed(.malformedTransport)
+    case .response(let byteCount, let handleCount):
+      let sentBytes = unsafe UnsafeRawBufferPointer(start: request.baseAddress, count: requestBytes)
+      guard let sent = unsafe ServiceWireHeader(parsing: sentBytes), sent.isRequest,
+        sent.ordinal == ordinal, sent.flags == protocolFlags, sent.version == version
+      else {
+        unsafe closeResponseHandles(channel: &channel, handles: responseHandles, count: handleCount)
+        return .failed(.malformedTransport)
+      }
+      guard byteCount >= 0, byteCount <= response.count,
+        handleCount >= 0, handleCount <= responseHandles.count
+      else {
+        unsafe closeResponseHandles(channel: &channel, handles: responseHandles, count: handleCount)
+        return .failed(.malformedTransport)
+      }
+      guard byteCount >= ServiceWireFormat.headerBytes,
+        (byteCount - ServiceWireFormat.headerBytes) & 7 == 0
+      else {
+        unsafe closeResponseHandles(channel: &channel, handles: responseHandles, count: handleCount)
+        return .failed(.malformedResponse)
+      }
+      let responseBytes = unsafe UnsafeRawBufferPointer(start: response.baseAddress, count: byteCount)
+      guard let responseHeader = unsafe ServiceWireHeader(parsing: responseBytes),
+        responseHeader.isResponse
+      else {
+        unsafe closeResponseHandles(channel: &channel, handles: responseHandles, count: handleCount)
+        return .failed(.malformedResponse)
+      }
+      guard responseHeader.transaction == sent.transaction, responseHeader.ordinal == ordinal else {
+        unsafe closeResponseHandles(channel: &channel, handles: responseHandles, count: handleCount)
+        return .failed(.responseIdentityMismatch)
+      }
+
+      if responseHeader.kind == .errorResponse {
+        guard byteCount == ServiceWireFormat.headerBytes + 16, handleCount == 0 else {
+          unsafe closeResponseHandles(channel: &channel, handles: responseHandles, count: handleCount)
+          return .failed(.malformedResponse)
+        }
+        guard let error = unsafe serviceResponseError(responseBytes) else {
+          return .failed(.malformedResponse)
+        }
+        return .serviceError(error)
+      }
+
+      return .reply(
+        version: responseHeader.version,
+        flags: responseHeader.flags & ~ServiceWireFormat.definedFlags,
+        bodyBytes: byteCount - ServiceWireFormat.headerBytes,
+        handles: handleCount)
+    }
+  }
+}

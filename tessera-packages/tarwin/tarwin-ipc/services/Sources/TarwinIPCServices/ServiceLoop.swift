@@ -63,12 +63,20 @@ public enum ServiceLoopAnswer {
   /// block; a generated encoder that already included that padding therefore
   /// publishes the same bytes as one that did not.
   case reply(bodyBytes: Int, handles: Int)
+  /// Reply successfully and carry protocol-defined bits above the wire
+  /// format's transport bits. The low response, error and event bits remain
+  /// owned by the loop; setting one here is an invalid service answer.
+  case replyWithProtocolFlags(bodyBytes: Int, handles: Int, protocolFlags: UInt32)
   /// Reply with exactly one 16-byte Error body. The response keeps the
   /// request's transaction, ordinal and protocol version and has RESPONSE
   /// and ERROR set. An error answer carries no handles, as the wire contract
   /// requires; a handler must consume or close any response handles it does
   /// not answer with before returning this case.
   case error(ServiceWireError)
+  /// Reply with one exact Error body and protocol-defined high flag bits.
+  /// The exact-error contract is unchanged; the low transport bits remain
+  /// owned by the loop.
+  case errorWithProtocolFlags(ServiceWireError, protocolFlags: UInt32)
 }
 
 /// A service implementation reached by `ServiceLoop`. The ordinal and
@@ -121,19 +129,22 @@ public struct ServiceLoopReport: Equatable, Sendable {
 public enum ServiceLoop {
 
   /// Write the 24-byte response header. The ordinal and version are copied
-  /// from the request, the transaction exactly matches it, and bit 0 is the
-  /// RESPONSE flag. ERROR replies additionally set bit 1.
+  /// from the request, the transaction exactly matches it, bit 0 is RESPONSE,
+  /// ERROR replies additionally set bit 1, and `protocolFlags` carries only
+  /// the protocol-defined bits above those transport bits.
   // Invariant: `message` has at least 24 bytes, proved by the caller before
   // dispatch; the header write is fixed-width and cannot fail.
   private static func writeHeader(
     into message: UnsafeMutableRawBufferPointer,
-    transaction: UInt64, ordinal: UInt64, version: UInt32, error: Bool
+    transaction: UInt64, ordinal: UInt64, version: UInt32, error: Bool,
+    protocolFlags: UInt32
   ) {
+    let transport = error
+      ? ServiceWireFormat.responseFlag | ServiceWireFormat.errorFlag
+      : ServiceWireFormat.responseFlag
     let header = ServiceWireHeader(
       transaction: transaction, ordinal: ordinal,
-      flags: error
-        ? ServiceWireFormat.responseFlag | ServiceWireFormat.errorFlag
-        : ServiceWireFormat.responseFlag,
+      flags: transport | protocolFlags,
       version: version)
     // The caller proved a nonzero transaction and the loop's fixed 40-byte
     // storage, so this exact legal response header cannot fail to write.
@@ -145,9 +156,12 @@ public enum ServiceLoop {
   private static func writeError(
     _ error: ServiceWireError,
     into message: UnsafeMutableRawBufferPointer,
-    transaction: UInt64, ordinal: UInt64, version: UInt32
+    transaction: UInt64, ordinal: UInt64, version: UInt32,
+    protocolFlags: UInt32 = 0
   ) {
-    unsafe writeHeader(into: message, transaction: transaction, ordinal: ordinal, version: version, error: true)
+    unsafe writeHeader(
+      into: message, transaction: transaction, ordinal: ordinal, version: version,
+      error: true, protocolFlags: protocolFlags)
     var bodyWriter = unsafe ServiceWireWriter(
       into: unsafe UnsafeMutableRawBufferPointer(
         start: message.baseAddress?.advanced(by: ServiceWireFormat.headerBytes), count: 16))
@@ -245,24 +259,41 @@ public enum ServiceLoop {
 
       let responseBytes: Int
       let responseHandles: Int
+      var reply: (bodyBytes: Int, handles: Int, protocolFlags: UInt32)? = nil
+      var errorAnswer: (error: ServiceWireError, protocolFlags: UInt32)? = nil
       switch answer {
       case .reply(let bodyBytes, let handleCount):
-        let validCounts = bodyBytes >= 0 && bodyBytes <= bodyCapacity
-          && handleCount >= 0 && handleCount <= handles.count
+        reply = (bodyBytes, handleCount, 0)
+        errorAnswer = nil
+      case .replyWithProtocolFlags(let bodyBytes, let handleCount, let protocolFlags):
+        reply = (bodyBytes, handleCount, protocolFlags)
+        errorAnswer = nil
+      case .error(let error):
+        reply = nil
+        errorAnswer = (error, 0)
+      case .errorWithProtocolFlags(let error, let protocolFlags):
+        reply = nil
+        errorAnswer = (error, protocolFlags)
+      }
+
+      if let reply {
+        let validCounts = reply.bodyBytes >= 0 && reply.bodyBytes <= bodyCapacity
+          && reply.handles >= 0 && reply.handles <= handles.count
+          && reply.protocolFlags & ServiceWireFormat.definedFlags == 0
         var paddedBodyBytes: Int?
-        if validCounts, let padding = ServiceWireFormat.padding(before: bodyBytes, alignment: 8),
-          bodyBytes + padding <= bodyCapacity
-        { paddedBodyBytes = bodyBytes + padding }
+        if validCounts, let padding = ServiceWireFormat.padding(before: reply.bodyBytes, alignment: 8),
+          reply.bodyBytes + padding <= bodyCapacity
+        { paddedBodyBytes = reply.bodyBytes + padding }
         if let paddedBodyBytes {
           // Final padding is part of the canonical wire spelling, not data
           // owned by the method encoder. The loop supplies it once here; an
           // encoder that already finished on the boundary needs no more.
-          for index in bodyBytes..<paddedBodyBytes { unsafe message[24 + index] = 0 }
+          for index in reply.bodyBytes..<paddedBodyBytes { unsafe message[24 + index] = 0 }
           unsafe writeHeader(
             into: message, transaction: transaction, ordinal: ordinal, version: version,
-            error: false)
+            error: false, protocolFlags: reply.protocolFlags)
           responseBytes = 24 + paddedBodyBytes
-          responseHandles = handleCount
+          responseHandles = reply.handles
         } else {
           // A service implementation that violates its own answer contract
           // cannot be allowed to publish a malformed response. Unsupported is
@@ -275,22 +306,25 @@ public enum ServiceLoop {
           responseHandles = 0
           report.errors &+= 1
         }
-      case .error(let error):
+      } else if let errorAnswer {
         // A handler's error is untrusted wire data like its byte count. A
         // malformed structured error cannot be published merely because it
         // fits the 16-byte body: clients and Channel.call's completion
         // mapping rely on exact ownership, flags and detail shape. Report
         // the implementation defect as the exact service-visible refusal
         // instead, without inventing a second error channel.
-        let exact = error.isWireExact
-          ? error
+        let validFlags = errorAnswer.protocolFlags & ServiceWireFormat.definedFlags == 0
+        let exact = errorAnswer.error.isWireExact && validFlags
+          ? errorAnswer.error
           : ServiceWireError(code: 10, subsystem: 0, flags: 0, detail: 0)
         unsafe writeError(
           exact, into: message, transaction: transaction, ordinal: ordinal,
-          version: version)
+          version: version, protocolFlags: validFlags ? errorAnswer.protocolFlags : 0)
         responseBytes = 40
         responseHandles = 0
         report.errors &+= 1
+      } else {
+        preconditionFailure("one normalized service answer is always present")
       }
 
       switch unsafe channel.replyAndReceive(

@@ -391,7 +391,9 @@ struct TaskGate: NativeGate {
                               first: CrashReporterCalls(context: tasks),
                               second: CallProviderRouter(
                                 first: SystemInfoCalls(context: tasks),
-                                second: DebugCalls(context: tasks))))))))))))))))
+                                second: CallProviderRouter(
+                                  first: DebugCalls(context: tasks),
+                                  second: ExceptionControlCalls(context: tasks)))))))))))))))))
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
       dispatchCall(
@@ -888,18 +890,23 @@ extension TaskKernel {
     }
   }
 
-  /// Seal the kernel's resource registry with one `Launch` resource, and
-  /// one resource that is not registered.
-  func resources() -> (launch: UnsafePointer<ObjectHeader>, other: UnsafePointer<ObjectHeader>) {
+  /// Seal the kernel's resource registry with one `Launch` resource, one
+  /// `Debug` resource, and one resource that is not registered.
+  func resources() -> (
+    launch: UnsafePointer<ObjectHeader>, other: UnsafePointer<ObjectHeader>,
+    debug: UnsafePointer<ObjectHeader>
+  ) {
     let slots = slab(ResourceSlot.self, TarwinResourceKind.kindCount)
     slots.initialize(repeating: ResourceSlot())
     let directory = slab(ResourceDirectory.self, 1)
     directory.initializeElement(at: 0, to: ResourceDirectory(slots: slots)!)
     let launch = object(TarwinKind.resource, rights: ResourceDirectory.maximumRights)
+    let debug = object(TarwinKind.resource, rights: ResourceDirectory.maximumRights)
     precondition(directory[0].register(launch.pointee, kind: .launch) == .created)
+    precondition(directory[0].register(debug.pointee, kind: .debug) == .created)
     directory[0].seal()
     tasks.pointee.bind(resources: UnsafePointer(directory.baseAddress!))
-    return (launch, object(TarwinKind.resource, rights: ResourceDirectory.maximumRights))
+    return (launch, object(TarwinKind.resource, rights: ResourceDirectory.maximumRights), debug)
   }
 }
 

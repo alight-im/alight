@@ -266,6 +266,11 @@ extension LibTessera {
   }
 
   /// Registers the channel a crash report for this process is written to.
+  /// The call requires the `tessera.debug.crash` entitlement and Write on
+  /// `channel`; a later registration atomically replaces the earlier one.
+  /// Fatal-fault evidence arrives as one unsolicited `TarwinCrash/report`
+  /// channel event decoded by `CrashReport`, produced by the system before
+  /// termination rather than by the crashing process.
   public mutating func crashSetReporter(_ channel: Handle) throws(TesseraError) {
     _ = try call(TarwinCall.crashSetReporter, channel.raw)
   }

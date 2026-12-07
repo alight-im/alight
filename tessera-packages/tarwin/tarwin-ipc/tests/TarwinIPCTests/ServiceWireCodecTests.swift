@@ -281,25 +281,30 @@ final class ServiceWireCodecTests: XCTestCase {
     var bytes = [UInt8](repeating: 0, count: 32)
     let encoded = bytes.withUnsafeMutableBytes { output -> (Bool, Int?) in
       var writer = unsafe ServiceWireWriter(into: output)
-      let ok = writer.writeInt32(-0x1234_5678)
+      let ok = writer.writeInt8(-2)
+        && writer.writeInt16(-0x1234)
+        && writer.writeInt32(-0x1234_5678)
         && writer.writeInt64(-0x0102_0304_0506_0708)
       return (ok, writer.finish())
     }
     XCTAssertEqual(encoded.0, true)
     XCTAssertEqual(encoded.1, 16)
     XCTAssertEqual(Array(bytes[0..<16]), [
-      0x88, 0xa9, 0xcb, 0xed, 0, 0, 0, 0,
+      0xfe, 0, 0xcc, 0xed, 0x88, 0xa9, 0xcb, 0xed,
       0xf8, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
     ])
-    let decoded = bytes[0..<16].withUnsafeBytes { input -> (Int32, Int64, Bool)? in
+    let decoded = bytes[0..<16].withUnsafeBytes { input -> (Int8, Int16, Int32, Int64, Bool)? in
       var reader = unsafe ServiceWireReader(reading: input)
-      guard let word = reader.readInt32(), let wide = reader.readInt64()
+      guard let byte = reader.readInt8(), let short = reader.readInt16(),
+        let word = reader.readInt32(), let wide = reader.readInt64()
       else { return nil }
-      return (word, wide, reader.finish())
+      return (byte, short, word, wide, reader.finish())
     }
-    XCTAssertEqual(decoded?.0, -0x1234_5678)
-    XCTAssertEqual(decoded?.1, -0x0102_0304_0506_0708)
-    XCTAssertEqual(decoded?.2, true)
+    XCTAssertEqual(decoded?.0, -2)
+    XCTAssertEqual(decoded?.1, -0x1234)
+    XCTAssertEqual(decoded?.2, -0x1234_5678)
+    XCTAssertEqual(decoded?.3, -0x0102_0304_0506_0708)
+    XCTAssertEqual(decoded?.4, true)
   }
 
   func testStructuredErrorBodyRoundTripsOnlyWhenExact() {

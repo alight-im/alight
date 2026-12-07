@@ -318,6 +318,12 @@ public struct ServiceWireWriter {
   @_semantics("tarwin.context.any")
   public mutating func writeBool(_ value: Bool) -> Bool { writeUInt8(value ? 1 : 0) }
 
+  /// Write one signed 8-bit integer in little-endian two's-complement form.
+  @_semantics("tarwin.context.any")
+  public mutating func writeInt8(_ value: Int8) -> Bool {
+    writeUInt8(UInt8(bitPattern: value))
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func writeUInt16(_ value: UInt16) -> Bool {
     guard align(to: 2), remaining >= 2 else { return false }
@@ -333,6 +339,12 @@ public struct ServiceWireWriter {
     unsafe serviceWirePut32(value, into: output, at: position)
     position += 4
     return true
+  }
+
+  /// Write one signed 16-bit integer in little-endian two's-complement form.
+  @_semantics("tarwin.context.any")
+  public mutating func writeInt16(_ value: Int16) -> Bool {
+    writeUInt16(UInt16(bitPattern: value))
   }
 
   /// Write one signed 32-bit integer in little-endian two's-complement form.
@@ -383,7 +395,7 @@ public struct ServiceWireWriter {
   @_semantics("tarwin.context.any")
   public mutating func writeString(_ utf8: UnsafeRawBufferPointer) -> Bool {
     guard unsafe serviceWireValidUTF8(utf8) else { return false }
-    return writeByteVector(utf8)
+    return unsafe writeByteVector(utf8)
   }
 
   /// Write an Optional presence word. The value's encoding follows only
@@ -410,7 +422,8 @@ public struct ServiceWireWriter {
   @_semantics("tarwin.context.any")
   public mutating func writeHandle(_ handle: UInt64?) -> Bool {
     guard let handle else { return writeHandleIndex(nil) }
-    guard handle != 0, let handles, handleCount < handles.count, handleCount < 64
+    guard handle != 0, let handles = unsafe self.handles,
+      handleCount < handles.count, handleCount < 64
     else { return false }
     let index = handleCount
     guard writeHandleIndex(UInt32(index)) else { return false }
@@ -500,12 +513,26 @@ public struct ServiceWireReader {
     return byte == 1
   }
 
+  /// Read one little-endian two's-complement signed 8-bit integer.
+  @_semantics("tarwin.context.any")
+  public mutating func readInt8() -> Int8? {
+    guard let value = readUInt8() else { return nil }
+    return Int8(bitPattern: value)
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func readUInt16() -> UInt16? {
     guard align(to: 2), remaining >= 2 else { return nil }
     let value = unsafe serviceWireUInt16(input, at: position)
     position += 2
     return value
+  }
+
+  /// Read one little-endian two's-complement signed 16-bit integer.
+  @_semantics("tarwin.context.any")
+  public mutating func readInt16() -> Int16? {
+    guard let value = readUInt16() else { return nil }
+    return Int16(bitPattern: value)
   }
 
   @_semantics("tarwin.context.any")
@@ -587,8 +614,8 @@ public struct ServiceWireReader {
   /// malformed wire input, not a string with replacement characters.
   @_semantics("tarwin.context.any")
   public mutating func readString() -> UnsafeRawBufferPointer? {
-    guard let bytes = readByteVector(), unsafe serviceWireValidUTF8(bytes) else { return nil }
-    return bytes
+    guard let bytes = unsafe readByteVector(), unsafe serviceWireValidUTF8(bytes) else { return nil }
+    return unsafe bytes
   }
 
   /// Read a handle reference and validate it against the number of handles

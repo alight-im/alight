@@ -634,6 +634,34 @@ do {
   page.deallocate()
 }
 
+// Crash-report decoding is zero-copy validation. It bounds counts and then
+// lends the vectors; it never scans or copies their words, so the largest
+// legal channel message costs no more than a small report.
+for vectorWords in [32, 8_184] {
+  let registerWords = vectorWords / 2
+  let backtraceWords = vectorWords - registerWords
+  let byteCount = 64 + vectorWords * 8
+  var reportBytes = [UInt8](repeating: 0, count: byteCount)
+  reportBytes.withUnsafeMutableBytes { raw in
+    Wire.put(CrashReport.ordinal, raw, 8)
+    Wire.put(MessageFlags.event.rawValue, raw, 16)
+    Wire.put(CrashReport.interfaceVersion, raw, 20)
+    Wire.put(UInt64(0x1111), raw, 24)
+    Wire.put(UInt32(2), raw, 32)
+    Wire.put(UInt64(0x3333_4444), raw, 40)
+    Wire.put(UInt64(registerWords * 8), raw, 48)
+    let backtraceCountOffset = 56 + registerWords * 8
+    Wire.put(UInt64(backtraceWords), raw, backtraceCountOffset)
+  }
+  var decodedReports = 0
+  measure("crash report decode, \(vectorWords) vector words", iterations: iterations) { _ in
+    decodedReports &+= reportBytes.withUnsafeBytes { raw in
+      CrashReport(wire: raw, handles: UnsafeBufferPointer(start: nil, count: 0)) == nil ? 0 : 1
+    }
+  }
+  precondition(decodedReports == iterations)
+}
+
 // The synchronous-call server side: one receive and one reply per call
 // served, whatever the number of clients.
 var requestBuffer = [UInt8](repeating: 0, count: 4096)

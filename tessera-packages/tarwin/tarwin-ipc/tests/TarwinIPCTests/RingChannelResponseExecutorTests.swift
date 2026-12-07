@@ -81,6 +81,7 @@ private final class Fixture {
   var calls: ChannelCallTable
   var queue: CompletionPort
   var finished = false
+  var targetOpens = 0
 
   init() {
     let ids = KoidSource()
@@ -197,6 +198,7 @@ extension Fixture: RingChannelResponseTarget {
     _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>, inout HandleTable) -> Value
   ) -> Value? {
     guard process == 9 else { return nil }
+    targetOpens += 1
     let memoryView = Memory(memory: memory)
     guard let bytes = memoryView.slice(bytesAddress, byteCount),
       let rawHandles = memoryView.slice(handlesAddress, handleCount * 8)
@@ -347,13 +349,13 @@ final class RingChannelResponseExecutorTests: XCTestCase {
     let endA = fixture.install(0)
     let endB = fixture.install(1)
     let object = fixture.install(2, rights: TarwinRights.transfer)
-    fixture.reserveCall(81, callerEnd: endA, handleCapacity: 0)
+    fixture.reserveCall(81, callerEnd: endA, byteCapacity: 0, handleCapacity: 0)
     fixture.response(81, byteCount: 40)
     fixture.memory[16] = 3
-    fixture.memory.baseAddress!.advanced(by: 24).assumingMemoryBound(to: UInt32.self).pointee = 0x4455
-    fixture.memory.baseAddress!.advanced(by: 28).assumingMemoryBound(to: UInt16.self).pointee = 9
-    fixture.memory.baseAddress!.advanced(by: 30).assumingMemoryBound(to: UInt16.self).pointee = 2
-    fixture.word(0xAABBCCDD, at: 32)
+    fixture.memory.baseAddress!.advanced(by: 24).assumingMemoryBound(to: UInt32.self).pointee = 24
+    fixture.memory.baseAddress!.advanced(by: 28).assumingMemoryBound(to: UInt16.self).pointee = 6
+    fixture.memory.baseAddress!.advanced(by: 30).assumingMemoryBound(to: UInt16.self).pointee = 4
+    fixture.word(0, at: 32)
     fixture.word(object, at: 128)
     var executor = makeExecutor(fixture)
     let message = ChannelMessageSubmission(
@@ -365,13 +367,43 @@ final class RingChannelResponseExecutorTests: XCTestCase {
         table: &fixture.serverTable, at: 20),
       .success(result0: 40, result1: 1))
     guard let completion = fixture.queue.take() else { return XCTFail("missing completion") }
-    XCTAssertEqual(completion.error, 0x4455)
-    XCTAssertEqual(completion.subsystem, 9)
-    XCTAssertEqual(completion.errorFlags, 2)
-    XCTAssertEqual(completion.detail, 0xAABBCCDD)
+    XCTAssertEqual(completion.error, 24)
+    XCTAssertEqual(completion.subsystem, 6)
+    XCTAssertEqual(completion.errorFlags, 4)
+    XCTAssertEqual(completion.detail, 0)
     XCTAssertEqual(completion.result0, 0)
     XCTAssertEqual(completion.result1, 0)
+    XCTAssertEqual(fixture.targetOpens, 0)
     XCTAssertEqual(executor.events.invalidated, [object])
+    XCTAssertTrue(fixture.serverTable.close(endA) { _ in })
+    XCTAssertTrue(fixture.serverTable.close(endB) { _ in })
+  }
+
+  func testInexactErrorShapeStillNeedsResponseByteCapacity() {
+    let fixture = Fixture()
+    defer { fixture.finish() }
+    let endA = fixture.install(0)
+    let endB = fixture.install(1)
+    fixture.reserveCall(84, callerEnd: endA, byteCapacity: 40, handleCapacity: 0)
+    fixture.response(84, byteCount: 41)
+    fixture.memory[16] = 3
+    fixture.memory.baseAddress!.advanced(by: 24).assumingMemoryBound(to: UInt32.self).pointee = 0x4455
+    fixture.memory.baseAddress!.advanced(by: 28).assumingMemoryBound(to: UInt16.self).pointee = 9
+    fixture.memory.baseAddress!.advanced(by: 30).assumingMemoryBound(to: UInt16.self).pointee = 2
+    var executor = makeExecutor(fixture)
+    let message = ChannelMessageSubmission(
+      bytesAddress: fixture.base, byteCount: 41,
+      handlesAddress: fixture.base + 128, handleCount: 0)
+    XCTAssertEqual(
+      executor.writeChannel(
+        process: 8, object: endB, message: message, key: 2,
+        table: &fixture.serverTable, at: 20),
+      .success(result0: 41, result1: 0))
+    guard let completion = fixture.queue.take() else { return XCTFail("missing completion") }
+    XCTAssertEqual(completion.error, 7)
+    XCTAssertEqual(completion.detail, 41)
+    XCTAssertEqual(completion.result0, 0)
+    XCTAssertEqual(fixture.targetOpens, 0)
     XCTAssertTrue(fixture.serverTable.close(endA) { _ in })
     XCTAssertTrue(fixture.serverTable.close(endB) { _ in })
   }

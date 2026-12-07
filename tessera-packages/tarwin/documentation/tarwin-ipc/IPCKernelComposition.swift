@@ -45,6 +45,16 @@ enum IPCKernelComposition {
         Timer objects are likewise sharded per CPU: a timer joins the shard of the CPU that created it (the next one with room when that shard is full) and stays there, and each CPU programs its architectural timer for its own shard's next deadline, which is one atomic load. When a call leaves a shard owing a fire sooner than before, the machine is told after the locks are dropped so that CPU programs its timer again. Section 32's per-process timer limit is counted as live objects charged to their creator in generation-keyed fixed accounts, so a reused member slot starts empty and a timer that outlived its creator can never consume the next process's count.
         """#)
 
+        DocText("Thread exit").docHeading(1).tocID("thread-exit")
+
+        DocText(#"""
+        A thread can die in three kinds of IPC state at once. It can be a receiver of a Service or the server of synchronous calls on donated scheduling contexts; it can own the completion of asynchronous operations whose producer is another thread; and its direct-message area can still hold a request whose handles never reached its table. `KernelIPCThreadExit` is the production routing for the thread-exit path: the machine's CPU and propagation boundaries first run `KernelServiceSpace.threadExited`, then `KernelCallRouting.releaseCompletionOwner` detaches asynchronous completion ownership, and finally `KernelServiceAreas.discard` closes the fixed transit handles and releases a retained request. The order keeps scheduler-visible service state consistent before object references are dropped, so reusing the thread slot cannot inherit a server wait, a donation, a completion registration or a handle in transit.
+        """#)
+
+        DocText(#"""
+        The cleanup is deliberately bounded by fixed state rather than by the number of channels, ports or services in the kernel: one CPU-local cancellation pass, the exiting thread's completion-owner chain and at most one 128-byte message area with four transit handles. `ServiceContextTests` exercises the composition end-to-end by leaving a direct request's gift handle untaken, running the production thread-exit routing and observing both that the caller's outstanding call ends and that the peer of the gift hears `PEER_CLOSED`; `ServiceSpaceBenchmarkTests` measures the underlying exit with 16 and with 16,384 unrelated bound services and fails when the larger population costs more.
+        """#)
+
         DocText("Ring execution in the kernel").docHeading(1).tocID("ring-execution")
 
         DocText(#"""
@@ -53,6 +63,10 @@ enum IPCKernelComposition {
 
         DocText(#"""
         The calls outstanding on a channel end live in `KernelCallSpace`: an end holds a call table from a fixed pool only while it has calls in flight, so the pool is sized by the ends calling at once, not by the channels that exist, and the table is found from the end's index, never searched for. `KernelCallRouting` joins the space to the ports: every operation on a pair looks, before it lets go of the pair's lock, for a reply at the head of an end with calls outstanding and for an end that was shut, and the port-enter context carries out the call endings of its port. `AsyncCallBenchmarkTests` measures a call made, answered and collected with 16 and with 16,384 other channels and ports open, each of those channels with a call outstanding, and fails when the second costs more.
+        """#)
+
+        DocText(#"""
+        A dedicated polling CPU uses that same channel ring context, but composing it has machine-specific pieces: the polling thread runs in no user address space, while the parked channel operation must capture and write the submitting service's memory. `KernelRingChannelComposition` is the reusable production `RingPollChannels` implementation. Its `KernelRingPollComposition` supplies only the decisions IPC cannot make — user-memory access for the pinned process state, the copy-on-write transfer owner and the service's channel-buffer account — plus the kernel-wide channel space and optional call routing. The adapter then performs the structural wiring once: the polling thread's `KernelChannelContext`, the process's handle-retirement path, exact footprint charging for bytes the service queues through its rings, matching transfer ownership and identical asynchronous-call routing in both the channel namespace and ring context. The ring polling tests compose through this adapter rather than a duplicate test-only conformer, so their behavioral and scale evidence covers the production path a linked kernel uses.
         """#)
 
         DocText(#"""

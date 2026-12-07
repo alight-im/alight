@@ -59,6 +59,8 @@ struct CallCompletion: Equatable {
   var result0: UInt64
   var result1: UInt64
   var detail: UInt64
+  var subsystem: UInt16 = 0
+  var errorFlags: UInt16 = 0
 }
 
 /// One thread of a process in such a kernel, with the calls composed the
@@ -130,13 +132,14 @@ final class CallUser {
   /// Submit a `Channel.call` record to this user's ring.
   func ringCall(
     _ channel: UInt64, transaction: UInt64, body: [UInt8] = [], key: UInt64,
-    deadline: UInt64 = .max, capacity: Int = 256, responseHandleShift: UInt64 = 0
+    deadline: UInt64 = .max, capacity: Int = 256, handles: Int = 4,
+    responseHandleShift: UInt64 = 0
   ) {
     let count = storeRequest(transaction, body)
     let block: [UInt64] = [
       Host.userBase + UInt64(Self.requestAt), UInt64(count), 0, 0,
       Host.userBase + UInt64(Self.responseAt), UInt64(capacity),
-      Host.userBase + UInt64(Self.responseNamesAt) + responseHandleShift, 4,
+      Host.userBase + UInt64(Self.responseNamesAt) + responseHandleShift, UInt64(handles),
     ]
     for (index, word) in block.enumerated() {
       memory.storeBytes(of: word, toByteOffset: Self.blockAt + index * 8, as: UInt64.self)
@@ -163,7 +166,9 @@ final class CallUser {
           error: memory.load(fromByteOffset: at + 8, as: UInt32.self),
           result0: memory.load(fromByteOffset: at + 32, as: UInt64.self),
           result1: memory.load(fromByteOffset: at + 40, as: UInt64.self),
-          detail: memory.load(fromByteOffset: at + 16, as: UInt64.self))
+          detail: memory.load(fromByteOffset: at + 16, as: UInt64.self),
+          subsystem: memory.load(fromByteOffset: at + 12, as: UInt16.self),
+          errorFlags: memory.load(fromByteOffset: at + 14, as: UInt16.self))
       }
     )
   }
@@ -412,6 +417,136 @@ final class AsyncCallTests: XCTestCase {
     user.serve(b, handles: [c])
     let waited = user.wait(port)
     XCTAssertEqual(waited.done.map(\.error), [0])
+    XCTAssertEqual(waited.done.first?.result1, 1)
+    let moved = user.memory.load(fromByteOffset: CallUser.responseNamesAt, as: UInt64.self)
+    XCTAssertEqual(user.ring.kernel.send(moved, [42]).status, 0)
+    XCTAssertEqual(user.ring.kernel.take(d).bytes, [42])
+  }
+
+  /// LibTessera §10.2: an exact error reply is the service's own structured
+  /// completion error, not a successful byte copy. Handles a malformed service
+  /// attached to it are consumed rather than becoming result objects.
+  func testAnErrorReplyCompletesAsTheServiceError() {
+    let kernel = CallHost(channels: 3)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let (c, _) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    let writableBefore = user.host.writableAccesses
+    XCTAssertEqual(
+      user.call(a, transaction: 6, port: port, key: 9, capacity: 0, handles: 0), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    var body = [UInt8](repeating: 0, count: 16)
+    // ShouldWait (24), subsystem 6, its required retryable flag and no detail.
+    body[0] = 24
+    body[4] = 6
+    body[6] = 4
+    var reply = CallUser.message(6, reply: true, body: body)
+    reply[16] = 3
+    XCTAssertEqual(user.ring.kernel.send(b, reply, handles: [c]).status, 0)
+
+    let waited = user.wait(port)
+    XCTAssertEqual(waited.status, 0)
+    XCTAssertEqual(waited.done.count, 1)
+    let completion = waited.done.first
+    XCTAssertEqual(completion?.key, 9)
+    XCTAssertEqual(completion?.error, 24)
+    XCTAssertEqual(completion?.subsystem, 6)
+    XCTAssertEqual(completion?.errorFlags, 4)
+    XCTAssertEqual(completion?.result0, 0)
+    XCTAssertEqual(completion?.result1, 0)
+    XCTAssertEqual(
+      user.host.writableAccesses, writableBefore,
+      "an exact error completes without pinning response memory")
+    XCTAssertEqual(user.memory.load(fromByteOffset: CallUser.responseNamesAt, as: UInt64.self), 0)
+    XCTAssertNotEqual(user.ring.kernel.send(c, [1]).status, 0)
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
+  /// The submission-ring form of the same exact error is completion metadata
+  /// too: no response capacities are consulted, no response memory is pinned
+  /// and an attached transport handle is consumed rather than returned.
+  func testARingErrorReplyCompletesAsTheServiceErrorWithoutResponseCapacity() {
+    let kernel = CallHost(channels: 3)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let (c, _) = user.ring.kernel.createPair()
+    let writableBefore = user.host.writableAccesses
+    user.ringCall(a, transaction: 22, key: 6, capacity: 0, handles: 0)
+    XCTAssertEqual(user.ring.enter(), timedOut)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    var body = [UInt8](repeating: 0, count: 16)
+    body[0] = 24
+    body[4] = 6
+    body[6] = 4
+    var reply = CallUser.message(22, reply: true, body: body)
+    reply[16] = 3
+    XCTAssertEqual(user.ring.kernel.send(b, reply, handles: [c]).status, 0)
+
+    XCTAssertEqual(user.ring.enter(), 0)
+    XCTAssertEqual(
+      user.ring.completions(),
+      [RingCompletion(key: 6, error: 24, result0: 0, result1: 0, detail: 0)])
+    XCTAssertEqual(
+      user.host.writableAccesses, writableBefore,
+      "an exact error completes without pinning response memory")
+    XCTAssertNotEqual(user.ring.kernel.send(c, [1]).status, 0)
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
+  /// The exact-error pre-pass is not a length-only classifier: an ordinary
+  /// successful response of the same 40-byte size is copied as payload.
+  func testAFortyByteSuccessfulReplyRemainsPayload() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 8))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 8, port: port, key: 11, handles: 0), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    var body = [UInt8](repeating: 0, count: 16)
+    body[0] = 24
+    body[4] = 6
+    body[6] = 4
+    let reply = CallUser.message(8, reply: true, body: body)
+    XCTAssertEqual(user.ring.kernel.send(b, reply).status, 0)
+
+    let waited = user.wait(port)
+    XCTAssertEqual(waited.done.count, 1)
+    XCTAssertEqual(waited.done.first?.error, 0)
+    XCTAssertEqual(waited.done.first?.result0, 40)
+    XCTAssertEqual(waited.done.first?.result1, 0)
+  }
+
+  /// A reply only shaped like an error remains payload: exactness is part of
+  /// the service-error contract, so malformed error bodies still complete by
+  /// copied byte and handle counts and their handles remain owned results.
+  func testAnInexactErrorReplyRemainsOrdinaryPayload() {
+    let kernel = CallHost(channels: 3)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let (c, d) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 7, port: port, key: 10), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    var body = [UInt8](repeating: 0, count: 17)
+    body[0] = 24
+    body[4] = 6
+    body[6] = 4
+    // The first 40 bytes look like the strict error shape, but the wire
+    // message is longer; truncating it must not turn payload into a kernel
+    // completion error.
+    var reply = CallUser.message(7, reply: true, body: body)
+    reply[16] = 3
+    XCTAssertEqual(user.ring.kernel.send(b, reply, handles: [c]).status, 0)
+
+    let waited = user.wait(port)
+    XCTAssertEqual(waited.done.count, 1)
+    XCTAssertEqual(waited.done.first?.error, 0)
+    XCTAssertEqual(waited.done.first?.result0, 41)
     XCTAssertEqual(waited.done.first?.result1, 1)
     let moved = user.memory.load(fromByteOffset: CallUser.responseNamesAt, as: UInt64.self)
     XCTAssertEqual(user.ring.kernel.send(moved, [42]).status, 0)
@@ -673,6 +808,33 @@ final class AsyncCallTests: XCTestCase {
       user.ring.completions(),
       [RingCompletion(key: 5, error: 0, result0: 27, result1: 0, detail: 0)])
     XCTAssertEqual(user.response(27), CallUser.message(21, reply: true, body: [3, 4, 5]))
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
+  /// A response written through a submission ring is the same channel
+  /// mutation as one written by the system call: the asynchronous call it
+  /// answers is routed, collected by the caller's own port entry and
+  /// completed in the ring.
+  func testAResponseWrittenThroughTheRingCompletesARingCall() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    user.ringCall(a, transaction: 31, body: [9, 9], key: 5)
+    XCTAssertEqual(user.ring.enter(), timedOut)
+    let request = user.ring.kernel.take(b)
+    XCTAssertEqual(request.bytes, CallUser.message(31, reply: false, body: [9, 9]))
+
+    let reply = CallUser.message(31, reply: true, body: [3, 4, 5])
+    user.ring.store(reply)
+    user.ring.write(key: 7, b, count: reply.count)
+    XCTAssertEqual(user.ring.enter(), 0)
+    XCTAssertEqual(
+      user.ring.completions(),
+      [
+        RingCompletion(key: 7, error: 0, result0: UInt64(reply.count), result1: 0, detail: 0),
+        RingCompletion(key: 5, error: 0, result0: UInt64(reply.count), result1: 0, detail: 0),
+      ])
+    XCTAssertEqual(user.response(reply.count), reply)
     XCTAssertEqual(kernel.space.pointee.boundCount, 0)
   }
 

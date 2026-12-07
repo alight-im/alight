@@ -897,25 +897,25 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertEqual(called.1, status(27))
   }
 
-  func testDiscardingAThreadsAreaClosesTheHandlesItNeverTook() {
+  func testThreadExitCompositionClosesTheHandlesItNeverTook() {
     let world = ServiceWorld(channels: 24)
     let rig = world.rig
     let channel = world.channel()
-    let elsewhere = world.channel()
     let gift = world.channel(world.client, world.client)
     _ = world.fill(world.server)
     let request = serviceWire(8, response: false, fill: 4)
 
     let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
-      () -> (UInt64, UInt64) in
+      () -> (UInt64, KernelIPCThreadExitReport) in
       var thread = ServiceThread(rig, world.server, slot: self.server)
       let refused = thread.receive(channel.b).status
-      var calls = world.host.context(world.server, thread: self.server)
-      calls.withWriter { _, lifecycle in
-        rig.areas.discard(slot: self.server, retire: { lifecycle.retire($0) })
-      }
-      // Nothing is retained any more: another end may be received from.
-      return (refused, thread.receive(elsewhere.b, capacity: 0).status)
+      let machine = Host.Machine(
+        host: world.host, threadSlot: self.server, cpuSlot: self.server, objectWait: true)
+      let exit = KernelIPCThreadExit(
+        services: UnsafePointer(rig.services), areas: rig.areas)
+      let report = exit.exited(
+        machine: machine, slot: self.server, retire: { machine.destroy($0) })
+      return (refused, report)
     }
     let calling = rig.thread(client, on: 0, qos: SchedClass.background) { () -> (UInt64, UInt64) in
       var thread = ServiceThread(rig, world.client, slot: self.client)
@@ -928,7 +928,9 @@ final class ServiceContextTests: XCTestCase {
     }
     guard let served = serving.result(), let called = calling.result() else { return }
     XCTAssertEqual(served.0, status(33))
-    XCTAssertNotEqual(served.1, status(23))
+    XCTAssertEqual(served.1.resume, .resumed)
+    XCTAssertFalse(served.1.completionOwnershipComposed)
+    XCTAssertEqual(served.1.completionOperationsReleased, 0)
     XCTAssertEqual(called.0, status(25))
     XCTAssertEqual(called.1, status(27))
   }

@@ -94,13 +94,11 @@ public struct PortCompletionLending<
   // this call runs under no lock the propagation lock cannot sit beneath.
   @_semantics("tarwin.context.any")
   private mutating func removeWaiter(_ waiter: UInt64) {
-    var machine = self.machine
     let waits = unsafe self.waits
     _ = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.unblock(
         waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
     }
-    self.machine = machine
   }
 
   /// Enroll the calling thread after recording it as a port waiter. Lending
@@ -117,13 +115,11 @@ public struct PortCompletionLending<
     let waiter = machine.thread
     guard waiter != 0 else { return nil }
     let koid = unsafe port.pointee.koid
-    var machine = self.machine
     let waits = unsafe self.waits
     let admission = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.block(
         port: koid, waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
     }
-    self.machine = machine
     switch admission {
     case .done, .inconsistent: break
     case .invalid, .duplicate, .noSpace, .absent: return nil
@@ -187,14 +183,12 @@ public struct PortCompletionLending<
   public mutating func beginWork(
     port: UInt64, source: UInt64, operation: UInt64, owner: UInt64
   ) -> PortCompletionWaitResult {
-    var machine = self.machine
     let waits = unsafe self.waits
     let result = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.beginWork(
         port: port, source: source, operation: operation, owner: owner,
         graph: &graph, baseClass: baseClass, apply: apply)
     }
-    self.machine = machine
     return result
   }
 
@@ -216,14 +210,12 @@ public struct PortCompletionLending<
   public mutating func endWork(
     port: UInt64, source: UInt64, operation: UInt64
   ) -> PortCompletionWaitResult {
-    var machine = self.machine
     let waits = unsafe self.waits
     let result = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.endWork(
         port: port, source: source, operation: operation,
         graph: &graph, baseClass: baseClass, apply: apply)
     }
-    self.machine = machine
     return result
   }
 
@@ -231,13 +223,11 @@ public struct PortCompletionLending<
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func reclassify(waiter: UInt64) -> PortCompletionWaitResult {
-    var machine = self.machine
     let waits = unsafe self.waits
     let result = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.reclassify(
         waiter: waiter, graph: graph, baseClass: baseClass, apply: apply)
     }
-    self.machine = machine
     return result
   }
 
@@ -247,13 +237,11 @@ public struct PortCompletionLending<
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func releaseOwner(_ owner: UInt64) -> Int? {
-    var machine = self.machine
     let waits = unsafe self.waits
     let result = machine.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.releaseOwner(
         owner, graph: &graph, baseClass: baseClass, apply: apply)
     }
-    self.machine = machine
     return result
   }
 }

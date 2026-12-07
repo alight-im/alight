@@ -62,6 +62,14 @@ enum IPCSynchronousCalls {
         What ends a call is found under a pair's lock, where the caller's memory cannot be written. It is parked on the call's port as work — the port reads `READABLE` while work is owed and one sleeper is woken — and a thread of the calling process that enters the port carries it out: it copies the reply into the buffers the call named, or completes the call as `PeerClosed`, `Timeout` or `Cancelled`, discarding a reply that came for a call already ended. A thread of another process waiting on the same port leaves the work where it is.
         """#)
 
+        DocText(#"""
+        The write surface does not change that routing. A response written by the `Channel.write` system call and one consumed from a submission ring are the same ordered channel mutation: after the write's own completion is finished, the joined asynchronous-call table is consulted before the channel pair is unlocked. Thus a service may answer with either transport surface and the caller still receives exactly one Service completion through the port its `Channel.call` named, rather than the ring form leaving a reply stranded as ordinary queued input.
+        """#)
+
+        DocText(#"""
+        An exact error reply is not a successful byte copy. When the reply is the 24-byte wire header plus exactly the 16-byte structured `Error`, the Service completion copies that error's code, subsystem, classification flags and detail, and both result words are zero. This completion does not depend on either response capacity: even a zero-capacity response byte or handle area is enough because there are no result objects to copy. The kernel therefore recognizes and consumes the strict error shape before pinning or validating writable response output; only an ordinary payload reply needs those buffers. Handles have no place in that result contract: if a malformed service nevertheless attaches them to the error reply, the channel transport consumes and closes them rather than making them caller-owned result objects or requiring response-handle capacity for them. The rule is independent of the call's submission surface: a system-call `Channel.call` and a `Channel.call` record taken from a submission ring produce the same completion classification. A message that merely resembles an error — wrong length, contradictory transport bits, transaction zero, or an inexact structured error — remains ordinary payload and completes by its copied byte and handle counts.
+        """#)
+
         DocText("Lending the waiter's class").docHeading(1).tocID("lending")
 
         DocText(#"""

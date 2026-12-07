@@ -340,9 +340,9 @@ public protocol RingPollChannels {
   associatedtype Transfers: ChannelPageTransfers
   /// The context `Port.enter` would have for a thread of the process
   /// `ports.calls.process` is, with the polling thread's machine: the same
-  /// channel space, transfers and call routing the kernel gives that
-  /// process's threads, and user memory that reaches the process's address
-  /// space from the polling thread, which runs in none.
+  /// channel space, transfers, call routing and buffer-account charge the
+  /// kernel gives that process's threads, and user memory that reaches the
+  /// process's address space from the polling thread, which runs in none.
   func ringPorts(_ ports: KernelPortContext<M>)
     -> KernelRingPortContext<M, Space, Memory, Lifecycle, Transfers>
 }
@@ -350,17 +350,18 @@ public protocol RingPollChannels {
 /// The machine-specific pieces of a production ring-channel polling
 /// composition.
 ///
-/// A conforming composition owns the two decisions IPC cannot make for a
+/// A conforming composition owns the decisions IPC cannot make for a
 /// kernel: how the polling thread reaches the submitting process's user
-/// memory, and which copy-on-write transfer owner a channel operation uses.
-/// Everything structural — the pinned channel space, retirement routing and
-/// the optional asynchronous `Channel.call` routing — is supplied once here
-/// and composed for every ring turn by `KernelRingChannelComposition`.
+/// memory, which copy-on-write transfer owner a channel operation uses and
+/// which buffer account bears the service's queued bytes. Everything
+/// structural — the pinned channel space, retirement routing and the
+/// optional asynchronous `Channel.call` routing — is supplied once here and
+/// composed for every ring turn by `KernelRingChannelComposition`.
 ///
-/// Both factory methods run on the polling thread before a turn locks the
-/// port. They therefore must construct a value over storage already pinned
-/// for the composition; they may not allocate, take a lock the ring turn
-/// would also take, or translate user memory eagerly. In particular the
+/// The factory methods and buffer-account lookup run on the polling thread
+/// before a turn locks the port. They therefore must use storage already
+/// pinned for the composition; they may not allocate, take a lock the ring
+/// turn would also take, or translate user memory eagerly. In particular the
 /// memory value only has to be capable of capturing and writing the process's
 /// ranges when the parked operation later runs; it is not a snapshot of the
 /// address space.
@@ -382,12 +383,12 @@ public protocol KernelRingPollComposition {
   /// split one transaction namespace in two.
   var routing: KernelCallRouting? { get }
 
-  /// Construct the transfer owner for channel operations of `calls`.
+  /// Construct one transfer-owner handle for channel operations of `calls`.
   ///
-  /// The returned value is copied into the channel namespace and into the
-  /// ring context, exactly as `Port.enter` compositions copy their transfer
-  /// owner. It must therefore be a handle to shared pinned owner state, not
-  /// independent ownership of the same capture.
+  /// The adapter calls this once for the channel namespace and once for the
+  /// ring context because `ChannelPageTransfers` does not require a copyable
+  /// owner. Both values must be handles to the same shared pinned owner
+  /// state, not independent ownership of the same capture.
   func transfers(for calls: KernelCallContext<M>) -> Transfers
 
   /// Construct user-memory access for `process` as reached from a dedicated
@@ -401,6 +402,14 @@ public protocol KernelRingPollComposition {
   func memory(
     for process: UnsafeMutablePointer<ProcessCallState>, machine: M
   ) -> Memory
+
+  /// The channel-buffer account of `process` (Tarwin §13.13), or zero when
+  /// the kernel intentionally charges the operation to nobody. A polled
+  /// service never enters the kernel, so nothing else can supply the stamp
+  /// an ordinary thread's `KernelChannelContext` carries; returning zero for
+  /// a user process makes its queued ring writes footprint-free and is a
+  /// composition error, not a neutral default.
+  func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64
 }
 
 /// Production composition of `RingPollChannels` over a kernel's channel
@@ -410,12 +419,14 @@ public protocol KernelRingPollComposition {
 /// duplicate the subtle polling-context wiring: make a `KernelChannelContext`
 /// over the polling thread's machine, copy the call routing into both the
 /// channel namespace and the ring context, retire channel-held references
-/// through the process's handle-table writer, and use one transfer owner in
-/// both places. A mistake in any of those steps either sends asynchronous
-/// replies to the backend rather than the transaction table or releases
-/// channel state outside the lifecycle rules. The adapter makes the correct
-/// composition the reusable production path while leaving machine-specific
-/// memory and transfer construction to `KernelRingPollComposition`.
+/// through the process's handle-table writer, charge ring writes to the
+/// service's buffer account and use shared transfer ownership in both
+/// places. A mistake in any of those steps either sends asynchronous
+/// replies to the backend rather than the transaction table, makes queued
+/// bytes footprint-free or releases channel state outside the lifecycle
+/// rules. The adapter makes the correct composition the reusable production
+/// path while leaving machine-specific memory construction, transfer
+/// construction and buffer-account selection to `KernelRingPollComposition`.
 ///
 /// The adapter stores no turn state and allocates nothing. Its `ringPorts`
 /// is constant-time in the number of channels, ports, processes and pending
@@ -447,8 +458,8 @@ public struct KernelRingChannelComposition<C: KernelRingPollComposition>: RingPo
   /// context is value state owned by that pass; channel and port storage all
   /// remain in their pinned spaces.
   // Invariant: `composition.channels` is the pinned kernel channel space the
-  // composition promised, and the returned transfer owner shares its pinned
-  // owner state rather than duplicating ownership.
+  // composition promised, and both transfer-owner handles share pinned owner
+  // state rather than duplicating ownership.
   @_semantics("tarwin.context.any")
   public func ringPorts(_ ports: KernelPortContext<M>)
     -> KernelRingPortContext<M, Space, Memory, Lifecycle, Transfers>
@@ -457,6 +468,7 @@ public struct KernelRingChannelComposition<C: KernelRingPollComposition>: RingPo
       calls: ports.calls, channels: composition.channels,
       transfers: composition.transfers(for: ports.calls))
     channels.routing = composition.routing
+    channels.buffers = composition.bufferAccount(for: ports.calls.process)
     var context = KernelRingPortContext(
       ports: ports, space: channels,
       memory: composition.memory(for: ports.calls.process, machine: ports.calls.machine),

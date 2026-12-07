@@ -122,4 +122,52 @@ final class ServiceSpaceBenchmarkTests: XCTestCase {
     print("KernelServiceSpace cross-CPU close: \(small) ns at 16 bound, \(large) ns at 16384")
     XCTAssertLessThan(large, small * 4)
   }
+
+  /// One thread exit withdraws only that thread's receiver state. The
+  /// bystanders are other bound services with queued calls, so the measured
+  /// cost proves the exit does not scan the service population.
+  private func measureThreadExit(population: Int) -> Double {
+    let rounds = 48
+    let machine = ServiceMachine(
+      channels: population + rounds + 4, cpus: 16, bindings: population + rounds + 4,
+      queued: population + 4, messages: 2)
+    machine.threads(server: 0, client: 0)
+    let other = serviceWire(1, response: false)
+    for index in 0..<population {
+      guard case .started(.blocked, _, _) = machine.call(
+        machine.channel(), other, on: 0, caller: UInt64(1_000 + index))
+      else { return .infinity }
+    }
+    var exits: [(ServiceMachine.Channel, UInt64)] = []
+    for index in 0..<rounds {
+      let thread = UInt64(10_000 + index)
+      machine.base[thread] = SchedClass.interactive
+      XCTAssertTrue(machine.cpus[0].create(id: thread, qos: SchedClass.interactive))
+      XCTAssertTrue(machine.cpus[0].wake(thread, now: 0))
+      let channel = machine.channel()
+      guard machine.receive(channel, on: 0, server: thread) == .parked else { return .infinity }
+      exits.append((channel, thread))
+    }
+    let start = Self.nanoseconds()
+    for (_, thread) in exits {
+      machine.space.threadExited(
+        thread, cpu: &machine.cpus[0], on: 0, now: machine.now, graph: &machine.graph.pointee,
+        baseClass: { machine.base[$0] }, apply: { _, _ in true })
+      machine.now += 1
+    }
+    let elapsed = Self.nanoseconds() - start
+    for (channel, _) in exits { XCTAssertEqual(machine.parked(channel, on: 0), 0) }
+    return Double(elapsed) / Double(rounds)
+  }
+
+  func testAThreadExitCostsTheSameHoweverManyServicesAreBound() {
+    var small = Double.infinity
+    var large = Double.infinity
+    for _ in 0..<3 {
+      small = min(small, measureThreadExit(population: 16))
+      large = min(large, measureThreadExit(population: 16_384))
+    }
+    print("KernelServiceSpace thread exit: \(small) ns at 16 bound, \(large) ns at 16384")
+    XCTAssertLessThan(large, small * 4)
+  }
 }

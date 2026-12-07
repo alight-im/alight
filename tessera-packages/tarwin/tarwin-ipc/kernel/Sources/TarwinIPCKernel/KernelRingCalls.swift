@@ -119,6 +119,32 @@ extension KernelRingPortContext {
     }
   }
 
+  /// The Service completion of the exact structured error at the head of
+  /// `end`, when the head is the reply to `transaction`. The whole 40-byte
+  /// strict shape is copied before interpretation and decoded through the
+  /// shared completion mapping: error completion must not depend on either
+  /// caller response capacity, because error replies have no result objects.
+  // Invariant: The scratch is this frame's; `pair` is locked by the caller.
+  @_semantics("tarwin.context.any")
+  private static func headServiceCompletion(
+    _ pair: inout ChannelPair, _ end: ChannelEnd, _ transaction: UInt64,
+    _ transfers: inout Transfers
+  ) -> PortPacket? {
+    var words: (UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0)
+    var size = ChannelSize()
+    guard pair.peek(at: end, size: &size) == .ok, size.bytes == 40 else { return nil }
+    return unsafe withUnsafeMutableBytes(of: &words) { scratch in
+      guard unsafe pair.peekPrefix(at: end, into: scratch, transfers: &transfers) == 40
+      else { return nil }
+      let bytes = unsafe UnsafeRawBufferPointer(start: scratch.baseAddress, count: 40)
+      guard let header = unsafe ServiceWireHeader(parsing: bytes),
+        header.transaction == transaction
+      else { return nil }
+      let packet = unsafe serviceCallCompletion(response: bytes, byteCount: 40, handleCount: 0)
+      return packet.error == 0 ? nil : packet
+    }
+  }
+
   /// A call was cancelled (`Port.cancel`, or the name it was made through
   /// was closed): it leaves the call space, a reply that had already
   /// arrived for it is discarded (Tarwin §16.5), and it completes as
@@ -167,8 +193,13 @@ extension KernelRingPortContext {
 
   /// The reply to a call stands at the head of the caller's end: copy it
   /// into the buffers the call named and complete the call with its sizes.
-  /// A reply the buffers or the handle table cannot take is discarded and
-  /// the call completes with that error.
+  /// An exact service error reply instead completes with the reply's
+  /// structured error (LibTessera §10.2), with no result objects and without
+  /// pinning response output; handles a malformed service nevertheless
+  /// attached are destroyed unread with the transport message because they
+  /// are not results. A reply the buffers or
+  /// the handle table cannot take is discarded and the call completes with
+  /// that error.
   // Invariant: The buffers the memory owner hands to its body are pinned
   // kernel aliases for that body; the pair is the one the end's koid still
   // names, under its lock and the caller's table lock.
@@ -189,6 +220,51 @@ extension KernelRingPortContext {
     var calls = ports.calls
     var memory = self.memory
     var transfers = self.transfers
+    if let index = unsafe channels.pointee.end(koid: operation.source) {
+      // Probe the head before touching response memory: the strict service
+      // error shape is completion metadata, so neither response capacity nor
+      // response-buffer pinning may decide whether it can complete. If this
+      // is ordinary payload instead, the slower path below validates and pins
+      // output before re-entering the pair, then repeats the probe there to
+      // close the race with another reply becoming the head meanwhile.
+      var completedError = false
+      calls.withWriter { _, lifecycle in
+        _ = unsafe channels.pointee.withPair(end: index) { pair, header in
+          guard unsafe header.pointee.koid == operation.source,
+            let end = unsafe pair.end(of: header),
+            let serviceErrorCompletion = Self.headServiceCompletion(
+              &pair, end, transaction, &transfers)
+          else { return }
+          settled = true
+          completedError = true
+          var performed = false
+          finish(operation, port: koid) {
+            performed = true
+            guard unsafe pair.discardNext(
+              at: end, transfers: &transfers, retire: { unsafe lifecycle.retire($0) },
+              notify: { unsafe publishChannelSignals(objects, machine, $0) })
+            else { return callFailed(90) }
+            return serviceErrorCompletion
+          }
+          // A cancellation may already have committed the completion. The
+          // reply then belongs to nobody (Tarwin §16.5) and is still the head
+          // we just proved, so discard it without consulting response memory.
+          if !performed, Self.headAnswers(&pair, end, transaction, &transfers) {
+            _ = unsafe pair.discardNext(
+              at: end, transfers: &transfers, retire: { unsafe lifecycle.retire($0) },
+              notify: { unsafe publishChannelSignals(objects, machine, $0) })
+          }
+          unsafe routing.route(
+            &pair, objects: objects, machine: machine, transfers: &transfers,
+            retire: { unsafe lifecycle.retire($0) },
+            notify: { unsafe publishChannelSignals(objects, machine, $0) })
+        }
+      }
+      if completedError {
+        self.transfers = transfers
+        return
+      }
+    }
     if nameCount == 0 || work.operands.1 & 7 == 0,
       let bytes = userSpan(work.operands.0, byteCount, within: memory.userRange),
       let names = userSpan(work.operands.1, nameCount * 8, within: memory.userRange),
@@ -210,6 +286,19 @@ extension KernelRingPortContext {
             var performed = false
             finish(operation, port: koid) {
               performed = true
+              if let serviceErrorCompletion = Self.headServiceCompletion(
+                &pair, end, transaction, &transfers)
+              {
+                // The strict error shape is completion metadata, not response
+                // payload. Discard the transport message unread so any handles
+                // a malformed service attached are destroyed with it rather
+                // than requiring or filling response-handle capacity.
+                guard unsafe pair.discardNext(
+                  at: end, transfers: &transfers, retire: { unsafe lifecycle.retire($0) },
+                  notify: notify)
+                else { return callFailed(90) }
+                return serviceErrorCompletion
+              }
               var size = ChannelSize()
               let (status, taken) = unsafe pair.receiveIfValid(
                 at: end, into: output, names: handles, table: &table, size: &size,

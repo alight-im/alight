@@ -102,6 +102,7 @@ private final class ScriptedLoopChannel: ServiceLoopChannel {
 }
 
 private struct EchoLoopHandler: ServiceLoopHandler {
+  var protocolFlags: UInt32 = 0
   var ordinals: [UInt64] = []
   var versions: [UInt32] = []
   var requestBodies: [[UInt8]] = []
@@ -123,6 +124,10 @@ private struct EchoLoopHandler: ServiceLoopHandler {
       responseBody[index] = requestBody[index] &+ 1
     }
     responseHandles[0] = 99
+    if protocolFlags != 0 {
+      return .replyWithProtocolFlags(
+        bodyBytes: requestBody.count, handles: 1, protocolFlags: protocolFlags)
+    }
     return .reply(bodyBytes: requestBody.count, handles: 1)
   }
 }
@@ -163,6 +168,21 @@ private struct ErrorLoopHandler: ServiceLoopHandler {
     responseHandles: UnsafeMutableBufferPointer<UInt64>
   ) -> ServiceLoopAnswer {
     .error(ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0))
+  }
+}
+
+private struct ProtocolErrorLoopHandler: ServiceLoopHandler {
+  mutating func handle(
+    ordinal: UInt64,
+    version: UInt32,
+    requestBody: UnsafeRawBufferPointer,
+    requestHandles: UnsafeBufferPointer<UInt64>,
+    responseBody: UnsafeMutableRawBufferPointer,
+    responseHandles: UnsafeMutableBufferPointer<UInt64>
+  ) -> ServiceLoopAnswer {
+    .errorWithProtocolFlags(
+      ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0),
+      protocolFlags: 0x4000_0000)
   }
 }
 
@@ -216,7 +236,7 @@ final class ServiceLoopTests: XCTestCase {
         LoopRequest(
           transaction: 101, ordinal: 8, version: 2, body: [1, 2], handles: []),
       ])
-      var handler = EchoLoopHandler()
+      var handler = EchoLoopHandler(protocolFlags: 0x8000_0000)
       let report = ServiceLoop.run(
         channel: &channel, handler: &handler, message: message, handles: handles)
 
@@ -240,7 +260,7 @@ final class ServiceLoopTests: XCTestCase {
       let first = channel.responses[0]
       XCTAssertEqual(littleEndian64(first, at: 0), 100)
       XCTAssertEqual(littleEndian64(first, at: 8), 7)
-      XCTAssertEqual(littleEndian32(first, at: 16), 1)
+      XCTAssertEqual(littleEndian32(first, at: 16), 0x8000_0001)
       XCTAssertEqual(littleEndian32(first, at: 20), 2)
       XCTAssertEqual(first.count, 32)
       XCTAssertEqual(Array(first[24...]), [10, 9, 8, 0, 0, 0, 0, 0])
@@ -334,6 +354,43 @@ final class ServiceLoopTests: XCTestCase {
         XCTAssertEqual(
           serviceResponseError(bytes),
           ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0))
+      }
+      XCTAssertEqual(channel.responseHandles[0], [])
+    }
+  }
+
+  func testErrorAnswerCanCarryProtocolDefinedHighFlags() {
+    loopBuffers { message, handles in
+      var channel = ScriptedLoopChannel(requests: [
+        LoopRequest(transaction: 100, ordinal: 9, version: 3, body: [1], handles: [])
+      ])
+      var handler = ProtocolErrorLoopHandler()
+      _ = ServiceLoop.run(channel: &channel, handler: &handler, message: message, handles: handles)
+
+      let response = channel.responses[0]
+      XCTAssertEqual(littleEndian32(response, at: 16), 0x4000_0003)
+      response.withUnsafeBytes { bytes in
+        XCTAssertEqual(
+          serviceResponseError(bytes),
+          ServiceWireError(code: 20, subsystem: 2, flags: 0, detail: 0))
+      }
+    }
+  }
+
+  func testGeneratedTransportFlagCannotEscapeThroughProtocolBits() {
+    loopBuffers { message, handles in
+      var channel = ScriptedLoopChannel(requests: [
+        LoopRequest(transaction: 100, ordinal: 9, version: 3, body: [1], handles: [])
+      ])
+      var handler = EchoLoopHandler(protocolFlags: ServiceWireFormat.eventFlag)
+      _ = ServiceLoop.run(channel: &channel, handler: &handler, message: message, handles: handles)
+
+      let response = channel.responses[0]
+      XCTAssertEqual(littleEndian32(response, at: 16), 3)
+      response.withUnsafeBytes { bytes in
+        XCTAssertEqual(
+          serviceResponseError(bytes),
+          ServiceWireError(code: 10, subsystem: 0, flags: 0, detail: 0))
       }
       XCTAssertEqual(channel.responseHandles[0], [])
     }

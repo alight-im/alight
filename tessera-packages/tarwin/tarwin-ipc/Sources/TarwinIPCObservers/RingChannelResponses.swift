@@ -154,16 +154,37 @@ public struct RingChannelResponseExecutor<
     let byteCount = Int(message.byteCount)
     let handleCount = Int(message.handleCount)
     let response = pending.response
-    // A strict service error is copied in the completion itself and never
-    // installs result handles, so its transport handles are dropped rather
-    // than requiring caller handle-output capacity. Byte capacity still
-    // matters: the error reply is response payload until it is decoded.
-    let serviceErrorReply = unsafe byteCount == 40 && (memory.withReadableBytes(
-      address: message.bytesAddress, count: byteCount
-    ) { unsafe serviceResponseError($0) != nil } ?? false)
+    // A strict service error is copied in the completion itself and has no
+    // result objects. Decode it before any destination-output validation:
+    // neither response capacity participates, and transport handles attached
+    // by a malformed service are dropped rather than installed. An inexact
+    // error-shaped message remains ordinary payload below.
+    let serviceError: ServiceWireError? = unsafe byteCount == 40
+      ? memory.withReadableBytes(
+        address: message.bytesAddress, count: byteCount
+      ) { unsafe serviceResponseError($0) } ?? nil
+      : nil
+    if let serviceError {
+      let move = unsafe discardHandles(names: names, table: &table, events: &events)
+      let moveError = ringChannelResponseMoveError(move)
+      let packet: PortPacket
+      if let moveError {
+        packet = ringChannelResponseTerminal(moveError)
+      } else {
+        var errorPacket = PortPacket()
+        errorPacket.error = serviceError.code
+        errorPacket.subsystem = serviceError.subsystem
+        errorPacket.errorFlags = serviceError.flags
+        errorPacket.detail = serviceError.detail
+        packet = errorPacket
+      }
+      let done = finish(pending, packet: packet, at: now, ports: &ports)
+      return .consumed(
+        writeError: moveError?.code ?? 0, wakePort: done.port, wake: done.count)
+    }
+
     let byteCapacityFits = UInt64(byteCount) <= response.byteCapacity
-    let handleCapacityFits = serviceErrorReply
-      || UInt64(handleCount) <= response.handleCapacity
+    let handleCapacityFits = UInt64(handleCount) <= response.handleCapacity
     guard byteCapacityFits && handleCapacityFits,
       response.byteCapacity <= UInt64(Int.max), response.handleCapacity <= UInt64(Int.max)
     else {

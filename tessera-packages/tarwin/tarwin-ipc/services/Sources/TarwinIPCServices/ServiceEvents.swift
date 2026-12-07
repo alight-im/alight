@@ -48,6 +48,9 @@ public enum ServiceEventWrite: Equatable, Sendable {
 public struct ServiceEventMessage {
   public let ordinal: UInt64
   public let version: UInt32
+  /// Protocol-defined flag bits above the wire format's transport bits. The
+  /// low shape has already been proved to be EVENT and is not repeated here.
+  public let flags: UInt32
   public let body: UnsafeRawBufferPointer
 
   /// Parse exactly one wire event. Nil means too short, nonzero transaction,
@@ -60,6 +63,7 @@ public struct ServiceEventMessage {
     else { return nil }
     self.ordinal = header.ordinal
     self.version = header.version
+    self.flags = header.flags & ~ServiceWireFormat.definedFlags
     unsafe self.body = unsafe UnsafeRawBufferPointer(
       start: message.baseAddress?.advanced(by: ServiceWireFormat.headerBytes),
       count: message.count - ServiceWireFormat.headerBytes)
@@ -76,9 +80,12 @@ public enum ServiceEventWriter {
 
   /// Encode and write one event through `channel`. `message` is caller-pinned
   /// storage no larger than one channel message and `handles` caller-pinned
-  /// handle storage no larger than one channel handle array. The event body
-  /// starts immediately after the 24-byte header and must fit in the same
-  /// buffer. No heap allocation or retained storage is involved.
+  /// handle storage no larger than one channel handle array. `protocolFlags`
+  /// carries only the protocol-defined bits above the wire format's transport
+  /// bits; setting a low bit is malformed because event routing is never
+  /// method data. The event body starts immediately after the 24-byte header
+  /// and must fit in the same buffer. No heap allocation or retained storage
+  /// is involved.
   ///
   /// Counts returned by the encoder are treated as untrusted evidence: a
   /// negative or out-of-capacity count refuses publication before any channel
@@ -92,6 +99,7 @@ public enum ServiceEventWriter {
     channel: inout Channel,
     ordinal: UInt64,
     version: UInt32,
+    protocolFlags: UInt32 = 0,
     encoder: inout Encoder,
     message: UnsafeMutableRawBufferPointer,
     handles: UnsafeMutableBufferPointer<UInt64>
@@ -99,9 +107,10 @@ public enum ServiceEventWriter {
     precondition(message.count >= 24 && message.count <= 65_536)
     precondition(handles.count <= 64)
 
+    guard protocolFlags & ServiceWireFormat.definedFlags == 0 else { return .malformedBody }
     let header = ServiceWireHeader(
       transaction: 0, ordinal: ordinal,
-      flags: ServiceWireFormat.eventFlag, version: version)
+      flags: ServiceWireFormat.eventFlag | protocolFlags, version: version)
     precondition(unsafe header.write(into: message))
 
     let bodyCapacity = message.count - 24

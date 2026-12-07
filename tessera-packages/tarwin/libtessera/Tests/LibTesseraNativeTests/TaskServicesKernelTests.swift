@@ -41,6 +41,9 @@ final class TaskServices: @unchecked Sendable {
   /// What the handler behind a lane does with an exception offered to it.
   enum DebuggerAnswer {
     case resume, terminate, unhandled
+    /// It answers through LibTessera's `Debug.answerException` surface while
+    /// the kernel is writing the offer, as an already-running debugger may.
+    case resumeThroughLibTessera, terminateThroughLibTessera, unhandledThroughLibTessera
     /// It goes away with the exception still unanswered.
     case leaves
     /// Its channel has no room for the message.
@@ -93,6 +96,11 @@ final class TaskServices: @unchecked Sendable {
   private var crashEntitled = true
   private var reporterAccepts = true
   private var debuggers: [UInt64: DebuggerAnswer] = [:]
+  /// The process and handle through which a handler object answers through
+  /// LibTessera, keyed by the handler object's koid.
+  private var answererProcesses: [UInt64: UnsafeMutablePointer<ProcessCallState>] = [:]
+  private var answererHandles: [UInt64: Handle] = [:]
+  private var answerErrors: [ErrorCode] = []
   private var offers: [Offer] = []
   private var caller = CallerState(
     address: 0, registers: [UInt64](repeating: 0, count: 34), backtrace: [])
@@ -162,6 +170,27 @@ final class TaskServices: @unchecked Sendable {
   func debugger(_ handler: UInt64, answers answer: DebuggerAnswer) {
     lock.withLock { debuggers[handler] = answer }
   }
+  /// `handle` is `process`'s name for the handler object `handler`; a
+  /// LibTessera-answering debugger uses exactly that capability.
+  func answerer(
+    _ process: UnsafeMutablePointer<ProcessCallState>, handler: UInt64, handle: Handle
+  ) {
+    lock.withLock {
+      answererProcesses[handler] = process
+      answererHandles[handler] = handle
+    }
+  }
+  func answerer(for handler: UInt64)
+    -> (process: UnsafeMutablePointer<ProcessCallState>, handle: Handle)?
+  {
+    lock.withLock {
+      guard let process = answererProcesses[handler], let handle = answererHandles[handler]
+      else { return nil }
+      return (process, handle)
+    }
+  }
+  func noteAnswerError(_ code: ErrorCode) { lock.withLock { answerErrors.append(code) } }
+  var libTesseraAnswerErrors: [ErrorCode] { lock.withLock { answerErrors } }
   /// The calling thread entered the kernel with this state.
   func entered(_ state: CallerState) { lock.withLock { caller = state } }
   var offeredExceptions: [Offer] { lock.withLock { offers } }
@@ -231,6 +260,34 @@ extension TaskKernel.Machine: ExceptionMachine {
     case .resume: response = .resumeThread
     case .terminate: response = .terminateThread
     case .unhandled: response = .unhandled
+    case .resumeThroughLibTessera, .terminateThroughLibTessera, .unhandledThroughLibTessera:
+      guard let answerer = kernel.services.answerer(for: koid) else { return false }
+      let reply: ExceptionReport.Answer
+      switch answer {
+      case .resumeThroughLibTessera: reply = .resumeThread
+      case .terminateThroughLibTessera: reply = .terminateThread
+      default: reply = .unhandled
+      }
+      var tessera = kernel.tessera(answerer.process, thread: message.threadKoid)
+      do {
+        try tessera.debugAnswerException(
+          channel: answerer.handle, thread: message.threadKoid, exchange: exchange,
+          response: reply)
+      } catch let error as TesseraError {
+        kernel.services.noteAnswerError(error.code)
+        // Never wedge the faulting thread because a test debugger failed:
+        // terminate it through the kernel primitive instead, leaving the
+        // recorded error as the test failure evidence.
+        exceptions.pointee.answer(
+          thread: message.threadKoid, exchange: exchange, handler: koid,
+          response: .terminateThread, machine: self)
+      } catch {
+        kernel.services.noteAnswerError(.internal)
+        exceptions.pointee.answer(
+          thread: message.threadKoid, exchange: exchange, handler: koid,
+          response: .terminateThread, machine: self)
+      }
+      return true
     case .leaves:
       exceptions.pointee.handlerClosed(koid: koid, machine: self)
       return true
@@ -830,9 +887,9 @@ private struct Debuggee {
   var watcher: LibTessera<TaskGate> { kernel.tessera(process, isa: isa) }
 
   /// A channel of the process that is the handler of a lane.
-  func handler() throws -> (object: UnsafePointer<ObjectHeader>, koid: UInt64) {
+  func handler() throws -> (handle: Handle, object: UnsafePointer<ObjectHeader>, koid: UInt64) {
     let made = kernel.held(TarwinKind.channel, by: process)
-    return (try #require(kernel.object(named: made.handle, in: process)), made.koid)
+    return (made.handle, try #require(kernel.object(named: made.handle, in: process)), made.koid)
   }
 }
 
@@ -1012,5 +1069,102 @@ private struct Debuggee {
     // It is no crash: nothing is reported and the process runs on.
     #expect(kernel.services.recordedCrashes.isEmpty)
     #expect(kernel.ended.isEmpty)
+  }
+}
+
+@Test func exceptionControlCallsBindReplaceAndUnbindKernelLanes() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions(lanes: 4)
+    let debuggee = try Debuggee(kernel, isa: isa)
+    let resources = kernel.resources()
+    var tessera = debuggee.watcher
+    let resource = kernel.install(
+      resources.debug, rights: ResourceDirectory.maximumRights, in: debuggee.process)
+    let subject = kernel.handle(to: debuggee.process, in: debuggee.process)
+    let first = try debuggee.handler()
+    let second = try debuggee.handler()
+
+    try tessera.debugBindException(resource: resource, subject: subject, channel: first.handle)
+    #expect(kernel.services.exceptions?.pointee.laneCount == 1)
+    #expect(debuggee.tessera(on: 0).hasDebugger)
+
+    // Rebinding the same lane atomically replaces its handler rather than
+    // consuming another fixed lane record.
+    try tessera.debugBindException(resource: resource, subject: subject, channel: second.handle)
+    #expect(kernel.services.exceptions?.pointee.laneCount == 1)
+
+    try tessera.debugUnbindException(resource: resource, subject: subject)
+    #expect(kernel.services.exceptions?.pointee.laneCount == 0)
+    #expect(!debuggee.tessera(on: 0).hasDebugger)
+    #expect(
+      code { try tessera.debugUnbindException(resource: resource, subject: subject) } == .notFound)
+  }
+}
+
+@Test func exceptionControlRefusalsPreserveTheKernelLaneSet() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions(lanes: 4)
+    let debuggee = try Debuggee(kernel, isa: isa)
+    let resources = kernel.resources()
+    var tessera = debuggee.watcher
+    let resource = kernel.install(
+      resources.debug, rights: ResourceDirectory.maximumRights, in: debuggee.process)
+    let unregistered = kernel.install(
+      resources.other, rights: ResourceDirectory.maximumRights, in: debuggee.process)
+    let subject = kernel.handle(to: debuggee.process, in: debuggee.process)
+    let channel = try debuggee.handler()
+    let event = kernel.held(TarwinKind.event, by: debuggee.process).handle
+    let readOnlyObject = kernel.object(TarwinKind.channel, rights: TarwinRights.genericMask)
+    let readOnly = kernel.install(readOnlyObject, rights: TarwinRights.read, in: debuggee.process)
+
+    #expect(
+      code {
+        try tessera.debugBindException(
+          resource: unregistered, subject: subject, channel: channel.handle)
+      } == .notEntitled)
+    #expect(
+      code { try tessera.debugBindException(resource: resource, subject: event, channel: channel.handle) }
+        == .wrongType)
+    #expect(
+      code { try tessera.debugBindException(resource: resource, subject: subject, channel: readOnly) }
+        == .accessDenied)
+    #expect(kernel.services.exceptions?.pointee.laneCount == 0)
+  }
+}
+
+@Test func debugAnswerExceptionThroughLibTesseraConsumesTheOpenExchange() throws {
+  for isa in isas {
+    let kernel = TaskKernel(rootLimits: TaskKernel.wide)
+    kernel.bindExceptions(lanes: 4)
+    let debuggee = try Debuggee(kernel, isa: isa)
+    let resources = kernel.resources()
+    var tessera = debuggee.watcher
+    let resource = kernel.install(
+      resources.debug, rights: ResourceDirectory.maximumRights, in: debuggee.process)
+    let subject = kernel.handle(to: debuggee.process, in: debuggee.process)
+    let handler = try debuggee.handler()
+    try tessera.debugBindException(resource: resource, subject: subject, channel: handler.handle)
+    kernel.services.answerer(debuggee.process, handler: handler.koid, handle: handler.handle)
+    kernel.services.debugger(handler.koid, answers: .resumeThroughLibTessera)
+
+    let thread = debuggee.threads[0].id
+    let outcome = kernel.fault(debuggee.process, thread: thread, address: 0x71_0000)
+
+    #expect(outcome == .resumed(.process(processKoid: debuggee.process.pointee.koid)))
+    #expect(kernel.services.libTesseraAnswerErrors.isEmpty)
+    #expect(kernel.services.offeredExceptions.map(\.lane)
+      == [.process(processKoid: debuggee.process.pointee.koid)])
+    #expect(kernel.services.recordedCrashes.isEmpty)
+    #expect(!debuggee.watcher.terminated(debuggee.threads[0].handle))
+
+    // Once the exact exchange is consumed, even a well-formed capability
+    // answer naming the same channel and thread is stale evidence.
+    #expect(
+      code {
+        try tessera.debugAnswerException(
+          channel: handler.handle, thread: thread, exchange: .max, response: .resumeThread)
+      } == .notFound)
   }
 }

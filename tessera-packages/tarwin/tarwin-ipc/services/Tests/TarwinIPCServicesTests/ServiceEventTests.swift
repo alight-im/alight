@@ -1,3 +1,4 @@
+import TarwinIPC
 import TarwinIPCServices
 import XCTest
 
@@ -59,7 +60,7 @@ final class ServiceEventTests: XCTestCase {
 
     let outcome = ServiceEventWriter.write(
       channel: &channel, ordinal: 0x1122_3344_5566_7788, version: 0x0102_0304,
-      encoder: &encoder, message: message, handles: handles)
+      protocolFlags: 0x8000_0000, encoder: &encoder, message: message, handles: handles)
 
     XCTAssertEqual(outcome, .written)
     XCTAssertEqual(channel.written.count, 1)
@@ -68,7 +69,7 @@ final class ServiceEventTests: XCTestCase {
     XCTAssertEqual(Array(event.0[0..<8]), [UInt8](repeating: 0, count: 8))
     XCTAssertEqual(
       Array(event.0[8..<16]), [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
-    XCTAssertEqual(Array(event.0[16..<20]), [4, 0, 0, 0])
+    XCTAssertEqual(Array(event.0[16..<20]), [4, 0, 0, 0x80])
     XCTAssertEqual(Array(event.0[20..<24]), [4, 3, 2, 1])
     XCTAssertEqual(Array(event.0[24..<32]), [7, 8, 9, 0, 0, 0, 0, 0])
     XCTAssertEqual(event.1, [0x900, 0x901])
@@ -153,14 +154,33 @@ final class ServiceEventTests: XCTestCase {
     var encoder = CopyBody(bytes: [7, 8, 9], handleCount: 0)
     XCTAssertEqual(
       ServiceEventWriter.write(
-        channel: &channel, ordinal: 91, version: 2, encoder: &encoder,
-        message: message, handles: handles),
+        channel: &channel, ordinal: 91, version: 2, protocolFlags: 0x4000_0000,
+        encoder: &encoder, message: message, handles: handles),
       .written)
     guard let written = channel.written.first else { return XCTFail("missing event") }
     let parsed = written.0.withUnsafeBytes { unsafe ServiceEventMessage(parsing: $0) }
     XCTAssertEqual(parsed?.ordinal, 91)
     XCTAssertEqual(parsed?.version, 2)
+    XCTAssertEqual(parsed?.flags, 0x4000_0000)
     XCTAssertEqual(parsed.map { Array($0.body) }, [7, 8, 9, 0, 0, 0, 0, 0])
+  }
+
+  func testTransportFlagInProtocolBitsNeverReachesTheTransport() {
+    let (message, handles) = buffers()
+    defer {
+      message.deallocate()
+      handles.deallocate()
+    }
+    var channel = RecordingChannel()
+    var encoder = CopyBody(bytes: [1], handleCount: 0)
+
+    XCTAssertEqual(
+      ServiceEventWriter.write(
+        channel: &channel, ordinal: 1, version: 1,
+        protocolFlags: ServiceWireFormat.responseFlag, encoder: &encoder,
+        message: message, handles: handles),
+      .malformedBody)
+    XCTAssertTrue(channel.written.isEmpty)
   }
 
   func testEventParserRefusesRepliesErrorsTransactionsAndTruncation() {
