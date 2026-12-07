@@ -3,6 +3,7 @@ import TarwinABI
 import TarwinMM
 import TarwinMMVirt
 import TarwinMemoryKernel
+import TarwinObject
 import TarwinSyscall
 import XCTest
 
