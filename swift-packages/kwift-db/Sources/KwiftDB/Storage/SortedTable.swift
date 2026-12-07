@@ -41,6 +41,26 @@ internal final class SortedTable: @unchecked Sendable {
     self.filterFailure = filterFailure
     self.handles = handles
     self.format = format
+    heldBytes = Self.heldBytes(filter: filter, handles: handles)
+  }
+
+  /// About how many bytes of memory the table holds for as long as it is
+  /// open: its Bloom filter and its block index, every block's last key a
+  /// heap array of its own. Neither is in the block cache, and both grow
+  /// with the table, so a store's open tables cost memory in proportion to
+  /// its size (``StoreMemoryUse/tableIndexBytes``).
+  let heldBytes: Int
+
+  /// The filter's bits and the index: each handle inline in its array, and
+  /// each last key an array allocation (a 32-byte header, rounded to 16).
+  private static func heldBytes(filter: BloomFilter?, handles: [BlockHandle]) -> Int {
+    let arrayHeader = 32
+    let filterBytes = filter.map { arrayHeader + $0.bits.count } ?? 0
+    let indexBytes = arrayHeader + handles.count * MemoryLayout<BlockHandle>.stride
+    let keyBytes = handles.reduce(0) { total, handle in
+      total + (arrayHeader + handle.lastKey.count + 15) / 16 * 16
+    }
+    return filterBytes + indexBytes + keyBytes
   }
 
   /// Opens a table and reads the footer, filter, and block index.
