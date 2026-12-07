@@ -49,11 +49,16 @@ private actor FakeTransport: ClientTransport {
 }
 
 private func testApi(
-  _ transport: FakeTransport, server: String = "http://one"
+  _ transport: FakeTransport, server: String = "http://one",
+  transientRetry: TransientRetry = TransientRetry(firstPause: .zero, window: .zero)
 ) throws -> ClientApi {
   try ClientApi(
-    config: ClientConfig(server: server, token: "tok"), transport: transport)
+    config: ClientConfig(server: server, token: "tok"), transport: transport,
+    transientRetry: transientRetry)
 }
+
+/// Retries at once and for long enough that only the canned answers end them.
+private let quickRetry = TransientRetry(firstPause: .milliseconds(1), window: .seconds(60))
 
 private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   try JSONDecoder().decode(JSONValue.self, from: #require(request.httpBody))
@@ -148,6 +153,82 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   await #expect(throws: URLError.self) {
     _ = try await api.get("/repos")
   }
+}
+
+// MARK: - transient failures
+
+@Test func testReadRetriesATimeoutOnTheOnlyServer() async throws {
+  let transport = FakeTransport([
+    .fail(URLError(.timedOut)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  _ = try await api.get("/repos")
+  #expect(await transport.requests.count == 2)
+}
+
+@Test func testBlobsPackRetriesABadGateway() async throws {
+  var raw = Data()
+  var head = UInt64(4).littleEndian
+  raw.append(Data(bytes: &head, count: 8))
+  raw.append(Data("blob".utf8))
+  let transport = FakeTransport([
+    .respond(status: 502, body: Data()),
+    .respond(status: 504, body: Data()),
+    .respond(status: 200, body: try Lzfse.compress(raw)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  let blobs = try #require(try await api.blobsPack(["aa"]))
+  #expect(blobs == [Data("blob".utf8)])
+  #expect(await transport.requests.count == 3)
+}
+
+@Test func testWriteIsNotRepeatedAfterATimeout() async throws {
+  let transport = FakeTransport([
+    .fail(URLError(.timedOut)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  await #expect(throws: URLError.self) {
+    _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test func testReadDoesNotRetryAServerError() async throws {
+  let transport = FakeTransport([
+    .respond(status: 500, body: Data("oops".utf8)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  await #expect(throws: ClientError.self) {
+    _ = try await api.get("/repos")
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test func testReadFailsAtOnceWhenTheMachineIsOffline() async throws {
+  let transport = FakeTransport([
+    .fail(URLError(.notConnectedToInternet)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  await #expect(throws: URLError.self) {
+    _ = try await api.get("/repos")
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test func testReadGivesUpOnceTheRetryWindowCloses() async throws {
+  let transport = FakeTransport(Array(repeating: .fail(URLError(.timedOut)), count: 1000))
+  let api = try testApi(
+    transport,
+    transientRetry: TransientRetry(firstPause: .milliseconds(5), window: .milliseconds(50)))
+  await #expect(throws: URLError.self) {
+    _ = try await api.get("/repos")
+  }
+  let tries = await transport.requests.count
+  #expect(tries > 1 && tries < 1000)
 }
 
 // MARK: - error mapping

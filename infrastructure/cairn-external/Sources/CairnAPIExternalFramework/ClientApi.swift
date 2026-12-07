@@ -28,6 +28,12 @@ public protocol ClientTransport: Sendable {
 /// `reqwest::blocking::Client` with a 120-second request timeout
 /// (reqwest also sets a 2-second connect timeout, which `URLSession`
 /// does not expose separately).
+///
+/// The 120 seconds bound how long a request may wait without a byte
+/// arriving, not how long it may take: a 32 MB blob pack from a busy
+/// server is still moving after two minutes, and cutting it off then
+/// failed whole fetches that were making progress. A transfer that keeps
+/// moving gets up to an hour.
 public struct URLSessionTransport: ClientTransport {
   private let session: URLSession
 
@@ -38,7 +44,7 @@ public struct URLSessionTransport: ClientTransport {
     configuration.urlCache = nil
     configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
     configuration.timeoutIntervalForRequest = 120
-    configuration.timeoutIntervalForResource = 120
+    configuration.timeoutIntervalForResource = 3600
     #if canImport(Darwin)
       configuration.waitsForConnectivity = false
     #endif
@@ -126,6 +132,9 @@ public actor ClientApi {
   /// The file this client follows, and the version of it last read.
   private let followed: FollowedConfig?
   private var followedStamp: FollowedConfig.Stamp?
+  /// How a read that met a transient failure is tried again: the first
+  /// pause, doubled after each try up to 30 seconds, for at most `window`.
+  private let transientRetry: TransientRetry
 
   /// Rust `Api::new`.
   public init(
@@ -135,11 +144,24 @@ public actor ClientApi {
     try self.init(config: config, transport: transport, followed: nil, stamp: nil)
   }
 
+  /// A client whose transient-failure retries pause and give up on the
+  /// given schedule, so tests need not wait out the real one.
+  init(
+    config: ClientConfig,
+    transport: any ClientTransport,
+    transientRetry: TransientRetry
+  ) throws {
+    try self.init(
+      config: config, transport: transport, followed: nil, stamp: nil,
+      transientRetry: transientRetry)
+  }
+
   private init(
     config: ClientConfig,
     transport: any ClientTransport,
     followed: FollowedConfig?,
-    stamp: FollowedConfig.Stamp?
+    stamp: FollowedConfig.Stamp?,
+    transientRetry: TransientRetry = TransientRetry()
   ) throws {
     guard !config.token.isEmpty else {
       throw ClientError(
@@ -156,6 +178,7 @@ public actor ClientApi {
     self.transport = transport
     self.followed = followed
     self.followedStamp = stamp
+    self.transientRetry = transientRetry
   }
 
   /// A client that follows `config.json`: before each request it checks
@@ -211,9 +234,45 @@ public actor ClientApi {
     token = config.token
   }
 
+  /// Sends a request, and for an `idempotent` one (a read: asking again
+  /// changes nothing on the server) tries again while every server failed
+  /// transiently — timed out, lost or was refused its connection, or
+  /// answered 502, 503 or 504 — on the ``TransientRetry`` schedule. A long fetch is hundreds
+  /// of such reads; one busy moment on the server must not fail all of
+  /// them. A write is never repeated: its first try may have landed.
+  private func send(
+    idempotent: Bool = false,
+    _ makeRequest: (String) throws -> URLRequest
+  ) async throws -> (Data, HTTPURLResponse) {
+    guard idempotent else { return try await sendOnce(makeRequest) }
+    let clock = ContinuousClock()
+    let deadline = clock.now + transientRetry.window
+    var pause = transientRetry.firstPause
+    while true {
+      let outcome: Result<(Data, HTTPURLResponse), any Error>
+      do {
+        outcome = .success(try await sendOnce(makeRequest))
+      } catch {
+        outcome = .failure(error)
+      }
+      let transient: Bool
+      switch outcome {
+      case .success(let reply):
+        transient = [502, 503, 504].contains(reply.1.statusCode)
+      case .failure(let error as URLError):
+        transient = error.code.retriesAfterAPause
+      case .failure:
+        transient = false
+      }
+      guard transient, clock.now + pause < deadline else { return try outcome.get() }
+      try await Task.sleep(for: pause)
+      pause = min(pause * 2, .seconds(30))
+    }
+  }
+
   /// Sends a request to the servers in turn until one answers with
   /// something other than "unavailable" — Rust `Api::send`.
-  private func send(
+  private func sendOnce(
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
     followConfig()
@@ -311,7 +370,7 @@ public actor ClientApi {
 
   /// Any `/api` route (not only `/api/vcs`) — Rust `Api::get_api`.
   public func getApi(_ path: String) async throws -> JSONValue {
-    let reply = try await send { root in try self.get(root, path) }
+    let reply = try await send(idempotent: true) { root in try self.get(root, path) }
     return try Self.decodeJSON(of: Self.check(reply))
   }
 
@@ -335,7 +394,7 @@ public actor ClientApi {
 
   /// Rust `Api::get`.
   public func get(_ path: String) async throws -> JSONValue {
-    let reply = try await send { root in try self.get(root, "/vcs\(path)") }
+    let reply = try await send(idempotent: true) { root in try self.get(root, "/vcs\(path)") }
     return try Self.decodeJSON(of: Self.check(reply))
   }
 
@@ -359,7 +418,7 @@ public actor ClientApi {
 
   /// Rust `Api::bytes` — a raw body.
   public func bytes(_ path: String) async throws -> Data {
-    let reply = try await send { root in try self.get(root, "/vcs\(path)") }
+    let reply = try await send(idempotent: true) { root in try self.get(root, "/vcs\(path)") }
     return try Self.check(reply).0
   }
 
@@ -384,7 +443,7 @@ public actor ClientApi {
   /// the upload chunks, in the order the ids were asked for. `nil` when
   /// the server is too old to know the route — Rust `Api::blobs_pack`.
   public func blobsPack(_ blobIds: [String]) async throws -> [Data]? {
-    let reply = try await send { root in
+    let reply = try await send(idempotent: true) { root in
       try self.postJSON(
         root, "/vcs/blobs/pack",
         body: json(["ids": .array(blobIds.map(JSONValue.string))]))
@@ -562,6 +621,19 @@ extension URLError.Code {
     switch self {
     case .timedOut, .cannotFindHost, .cannotConnectToHost,
       .networkConnectionLost, .notConnectedToInternet, .dnsLookupFailed:
+      return true
+    default:
+      return false
+    }
+  }
+
+  /// The server was reached or is coming back (busy, restarting, a
+  /// dropped connection), so the same read may answer in a moment. A
+  /// machine that is offline or cannot resolve the name fails at once:
+  /// waiting minutes would only hide that.
+  fileprivate var retriesAfterAPause: Bool {
+    switch self {
+    case .timedOut, .networkConnectionLost, .cannotConnectToHost:
       return true
     default:
       return false
