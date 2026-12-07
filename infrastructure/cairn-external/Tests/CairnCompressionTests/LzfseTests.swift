@@ -16,6 +16,32 @@ private func sample(count: Int, seed: UInt64 = 0x9E37_79B9_7F4A_7C15) -> Data {
 }
 
 @Suite struct LzfseTests {
+  /// Unpacking file to file, a stretch at a time, gives what unpacking in
+  /// memory gives, for packs joined from several streams too, and stops at
+  /// its limit.
+  @Test func fileToFileUnpackingMatchesUnpackingInMemory() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("lzfse-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer {
+      do { try FileManager.default.removeItem(at: directory) } catch { Issue.record("remove: \(error)") }
+    }
+    let original = sample(count: 9 << 20)
+    // Two streams joined as the streamed pack writes them.
+    let half = original.count / 2
+    var packed = try Lzfse.compress(original.prefix(half)).dropLast(Lzfse.endOfStreamBlock.count)
+    packed.append(try Lzfse.compress(original.suffix(from: half)))
+    let input = directory.appendingPathComponent("packed")
+    let output = directory.appendingPathComponent("raw")
+    try Data(packed).write(to: input)
+    let written = try Lzfse.decompress(file: input, into: output, upTo: 16 << 20, stride: 1 << 20)
+    #expect(written == original.count)
+    #expect(try Data(contentsOf: output) == original)
+    #expect(try Lzfse.decompress(Data(packed), upTo: Int.max) == original)
+    #expect(throws: PackCompressionError.self) {
+      try Lzfse.decompress(file: input, into: output, upTo: 1 << 20, stride: 1 << 18)
+    }
+  }
+
   @Test func testPortableCodecInteroperatesAndHonorsTheOutputLimit() throws {
     let data = Data(repeating: 0x41, count: 160 * 1024)
     let native = try Lzfse.compress(data)

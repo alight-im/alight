@@ -38,3 +38,45 @@ cairn_lzfse_status cairn_lzfse_decode(uint8_t *output, size_t output_size,
     free(state);
     return result;
 }
+
+struct cairn_lzfse_stream {
+    lzfse_decoder_state state;
+    uint8_t *output;
+};
+
+cairn_lzfse_stream *cairn_lzfse_stream_create(const uint8_t *input, size_t input_size,
+                                              uint8_t *output) {
+    cairn_lzfse_stream *stream = calloc(1, sizeof(*stream));
+    if (stream == NULL) {
+        return NULL;
+    }
+    stream->output = output;
+    stream->state.src = stream->state.src_begin = input;
+    stream->state.src_end = input + input_size;
+    stream->state.dst = stream->state.dst_begin = output;
+    stream->state.dst_end = output;
+    return stream;
+}
+
+cairn_lzfse_status cairn_lzfse_stream_decode(cairn_lzfse_stream *stream, size_t output_limit,
+                                             size_t *written, size_t *consumed) {
+    lzfse_decoder_state *state = &stream->state;
+    state->dst_end = stream->output + output_limit;
+    int status = lzfse_decode(state);
+    *written = (size_t)(state->dst - stream->output);
+    *consumed = (size_t)(state->src - state->src_begin);
+    switch (status) {
+    case LZFSE_STATUS_OK:
+        return state->src == state->src_end ? cairn_lzfse_decoded : cairn_lzfse_trailing;
+    case LZFSE_STATUS_DST_FULL:
+        return cairn_lzfse_needs_output;
+    case LZFSE_STATUS_SRC_EMPTY:
+        return cairn_lzfse_truncated;
+    default:
+        return cairn_lzfse_invalid;
+    }
+}
+
+void cairn_lzfse_stream_destroy(cairn_lzfse_stream *stream) {
+    free(stream);
+}

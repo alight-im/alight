@@ -189,7 +189,8 @@ struct DaemonVerdictTests {
     spelled["CAIRN_HOME"] = home.deletingLastPathComponent().appendingPathComponent(".cairn").path
     #expect(Control.daemonEnvironment(spelled)["CAIRN_SERVER"] == nil)
     // A separate home is that setup's own: its overrides stay.
-    let separate = Control.daemonEnvironment(command.merging(["CAIRN_HOME": "/x"]) { a, _ in a })
+    let separate = Control.daemonEnvironment(
+      command.merging(["CAIRN_HOME": home.path, "HOME": home.path]) { a, _ in a })
     #expect(separate["CAIRN_SERVER"] == "http://127.0.0.1:8800")
   }
 

@@ -241,15 +241,14 @@ public enum Control {
   /// `CAIRN_HOME` must not make a command's overrides the machine's.
   static func isMachineHome(_ environment: [String: String]) -> Bool {
     guard let named = environment["CAIRN_HOME"] else { return true }
-    var defaults = environment
-    defaults["CAIRN_HOME"] = nil
-    let user = environment["USERPROFILE"] ?? environment["HOME"] ?? "."
-    let machine = [
-      ClientConfig.home(environment: defaults),
-      URL(fileURLWithPath: user).appendingPathComponent(".cairn", isDirectory: true),
-    ].map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
-    return machine.contains(
-      URL(fileURLWithPath: named).resolvingSymlinksInPath().standardizedFileURL.path)
+    // `~/.cairn` resolves to the App Group home where there is one. It is
+    // only read here: `ClientConfig.home` would migrate (link) the home.
+    guard let user = environment["USERPROFILE"] ?? environment["HOME"] else { return false }
+    func resolved(_ path: String) -> String {
+      URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+    return resolved(named) == resolved(
+      URL(fileURLWithPath: user).appendingPathComponent(".cairn", isDirectory: true).path)
   }
 
   /// The `cairnd` beside this executable and when it was last modified.

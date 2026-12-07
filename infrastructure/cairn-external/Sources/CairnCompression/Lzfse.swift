@@ -39,6 +39,10 @@ public enum Lzfse {
   /// The block that ends every LZFSE stream: `bvx$`.
   static let endOfStream: [UInt8] = [0x62, 0x76, 0x78, 0x24]
 
+  /// The block that ends every LZFSE stream (`bvx$`): what a writer that
+  /// joins several streams' blocks into one drops from each and appends once.
+  public static var endOfStreamBlock: [UInt8] { endOfStream }
+
   #if canImport(Compression)
   private static func run(
     _ operation: compression_stream_operation, _ input: Data, limit: Int
