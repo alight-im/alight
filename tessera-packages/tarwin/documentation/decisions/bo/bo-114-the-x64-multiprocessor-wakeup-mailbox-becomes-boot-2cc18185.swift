@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-114` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-114 — The x64 multiprocessor-wakeup mailbox becomes boot evidence only through…", path: "tarwin/decisions/bo/bo-114-the-x64-multiprocessor-wakeup-mailbox-becomes-boot-2cc18185")
 enum DecisionBO114TheX64MultiprocessorWakeupMailboxBecomes2CC18185 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO114TheX64MultiprocessorWakeupMailboxBecomes2CC18185 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 217, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

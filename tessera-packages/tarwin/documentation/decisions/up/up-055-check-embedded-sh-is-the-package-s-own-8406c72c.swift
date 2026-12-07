@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-055` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-055 — check-embedded.sh is the package's own freestanding compile gate.", path: "tarwin/decisions/up/up-055-check-embedded-sh-is-the-package-s-own-8406c72c")
 enum DecisionUP055CheckEmbeddedShIsThePackage8406C72C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP055CheckEmbeddedShIsThePackage8406C72C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2141, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

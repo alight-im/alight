@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HK-017` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HK-017 — Hosted wait-sleeper metadata charges one occupied AddressSleeper stride for each…", path: "tarwin/decisions/hk/hk-017-hosted-wait-sleeper-metadata-charges-one-occupied-1fe5e27b")
 enum DecisionHK017HostedWaitSleeperMetadataChargesOne1FE5E27B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHK017HostedWaitSleeperMetadataChargesOne1FE5E27B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1000, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

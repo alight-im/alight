@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-055` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-055 — Arm SPE (ArmPmu.useProfiling(page:)) is used when ID_AA64DFR0_EL1.PMSVer is nonzero and…", path: "tarwin/decisions/ob/ob-055-arm-spe-armpmu-useprofiling-page-is-used-when-08cd3b35")
 enum DecisionOB055ArmSpeArmpmuUseprofilingPageIs08CD3B35 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB055ArmSpeArmpmuUseprofilingPageIs08CD3B35 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 445, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

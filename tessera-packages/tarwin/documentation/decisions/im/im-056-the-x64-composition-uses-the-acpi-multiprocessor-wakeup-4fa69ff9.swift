@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-056` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-056 — The x64 composition uses the ACPI multiprocessor wakeup mailbox when the MADT publishes…", path: "tarwin/decisions/im/im-056-the-x64-composition-uses-the-acpi-multiprocessor-wakeup-4fa69ff9")
 enum DecisionIM056TheX64CompositionUsesTheAcpi4FA69FF9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM056TheX64CompositionUsesTheAcpi4FA69FF9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2299, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

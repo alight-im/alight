@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-097` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-097 — One early service's boot sequence (EarlyServiceBoot) is: make the channel pair, install…", path: "tarwin/decisions/ip/ip-097-one-early-service-s-boot-sequence-earlyserviceboot-is-66b80790")
 enum DecisionIP097OneEarlyServiceSBootSequence66B80790 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP097OneEarlyServiceSBootSequence66B80790 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2976, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

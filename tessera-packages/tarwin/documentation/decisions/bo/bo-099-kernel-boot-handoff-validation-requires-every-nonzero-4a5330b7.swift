@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-099` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-099 — Kernel boot-handoff validation requires every nonzero firmware-table root to carry the…", path: "tarwin/decisions/bo/bo-099-kernel-boot-handoff-validation-requires-every-nonzero-4a5330b7")
 enum DecisionBO099KernelBootHandoffValidationRequiresEvery4A5330B7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO099KernelBootHandoffValidationRequiresEvery4A5330B7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3058, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

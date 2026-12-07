@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-067` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-067 — PolledUfs is the polled dump writer for a UFS boot device…", path: "tarwin/decisions/ob/ob-067-polledufs-is-the-polled-dump-writer-for-a-9085bee9")
 enum DecisionOB067PolledufsIsThePolledDumpWriter9085BEE9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB067PolledufsIsThePolledDumpWriter9085BEE9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 457, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-061` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-061 — APX (section 5.1, used when present) is given to user code as eager thread state in the…", path: "tarwin/decisions/ax/ax-061-apx-section-5-1-used-when-present-is-a59fe17f")
 enum DecisionAX061ApxSection51UsedWhenA59FE17F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX061ApxSection51UsedWhenA59FE17F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2686, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

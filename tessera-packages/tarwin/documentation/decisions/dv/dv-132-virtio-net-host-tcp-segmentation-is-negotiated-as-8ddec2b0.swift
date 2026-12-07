@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-132` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-132 — Virtio-net host TCP segmentation is negotiated as HOST_TSO4, HOST_TSO6, HOST_ECN and…", path: "tarwin/decisions/dv/dv-132-virtio-net-host-tcp-segmentation-is-negotiated-as-8ddec2b0")
 enum DecisionDV132VirtioNetHostTcpSegmentationIs8DDEC2B0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV132VirtioNetHostTcpSegmentationIs8DDEC2B0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2854, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

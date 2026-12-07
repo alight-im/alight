@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-103` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-103 — A validated initializer plan borrows the authenticated .tirinit bytes and decodes one…", path: "tarwin/decisions/ld/ld-103-a-validated-initializer-plan-borrows-the-authenticated-492d3eda")
 enum DecisionLD103AValidatedInitializerPlanBorrowsThe492D3EDA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD103AValidatedInitializerPlanBorrowsThe492D3EDA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1455, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

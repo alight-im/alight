@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-047 — The kernel signs with ML-DSA-65 (FIPS 204, pure mode) itself.", path: "tarwin/decisions/se/se-047-the-kernel-signs-with-ml-dsa-65-fips-e09e2945")
 enum DecisionSE047TheKernelSignsWithMlDsaE09E2945 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE047TheKernelSignsWithMlDsaE09E2945 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2384, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

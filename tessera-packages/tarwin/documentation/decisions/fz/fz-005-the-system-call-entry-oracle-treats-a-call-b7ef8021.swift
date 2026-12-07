@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-005` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-005 — The system-call entry oracle treats a call number outside the assigned table, an…", path: "tarwin/decisions/fz/fz-005-the-system-call-entry-oracle-treats-a-call-b7ef8021")
 enum DecisionFZ005TheSystemCallEntryOracleTreatsB7EF8021 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionFZ005TheSystemCallEntryOracleTreatsB7EF8021 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2304, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-068` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-068 — Late accounting for a running deadline thread is compressed rather than iterated period…", path: "tarwin/decisions/ts/ts-068-late-accounting-for-a-running-deadline-thread-is-d2b36af6")
 enum DecisionTS068LateAccountingForARunningDeadlineD2B36AF6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS068LateAccountingForARunningDeadlineD2B36AF6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1429, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

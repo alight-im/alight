@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-121` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-121 — EarlyBootComposition.establishMemoryInventory now preserves the machine's usable…", path: "tarwin/decisions/bo/bo-121-earlybootcomposition-establishmemoryinventory-now-6f3441f3")
 enum DecisionBO121EarlybootcompositionEstablishmemoryinventoryNow6F3441F3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO121EarlybootcompositionEstablishmemoryinventoryNow6F3441F3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 188, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

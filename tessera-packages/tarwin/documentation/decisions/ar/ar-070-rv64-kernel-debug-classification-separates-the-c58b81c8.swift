@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-070` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-070 — rv64 kernel-debug classification separates the architectural environment-break…", path: "tarwin/decisions/ar/ar-070-rv64-kernel-debug-classification-separates-the-c58b81c8")
 enum DecisionAR070Rv64KernelDebugClassificationSeparatesTheC58B81C8 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR070Rv64KernelDebugClassificationSeparatesTheC58B81C8 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2877, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

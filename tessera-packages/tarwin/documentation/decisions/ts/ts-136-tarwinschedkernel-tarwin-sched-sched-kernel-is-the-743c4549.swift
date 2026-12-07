@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-136` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-136 — TarwinSchedKernel (tarwin-sched/sched-kernel) is the scheduler as a kernel runs it…", path: "tarwin/decisions/ts/ts-136-tarwinschedkernel-tarwin-sched-sched-kernel-is-the-743c4549")
 enum DecisionTS136TarwinschedkernelTarwinSchedSchedKernelIs743C4549 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS136TarwinschedkernelTarwinSchedSchedKernelIs743C4549 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2473, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

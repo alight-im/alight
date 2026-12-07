@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-071` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-071 — The MTE probe now executes allocation-tag primitives through real tagged-memory…", path: "tarwin/decisions/aa/aa-071-the-mte-probe-now-executes-allocation-tag-primitives-8e46c993")
 enum DecisionAA071TheMteProbeNowExecutesAllocation8E46C993 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA071TheMteProbeNowExecutesAllocation8E46C993 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2716, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

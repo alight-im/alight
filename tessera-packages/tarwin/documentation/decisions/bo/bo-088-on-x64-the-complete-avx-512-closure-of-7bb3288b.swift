@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-088` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-088 — On x64 the complete AVX-512 closure of the x64.v4 publication target is decoded from…", path: "tarwin/decisions/bo/bo-088-on-x64-the-complete-avx-512-closure-of-7bb3288b")
 enum DecisionBO088OnX64TheCompleteAvx5127BB3288B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO088OnX64TheCompleteAvx5127BB3288B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1775, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

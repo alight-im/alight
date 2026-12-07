@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-074` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-074 — Stage-two TLB invalidation operands take the virtual machine's stage-two input address…", path: "tarwin/decisions/aa/aa-074-stage-two-tlb-invalidation-operands-take-the-virtual-431d62ed")
 enum DecisionAA074StageTwoTlbInvalidationOperandsTake431D62ED {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA074StageTwoTlbInvalidationOperandsTake431D62ED {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2852, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

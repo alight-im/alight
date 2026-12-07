@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TJ-005` from the Tessera implementation decision log.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TJ-005 — swiftqd is a single-threaded poll() event loop and counts concurrency in jobs, not…", path: "tarwin/decisions/tj/tj-005-swiftqd-is-a-single-threaded-poll-event-loop-48b7e136")
 enum DecisionTJ005SwiftqdIsASingleThreadedPoll48B7E136 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTJ005SwiftqdIsASingleThreadedPoll48B7E136 {
         DocText(#"""
         Converted from `docs/decisions.md`, line 12, in the Tessera implementation decision log.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

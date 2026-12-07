@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-028` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-028 — x64 bulk user copies keep AC set around the whole copy and use ordinary qword MOV…", path: "tarwin/decisions/ax/ax-028-x64-bulk-user-copies-keep-ac-set-around-49fe1e5f")
 enum DecisionAX028X64BulkUserCopiesKeepAc49FE1E5F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX028X64BulkUserCopiesKeepAc49FE1E5F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1521, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

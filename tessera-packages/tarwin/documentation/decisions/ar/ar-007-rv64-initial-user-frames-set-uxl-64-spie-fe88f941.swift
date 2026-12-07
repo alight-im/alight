@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-007` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-007 — rv64 initial user frames set UXL=64, SPIE=1, SPP=0 and FS=Initial.", path: "tarwin/decisions/ar/ar-007-rv64-initial-user-frames-set-uxl-64-spie-fe88f941")
 enum DecisionAR007Rv64InitialUserFramesSetUxlFE88F941 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR007Rv64InitialUserFramesSetUxlFE88F941 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1323, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

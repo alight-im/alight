@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-124` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-124 — A cluster's thermal class caps (section 26.4 rule 1, section 12.1) are given to all of…", path: "tarwin/decisions/ts/ts-124-a-cluster-s-thermal-class-caps-section-26-5602a65a")
 enum DecisionTS124AClusterSThermalClassCaps5602A65A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS124AClusterSThermalClassCaps5602A65A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2461, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

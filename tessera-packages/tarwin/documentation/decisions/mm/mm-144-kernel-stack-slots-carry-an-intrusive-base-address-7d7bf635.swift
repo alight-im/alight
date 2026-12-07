@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-144` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-144 — Kernel stack slots carry an intrusive base-address AVL tree while active or retiring…", path: "tarwin/decisions/mm/mm-144-kernel-stack-slots-carry-an-intrusive-base-address-7d7bf635")
 enum DecisionMM144KernelStackSlotsCarryAnIntrusive7D7BF635 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM144KernelStackSlotsCarryAnIntrusive7D7BF635 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1233, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-193` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-193 — The aarch64 direct map (§13.2): kernelDirectMapBlockLength(.aarch64) is 32 MiB, and 64…", path: "tarwin/decisions/mm/mm-193-the-aarch64-direct-map-13-2-kerneldirectmapblocklength-f7873138")
 enum DecisionMM193TheAarch64DirectMap132F7873138 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM193TheAarch64DirectMap132F7873138 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1702, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

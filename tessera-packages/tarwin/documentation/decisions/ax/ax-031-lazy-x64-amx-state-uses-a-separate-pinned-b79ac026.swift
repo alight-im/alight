@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-031` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-031 — Lazy x64 AMX state uses a separate pinned standard-format XSAVE area rather than…", path: "tarwin/decisions/ax/ax-031-lazy-x64-amx-state-uses-a-separate-pinned-b79ac026")
 enum DecisionAX031LazyX64AmxStateUsesAB79AC026 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX031LazyX64AmxStateUsesAB79AC026 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1543, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

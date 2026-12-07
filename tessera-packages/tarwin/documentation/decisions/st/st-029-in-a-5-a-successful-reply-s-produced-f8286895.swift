@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-029` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-029 — In A.5, a successful reply's produced byte count means output bytes for…", path: "tarwin/decisions/st/st-029-in-a-5-a-successful-reply-s-produced-f8286895")
 enum DecisionST029InA5ASuccessfulReplyF8286895 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST029InA5ASuccessfulReplyF8286895 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1387, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

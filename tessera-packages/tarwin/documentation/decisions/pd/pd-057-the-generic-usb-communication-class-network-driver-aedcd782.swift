@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-057 — The generic USB communication-class network driver (DeviceKit.md 6.4, Tarwin.md 21.4)…", path: "tarwin/decisions/pd/pd-057-the-generic-usb-communication-class-network-driver-aedcd782")
 enum DecisionPD057TheGenericUsbCommunicationClassNetworkAEDCD782 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD057TheGenericUsbCommunicationClassNetworkAEDCD782 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2508, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

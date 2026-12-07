@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-057 — .eh_frame and .eh_frame_hdr remain in the image inventory of executables, frameworks…", path: "tarwin/decisions/im/im-057-eh-frame-and-eh-frame-hdr-remain-in-7ec36d1d")
 enum DecisionIM057EhFrameAndEhFrameHdr7EC36D1D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM057EhFrameAndEhFrameHdr7EC36D1D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2978, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

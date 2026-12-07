@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-123` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-123 — Keep synchronous Object.wait sleepers in a separate AddressQueue instance keyed by the…", path: "tarwin/decisions/ex/ex-123-keep-synchronous-object-wait-sleepers-in-a-separate-86041854")
 enum DecisionEX123KeepSynchronousObjectWaitSleepersIn86041854 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX123KeepSynchronousObjectWaitSleepersIn86041854 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 913, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

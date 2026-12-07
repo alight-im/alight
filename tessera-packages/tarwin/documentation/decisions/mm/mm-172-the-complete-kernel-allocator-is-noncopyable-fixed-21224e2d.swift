@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-172` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-172 — The complete kernel allocator is noncopyable fixed-composition state, and kcore's…", path: "tarwin/decisions/mm/mm-172-the-complete-kernel-allocator-is-noncopyable-fixed-21224e2d")
 enum DecisionMM172TheCompleteKernelAllocatorIsNoncopyable21224E2D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM172TheCompleteKernelAllocatorIsNoncopyable21224E2D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1523, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

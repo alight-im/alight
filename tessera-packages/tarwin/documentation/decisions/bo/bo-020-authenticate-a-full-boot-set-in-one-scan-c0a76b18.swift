@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-020` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-020 — Authenticate a full boot set in one scan of the immutable archive: required-role…", path: "tarwin/decisions/bo/bo-020-authenticate-a-full-boot-set-in-one-scan-c0a76b18")
 enum DecisionBO020AuthenticateAFullBootSetInC0A76B18 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO020AuthenticateAFullBootSetInC0A76B18 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 282, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

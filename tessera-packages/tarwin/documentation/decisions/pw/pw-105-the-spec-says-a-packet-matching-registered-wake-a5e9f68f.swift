@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-105` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-105 — The spec says a packet \"matching registered wake patterns\" is a wake source and does not say who matches it.", path: "tarwin/decisions/pw/pw-105-the-spec-says-a-packet-matching-registered-wake-a5e9f68f")
 enum DecisionPW105TheSpecSaysAPacketMatchingA5E9F68F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW105TheSpecSaysAPacketMatchingA5E9F68F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1889, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

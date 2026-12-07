@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-097` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-097 — HostedObservation is the hosted machine's fixed-boot observation composition: it…", path: "tarwin/decisions/ob/ob-097-hostedobservation-is-the-hosted-machine-s-fixed-boot-6565f243")
 enum DecisionOB097HostedobservationIsTheHostedMachineS6565F243 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB097HostedobservationIsTheHostedMachineS6565F243 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2901, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

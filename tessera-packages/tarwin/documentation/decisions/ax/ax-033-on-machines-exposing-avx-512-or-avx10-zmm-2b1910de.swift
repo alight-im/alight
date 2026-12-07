@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-033` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-033 — On machines exposing AVX-512 or AVX10 ZMM/opmask state, context switch uses a separate…", path: "tarwin/decisions/ax/ax-033-on-machines-exposing-avx-512-or-avx10-zmm-2b1910de")
 enum DecisionAX033OnMachinesExposingAvx512Or2B1910DE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX033OnMachinesExposingAvx512Or2B1910DE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1557, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

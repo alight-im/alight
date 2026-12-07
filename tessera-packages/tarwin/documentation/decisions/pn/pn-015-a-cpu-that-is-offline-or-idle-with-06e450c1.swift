@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-015 — A CPU that is offline, or idle with its tick stopped, is not monitored.", path: "tarwin/decisions/pn/pn-015-a-cpu-that-is-offline-or-idle-with-06e450c1")
 enum DecisionPN015ACpuThatIsOfflineOr06E450C1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN015ACpuThatIsOfflineOr06E450C1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2779, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

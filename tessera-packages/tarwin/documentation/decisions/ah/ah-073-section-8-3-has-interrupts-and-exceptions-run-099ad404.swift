@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-073` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-073 — Section 8.3 has interrupts and exceptions run on per-CPU stacks of the thread stack's…", path: "tarwin/decisions/ah/ah-073-section-8-3-has-interrupts-and-exceptions-run-099ad404")
 enum DecisionAH073Section83HasInterruptsAnd099AD404 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH073Section83HasInterruptsAnd099AD404 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2081, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-011` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-011 — TRFS namespace write, resize and clone take the composing system's maximum file size as…", path: "tarwin/decisions/st/st-011-trfs-namespace-write-resize-and-clone-take-the-f91ba7f7")
 enum DecisionST011TrfsNamespaceWriteResizeAndCloneF91BA7F7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST011TrfsNamespaceWriteResizeAndCloneF91BA7F7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1369, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

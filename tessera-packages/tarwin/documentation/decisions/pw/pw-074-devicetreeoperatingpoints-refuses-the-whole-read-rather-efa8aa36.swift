@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-074` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-074 — deviceTreeOperatingPoints refuses the whole read rather than reading in part…", path: "tarwin/decisions/pw/pw-074-devicetreeoperatingpoints-refuses-the-whole-read-rather-efa8aa36")
 enum DecisionPW074DevicetreeoperatingpointsRefusesTheWholeReadRatherEFA8AA36 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW074DevicetreeoperatingpointsRefusesTheWholeReadRatherEFA8AA36 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1858, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

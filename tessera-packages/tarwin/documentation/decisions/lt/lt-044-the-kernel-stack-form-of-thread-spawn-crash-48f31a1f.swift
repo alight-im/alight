@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-044` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-044 — The kernel-stack form of Thread.spawn, Crash.setReporter and System.info are tested on…", path: "tarwin/decisions/lt/lt-044-the-kernel-stack-form-of-thread-spawn-crash-48f31a1f")
 enum DecisionLT044TheKernelStackFormOfThread48F31A1F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT044TheKernelStackFormOfThread48F31A1F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2216, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

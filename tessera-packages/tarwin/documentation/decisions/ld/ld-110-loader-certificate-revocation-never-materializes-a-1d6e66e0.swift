@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-110` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-110 — Loader certificate revocation never materializes a certificate serial or admission closure in heap storage.", path: "tarwin/decisions/ld/ld-110-loader-certificate-revocation-never-materializes-a-1d6e66e0")
 enum DecisionLD110LoaderCertificateRevocationNeverMaterializesA1D6E66E0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD110LoaderCertificateRevocationNeverMaterializesA1D6E66E0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1462, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

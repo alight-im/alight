@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-018` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-018 — The watchdog timeout must exceed the hard-lockup interval and hold at least two service intervals.", path: "tarwin/decisions/pn/pn-018-the-watchdog-timeout-must-exceed-the-hard-lockup-61da3a95")
 enum DecisionPN018TheWatchdogTimeoutMustExceedThe61DA3A95 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN018TheWatchdogTimeoutMustExceedThe61DA3A95 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2782, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

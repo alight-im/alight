@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HV-029` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HV-029 — The kernel bounds a machine's virtual CPUs at 512 (§32, \"Virtual CPUs per machine\") and…", path: "tarwin/decisions/hv/hv-029-the-kernel-bounds-a-machine-s-virtual-cpus-62189df6")
 enum DecisionHV029TheKernelBoundsAMachineS62189DF6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHV029TheKernelBoundsAMachineS62189DF6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1579, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-014 — x64 kernel mappings are built as a frozen upper-half template whose top-level entries…", path: "tarwin/decisions/ax/ax-014-x64-kernel-mappings-are-built-as-a-frozen-114e9cc9")
 enum DecisionAX014X64KernelMappingsAreBuiltAs114E9CC9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX014X64KernelMappingsAreBuiltAs114E9CC9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1338, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

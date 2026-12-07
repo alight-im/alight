@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-005` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-005 — A waiting remote call (remoteCall(wait: true)) keeps running remote calls and…", path: "tarwin/decisions/ah/ah-005-a-waiting-remote-call-remotecall-wait-true-keeps-c31fd448")
 enum DecisionAH005AWaitingRemoteCallRemotecallWaitC31FD448 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH005AWaitingRemoteCallRemotecallWaitC31FD448 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2013, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

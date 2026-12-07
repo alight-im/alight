@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-015 — x64 machine-context dispatch resumes through the architectural top-of-stack RET…", path: "tarwin/decisions/ax/ax-015-x64-machine-context-dispatch-resumes-through-the-4a3e9c2f")
 enum DecisionAX015X64MachineContextDispatchResumesThrough4A3E9C2F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX015X64MachineContextDispatchResumesThrough4A3E9C2F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1340, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

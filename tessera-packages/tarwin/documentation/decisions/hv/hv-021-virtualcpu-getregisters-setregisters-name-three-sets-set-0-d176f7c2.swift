@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HV-021` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HV-021 — VirtualCpu.getRegisters/setRegisters name three sets.", path: "tarwin/decisions/hv/hv-021-virtualcpu-getregisters-setregisters-name-three-sets-set-0-d176f7c2")
 enum DecisionHV021VirtualcpuGetregistersSetregistersNameThreeSetsD176F7C2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHV021VirtualcpuGetregistersSetregistersNameThreeSetsD176F7C2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1571, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

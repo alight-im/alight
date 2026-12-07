@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-026` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-026 — virtualCpuRun returns a VirtualCpuExit decoded from the kernel's twelve-word record on the caller's stack.", path: "tarwin/decisions/lt/lt-026-virtualcpurun-returns-a-virtualcpuexit-decoded-from-the-9d52b1d4")
 enum DecisionLT026VirtualcpurunReturnsAVirtualcpuexitDecodedFrom9D52B1D4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT026VirtualcpurunReturnsAVirtualcpuexitDecodedFrom9D52B1D4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2198, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

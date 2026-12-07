@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-031` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-031 — Asynchronous Channel.call transaction state is reserved before the request can be…", path: "tarwin/decisions/ip/ip-031-asynchronous-channel-call-transaction-state-is-reserved-4bb7e111")
 enum DecisionIP031AsynchronousChannelCallTransactionStateIs4BB7E111 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP031AsynchronousChannelCallTransactionStateIs4BB7E111 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1408, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

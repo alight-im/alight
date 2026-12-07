@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-082` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-082 — The framebuffer description of the boot information block (Appendix A.1 offset 56…", path: "tarwin/decisions/bo/bo-082-the-framebuffer-description-of-the-boot-information-block-11493f8e")
 enum DecisionBO082TheFramebufferDescriptionOfTheBoot11493F8E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO082TheFramebufferDescriptionOfTheBoot11493F8E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1769, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

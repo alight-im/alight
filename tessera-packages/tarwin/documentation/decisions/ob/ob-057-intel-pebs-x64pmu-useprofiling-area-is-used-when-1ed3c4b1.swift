@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-057 — Intel PEBS (X64Pmu.useProfiling(area:)) is used when CPUID reports DS, DTES64 and PDCM…", path: "tarwin/decisions/ob/ob-057-intel-pebs-x64pmu-useprofiling-area-is-used-when-1ed3c4b1")
 enum DecisionOB057IntelPebsX64pmuUseprofilingAreaIs1ED3C4B1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB057IntelPebsX64pmuUseprofilingAreaIs1ED3C4B1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 447, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-010` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-010 — The owner lock keeps the owner's thread id in bits 0–30 and the waiters flag in bit 31…", path: "tarwin/decisions/lt/lt-010-the-owner-lock-keeps-the-owner-s-thread-fc7cd7d0")
 enum DecisionLT010TheOwnerLockKeepsTheOwnerFC7CD7D0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT010TheOwnerLockKeepsTheOwnerFC7CD7D0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2182, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

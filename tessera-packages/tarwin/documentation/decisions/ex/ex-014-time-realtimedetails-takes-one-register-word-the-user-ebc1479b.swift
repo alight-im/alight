@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-014 — Time.realtimeDetails takes one register word: the user address of the 32-byte output…", path: "tarwin/decisions/ex/ex-014-time-realtimedetails-takes-one-register-word-the-user-ebc1479b")
 enum DecisionEX014TimeRealtimedetailsTakesOneRegisterWordEBC1479B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX014TimeRealtimedetailsTakesOneRegisterWordEBC1479B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 696, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

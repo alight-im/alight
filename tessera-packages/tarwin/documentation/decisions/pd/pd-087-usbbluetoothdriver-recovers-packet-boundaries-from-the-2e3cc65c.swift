@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-087` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-087 — UsbBluetoothDriver recovers packet boundaries from the headers (event: 2 + length byte…", path: "tarwin/decisions/pd/pd-087-usbbluetoothdriver-recovers-packet-boundaries-from-the-2e3cc65c")
 enum DecisionPD087UsbbluetoothdriverRecoversPacketBoundariesFromThe2E3CC65C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD087UsbbluetoothdriverRecoversPacketBoundariesFromThe2E3CC65C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2583, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

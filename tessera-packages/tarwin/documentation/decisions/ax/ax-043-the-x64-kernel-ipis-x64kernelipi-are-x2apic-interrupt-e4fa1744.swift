@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-043` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-043 — The x64 kernel IPIs (X64KernelIPI) are x2APIC interrupt commands to one x2APIC ID…", path: "tarwin/decisions/ax/ax-043-the-x64-kernel-ipis-x64kernelipi-are-x2apic-interrupt-e4fa1744")
 enum DecisionAX043TheX64KernelIpisX64kernelipiAreE4FA1744 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX043TheX64KernelIpisX64kernelipiAreE4FA1744 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1735, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

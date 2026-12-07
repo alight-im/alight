@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-097` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-097 — The native kernel's MmioRange objects belong to the slot object that publishes them…", path: "tarwin/decisions/dv/dv-097-the-native-kernel-s-mmiorange-objects-belong-to-867ea943")
 enum DecisionDV097TheNativeKernelSMmiorangeObjects867EA943 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV097TheNativeKernelSMmiorangeObjects867EA943 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2407, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

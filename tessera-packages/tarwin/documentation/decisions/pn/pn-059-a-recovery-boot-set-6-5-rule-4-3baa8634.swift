@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-059` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-059 — A recovery boot set (§6.5 rule 4) is built and booted: recovery/RecoveryBootSet links…", path: "tarwin/decisions/pn/pn-059-a-recovery-boot-set-6-5-rule-4-3baa8634")
 enum DecisionPN059ARecoveryBootSet653BAA8634 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN059ARecoveryBootSet653BAA8634 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2823, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

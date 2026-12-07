@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-020` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-020 — TRFS File.allocate treats PunchHole and ZeroRange as mutually exclusive modes despite their flag encoding.", path: "tarwin/decisions/st/st-020-trfs-file-allocate-treats-punchhole-and-zerorange-as-f5504904")
 enum DecisionST020TrfsFileAllocateTreatsPunchholeAndF5504904 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST020TrfsFileAllocateTreatsPunchholeAndF5504904 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1378, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

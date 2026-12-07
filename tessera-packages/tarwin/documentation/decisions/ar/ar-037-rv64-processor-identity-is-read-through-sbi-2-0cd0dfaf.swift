@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-037` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-037 — rv64 processor identity is read through SBI 2.0 BASE function IDs 4, 5 and 6…", path: "tarwin/decisions/ar/ar-037-rv64-processor-identity-is-read-through-sbi-2-0cd0dfaf")
 enum DecisionAR037Rv64ProcessorIdentityIsReadThrough0CD0DFAF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR037Rv64ProcessorIdentityIsReadThrough0CD0DFAF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1563, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

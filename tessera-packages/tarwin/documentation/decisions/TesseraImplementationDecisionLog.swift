@@ -4,15 +4,16 @@ import DocKit
 /// implementation decision log.
 ///
 /// Individual rows live in additive pages under the `tj` shard. The markdown
-/// original remains canonical until the DocKit pipeline renders this tree
-/// end-to-end; do not delete it yet.
+/// original remains canonical until the coordinated markdown-retirement
+/// migration; do not delete it yet.
 @DocPage(title: "Tessera implementation decision log", path: "tarwin/decisions/tessera-log")
 enum TesseraImplementationDecisionLog {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Tessera implementation decision log").docHeading(1).tocID("source-title")
 
-        DocText(#"""
-        This log uses the format of Tarwin Appendix B: what was chosen, and why the choice is the safe reading of a place the normative specification left open.
+        DocMarkdown(#"""
+        This log uses the format of Tarwin Appendix B: what was chosen, and why the
+        choice is the safe reading of a place the normative specification left open.
         """#)
 
         DocText("Conversion shape").docHeading(1).tocID("conversion-shape")
@@ -28,6 +29,14 @@ enum TesseraImplementationDecisionLog {
         """#)
 
         DocLink(title: "Decision ledger conversion integrity", destination: "doc:tarwin/decisions/conversion-integrity").docListItem()
+
+        DocText("Implementation evidence").docHeading(1).tocID("implementation-evidence")
+
+        DocText(#"""
+        The evidence atlas is conversion-authored orientation rather than ledger text. It maps each TJ decision page to the implementation contract points and behavioral tests that currently exercise it, while explicitly preserving the row pages as the only source-derived decision text.
+        """#)
+
+        DocLink(title: "Tessera decision implementation evidence atlas", destination: "doc:tarwin/decisions/tessera-evidence").docListItem()
 
         DocText("Decision pages").docHeading(1).tocID("decision-pages")
 

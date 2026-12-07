@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-022` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-022 — The normal kernel write-out loop is owner-aware (executeObjectSwapBatch): it batches…", path: "tarwin/decisions/rc/rc-022-the-normal-kernel-write-out-loop-is-owner-2fc012e0")
 enum DecisionRC022TheNormalKernelWriteOutLoop2FC012E0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC022TheNormalKernelWriteOutLoop2FC012E0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3062, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

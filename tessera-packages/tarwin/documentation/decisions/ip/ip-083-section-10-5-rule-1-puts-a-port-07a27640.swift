@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-083` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-083 — Section 10.5 rule 1 puts a port's rings \"in a Memory object shared between the process…", path: "tarwin/decisions/ip/ip-083-section-10-5-rule-1-puts-a-port-07a27640")
 enum DecisionIP083Section105Rule1Puts07A27640 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP083Section105Rule1Puts07A27640 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2544, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

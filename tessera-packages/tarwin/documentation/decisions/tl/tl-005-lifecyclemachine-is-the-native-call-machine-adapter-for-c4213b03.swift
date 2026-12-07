@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TL-005` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TL-005 — LifecycleMachine is the native call-machine adapter for task lifecycle composition.", path: "tarwin/decisions/tl/tl-005-lifecyclemachine-is-the-native-call-machine-adapter-for-c4213b03")
 enum DecisionTL005LifecyclemachineIsTheNativeCallMachineC4213B03 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTL005LifecyclemachineIsTheNativeCallMachineC4213B03 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2938, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

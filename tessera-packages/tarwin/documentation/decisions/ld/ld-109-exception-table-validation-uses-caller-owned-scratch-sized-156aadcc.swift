@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-109` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-109 — Exception-table validation uses caller-owned scratch sized exactly from the .eh_frame section extent.", path: "tarwin/decisions/ld/ld-109-exception-table-validation-uses-caller-owned-scratch-sized-156aadcc")
 enum DecisionLD109ExceptionTableValidationUsesCallerOwned156AADCC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD109ExceptionTableValidationUsesCallerOwned156AADCC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1461, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

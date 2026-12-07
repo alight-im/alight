@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-038` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-038 — AArch64 boot-time CPU admission decodes an exact little-endian snapshot in tarboot…", path: "tarwin/decisions/bo/bo-038-aarch64-boot-time-cpu-admission-decodes-an-exact-eab93192")
 enum DecisionBO038Aarch64BootTimeCpuAdmissionDecodesEAB93192 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO038Aarch64BootTimeCpuAdmissionDecodesEAB93192 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 289, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

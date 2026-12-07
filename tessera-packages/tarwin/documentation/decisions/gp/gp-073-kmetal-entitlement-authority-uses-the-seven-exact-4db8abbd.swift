@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-073` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-073 — KMetal entitlement authority uses the seven exact spellings of Tarwin.md section 25.4…", path: "tarwin/decisions/gp/gp-073-kmetal-entitlement-authority-uses-the-seven-exact-4db8abbd")
 enum DecisionGP073KmetalEntitlementAuthorityUsesTheSeven4DB8ABBD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP073KmetalEntitlementAuthorityUsesTheSeven4DB8ABBD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1270, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TJ-008` from the Tessera implementation decision log.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TJ-008 — A TRFS journal mutation epoch is the mount token paired with the current anchor…", path: "tarwin/decisions/tj/tj-008-a-trfs-journal-mutation-epoch-is-the-mount-81d54c99")
 enum DecisionTJ008ATrfsJournalMutationEpochIs81D54C99 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTJ008ATrfsJournalMutationEpochIs81D54C99 {
         DocText(#"""
         Converted from `docs/decisions.md`, line 15, in the Tessera implementation decision log.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

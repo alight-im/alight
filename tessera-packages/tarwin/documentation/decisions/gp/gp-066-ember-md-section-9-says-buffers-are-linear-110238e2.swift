@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-066` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-066 — Ember.md section 9 says \"buffers are linear byte ranges\", section 5 that a command…", path: "tarwin/decisions/gp/gp-066-ember-md-section-9-says-buffers-are-linear-110238e2")
 enum DecisionGP066EmberMdSection9SaysBuffers110238E2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP066EmberMdSection9SaysBuffers110238E2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2695, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

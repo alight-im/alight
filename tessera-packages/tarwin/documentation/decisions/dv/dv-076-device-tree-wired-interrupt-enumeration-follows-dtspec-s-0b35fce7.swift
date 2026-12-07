@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-076` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-076 — Device-tree wired-interrupt enumeration follows DTSpec's inherited interrupt-parent…", path: "tarwin/decisions/dv/dv-076-device-tree-wired-interrupt-enumeration-follows-dtspec-s-0b35fce7")
 enum DecisionDV076DeviceTreeWiredInterruptEnumerationFollows0B35FCE7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV076DeviceTreeWiredInterruptEnumerationFollows0B35FCE7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1673, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

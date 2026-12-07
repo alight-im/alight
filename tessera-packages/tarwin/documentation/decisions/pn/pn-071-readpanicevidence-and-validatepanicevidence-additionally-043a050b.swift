@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-071` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-071 — readPanicEvidence and validatePanicEvidence additionally decode the terminal log-tail…", path: "tarwin/decisions/pn/pn-071-readpanicevidence-and-validatepanicevidence-additionally-043a050b")
 enum DecisionPN071ReadpanicevidenceAndValidatepanicevidenceAdditionally043A050B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN071ReadpanicevidenceAndValidatepanicevidenceAdditionally043A050B 
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 159, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

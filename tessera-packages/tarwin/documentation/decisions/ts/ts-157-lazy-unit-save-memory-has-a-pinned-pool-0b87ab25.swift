@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-157` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-157 — Lazy-unit save memory has a pinned-pool implementation in TarwinSchedPorts…", path: "tarwin/decisions/ts/ts-157-lazy-unit-save-memory-has-a-pinned-pool-0b87ab25")
 enum DecisionTS157LazyUnitSaveMemoryHasA0B87AB25 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS157LazyUnitSaveMemoryHasA0B87AB25 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2494, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

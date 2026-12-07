@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-156` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-156 — A stream is two objects of type Stream over one record: the client end, which…", path: "tarwin/decisions/ex/ex-156-a-stream-is-two-objects-of-type-stream-bd771fe9")
 enum DecisionEX156AStreamIsTwoObjectsOfBD771FE9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX156AStreamIsTwoObjectsOfBD771FE9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 946, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

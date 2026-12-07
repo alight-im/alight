@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-071` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-071 — A train publication accepts at most the 52 delta base volumes of the signed train window.", path: "tarwin/decisions/up/up-071-a-train-publication-accepts-at-most-the-52-4e0d1aed")
 enum DecisionUP071ATrainPublicationAcceptsAtMost4E0D1AED {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP071ATrainPublicationAcceptsAtMost4E0D1AED {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 134, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

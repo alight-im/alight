@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-045 — The memory routines that compiled Swift and the Embedded Swift core library call…", path: "tarwin/decisions/ar/ar-045-the-memory-routines-that-compiled-swift-and-the-1dcc1328")
 enum DecisionAR045TheMemoryRoutinesThatCompiledSwift1DCC1328 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR045TheMemoryRoutinesThatCompiledSwift1DCC1328 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1732, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The identifier AR-045 appears 2 times in the markdown ledger; this is occurrence 1 in source order, preserved as a distinct row.
         """#)

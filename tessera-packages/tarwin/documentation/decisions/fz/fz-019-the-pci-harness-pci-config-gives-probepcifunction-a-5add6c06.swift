@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-019` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-019 — The PCI harness (pci-config) gives probePciFunction a device model that records every…", path: "tarwin/decisions/fz/fz-019-the-pci-harness-pci-config-gives-probepcifunction-a-5add6c06")
 enum DecisionFZ019ThePciHarnessPciConfigGives5ADD6C06 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionFZ019ThePciHarnessPciConfigGives5ADD6C06 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2421, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

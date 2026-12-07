@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `QE-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "QE-004 — The signed kernel entry is taken from tarboot's own kernel-entering diagnostic image…", path: "tarwin/decisions/qe/qe-004-the-signed-kernel-entry-is-taken-from-tarboot-ce89dc44")
 enum DecisionQE004TheSignedKernelEntryIsTakenCE89DC44 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionQE004TheSignedKernelEntryIsTakenCE89DC44 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2310, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

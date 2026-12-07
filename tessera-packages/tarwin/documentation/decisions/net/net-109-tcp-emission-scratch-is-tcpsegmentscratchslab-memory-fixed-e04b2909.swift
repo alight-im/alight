@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-109` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-109 — TCP emission scratch is TcpSegmentScratchSlab: memory fixed at connection creation…", path: "tarwin/decisions/net/net-109-tcp-emission-scratch-is-tcpsegmentscratchslab-memory-fixed-e04b2909")
 enum DecisionNET109TcpEmissionScratchIsTcpsegmentscratchslabMemoryE04B2909 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET109TcpEmissionScratchIsTcpsegmentscratchslabMemoryE04B2909 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 243, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

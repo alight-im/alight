@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-069` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-069 — The GPU conformance case and host-suite relations named device.ember-paravirtual-gpu…", path: "tarwin/decisions/gp/gp-069-the-gpu-conformance-case-and-host-suite-relations-9388a487")
 enum DecisionGP069TheGpuConformanceCaseAndHost9388A487 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP069TheGpuConformanceCaseAndHost9388A487 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2723, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

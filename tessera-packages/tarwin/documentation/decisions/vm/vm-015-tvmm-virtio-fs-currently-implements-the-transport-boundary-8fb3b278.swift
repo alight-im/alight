@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-015 — tvmm virtio-fs currently implements the transport boundary, not a host filesystem or a…", path: "tarwin/decisions/vm/vm-015-tvmm-virtio-fs-currently-implements-the-transport-boundary-8fb3b278")
 enum DecisionVM015TvmmVirtioFsCurrentlyImplementsThe8FB3B278 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM015TvmmVirtioFsCurrentlyImplementsThe8FB3B278 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1215, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-070` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-070 — Device-tree overlays of a boot set are applied by the raw payload, which is the tarboot…", path: "tarwin/decisions/bo/bo-070-device-tree-overlays-of-a-boot-set-are-3c67e916")
 enum DecisionBO070DeviceTreeOverlaysOfABoot3C67E916 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO070DeviceTreeOverlaysOfABoot3C67E916 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1757, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

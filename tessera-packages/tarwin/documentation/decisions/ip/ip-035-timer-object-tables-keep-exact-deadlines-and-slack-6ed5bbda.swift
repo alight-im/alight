@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-035` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-035 — Timer object tables keep exact deadlines and slack-window ends in two parallel embedded…", path: "tarwin/decisions/ip/ip-035-timer-object-tables-keep-exact-deadlines-and-slack-6ed5bbda")
 enum DecisionIP035TimerObjectTablesKeepExactDeadlines6ED5BBDA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP035TimerObjectTablesKeepExactDeadlines6ED5BBDA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1412, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-069` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-069 — Section 10.2 gives the system-call registers of the three hardware architectures and…", path: "tarwin/decisions/ah/ah-069-section-10-2-gives-the-system-call-registers-6615cccb")
 enum DecisionAH069Section102GivesTheSystem6615CCCB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH069Section102GivesTheSystem6615CCCB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2077, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

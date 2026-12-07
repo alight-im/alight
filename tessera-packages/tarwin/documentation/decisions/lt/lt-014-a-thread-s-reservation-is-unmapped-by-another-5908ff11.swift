@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-014 — A thread's reservation is unmapped by another thread, never by itself…", path: "tarwin/decisions/lt/lt-014-a-thread-s-reservation-is-unmapped-by-another-5908ff11")
 enum DecisionLT014AThreadSReservationIsUnmapped5908FF11 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT014AThreadSReservationIsUnmapped5908FF11 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2186, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

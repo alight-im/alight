@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-025` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-025 — TPVF version 2 header byte 5 carries exactly three required compiler-mode evidence…", path: "tarwin/decisions/pr/pr-025-tpvf-version-2-header-byte-5-carries-exactly-8489bfee")
 enum DecisionPR025TpvfVersion2HeaderByte58489BFEE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR025TpvfVersion2HeaderByte58489BFEE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 356, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

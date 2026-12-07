@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-130` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-130 — What the kernel's timers owe one system sleep is folded in one value, SystemSleepTimers…", path: "tarwin/decisions/ts/ts-130-what-the-kernel-s-timers-owe-one-system-7fe7789e")
 enum DecisionTS130WhatTheKernelSTimersOwe7FE7789E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS130WhatTheKernelSTimersOwe7FE7789E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2467, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

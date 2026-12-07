@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-050` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-050 — The per-application interface policy state of a worker (rule 2 of section 21.3…", path: "tarwin/decisions/net/net-050-the-per-application-interface-policy-state-of-a-0b7fb3b0")
 enum DecisionNET050ThePerApplicationInterfacePolicyState0B7FB3B0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET050ThePerApplicationInterfacePolicyState0B7FB3B0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1953, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

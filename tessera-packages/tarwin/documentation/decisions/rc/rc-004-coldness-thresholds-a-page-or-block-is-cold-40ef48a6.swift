@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-004 — Coldness thresholds: a page or block is cold (a compression candidate) at age 15 or…", path: "tarwin/decisions/rc/rc-004-coldness-thresholds-a-page-or-block-is-cold-40ef48a6")
 enum DecisionRC004ColdnessThresholdsAPageOrBlock40EF48A6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC004ColdnessThresholdsAPageOrBlock40EF48A6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2942, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

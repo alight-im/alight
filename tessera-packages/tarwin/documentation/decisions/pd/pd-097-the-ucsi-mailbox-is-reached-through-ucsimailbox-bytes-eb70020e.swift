@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-097` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-097 — The UCSI mailbox is reached through UCSIMailbox (bytes at an offset, plus the two…", path: "tarwin/decisions/pd/pd-097-the-ucsi-mailbox-is-reached-through-ucsimailbox-bytes-eb70020e")
 enum DecisionPD097TheUcsiMailboxIsReachedThroughEB70020E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionPD097TheUcsiMailboxIsReachedThroughEB70020E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2593, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

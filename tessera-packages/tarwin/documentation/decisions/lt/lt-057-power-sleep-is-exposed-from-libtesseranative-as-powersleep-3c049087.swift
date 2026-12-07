@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-057 — Power.sleep is exposed from LibTesseraNative as powerSleep(_:mode:), with…", path: "tarwin/decisions/lt/lt-057-power-sleep-is-exposed-from-libtesseranative-as-powersleep-3c049087")
 enum DecisionLT057PowerSleepIsExposedFromLibtesseranative3C049087 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT057PowerSleepIsExposedFromLibtesseranative3C049087 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2172, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

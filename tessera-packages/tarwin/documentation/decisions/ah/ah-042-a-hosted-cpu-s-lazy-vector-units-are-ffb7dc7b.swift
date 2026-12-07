@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-042` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-042 — A hosted CPU's lazy vector units are part of what the CPU is: installProcessorUnits…", path: "tarwin/decisions/ah/ah-042-a-hosted-cpu-s-lazy-vector-units-are-ffb7dc7b")
 enum DecisionAH042AHostedCpuSLazyVectorFFB7DC7B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH042AHostedCpuSLazyVectorFFB7DC7B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2050, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

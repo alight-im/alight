@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EV-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EV-001 — Event endpoint publication is total even on a composition error that defeats its capacity preflight.", path: "tarwin/decisions/ev/ev-001-event-endpoint-publication-is-total-even-on-a-14ec4c8e")
 enum DecisionEV001EventEndpointPublicationIsTotalEven14EC4C8E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEV001EventEndpointPublicationIsTotalEven14EC4C8E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 98, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-094` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-094 — Validate pinned frame and witness buffers for exact page size and relocation extent…", path: "tarwin/decisions/ld/ld-094-validate-pinned-frame-and-witness-buffers-for-exact-47384418")
 enum DecisionLD094ValidatePinnedFrameAndWitnessBuffers47384418 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD094ValidatePinnedFrameAndWitnessBuffers47384418 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1225, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

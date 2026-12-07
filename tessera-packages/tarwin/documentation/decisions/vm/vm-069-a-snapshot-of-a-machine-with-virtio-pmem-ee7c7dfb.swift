@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-069` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-069 — A snapshot of a machine with virtio-pmem carries the backing file's bytes in <id>.pmem…", path: "tarwin/decisions/vm/vm-069-a-snapshot-of-a-machine-with-virtio-pmem-ee7c7dfb")
 enum DecisionVM069ASnapshotOfAMachineWithEE7C7DFB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM069ASnapshotOfAMachineWithEE7C7DFB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2708, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

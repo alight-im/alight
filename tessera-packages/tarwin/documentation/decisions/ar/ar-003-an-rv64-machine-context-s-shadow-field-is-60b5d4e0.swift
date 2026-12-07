@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-003` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-003 — An rv64 machine context's shadow field is the literal supervisor shadow-stack pointer.", path: "tarwin/decisions/ar/ar-003-an-rv64-machine-context-s-shadow-field-is-60b5d4e0")
 enum DecisionAR003AnRv64MachineContextSShadow60B5D4E0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR003AnRv64MachineContextSShadow60B5D4E0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1315, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

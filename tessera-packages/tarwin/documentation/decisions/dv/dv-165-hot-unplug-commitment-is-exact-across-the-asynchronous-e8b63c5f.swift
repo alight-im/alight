@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-165` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-165 — Hot-unplug commitment is exact across the asynchronous section 8.7 removal script.…", path: "tarwin/decisions/dv/dv-165-hot-unplug-commitment-is-exact-across-the-asynchronous-e8b63c5f")
 enum DecisionDV165HotUnplugCommitmentIsExactAcrossE8B63C5F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV165HotUnplugCommitmentIsExactAcrossE8B63C5F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 48, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

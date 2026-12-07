@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-011` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-011 — A user trace producer writes all 256 bytes of its fixed record on every event.", path: "tarwin/decisions/ob/ob-011-a-user-trace-producer-writes-all-256-bytes-face68dd")
 enum DecisionOB011AUserTraceProducerWritesAllFACE68DD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB011AUserTraceProducerWritesAllFACE68DD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 401, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

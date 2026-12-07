@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-040` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-040 — The performance-session tests (libtessera/Tests/LibTesseraNativeTests/PerformanceSession…", path: "tarwin/decisions/lt/lt-040-the-performance-session-tests-libtessera-tests-b3d99c7e")
 enum DecisionLT040ThePerformanceSessionTestsLibtesseraTestsB3D99C7E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT040ThePerformanceSessionTestsLibtesseraTestsB3D99C7E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2212, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

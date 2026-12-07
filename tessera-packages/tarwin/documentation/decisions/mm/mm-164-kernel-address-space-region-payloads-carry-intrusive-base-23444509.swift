@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-164` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-164 — Kernel-address-space region payloads carry intrusive base-address AVL links and…", path: "tarwin/decisions/mm/mm-164-kernel-address-space-region-payloads-carry-intrusive-base-23444509")
 enum DecisionMM164KernelAddressSpaceRegionPayloadsCarry23444509 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM164KernelAddressSpaceRegionPayloadsCarry23444509 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1253, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-146` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-146 — Reset containment escalates function-level → bus → platform only after a definite…", path: "tarwin/decisions/dv/dv-146-reset-containment-escalates-function-level-bus-platform-e1b1b0cd")
 enum DecisionDV146ResetContainmentEscalatesFunctionLevelBusE1B1B0CD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV146ResetContainmentEscalatesFunctionLevelBusE1B1B0CD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3042, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

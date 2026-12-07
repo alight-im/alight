@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-124` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-124 — The x64 idle ports enter HLT and processor-control port-read states through…", path: "tarwin/decisions/pw/pw-124-the-x64-idle-ports-enter-hlt-and-processor-0844298d")
 enum DecisionPW124TheX64IdlePortsEnterHlt0844298D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW124TheX64IdlePortsEnterHlt0844298D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2916, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

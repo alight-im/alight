@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-056` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-056 — Code-signing state and entitlement records (section 25.2) live in two tables of…", path: "tarwin/decisions/se/se-056-code-signing-state-and-entitlement-records-section-25-1c0dad15")
 enum DecisionSE056CodeSigningStateAndEntitlementRecords1C0DAD15 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE056CodeSigningStateAndEntitlementRecords1C0DAD15 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2393, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

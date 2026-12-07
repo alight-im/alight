@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-011` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-011 — QoS inheritance carries the thread's existing virtual-service position across…", path: "tarwin/decisions/ts/ts-011-qos-inheritance-carries-the-thread-s-existing-virtual-f502cfee")
 enum DecisionTS011QosInheritanceCarriesTheThreadSF502CFEE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS011QosInheritanceCarriesTheThreadSF502CFEE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 548, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

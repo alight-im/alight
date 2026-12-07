@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-215` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-215 — Timer.create distinguishes fixed kernel object-storage exhaustion from Tarwin §32's…", path: "tarwin/decisions/ex/ex-215-timer-create-distinguishes-fixed-kernel-object-storage-5998f435")
 enum DecisionEX215TimerCreateDistinguishesFixedKernelObject5998F435 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX215TimerCreateDistinguishesFixedKernelObject5998F435 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3124, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

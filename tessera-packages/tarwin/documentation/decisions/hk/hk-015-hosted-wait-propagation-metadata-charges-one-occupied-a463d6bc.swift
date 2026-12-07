@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HK-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HK-015 — Hosted wait-propagation metadata charges one occupied WaitPropagationSlot stride for…", path: "tarwin/decisions/hk/hk-015-hosted-wait-propagation-metadata-charges-one-occupied-a463d6bc")
 enum DecisionHK015HostedWaitPropagationMetadataChargesOneA463D6BC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHK015HostedWaitPropagationMetadataChargesOneA463D6BC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 998, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

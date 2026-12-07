@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SW-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SW-001 — Non-allocating Embedded Swift in IRQ, guest-exit, probe-hit and panic paths; Embedded…", path: "tarwin/decisions/sw/sw-001-non-allocating-embedded-swift-in-irq-guest-exit-5d39a014")
 enum DecisionSW001NonAllocatingEmbeddedSwiftInIrq5D39A014 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSW001NonAllocatingEmbeddedSwiftInIrq5D39A014 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 266, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

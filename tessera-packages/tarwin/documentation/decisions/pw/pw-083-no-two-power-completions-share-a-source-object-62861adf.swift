@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-083` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-083 — No two power completions share a source object: a wake lock's completion names the new…", path: "tarwin/decisions/pw/pw-083-no-two-power-completions-share-a-source-object-62861adf")
 enum DecisionPW083NoTwoPowerCompletionsShareA62861ADF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW083NoTwoPowerCompletionsShareA62861ADF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1867, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

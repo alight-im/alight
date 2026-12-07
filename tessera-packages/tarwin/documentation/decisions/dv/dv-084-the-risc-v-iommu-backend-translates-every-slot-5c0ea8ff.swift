@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-084` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-084 — The RISC-V IOMMU backend translates every slot's DMA with first-stage Sv39 and no second stage.", path: "tarwin/decisions/dv/dv-084-the-risc-v-iommu-backend-translates-every-slot-5c0ea8ff")
 enum DecisionDV084TheRiscVIommuBackendTranslates5C0EA8FF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV084TheRiscVIommuBackendTranslates5C0EA8FF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2158, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

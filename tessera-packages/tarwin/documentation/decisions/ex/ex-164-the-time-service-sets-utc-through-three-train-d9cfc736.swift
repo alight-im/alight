@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-164` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-164 — The time service sets UTC through three train-private calls in bank 0x10400…", path: "tarwin/decisions/ex/ex-164-the-time-service-sets-utc-through-three-train-d9cfc736")
 enum DecisionEX164TheTimeServiceSetsUtcThroughD9CFC736 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX164TheTimeServiceSetsUtcThroughD9CFC736 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 954, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

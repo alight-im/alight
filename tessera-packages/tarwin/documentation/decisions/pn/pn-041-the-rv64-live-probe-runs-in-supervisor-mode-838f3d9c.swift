@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-041` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-041 — The rv64 live probe runs in supervisor mode on QEMU's virt, over a machine-mode shim in…", path: "tarwin/decisions/pn/pn-041-the-rv64-live-probe-runs-in-supervisor-mode-838f3d9c")
 enum DecisionPN041TheRv64LiveProbeRunsIn838F3D9C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN041TheRv64LiveProbeRunsIn838F3D9C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2805, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

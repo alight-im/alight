@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `KC-007` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "KC-007 — kcore's sequence lock carries writer mutual exclusion in bit zero of the sequence word…", path: "tarwin/decisions/kc/kc-007-kcore-s-sequence-lock-carries-writer-mutual-exclusion-41f0b820")
 enum DecisionKC007KcoreSSequenceLockCarriesWriter41F0B820 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionKC007KcoreSSequenceLockCarriesWriter41F0B820 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1470, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

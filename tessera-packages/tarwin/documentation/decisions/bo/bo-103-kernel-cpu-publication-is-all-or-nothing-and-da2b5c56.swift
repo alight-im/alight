@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-103` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-103 — Kernel CPU publication is all-or-nothing and in immutable firmware inventory order.", path: "tarwin/decisions/bo/bo-103-kernel-cpu-publication-is-all-or-nothing-and-da2b5c56")
 enum DecisionBO103KernelCpuPublicationIsAllOrDA2B5C56 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO103KernelCpuPublicationIsAllOrDA2B5C56 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3098, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

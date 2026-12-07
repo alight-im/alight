@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-037` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-037 — Each instruction of the module is charged a fixed conservative number of native…", path: "tarwin/decisions/pr/pr-037-each-instruction-of-the-module-is-charged-a-9cec88d3")
 enum DecisionPR037EachInstructionOfTheModuleIs9CEC88D3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR037EachInstructionOfTheModuleIs9CEC88D3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 370, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

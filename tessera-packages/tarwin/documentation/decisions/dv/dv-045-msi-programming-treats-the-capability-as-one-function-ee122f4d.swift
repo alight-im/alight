@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-045 — MSI programming treats the capability as one function-wide exact allocation, never as…", path: "tarwin/decisions/dv/dv-045-msi-programming-treats-the-capability-as-one-function-ee122f4d")
 enum DecisionDV045MsiProgrammingTreatsTheCapabilityAsEE122F4D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV045MsiProgrammingTreatsTheCapabilityAsEE122F4D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1153, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

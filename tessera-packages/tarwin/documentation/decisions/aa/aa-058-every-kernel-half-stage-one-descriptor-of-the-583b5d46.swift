@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-058` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-058 — Every kernel-half stage-one descriptor of the EL2&0 regime is encoded in…", path: "tarwin/decisions/aa/aa-058-every-kernel-half-stage-one-descriptor-of-the-583b5d46")
 enum DecisionAA058EveryKernelHalfStageOneDescriptor583B5D46 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA058EveryKernelHalfStageOneDescriptor583B5D46 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2383, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HK-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HK-014 — Hosted process metadata also charges the occupied JobMember slot directly to its live process.", path: "tarwin/decisions/hk/hk-014-hosted-process-metadata-also-charges-the-occupied-26852b5e")
 enum DecisionHK014HostedProcessMetadataAlsoChargesThe26852B5E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHK014HostedProcessMetadataAlsoChargesThe26852B5E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 997, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

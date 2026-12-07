@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-061` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-061 — The linked aarch64 kernel is compiled with -mgeneral-regs-only and the x64 kernel with…", path: "tarwin/decisions/aa/aa-061-the-linked-aarch64-kernel-is-compiled-with-mgeneral-9e923f29")
 enum DecisionAA061TheLinkedAarch64KernelIsCompiled9E923F29 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA061TheLinkedAarch64KernelIsCompiled9E923F29 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2627, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

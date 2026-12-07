@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-078` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-078 — The debugger's breakpoints are software breakpoints only (Z0/z0): the stub replaces the…", path: "tarwin/decisions/ob/ob-078-the-debugger-s-breakpoints-are-software-breakpoints-only-afcb928c")
 enum DecisionOB078TheDebuggerSBreakpointsAreSoftwareAFCB928C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB078TheDebuggerSBreakpointsAreSoftwareAFCB928C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 468, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

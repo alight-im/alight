@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-092` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-092 — AArch64 user-process key material becomes process state only as one nonzero ten-word…", path: "tarwin/decisions/se/se-092-aarch64-user-process-key-material-becomes-process-state-afdd5c36")
 enum DecisionSE092Aarch64UserProcessKeyMaterialBecomesAFDD5C36 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE092Aarch64UserProcessKeyMaterialBecomesAFDD5C36 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 102, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

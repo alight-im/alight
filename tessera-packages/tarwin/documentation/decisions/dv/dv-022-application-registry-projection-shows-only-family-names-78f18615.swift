@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-022` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-022 — Application registry projection shows only family names the application may currently…", path: "tarwin/decisions/dv/dv-022-application-registry-projection-shows-only-family-names-78f18615")
 enum DecisionDV022ApplicationRegistryProjectionShowsOnlyFamily78F18615 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV022ApplicationRegistryProjectionShowsOnlyFamily78F18615 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1130, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

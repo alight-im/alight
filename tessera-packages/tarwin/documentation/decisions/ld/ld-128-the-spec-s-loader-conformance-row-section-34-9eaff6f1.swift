@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-128` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-128 — The spec's loader conformance row (section 34.1) needs a signed image of each target…", path: "tarwin/decisions/ld/ld-128-the-spec-s-loader-conformance-row-section-34-9eaff6f1")
 enum DecisionLD128TheSpecSLoaderConformanceRow9EAFF6F1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionLD128TheSpecSLoaderConformanceRow9EAFF6F1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2443, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

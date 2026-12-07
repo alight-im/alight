@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-012` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-012 — Provision the TPM protected-slot object as a platform-created ordinary SHA-256 NV index…", path: "tarwin/decisions/bo/bo-012-provision-the-tpm-protected-slot-object-as-a-53fa30ef")
 enum DecisionBO012ProvisionTheTpmProtectedSlotObject53FA30EF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO012ProvisionTheTpmProtectedSlotObject53FA30EF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 274, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

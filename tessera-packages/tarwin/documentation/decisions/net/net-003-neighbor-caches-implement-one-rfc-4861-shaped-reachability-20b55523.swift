@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-003` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-003 — Neighbor caches implement one RFC 4861-shaped reachability machine for both IPv6 ND and…", path: "tarwin/decisions/net/net-003-neighbor-caches-implement-one-rfc-4861-shaped-reachability-20b55523")
 enum DecisionNET003NeighborCachesImplementOneRfc486120B55523 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET003NeighborCachesImplementOneRfc486120B55523 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 571, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

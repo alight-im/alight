@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-122` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-122 — Multipath reassembly output is MpReadableRing over memory fixed at pipe creation and…", path: "tarwin/decisions/net/net-122-multipath-reassembly-output-is-mpreadablering-over-memory-5a07fb74")
 enum DecisionNET122MultipathReassemblyOutputIsMpreadableringOver5A07FB74 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET122MultipathReassemblyOutputIsMpreadableringOver5A07FB74 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 85, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

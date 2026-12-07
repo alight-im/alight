@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-120` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-120 — The critical memory-pressure boundary is inclusive: jetsam termination or panic starts…", path: "tarwin/decisions/mm/mm-120-the-critical-memory-pressure-boundary-is-inclusive-jetsam-5a86dc27")
 enum DecisionMM120TheCriticalMemoryPressureBoundaryIs5A86DC27 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM120TheCriticalMemoryPressureBoundaryIs5A86DC27 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 853, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

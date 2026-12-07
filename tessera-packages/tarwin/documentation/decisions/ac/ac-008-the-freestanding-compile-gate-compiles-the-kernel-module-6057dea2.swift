@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AC-008` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AC-008 — The freestanding compile gate compiles the kernel module set in dependency order —…", path: "tarwin/decisions/ac/ac-008-the-freestanding-compile-gate-compiles-the-kernel-module-6057dea2")
 enum DecisionAC008TheFreestandingCompileGateCompilesThe6057DEA2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAC008TheFreestandingCompileGateCompilesThe6057DEA2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 487, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

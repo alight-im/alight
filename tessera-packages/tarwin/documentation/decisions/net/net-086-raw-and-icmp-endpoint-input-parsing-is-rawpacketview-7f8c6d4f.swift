@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-086` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-086 — Raw and ICMP endpoint input parsing is RawPacketView…", path: "tarwin/decisions/net/net-086-raw-and-icmp-endpoint-input-parsing-is-rawpacketview-7f8c6d4f")
 enum DecisionNET086RawAndIcmpEndpointInputParsing7F8C6D4F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionNET086RawAndIcmpEndpointInputParsing7F8C6D4F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1988, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

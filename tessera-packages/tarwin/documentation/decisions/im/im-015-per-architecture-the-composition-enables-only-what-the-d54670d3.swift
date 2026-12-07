@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-015 — Per architecture the composition enables only what the handoff cannot: on x64 EFER.NXE…", path: "tarwin/decisions/im/im-015-per-architecture-the-composition-enables-only-what-the-d54670d3")
 enum DecisionIM015PerArchitectureTheCompositionEnablesOnlyD54670D3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM015PerArchitectureTheCompositionEnablesOnlyD54670D3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2258, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

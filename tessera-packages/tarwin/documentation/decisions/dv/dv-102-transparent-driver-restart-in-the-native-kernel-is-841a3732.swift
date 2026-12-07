@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-102` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-102 — Transparent driver restart in the native kernel is KernelDeviceRestarts…", path: "tarwin/decisions/dv/dv-102-transparent-driver-restart-in-the-native-kernel-is-841a3732")
 enum DecisionDV102TransparentDriverRestartInTheNative841A3732 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV102TransparentDriverRestartInTheNative841A3732 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2619, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

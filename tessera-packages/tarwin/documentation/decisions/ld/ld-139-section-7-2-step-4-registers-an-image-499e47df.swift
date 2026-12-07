@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-139` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-139 — Section 7.2 step 4 registers an image's trap-site table and unwind tables with the…", path: "tarwin/decisions/ld/ld-139-section-7-2-step-4-registers-an-image-499e47df")
 enum DecisionLD139Section72Step4Registers499E47DF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionLD139Section72Step4Registers499E47DF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2635, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

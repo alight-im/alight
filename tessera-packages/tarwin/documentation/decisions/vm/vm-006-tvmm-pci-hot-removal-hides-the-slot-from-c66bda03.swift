@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-006` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-006 — tvmm PCI hot-removal hides the slot from ECAM and BAR decode as soon as removal begins…", path: "tarwin/decisions/vm/vm-006-tvmm-pci-hot-removal-hides-the-slot-from-c66bda03")
 enum DecisionVM006TvmmPciHotRemovalHidesTheC66BDA03 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM006TvmmPciHotRemovalHidesTheC66BDA03 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1195, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

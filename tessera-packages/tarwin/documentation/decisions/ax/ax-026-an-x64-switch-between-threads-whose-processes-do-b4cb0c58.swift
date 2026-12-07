@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-026` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-026 — An x64 switch between threads whose processes do not share the same nonzero job object…", path: "tarwin/decisions/ax/ax-026-an-x64-switch-between-threads-whose-processes-do-b4cb0c58")
 enum DecisionAX026AnX64SwitchBetweenThreadsWhoseB4CB0C58 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX026AnX64SwitchBetweenThreadsWhoseB4CB0C58 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1518, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

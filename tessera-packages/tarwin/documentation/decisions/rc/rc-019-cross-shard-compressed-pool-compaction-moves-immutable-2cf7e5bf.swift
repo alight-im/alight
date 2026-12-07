@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-019` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-019 — Cross-shard compressed-pool compaction moves immutable bytes, never the compressed-page…", path: "tarwin/decisions/rc/rc-019-cross-shard-compressed-pool-compaction-moves-immutable-2cf7e5bf")
 enum DecisionRC019CrossShardCompressedPoolCompactionMoves2CF7E5BF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC019CrossShardCompressedPoolCompactionMoves2CF7E5BF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3011, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

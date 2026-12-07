@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-125` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-125 — The remote stub answers qXfer:memory-map:read with a canonical XML document derived…", path: "tarwin/decisions/ob/ob-125-the-remote-stub-answers-qxfer-memory-map-read-3e0618ee")
 enum DecisionOB125TheRemoteStubAnswersQxferMemory3E0618EE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB125TheRemoteStubAnswersQxferMemory3E0618EE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 115, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

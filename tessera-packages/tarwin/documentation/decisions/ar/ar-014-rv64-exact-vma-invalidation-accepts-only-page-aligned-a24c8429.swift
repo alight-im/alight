@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-014 — rv64 exact VMA invalidation accepts only page-aligned addresses canonical for the…", path: "tarwin/decisions/ar/ar-014-rv64-exact-vma-invalidation-accepts-only-page-aligned-a24c8429")
 enum DecisionAR014Rv64ExactVmaInvalidationAcceptsOnlyA24C8429 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR014Rv64ExactVmaInvalidationAcceptsOnlyA24C8429 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1336, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

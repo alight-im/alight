@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-032` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-032 — The kernel recognizes a service error reply only when RESPONSE and ERROR are set, the…", path: "tarwin/decisions/ip/ip-032-the-kernel-recognizes-a-service-error-reply-only-c147fa93")
 enum DecisionIP032TheKernelRecognizesAServiceErrorC147FA93 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP032TheKernelRecognizesAServiceErrorC147FA93 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1409, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

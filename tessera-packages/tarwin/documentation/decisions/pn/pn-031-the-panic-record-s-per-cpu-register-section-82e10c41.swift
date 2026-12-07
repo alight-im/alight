@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-031` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-031 — The panic record's per-CPU register section is the capture area's stop status byte…", path: "tarwin/decisions/pn/pn-031-the-panic-record-s-per-cpu-register-section-82e10c41")
 enum DecisionPN031ThePanicRecordSPerCpu82E10C41 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN031ThePanicRecordSPerCpu82E10C41 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2795, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

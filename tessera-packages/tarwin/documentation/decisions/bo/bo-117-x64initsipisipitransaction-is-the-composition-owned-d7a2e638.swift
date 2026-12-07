@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-117` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-117 — X64InitSipiSipiTransaction is the composition-owned universal x64 doorbell.", path: "tarwin/decisions/bo/bo-117-x64initsipisipitransaction-is-the-composition-owned-d7a2e638")
 enum DecisionBO117X64initsipisipitransactionIsTheCompositionOwnedD7A2E638 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO117X64initsipisipitransactionIsTheCompositionOwnedD7A2E638 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 204, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-154` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-154 — The conformance guest carries a signed native image of the machine it runs on.", path: "tarwin/decisions/ld/ld-154-the-conformance-guest-carries-a-signed-native-image-884db47b")
 enum DecisionLD154TheConformanceGuestCarriesASigned884DB47B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD154TheConformanceGuestCarriesASigned884DB47B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2755, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

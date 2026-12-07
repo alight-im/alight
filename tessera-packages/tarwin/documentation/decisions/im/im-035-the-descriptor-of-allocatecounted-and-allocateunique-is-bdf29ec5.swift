@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-035` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-035 — The descriptor of allocateCounted and allocateUnique is the address of a…", path: "tarwin/decisions/im/im-035-the-descriptor-of-allocatecounted-and-allocateunique-is-bdf29ec5")
 enum DecisionIM035TheDescriptorOfAllocatecountedAndAllocateuniqueBDF29EC5 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM035TheDescriptorOfAllocatecountedAndAllocateuniqueBDF29EC5 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2278, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

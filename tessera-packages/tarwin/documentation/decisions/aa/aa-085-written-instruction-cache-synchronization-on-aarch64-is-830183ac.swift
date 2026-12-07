@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-085` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-085 — Written-instruction cache synchronization on aarch64 is one architecture primitive over…", path: "tarwin/decisions/aa/aa-085-written-instruction-cache-synchronization-on-aarch64-is-830183ac")
 enum DecisionAA085WrittenInstructionCacheSynchronizationOnAarch64830183AC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA085WrittenInstructionCacheSynchronizationOnAarch64830183AC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3067, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

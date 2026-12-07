@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-005` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-005 — Per-thread random generators use the seed form of Random.fill (one word: a 32-byte seed…", path: "tarwin/decisions/lt/lt-005-per-thread-random-generators-use-the-seed-form-01b49d1a")
 enum DecisionLT005PerThreadRandomGeneratorsUseThe01B49D1A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT005PerThreadRandomGeneratorsUseThe01B49D1A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2177, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

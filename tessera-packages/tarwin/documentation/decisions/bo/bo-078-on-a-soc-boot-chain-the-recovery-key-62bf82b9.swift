@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-078` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-078 — On a SoC boot chain the recovery key combination of section 6.2 rule 3 is the chain's…", path: "tarwin/decisions/bo/bo-078-on-a-soc-boot-chain-the-recovery-key-62bf82b9")
 enum DecisionBO078OnASocBootChainThe62BF82B9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO078OnASocBootChainThe62BF82B9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1765, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

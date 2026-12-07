@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-181` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-181 — Transparent large-page promotion never uses aarch64's 64 GiB block kind; that form is…", path: "tarwin/decisions/mm/mm-181-transparent-large-page-promotion-never-uses-aarch64-s-e7079345")
 enum DecisionMM181TransparentLargePagePromotionNeverUsesE7079345 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM181TransparentLargePagePromotionNeverUsesE7079345 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1671, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

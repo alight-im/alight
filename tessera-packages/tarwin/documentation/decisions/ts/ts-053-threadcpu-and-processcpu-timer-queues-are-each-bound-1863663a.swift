@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-053` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-053 — ThreadCpu and ProcessCpu timer queues are each bound to exactly one thread or process…", path: "tarwin/decisions/ts/ts-053-threadcpu-and-processcpu-timer-queues-are-each-bound-1863663a")
 enum DecisionTS053ThreadcpuAndProcesscpuTimerQueuesAre1863663A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS053ThreadcpuAndProcesscpuTimerQueuesAre1863663A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1181, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

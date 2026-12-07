@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-074` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-074 — A non-data request is a barrier in the byte stream: the driver executes it only after…", path: "tarwin/decisions/pd/pd-074-a-non-data-request-is-a-barrier-in-1250ea2b")
 enum DecisionPD074ANonDataRequestIsA1250EA2B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionPD074ANonDataRequestIsA1250EA2B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2570, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

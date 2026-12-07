@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-017` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-017 — Panic-record validation requires the canonical evidence order after the cause…", path: "tarwin/decisions/ob/ob-017-panic-record-validation-requires-the-canonical-evidence-42b6a89a")
 enum DecisionOB017PanicRecordValidationRequiresTheCanonical42B6A89A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB017PanicRecordValidationRequiresTheCanonical42B6A89A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 407, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

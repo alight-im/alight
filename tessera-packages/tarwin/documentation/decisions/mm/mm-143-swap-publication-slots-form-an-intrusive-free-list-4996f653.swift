@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-143` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-143 — Swap publication slots form an intrusive free list in their fixed ledger metadata.", path: "tarwin/decisions/mm/mm-143-swap-publication-slots-form-an-intrusive-free-list-4996f653")
 enum DecisionMM143SwapPublicationSlotsFormAnIntrusive4996F653 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM143SwapPublicationSlotsFormAnIntrusive4996F653 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1232, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

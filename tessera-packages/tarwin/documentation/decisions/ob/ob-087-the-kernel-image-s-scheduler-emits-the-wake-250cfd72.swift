@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-087` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-087 — The kernel image's scheduler emits the wake-up trace event where the run queue accepts…", path: "tarwin/decisions/ob/ob-087-the-kernel-image-s-scheduler-emits-the-wake-250cfd72")
 enum DecisionOB087TheKernelImageSSchedulerEmits250CFD72 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB087TheKernelImageSSchedulerEmits250CFD72 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 477, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

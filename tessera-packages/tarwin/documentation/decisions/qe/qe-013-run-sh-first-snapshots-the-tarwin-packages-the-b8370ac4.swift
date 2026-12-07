@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `QE-013` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "QE-013 — run.sh first snapshots the Tarwin packages, the Tessera build compositions and their…", path: "tarwin/decisions/qe/qe-013-run-sh-first-snapshots-the-tarwin-packages-the-b8370ac4")
 enum DecisionQE013RunShFirstSnapshotsTheTarwinB8370AC4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionQE013RunShFirstSnapshotsTheTarwinB8370AC4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2319, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

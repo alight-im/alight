@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-048` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-048 — A device signature is 3373 bytes: the Ed25519 signature (64) followed by the ML-DSA-65…", path: "tarwin/decisions/se/se-048-a-device-signature-is-3373-bytes-the-ed25519-97a16a4a")
 enum DecisionSE048ADeviceSignatureIs3373Bytes97A16A4A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE048ADeviceSignatureIs3373Bytes97A16A4A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2385, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

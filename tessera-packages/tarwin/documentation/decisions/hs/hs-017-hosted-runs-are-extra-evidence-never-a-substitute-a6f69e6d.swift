@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HS-017` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HS-017 — Hosted runs are extra evidence, never a substitute for the aarch64, x64 and rv64…", path: "tarwin/decisions/hs/hs-017-hosted-runs-are-extra-evidence-never-a-substitute-a6f69e6d")
 enum DecisionHS017HostedRunsAreExtraEvidenceNeverA6F69E6D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHS017HostedRunsAreExtraEvidenceNeverA6F69E6D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 565, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-130` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-130 — A breakpoint or watchpoint stop cause belongs only to the processor the architecture names in machineStopped.", path: "tarwin/decisions/ob/ob-130-a-breakpoint-or-watchpoint-stop-cause-belongs-only-ece3eb3a")
 enum DecisionOB130ABreakpointOrWatchpointStopCauseECE3EB3A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB130ABreakpointOrWatchpointStopCauseECE3EB3A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 26, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

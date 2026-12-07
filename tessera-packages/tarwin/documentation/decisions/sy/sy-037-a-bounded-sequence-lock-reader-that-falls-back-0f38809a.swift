@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SY-037` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SY-037 — A bounded sequence-lock reader that falls back to writer exclusion in a lock shared…", path: "tarwin/decisions/sy/sy-037-a-bounded-sequence-lock-reader-that-falls-back-0f38809a")
 enum DecisionSY037ABoundedSequenceLockReaderThat0F38809A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSY037ABoundedSequenceLockReaderThat0F38809A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 244, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-023 — TCP delayed acknowledgments are a bounded policy layered over immediate-ACK mechanism.", path: "tarwin/decisions/net/net-023-tcp-delayed-acknowledgments-are-a-bounded-policy-layered-7579e4dd")
 enum DecisionNET023TcpDelayedAcknowledgmentsAreABounded7579E4DD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET023TcpDelayedAcknowledgmentsAreABounded7579E4DD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1635, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

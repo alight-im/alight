@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-181` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-181 — DeepThreadCPUTimerQueue and DeepProcessCPUTimerQueue are the deep owner boundaries for…", path: "tarwin/decisions/ts/ts-181-deepthreadcputimerqueue-and-deepprocesscputimerqueue-are-b9f7bf1f")
 enum DecisionTS181DeepthreadcputimerqueueAndDeepprocesscputimerqueueAreB9F7BF1F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS181DeepthreadcputimerqueueAndDeepprocesscputimerqueueAreB9F7BF1F 
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 176, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-023 — Validate the TSG1 chain member as the exact canonical RFC 8785 object…", path: "tarwin/decisions/ld/ld-023-validate-the-tsg1-chain-member-as-the-exact-6aa5f511")
 enum DecisionLD023ValidateTheTsg1ChainMemberAs6AA5F511 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD023ValidateTheTsg1ChainMemberAs6AA5F511 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 881, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

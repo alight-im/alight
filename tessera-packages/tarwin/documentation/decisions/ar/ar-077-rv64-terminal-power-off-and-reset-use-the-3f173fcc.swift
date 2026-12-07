@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-077` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-077 — rv64 terminal power-off and reset use the SBI 2.0 SRST extension as an exact…", path: "tarwin/decisions/ar/ar-077-rv64-terminal-power-off-and-reset-use-the-3f173fcc")
 enum DecisionAR077Rv64TerminalPowerOffAndReset3F173FCC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR077Rv64TerminalPowerOffAndReset3F173FCC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3072, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

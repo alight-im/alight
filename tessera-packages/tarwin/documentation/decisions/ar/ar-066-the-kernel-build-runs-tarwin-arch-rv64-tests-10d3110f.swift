@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-066` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-066 — The kernel build runs tarwin-arch-rv64/tests/check-image-general-registers.sh on the…", path: "tarwin/decisions/ar/ar-066-the-kernel-build-runs-tarwin-arch-rv64-tests-10d3110f")
 enum DecisionAR066TheKernelBuildRunsTarwinArch10D3110F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR066TheKernelBuildRunsTarwinArch10D3110F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2646, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

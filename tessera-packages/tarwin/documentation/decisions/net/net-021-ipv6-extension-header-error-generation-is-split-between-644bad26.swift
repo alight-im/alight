@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-021` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-021 — IPv6 extension-header error generation is split between exact wire evidence and…", path: "tarwin/decisions/net/net-021-ipv6-extension-header-error-generation-is-split-between-644bad26")
 enum DecisionNET021Ipv6ExtensionHeaderErrorGenerationIs644BAD26 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET021Ipv6ExtensionHeaderErrorGenerationIs644BAD26 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1559, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

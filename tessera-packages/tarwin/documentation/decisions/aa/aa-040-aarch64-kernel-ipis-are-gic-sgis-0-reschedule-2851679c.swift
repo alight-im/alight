@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-040` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-040 — aarch64 kernel IPIs are GIC SGIs 0 (reschedule), 1 (remote function call) and 2 (stop)…", path: "tarwin/decisions/aa/aa-040-aarch64-kernel-ipis-are-gic-sgis-0-reschedule-2851679c")
 enum DecisionAA040Aarch64KernelIpisAreGicSgis2851679C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA040Aarch64KernelIpisAreGicSgis2851679C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1507, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

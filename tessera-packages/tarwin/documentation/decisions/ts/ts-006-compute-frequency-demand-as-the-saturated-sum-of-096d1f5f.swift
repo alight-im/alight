@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-006` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-006 — Compute frequency demand as the saturated sum of decayed utilization and QoS boost…", path: "tarwin/decisions/ts/ts-006-compute-frequency-demand-as-the-saturated-sum-of-096d1f5f")
 enum DecisionTS006ComputeFrequencyDemandAsTheSaturated096D1F5F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS006ComputeFrequencyDemandAsTheSaturated096D1F5F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 524, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

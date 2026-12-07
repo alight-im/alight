@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-068` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-068 — TFO bytes acknowledged with the SYN remain outside MPTCP data sequence space.", path: "tarwin/decisions/ex/ex-068-tfo-bytes-acknowledged-with-the-syn-remain-outside-1a89096a")
 enum DecisionEX068TfoBytesAcknowledgedWithTheSyn1A89096A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX068TfoBytesAcknowledgedWithTheSyn1A89096A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 760, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

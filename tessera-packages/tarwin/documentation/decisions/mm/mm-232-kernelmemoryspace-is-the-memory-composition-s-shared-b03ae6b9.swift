@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-232` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-232 — KernelMemorySpace is the memory composition's shared-virtual-addressing owner (section 13.12).", path: "tarwin/decisions/mm/mm-232-kernelmemoryspace-is-the-memory-composition-s-shared-b03ae6b9")
 enum DecisionMM232KernelmemoryspaceIsTheMemoryCompositionSB03AE6B9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM232KernelmemoryspaceIsTheMemoryCompositionSB03AE6B9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2850, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

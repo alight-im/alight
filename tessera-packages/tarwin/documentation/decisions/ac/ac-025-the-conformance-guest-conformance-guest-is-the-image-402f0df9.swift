@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AC-025` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AC-025 — The conformance guest (conformance/guest) is the image the QEMU-suite executor boots…", path: "tarwin/decisions/ac/ac-025-the-conformance-guest-conformance-guest-is-the-image-402f0df9")
 enum DecisionAC025TheConformanceGuestConformanceGuestIs402F0DF9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAC025TheConformanceGuestConformanceGuestIs402F0DF9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2229, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

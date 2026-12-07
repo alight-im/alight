@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TCP-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TCP-001 — tarwin-net/tcp is a storage-owning, caller-driven TCP core rather than a socket task…", path: "tarwin/decisions/tcp/tcp-001-tarwin-net-tcp-is-a-storage-owning-caller-a258611f")
 enum DecisionTCP001TarwinNetTcpIsAStorageA258611F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTCP001TarwinNetTcpIsAStorageA258611F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3027, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-034 — A.5 FsEntry stores its at-most-255-byte name in fixed inline storage and encodes or…", path: "tarwin/decisions/st/st-034-a-5-fsentry-stores-its-at-most-255-60f0de42")
 enum DecisionST034A5FsentryStoresItsAt60F0DE42 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST034A5FsentryStoresItsAt60F0DE42 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1392, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-013` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-013 — Code that runs at the physical placement may not use a relocated pointer: tarboot…", path: "tarwin/decisions/im/im-013-code-that-runs-at-the-physical-placement-may-e63e3f87")
 enum DecisionIM013CodeThatRunsAtThePhysicalE63E3F87 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM013CodeThatRunsAtThePhysicalE63E3F87 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2256, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

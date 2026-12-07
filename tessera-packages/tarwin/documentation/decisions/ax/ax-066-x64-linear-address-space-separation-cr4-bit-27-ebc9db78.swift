@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-066` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-066 — x64 Linear Address Space Separation (CR4 bit 27, enumerated by CPUID.(7,1).EAX bit 6)…", path: "tarwin/decisions/ax/ax-066-x64-linear-address-space-separation-cr4-bit-27-ebc9db78")
 enum DecisionAX066X64LinearAddressSpaceSeparationCr4EBC9DB78 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX066X64LinearAddressSpaceSeparationCr4EBC9DB78 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2733, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

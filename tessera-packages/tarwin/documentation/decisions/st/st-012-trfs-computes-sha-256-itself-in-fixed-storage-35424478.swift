@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-012` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-012 — TRFS computes SHA-256 itself in fixed storage through TrfsSHA256; TrfsMedia and the…", path: "tarwin/decisions/st/st-012-trfs-computes-sha-256-itself-in-fixed-storage-35424478")
 enum DecisionST012TrfsComputesSha256ItselfIn35424478 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST012TrfsComputesSha256ItselfIn35424478 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1370, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

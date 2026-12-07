@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HV-013` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HV-013 — Freestanding hypervisor debug guests carry a minimal target-independent compiler…", path: "tarwin/decisions/hv/hv-013-freestanding-hypervisor-debug-guests-carry-a-minimal-b3dee684")
 enum DecisionHV013FreestandingHypervisorDebugGuestsCarryAB3DEE684 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHV013FreestandingHypervisorDebugGuestsCarryAB3DEE684 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1261, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-051` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-051 — DeviceRoot node and event records are decoded in place from fixed stack scratch, and a…", path: "tarwin/decisions/lt/lt-051-deviceroot-node-and-event-records-are-decoded-in-2ad80c7a")
 enum DecisionLT051DevicerootNodeAndEventRecordsAre2AD80C7A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT051DevicerootNodeAndEventRecordsAre2AD80C7A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2223, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

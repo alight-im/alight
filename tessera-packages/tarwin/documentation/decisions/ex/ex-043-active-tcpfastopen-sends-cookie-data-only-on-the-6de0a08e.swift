@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-043` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-043 — Active TcpFastOpen sends cookie/data only on the original SYN.", path: "tarwin/decisions/ex/ex-043-active-tcpfastopen-sends-cookie-data-only-on-the-6de0a08e")
 enum DecisionEX043ActiveTcpfastopenSendsCookieDataOnly6DE0A08E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX043ActiveTcpfastopenSendsCookieDataOnly6DE0A08E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 732, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

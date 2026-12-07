@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-053` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-053 — A positional file write, and a scatter/gather write as one concatenated range, is one…", path: "tarwin/decisions/st/st-053-a-positional-file-write-and-a-scatter-gather-3b930e01")
 enum DecisionST053APositionalFileWriteAndA3B930E01 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST053APositionalFileWriteAndA3B930E01 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1660, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

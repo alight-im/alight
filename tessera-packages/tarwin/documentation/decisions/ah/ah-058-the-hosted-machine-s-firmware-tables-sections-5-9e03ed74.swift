@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-058` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-058 — The hosted machine's firmware tables (sections 5.2, 6.6, 19.1; FirmwareTree.swift) are…", path: "tarwin/decisions/ah/ah-058-the-hosted-machine-s-firmware-tables-sections-5-9e03ed74")
 enum DecisionAH058TheHostedMachineSFirmwareTables9E03ED74 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionAH058TheHostedMachineSFirmwareTables9E03ED74 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2066, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

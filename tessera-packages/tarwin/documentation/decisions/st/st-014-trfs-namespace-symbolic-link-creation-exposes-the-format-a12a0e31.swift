@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-014 — TRFS namespace symbolic-link creation exposes the format's relative-link record…", path: "tarwin/decisions/st/st-014-trfs-namespace-symbolic-link-creation-exposes-the-format-a12a0e31")
 enum DecisionST014TrfsNamespaceSymbolicLinkCreationExposesA12A0E31 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST014TrfsNamespaceSymbolicLinkCreationExposesA12A0E31 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1372, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

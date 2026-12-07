@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-048` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-048 — The power service's CPU policy is a per-cluster frequency ceiling on ClusterGovernor…", path: "tarwin/decisions/pw/pw-048-the-power-service-s-cpu-policy-is-a-b7e39c30")
 enum DecisionPW048ThePowerServiceSCpuPolicyB7E39C30 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW048ThePowerServiceSCpuPolicyB7E39C30 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1832, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

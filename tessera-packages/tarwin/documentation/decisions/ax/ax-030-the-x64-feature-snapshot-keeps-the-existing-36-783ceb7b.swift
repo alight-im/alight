@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-030` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-030 — The x64 feature snapshot keeps the existing 36-word stage-0 layout unchanged: CPUID…", path: "tarwin/decisions/ax/ax-030-the-x64-feature-snapshot-keeps-the-existing-36-783ceb7b")
 enum DecisionAX030TheX64FeatureSnapshotKeepsThe783CEB7B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX030TheX64FeatureSnapshotKeepsThe783CEB7B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1541, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

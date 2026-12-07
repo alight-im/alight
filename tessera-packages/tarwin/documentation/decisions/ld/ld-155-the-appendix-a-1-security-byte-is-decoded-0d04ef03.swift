@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-155` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-155 — The Appendix A.1 security byte is decoded once in TarwinSecurity as BootSecurityState…", path: "tarwin/decisions/ld/ld-155-the-appendix-a-1-security-byte-is-decoded-0d04ef03")
 enum DecisionLD155TheAppendixA1SecurityByte0D04EF03 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD155TheAppendixA1SecurityByte0D04EF03 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2920, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

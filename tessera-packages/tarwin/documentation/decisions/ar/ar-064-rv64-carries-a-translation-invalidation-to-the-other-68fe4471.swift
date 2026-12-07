@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-064` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-064 — rv64 carries a translation invalidation to the other harts by a kcore remote call sent…", path: "tarwin/decisions/ar/ar-064-rv64-carries-a-translation-invalidation-to-the-other-68fe4471")
 enum DecisionAR064Rv64CarriesATranslationInvalidationTo68FE4471 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR064Rv64CarriesATranslationInvalidationTo68FE4471 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2618, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

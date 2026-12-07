@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `QE-012` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "QE-012 — The end-to-end harness does not compile the composed kernel's stage numbers into…", path: "tarwin/decisions/qe/qe-012-the-end-to-end-harness-does-not-compile-5026f1b7")
 enum DecisionQE012TheEndToEndHarnessDoes5026F1B7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionQE012TheEndToEndHarnessDoes5026F1B7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2318, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RV-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RV-001 — Handle.replace is a downgrade of the same capability in the same process, not a close plus a create.", path: "tarwin/decisions/rv/rv-001-handle-replace-is-a-downgrade-of-the-same-fcf18bdc")
 enum DecisionRV001HandleReplaceIsADowngradeOfFCF18BDC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRV001HandleReplaceIsADowngradeOfFCF18BDC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3049, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

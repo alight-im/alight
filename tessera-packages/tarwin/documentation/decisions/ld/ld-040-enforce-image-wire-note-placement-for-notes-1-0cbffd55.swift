@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-040` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-040 — Enforce IMAGE-WIRE note placement for notes 1 and 2: each complete note record must…", path: "tarwin/decisions/ld/ld-040-enforce-image-wire-note-placement-for-notes-1-0cbffd55")
 enum DecisionLD040EnforceImageWireNotePlacementFor0CBFFD55 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD040EnforceImageWireNotePlacementFor0CBFFD55 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1020, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

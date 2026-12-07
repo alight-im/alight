@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-026` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-026 — The migration harness (tvmm-migration) is the hostile other end of both migration streams.", path: "tarwin/decisions/fz/fz-026-the-migration-harness-tvmm-migration-is-the-hostile-805ccf79")
 enum DecisionFZ026TheMigrationHarnessTvmmMigrationIs805CCF79 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionFZ026TheMigrationHarnessTvmmMigrationIs805CCF79 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2428, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

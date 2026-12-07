@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-158` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-158 — Stream.stop ends the run: enqueued slots complete with Cancelled, and a slot the device…", path: "tarwin/decisions/ex/ex-158-stream-stop-ends-the-run-enqueued-slots-complete-786c6b18")
 enum DecisionEX158StreamStopEndsTheRunEnqueued786C6B18 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX158StreamStopEndsTheRunEnqueued786C6B18 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 948, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

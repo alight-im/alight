@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-097` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-097 — Staged kernel placement draws from sorted, valid, non-overlapping usable memory banks…", path: "tarwin/decisions/bo/bo-097-staged-kernel-placement-draws-from-sorted-valid-non-6973057f")
 enum DecisionBO097StagedKernelPlacementDrawsFromSorted6973057F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO097StagedKernelPlacementDrawsFromSorted6973057F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3001, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

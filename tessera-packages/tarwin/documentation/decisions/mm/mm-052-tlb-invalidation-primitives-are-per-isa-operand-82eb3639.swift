@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-052` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-052 — TLB invalidation primitives are per-ISA operand constructors plus generation-driven…", path: "tarwin/decisions/mm/mm-052-tlb-invalidation-primitives-are-per-isa-operand-82eb3639")
 enum DecisionMM052TlbInvalidationPrimitivesArePerIsa82EB3639 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM052TlbInvalidationPrimitivesArePerIsa82EB3639 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 643, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

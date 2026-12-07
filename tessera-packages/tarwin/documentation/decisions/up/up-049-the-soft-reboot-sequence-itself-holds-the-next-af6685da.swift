@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-049` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-049 — The soft-reboot sequence itself holds the next kernel image to what tarboot holds one…", path: "tarwin/decisions/up/up-049-the-soft-reboot-sequence-itself-holds-the-next-af6685da")
 enum DecisionUP049TheSoftRebootSequenceItselfHoldsAF6685DA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP049TheSoftRebootSequenceItselfHoldsAF6685DA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2135, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

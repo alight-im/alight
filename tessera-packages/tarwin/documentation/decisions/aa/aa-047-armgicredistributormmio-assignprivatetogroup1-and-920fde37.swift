@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-047 — ArmGICRedistributorMMIO.assignPrivateToGroup1 and…", path: "tarwin/decisions/aa/aa-047-armgicredistributormmio-assignprivatetogroup1-and-920fde37")
 enum DecisionAA047ArmgicredistributormmioAssignprivatetogroup1And920FDE37 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA047ArmgicredistributormmioAssignprivatetogroup1And920FDE37 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2372, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

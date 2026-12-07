@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-021` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-021 — A session's authority is the node its driver is bound to: the device node gives every…", path: "tarwin/decisions/pd/pd-021-a-session-s-authority-is-the-node-its-a384a42e")
 enum DecisionPD021ASessionSAuthorityIsTheA384A42E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD021ASessionSAuthorityIsTheA384A42E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2337, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

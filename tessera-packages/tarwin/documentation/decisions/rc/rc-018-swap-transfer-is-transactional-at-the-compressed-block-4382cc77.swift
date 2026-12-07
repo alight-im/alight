@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-018` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-018 — Swap transfer is transactional at the compressed-block and slot level…", path: "tarwin/decisions/rc/rc-018-swap-transfer-is-transactional-at-the-compressed-block-4382cc77")
 enum DecisionRC018SwapTransferIsTransactionalAtThe4382CC77 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC018SwapTransferIsTransactionalAtThe4382CC77 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2991, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SY-044` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SY-044 — TranslationShootdown has interrupt-safe forms of explicit and predicate target capture…", path: "tarwin/decisions/sy/sy-044-translationshootdown-has-interrupt-safe-forms-of-explicit-67037ad9")
 enum DecisionSY044TranslationshootdownHasInterruptSafeFormsOf67037AD9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSY044TranslationshootdownHasInterruptSafeFormsOf67037AD9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 161, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

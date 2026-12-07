@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-047 — TRFS answers lookups, enumeration, inode and page reads from an index: a copy-on-write…", path: "tarwin/decisions/st/st-047-trfs-answers-lookups-enumeration-inode-and-page-reads-c327293a")
 enum DecisionST047TrfsAnswersLookupsEnumerationInodeAndC327293A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST047TrfsAnswersLookupsEnumerationInodeAndC327293A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1654, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-033` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-033 — AArch64 lazy non-streaming SVE state uses a dynamic private image independent of…", path: "tarwin/decisions/ar/ar-033-aarch64-lazy-non-streaming-sve-state-uses-a-b4f6d177")
 enum DecisionAR033Aarch64LazyNonStreamingSveStateB4F6D177 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR033Aarch64LazyNonStreamingSveStateB4F6D177 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1542, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

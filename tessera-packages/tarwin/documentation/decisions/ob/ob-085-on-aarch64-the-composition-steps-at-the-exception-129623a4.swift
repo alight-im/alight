@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-085` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-085 — On aarch64 the composition steps at the exception level the kernel runs at: the trap…", path: "tarwin/decisions/ob/ob-085-on-aarch64-the-composition-steps-at-the-exception-129623a4")
 enum DecisionOB085OnAarch64TheCompositionStepsAt129623A4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB085OnAarch64TheCompositionStepsAt129623A4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 475, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

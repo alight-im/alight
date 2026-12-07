@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-109` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-109 — The SmartCard family (DeviceKit.md 14.4 item 3) is named but not specified.", path: "tarwin/decisions/pd/pd-109-the-smartcard-family-devicekit-md-14-4-item-8daebeee")
 enum DecisionPD109TheSmartcardFamilyDevicekitMd148DAEBEEE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionPD109TheSmartcardFamilyDevicekitMd148DAEBEEE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2605, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

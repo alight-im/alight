@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-023 — The §6.7 control-flow-integrity enablement in the aarch64 entry shim sets SCTLR_EL2…", path: "tarwin/decisions/aa/aa-023-the-6-7-control-flow-integrity-enablement-in-a0ce3e52")
 enum DecisionAA023The67ControlFlowIntegrityA0CE3E52 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA023The67ControlFlowIntegrityA0CE3E52 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1483, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

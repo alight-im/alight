@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-110` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-110 — Section 19.4 rule 2 says DmaBuffer.create pins a Memory object range and does not say when.", path: "tarwin/decisions/dv/dv-110-section-19-4-rule-2-says-dmabuffer-create-234a2497")
 enum DecisionDV110Section194Rule2Says234A2497 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionDV110Section194Rule2Says234A2497 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2655, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

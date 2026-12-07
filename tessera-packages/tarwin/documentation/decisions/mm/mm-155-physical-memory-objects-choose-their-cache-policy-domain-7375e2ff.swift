@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-155` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-155 — Physical memory objects choose their cache-policy domain from their declared physical…", path: "tarwin/decisions/mm/mm-155-physical-memory-objects-choose-their-cache-policy-domain-7375e2ff")
 enum DecisionMM155PhysicalMemoryObjectsChooseTheirCache7375E2FF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM155PhysicalMemoryObjectsChooseTheirCache7375E2FF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1244, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

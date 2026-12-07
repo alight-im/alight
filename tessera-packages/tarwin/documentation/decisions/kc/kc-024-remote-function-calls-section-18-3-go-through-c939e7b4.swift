@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `KC-024` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "KC-024 — Remote function calls (section 18.3) go through kcore KernelRemoteCallQueue, one per…", path: "tarwin/decisions/kc/kc-024-remote-function-calls-section-18-3-go-through-c939e7b4")
 enum DecisionKC024RemoteFunctionCallsSection183C939E7B4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionKC024RemoteFunctionCallsSection183C939E7B4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1680, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

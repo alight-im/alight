@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `KC-029` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "KC-029 — Supersedes the wake-chain half of KC-014. kcore KernelMutex keeps bit 31 set in a free…", path: "tarwin/decisions/kc/kc-029-supersedes-the-wake-chain-half-of-kc-014-8f98eeec")
 enum DecisionKC029SupersedesTheWakeChainHalfOf8F98EEEC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionKC029SupersedesTheWakeChainHalfOf8F98EEEC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2932, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

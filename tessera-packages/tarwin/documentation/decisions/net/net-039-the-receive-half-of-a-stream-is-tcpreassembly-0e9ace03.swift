@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-039` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-039 — The receive half of a stream is TcpReassembly: an inline value (base sequence, ring…", path: "tarwin/decisions/net/net-039-the-receive-half-of-a-stream-is-tcpreassembly-0e9ace03")
 enum DecisionNET039TheReceiveHalfOfAStream0E9ACE03 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionNET039TheReceiveHalfOfAStream0E9ACE03 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1942, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         A literal bitwise vertical bar in the decision cell is preserved as decision text; it is not an additional table column.
 

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `QE-022` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "QE-022 — Soft-reboot validation is a separate end-to-end entry point, soft-reboot.sh, which runs…", path: "tarwin/decisions/qe/qe-022-soft-reboot-validation-is-a-separate-end-to-8010d1d6")
 enum DecisionQE022SoftRebootValidationIsASeparate8010D1D6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionQE022SoftRebootValidationIsASeparate8010D1D6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2838, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-014 — A reclamation plan is executed only in the order it carries and only up to its goal (executePlan).", path: "tarwin/decisions/rc/rc-014-a-reclamation-plan-is-executed-only-in-the-7bf1c8fe")
 enum DecisionRC014AReclamationPlanIsExecutedOnly7BF1C8FE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC014AReclamationPlanIsExecutedOnly7BF1C8FE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2962, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The identifier RC-014 appears 2 times in the markdown ledger; this is occurrence 1 in source order, preserved as a distinct row.
         """#)

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-077` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-077 — An initiating MPTCP endpoint closing before sending any data repeats its MP_CAPABLE ACK…", path: "tarwin/decisions/ex/ex-077-an-initiating-mptcp-endpoint-closing-before-sending-any-f370aac7")
 enum DecisionEX077AnInitiatingMptcpEndpointClosingBeforeF370AAC7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX077AnInitiatingMptcpEndpointClosingBeforeF370AAC7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 769, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

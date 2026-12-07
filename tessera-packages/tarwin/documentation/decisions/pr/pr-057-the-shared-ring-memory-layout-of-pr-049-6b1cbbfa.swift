@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-057 — The shared ring memory layout of PR-049 is implemented once in…", path: "tarwin/decisions/pr/pr-057-the-shared-ring-memory-layout-of-pr-049-6b1cbbfa")
 enum DecisionPR057TheSharedRingMemoryLayoutOf6B1CBBFA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR057TheSharedRingMemoryLayoutOf6B1CBBFA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3074, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

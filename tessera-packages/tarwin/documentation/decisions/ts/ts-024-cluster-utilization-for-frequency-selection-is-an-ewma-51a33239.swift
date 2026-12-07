@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-024` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-024 — Cluster utilization for frequency selection is an EWMA with weight 1/4 per accounting…", path: "tarwin/decisions/ts/ts-024-cluster-utilization-for-frequency-selection-is-an-ewma-51a33239")
 enum DecisionTS024ClusterUtilizationForFrequencySelectionIs51A33239 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS024ClusterUtilizationForFrequencySelectionIs51A33239 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 666, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

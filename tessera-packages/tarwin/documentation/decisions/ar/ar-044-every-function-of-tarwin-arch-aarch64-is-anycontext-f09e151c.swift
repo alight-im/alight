@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-044` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-044 — Every function of tarwin-arch-aarch64 is @AnyContext (decision KC-020's spelling), and…", path: "tarwin/decisions/ar/ar-044-every-function-of-tarwin-arch-aarch64-is-anycontext-f09e151c")
 enum DecisionAR044EveryFunctionOfTarwinArchAarch64F09E151C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR044EveryFunctionOfTarwinArchAarch64F09E151C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1731, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

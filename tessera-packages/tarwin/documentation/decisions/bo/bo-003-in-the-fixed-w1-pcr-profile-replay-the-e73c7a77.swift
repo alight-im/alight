@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-003` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-003 — In the fixed W1 PCR profile, replay the complete copied log from zero; require one…", path: "tarwin/decisions/bo/bo-003-in-the-fixed-w1-pcr-profile-replay-the-e73c7a77")
 enum DecisionBO003InTheFixedW1PcrProfileE73C7A77 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO003InTheFixedW1PcrProfileE73C7A77 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 269, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

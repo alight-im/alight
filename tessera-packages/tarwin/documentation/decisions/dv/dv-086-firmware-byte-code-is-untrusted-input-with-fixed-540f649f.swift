@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-086` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-086 — Firmware byte code is untrusted input with fixed bounds (AcpiLimits): namespace nodes…", path: "tarwin/decisions/dv/dv-086-firmware-byte-code-is-untrusted-input-with-fixed-540f649f")
 enum DecisionDV086FirmwareByteCodeIsUntrustedInput540F649F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV086FirmwareByteCodeIsUntrustedInput540F649F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2357, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

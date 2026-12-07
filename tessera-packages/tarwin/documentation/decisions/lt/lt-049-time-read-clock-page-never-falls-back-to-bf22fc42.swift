@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-049` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-049 — Time.read(clock:page:) never falls back to the kernel for Monotonic, Boottime or…", path: "tarwin/decisions/lt/lt-049-time-read-clock-page-never-falls-back-to-bf22fc42")
 enum DecisionLT049TimeReadClockPageNeverFallsBF22FC42 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT049TimeReadClockPageNeverFallsBF22FC42 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2221, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

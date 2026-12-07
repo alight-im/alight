@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-011` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-011 — MP_CAPABLE receiver-token uniqueness is a reference-counted pump index, not a scan or snapshot.", path: "tarwin/decisions/net/net-011-mp-capable-receiver-token-uniqueness-is-a-reference-5ccca760")
 enum DecisionNET011MpCapableReceiverTokenUniquenessIs5CCCA760 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET011MpCapableReceiverTokenUniquenessIs5CCCA760 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 577, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

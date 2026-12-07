@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-023 — The private FsEntry type byte is file 0, directory 1 or symbolic link 2.", path: "tarwin/decisions/st/st-023-the-private-fsentry-type-byte-is-file-0-6f247ae3")
 enum DecisionST023ThePrivateFsentryTypeByteIs6F247AE3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST023ThePrivateFsentryTypeByteIs6F247AE3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1381, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

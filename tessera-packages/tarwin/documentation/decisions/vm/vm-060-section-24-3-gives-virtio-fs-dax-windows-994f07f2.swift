@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-060` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-060 — Section 24.3 gives virtio-fs \"DAX windows\" and says nothing of where a window is in the…", path: "tarwin/decisions/vm/vm-060-section-24-3-gives-virtio-fs-dax-windows-994f07f2")
 enum DecisionVM060Section243GivesVirtioFs994F07F2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM060Section243GivesVirtioFs994F07F2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1925, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-004 — Probe ring records are fixed at at most 256 bytes and probe rings follow the…", path: "tarwin/decisions/pr/pr-004-probe-ring-records-are-fixed-at-at-most-d9318a50")
 enum DecisionPR004ProbeRingRecordsAreFixedAtD9318A50 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR004ProbeRingRecordsAreFixedAtD9318A50 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 335, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

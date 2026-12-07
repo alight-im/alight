@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AC-031` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AC-031 — The guest's Scheduling cases give each run queue a clock the case advances and a…", path: "tarwin/decisions/ac/ac-031-the-guest-s-scheduling-cases-give-each-run-13a51fbd")
 enum DecisionAC031TheGuestSSchedulingCasesGive13A51FBD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAC031TheGuestSSchedulingCasesGive13A51FBD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2235, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

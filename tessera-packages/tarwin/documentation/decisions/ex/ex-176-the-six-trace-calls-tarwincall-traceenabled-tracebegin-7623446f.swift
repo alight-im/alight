@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-176` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-176 — The six Trace calls (TarwinCall.traceEnabled, traceBegin, traceEnd, traceInstant…", path: "tarwin/decisions/ex/ex-176-the-six-trace-calls-tarwincall-traceenabled-tracebegin-7623446f")
 enum DecisionEX176TheSixTraceCallsTarwincallTraceenabled7623446F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX176TheSixTraceCallsTarwincallTraceenabled7623446F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 966, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

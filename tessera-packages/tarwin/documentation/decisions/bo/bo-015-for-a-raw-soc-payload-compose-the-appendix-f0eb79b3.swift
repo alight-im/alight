@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-015 — For a raw SoC payload, compose the Appendix A.1 memory inventory only after validating…", path: "tarwin/decisions/bo/bo-015-for-a-raw-soc-payload-compose-the-appendix-f0eb79b3")
 enum DecisionBO015ForARawSocPayloadComposeF0EB79B3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO015ForARawSocPayloadComposeF0EB79B3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 277, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

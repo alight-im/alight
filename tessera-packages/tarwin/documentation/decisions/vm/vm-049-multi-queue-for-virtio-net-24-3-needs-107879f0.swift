@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-049` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-049 — \"Multi-queue\" for virtio-net (§24.3) needs what the spec does not spell out: a way for…", path: "tarwin/decisions/vm/vm-049-multi-queue-for-virtio-net-24-3-needs-107879f0")
 enum DecisionVM049MultiQueueForVirtioNet24107879F0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM049MultiQueueForVirtioNet24107879F0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1914, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

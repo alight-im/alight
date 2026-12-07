@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-032` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-032 — Stream wire shapes: deviceList (class, out pointer, out length, port, key); streamOpen…", path: "tarwin/decisions/ex/ex-032-stream-wire-shapes-devicelist-class-out-pointer-out-bc4387d0")
 enum DecisionEX032StreamWireShapesDevicelistClassOutBC4387D0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX032StreamWireShapesDevicelistClassOutBC4387D0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 714, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

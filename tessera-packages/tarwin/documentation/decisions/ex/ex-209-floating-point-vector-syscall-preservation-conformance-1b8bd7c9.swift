@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-209` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-209 — Floating-point/vector syscall-preservation conformance treats the architecture-supplied…", path: "tarwin/decisions/ex/ex-209-floating-point-vector-syscall-preservation-conformance-1b8bd7c9")
 enum DecisionEX209FloatingPointVectorSyscallPreservationConformance1B8BD7C9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX209FloatingPointVectorSyscallPreservationConformance1B8BD7C9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3022, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

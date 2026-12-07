@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-090` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-090 — Correct the LD-076 augmentation-letter walk: only S and B are treated as dataless…", path: "tarwin/decisions/ld/ld-090-correct-the-ld-076-augmentation-letter-walk-only-7c474193")
 enum DecisionLD090CorrectTheLd076AugmentationLetter7C474193 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD090CorrectTheLd076AugmentationLetter7C474193 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1093, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

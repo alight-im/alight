@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-035` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-035 — A probe is one Embedded Swift module: the author's file, which defines probe(_:) ->…", path: "tarwin/decisions/pr/pr-035-a-probe-is-one-embedded-swift-module-the-d9f2795d")
 enum DecisionPR035AProbeIsOneEmbeddedSwiftD9F2795D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR035AProbeIsOneEmbeddedSwiftD9F2795D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 368, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

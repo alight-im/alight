@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-087` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-087 — The hosted machine's suspend platform over the kernel's clocks is…", path: "tarwin/decisions/pw/pw-087-the-hosted-machine-s-suspend-platform-over-the-3928c6b9")
 enum DecisionPW087TheHostedMachineSSuspendPlatform3928C6B9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW087TheHostedMachineSSuspendPlatform3928C6B9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1871, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

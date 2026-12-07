@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-035` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-035 — Endpoint KeepAlive u32 values use socket units: KeepAlive is a boolean enable…", path: "tarwin/decisions/ex/ex-035-endpoint-keepalive-u32-values-use-socket-units-keepalive-9d88a691")
 enum DecisionEX035EndpointKeepaliveU32ValuesUseSocket9D88A691 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX035EndpointKeepaliveU32ValuesUseSocket9D88A691 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 717, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

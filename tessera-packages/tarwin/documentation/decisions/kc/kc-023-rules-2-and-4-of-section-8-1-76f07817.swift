@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `KC-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "KC-023 — Rules 2 and 4 of section 8.1 are also checked on the machine code…", path: "tarwin/decisions/kc/kc-023-rules-2-and-4-of-section-8-1-76f07817")
 enum DecisionKC023Rules2And4OfSection76F07817 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionKC023Rules2And4OfSection76F07817 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1679, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

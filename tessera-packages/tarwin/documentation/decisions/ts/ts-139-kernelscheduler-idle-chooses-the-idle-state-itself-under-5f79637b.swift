@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-139` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-139 — KernelScheduler.idle() chooses the idle state itself: under the scheduler lock, after…", path: "tarwin/decisions/ts/ts-139-kernelscheduler-idle-chooses-the-idle-state-itself-under-5f79637b")
 enum DecisionTS139KernelschedulerIdleChoosesTheIdleState5F79637B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS139KernelschedulerIdleChoosesTheIdleState5F79637B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2476, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

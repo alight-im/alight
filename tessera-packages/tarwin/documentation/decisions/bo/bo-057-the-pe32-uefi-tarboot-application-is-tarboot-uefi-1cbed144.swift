@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-057 — The PE32+ UEFI tarboot application is tarboot/uefi (build.sh links tarboot.efi; aarch64 only so far).", path: "tarwin/decisions/bo/bo-057-the-pe32-uefi-tarboot-application-is-tarboot-uefi-1cbed144")
 enum DecisionBO057ThePe32UefiTarbootApplicationIs1CBED144 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO057ThePe32UefiTarbootApplicationIs1CBED144 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1744, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

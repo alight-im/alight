@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-117` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-117 — Packetdrill passive-open execution composes TcpListener rather than simulating a…", path: "tarwin/decisions/ex/ex-117-packetdrill-passive-open-execution-composes-tcplistener-e2c7da4c")
 enum DecisionEX117PacketdrillPassiveOpenExecutionComposesTcplistenerE2C7DA4C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX117PacketdrillPassiveOpenExecutionComposesTcplistenerE2C7DA4C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 907, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

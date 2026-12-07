@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-051` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-051 — QoS-implied timer tolerance gives Deadline strict zero slack, maps UserInteractive to…", path: "tarwin/decisions/ts/ts-051-qos-implied-timer-tolerance-gives-deadline-strict-zero-59fe128d")
 enum DecisionTS051QosImpliedTimerToleranceGivesDeadline59FE128D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS051QosImpliedTimerToleranceGivesDeadline59FE128D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 877, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

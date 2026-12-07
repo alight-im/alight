@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-069` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-069 — Ordinary TCP endpoint connects offer MP_CAPABLE and listeners answer a valid offer…", path: "tarwin/decisions/ex/ex-069-ordinary-tcp-endpoint-connects-offer-mp-capable-and-ccd4a77c")
 enum DecisionEX069OrdinaryTcpEndpointConnectsOfferMpCCD4A77C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX069OrdinaryTcpEndpointConnectsOfferMpCCD4A77C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 761, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-013` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-013 — Thread.spawn on Tarwin is composed in LibTessera from Memory.reserve, Memory.create…", path: "tarwin/decisions/lt/lt-013-thread-spawn-on-tarwin-is-composed-in-libtessera-b91403b3")
 enum DecisionLT013ThreadSpawnOnTarwinIsComposedB91403B3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT013ThreadSpawnOnTarwinIsComposedB91403B3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2185, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

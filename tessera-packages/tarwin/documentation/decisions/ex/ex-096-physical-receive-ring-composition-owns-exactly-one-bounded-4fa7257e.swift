@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-096` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-096 — Physical receive-ring composition owns exactly one bounded RX queue for each dense hardware queue number.", path: "tarwin/decisions/ex/ex-096-physical-receive-ring-composition-owns-exactly-one-bounded-4fa7257e")
 enum DecisionEX096PhysicalReceiveRingCompositionOwnsExactly4FA7257E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX096PhysicalReceiveRingCompositionOwnsExactly4FA7257E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 788, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

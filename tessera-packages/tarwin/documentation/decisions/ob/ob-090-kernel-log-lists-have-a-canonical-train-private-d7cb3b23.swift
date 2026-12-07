@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-090` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-090 — Kernel log lists have a canonical train-private binary wire form (TKLL, version 1): a…", path: "tarwin/decisions/ob/ob-090-kernel-log-lists-have-a-canonical-train-private-d7cb3b23")
 enum DecisionOB090KernelLogListsHaveACanonicalD7CB3B23 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB090KernelLogListsHaveACanonicalD7CB3B23 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2895, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

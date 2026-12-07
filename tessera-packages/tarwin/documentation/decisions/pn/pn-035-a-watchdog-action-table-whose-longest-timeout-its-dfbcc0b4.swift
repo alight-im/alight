@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-035` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-035 — A Watchdog Action Table whose longest timeout (its timer period times its largest…", path: "tarwin/decisions/pn/pn-035-a-watchdog-action-table-whose-longest-timeout-its-dfbcc0b4")
 enum DecisionPN035AWatchdogActionTableWhoseLongestDFBCC0B4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN035AWatchdogActionTableWhoseLongestDFBCC0B4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2799, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

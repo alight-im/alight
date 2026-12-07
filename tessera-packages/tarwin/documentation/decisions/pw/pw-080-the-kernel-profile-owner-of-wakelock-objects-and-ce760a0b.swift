@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-080` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-080 — The kernel-profile owner of WakeLock objects and of the power calls is the nested…", path: "tarwin/decisions/pw/pw-080-the-kernel-profile-owner-of-wakelock-objects-and-ce760a0b")
 enum DecisionPW080TheKernelProfileOwnerOfWakelockCE760A0B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW080TheKernelProfileOwnerOfWakelockCE760A0B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1864, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

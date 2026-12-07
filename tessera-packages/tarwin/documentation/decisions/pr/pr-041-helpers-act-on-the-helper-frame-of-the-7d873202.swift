@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-041` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-041 — Helpers act on the helper frame of the hit running on the CPU: its hook, CPU, the…", path: "tarwin/decisions/pr/pr-041-helpers-act-on-the-helper-frame-of-the-7d873202")
 enum DecisionPR041HelpersActOnTheHelperFrame7D873202 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR041HelpersActOnTheHelperFrame7D873202 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 374, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

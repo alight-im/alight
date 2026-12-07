@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-060` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-060 — Node.list resumes from a cursor that TRFS defines per snapshot kind…", path: "tarwin/decisions/st/st-060-node-list-resumes-from-a-cursor-that-trfs-ed52bdfa")
 enum DecisionST060NodeListResumesFromACursorED52BDFA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST060NodeListResumesFromACursorED52BDFA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2529, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

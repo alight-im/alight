@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-057 — The hosted platform's firmware error store (FirmwareErrorStore.swift) is an ACPI ERST…", path: "tarwin/decisions/ah/ah-057-the-hosted-platform-s-firmware-error-store-3768cb12")
 enum DecisionAH057TheHostedPlatformSFirmwareError3768CB12 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH057TheHostedPlatformSFirmwareError3768CB12 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2065, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-064` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-064 — x64 optional machine-feature evidence is one architecture value…", path: "tarwin/decisions/ax/ax-064-x64-optional-machine-feature-evidence-is-one-architecture-371b4052")
 enum DecisionAX064X64OptionalMachineFeatureEvidenceIs371B4052 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX064X64OptionalMachineFeatureEvidenceIs371B4052 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2729, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-037` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-037 — TarwinPanic holds no driver for the firmware's persistent error store of §28.4 rule 2.", path: "tarwin/decisions/pn/pn-037-tarwinpanic-holds-no-driver-for-the-firmware-s-bb59d8a6")
 enum DecisionPN037TarwinpanicHoldsNoDriverForTheBB59D8A6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN037TarwinpanicHoldsNoDriverForTheBB59D8A6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2801, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-004 — VPN tunnel endpoints are kernel endpoint objects whose only transport units are inner IP packets.", path: "tarwin/decisions/net/net-004-vpn-tunnel-endpoints-are-kernel-endpoint-objects-whose-bd4f8204")
 enum DecisionNET004VpnTunnelEndpointsAreKernelEndpointBD4F8204 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET004VpnTunnelEndpointsAreKernelEndpointBD4F8204 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1263, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

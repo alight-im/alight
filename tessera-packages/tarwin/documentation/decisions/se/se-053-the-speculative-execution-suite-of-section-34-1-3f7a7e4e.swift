@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-053` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-053 — The speculative-execution suite of section 34.1 that this package carries is…", path: "tarwin/decisions/se/se-053-the-speculative-execution-suite-of-section-34-1-3f7a7e4e")
 enum DecisionSE053TheSpeculativeExecutionSuiteOfSection3F7A7E4E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionSE053TheSpeculativeExecutionSuiteOfSection3F7A7E4E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2390, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

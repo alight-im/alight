@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RV-003` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RV-003 — Exact-handle revocation propagation is routed through a fixed process/handle index…", path: "tarwin/decisions/rv/rv-003-exact-handle-revocation-propagation-is-routed-through-a-8d798c16")
 enum DecisionRV003ExactHandleRevocationPropagationIsRouted8D798C16 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRV003ExactHandleRevocationPropagationIsRouted8D798C16 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3051, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

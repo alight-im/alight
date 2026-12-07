@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-026` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-026 — The composition's scheduler stage runs after the memory stage and publishes stage word…", path: "tarwin/decisions/im/im-026-the-composition-s-scheduler-stage-runs-after-the-61272e5b")
 enum DecisionIM026TheCompositionSSchedulerStageRuns61272E5B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionIM026TheCompositionSSchedulerStageRuns61272E5B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2269, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

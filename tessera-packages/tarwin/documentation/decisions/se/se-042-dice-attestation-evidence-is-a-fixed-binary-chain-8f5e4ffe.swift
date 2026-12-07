@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-042` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-042 — DICE attestation evidence is a fixed binary chain: TDC1, a layer count of 1 through 5…", path: "tarwin/decisions/se/se-042-dice-attestation-evidence-is-a-fixed-binary-chain-8f5e4ffe")
 enum DecisionSE042DiceAttestationEvidenceIsAFixed8F5E4FFE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE042DiceAttestationEvidenceIsAFixed8F5E4FFE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1593, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

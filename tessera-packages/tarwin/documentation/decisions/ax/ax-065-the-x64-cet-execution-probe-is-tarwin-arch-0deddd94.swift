@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-065` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-065 — The x64 CET execution probe is tarwin-arch-x64/tests/ControlFlowProbe.", path: "tarwin/decisions/ax/ax-065-the-x64-cet-execution-probe-is-tarwin-arch-0deddd94")
 enum DecisionAX065TheX64CetExecutionProbeIs0DEDDD94 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX065TheX64CetExecutionProbeIs0DEDDD94 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2731, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

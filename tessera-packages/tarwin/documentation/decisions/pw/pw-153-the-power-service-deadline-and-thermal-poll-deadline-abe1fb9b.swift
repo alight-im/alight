@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-153` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-153 — The power-service deadline and thermal-poll deadline are independent Boot-domain…", path: "tarwin/decisions/pw/pw-153-the-power-service-deadline-and-thermal-poll-deadline-abe1fb9b")
 enum DecisionPW153ThePowerServiceDeadlineAndThermalABE1FB9B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionPW153ThePowerServiceDeadlineAndThermalABE1FB9B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 108, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

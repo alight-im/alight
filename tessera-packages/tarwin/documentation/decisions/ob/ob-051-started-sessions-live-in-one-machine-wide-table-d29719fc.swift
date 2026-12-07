@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-051` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-051 — Started sessions live in one machine-wide table in memory the composition provides…", path: "tarwin/decisions/ob/ob-051-started-sessions-live-in-one-machine-wide-table-d29719fc")
 enum DecisionOB051StartedSessionsLiveInOneMachineD29719FC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB051StartedSessionsLiveInOneMachineD29719FC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 441, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

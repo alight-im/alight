@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-043` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-043 — The GPIO family (DeviceKit.md 10.3 names it and says no more) is GPIOBus in…", path: "tarwin/decisions/pd/pd-043-the-gpio-family-devicekit-md-10-3-names-59540db4")
 enum DecisionPD043TheGpioFamilyDevicekitMd1059540DB4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD043TheGpioFamilyDevicekitMd1059540DB4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2459, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

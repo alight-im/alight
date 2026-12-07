@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AC-016` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AC-016 — Every diagnostic.TARWIN-* conformance case uses a strict collection-bound…", path: "tarwin/decisions/ac/ac-016-every-diagnostic-tarwin-conformance-case-uses-a-strict-cfb4fc77")
 enum DecisionAC016EveryDiagnosticTarwinConformanceCaseUsesCFB4FC77 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAC016EveryDiagnosticTarwinConformanceCaseUsesCFB4FC77 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 495, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

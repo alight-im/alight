@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-085` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-085 — The A.5 clone request names the destination file in node and the source file in other…", path: "tarwin/decisions/st/st-085-the-a-5-clone-request-names-the-destination-d21f49a2")
 enum DecisionST085TheA5CloneRequestNamesD21F49A2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST085TheA5CloneRequestNamesD21F49A2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2886, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

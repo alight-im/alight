@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-025` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-025 — rv64 HFENCE.GVMA operand validation treats rs1=0 as the architectural all-guest-address…", path: "tarwin/decisions/ar/ar-025-rv64-hfence-gvma-operand-validation-treats-rs1-0-77315d42")
 enum DecisionAR025Rv64HfenceGvmaOperandValidationTreats77315D42 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR025Rv64HfenceGvmaOperandValidationTreats77315D42 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1355, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

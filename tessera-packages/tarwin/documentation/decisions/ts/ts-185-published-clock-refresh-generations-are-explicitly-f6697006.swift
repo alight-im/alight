@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-185` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-185 — Published clock-refresh generations are explicitly abandonable.", path: "tarwin/decisions/ts/ts-185-published-clock-refresh-generations-are-explicitly-f6697006")
 enum DecisionTS185PublishedClockRefreshGenerationsAreExplicitlyF6697006 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS185PublishedClockRefreshGenerationsAreExplicitlyF6697006 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 129, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

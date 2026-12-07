@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-061` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-061 — Section 5.2 allows \"a SoC secure element implementing DICE, with monotonic counters and…", path: "tarwin/decisions/ah/ah-061-section-5-2-allows-a-soc-secure-element-6bee0126")
 enum DecisionAH061Section52AllowsASoc6BEE0126 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH061Section52AllowsASoc6BEE0126 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2069, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-101` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-101 — The debug stub's polled network endpoint uses canonical Ethernet II, unfragmented IPv4…", path: "tarwin/decisions/ob/ob-101-the-debug-stub-s-polled-network-endpoint-uses-cbfb456d")
 enum DecisionOB101TheDebugStubSPolledNetworkCBFB456D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB101TheDebugStubSPolledNetworkCBFB456D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3078, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

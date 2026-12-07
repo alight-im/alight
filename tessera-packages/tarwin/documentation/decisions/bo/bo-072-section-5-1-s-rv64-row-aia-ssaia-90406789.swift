@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-072` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-072 — Section 5.1's rv64 row \"AIA (Ssaia, IMSIC, APLIC)\" names an extension and two platform controllers.", path: "tarwin/decisions/bo/bo-072-section-5-1-s-rv64-row-aia-ssaia-90406789")
 enum DecisionBO072Section51SRv64Row90406789 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionBO072Section51SRv64Row90406789 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1759, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

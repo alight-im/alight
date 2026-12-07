@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-004 — x64 fixed physical edge IPIs write vector, fixed delivery mode and the full x2APIC…", path: "tarwin/decisions/ax/ax-004-x64-fixed-physical-edge-ipis-write-vector-fixed-5155f73e")
 enum DecisionAX004X64FixedPhysicalEdgeIpisWrite5155F73E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX004X64FixedPhysicalEdgeIpisWrite5155F73E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1316, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

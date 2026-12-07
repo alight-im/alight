@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-032` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-032 — A process reads the counter of section 17.1 through ArchitecturalCounter, whose one…", path: "tarwin/decisions/lt/lt-032-a-process-reads-the-counter-of-section-17-e2ac83c5")
 enum DecisionLT032AProcessReadsTheCounterOfE2AC83C5 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT032AProcessReadsTheCounterOfE2AC83C5 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2204, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

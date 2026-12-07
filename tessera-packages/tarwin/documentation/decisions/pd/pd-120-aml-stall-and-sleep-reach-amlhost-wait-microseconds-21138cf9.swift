@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-120` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-120 — AML Stall and Sleep reach AMLHost.wait(microseconds:); Sleep is converted from…", path: "tarwin/decisions/pd/pd-120-aml-stall-and-sleep-reach-amlhost-wait-microseconds-21138cf9")
 enum DecisionPD120AmlStallAndSleepReachAmlhost21138CF9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD120AmlStallAndSleepReachAmlhost21138CF9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2728, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

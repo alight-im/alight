@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-028` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-028 — The preempting timer is the processor's own comparator, programmed in counter units and…", path: "tarwin/decisions/im/im-028-the-preempting-timer-is-the-processor-s-own-427c1d3a")
 enum DecisionIM028ThePreemptingTimerIsTheProcessor427C1D3A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionIM028ThePreemptingTimerIsTheProcessor427C1D3A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2271, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

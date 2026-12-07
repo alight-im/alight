@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-036` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-036 — AArch64 MTE uses MAIR index 4 (0xf0, normal tagged write-back) for tag-capable leaves…", path: "tarwin/decisions/ar/ar-036-aarch64-mte-uses-mair-index-4-0xf0-normal-a3de0718")
 enum DecisionAR036Aarch64MteUsesMairIndex4A3DE0718 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR036Aarch64MteUsesMairIndex4A3DE0718 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1560, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

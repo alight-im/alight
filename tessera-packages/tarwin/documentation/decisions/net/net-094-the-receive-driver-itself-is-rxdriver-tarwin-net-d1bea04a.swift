@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-094` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-094 — The receive driver itself is RxDriver (tarwin-net/Sources/TarwinNet/RxDriver.swift…", path: "tarwin/decisions/net/net-094-the-receive-driver-itself-is-rxdriver-tarwin-net-d1bea04a")
 enum DecisionNET094TheReceiveDriverItselfIsRxdriverD1BEA04A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionNET094TheReceiveDriverItselfIsRxdriverD1BEA04A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1994, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-046` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-046 — Train-private ring-backed Port.create reuses the existing one-word call: zero remains…", path: "tarwin/decisions/ip/ip-046-train-private-ring-backed-port-create-reuses-the-8eeb8b3e")
 enum DecisionIP046TrainPrivateRingBackedPortCreate8EEB8B3E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP046TrainPrivateRingBackedPortCreate8EEB8B3E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1532, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

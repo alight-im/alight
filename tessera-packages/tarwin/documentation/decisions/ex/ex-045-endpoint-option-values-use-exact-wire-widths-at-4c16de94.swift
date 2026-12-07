@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-045 — Endpoint option values use exact wire widths at the syscall boundary: u32-shaped…", path: "tarwin/decisions/ex/ex-045-endpoint-option-values-use-exact-wire-widths-at-4c16de94")
 enum DecisionEX045EndpointOptionValuesUseExactWire4C16DE94 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX045EndpointOptionValuesUseExactWire4C16DE94 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 736, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

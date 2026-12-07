@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-178` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-178 — Process.launch (TarwinCall.processLaunch, LibTessera 11.2) runs over the native call…", path: "tarwin/decisions/ex/ex-178-process-launch-tarwincall-processlaunch-libtessera-11-2-0fc22ea4")
 enum DecisionEX178ProcessLaunchTarwincallProcesslaunchLibtessera110FC22EA4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX178ProcessLaunchTarwincallProcesslaunchLibtessera110FC22EA4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 968, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

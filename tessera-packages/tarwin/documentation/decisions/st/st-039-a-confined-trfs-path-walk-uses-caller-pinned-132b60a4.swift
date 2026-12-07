@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-039` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-039 — A confined TRFS path walk uses caller-pinned exact scratch: eight-byte object slots for…", path: "tarwin/decisions/st/st-039-a-confined-trfs-path-walk-uses-caller-pinned-132b60a4")
 enum DecisionST039AConfinedTrfsPathWalkUses132B60A4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST039AConfinedTrfsPathWalkUses132B60A4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1546, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

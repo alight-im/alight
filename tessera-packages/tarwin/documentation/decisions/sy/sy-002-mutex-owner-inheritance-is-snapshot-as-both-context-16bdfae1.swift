@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SY-002` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SY-002 — Mutex owner inheritance is snapshot as both context and precedence.", path: "tarwin/decisions/sy/sy-002-mutex-owner-inheritance-is-snapshot-as-both-context-16bdfae1")
 enum DecisionSY002MutexOwnerInheritanceIsSnapshotAs16BDFAE1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSY002MutexOwnerInheritanceIsSnapshotAs16BDFAE1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 653, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-080` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-080 — On the raw payload a SoC secure element implementing DICE is a root of trust beside the TPM 2.0.", path: "tarwin/decisions/bo/bo-080-on-the-raw-payload-a-soc-secure-element-92253039")
 enum DecisionBO080OnTheRawPayloadASoc92253039 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO080OnTheRawPayloadASoc92253039 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1767, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

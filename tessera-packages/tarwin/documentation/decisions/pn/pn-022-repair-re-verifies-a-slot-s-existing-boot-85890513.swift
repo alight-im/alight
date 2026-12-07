@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-022` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-022 — Repair re-verifies a slot's existing boot set and system image and, if intact, makes…", path: "tarwin/decisions/pn/pn-022-repair-re-verifies-a-slot-s-existing-boot-85890513")
 enum DecisionPN022RepairReVerifiesASlotS85890513 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN022RepairReVerifiesASlotS85890513 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2786, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

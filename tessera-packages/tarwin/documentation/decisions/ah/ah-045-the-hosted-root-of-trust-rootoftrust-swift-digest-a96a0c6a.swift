@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-045 — The hosted root of trust (RootOfTrust.swift, Digest.swift, section 5.2).", path: "tarwin/decisions/ah/ah-045-the-hosted-root-of-trust-rootoftrust-swift-digest-a96a0c6a")
 enum DecisionAH045TheHostedRootOfTrustRootoftrustA96A0C6A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH045TheHostedRootOfTrustRootoftrustA96A0C6A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2053, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

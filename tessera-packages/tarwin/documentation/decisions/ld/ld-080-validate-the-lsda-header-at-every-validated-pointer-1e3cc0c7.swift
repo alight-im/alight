@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-080` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-080 — Validate the LSDA header at every validated pointer target: version byte 1, terminate…", path: "tarwin/decisions/ld/ld-080-validate-the-lsda-header-at-every-validated-pointer-1e3cc0c7")
 enum DecisionLD080ValidateTheLsdaHeaderAtEvery1E3CC0C7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD080ValidateTheLsdaHeaderAtEvery1E3CC0C7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1083, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-159` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-159 — Stream.lost(stream, count, flags) is how the device end reports a gap: count is added…", path: "tarwin/decisions/ex/ex-159-stream-lost-stream-count-flags-is-how-the-584a6fd9")
 enum DecisionEX159StreamLostStreamCountFlagsIs584A6FD9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX159StreamLostStreamCountFlagsIs584A6FD9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 949, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

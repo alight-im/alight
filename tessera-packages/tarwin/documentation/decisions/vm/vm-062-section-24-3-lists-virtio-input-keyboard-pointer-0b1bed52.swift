@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-062` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-062 — Section 24.3 lists virtio-input: \"Keyboard, pointer, absolute tablet, multi-touch, from…", path: "tarwin/decisions/vm/vm-062-section-24-3-lists-virtio-input-keyboard-pointer-0b1bed52")
 enum DecisionVM062Section243ListsVirtioInput0B1BED52 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionVM062Section243ListsVirtioInput0B1BED52 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1927, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

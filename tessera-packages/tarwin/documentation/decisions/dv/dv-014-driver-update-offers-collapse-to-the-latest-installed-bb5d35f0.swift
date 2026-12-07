@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-014 — Driver update offers collapse to the latest installed version: a newer installation…", path: "tarwin/decisions/dv/dv-014-driver-update-offers-collapse-to-the-latest-installed-bb5d35f0")
 enum DecisionDV014DriverUpdateOffersCollapseToTheBB5D35F0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV014DriverUpdateOffersCollapseToTheBB5D35F0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1122, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

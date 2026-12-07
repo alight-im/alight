@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-054` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-054 — A CPU's idle states are one validated table per CPU (CPUIdleStateSet), in firmware…", path: "tarwin/decisions/pw/pw-054-a-cpu-s-idle-states-are-one-validated-c347a480")
 enum DecisionPW054ACpuSIdleStatesAreC347A480 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW054ACpuSIdleStatesAreC347A480 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1838, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

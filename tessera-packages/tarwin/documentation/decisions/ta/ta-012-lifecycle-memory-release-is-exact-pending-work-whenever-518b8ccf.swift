@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TA-012` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TA-012 — Lifecycle memory release is exact pending work whenever the process record still owns…", path: "tarwin/decisions/ta/ta-012-lifecycle-memory-release-is-exact-pending-work-whenever-518b8ccf")
 enum DecisionTA012LifecycleMemoryReleaseIsExactPending518B8CCF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTA012LifecycleMemoryReleaseIsExactPending518B8CCF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 153, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

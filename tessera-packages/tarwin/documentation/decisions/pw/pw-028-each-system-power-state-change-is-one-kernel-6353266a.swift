@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-028` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-028 — Each system power state change is one kernel trace record of kind power: subject zero…", path: "tarwin/decisions/pw/pw-028-each-system-power-state-change-is-one-kernel-6353266a")
 enum DecisionPW028EachSystemPowerStateChangeIs6353266A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW028EachSystemPowerStateChangeIs6353266A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1812, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

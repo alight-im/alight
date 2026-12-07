@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-063` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-063 — Work-interval frequency demand is the interval's shared normalized member demand when…", path: "tarwin/decisions/ts/ts-063-work-interval-frequency-demand-is-the-interval-s-7bf319e3")
 enum DecisionTS063WorkIntervalFrequencyDemandIsThe7BF319E3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS063WorkIntervalFrequencyDemandIsThe7BF319E3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1220, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

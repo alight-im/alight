@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-066` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-066 — EEVDF virtual-service and class-clock arithmetic carries fractional numerators across scheduler events.", path: "tarwin/decisions/ts/ts-066-eevdf-virtual-service-and-class-clock-arithmetic-carries-c2818d36")
 enum DecisionTS066EevdfVirtualServiceAndClassClockC2818D36 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS066EevdfVirtualServiceAndClassClockC2818D36 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1427, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

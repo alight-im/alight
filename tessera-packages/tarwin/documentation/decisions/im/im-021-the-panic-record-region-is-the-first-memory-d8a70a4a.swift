@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-021` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-021 — The panic record region is the first memory-map extent of type panic record (Appendix…", path: "tarwin/decisions/im/im-021-the-panic-record-region-is-the-first-memory-d8a70a4a")
 enum DecisionIM021ThePanicRecordRegionIsTheD8A70A4A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionIM021ThePanicRecordRegionIsTheD8A70A4A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2264, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

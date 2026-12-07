@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-034 — ACPI changes after boot are followed by the platform package (ACPIPlatform), not guessed by rescanning.", path: "tarwin/decisions/pd/pd-034-acpi-changes-after-boot-are-followed-by-the-2ee8e314")
 enum DecisionPD034AcpiChangesAfterBootAreFollowed2EE8E314 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD034AcpiChangesAfterBootAreFollowed2EE8E314 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2349, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

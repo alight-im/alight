@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-035` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-035 — SMP wake routing marshals instantaneous load as the count of ready or running threads on each CPU.", path: "tarwin/decisions/ts/ts-035-smp-wake-routing-marshals-instantaneous-load-as-the-22e46ed6")
 enum DecisionTS035SmpWakeRoutingMarshalsInstantaneousLoad22E46ED6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS035SmpWakeRoutingMarshalsInstantaneousLoad22E46ED6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 667, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

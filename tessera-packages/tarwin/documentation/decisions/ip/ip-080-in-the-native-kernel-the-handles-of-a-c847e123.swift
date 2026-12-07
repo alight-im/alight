@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-080` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-080 — In the native kernel the handles of a direct call or reply (up to 4, §16.4 rule 3)…", path: "tarwin/decisions/ip/ip-080-in-the-native-kernel-the-handles-of-a-c847e123")
 enum DecisionIP080InTheNativeKernelTheHandlesC847E123 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP080InTheNativeKernelTheHandlesC847E123 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2541, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

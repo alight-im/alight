@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-019` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-019 — rv64 software-check decoding treats stval value 2 as forward-edge CFI and value 3 as…", path: "tarwin/decisions/ar/ar-019-rv64-software-check-decoding-treats-stval-value-2-34e02efe")
 enum DecisionAR019Rv64SoftwareCheckDecodingTreatsStval34E02EFE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR019Rv64SoftwareCheckDecodingTreatsStval34E02EFE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1346, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

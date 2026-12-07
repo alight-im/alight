@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-014 — ACPI enumeration runs \\_SB._INI, then for each device _STA and, when present, _INI…", path: "tarwin/decisions/pd/pd-014-acpi-enumeration-runs-sb-ini-then-for-each-86679da7")
 enum DecisionPD014AcpiEnumerationRunsSbIniThen86679DA7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD014AcpiEnumerationRunsSbIniThen86679DA7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2330, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

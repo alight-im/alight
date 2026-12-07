@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HS-015` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HS-015 — Swift profiles follow Tarwin.md section 8.1: the gate stub and task-host entry are…", path: "tarwin/decisions/hs/hs-015-swift-profiles-follow-tarwin-md-section-8-1-771fd870")
 enum DecisionHS015SwiftProfilesFollowTarwinMdSection771FD870 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHS015SwiftProfilesFollowTarwinMdSection771FD870 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 563, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

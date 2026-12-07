@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-032` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-032 — The block scheduler implements the §20.2 one-in-flight latency target by admitting at…", path: "tarwin/decisions/st/st-032-the-block-scheduler-implements-the-20-2-one-b884d0f8")
 enum DecisionST032TheBlockSchedulerImplementsThe20B884D0F8 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST032TheBlockSchedulerImplementsThe20B884D0F8 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1390, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

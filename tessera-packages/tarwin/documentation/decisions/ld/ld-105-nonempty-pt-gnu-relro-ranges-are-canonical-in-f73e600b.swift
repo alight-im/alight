@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-105` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-105 — Nonempty PT_GNU_RELRO ranges are canonical in the Tessera image profile: ascending and…", path: "tarwin/decisions/ld/ld-105-nonempty-pt-gnu-relro-ranges-are-canonical-in-f73e600b")
 enum DecisionLD105NonemptyPtGnuRelroRangesAreF73E600B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD105NonemptyPtGnuRelroRangesAreF73E600B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1457, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HV-006` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HV-006 — x64 interrupt routing is resolved in two stages under the virtual interrupt-controller…", path: "tarwin/decisions/hv/hv-006-x64-interrupt-routing-is-resolved-in-two-stages-cb7f3ffc")
 enum DecisionHV006X64InterruptRoutingIsResolvedInCB7F3FFC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHV006X64InterruptRoutingIsResolvedInCB7F3FFC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1199, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-069` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-069 — W|X is never pre-refused in LibTesseraNative: memoryMap and memoryProtect validate only…", path: "tarwin/decisions/lt/lt-069-w-x-is-never-pre-refused-in-libtesseranative-3f751836")
 enum DecisionLT069WXIsNeverPreRefused3F751836 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT069WXIsNeverPreRefused3F751836 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2931, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

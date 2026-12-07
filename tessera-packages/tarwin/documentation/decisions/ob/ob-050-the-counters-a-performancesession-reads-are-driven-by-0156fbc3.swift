@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-050` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-050 — The counters a PerformanceSession reads are driven by tarwin-trace/counters (TarwinCounters).", path: "tarwin/decisions/ob/ob-050-the-counters-a-performancesession-reads-are-driven-by-0156fbc3")
 enum DecisionOB050TheCountersAPerformancesessionReadsAre0156FBC3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB050TheCountersAPerformancesessionReadsAre0156FBC3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 440, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

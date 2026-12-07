@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-043` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-043 — KernelObserverPlatform.enterProbe receives the hit's ProbePacket (PR-043), empty at…", path: "tarwin/decisions/ob/ob-043-kernelobserverplatform-enterprobe-receives-the-hit-s-387d8e22")
 enum DecisionOB043KernelobserverplatformEnterprobeReceivesTheHitS387D8E22 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB043KernelobserverplatformEnterprobeReceivesTheHitS387D8E22 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 433, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

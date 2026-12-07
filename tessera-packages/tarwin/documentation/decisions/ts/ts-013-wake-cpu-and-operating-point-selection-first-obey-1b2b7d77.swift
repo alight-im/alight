@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-013` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-013 — Wake-CPU and operating-point selection first obey ISA, isolation and class core rules.", path: "tarwin/decisions/ts/ts-013-wake-cpu-and-operating-point-selection-first-obey-1b2b7d77")
 enum DecisionTS013WakeCpuAndOperatingPointSelection1B2B7D77 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS013WakeCpuAndOperatingPointSelection1B2B7D77 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 655, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

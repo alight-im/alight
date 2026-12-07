@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-096` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-096 — The endpoint-shutdown syscall provider names a StreamShutdownTarget boundary instead of…", path: "tarwin/decisions/net/net-096-the-endpoint-shutdown-syscall-provider-names-a-7cd5f0dd")
 enum DecisionNET096TheEndpointShutdownSyscallProviderNames7CD5F0DD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET096TheEndpointShutdownSyscallProviderNames7CD5F0DD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1996, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

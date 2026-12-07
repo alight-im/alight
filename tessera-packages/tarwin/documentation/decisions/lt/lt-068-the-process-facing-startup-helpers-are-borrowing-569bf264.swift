@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-068` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-068 — The process-facing startup helpers are borrowing compositions, not allocating runtime…", path: "tarwin/decisions/lt/lt-068-the-process-facing-startup-helpers-are-borrowing-569bf264")
 enum DecisionLT068TheProcessFacingStartupHelpersAre569BF264 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT068TheProcessFacingStartupHelpersAre569BF264 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2930, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

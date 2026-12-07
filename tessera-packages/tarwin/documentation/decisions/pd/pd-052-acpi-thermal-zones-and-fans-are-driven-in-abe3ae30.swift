@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-052` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-052 — ACPI thermal zones and fans are driven in user space by drivers/acpi-thermal under the…", path: "tarwin/decisions/pd/pd-052-acpi-thermal-zones-and-fans-are-driven-in-abe3ae30")
 enum DecisionPD052AcpiThermalZonesAndFansAreABE3AE30 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD052AcpiThermalZonesAndFansAreABE3AE30 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2503, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

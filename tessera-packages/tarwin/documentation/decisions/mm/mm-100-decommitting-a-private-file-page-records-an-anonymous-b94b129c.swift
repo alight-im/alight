@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-100` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-100 — Decommitting a private file page records an anonymous zero hole, including for shared…", path: "tarwin/decisions/mm/mm-100-decommitting-a-private-file-page-records-an-anonymous-b94b129c")
 enum DecisionMM100DecommittingAPrivateFilePageRecordsB94B129C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM100DecommittingAPrivateFilePageRecordsB94B129C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 820, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

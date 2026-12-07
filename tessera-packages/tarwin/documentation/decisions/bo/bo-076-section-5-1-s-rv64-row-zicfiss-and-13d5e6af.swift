@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-076` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-076 — Section 5.1's rv64 row \"Zicfiss and Zicfilp in supervisor mode\" is two facts for each…", path: "tarwin/decisions/bo/bo-076-section-5-1-s-rv64-row-zicfiss-and-13d5e6af")
 enum DecisionBO076Section51SRv64Row13D5E6AF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO076Section51SRv64Row13D5E6AF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1763, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

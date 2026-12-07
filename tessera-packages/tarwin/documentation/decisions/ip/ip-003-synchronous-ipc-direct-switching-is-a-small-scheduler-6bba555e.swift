@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-003` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-003 — Synchronous-IPC direct switching is a small scheduler boundary inside tarwin-ipc…", path: "tarwin/decisions/ip/ip-003-synchronous-ipc-direct-switching-is-a-small-scheduler-6bba555e")
 enum DecisionIP003SynchronousIpcDirectSwitchingIsA6BBA555E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP003SynchronousIpcDirectSwitchingIsA6BBA555E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 679, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

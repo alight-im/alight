@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-092` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-092 — AML fields behind a Connection are carried out through three host calls instead of being refused.", path: "tarwin/decisions/pd/pd-092-aml-fields-behind-a-connection-are-carried-out-082f847b")
 enum DecisionPD092AmlFieldsBehindAConnectionAre082F847B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD092AmlFieldsBehindAConnectionAre082F847B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2588, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

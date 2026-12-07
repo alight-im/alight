@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `E2E-002` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "E2E-002 — An implementation-boundary matrix row is revalidated against source-level capability…", path: "tarwin/decisions/e2e/e2e-002-an-implementation-boundary-matrix-row-is-revalidated-0d804b54")
 enum DecisionE2E002AnImplementationBoundaryMatrixRowIs0D804B54 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionE2E002AnImplementationBoundaryMatrixRowIs0D804B54 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2863, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

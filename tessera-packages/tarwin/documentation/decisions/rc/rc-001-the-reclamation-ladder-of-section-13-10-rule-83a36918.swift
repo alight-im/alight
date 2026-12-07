@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-001 — The reclamation ladder of section 13.10 rule 3 is four rungs in a fixed order —…", path: "tarwin/decisions/rc/rc-001-the-reclamation-ladder-of-section-13-10-rule-83a36918")
 enum DecisionRC001TheReclamationLadderOfSection1383A36918 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC001TheReclamationLadderOfSection1383A36918 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2939, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

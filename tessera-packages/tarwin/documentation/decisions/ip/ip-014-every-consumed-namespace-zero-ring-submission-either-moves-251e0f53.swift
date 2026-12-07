@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-014 — Every consumed namespace-zero ring submission either moves exactly-once completion…", path: "tarwin/decisions/ip/ip-014-every-consumed-namespace-zero-ring-submission-either-moves-251e0f53")
 enum DecisionIP014EveryConsumedNamespaceZeroRingSubmission251E0F53 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP014EveryConsumedNamespaceZeroRingSubmission251E0F53 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 690, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-079` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-079 — The Audio family (DeviceKit.md 13.1) is defined in drivers/usb-audio as the target…", path: "tarwin/decisions/pd/pd-079-the-audio-family-devicekit-md-13-1-is-73486ab6")
 enum DecisionPD079TheAudioFamilyDevicekitMd1373486AB6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionPD079TheAudioFamilyDevicekitMd1373486AB6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2575, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-100` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-100 — A synchronous IPC operation that may park or donate its scheduling context prepares its…", path: "tarwin/decisions/ip/ip-100-a-synchronous-ipc-operation-that-may-park-or-1153cba5")
 enum DecisionIP100ASynchronousIpcOperationThatMay1153CBA5 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP100ASynchronousIpcOperationThatMay1153CBA5 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3024, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

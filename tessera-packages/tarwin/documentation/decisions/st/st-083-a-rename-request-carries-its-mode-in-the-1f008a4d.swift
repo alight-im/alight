@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-083` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-083 — A rename request carries its mode in the request's offset: 1 no-replace, 2 replace, 3…", path: "tarwin/decisions/st/st-083-a-rename-request-carries-its-mode-in-the-1f008a4d")
 enum DecisionST083ARenameRequestCarriesItsMode1F008A4D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST083ARenameRequestCarriesItsMode1F008A4D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2884, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

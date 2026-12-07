@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-045 — The interface transmit queue keeps its indexes inside the two slabs it is given…", path: "tarwin/decisions/net/net-045-the-interface-transmit-queue-keeps-its-indexes-inside-49f6ec63")
 enum DecisionNET045TheInterfaceTransmitQueueKeepsIts49F6EC63 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionNET045TheInterfaceTransmitQueueKeepsIts49F6EC63 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1948, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

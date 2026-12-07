@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HK-007` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HK-007 — Hosted process metadata footprint charges the fixed per-process thread-slot table…", path: "tarwin/decisions/hk/hk-007-hosted-process-metadata-footprint-charges-the-fixed-per-471e6efb")
 enum DecisionHK007HostedProcessMetadataFootprintChargesThe471E6EFB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHK007HostedProcessMetadataFootprintChargesThe471E6EFB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 990, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

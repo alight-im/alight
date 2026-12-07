@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-008` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-008 — Live activation mounts the new snapshot by TRFS's system mount, which finds the…", path: "tarwin/decisions/up/up-008-live-activation-mounts-the-new-snapshot-by-trfs-7e2282fb")
 enum DecisionUP008LiveActivationMountsTheNewSnapshot7E2282FB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP008LiveActivationMountsTheNewSnapshot7E2282FB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2094, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

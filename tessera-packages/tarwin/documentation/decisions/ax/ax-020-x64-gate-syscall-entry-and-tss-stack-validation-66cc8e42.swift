@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-020` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-020 — x64 gate, SYSCALL-entry and TSS-stack validation carries the active paging mode: LA57…", path: "tarwin/decisions/ax/ax-020-x64-gate-syscall-entry-and-tss-stack-validation-66cc8e42")
 enum DecisionAX020X64GateSyscallEntryAndTss66CC8E42 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX020X64GateSyscallEntryAndTss66CC8E42 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1348, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

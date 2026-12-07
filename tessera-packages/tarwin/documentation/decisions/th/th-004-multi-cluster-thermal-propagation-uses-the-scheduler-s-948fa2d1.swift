@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TH-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TH-004 — Multi-cluster thermal propagation uses the scheduler's compact frequency-cluster…", path: "tarwin/decisions/th/th-004-multi-cluster-thermal-propagation-uses-the-scheduler-s-948fa2d1")
 enum DecisionTH004MultiClusterThermalPropagationUsesThe948FA2D1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTH004MultiClusterThermalPropagationUsesThe948FA2D1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3047, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

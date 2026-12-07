@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-152` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-152 — KernelTaskContext.raise(_:) is the fault path, run by the faulting thread when the…", path: "tarwin/decisions/ex/ex-152-kerneltaskcontext-raise-is-the-fault-path-run-by-59345984")
 enum DecisionEX152KerneltaskcontextRaiseIsTheFaultPath59345984 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX152KerneltaskcontextRaiseIsTheFaultPath59345984 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 942, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

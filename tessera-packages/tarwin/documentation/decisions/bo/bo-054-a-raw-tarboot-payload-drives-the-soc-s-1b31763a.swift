@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-054` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-054 — A raw tarboot payload drives the SoC's TPM 2.0 itself over its TIS FIFO window.", path: "tarwin/decisions/bo/bo-054-a-raw-tarboot-payload-drives-the-soc-s-1b31763a")
 enum DecisionBO054ARawTarbootPayloadDrivesThe1B31763A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO054ARawTarbootPayloadDrivesThe1B31763A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1741, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-107` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-107 — A stream's untransmitted payload is TcpOutputSlab: one TcpOutputRing over byte storage…", path: "tarwin/decisions/net/net-107-a-stream-s-untransmitted-payload-is-tcpoutputslab-one-7dcfae73")
 enum DecisionNET107AStreamSUntransmittedPayloadIs7DCFAE73 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET107AStreamSUntransmittedPayloadIs7DCFAE73 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3113, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

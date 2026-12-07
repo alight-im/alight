@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-024` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-024 — A PS/2 keyboard is presented as a HID keyboard whose input report has one bit per…", path: "tarwin/decisions/pd/pd-024-a-ps-2-keyboard-is-presented-as-a-d138b132")
 enum DecisionPD024APs2KeyboardIsPresentedD138B132 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD024APs2KeyboardIsPresentedD138B132 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2340, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

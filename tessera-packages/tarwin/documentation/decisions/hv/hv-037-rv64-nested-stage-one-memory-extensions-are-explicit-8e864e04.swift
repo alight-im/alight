@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HV-037` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HV-037 — rv64 nested stage-one memory extensions are explicit feature evidence in the packed…", path: "tarwin/decisions/hv/hv-037-rv64-nested-stage-one-memory-extensions-are-explicit-8e864e04")
 enum DecisionHV037Rv64NestedStageOneMemoryExtensions8E864E04 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHV037Rv64NestedStageOneMemoryExtensions8E864E04 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 12, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

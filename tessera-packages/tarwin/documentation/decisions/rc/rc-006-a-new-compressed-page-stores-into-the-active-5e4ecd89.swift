@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RC-006` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RC-006 — A new compressed page stores into the active segment with the least free space that…", path: "tarwin/decisions/rc/rc-006-a-new-compressed-page-stores-into-the-active-5e4ecd89")
 enum DecisionRC006ANewCompressedPageStoresInto5E4ECD89 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRC006ANewCompressedPageStoresInto5E4ECD89 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2944, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

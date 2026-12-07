@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-038` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-038 — TRFS namespace protected-object membership is a composition-pinned immutable…", path: "tarwin/decisions/st/st-038-trfs-namespace-protected-object-membership-is-a-cb5560cf")
 enum DecisionST038TrfsNamespaceProtectedObjectMembershipIsCB5560CF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST038TrfsNamespaceProtectedObjectMembershipIsCB5560CF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1545, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

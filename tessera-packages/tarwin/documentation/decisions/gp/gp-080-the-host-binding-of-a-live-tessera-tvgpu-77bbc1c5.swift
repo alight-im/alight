@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-080` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-080 — The host binding of a live tessera.tvgpu lane resolves only exact byte spans from the…", path: "tarwin/decisions/gp/gp-080-the-host-binding-of-a-live-tessera-tvgpu-77bbc1c5")
 enum DecisionGP080TheHostBindingOfALive77BBC1C5 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP080TheHostBindingOfALive77BBC1C5 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1269, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

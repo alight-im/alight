@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-052` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-052 — DeviceSleepDriver measures the device phase of each transition on the Boot clock: from…", path: "tarwin/decisions/pw/pw-052-devicesleepdriver-measures-the-device-phase-of-each-c26fe129")
 enum DecisionPW052DevicesleepdriverMeasuresTheDevicePhaseOfC26FE129 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW052DevicesleepdriverMeasuresTheDevicePhaseOfC26FE129 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1836, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

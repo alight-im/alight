@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-050` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-050 — PCIe L1.2 timing uses the larger port Common_Mode_Restore_Time and the larger actual…", path: "tarwin/decisions/dv/dv-050-pcie-l1-2-timing-uses-the-larger-port-9e5a1ee7")
 enum DecisionDV050PcieL12TimingUsesThe9E5A1EE7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV050PcieL12TimingUsesThe9E5A1EE7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1158, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

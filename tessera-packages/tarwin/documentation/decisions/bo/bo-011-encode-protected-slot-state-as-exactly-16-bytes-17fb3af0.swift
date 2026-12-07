@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-011` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-011 — Encode protected slot state as exactly 16 bytes: ASCII TSLT, revision 1, active slot…", path: "tarwin/decisions/bo/bo-011-encode-protected-slot-state-as-exactly-16-bytes-17fb3af0")
 enum DecisionBO011EncodeProtectedSlotStateAsExactly17FB3AF0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO011EncodeProtectedSlotStateAsExactly17FB3AF0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 272, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

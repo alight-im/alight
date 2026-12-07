@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-056` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-056 — Channel.call is one public call with two forms chosen by its port word.", path: "tarwin/decisions/ip/ip-056-channel-call-is-one-public-call-with-two-035697fc")
 enum DecisionIP056ChannelCallIsOnePublicCall035697FC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP056ChannelCallIsOnePublicCall035697FC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1786, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

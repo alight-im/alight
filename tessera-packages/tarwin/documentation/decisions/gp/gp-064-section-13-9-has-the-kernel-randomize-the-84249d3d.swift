@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-064` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-064 — Section 13.9 has the kernel randomize the base of each GPU address space with at least…", path: "tarwin/decisions/gp/gp-064-section-13-9-has-the-kernel-randomize-the-84249d3d")
 enum DecisionGP064Section139HasTheKernel84249D3D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionGP064Section139HasTheKernel84249D3D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2693, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

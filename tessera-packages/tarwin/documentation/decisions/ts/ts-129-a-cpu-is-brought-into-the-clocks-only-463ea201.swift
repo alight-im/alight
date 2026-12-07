@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-129` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-129 — A CPU is brought into the clocks only after its counter is shown to share the boot CPU's epoch.", path: "tarwin/decisions/ts/ts-129-a-cpu-is-brought-into-the-clocks-only-463ea201")
 enum DecisionTS129ACpuIsBroughtIntoThe463EA201 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS129ACpuIsBroughtIntoThe463EA201 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2466, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

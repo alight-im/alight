@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LT-028` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LT-028 — virtualCpuComplete(_:value:) supplies the value a load, scalar port input or register…", path: "tarwin/decisions/lt/lt-028-virtualcpucomplete-value-supplies-the-value-a-load-scalar-850d6e83")
 enum DecisionLT028VirtualcpucompleteValueSuppliesTheValueA850D6E83 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLT028VirtualcpucompleteValueSuppliesTheValueA850D6E83 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2200, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

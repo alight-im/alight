@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-048` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-048 — \"NAT by default\" (§24.3) on a host where tvmm is an ordinary process is a NAT inside…", path: "tarwin/decisions/vm/vm-048-nat-by-default-24-3-on-a-host-9c46f636")
 enum DecisionVM048NatByDefault243On9C46F636 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM048NatByDefault243On9C46F636 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1913, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

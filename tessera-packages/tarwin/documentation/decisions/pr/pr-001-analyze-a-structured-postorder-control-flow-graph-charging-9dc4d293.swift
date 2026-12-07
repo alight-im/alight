@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-001 — Analyze a structured postorder control-flow graph, charging the larger branch and full proven loop count.", path: "tarwin/decisions/pr/pr-001-analyze-a-structured-postorder-control-flow-graph-charging-9dc4d293")
 enum DecisionPR001AnalyzeAStructuredPostorderControlFlow9DC4D293 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR001AnalyzeAStructuredPostorderControlFlow9DC4D293 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 332, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

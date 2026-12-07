@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-032` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-032 — Device page requests are serviced through one serviceFault composition on the shared…", path: "tarwin/decisions/mm/mm-032-device-page-requests-are-serviced-through-one-servicefault-43c20f5c")
 enum DecisionMM032DevicePageRequestsAreServicedThrough43C20F5C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM032DevicePageRequestsAreServicedThrough43C20F5C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 623, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

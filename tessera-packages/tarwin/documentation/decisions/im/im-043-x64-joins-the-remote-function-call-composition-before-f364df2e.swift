@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-043` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-043 — x64 joins the remote-function-call composition before its secondary-processor start exists.", path: "tarwin/decisions/im/im-043-x64-joins-the-remote-function-call-composition-before-f364df2e")
 enum DecisionIM043X64JoinsTheRemoteFunctionCallF364DF2E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM043X64JoinsTheRemoteFunctionCallF364DF2E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2286, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

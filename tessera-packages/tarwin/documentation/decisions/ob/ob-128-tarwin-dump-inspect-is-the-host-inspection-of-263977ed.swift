@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-128` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-128 — tarwin-dump-inspect is the host inspection of a committed kernel memory dump…", path: "tarwin/decisions/ob/ob-128-tarwin-dump-inspect-is-the-host-inspection-of-263977ed")
 enum DecisionOB128TarwinDumpInspectIsTheHost263977ED {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB128TarwinDumpInspectIsTheHost263977ED {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 50, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

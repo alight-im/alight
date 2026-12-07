@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `KC-027` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "KC-027 — PerCPUSectionLayout.requireBlockAlignment(_:) raises the alignment of every CPU's block…", path: "tarwin/decisions/kc/kc-027-percpusectionlayout-requireblockalignment-raises-the-3e2763ed")
 enum DecisionKC027PercpusectionlayoutRequireblockalignmentRaisesThe3E2763ED {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionKC027PercpusectionlayoutRequireblockalignmentRaisesThe3E2763ED {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1683, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

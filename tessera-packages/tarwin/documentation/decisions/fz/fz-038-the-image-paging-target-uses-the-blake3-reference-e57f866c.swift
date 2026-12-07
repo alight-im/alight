@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-038` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-038 — The image-paging target uses the BLAKE3 reference input and published test-vector roots…", path: "tarwin/decisions/fz/fz-038-the-image-paging-target-uses-the-blake3-reference-e57f866c")
 enum DecisionFZ038TheImagePagingTargetUsesTheE57F866C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionFZ038TheImagePagingTargetUsesTheE57F866C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2762, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

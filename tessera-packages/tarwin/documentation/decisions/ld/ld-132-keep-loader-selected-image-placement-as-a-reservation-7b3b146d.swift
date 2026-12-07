@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-132` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-132 — Keep loader-selected image placement as a reservation proof through the W1 address plan…", path: "tarwin/decisions/ld/ld-132-keep-loader-selected-image-placement-as-a-reservation-7b3b146d")
 enum DecisionLD132KeepLoaderSelectedImagePlacementAs7B3B146D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD132KeepLoaderSelectedImagePlacementAs7B3B146D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1118, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

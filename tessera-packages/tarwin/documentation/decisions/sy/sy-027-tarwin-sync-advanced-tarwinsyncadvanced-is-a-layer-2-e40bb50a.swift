@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SY-027` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SY-027 — tarwin-sync/advanced (TarwinSyncAdvanced) is a layer-2 package with tarwin-sync for the…", path: "tarwin/decisions/sy/sy-027-tarwin-sync-advanced-tarwinsyncadvanced-is-a-layer-2-e40bb50a")
 enum DecisionSY027TarwinSyncAdvancedTarwinsyncadvancedIsAE40BB50A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSY027TarwinSyncAdvancedTarwinsyncadvancedIsAE40BB50A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2981, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-059` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-059 — Sections 13.13 and 22.1 rule 2 make GPU memory one term of a process's footprint, and…", path: "tarwin/decisions/gp/gp-059-sections-13-13-and-22-1-rule-2-daed53ac")
 enum DecisionGP059Sections1313And221DAED53AC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP059Sections1313And221DAED53AC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2671, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

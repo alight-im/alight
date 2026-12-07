@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-001 — Thermal bands escalate the Tarwin §26.4 policy as: Fair applies only the lower cluster…", path: "tarwin/decisions/pw/pw-001-thermal-bands-escalate-the-tarwin-26-4-policy-889ab819")
 enum DecisionPW001ThermalBandsEscalateTheTarwin26889AB819 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW001ThermalBandsEscalateTheTarwin26889AB819 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1095, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-046` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-046 — The KVM-hosted machine (VM-041) takes and starts from §24.4 snapshots.", path: "tarwin/decisions/vm/vm-046-the-kvm-hosted-machine-vm-041-takes-and-4c37dde2")
 enum DecisionVM046TheKvmHostedMachineVm0414C37DDE2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM046TheKvmHostedMachineVm0414C37DDE2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1911, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

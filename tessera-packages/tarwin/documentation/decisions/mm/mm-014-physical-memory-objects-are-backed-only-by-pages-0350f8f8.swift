@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-014 — Physical memory objects are backed only by pages marked in a boot-frozen…", path: "tarwin/decisions/mm/mm-014-physical-memory-objects-are-backed-only-by-pages-0350f8f8")
 enum DecisionMM014PhysicalMemoryObjectsAreBackedOnly0350F8F8 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM014PhysicalMemoryObjectsAreBackedOnly0350F8F8 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 605, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

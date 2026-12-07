@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-044` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-044 — An endpoint's QoS is one bit, whether the thread that created it was in the Background…", path: "tarwin/decisions/net/net-044-an-endpoint-s-qos-is-one-bit-whether-f9b59d75")
 enum DecisionNET044AnEndpointSQosIsOneF9B59D75 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionNET044AnEndpointSQosIsOneF9B59D75 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1947, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

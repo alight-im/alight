@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-026` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-026 — DependencyKind is exactly the four power-plane resources section 5.3 names — power…", path: "tarwin/decisions/dv/dv-026-dependencykind-is-exactly-the-four-power-plane-resources-5bb89db9")
 enum DecisionDV026DependencykindIsExactlyTheFourPower5BB89DB9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV026DependencykindIsExactlyTheFourPower5BB89DB9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1134, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

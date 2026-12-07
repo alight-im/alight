@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-042` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-042 — A live aarch64 stage-one entry is replaced by the sequence armStageOneLiveEdit selects.", path: "tarwin/decisions/aa/aa-042-a-live-aarch64-stage-one-entry-is-replaced-9add061b")
 enum DecisionAA042ALiveAarch64StageOneEntry9ADD061B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA042ALiveAarch64StageOneEntry9ADD061B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1509, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

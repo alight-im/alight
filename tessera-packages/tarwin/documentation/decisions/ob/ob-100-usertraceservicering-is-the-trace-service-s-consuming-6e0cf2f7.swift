@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-100` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-100 — UserTraceServiceRing is the trace service's consuming composition boundary of a canonical user trace ring.", path: "tarwin/decisions/ob/ob-100-usertraceservicering-is-the-trace-service-s-consuming-6e0cf2f7")
 enum DecisionOB100UsertraceserviceringIsTheTraceServiceS6E0CF2F7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB100UsertraceserviceringIsTheTraceServiceS6E0CF2F7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2904, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

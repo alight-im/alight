@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-022` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-022 — Power wire shapes: Power.read takes one output pointer (64 bytes, 8-aligned)…", path: "tarwin/decisions/ex/ex-022-power-wire-shapes-power-read-takes-one-output-3d9edee1")
 enum DecisionEX022PowerWireShapesPowerReadTakes3D9EDEE1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX022PowerWireShapesPowerReadTakes3D9EDEE1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 704, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

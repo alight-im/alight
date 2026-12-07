@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-023 — The hosted machine models the predictor state section 25.8 protects…", path: "tarwin/decisions/ah/ah-023-the-hosted-machine-models-the-predictor-state-section-4291f4dd")
 enum DecisionAH023TheHostedMachineModelsThePredictor4291F4DD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH023TheHostedMachineModelsThePredictor4291F4DD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2031, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

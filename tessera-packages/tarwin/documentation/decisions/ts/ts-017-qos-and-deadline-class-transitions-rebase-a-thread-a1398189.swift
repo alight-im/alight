@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-017` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-017 — QoS and deadline class transitions rebase a thread's virtual start relative to the destination class clock.", path: "tarwin/decisions/ts/ts-017-qos-and-deadline-class-transitions-rebase-a-thread-a1398189")
 enum DecisionTS017QosAndDeadlineClassTransitionsRebaseA1398189 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS017QosAndDeadlineClassTransitionsRebaseA1398189 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 659, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

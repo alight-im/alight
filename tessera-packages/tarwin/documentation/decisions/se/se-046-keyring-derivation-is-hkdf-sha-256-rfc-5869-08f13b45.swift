@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-046` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-046 — Keyring derivation is HKDF-SHA-256 (RFC 5869) with the salt Tarwin keyring derive 1 and…", path: "tarwin/decisions/se/se-046-keyring-derivation-is-hkdf-sha-256-rfc-5869-08f13b45")
 enum DecisionSE046KeyringDerivationIsHkdfSha25608F13B45 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE046KeyringDerivationIsHkdfSha25608F13B45 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2367, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

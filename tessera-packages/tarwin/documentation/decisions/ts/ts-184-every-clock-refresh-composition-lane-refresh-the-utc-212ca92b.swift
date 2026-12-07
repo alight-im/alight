@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-184` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-184 — Every clock-refresh composition — lane refresh, the UTC step/slew/leap lane and machine…", path: "tarwin/decisions/ts/ts-184-every-clock-refresh-composition-lane-refresh-the-utc-212ca92b")
 enum DecisionTS184EveryClockRefreshCompositionLaneRefresh212CA92B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS184EveryClockRefreshCompositionLaneRefresh212CA92B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 139, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-042` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-042 — What turns a port's saved kernel fault into a panic is code in the nested package…", path: "tarwin/decisions/pn/pn-042-what-turns-a-port-s-saved-kernel-fault-2ecde5df")
 enum DecisionPN042WhatTurnsAPortSSaved2ECDE5DF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN042WhatTurnsAPortSSaved2ECDE5DF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2806, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-037` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-037 — runningSystemCallTable is generated in every build of TarwinUpdate, not kept in the source tree.", path: "tarwin/decisions/up/up-037-runningsystemcalltable-is-generated-in-every-build-of-694b28a6")
 enum DecisionUP037RunningsystemcalltableIsGeneratedInEveryBuild694B28A6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP037RunningsystemcalltableIsGeneratedInEveryBuild694B28A6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2123, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

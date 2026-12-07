@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-219` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-219 — The blocking form of Channel.call is its own restart primitive in the edge oracle.", path: "tarwin/decisions/ex/ex-219-the-blocking-form-of-channel-call-is-its-88ed75dd")
 enum DecisionEX219TheBlockingFormOfChannelCall88ED75DD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX219TheBlockingFormOfChannelCall88ED75DD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 77, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

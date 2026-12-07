@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-010` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-010 — TRFS v1 supports no-replace directory moves, and replace with an absent destination, by…", path: "tarwin/decisions/st/st-010-trfs-v1-supports-no-replace-directory-moves-and-e842fed7")
 enum DecisionST010TrfsV1SupportsNoReplaceDirectoryE842FED7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST010TrfsV1SupportsNoReplaceDirectoryE842FED7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1368, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

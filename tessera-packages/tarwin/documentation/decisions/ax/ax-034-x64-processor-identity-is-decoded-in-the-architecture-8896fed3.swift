@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-034 — x64 processor identity is decoded in the architecture package from CPUID leaf 0 EBX/ECX/EDX and leaf 1 EAX.", path: "tarwin/decisions/ax/ax-034-x64-processor-identity-is-decoded-in-the-architecture-8896fed3")
 enum DecisionAX034X64ProcessorIdentityIsDecodedIn8896FED3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX034X64ProcessorIdentityIsDecodedIn8896FED3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1562, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-052` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-052 — Driver power calls are serialized per node and committed only by their exact successful answer.", path: "tarwin/decisions/dv/dv-052-driver-power-calls-are-serialized-per-node-and-ce0e516e")
 enum DecisionDV052DriverPowerCallsAreSerializedPerCE0E516E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV052DriverPowerCallsAreSerializedPerCE0E516E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1160, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

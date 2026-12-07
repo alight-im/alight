@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-048` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-048 — Edits to live x64 tables follow x64LiveEdit: a not-present entry is stored directly…", path: "tarwin/decisions/ax/ax-048-edits-to-live-x64-tables-follow-x64liveedit-a-b7efce45")
 enum DecisionAX048EditsToLiveX64TablesFollowB7EFCE45 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX048EditsToLiveX64TablesFollowB7EFCE45 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2370, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

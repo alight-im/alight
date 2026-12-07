@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-091` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-091 — TarwinDevice never allocates: the whole module compiles with allocation disabled.", path: "tarwin/decisions/dv/dv-091-tarwindevice-never-allocates-the-whole-module-compiles-6594f7e3")
 enum DecisionDV091TarwindeviceNeverAllocatesTheWholeModule6594F7E3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV091TarwindeviceNeverAllocatesTheWholeModule6594F7E3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2401, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

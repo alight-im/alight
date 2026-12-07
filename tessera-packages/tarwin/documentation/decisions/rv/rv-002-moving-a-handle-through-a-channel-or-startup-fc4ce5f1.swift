@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `RV-002` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "RV-002 — Moving a handle through a channel or startup move withdraws the local name for future…", path: "tarwin/decisions/rv/rv-002-moving-a-handle-through-a-channel-or-startup-fc4ce5f1")
 enum DecisionRV002MovingAHandleThroughAChannelFC4CE5F1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionRV002MovingAHandleThroughAChannelFC4CE5F1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3050, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

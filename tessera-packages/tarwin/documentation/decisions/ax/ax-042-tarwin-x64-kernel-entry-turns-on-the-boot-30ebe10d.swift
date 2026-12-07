@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-042` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-042 — tarwin_x64_kernel_entry turns on the boot CPU's security controls before it calls the…", path: "tarwin/decisions/ax/ax-042-tarwin-x64-kernel-entry-turns-on-the-boot-30ebe10d")
 enum DecisionAX042TarwinX64KernelEntryTurnsOn30EBE10D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX042TarwinX64KernelEntryTurnsOn30EBE10D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1733, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

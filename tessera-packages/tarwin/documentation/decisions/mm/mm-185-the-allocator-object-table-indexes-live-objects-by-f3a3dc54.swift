@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-185` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-185 — The allocator object table indexes live objects by pointer through hash chains threaded…", path: "tarwin/decisions/mm/mm-185-the-allocator-object-table-indexes-live-objects-by-f3a3dc54")
 enum DecisionMM185TheAllocatorObjectTableIndexesLiveF3A3DC54 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM185TheAllocatorObjectTableIndexesLiveF3A3DC54 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1694, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

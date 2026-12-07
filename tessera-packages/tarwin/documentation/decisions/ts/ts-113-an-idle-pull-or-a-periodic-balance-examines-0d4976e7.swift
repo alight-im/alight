@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-113` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-113 — An idle pull or a periodic balance examines a bounded number of ready threads of each…", path: "tarwin/decisions/ts/ts-113-an-idle-pull-or-a-periodic-balance-examines-0d4976e7")
 enum DecisionTS113AnIdlePullOrAPeriodic0D4976E7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS113AnIdlePullOrAPeriodic0D4976E7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1623, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

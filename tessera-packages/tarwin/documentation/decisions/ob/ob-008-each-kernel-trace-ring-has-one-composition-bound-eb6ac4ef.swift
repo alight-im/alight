@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-008` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-008 — Each kernel trace ring has one composition-bound KernelTraceProducer for exactly one physical CPU.", path: "tarwin/decisions/ob/ob-008-each-kernel-trace-ring-has-one-composition-bound-eb6ac4ef")
 enum DecisionOB008EachKernelTraceRingHasOneEB6AC4EF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB008EachKernelTraceRingHasOneEB6AC4EF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 398, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

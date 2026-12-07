@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-152` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-152 — KernelScheduler exports section 12.11 measurements through the platform boundary rather…", path: "tarwin/decisions/ts/ts-152-kernelscheduler-exports-section-12-11-measurements-through-afaf89cf")
 enum DecisionTS152KernelschedulerExportsSection1211MeasurementsAFAF89CF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS152KernelschedulerExportsSection1211MeasurementsAFAF89CF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2489, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

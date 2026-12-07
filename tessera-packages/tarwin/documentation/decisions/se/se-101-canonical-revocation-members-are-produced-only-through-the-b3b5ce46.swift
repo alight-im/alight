@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-101` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-101 — Canonical revocation members are produced only through the write-nothing serialization…", path: "tarwin/decisions/se/se-101-canonical-revocation-members-are-produced-only-through-the-b3b5ce46")
 enum DecisionSE101CanonicalRevocationMembersAreProducedOnlyB3B5CE46 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE101CanonicalRevocationMembersAreProducedOnlyB3B5CE46 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 39, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

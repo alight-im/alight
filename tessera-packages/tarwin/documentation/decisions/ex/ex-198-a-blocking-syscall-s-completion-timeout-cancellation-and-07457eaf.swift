@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-198` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-198 — A blocking syscall's completion, timeout, cancellation and termination race is resolved…", path: "tarwin/decisions/ex/ex-198-a-blocking-syscall-s-completion-timeout-cancellation-and-07457eaf")
 enum DecisionEX198ABlockingSyscallSCompletionTimeout07457EAF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX198ABlockingSyscallSCompletionTimeout07457EAF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2957, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

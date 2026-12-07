@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-047 — The panic record's two tails are read from the live rings of the stopped machine, newest record last.", path: "tarwin/decisions/ob/ob-047-the-panic-record-s-two-tails-are-read-6c099a47")
 enum DecisionOB047ThePanicRecordSTwoTails6C099A47 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB047ThePanicRecordSTwoTails6C099A47 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 437, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

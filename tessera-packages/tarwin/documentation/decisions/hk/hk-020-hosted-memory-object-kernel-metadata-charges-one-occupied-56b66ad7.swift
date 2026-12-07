@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HK-020` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HK-020 — Hosted memory-object kernel metadata charges one occupied MemoryObjectRecord, that…", path: "tarwin/decisions/hk/hk-020-hosted-memory-object-kernel-metadata-charges-one-occupied-56b66ad7")
 enum DecisionHK020HostedMemoryObjectKernelMetadataCharges56B66AD7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHK020HostedMemoryObjectKernelMetadataCharges56B66AD7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1003, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

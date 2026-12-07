@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-040` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-040 — Kernel TRFS namespace lookup, confined path resolution and symbolic-link target reading…", path: "tarwin/decisions/st/st-040-kernel-trfs-namespace-lookup-confined-path-resolution-and-817bbb35")
 enum DecisionST040KernelTrfsNamespaceLookupConfinedPath817BBB35 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST040KernelTrfsNamespaceLookupConfinedPath817BBB35 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1547, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

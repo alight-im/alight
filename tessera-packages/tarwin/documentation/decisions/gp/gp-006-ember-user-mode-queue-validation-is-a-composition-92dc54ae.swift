@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-006` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-006 — Ember user-mode queue validation is a composition proof, not a parser of writable ring bytes.", path: "tarwin/decisions/gp/gp-006-ember-user-mode-queue-validation-is-a-composition-92dc54ae")
 enum DecisionGP006EmberUserModeQueueValidationIs92DC54AE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP006EmberUserModeQueueValidationIs92DC54AE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1279, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

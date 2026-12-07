@@ -5,13 +5,13 @@ import DocKit
 ///
 /// Individual decision rows live in additive pages below this folder, sharded by
 /// decision identifier prefix. The markdown original remains canonical until the
-/// DocKit pipeline renders this tree end-to-end; do not delete it yet.
+/// coordinated markdown-retirement migration; do not delete it yet.
 @DocPage(title: "Tarwin implementation decision ledger", path: "tarwin/decisions/ledger")
 enum TarwinImplementationDecisionLedger {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText("Tarwin implementation decisions — 26.11.1").docHeading(1).tocID("source-title")
 
-        DocText(#"""
+        DocMarkdown(#"""
         TW-001 through TW-023 in [Appendix B](../../tessera/roadmap/Tarwin.md) remain normative. These choices resolve implementation details; none is a conformance waiver.
         """#)
 

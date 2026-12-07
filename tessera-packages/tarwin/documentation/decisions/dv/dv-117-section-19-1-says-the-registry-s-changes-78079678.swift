@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-117` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-117 — Section 19.1 says the registry's changes include hot-plug, removal and surprise removal…", path: "tarwin/decisions/dv/dv-117-section-19-1-says-the-registry-s-changes-78079678")
 enum DecisionDV117Section191SaysTheRegistry78079678 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV117Section191SaysTheRegistry78079678 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2687, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

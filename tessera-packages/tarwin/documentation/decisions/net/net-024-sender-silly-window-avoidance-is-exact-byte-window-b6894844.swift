@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-024` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-024 — Sender silly-window avoidance is exact byte-window state independent of, and complementary to, Nagle.", path: "tarwin/decisions/net/net-024-sender-silly-window-avoidance-is-exact-byte-window-b6894844")
 enum DecisionNET024SenderSillyWindowAvoidanceIsExactB6894844 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET024SenderSillyWindowAvoidanceIsExactB6894844 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1666, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-054` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-054 — When an unconfirmed joined subflow acknowledges data without a DSS Data ACK, or the…", path: "tarwin/decisions/ex/ex-054-when-an-unconfirmed-joined-subflow-acknowledges-data-931d000d")
 enum DecisionEX054WhenAnUnconfirmedJoinedSubflowAcknowledges931D000D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX054WhenAnUnconfirmedJoinedSubflowAcknowledges931D000D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 746, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

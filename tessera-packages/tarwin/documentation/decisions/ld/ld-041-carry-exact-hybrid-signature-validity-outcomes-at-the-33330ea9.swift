@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-041` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-041 — Carry exact hybrid-signature validity outcomes at the TSG1 cryptographic boundary: a…", path: "tarwin/decisions/ld/ld-041-carry-exact-hybrid-signature-validity-outcomes-at-the-33330ea9")
 enum DecisionLD041CarryExactHybridSignatureValidityOutcomes33330EA9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD041CarryExactHybridSignatureValidityOutcomes33330EA9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1021, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

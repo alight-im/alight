@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-008` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-008 — rv64 transparent large pages are inserted only as naturally aligned 2 MiB level-one or…", path: "tarwin/decisions/ar/ar-008-rv64-transparent-large-pages-are-inserted-only-as-15d13ee2")
 enum DecisionAR008Rv64TransparentLargePagesAreInserted15D13EE2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR008Rv64TransparentLargePagesAreInserted15D13EE2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1326, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-041` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-041 — Virtio-input configuration reads are serialized select/subsel writes followed by one…", path: "tarwin/decisions/dv/dv-041-virtio-input-configuration-reads-are-serialized-select-41750623")
 enum DecisionDV041VirtioInputConfigurationReadsAreSerialized41750623 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV041VirtioInputConfigurationReadsAreSerialized41750623 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1149, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

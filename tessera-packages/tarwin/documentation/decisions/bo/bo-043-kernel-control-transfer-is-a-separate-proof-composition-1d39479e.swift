@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-043` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-043 — Kernel control transfer is a separate proof composition after post-exit handoff publication.", path: "tarwin/decisions/bo/bo-043-kernel-control-transfer-is-a-separate-proof-composition-1d39479e")
 enum DecisionBO043KernelControlTransferIsASeparate1D39479E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO043KernelControlTransferIsASeparate1D39479E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 294, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

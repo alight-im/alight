@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-019` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-019 — KernelBootTables takes table pages from its fixed pool first and then from frames the…", path: "tarwin/decisions/im/im-019-kernelboottables-takes-table-pages-from-its-fixed-pool-7b840438")
 enum DecisionIM019KernelboottablesTakesTablePagesFromIts7B840438 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM019KernelboottablesTakesTablePagesFromIts7B840438 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2262, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

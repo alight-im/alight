@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-078` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-078 — Live-migration source and destination sessions compose the transfer and authenticated…", path: "tarwin/decisions/vm/vm-078-live-migration-source-and-destination-sessions-compose-the-4206d287")
 enum DecisionVM078LiveMigrationSourceAndDestinationSessions4206D287 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM078LiveMigrationSourceAndDestinationSessions4206D287 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 86, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

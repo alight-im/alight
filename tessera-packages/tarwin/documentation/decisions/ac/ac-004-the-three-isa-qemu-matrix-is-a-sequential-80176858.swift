@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AC-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AC-004 — The three-ISA QEMU matrix is a sequential development harness whose rows are explicitly…", path: "tarwin/decisions/ac/ac-004-the-three-isa-qemu-matrix-is-a-sequential-80176858")
 enum DecisionAC004TheThreeIsaQemuMatrixIs80176858 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAC004TheThreeIsaQemuMatrixIs80176858 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 483, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

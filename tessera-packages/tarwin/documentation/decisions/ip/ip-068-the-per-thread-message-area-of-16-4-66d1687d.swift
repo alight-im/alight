@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-068` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-068 — The per-thread message area of §16.4 rule 3 is kernel memory: KernelServiceAreas holds…", path: "tarwin/decisions/ip/ip-068-the-per-thread-message-area-of-16-4-66d1687d")
 enum DecisionIP068ThePerThreadMessageAreaOf66D1687D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP068ThePerThreadMessageAreaOf66D1687D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1798, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

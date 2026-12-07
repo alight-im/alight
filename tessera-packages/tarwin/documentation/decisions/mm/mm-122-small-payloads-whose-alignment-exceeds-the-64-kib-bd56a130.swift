@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-122` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-122 — Small payloads whose alignment exceeds the 64 KiB small-zone limit are served by the…", path: "tarwin/decisions/mm/mm-122-small-payloads-whose-alignment-exceeds-the-64-kib-bd56a130")
 enum DecisionMM122SmallPayloadsWhoseAlignmentExceedsTheBD56A130 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM122SmallPayloadsWhoseAlignmentExceedsTheBD56A130 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 855, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-005` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-005 — Swap stream encryption is XChaCha20 with a per-boot key, monotonic per-segment nonces and no nonce reuse.", path: "tarwin/decisions/mm/mm-005-swap-stream-encryption-is-xchacha20-with-a-per-04e3e255")
 enum DecisionMM005SwapStreamEncryptionIsXchacha20With04E3E255 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM005SwapStreamEncryptionIsXchacha20With04E3E255 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 594, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

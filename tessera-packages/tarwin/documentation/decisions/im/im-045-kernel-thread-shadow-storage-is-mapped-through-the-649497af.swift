@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-045 — Kernel-thread shadow storage is mapped through the architecture's supervisor…", path: "tarwin/decisions/im/im-045-kernel-thread-shadow-storage-is-mapped-through-the-649497af")
 enum DecisionIM045KernelThreadShadowStorageIsMapped649497AF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM045KernelThreadShadowStorageIsMapped649497AF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2288, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-024` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-024 — CPU energy models are exact per-frequency operating-point tables validated in caller-pinned fixed storage.", path: "tarwin/decisions/pw/pw-024-cpu-energy-models-are-exact-per-frequency-operating-857bd3e4")
 enum DecisionPW024CpuEnergyModelsAreExactPer857BD3E4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW024CpuEnergyModelsAreExactPer857BD3E4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1808, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

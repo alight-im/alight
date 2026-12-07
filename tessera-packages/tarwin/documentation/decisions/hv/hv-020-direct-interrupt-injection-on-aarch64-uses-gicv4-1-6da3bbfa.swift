@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HV-020` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HV-020 — Direct interrupt injection on aarch64 uses GICv4.1 only: GITS_TYPER.VLPIS and VMAPP…", path: "tarwin/decisions/hv/hv-020-direct-interrupt-injection-on-aarch64-uses-gicv4-1-6da3bbfa")
 enum DecisionHV020DirectInterruptInjectionOnAarch64Uses6DA3BBFA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHV020DirectInterruptInjectionOnAarch64Uses6DA3BBFA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1570, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-062` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-062 — Sections 12.7 item 1 and 26.4 rule 1 have the kernel set and cap cluster frequencies…", path: "tarwin/decisions/ah/ah-062-sections-12-7-item-1-and-26-4-dafa2551")
 enum DecisionAH062Sections127Item1AndDAFA2551 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionAH062Sections127Item1AndDAFA2551 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2070, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

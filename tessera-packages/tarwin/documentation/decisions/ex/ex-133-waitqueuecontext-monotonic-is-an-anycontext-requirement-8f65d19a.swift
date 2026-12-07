@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-133` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-133 — WaitQueueContext.monotonic is an @AnyContext requirement, and the wait providers hand…", path: "tarwin/decisions/ex/ex-133-waitqueuecontext-monotonic-is-an-anycontext-requirement-8f65d19a")
 enum DecisionEX133WaitqueuecontextMonotonicIsAnAnycontextRequirement8F65D19A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX133WaitqueuecontextMonotonicIsAnAnycontextRequirement8F65D19A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 923, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-039` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-039 — Enforce zero padding in every ELF note consumed by the Tessera wire profile: both…", path: "tarwin/decisions/ld/ld-039-enforce-zero-padding-in-every-elf-note-consumed-c4dc7d91")
 enum DecisionLD039EnforceZeroPaddingInEveryElfC4DC7D91 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD039EnforceZeroPaddingInEveryElfC4DC7D91 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1019, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

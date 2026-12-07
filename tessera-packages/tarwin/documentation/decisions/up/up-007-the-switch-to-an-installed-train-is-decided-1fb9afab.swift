@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-007` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-007 — The switch to an installed train is decided once: full reboot when firmware or tarboot…", path: "tarwin/decisions/up/up-007-the-switch-to-an-installed-train-is-decided-1fb9afab")
 enum DecisionUP007TheSwitchToAnInstalledTrain1FB9AFAB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP007TheSwitchToAnInstalledTrain1FB9AFAB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2093, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

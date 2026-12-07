@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-019` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-019 — The UsbDevice ring is an A.4 ring pair with 64-byte records plus a transfer region both sides map.", path: "tarwin/decisions/pd/pd-019-the-usbdevice-ring-is-an-a-4-ring-02daaaea")
 enum DecisionPD019TheUsbdeviceRingIsAnA02DAAAEA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD019TheUsbdeviceRingIsAnA02DAAAEA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2335, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

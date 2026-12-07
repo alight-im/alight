@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-029` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-029 — A GDB m memory-read reply copies the complete requested range into one fixed 1,024-byte…", path: "tarwin/decisions/ob/ob-029-a-gdb-m-memory-read-reply-copies-the-7b50f7ec")
 enum DecisionOB029AGdbMMemoryReadReply7B50F7EC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB029AGdbMMemoryReadReply7B50F7EC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 419, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

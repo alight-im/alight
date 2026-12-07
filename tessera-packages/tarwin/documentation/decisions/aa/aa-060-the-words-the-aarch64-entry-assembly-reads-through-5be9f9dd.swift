@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-060` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-060 — The words the aarch64 entry assembly reads through the per-CPU base are one kcore…", path: "tarwin/decisions/aa/aa-060-the-words-the-aarch64-entry-assembly-reads-through-5be9f9dd")
 enum DecisionAA060TheWordsTheAarch64EntryAssembly5BE9F9DD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA060TheWordsTheAarch64EntryAssembly5BE9F9DD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2626, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

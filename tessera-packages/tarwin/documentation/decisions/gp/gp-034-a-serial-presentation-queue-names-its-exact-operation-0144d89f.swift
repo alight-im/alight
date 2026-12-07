@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-034 — A serial presentation queue names its exact operation authority at construction.", path: "tarwin/decisions/gp/gp-034-a-serial-presentation-queue-names-its-exact-operation-0144d89f")
 enum DecisionGP034ASerialPresentationQueueNamesIts0144D89F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP034ASerialPresentationQueueNamesIts0144D89F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1307, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

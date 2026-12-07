@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-011` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-011 — tvmm virtio-balloon offers MUST_TELL_HOST, DEFLATE_ON_OOM and PAGE_REPORTING, but not…", path: "tarwin/decisions/vm/vm-011-tvmm-virtio-balloon-offers-must-tell-host-deflate-a3f7be68")
 enum DecisionVM011TvmmVirtioBalloonOffersMustTellA3F7BE68 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM011TvmmVirtioBalloonOffersMustTellA3F7BE68 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1209, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

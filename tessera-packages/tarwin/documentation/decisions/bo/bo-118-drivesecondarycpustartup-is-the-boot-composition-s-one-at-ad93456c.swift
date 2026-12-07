@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-118` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-118 — driveSecondaryCPUStartup is the boot composition's one-at-a-time secondary-processor startup drive.", path: "tarwin/decisions/bo/bo-118-drivesecondarycpustartup-is-the-boot-composition-s-one-at-ad93456c")
 enum DecisionBO118DrivesecondarycpustartupIsTheBootCompositionSAD93456C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO118DrivesecondarycpustartupIsTheBootCompositionSAD93456C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 199, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

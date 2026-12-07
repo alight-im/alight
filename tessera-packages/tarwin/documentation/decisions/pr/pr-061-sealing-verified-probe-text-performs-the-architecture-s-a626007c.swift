@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PR-061` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PR-061 — Sealing verified probe text performs the architecture's instruction-fetch…", path: "tarwin/decisions/pr/pr-061-sealing-verified-probe-text-performs-the-architecture-s-a626007c")
 enum DecisionPR061SealingVerifiedProbeTextPerformsTheA626007C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPR061SealingVerifiedProbeTextPerformsTheA626007C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3075, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

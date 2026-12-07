@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `GP-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "GP-047 — Fence.wait and Fence.signal reach the kernel through FenceCalls…", path: "tarwin/decisions/gp/gp-047-fence-wait-and-fence-signal-reach-the-kernel-08dd5e64")
 enum DecisionGP047FenceWaitAndFenceSignalReach08DD5E64 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionGP047FenceWaitAndFenceSignalReach08DD5E64 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2431, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

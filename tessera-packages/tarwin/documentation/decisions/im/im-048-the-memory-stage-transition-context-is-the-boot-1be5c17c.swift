@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-048` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-048 — The memory-stage transition context is the boot processor's first-thread context and is…", path: "tarwin/decisions/im/im-048-the-memory-stage-transition-context-is-the-boot-1be5c17c")
 enum DecisionIM048TheMemoryStageTransitionContextIs1BE5C17C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM048TheMemoryStageTransitionContextIs1BE5C17C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2291, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

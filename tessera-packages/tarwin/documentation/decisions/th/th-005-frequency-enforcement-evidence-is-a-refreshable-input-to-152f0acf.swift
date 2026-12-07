@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TH-005` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TH-005 — Frequency-enforcement evidence is a refreshable input to the enforcement decision, not…", path: "tarwin/decisions/th/th-005-frequency-enforcement-evidence-is-a-refreshable-input-to-152f0acf")
 enum DecisionTH005FrequencyEnforcementEvidenceIsARefreshable152F0ACF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTH005FrequencyEnforcementEvidenceIsARefreshable152F0ACF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3048, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

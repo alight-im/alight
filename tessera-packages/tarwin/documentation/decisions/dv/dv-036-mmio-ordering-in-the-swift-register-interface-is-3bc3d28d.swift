@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-036` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-036 — MMIO ordering in the Swift register interface is relaxed, acquire, release or ordered.", path: "tarwin/decisions/dv/dv-036-mmio-ordering-in-the-swift-register-interface-is-3bc3d28d")
 enum DecisionDV036MmioOrderingInTheSwiftRegister3BC3D28D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV036MmioOrderingInTheSwiftRegister3BC3D28D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1144, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AC-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AC-034 — Every package's on-target probe (tests/<Probe>/run.sh, a freestanding image of the…", path: "tarwin/decisions/ac/ac-034-every-package-s-on-target-probe-tests-probe-d4cb79f4")
 enum DecisionAC034EveryPackageSOnTargetProbeD4CB79F4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAC034EveryPackageSOnTargetProbeD4CB79F4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2238, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

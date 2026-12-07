@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-072` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-072 — The rv64 kernel-debug SMP execution probe is tarwin-arch-rv64/tests/KernelDebugSMPProbe.", path: "tarwin/decisions/ar/ar-072-the-rv64-kernel-debug-smp-execution-probe-is-d998d531")
 enum DecisionAR072TheRv64KernelDebugSmpExecutionD998D531 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR072TheRv64KernelDebugSmpExecutionD998D531 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2869, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-047 — The syscall-dispatch target drives dispatchCall directly rather than through one…", path: "tarwin/decisions/fz/fz-047-the-syscall-dispatch-target-drives-dispatchcall-directly-55d8b287")
 enum DecisionFZ047TheSyscallDispatchTargetDrivesDispatchcall55D8B287 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionFZ047TheSyscallDispatchTargetDrivesDispatchcall55D8B287 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3069, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

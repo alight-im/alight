@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-048` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-048 — The rv64 context-switch probe (tarwin-arch-rv64/tests/ContextSwitchProbe) runs the real…", path: "tarwin/decisions/ar/ar-048-the-rv64-context-switch-probe-tarwin-arch-rv64-f30b826e")
 enum DecisionAR048TheRv64ContextSwitchProbeTarwinF30B826E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR048TheRv64ContextSwitchProbeTarwinF30B826E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2162, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

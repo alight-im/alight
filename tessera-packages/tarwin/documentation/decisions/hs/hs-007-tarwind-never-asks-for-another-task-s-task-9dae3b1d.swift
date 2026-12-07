@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `HS-007` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "HS-007 — tarwind never asks for another task's task port.", path: "tarwin/decisions/hs/hs-007-tarwind-never-asks-for-another-task-s-task-9dae3b1d")
 enum DecisionHS007TarwindNeverAsksForAnotherTask9DAE3B1D {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionHS007TarwindNeverAsksForAnotherTask9DAE3B1D {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 555, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

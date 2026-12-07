@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-041` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-041 — The aarch64 TARWIN-K0002 stack-depth check is the hosted tool…", path: "tarwin/decisions/aa/aa-041-the-aarch64-tarwin-k0002-stack-depth-check-is-ba26e154")
 enum DecisionAA041TheAarch64TarwinK0002StackDepthBA26E154 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA041TheAarch64TarwinK0002StackDepthBA26E154 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1508, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

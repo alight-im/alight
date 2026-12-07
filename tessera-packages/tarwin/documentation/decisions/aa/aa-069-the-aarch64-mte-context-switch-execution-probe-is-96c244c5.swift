@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-069` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-069 — The aarch64 MTE context-switch execution probe is tarwin-arch-aarch64/tests/MTEProbe.", path: "tarwin/decisions/aa/aa-069-the-aarch64-mte-context-switch-execution-probe-is-96c244c5")
 enum DecisionAA069TheAarch64MteContextSwitchExecution96C244C5 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA069TheAarch64MteContextSwitchExecution96C244C5 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2724, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

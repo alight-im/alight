@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-039` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-039 — InterruptSource pairs one port notification with one complete: delivery before binding…", path: "tarwin/decisions/dv/dv-039-interruptsource-pairs-one-port-notification-with-one-42353a70")
 enum DecisionDV039InterruptsourcePairsOnePortNotificationWith42353A70 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV039InterruptsourcePairsOnePortNotificationWith42353A70 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1147, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

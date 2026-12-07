@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-014 — User executable mapping admission is the conjunction of the protected page role/W^X…", path: "tarwin/decisions/se/se-014-user-executable-mapping-admission-is-the-conjunction-of-57c2a7b8")
 enum DecisionSE014UserExecutableMappingAdmissionIsThe57C2A7B8 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE014UserExecutableMappingAdmissionIsThe57C2A7B8 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 512, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

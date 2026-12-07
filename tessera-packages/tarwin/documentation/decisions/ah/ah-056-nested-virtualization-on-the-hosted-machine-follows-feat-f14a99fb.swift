@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AH-056` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AH-056 — Nested virtualization on the hosted machine follows FEAT_NV2: the hardware never runs…", path: "tarwin/decisions/ah/ah-056-nested-virtualization-on-the-hosted-machine-follows-feat-f14a99fb")
 enum DecisionAH056NestedVirtualizationOnTheHostedMachineF14A99FB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAH056NestedVirtualizationOnTheHostedMachineF14A99FB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2064, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

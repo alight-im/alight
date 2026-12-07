@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-060` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-060 — The x64 source of the hard-lockup check of section 30.2 rule 2 is a performance counter…", path: "tarwin/decisions/ax/ax-060-the-x64-source-of-the-hard-lockup-check-b7153299")
 enum DecisionAX060TheX64SourceOfTheHardB7153299 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX060TheX64SourceOfTheHardB7153299 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2685, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

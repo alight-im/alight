@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-013` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-013 — AML is evaluated under fixed bounds (terms per load or evaluation, call depth, nested…", path: "tarwin/decisions/pd/pd-013-aml-is-evaluated-under-fixed-bounds-terms-per-1eef6e2c")
 enum DecisionPD013AmlIsEvaluatedUnderFixedBounds1EEF6E2C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD013AmlIsEvaluatedUnderFixedBounds1EEF6E2C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2329, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-004 — Keep public Presence at 16; give Fence the private type 32.", path: "tarwin/decisions/ex/ex-004-keep-public-presence-at-16-give-fence-the-a74055ac")
 enum DecisionEX004KeepPublicPresenceAt16GiveA74055AC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX004KeepPublicPresenceAt16GiveA74055AC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 311, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

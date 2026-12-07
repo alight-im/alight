@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-014` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-014 — The boot harness holds a reader of the boot information block to Appendix A.1 on these…", path: "tarwin/decisions/fz/fz-014-the-boot-harness-holds-a-reader-of-the-53034d94")
 enum DecisionFZ014TheBootHarnessHoldsAReader53034D94 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionFZ014TheBootHarnessHoldsAReader53034D94 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2416, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

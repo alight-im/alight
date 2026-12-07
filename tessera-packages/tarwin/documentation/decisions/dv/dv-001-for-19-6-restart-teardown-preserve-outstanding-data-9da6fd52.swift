@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-001` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-001 — For §19.6 restart teardown, preserve outstanding data-path requests first, then quiesce…", path: "tarwin/decisions/dv/dv-001-for-19-6-restart-teardown-preserve-outstanding-data-9da6fd52")
 enum DecisionDV001For196RestartTeardownPreserve9DA6FD52 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV001For196RestartTeardownPreserve9DA6FD52 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1067, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

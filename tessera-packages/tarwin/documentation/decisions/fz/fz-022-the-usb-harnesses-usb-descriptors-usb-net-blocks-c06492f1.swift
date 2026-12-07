@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-022` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-022 — The USB harnesses (usb-descriptors, usb-net-blocks, usb-storage) judge with their own…", path: "tarwin/decisions/fz/fz-022-the-usb-harnesses-usb-descriptors-usb-net-blocks-c06492f1")
 enum DecisionFZ022TheUsbHarnessesUsbDescriptorsUsbC06492F1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionFZ022TheUsbHarnessesUsbDescriptorsUsbC06492F1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2424, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

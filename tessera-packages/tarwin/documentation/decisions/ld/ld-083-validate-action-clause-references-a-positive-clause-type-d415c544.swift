@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `LD-083` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "LD-083 — Validate action-clause references: a positive clause (type index + 1) must not exceed…", path: "tarwin/decisions/ld/ld-083-validate-action-clause-references-a-positive-clause-type-d415c544")
 enum DecisionLD083ValidateActionClauseReferencesAPositiveD415C544 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionLD083ValidateActionClauseReferencesAPositiveD415C544 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1086, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

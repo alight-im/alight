@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-041` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-041 — Every started processor schedules: the composition gives each enumerated processor its…", path: "tarwin/decisions/im/im-041-every-started-processor-schedules-the-composition-gives-91bffb34")
 enum DecisionIM041EveryStartedProcessorSchedulesTheComposition91BFFB34 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM041EveryStartedProcessorSchedulesTheComposition91BFFB34 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2284, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

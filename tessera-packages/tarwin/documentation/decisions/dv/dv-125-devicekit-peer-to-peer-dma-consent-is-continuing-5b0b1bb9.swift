@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-125` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-125 — DeviceKit peer-to-peer DMA consent is continuing authority, not a one-time capability…", path: "tarwin/decisions/dv/dv-125-devicekit-peer-to-peer-dma-consent-is-continuing-5b0b1bb9")
 enum DecisionDV125DevicekitPeerToPeerDmaConsent5B0B1BB9 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV125DevicekitPeerToPeerDmaConsent5B0B1BB9 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2726, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

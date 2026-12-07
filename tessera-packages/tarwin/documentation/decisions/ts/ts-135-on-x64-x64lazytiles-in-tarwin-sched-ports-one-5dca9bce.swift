@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-135` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-135 — On x64 (X64LazyTiles in tarwin-sched/ports, one per CPU) AMX is the one lazy unit.", path: "tarwin/decisions/ts/ts-135-on-x64-x64lazytiles-in-tarwin-sched-ports-one-5dca9bce")
 enum DecisionTS135OnX64X64lazytilesInTarwinSched5DCA9BCE {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS135OnX64X64lazytilesInTarwinSched5DCA9BCE {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2472, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-203` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-203 — An exception lane with no handler, a handler that cannot take the message, or an answer…", path: "tarwin/decisions/ex/ex-203-an-exception-lane-with-no-handler-a-handler-3a2e35fc")
 enum DecisionEX203AnExceptionLaneWithNoHandler3A2E35FC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX203AnExceptionLaneWithNoHandler3A2E35FC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3016, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

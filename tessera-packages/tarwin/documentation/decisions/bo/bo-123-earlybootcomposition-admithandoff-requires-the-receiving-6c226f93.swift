@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-123` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-123 — EarlyBootComposition.admitHandoff requires the receiving kernel's approved train window…", path: "tarwin/decisions/bo/bo-123-earlybootcomposition-admithandoff-requires-the-receiving-6c226f93")
 enum DecisionBO123EarlybootcompositionAdmithandoffRequiresTheReceiving6C226F93 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO123EarlybootcompositionAdmithandoffRequiresTheReceiving6C226F93 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 180, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

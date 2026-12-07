@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-023` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-023 — Channel queue depth is a property of the fixed storage supplied at construction…", path: "tarwin/decisions/ip/ip-023-channel-queue-depth-is-a-property-of-the-b724747c")
 enum DecisionIP023ChannelQueueDepthIsAPropertyB724747C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP023ChannelQueueDepthIsAPropertyB724747C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1400, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

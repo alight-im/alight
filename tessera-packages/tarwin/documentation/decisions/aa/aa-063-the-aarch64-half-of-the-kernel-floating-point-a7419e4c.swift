@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-063` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-063 — The aarch64 half of the kernel floating-point bracket (sections 8.1 rule 2 and 12.10…", path: "tarwin/decisions/aa/aa-063-the-aarch64-half-of-the-kernel-floating-point-a7419e4c")
 enum DecisionAA063TheAarch64HalfOfTheKernelA7419E4C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionAA063TheAarch64HalfOfTheKernelA7419E4C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2629, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

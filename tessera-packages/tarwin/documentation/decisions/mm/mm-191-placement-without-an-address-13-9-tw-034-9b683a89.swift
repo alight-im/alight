@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-191` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-191 — Placement without an address (§13.9, TW-034).", path: "tarwin/decisions/mm/mm-191-placement-without-an-address-13-9-tw-034-9b683a89")
 enum DecisionMM191PlacementWithoutAnAddress1399B683A89 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM191PlacementWithoutAnAddress1399B683A89 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1700, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

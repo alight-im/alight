@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-012` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-012 — x64 and VT-d page-table builders preflight the complete walk and count every missing…", path: "tarwin/decisions/ax/ax-012-x64-and-vt-d-page-table-builders-preflight-83d827c7")
 enum DecisionAX012X64AndVtDPageTable83D827C7 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX012X64AndVtDPageTable83D827C7 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1334, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

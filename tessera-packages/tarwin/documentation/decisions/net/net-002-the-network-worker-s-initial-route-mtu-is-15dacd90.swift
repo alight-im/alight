@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-002` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-002 — The network worker's initial route MTU is the composition-selected link MTU for its…", path: "tarwin/decisions/net/net-002-the-network-worker-s-initial-route-mtu-is-15dacd90")
 enum DecisionNET002TheNetworkWorkerSInitialRoute15DACD90 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET002TheNetworkWorkerSInitialRoute15DACD90 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 570, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

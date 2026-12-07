@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-047` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-047 — A wake source carries two independent bits: enabled, set by its owning driver, and…", path: "tarwin/decisions/pw/pw-047-a-wake-source-carries-two-independent-bits-enabled-8a11ed8a")
 enum DecisionPW047AWakeSourceCarriesTwoIndependent8A11ED8A {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW047AWakeSourceCarriesTwoIndependent8A11ED8A {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1831, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

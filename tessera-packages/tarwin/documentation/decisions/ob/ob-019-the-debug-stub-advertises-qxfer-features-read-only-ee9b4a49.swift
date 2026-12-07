@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `OB-019` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "OB-019 — The debug stub advertises qXfer:features:read only when the verified architecture…", path: "tarwin/decisions/ob/ob-019-the-debug-stub-advertises-qxfer-features-read-only-ee9b4a49")
 enum DecisionOB019TheDebugStubAdvertisesQxferFeaturesEE9B4A49 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionOB019TheDebugStubAdvertisesQxferFeaturesEE9B4A49 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 409, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

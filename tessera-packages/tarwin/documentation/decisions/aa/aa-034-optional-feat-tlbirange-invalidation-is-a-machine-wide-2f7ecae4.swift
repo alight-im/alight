@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-034 — Optional FEAT_TLBIRANGE invalidation is a machine-wide optimization over the mandatory…", path: "tarwin/decisions/aa/aa-034-optional-feat-tlbirange-invalidation-is-a-machine-wide-2f7ecae4")
 enum DecisionAA034OptionalFeatTlbirangeInvalidationIsA2F7ECAE4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA034OptionalFeatTlbirangeInvalidationIsA2F7ECAE4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1497, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

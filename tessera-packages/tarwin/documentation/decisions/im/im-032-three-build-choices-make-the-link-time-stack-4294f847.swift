@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-032` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-032 — Three build choices make the link-time stack-depth check (§8.3) decidable on the…", path: "tarwin/decisions/im/im-032-three-build-choices-make-the-link-time-stack-4294f847")
 enum DecisionIM032ThreeBuildChoicesMakeTheLink4294F847 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -29,7 +29,7 @@ enum DecisionIM032ThreeBuildChoicesMakeTheLink4294F847 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2275, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has more populated cells than the headed Decision and Reason columns; additional cells are preserved under descriptive headings rather than being compressed away.
         """#)

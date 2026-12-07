@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-092` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-092 — TSC-deadline and Sstc compare programming preserve every representable nonzero UInt64…", path: "tarwin/decisions/ts/ts-092-tsc-deadline-and-sstc-compare-programming-preserve-every-9cf71fad")
 enum DecisionTS092TscDeadlineAndSstcCompareProgramming9CF71FAD {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS092TscDeadlineAndSstcCompareProgramming9CF71FAD {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1602, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

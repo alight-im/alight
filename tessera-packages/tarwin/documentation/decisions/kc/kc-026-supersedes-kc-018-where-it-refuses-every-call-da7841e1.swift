@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `KC-026` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "KC-026 — Supersedes KC-018 where it refuses every call cycle through other functions. kcore…", path: "tarwin/decisions/kc/kc-026-supersedes-kc-018-where-it-refuses-every-call-da7841e1")
 enum DecisionKC026SupersedesKc018WhereItRefusesDA7841E1 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionKC026SupersedesKc018WhereItRefusesDA7841E1 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1682, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

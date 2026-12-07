@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-129` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-129 — AML Timer in the driver-side platform interpreter is the machine host's monotonic 100…", path: "tarwin/decisions/pd/pd-129-aml-timer-in-the-driver-side-platform-interpreter-07594886")
 enum DecisionPD129AmlTimerInTheDriverSide07594886 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD129AmlTimerInTheDriverSide07594886 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2834, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

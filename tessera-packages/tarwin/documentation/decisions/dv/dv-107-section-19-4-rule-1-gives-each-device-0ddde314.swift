@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-107` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-107 — Section 19.4 rule 1 gives each device group its own IOMMU domain and names no kernel structure for it.", path: "tarwin/decisions/dv/dv-107-section-19-4-rule-1-gives-each-device-0ddde314")
 enum DecisionDV107Section194Rule1Gives0DDDE314 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -17,7 +17,7 @@ enum DecisionDV107Section194Rule1Gives0DDDE314 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2647, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
 
         The markdown row has one populated cell after its identifier, so the conversion does not invent a boundary between decision and reason.
         """#)

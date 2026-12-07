@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-149` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-149 — Device-tree IOMMU stream-identifier resolution is bounded inventory evidence interpreted once at enumeration.", path: "tarwin/decisions/dv/dv-149-device-tree-iommu-stream-identifier-resolution-is-bounded-010efaef")
 enum DecisionDV149DeviceTreeIommuStreamIdentifierResolution010EFAEF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV149DeviceTreeIommuStreamIdentifierResolution010EFAEF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 206, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

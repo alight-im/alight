@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IM-012` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IM-012 — The bootstrap has two stages.", path: "tarwin/decisions/im/im-012-the-bootstrap-has-two-stages-the-physical-stage-8e1445ab")
 enum DecisionIM012TheBootstrapHasTwoStagesThe8E1445AB {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIM012TheBootstrapHasTwoStagesThe8E1445AB {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2255, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

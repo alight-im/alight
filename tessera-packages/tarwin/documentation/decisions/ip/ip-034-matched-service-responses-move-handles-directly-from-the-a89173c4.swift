@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `IP-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "IP-034 — Matched service responses move handles directly from the replying process to the…", path: "tarwin/decisions/ip/ip-034-matched-service-responses-move-handles-directly-from-the-a89173c4")
 enum DecisionIP034MatchedServiceResponsesMoveHandlesDirectlyA89173C4 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionIP034MatchedServiceResponsesMoveHandlesDirectlyA89173C4 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1411, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

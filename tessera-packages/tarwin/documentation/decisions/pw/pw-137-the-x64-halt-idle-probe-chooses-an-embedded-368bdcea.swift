@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-137` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-137 — The x64 halt idle probe chooses an Embedded Swift toolchain instead of assuming the host compiler.", path: "tarwin/decisions/pw/pw-137-the-x64-halt-idle-probe-chooses-an-embedded-368bdcea")
 enum DecisionPW137TheX64HaltIdleProbeChooses368BDCEA {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW137TheX64HaltIdleProbeChooses368BDCEA {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 208, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

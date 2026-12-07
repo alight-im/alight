@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `VM-010` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "VM-010 — tvmm virtio-pmem uses the non-shared-memory-region form: feature bit zero is not…", path: "tarwin/decisions/vm/vm-010-tvmm-virtio-pmem-uses-the-non-shared-memory-ad67210b")
 enum DecisionVM010TvmmVirtioPmemUsesTheNonAD67210B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionVM010TvmmVirtioPmemUsesTheNonAD67210B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1208, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

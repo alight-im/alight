@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `ST-021` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "ST-021 — A.5 statFileSystem carries one fixed 64-byte little-endian FsVolumeStatistics payload…", path: "tarwin/decisions/st/st-021-a-5-statfilesystem-carries-one-fixed-64-byte-2be284b8")
 enum DecisionST021A5StatfilesystemCarriesOneFixed2BE284B8 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionST021A5StatfilesystemCarriesOneFixed2BE284B8 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1379, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

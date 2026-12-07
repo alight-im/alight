@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-190` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-190 — The memory-pressure thread (§13.10, §14.5) is MemoryPressureService in tarwin-mm…", path: "tarwin/decisions/mm/mm-190-the-memory-pressure-thread-13-10-14-5-a851216e")
 enum DecisionMM190TheMemoryPressureThread1310A851216E {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM190TheMemoryPressureThread1310A851216E {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1699, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

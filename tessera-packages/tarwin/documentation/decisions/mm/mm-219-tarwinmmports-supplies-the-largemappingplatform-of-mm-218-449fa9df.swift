@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-219` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-219 — TarwinMMPorts supplies the LargeMappingPlatform of MM-218 on each architecture…", path: "tarwin/decisions/mm/mm-219-tarwinmmports-supplies-the-largemappingplatform-of-mm-218-449fa9df")
 enum DecisionMM219TarwinmmportsSuppliesTheLargemappingplatformOfMm449FA9DF {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM219TarwinmmportsSuppliesTheLargemappingplatformOfMm449FA9DF {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2663, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `NET-028` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "NET-028 — Endpoint multicast membership drives the interface's IGMPv2/MLDv1 host state.", path: "tarwin/decisions/net/net-028-endpoint-multicast-membership-drives-the-interface-s-bfbe9ca0")
 enum DecisionNET028EndpointMulticastMembershipDrivesTheInterfaceBFBE9CA0 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionNET028EndpointMulticastMembershipDrivesTheInterfaceBFBE9CA0 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1931, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

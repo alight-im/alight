@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AA-057` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AA-057 — The linked kernel takes its memory routines from the architecture package on every…", path: "tarwin/decisions/aa/aa-057-the-linked-kernel-takes-its-memory-routines-from-8c7fd289")
 enum DecisionAA057TheLinkedKernelTakesItsMemory8C7FD289 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAA057TheLinkedKernelTakesItsMemory8C7FD289 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2382, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

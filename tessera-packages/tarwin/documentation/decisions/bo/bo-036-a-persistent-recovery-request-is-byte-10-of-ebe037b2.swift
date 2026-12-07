@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `BO-036` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "BO-036 — A persistent recovery request is byte 10 of the revision-1 protected slot object: zero…", path: "tarwin/decisions/bo/bo-036-a-persistent-recovery-request-is-byte-10-of-ebe037b2")
 enum DecisionBO036APersistentRecoveryRequestIsByteEBE037B2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionBO036APersistentRecoveryRequestIsByteEBE037B2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 287, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

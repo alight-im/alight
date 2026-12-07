@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AX-007` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AX-007 — x64 first user entry installs the thread-control-block address in IA32_FS_BASE and the…", path: "tarwin/decisions/ax/ax-007-x64-first-user-entry-installs-the-thread-control-d4b6df77")
 enum DecisionAX007X64FirstUserEntryInstallsTheD4B6DF77 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAX007X64FirstUserEntryInstallsTheD4B6DF77 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1321, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

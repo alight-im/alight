@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `UP-042` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "UP-042 — The required drivers a train is verified against (§29.1, §33.3; DeviceKit §19.2.3) are…", path: "tarwin/decisions/up/up-042-the-required-drivers-a-train-is-verified-against-4f932a8b")
 enum DecisionUP042TheRequiredDriversATrainIs4F932A8B {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionUP042TheRequiredDriversATrainIs4F932A8B {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2128, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `EX-072` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "EX-072 — Worker-generated TCP initial sequence numbers use the monotonic four-microsecond clock…", path: "tarwin/decisions/ex/ex-072-worker-generated-tcp-initial-sequence-numbers-use-the-3d23eb5c")
 enum DecisionEX072WorkerGeneratedTcpInitialSequenceNumbers3D23EB5C {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionEX072WorkerGeneratedTcpInitialSequenceNumbers3D23EB5C {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 764, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

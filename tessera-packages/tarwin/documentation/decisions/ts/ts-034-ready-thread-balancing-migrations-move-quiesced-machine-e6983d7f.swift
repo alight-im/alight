@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `TS-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "TS-034 — Ready-thread balancing migrations move quiesced machine-frame ownership before queue…", path: "tarwin/decisions/ts/ts-034-ready-thread-balancing-migrations-move-quiesced-machine-e6983d7f")
 enum DecisionTS034ReadyThreadBalancingMigrationsMoveQuiescedE6983D7F {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionTS034ReadyThreadBalancingMigrationsMoveQuiescedE6983D7F {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 675, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

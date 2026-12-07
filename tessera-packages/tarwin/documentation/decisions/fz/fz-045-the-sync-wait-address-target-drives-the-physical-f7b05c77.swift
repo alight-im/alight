@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `FZ-045` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "FZ-045 — The sync-wait-address target drives the physical-address wait queues through a…", path: "tarwin/decisions/fz/fz-045-the-sync-wait-address-target-drives-the-physical-f7b05c77")
 enum DecisionFZ045TheSyncWaitAddressTargetDrivesF7B05C77 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionFZ045TheSyncWaitAddressTargetDrivesF7B05C77 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2893, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

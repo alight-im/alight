@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-202` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-202 — The translation tables of a running user address space are UserPageTable in TarwinMM…", path: "tarwin/decisions/mm/mm-202-the-translation-tables-of-a-running-user-address-90966268")
 enum DecisionMM202TheTranslationTablesOfARunning90966268 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM202TheTranslationTablesOfARunning90966268 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1711, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

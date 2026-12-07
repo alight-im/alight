@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `DV-095` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "DV-095 — DmaCallPlatform.mapPinned is told whether the caller's Memory handle carries Read…", path: "tarwin/decisions/dv/dv-095-dmacallplatform-mappinned-is-told-whether-the-caller-s-e24708d8")
 enum DecisionDV095DmacallplatformMappinnedIsToldWhetherTheE24708D8 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionDV095DmacallplatformMappinnedIsToldWhetherTheE24708D8 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2405, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

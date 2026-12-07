@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SY-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SY-034 — Edge-queue wake completion is two edges: removal from the FIFO by the publisher, then owner-side consumeWake.", path: "tarwin/decisions/sy/sy-034-edge-queue-wake-completion-is-two-edges-removal-b1d4b505")
 enum DecisionSY034EdgeQueueWakeCompletionIsTwoB1D4B505 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSY034EdgeQueueWakeCompletionIsTwoB1D4B505 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 3029, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

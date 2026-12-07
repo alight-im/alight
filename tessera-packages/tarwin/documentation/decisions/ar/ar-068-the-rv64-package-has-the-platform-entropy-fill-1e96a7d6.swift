@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `AR-068` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "AR-068 — The rv64 package has the platform entropy fill of section 5.2 in the same shape as…", path: "tarwin/decisions/ar/ar-068-the-rv64-package-has-the-platform-entropy-fill-1e96a7d6")
 enum DecisionAR068TheRv64PackageHasThePlatform1E96A7D6 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionAR068TheRv64PackageHasThePlatform1E96A7D6 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1312, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

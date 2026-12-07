@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PW-044` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PW-044 — A dedicated polling CPU (§10.5 rule 2) is an allowance: one process per CPU and one CPU…", path: "tarwin/decisions/pw/pw-044-a-dedicated-polling-cpu-10-5-rule-2-a8292671")
 enum DecisionPW044ADedicatedPollingCpu105A8292671 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPW044ADedicatedPollingCpu105A8292671 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1828, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

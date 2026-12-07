@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `MM-133` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "MM-133 — Job kernel-memory charge lookup is an open-addressed index over the fixed charge-slot…", path: "tarwin/decisions/mm/mm-133-job-kernel-memory-charge-lookup-is-an-open-0dab5199")
 enum DecisionMM133JobKernelMemoryChargeLookupIs0DAB5199 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionMM133JobKernelMemoryChargeLookupIs0DAB5199 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 1064, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

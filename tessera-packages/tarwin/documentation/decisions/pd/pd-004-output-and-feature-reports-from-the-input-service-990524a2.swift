@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PD-004` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PD-004 — Output and feature reports from the input service are sent only when their ID is…", path: "tarwin/decisions/pd/pd-004-output-and-feature-reports-from-the-input-service-990524a2")
 enum DecisionPD004OutputAndFeatureReportsFromThe990524A2 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPD004OutputAndFeatureReportsFromThe990524A2 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2154, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

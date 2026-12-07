@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `PN-034` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "PN-034 — A kernel frame whose stack guard changed (§25.2) panics as TARWIN-P0003 with its own…", path: "tarwin/decisions/pn/pn-034-a-kernel-frame-whose-stack-guard-changed-25-a37947c3")
 enum DecisionPN034AKernelFrameWhoseStackGuardA37947C3 {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionPN034AKernelFrameWhoseStackGuardA37947C3 {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 2798, in the ledger section LibTessera on Tarwin (§31, `libtessera/`).
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }

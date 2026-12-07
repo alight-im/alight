@@ -2,7 +2,7 @@ import DocKit
 
 /// DocKit conversion of `SE-076` from the Tarwin implementation decision ledger.
 ///
-/// The markdown source remains canonical until the DocKit pipeline renders this tree end-to-end.
+/// The markdown source remains canonical until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders this tree end-to-end.
 @DocPage(title: "SE-076 — SE-074's separate HMAC-DRBG entropy pool and hosted platform seeding are withdrawn.", path: "tarwin/decisions/se/se-076-se-074-s-separate-hmac-drbg-entropy-pool-43066dcc")
 enum DecisionSE076Se074SSeparateHmacDrbg43066DCC {
     static let content: [DocNode] = DocContentBuilder.build {
@@ -23,7 +23,7 @@ enum DecisionSE076Se074SSeparateHmacDrbg43066DCC {
         DocText(#"""
         Converted from `tessera-packages/tarwin/docs/decisions.md`, line 230, in the ledger section `Tarwin implementation decisions — 26.11.1`.
 
-        The original markdown row is the canonical source until the DocKit pipeline renders the converted tree end-to-end.
+        The original markdown row remains the canonical source of this decision until the coordinated markdown-retirement migration; the strict DocKit pipeline already renders the converted tree end-to-end.
         """#)
     }
 }
