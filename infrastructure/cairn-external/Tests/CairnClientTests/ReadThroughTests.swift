@@ -14,6 +14,17 @@ private actor MemoryBlobApi: WorkspaceApi {
   var singleRequests = 0
   var packRequests = 0
   var servesPacks = true
+  /// Sizes each pack request claims, by the sizes given to the prefetch.
+  var claimedSizes: [String: Int] = [:]
+  var packBytes: [Int] = []
+  var inFlightBytes = 0
+  var peakInFlightBytes = 0
+  var packDelay: Duration = .zero
+
+  func claim(_ sizes: [String: Int], delay: Duration) {
+    claimedSizes = sizes
+    packDelay = delay
+  }
 
   func withoutPacks() {
     servesPacks = false
@@ -37,6 +48,12 @@ private actor MemoryBlobApi: WorkspaceApi {
   func blobsPack(_ ids: [String]) async throws -> [Data]? {
     packRequests += 1
     guard servesPacks else { return nil }
+    let bytes = ids.reduce(0) { $0 + (claimedSizes[$1] ?? 0) }
+    packBytes.append(bytes)
+    inFlightBytes += bytes
+    peakInFlightBytes = max(peakInFlightBytes, inFlightBytes)
+    try await Task.sleep(for: packDelay)
+    inFlightBytes -= bytes
     return try ids.map { id in
       guard let bytes = contents[id] else { throw ClientError("no blob \(id)") }
       return bytes
@@ -150,5 +167,35 @@ struct ReadThroughTests {
     #expect(downloaded == 599)
     #expect(await api.packRequests == 3)
     #expect(await api.singleRequests == 1)
+  }
+
+  /// Packs are cut by bytes as well as by count, and the bytes in flight
+  /// across the cache stay bounded: a catch-up of large files never asks
+  /// the server for hundreds of megabytes at once.
+  @Test func prefetchCutsPacksByBytesAndBoundsTheBytesInFlight() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-prefetch-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: scratch)
+      } catch {
+        Issue.record("remove scratch: \(error)")
+      }
+    }
+    let api = MemoryBlobApi()
+    var ids: [String] = []
+    for index in 0 ..< 40 {
+      ids.append(await api.put(Data("large file \(index)".utf8)))
+    }
+    let large = 6 << 20
+    await api.claim(Dictionary(uniqueKeysWithValues: ids.map { ($0, large) }), delay: .milliseconds(20))
+    let cache = BlobCache(directory: scratch)
+    let downloaded = try await cache.prefetch(
+      api: api, ids: ids, sizes: Dictionary(uniqueKeysWithValues: ids.map { ($0, UInt64(large)) }))
+    #expect(downloaded == ids.count)
+    let packs = await api.packBytes
+    #expect(packs.allSatisfy { $0 <= BlobCache.packByteLimit })
+    #expect(packs.reduce(0, +) == ids.count * large)
+    #expect(await api.peakInFlightBytes <= BlobCache.maximumRunningPackBytes)
   }
 }

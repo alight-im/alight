@@ -183,9 +183,31 @@ struct DaemonVerdictTests {
       .write(to: home.appendingPathComponent("config.json"))
     let followed = ClientConfig.load(homeDirectory: home, environment: machine)
     #expect(followed.server == "https://cairn.example")
+    // Spelling the machine's home out in CAIRN_HOME does not make it separate.
+    var spelled = command
+    spelled["HOME"] = home.deletingLastPathComponent().path
+    spelled["CAIRN_HOME"] = home.deletingLastPathComponent().appendingPathComponent(".cairn").path
+    #expect(Control.daemonEnvironment(spelled)["CAIRN_SERVER"] == nil)
     // A separate home is that setup's own: its overrides stay.
     let separate = Control.daemonEnvironment(command.merging(["CAIRN_HOME": "/x"]) { a, _ in a })
     #expect(separate["CAIRN_SERVER"] == "http://127.0.0.1:8800")
+  }
+
+  @Test func theInstalledCairnTakesTheMachineBackFromADevelopmentDaemon() {
+    // Same protocol and token: only where it runs from differs.
+    let development = ping(["binary": .string("/scratch/build/cairnd")])
+    guard case .replace = Control.verdict(
+      ping: development, config: config, sibling: ("/apps/Cairn.app/Contents/MacOS/cairnd", 1_000),
+      machineHome: true)
+    else {
+      Issue.record("the installed cairn kept a development daemon on the machine's home")
+      return
+    }
+    // On a separate home it is left alone.
+    #expect(
+      Control.verdict(
+        ping: development, config: config, sibling: ("/apps/Cairn.app/Contents/MacOS/cairnd", 1_000),
+        machineHome: false) == .keep)
   }
 
   @Test func aDaemonSignedInWithAnotherTokenIsReplaced() {

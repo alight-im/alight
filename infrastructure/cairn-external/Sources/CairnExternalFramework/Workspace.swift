@@ -943,7 +943,7 @@ public actor Workspace {
       bytes += size
       ids.append(file.id)
     }
-    return try await cache.prefetch(api: api, ids: ids)
+    return try await cache.prefetch(api: api, ids: ids, sizes: knownSizes(files))
   }
 
   /// A blob opened for reading from the store, held against a trim until
@@ -3613,7 +3613,8 @@ public actor Workspace {
         placeholders.append(target)
       }
     }
-    try await cache.prefetch(api: api, ids: placeholders.map { $0.entry.id })
+    try await cache.prefetch(
+      api: api, ids: placeholders.map { $0.entry.id }, sizes: knownSizes(placeholders.map(\.entry)))
     try await forEachConcurrent(8, placeholders) { target in
       try await backing.hydrate(target.path)
     }
@@ -3699,7 +3700,7 @@ public actor Workspace {
   private func downloadAll(into dir: URL, files: [ViewEntry]) async throws {
     if files.isEmpty { return }
     downloading += files.count
-    try await cache.prefetch(api: api, ids: files.map(\.id))
+    try await cache.prefetch(api: api, ids: files.map(\.id), sizes: knownSizes(files))
     try await forEachConcurrent(8, files) { entry in
       do {
         try await self.writeBlobFromCache(
@@ -3764,7 +3765,7 @@ public actor Workspace {
       // two workspaces at the same base do not duplicate a byte on APFS, and
       // packed prefetch keeps even a fresh full mount off the one-request-
       // per-file path. The cache verifies every packed blob before it is kept.
-      try await cache.prefetch(api: api, ids: work.map { $0.1.id })
+      try await cache.prefetch(api: api, ids: work.map { $0.1.id }, sizes: knownSizes(work.map(\.1)))
       try await forEachConcurrent(8, work) { (dir, entry) in
         try Task.checkCancellation()
         let full = dir.appendingPathComponent(entry.name)
@@ -5142,4 +5143,14 @@ func combinedDiff(path: String, ours: String, theirs: String, result: String) ->
     index = end
   }
   return out
+}
+
+/// The sizes `entries` know, by blob id: what lets a prefetch cut its packs
+/// by bytes and not only by count.
+func knownSizes(_ entries: [ViewEntry]) -> [String: UInt64] {
+  var sizes: [String: UInt64] = [:]
+  for entry in entries {
+    if let size = entry.size { sizes[entry.id] = size }
+  }
+  return sizes
 }

@@ -62,12 +62,19 @@ public actor BlobCache {
   public nonisolated let index: CacheIndex
   /// Downloads already running, by blob id — one request per id at a time.
   private var inFlight: [String: Task<Data, Error>] = [:]
-  /// Pack requests running across every workspace this cache serves. The
-  /// cache is shared daemon-wide, so this bound is machine-wide there rather
-  /// than multiplied by however many folders hydrate at once.
-  private var runningPackRequests = 0
-  private var packRequestWaiters: [CheckedContinuation<Void, Never>] = []
-  private let maximumRunningPackRequests = 4
+  /// Bytes of pack answers in flight across every workspace this cache
+  /// serves. The cache is shared daemon-wide, so this bound is machine-wide
+  /// there rather than multiplied by however many folders hydrate at once;
+  /// and it counts bytes, not packs, since a pack of large files and one of
+  /// small files cost the server (and this process) very differently.
+  private var runningPackBytes = 0
+  private var runningPacks = 0
+  private var packRequestWaiters: [(bytes: Int, resume: CheckedContinuation<Void, Never>)] = []
+  /// At most this many pack bytes in flight at once (one pack larger than
+  /// this still runs, alone).
+  static let maximumRunningPackBytes = 64 << 20
+  /// At most this many blob bytes in one pack request, beside the id count.
+  static let packByteLimit = 32 << 20
 
   /// A cache under `home` (`<home>/blobs`), or at `directory` when given.
   public init(directory: URL? = nil) {
@@ -171,33 +178,52 @@ public actor BlobCache {
   /// Runs one pack request under the cache-wide bound. A waiting task that
   /// was cancelled still wakes here; the caller checks cancellation before
   /// it uses the network, so the permit returns promptly to the next pack.
-  private func withPackRequest<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
-    if packRequestWaiters.isEmpty && runningPackRequests < maximumRunningPackRequests {
-      runningPackRequests += 1
+  private func withPackRequest<T: Sendable>(
+    bytes: Int, _ operation: @Sendable () async throws -> T
+  ) async rethrows -> T {
+    if packRequestWaiters.isEmpty && fits(bytes) {
+      runningPackBytes += bytes
+      runningPacks += 1
     } else {
+      // Admitted (and counted) by `admitWaiters` when it fits.
       await withCheckedContinuation { continuation in
-        packRequestWaiters.append(continuation)
+        packRequestWaiters.append((bytes, continuation))
       }
     }
     defer {
-      if let waiter = packRequestWaiters.first {
-        packRequestWaiters.removeFirst()
-        waiter.resume()
-      } else {
-        runningPackRequests -= 1
-      }
+      runningPackBytes -= bytes
+      runningPacks -= 1
+      admitWaiters()
     }
     return try await operation()
   }
 
+  /// Whether a pack of `bytes` may start now: within the byte bound, or
+  /// alone when it is larger than the bound by itself.
+  private func fits(_ bytes: Int) -> Bool {
+    runningPacks == 0 || runningPackBytes + bytes <= Self.maximumRunningPackBytes
+  }
+
+  /// Starts waiting packs, oldest first, while they fit.
+  private func admitWaiters() {
+    while let waiter = packRequestWaiters.first, fits(waiter.bytes) {
+      packRequestWaiters.removeFirst()
+      runningPackBytes += waiter.bytes
+      runningPacks += 1
+      waiter.resume.resume()
+    }
+  }
+
   /// Puts every blob of `ids` that is not in the store yet into it, in
-  /// packs of up to `packSize` per request, four pack requests at a time.
+  /// packs of up to `packSize` blobs and ``packByteLimit`` bytes (by the
+  /// `sizes` known; a blob of unknown size counts as an average one), with
+  /// at most ``maximumRunningPackBytes`` in flight across the cache.
   /// A server without the pack route gets a bounded pool of single
   /// requests instead. Answers how many came down.
   @discardableResult
-  public func prefetch(api: any WorkspaceApi, ids: [String], packSize: Int = 256) async throws
-    -> Int
-  {
+  public func prefetch(
+    api: any WorkspaceApi, ids: [String], sizes: [String: UInt64] = [:], packSize: Int = 256
+  ) async throws -> Int {
     let packSize = max(1, packSize)
     var seen = Set<String>()
     let missing = ids.filter { id in
@@ -206,26 +232,32 @@ public actor BlobCache {
     }
     guard !missing.isEmpty else { return 0 }
 
-    var packs: [[String]] = []
-    var start = 0
-    while start < missing.count {
-      packs.append(Array(missing[start ..< min(start + packSize, missing.count)]))
-      start += packSize
+    // A blob of unknown size counts as a full pack's share of the bytes.
+    let unknownSize = Self.packByteLimit / packSize
+    var packs: [(ids: [String], bytes: Int)] = []
+    for id in missing {
+      let size = sizes[id].map { Int(clamping: $0) } ?? unknownSize
+      if let last = packs.last, last.ids.count < packSize, last.bytes + size <= Self.packByteLimit {
+        packs[packs.count - 1].ids.append(id)
+        packs[packs.count - 1].bytes += size
+      } else {
+        packs.append(([id], size))
+      }
     }
     do {
       try await forEachConcurrent(4, packs) { pack in
-        let contents = try await self.withPackRequest {
+        let contents = try await self.withPackRequest(bytes: pack.bytes) {
           try Task.checkCancellation()
-          return try await api.blobsPack(pack)
+          return try await api.blobsPack(pack.ids)
         }
         guard let contents else {
           throw BlobPackUnavailable()
         }
-        guard contents.count == pack.count else {
+        guard contents.count == pack.ids.count else {
           throw ClientError(
-            "the pack came back with \(contents.count) blobs, asked for \(pack.count)")
+            "the pack came back with \(contents.count) blobs, asked for \(pack.ids.count)")
         }
-        for (id, bytes) in zip(pack, contents) {
+        for (id, bytes) in zip(pack.ids, contents) {
           // A packed answer bypasses `get`, so it carries the same check.
           guard blobId(of: bytes) == id else {
             throw ClientError("blob \(id) arrived damaged")

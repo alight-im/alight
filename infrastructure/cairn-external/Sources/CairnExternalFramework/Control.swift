@@ -196,6 +196,14 @@ public enum Control {
     if ping["token"]?.string != fingerprint(config.token) {
       return replaceOrRefuse("it is signed in with another token")
     }
+    // On the machine's home, the installed app's cairn takes the machine
+    // back from a daemon that is no installed app's (a development build
+    // started there), whatever protocol it speaks.
+    if machineHome, let running, let ours = sibling?.path, running != ours,
+      ours.contains(".app/Contents/"), !running.contains(".app/Contents/")
+    {
+      return .replace("it runs \(running), not the installed \(ours)")
+    }
     // The same `cairnd` file rewritten since the daemon started: an update
     // installed a newer build. Another install's daemon is left alone.
     if let sibling, let binary = ping["binary"]?.string, binary == sibling.path,
@@ -220,11 +228,28 @@ public enum Control {
   /// otherwise stay in charge (a development `127.0.0.1:8800` did, for days).
   /// A daemon for a separate `CAIRN_HOME` is that setup's own and keeps them.
   static func daemonEnvironment(_ environment: [String: String]) -> [String: String] {
-    guard environment["CAIRN_HOME"] == nil else { return environment }
+    guard isMachineHome(environment) else { return environment }
     var cleaned = environment
     cleaned["CAIRN_SERVER"] = nil
     cleaned["CAIRN_TOKEN"] = nil
     return cleaned
+  }
+
+  /// Whether `environment` names the machine's own Cairn home: no
+  /// `CAIRN_HOME`, or one that resolves to the default home (`~/.cairn` or
+  /// the App Group home it links to). Spelling the default home out in
+  /// `CAIRN_HOME` must not make a command's overrides the machine's.
+  static func isMachineHome(_ environment: [String: String]) -> Bool {
+    guard let named = environment["CAIRN_HOME"] else { return true }
+    var defaults = environment
+    defaults["CAIRN_HOME"] = nil
+    let user = environment["USERPROFILE"] ?? environment["HOME"] ?? "."
+    let machine = [
+      ClientConfig.home(environment: defaults),
+      URL(fileURLWithPath: user).appendingPathComponent(".cairn", isDirectory: true),
+    ].map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+    return machine.contains(
+      URL(fileURLWithPath: named).resolvingSymlinksInPath().standardizedFileURL.path)
   }
 
   /// The `cairnd` beside this executable and when it was last modified.
@@ -251,7 +276,7 @@ public enum Control {
         ping = nil
       }
       if let ping {
-        let machineHome = ProcessInfo.processInfo.environment["CAIRN_HOME"] == nil
+        let machineHome = isMachineHome(ProcessInfo.processInfo.environment)
         switch verdict(
           ping: ping, config: ClientConfig.load(), sibling: siblingDaemon(),
           machineHome: machineHome)
