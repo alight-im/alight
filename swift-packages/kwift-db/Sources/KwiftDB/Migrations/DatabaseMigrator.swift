@@ -304,6 +304,50 @@ public struct DatabaseMigrator: Sendable {
     log("restored \(checkpoint.path); the database it replaced is in \(displaced.path)")
   }
 
+  /// Undoes migration `id` and every later one: puts back the checkpoint
+  /// the run that applied `id` took just before it started, so a build that
+  /// knows only the migrations below `id` opens the database as it was at
+  /// that moment. This is how a release is rolled back once a newer one has
+  /// migrated its database. For a stopped server, like ``restore(_:log:)``.
+  ///
+  /// Everything written after that run started is undone with it, and so
+  /// are the run's own migrations below `id`, which the earlier build applies
+  /// again. The replaced database is kept in a displaced directory beside the
+  /// checkpoints, so the undo itself can be undone.
+  ///
+  /// - Parameter id: The first migration to undo.
+  /// - Returns: The checkpoint restored, or `nil` when the ledger does not
+  ///   record migration `id` (there is nothing to undo).
+  /// - Throws: ``MigrationError/interrupted(_:)`` while a run or restore is
+  ///   unfinished, and `KwiftDBError` when the database is open elsewhere or
+  ///   the checkpoint taken before that run is no longer kept.
+  @discardableResult
+  public func restore(undoingFrom id: Int, log: @Sendable (String) -> Void) async throws -> URL? {
+    let applied = try await status().applied
+    guard let undone = applied.first(where: { $0.id == id }) else {
+      log("migration \(id) is not applied; nothing to undo")
+      return nil
+    }
+    // The run that applied `id` took the newest checkpoint before `id` was
+    // applied; any later run took (and keeps) a newer one, since pruning
+    // removes the oldest first.
+    let appliedAt = Int64((undone.applied.timeIntervalSince1970 * 1000).rounded())
+    let names = FileManager.default.fileExists(atPath: checkpoints.path)
+      ? try FileManager.default.contentsOfDirectory(atPath: checkpoints.path) : []
+    let taken = names.compactMap { name -> (at: Int64, first: Int, url: URL)? in
+      let parts = name.components(separatedBy: "-before-")
+      guard parts.count == 2, let at = Int64(parts[0]), let first = Int(parts[1]) else { return nil }
+      return (at, first, checkpoints.appending(path: name, directoryHint: .isDirectory))
+    }
+    guard let run = taken.filter({ $0.at <= appliedAt && $0.first <= id }).max(by: { $0.at < $1.at }),
+          applied.allSatisfy({ $0.id >= run.first || Int64(($0.applied.timeIntervalSince1970 * 1000).rounded()) <= run.at })
+    else {
+      throw KwiftDBError.io("no kept checkpoint in \(checkpoints.path) was taken before migration \(id) \(undone.name) was applied")
+    }
+    try await restore(run.url, log: log)
+    return run.url
+  }
+
   /// Status and rehearsals never change the database, so they refuse to run
   /// while a run or restore is unfinished.
   private func refuseInterruptedRun() throws {

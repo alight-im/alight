@@ -255,4 +255,48 @@ struct DatabaseMigratorTests {
     #expect(displaced.count == 2)
     #expect(Set(displaced).count == 2)
   }
+
+  @Test("undoing a newer build's migration lets the older build open the database as it was")
+  func undoingAMigrationRollsBackToTheOlderBuild() async throws {
+    let fixture = Fixture()
+    defer { fixture.remove() }
+    let runs = RunCounter()
+    let older = [Self.migration(1, runs)]
+    let newer = older + [Self.migration(2, runs) { try await Self.put("added-by-2", "yes", in: $0) }]
+
+    let first = try await fixture.migrator(older).open { _ in }
+    try await Self.put("written", "by the older build", in: first)
+    try await first.close()
+    let second = try await fixture.migrator(newer).open { _ in }
+    try await Self.put("written", "by the newer build", in: second)
+    try await second.close()
+    await #expect(throws: MigrationError.self) { _ = try await fixture.migrator(older).open { _ in } }
+
+    #expect(try await fixture.migrator(newer).restore(undoingFrom: 2) { _ in } != nil)
+
+    let rolledBack = try await fixture.migrator(older).open { _ in }
+    #expect(try await Self.value("written", in: rolledBack) == "by the older build")
+    #expect(try await Self.value("added-by-2", in: rolledBack) == nil)
+    try await rolledBack.close()
+    // The newer build migrates the rolled-back database again.
+    let again = try await fixture.migrator(newer).open { _ in }
+    #expect(try await Self.value("added-by-2", in: again) == "yes")
+    try await again.close()
+    #expect(await runs.order == [1, 2, 2])
+  }
+
+  @Test("undoing a migration that is not applied changes nothing")
+  func undoingAnUnappliedMigrationChangesNothing() async throws {
+    let fixture = Fixture()
+    defer { fixture.remove() }
+    let runs = RunCounter()
+    let database = try await fixture.migrator([Self.migration(1, runs)]).open { _ in }
+    try await Self.put("kept", "yes", in: database)
+    try await database.close()
+
+    #expect(try await fixture.migrator([Self.migration(1, runs), Self.migration(2, runs)]).restore(undoingFrom: 2) { _ in } == nil)
+    let reopened = try await fixture.migrator([Self.migration(1, runs)]).open { _ in }
+    #expect(try await Self.value("kept", in: reopened) == "yes")
+    try await reopened.close()
+  }
 }
