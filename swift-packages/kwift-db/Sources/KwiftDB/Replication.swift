@@ -364,6 +364,10 @@ public actor ReplicationLog {
   /// Opens the separate durable database used for term/vote and log records.
   public init(directory: URL) throws { database = try Database(directory: directory) }
 
+  /// What the log's database holds in memory outside the block cache
+  /// (``StoreMemoryUse``), for a server's memory report.
+  public func memoryUse() async -> StoreMemoryUse { await database.memoryUse() }
+
   /// Reads term, vote, and snapshot metadata, using the initial empty values when absent.
   public func state() async throws -> ReplicationPersistentState {
     let term = try await readNumber(Self.stateKey("term")) ?? .zero

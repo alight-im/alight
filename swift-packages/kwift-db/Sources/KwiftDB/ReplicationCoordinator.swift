@@ -93,6 +93,11 @@ public actor ReplicationCoordinator {
   private var entryWaiters: [UUID: (index: Number, sink: AsyncStream<ReplicationEntry>.Continuation)] = [:]
   private var pendingReply: AsyncStream<ForwardedReply>.Continuation?
 
+  /// What the member's replication log database holds in memory outside
+  /// the block cache (``StoreMemoryUse``): it is a store of its own, beside
+  /// the database it replicates.
+  public func logMemoryUse() async -> StoreMemoryUse { await node.log.memoryUse() }
+
   /// Opens the member's replication log and prepares its state machine.
   ///
   /// - Parameters:
