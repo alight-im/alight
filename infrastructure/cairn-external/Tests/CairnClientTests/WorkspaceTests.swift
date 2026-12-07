@@ -364,6 +364,31 @@ private func restoreTimes(of url: URL, to meta: FileStat) throws {
 }
 
 @Test
+func testWorkspaceStateCacheFollowsRepeatedExternalReplacementWrites() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("contents".utf8)])
+  let (workspace, store, _) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try store.saveWorkspace(await workspace.state())
+
+  // Prime the actor's decoded-state cache, then replace the record twice from
+  // outside it, as the File Provider extension does under its state lock.
+  _ = await workspace.state()
+  var first = await workspace.state()
+  first.fetched.insert("external-first")
+  try store.saveWorkspace(first)
+  #expect(await workspace.state().fetched.contains("external-first"))
+
+  var second = await workspace.state()
+  second.fetched.insert("external-second")
+  try store.saveWorkspace(second)
+  let reread = await workspace.state()
+  #expect(reread.fetched.contains("external-first"))
+  #expect(reread.fetched.contains("external-second"))
+}
+
+@Test
 func testPathspecIntersectsOnlyDirectoriesThatCanMatter() {
   let only = ["a/b"]
   #expect(pathspecIntersects("", only: only))

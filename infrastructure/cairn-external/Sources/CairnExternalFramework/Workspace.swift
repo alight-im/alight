@@ -601,6 +601,28 @@ public protocol WorkspacePlatform: Sendable {
 
 // MARK: - the workspace engine
 
+/// The metadata that identifies one atomic generation of a workspace state
+/// file. Writers use write-aside-then-rename, so a replacement necessarily
+/// arrives with new inode metadata; `ctime`/`mtime` cover metadata-only
+/// replacement details even in the vanishingly unlikely event of inode reuse.
+private struct WorkspaceStateFileStamp: Equatable, Sendable {
+  var inode: UInt64
+  var size: UInt64
+  var modifiedSeconds: Int64
+  var modifiedNanoseconds: Int64
+  var changedSeconds: Int64
+  var changedNanoseconds: Int64
+
+  init(_ stat: FileStat) {
+    inode = stat.inode
+    size = stat.size
+    modifiedSeconds = stat.modifiedSeconds
+    modifiedNanoseconds = stat.modifiedNanoseconds
+    changedSeconds = stat.changedSeconds
+    changedNanoseconds = stat.changedNanoseconds
+  }
+}
+
 /// A mounted workspace — `workspace.rs`'s `Mount`. The actor serializes all
 /// mutation; `push`/`sync`/`abortSync`/`markResolved` additionally take the
 /// operation gate so only one runs at a time per workspace.
@@ -620,12 +642,26 @@ public actor Workspace {
   /// can re-read the state file.
   private let workspaceId: String
   private var workspaceState: WorkspaceState
+  /// The state-file inode and times belonging to `workspaceState`. Workspace
+  /// records are hot enough that decoding the whole Kten document for every
+  /// directory fill dominated the daemon on a fleet machine, yet the file is
+  /// also written by the File Provider extension in another process. Atomic
+  /// replacement means this stamp invalidates the decoded copy whenever a
+  /// writer really landed a new record; a stat is metadata-only and does not
+  /// materialize the document again.
+  private var workspaceStateStamp: WorkspaceStateFileStamp?
   /// Blob ids of files on disk, kept while the metadata that can observe a
   /// replacement stays the same. Saved beside the workspace state: the daemon
   /// and the File Provider extension both scan the workspace, which can hold
   /// gigabytes.
   private var fileHashes: [String: CachedFileHash]
   private var fileHashesChanged = false
+  /// The last successful-or-attempted persistence of the file-hash cache.
+  /// In-memory rows are the correctness-neutral cache used by scans; the
+  /// disk copy only shortens a daemon restart. Persisting every dirty scan
+  /// encoded and checksummed many megabytes per workspace while compile
+  /// lanes were themselves changing files, multiplying the fleet-wide cost.
+  private var fileHashesLastSaveAttempt: Date?
   /// One push, sync or fetch at a time per workspace (`op` in Rust).
   private var operationHeld = false
   private var operationWaiters: [CheckedContinuation<Void, Never>] = []
@@ -656,6 +692,11 @@ public actor Workspace {
   /// The most a local status waits for informational main before answering
   /// without it.
   private static let statusMainProbeGraceNanoseconds: UInt64 = 2_000_000_000
+  /// Minimum interval between whole hash-cache rewrites after the first one.
+  /// Five minutes is short enough that a restart still reuses almost all
+  /// scanning work, while fleet scans no longer rewrite the same multimegabyte
+  /// cache merely because one build input changed.
+  private static let fileHashSaveIntervalSeconds: TimeInterval = 300
 
   private var scanObservation: ScanObservation?
   private var mainProbe: MainProbe?
@@ -691,24 +732,55 @@ public actor Workspace {
     // In memory, hash rows key files relative to the workspace backing root.
     // The persisted format remains absolute for compatibility, but retaining
     // one long machine-specific prefix per file needlessly costs megabytes on
-    // large trees.
+    // large trees. The row's own path is empty here because the dictionary key
+    // is already that relative path; duplicating every path in the value
+    // roughly doubled the cache's path-string footprint across fleet lanes.
     let hashRoot = state.filesRootURL.path(percentEncoded: false)
     var relativeHashes: [String: CachedFileHash] = [:]
     for row in store.loadFileHashes(id: state.id).values {
       guard let relative = relativeWorkspacePath(row.path, root: hashRoot) else { continue }
       var row = row
-      row.path = relative
+      row.path = ""
       relativeHashes[relative] = row
     }
     self.fileHashes = relativeHashes
   }
 
+  /// Metadata of the current Kten state record, when it exists.
+  private func currentWorkspaceStateStamp() -> WorkspaceStateFileStamp? {
+    let file = store.workspaceFile(id: workspaceState.id)
+    do {
+      guard let stat = try FileStat.lookup(file) else { return nil }
+      return WorkspaceStateFileStamp(stat)
+    } catch {
+      noteFailure("inspect workspace state", error)
+      return nil
+    }
+  }
+
+  /// Merge the on-disk state into the actor when another process replaced it.
+  /// The before/after stamp pair is deliberate: if a writer lands while the
+  /// document is being decoded, the decoded generation is used once but not
+  /// cached under a stamp the file no longer has.
+  private func refreshWorkspaceState() {
+    guard let before = currentWorkspaceStateStamp() else {
+      if let latest = store.loadWorkspace(id: workspaceState.id), latest.id == workspaceState.id {
+        workspaceState = latest
+      }
+      workspaceStateStamp = nil
+      return
+    }
+    if before == workspaceStateStamp { return }
+    guard let latest = store.loadWorkspace(id: workspaceState.id), latest.id == workspaceState.id
+    else { return }
+    workspaceState = latest
+    workspaceStateStamp = currentWorkspaceStateStamp() == before ? before : nil
+  }
+
   /// `state()`: the freshest record — merged with what the file has, since
   /// the File Provider extension writes it too.
   public func state() -> WorkspaceState {
-    if let latest = store.loadWorkspace(id: workspaceState.id), latest.id == workspaceState.id {
-      workspaceState = latest
-    }
+    refreshWorkspaceState()
     return workspaceState
   }
 
@@ -729,13 +801,12 @@ public actor Workspace {
     }
     let lock = store.workspaceLockFile(id: workspaceState.id)
     try store.withExclusiveFileLock(on: lock) {
-      if let latest = store.loadWorkspace(id: workspaceState.id),
-        latest.id == workspaceState.id
-      {
-        workspaceState = latest
-      }
+      refreshWorkspaceState()
       try mutate(&workspaceState)
       try store.saveWorkspace(workspaceState)
+      // The generation just written is exactly the actor's in-memory state;
+      // later reads only need to stat it unless another process replaces it.
+      workspaceStateStamp = currentWorkspaceStateStamp()
     }
   }
 
@@ -1920,7 +1991,7 @@ public actor Workspace {
       for request in chunk {
         guard let blob = computed[request.key] else { continue }
         fileHashes[request.key] = CachedFileHash(
-          path: request.key, length: request.meta.size,
+          path: "", length: request.meta.size,
           seconds: request.meta.modifiedSeconds,
           nanoseconds: UInt32(request.meta.modifiedNanoseconds),
           inode: request.meta.inode,
@@ -2042,7 +2113,10 @@ public actor Workspace {
     }
 
     for row in scan.placeholderRows {
-      fileHashes[row.path] = row
+      var row = row
+      let key = row.path
+      row.path = ""
+      fileHashes[key] = row
       fileHashesChanged = true
     }
     return (out, scan.ignored, pending, scan.found, scan.phantoms)
@@ -2223,20 +2297,23 @@ public actor Workspace {
     }
   }
 
-  /// `save_hashes`: persists the cache beside the workspace state.
+  /// `save_hashes`: persists the cache beside the workspace state. The first
+  /// populated scan is written immediately so restarts normally avoid a full
+  /// rehash; later dirty scans are coalesced because the disk representation
+  /// is only a restart accelerator, never the scanner's source of truth.
   private func saveHashes() {
     guard fileHashesChanged else { return }
+    let now = Date()
+    if let lastAttempt = fileHashesLastSaveAttempt,
+      now.timeIntervalSince(lastAttempt) < Self.fileHashSaveIntervalSeconds
+    {
+      return
+    }
     fileHashesChanged = false
+    fileHashesLastSaveAttempt = now
     do {
       let root = workspaceState.filesRootURL.path(percentEncoded: false)
-      let persisted = Dictionary(
-        fileHashes.map { key, row in
-          var row = row
-          row.path = joinFileSystemPath(root, key)
-          return (row.path, row)
-        },
-        uniquingKeysWith: { _, last in last })
-      try store.saveFileHashes(id: workspaceState.id, persisted)
+      try store.saveRelativeFileHashes(id: workspaceState.id, root: root, fileHashes)
     } catch {
       noteFailure("save file hashes of \(workspaceState.id)", error)
     }
@@ -3396,6 +3473,7 @@ public actor Workspace {
   func ensureDirectory(_ dir: String) async throws {
     let st = state()
     let parts = dir.isEmpty ? [] : dir.split(separator: "/").map(String.init)
+    var filled: [String] = []
     for index in 0 ... parts.count {
       let here = parts[0 ..< index].joined(separator: "/")
       if st.populated.contains(here) || workspaceState.populated.contains(here) {
@@ -3407,7 +3485,13 @@ public actor Workspace {
       } else {
         try await platform.fillDirectory(diskPath(st.filesRootURL, here), entries: entries)
       }
-      await markPopulated(here)
+      filled.append(here)
+    }
+    // Persist the ancestors in one locked state write. A daemon that stops
+    // before this write simply fills them again; the inverse ordering (a
+    // record without the entries) is the one correctness must never allow.
+    if !filled.isEmpty {
+      try await update { state in state.populated.formUnion(filled) }
     }
   }
 

@@ -10,6 +10,7 @@ let package = Package(
     .library(name: "TarwinArchive", targets: ["TarwinArchive"]),
     .library(name: "TarwinReadOnlyFS", targets: ["TarwinReadOnlyFS"]),
     .library(name: "TarwinNetFS", targets: ["TarwinNetFS"]),
+    .library(name: "TarwinVirtioNineP", targets: ["TarwinVirtioNineP"]),
     .library(name: "TRFS", targets: ["TRFS"]),
     .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
     .library(name: "TRFSCpuAes", targets: ["TRFSCpuAes"]),
@@ -21,6 +22,7 @@ let package = Package(
     .package(path: "../tarwin-syscall"), .package(path: "../tarwin-block"),
     .package(name: "TarwinBlockQos", path: "../tarwin-block/qos"),
     .package(path: "../tarwin-security"),
+    .package(name: "VirtioGuest", path: "../drivers/virtio"),
   ],
   targets: [
     .target(
@@ -30,9 +32,16 @@ let package = Package(
     .target(name: "TarwinExFAT", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
     .target(name: "TarwinArchive", dependencies: ["TarwinReadOnlyFS"]),
     .target(name: "TarwinNetFS", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
+    .target(
+      name: "TarwinVirtioNineP",
+      dependencies: [
+        "TarwinNetFS", .product(name: "VirtioGuest", package: "VirtioGuest"),
+      ]),
     .testTarget(
       name: "NetFSTests",
-      dependencies: ["TarwinNetFS", "TarwinReadOnlyFS", "TarwinFsWire"], path: "tests/NetFSTests"),
+      dependencies: [
+        "TarwinNetFS", "TarwinVirtioNineP", "TarwinReadOnlyFS", "TarwinFsWire",
+      ], path: "tests/NetFSTests"),
     .testTarget(
       name: "FATTests",
       dependencies: [

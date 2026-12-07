@@ -314,7 +314,26 @@ public struct LocalStore: Sendable {
     let url = hashesFile(id: workspaceId)
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try writeAtomically(encodeFileHashCache(rows), to: url)
+    try writeAtomically(encodeFileHashCache(rows, count: rows.count), to: url)
+  }
+
+  /// Persists hashes whose in-memory keys are relative to `root` in the
+  /// persisted absolute-path format. Encoding straight from the sorted keys
+  /// avoids materializing a second large dictionary (and a second copy of
+  /// every path) solely to satisfy the on-disk compatibility format.
+  public func saveRelativeFileHashes(
+    id workspaceId: String, root: String, _ hashes: [String: CachedFileHash]
+  ) throws {
+    let keys = hashes.keys.sorted()
+    let rows = keys.lazy.compactMap { key -> CachedFileHash? in
+      guard var row = hashes[key] else { return nil }
+      row.path = joinFileSystemPath(root, key)
+      return row
+    }
+    let url = hashesFile(id: workspaceId)
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try writeAtomically(encodeFileHashCache(rows, count: keys.count), to: url)
   }
 
   // -- the snapshot index -----------------------------------------------------------
@@ -577,11 +596,13 @@ private func appendLengthPrefixed(_ text: String, to bytes: inout Data) {
   bytes.append(contentsOf: utf8)
 }
 
-private func encodeFileHashCache(_ rows: [CachedFileHash]) -> Data {
+private func encodeFileHashCache<Rows: Sequence>(
+  _ rows: Rows, count: Int
+) -> Data where Rows.Element == CachedFileHash {
   var bytes = Data()
-  bytes.reserveCapacity(1024 + rows.count * 128)
+  bytes.reserveCapacity(1024 + count * 128)
   bytes.append(fileHashCacheMagic)
-  appendLittleEndian(UInt64(rows.count), to: &bytes)
+  appendLittleEndian(UInt64(count), to: &bytes)
   for row in rows {
     appendLengthPrefixed(row.path, to: &bytes)
     appendLengthPrefixed(row.blobId, to: &bytes)
