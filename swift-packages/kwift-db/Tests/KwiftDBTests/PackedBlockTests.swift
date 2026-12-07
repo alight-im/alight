@@ -33,6 +33,12 @@ struct PackedBlockTests {
     let packed = PackedBlock(entries)
     #expect(packed.entries() == entries)
     #expect(PackedBlock([]).entries().isEmpty)
+    // Unpacked, a block answers the same.
+    let unpacked = PackedBlock(unpacked: entries)
+    for (index, entry) in entries.enumerated() {
+      #expect(unpacked.entry(at: index) == entry)
+      #expect(unpacked.firstIndex(atLeast: entry.key) == packed.firstIndex(atLeast: entry.key))
+    }
     // What the cache counts is the entries' own bytes and a fixed few per
     // entry, nothing per array (beyond the allocator rounding a buffer up).
     let payload = entries.reduce(0) { $0 + $1.key.count + $1.sequence.digits.count + $1.version.valueByteCount }
@@ -79,7 +85,7 @@ struct PackedBlockTests {
       }
       var packed = (bytes: 0, allocations: 0)
       var counted = 0
-      for block in source.map(PackedBlock.init) {
+      for block in source.map { PackedBlock($0) } {
         for part in [heap(block.bytes), heap(block.offsets)] {
           packed.bytes += part.bytes
           packed.allocations += part.allocations

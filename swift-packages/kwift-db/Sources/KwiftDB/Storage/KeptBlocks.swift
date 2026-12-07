@@ -108,27 +108,27 @@ internal final class KeptBlocks: @unchecked Sendable {
     case .v1: block = Data(content)
     case .v2: block = try BlockCompression.load(Data(content))
     }
-    let packed = PackedBlock(try Self.decode(block, format: format))
     // A block far over the target size holds a large value (a blob chunk is
     // 256 KiB): kept, it would make a slot cost several times what the cache
     // is sized for, and a cache of them grew to hundreds of megabytes in
     // Cairn's server (2026-12-07). Reading one again costs one read and
-    // decode, which a value that size dwarfs anyway.
+    // decode, which a value that size dwarfs anyway; it is not packed
+    // either, which would copy its values once more.
+    let decoded = try Self.decode(block, format: format)
+    guard block.count <= Self.largestKeptBlock else { return PackedBlock(unpacked: decoded) }
+    let packed = PackedBlock(decoded)
     // Exactly what the packed block holds.
     let cost = packed.heldBytes
     // Past the budget, a random kept block somewhere (in any store) makes
     // room: without that, whichever blocks came first stayed forever and a
     // newly hot block was decoded again on every read (the 2026-12-07
     // storm: most of blobs/missing's time).
-    var kept = false
-    if block.count <= Self.largestKeptBlock {
-      let old = state.slot?.cost ?? 0
+    let old = state.slot?.cost ?? 0
+    var kept = budget.replace(old, with: cost)
+    var tries = 0
+    while !kept, tries < 8, budget.evictSomewhere() {
       kept = budget.replace(old, with: cost)
-      var tries = 0
-      while !kept, tries < 8, budget.evictSomewhere() {
-        kept = budget.replace(old, with: cost)
-        tries += 1
-      }
+      tries += 1
     }
     if kept {
       state.slot = Slot(table: table, block: number, packed: packed, cost: cost)

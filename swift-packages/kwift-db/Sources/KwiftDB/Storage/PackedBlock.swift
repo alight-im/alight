@@ -18,9 +18,12 @@ import Foundation
 struct PackedBlock: Sendable {
   let bytes: [UInt8]
   let offsets: [UInt32]
+  /// The entries as decoded, for a block that is read once and not kept
+  /// (``init(unpacked:)``).
+  private let unpacked: [Entry]?
 
   /// The number of entries.
-  var count: Int { offsets.count }
+  var count: Int { unpacked?.count ?? offsets.count }
 
   /// What the block holds in memory: both buffers and their headers.
   var heldBytes: Int { 64 + bytes.capacity + 4 * offsets.capacity }
@@ -52,10 +55,21 @@ struct PackedBlock: Sendable {
     }
     self.bytes = bytes
     self.offsets = offsets
+    unpacked = nil
+  }
+
+  /// `entries` as they are, without packing them: for a block of large
+  /// values that is not kept, where packing would only copy every value
+  /// once more.
+  init(unpacked entries: [Entry]) {
+    bytes = []
+    offsets = []
+    unpacked = entries
   }
 
   /// The entry at `index`, materialized.
   func entry(at index: Int) -> Entry {
+    if let unpacked { return unpacked[index] }
     let start = Int(offsets[index])
     let keyCount = read32(start)
     let keyStart = start + 4
@@ -68,10 +82,11 @@ struct PackedBlock: Sendable {
   }
 
   /// Every entry, materialized, for scans that stream a block at a time.
-  func entries() -> [Entry] { (0..<count).map(entry(at:)) }
+  func entries() -> [Entry] { unpacked ?? (0..<count).map(entry(at:)) }
 
   /// The sequence of the entry at `index`.
   func sequence(at index: Int) -> DatabaseUInt {
+    if let unpacked { return unpacked[index].sequence }
     let start = Int(offsets[index])
     return sequence(from: start + 4 + read32(start)).0
   }
@@ -86,6 +101,7 @@ struct PackedBlock: Sendable {
   /// The entry at `index`'s key against `key`: negative when it sorts
   /// before, zero when equal, positive after (``KeyOrder/compare(_:_:)``).
   func compareKey(at index: Int, with key: [UInt8]) -> Int {
+    if let unpacked { return KeyOrder.compare(unpacked[index].key, key) }
     let start = Int(offsets[index])
     let keyCount = read32(start)
     let shared = min(keyCount, key.count)
