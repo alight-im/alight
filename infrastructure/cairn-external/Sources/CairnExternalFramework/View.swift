@@ -595,12 +595,8 @@ public actor View {
   private func carriedForward(
     _ older: SnapshotDocument, to sequence: UInt64, path: String, api: any WorkspaceApi
   ) async throws -> [SnapshotFile] {
-    let answer = try await api.get(
-      "/repos/\(percentEncode(repo))/changes?from=\(older.sequence)&to=\(sequence)"
-        + "&path=\(percentEncode(path))")
-    guard let rows = answer["items"]?.array else {
-      throw ClientError("the changes answer is malformed")
-    }
+    let rows = try await changeRows(
+      api: api, repo: repo, from: older.sequence, to: sequence, path: path)
     var byPath = Dictionary(
       older.items.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
     for row in rows {

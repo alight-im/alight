@@ -2906,12 +2906,12 @@ public actor Workspace {
     let (local, _) = try await self.changes(st)
     let editBase =
       (landedAs.flatMap { $0 > st.base && $0 <= main ? $0 : nil }) ?? st.base
-    let upstream = try await api.get(
-      "/repos/\(percentEncode(st.repo))/changes?from=\(st.base)&to=\(main)&path=\(percentEncode(st.prefix))")
+    let upstreamItems = try await changeRows(
+      api: api, repo: st.repo, from: st.base, to: main, path: st.prefix)
+    let upstream: JSONValue = .object(["items": .array(upstreamItems)])
     // Files main adds or changes where the workspace downloaded everything
     // are written whole too (`fetchedFolders`), decided before any sync
     // write touches them.
-    let upstreamItems = upstream["items"]?.array ?? []
     let downloaded = st.full ? Set<String>() : downloadedFolders(
       st, among: Set(upstreamItems.compactMap { $0["path"]?.string }.map(parent)))
     // A pin is the same recursive offline promise in a plain folder; once
@@ -3293,9 +3293,9 @@ public actor Workspace {
     // revert applied here), and every path it kept a way back for.
     var touched: [String] = []
     if merge.from != st.base {
-      let upstream = try await api.get(
-        "/repos/\(percentEncode(st.repo))/changes?from=\(merge.from)&to=\(st.base)&path=\(percentEncode(st.prefix))")
-      touched = (upstream["items"]?.array ?? []).compactMap { $0["path"]?.string }
+      let upstream = try await changeRows(
+        api: api, repo: st.repo, from: merge.from, to: st.base, path: st.prefix)
+      touched = upstream.compactMap { $0["path"]?.string }
     }
     let seen = Set(touched)
     touched.append(contentsOf: merge.restore.keys.sorted().filter { !seen.contains($0) })
@@ -4311,6 +4311,36 @@ func writeThrough(_ full: URL, _ bytes: Data) throws {
 }
 
 /// `retry`: `f` up to four times, waiting longer each time.
+/// Changes the server answers per `/changes` page.
+let changesPageSize = 2_000
+
+/// Every file that differs in `repo` between sequences `from` and `to`
+/// under `path`, in path order: the rows of every `/changes` page, each
+/// asked for with the `next` path the previous one answered. A server that
+/// does not page answers everything at once, without `next`.
+func changeRows(
+  api: any WorkspaceApi, repo: String, from: UInt64, to: UInt64, path: String
+) async throws -> [JSONValue] {
+  var rows: [JSONValue] = []
+  var after: String?
+  repeat {
+    var query = "/repos/\(percentEncode(repo))/changes?from=\(from)&to=\(to)"
+      + "&path=\(percentEncode(path))&limit=\(changesPageSize)"
+    if let after { query += "&after=\(percentEncode(after))" }
+    let answer = try await api.get(query)
+    guard let page = answer["items"]?.array else {
+      throw ClientError("the changes answer is malformed")
+    }
+    rows.append(contentsOf: page)
+    let next = answer["next"]?.string
+    if let next, next == after {
+      throw ClientError("the changes answer repeated its page after \(next)")
+    }
+    after = next
+  } while after != nil
+  return rows
+}
+
 func retry<T>(_ body: () async throws -> T) async throws -> T {
   var wait: UInt64 = 300_000_000  // 300ms, ns
   var attempt = 0

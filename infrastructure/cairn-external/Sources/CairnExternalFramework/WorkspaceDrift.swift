@@ -164,10 +164,10 @@ extension Workspace {
         editBase = landedAs
       }
     }
-    let upstream = try await api.get(
-      "/repos/\(repo)/changes?from=\(st.base)&to=\(main)&path=\(percentEncode(st.prefix))")
+    let upstream = try await changeRows(
+      api: api, repo: st.repo, from: st.base, to: main, path: st.prefix)
     var conflicting: [String] = []
-    for change in upstream["items"]?.array ?? [] {
+    for change in upstream {
       guard let path = change["path"]?.string, view.covers(path), let mine = local[path] else {
         continue
       }
