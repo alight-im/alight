@@ -71,14 +71,14 @@ final class MsiProgrammingTests: XCTestCase {
     XCTAssertEqual(wide.messageAddressLowOffset, 0x44)
     XCTAssertEqual(wide.messageAddressHighOffset, 0x48)
     XCTAssertEqual(wide.messageDataOffset, 0x4c)
-    XCTAssertEqual(wide.controlValue(enabled: false, count: 4), 0x1a0)
-    XCTAssertEqual(wide.controlValue(enabled: true, count: 4), 0x1a1)
+    XCTAssertEqual(wide.controlValue(enabled: false, count: 4), 0x1a6)
+    XCTAssertEqual(wide.controlValue(enabled: true, count: 4), 0x1a7)
     XCTAssertNil(wide.controlValue(enabled: true, count: 16))
 
     let narrow = msiCapability(wide: false, masking: false)
     XCTAssertNil(narrow.messageAddressHighOffset)
     XCTAssertEqual(narrow.messageDataOffset, 0x48)
-    XCTAssertEqual(narrow.controlValue(enabled: true, count: 4), 0x21)
+    XCTAssertEqual(narrow.controlValue(enabled: true, count: 4), 0x27)
   }
 
   func testProgrammingDisablesWritesVerifiesMasksThenEnablesAndRetriesSameStep() {

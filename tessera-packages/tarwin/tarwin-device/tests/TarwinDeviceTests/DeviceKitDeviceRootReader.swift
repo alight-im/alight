@@ -38,6 +38,9 @@ private struct MemoryDeviceRootTransport: DeviceRootInventoryTransport {
   var revision: UInt64
   var snapshots: [UInt64: [RegistryNode]]
   var deltas: [UInt64: [RegistryEvent]] = [:]
+  /// Test-only transport corruption: answer a delta even before the reader
+  /// has a baseline. The real kernel never does this; the reader must reject it.
+  var offersInitialDelta = false
   private(set) var changeCalls = 0
   private(set) var nodeReads = 0
   private(set) var eventReads = 0
@@ -46,6 +49,10 @@ private struct MemoryDeviceRootTransport: DeviceRootInventoryTransport {
     -> Result<DeviceRootChangeSummary, DeviceRootTransportFailure>
   {
     changeCalls += 1
+    if offersInitialDelta, after == nil, let events = deltas[revision] {
+      return .success(
+        DeviceRootChangeSummary(kind: .changes, revision: revision, count: UInt64(events.count)))
+    }
     if let after, after == revision {
       return .success(DeviceRootChangeSummary(kind: .unchanged, revision: revision, count: 0))
     }
@@ -202,7 +209,7 @@ final class DeviceKitDeviceRootReaderTests: XCTestCase {
     var bytes = F.nodeBytes(F.node(1, mmio: [aperture]))
     XCTAssertNotNil(bytes.withUnsafeBytes { bytes in
       if case .failure(.truncated) = DeviceRootWire.decodeNode(
-        UnsafeRawBufferPointer(rebasing: bytes[..<DeviceRootRecord.nodeBytes - 1]))
+        UnsafeRawBufferPointer(rebasing: bytes[..<(DeviceRootRecord.nodeBytes - 1)]))
       { return true }
       return nil
     })
@@ -324,8 +331,8 @@ final class DeviceKitDeviceRootReaderTests: XCTestCase {
     let addition = F.node(3)
     var events: [RegistryEvent] = [.added(addition), .removed(1, .surprise)]
     io = transport(revision: 1, snapshot: [], deltas: [1: events])
-    // A changes summary is only legal after a consumed revision, so first make
-    // revision state representable by using a malformed summary check below.
+    io.offersInitialDelta = true
+    // A changes summary is only legal after a consumed revision.
     guard case .failure(.malformedSummary) = reader.read(transport: &io) else {
       return XCTFail("initial delta without a baseline accepted")
     }

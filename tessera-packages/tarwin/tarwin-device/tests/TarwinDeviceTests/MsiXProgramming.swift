@@ -133,7 +133,7 @@ final class MsiXProgrammingTests: XCTestCase {
     XCTAssertNil(testCapability(tableOffset: 0x101).tableEntryOffset(0))
   }
 
-  func testActivationVerifiesExactMaskedEntryBeforeIdempotentUnmask() {
+  func testActivationRetriesExactSerializedUnmaskIdempotently() {
     var platform = MsiXTestPlatform()
     platform.failures["unmask-entry-2"] = 1
     let assignment = MsiXVectorAssignment(vector: 2, messageAddress: 0x3000, messageData: 42)!
@@ -141,11 +141,11 @@ final class MsiXProgrammingTests: XCTestCase {
 
     XCTAssertFalse(activation.advance(platform: &platform))
     XCTAssertEqual(activation.phase, .unmaskingEntry)
-    XCTAssertEqual(platform.events, ["verify-2", "unmask-entry-2"])
+    XCTAssertEqual(platform.events, ["unmask-entry-2"])
 
     XCTAssertTrue(activation.advance(platform: &platform))
     XCTAssertEqual(activation.phase, .complete)
-    XCTAssertEqual(platform.events, ["verify-2", "unmask-entry-2", "unmask-entry-2"])
+    XCTAssertEqual(platform.events, ["unmask-entry-2", "unmask-entry-2"])
     let count = platform.events.count
     XCTAssertTrue(activation.advance(platform: &platform))
     XCTAssertEqual(platform.events.count, count)

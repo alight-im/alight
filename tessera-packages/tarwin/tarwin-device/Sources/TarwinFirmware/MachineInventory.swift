@@ -110,10 +110,29 @@ public func firmwareIdentity(_ identifier: [UInt8]) -> UInt64 {
 }
 
 extension AcpiNodeID {
-  /// The `DeviceLocation.firmware` value of an ACPI namespace node.
+  /// The interpreter-node key used for ACPI-scoped ancillary tables such as
+  /// `_PRT` routing. This is deliberately not the hardware location: ACPI may
+  /// renumber namespace nodes across hot-plug re-enumeration even when the
+  /// device at one stable absolute path is unchanged.
   public var firmwareLocation: UInt64 {
     UInt64(generation) << 32 | UInt64(UInt32(bitPattern: index))
   }
+}
+
+/// The `DeviceLocation.firmware` value of an ACPI device: the 64-bit FNV-1a
+/// digest of its canonical namespace path. Hardware identity follows the
+/// stable path rather than the interpreter's renumberable node key. A
+/// collision is not merged: `enumerateMachine` rejects it as duplicate
+/// firmware-device evidence.
+public func acpiFirmwareLocation(path: [UInt8]) -> UInt64 {
+  var digest: UInt64 = 0xcbf2_9ce4_8422_2325
+  for byte in path { digest = (digest ^ UInt64(byte)) &* 0x100_0000_01b3 }
+  return digest == 0 ? 1 : digest
+}
+
+extension AcpiDevice {
+  /// The stable hardware-registry location key of this ACPI device.
+  public var firmwareLocation: UInt64 { acpiFirmwareLocation(path: path) }
 }
 
 extension MachineFirmwareDevice {
@@ -135,7 +154,10 @@ extension MachineFirmwareDevice {
       }
     }
     self.init(
-      id: device.node.firmwareLocation, parent: device.parent?.firmwareLocation,
+      id: device.firmwareLocation,
+      parent: device.parent == nil
+        ? nil
+        : device.parentPath.map { acpiFirmwareLocation(path: $0) } ?? device.parent?.firmwareLocation,
       path: device.path, identity: firmwareIdentity(device.hardwareID ?? []), memory: memory,
       interrupts: device.interrupts.map {
         MachineWiredInterrupt(
@@ -352,7 +374,9 @@ public struct MachinePciWindow: Equatable, Sendable {
 extension MachinePciHost {
   /// An ACPI host bridge. Its segment and root bus are firmware's (`_SEG`,
   /// `_BBN`), its windows the memory ranges its `_CRS` produces; `lastBus`
-  /// is the end of its ECAM allocation in the MCFG table.
+  /// is the end of its ECAM allocation in the MCFG table. Its firmware key
+  /// is the stable namespace-path hardware location, so `_PRT` routing is
+  /// keyed by the same identity across hot-plug namespace renumbering.
   public init?(acpi device: AcpiDevice, lastBus: UInt8, aliases: [PciRequesterAlias] = []) {
     guard let root = device.pciRoot, root.bus <= lastBus else { return nil }
     var windows: [MachinePciWindow] = []
@@ -364,7 +388,7 @@ extension MachinePciHost {
     }
     self.init(
       segment: root.segment, firstBus: root.bus, lastBus: lastBus,
-      firmware: device.node.firmwareLocation, windows: windows, aliases: aliases)
+      firmware: device.firmwareLocation, windows: windows, aliases: aliases)
   }
 }
 

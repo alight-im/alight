@@ -4,6 +4,27 @@ import KCore
 /// base address corresponds to bus zero. Neither grants a device or a BAR.
 public struct FirmwareEcam: Equatable {
   public let segment: UInt16, firstBus: UInt8, lastBus: UInt8, registers: DeviceRange
+
+  /// Construct one immutable ECAM window whose `registers` base already
+  /// corresponds to `firstBus`, as the MCFG decoder produces. Nil when the
+  /// bus order is inverted, the extent is not exactly the bus range's
+  /// one-megabyte windows or the extent is not valid device memory. This is
+  /// the composition entry point for an ECAM window validated by means other
+  /// than direct MCFG table decoding.
+  public init?(
+    segment: UInt16, firstBus: UInt8, lastBus: UInt8, registers: DeviceRange
+  ) {
+    guard firstBus <= lastBus else { return nil }
+    let busCount = UInt64(lastBus) - UInt64(firstBus) + 1
+    guard registers.length == busCount << 20,
+      deviceAligned(registers.base, 1 << 20), registers.valid()
+    else { return nil }
+    self.segment = segment
+    self.firstBus = firstBus
+    self.lastBus = lastBus
+    self.registers = registers
+  }
+
   public func address(
     bus: UInt32, device: UInt32, function: UInt32, register: UInt32,
     width: UInt32

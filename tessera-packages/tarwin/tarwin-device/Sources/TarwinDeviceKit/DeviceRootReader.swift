@@ -8,7 +8,7 @@ import TarwinDevice
 /// Transport-independent failure of a DeviceRoot record operation. The native
 /// proxy maps the kernel's exact call status into these cases; a manager shell
 /// must not treat record bytes returned beside any of them as evidence.
-public enum DeviceRootTransportFailure: Equatable, Sendable {
+public enum DeviceRootTransportFailure: Error, Equatable, Sendable {
   case denied
   case transitioning
   case badState
@@ -60,7 +60,7 @@ public enum DeviceRootInventoryBatchKind: Equatable, Sendable {
 
 /// Why one read attempt could not produce a complete immutable batch. No
 /// partial batch is returned in any case.
-public enum DeviceRootInventoryReadRejection: Equatable, Sendable {
+public enum DeviceRootInventoryReadRejection: Error, Equatable, Sendable {
   case transport(DeviceRootTransportFailure)
   case malformedSummary(DeviceRootChangeSummary)
   case countExceeded(kind: DeviceRootInventoryBatchKind, count: UInt64)
@@ -209,7 +209,7 @@ public struct DeviceRootInventoryReader {
 
 /// Why a DeviceRoot batch cannot enter or advance the canonical hot-plug
 /// consumer.
-public enum DeviceRootHotplugRejection: Equatable {
+public enum DeviceRootHotplugRejection: Error, Equatable {
   case read(DeviceRootInventoryReadRejection)
   /// The wire batch decoded but is inconsistent with the mirror's exact
   /// machine history. No registry mutation or driver invocation occurred.

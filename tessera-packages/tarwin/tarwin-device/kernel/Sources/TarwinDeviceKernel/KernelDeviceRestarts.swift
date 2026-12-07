@@ -654,6 +654,30 @@ extension KernelDeviceSpace {
     restarts: UnsafePointer<KernelDeviceRestarts>, teardown: P, hardware: H,
     inventory: (borrowing HardwareRegistry) -> DeviceHotplugInventory?
   ) -> DeviceHotplugPublication {
+    var dma = NoDeviceDma()
+    var doorbells = NoDeviceDoorbells()
+    return unsafe publishHotplug(
+      restarts: restarts, teardown: teardown, hardware: hardware, dma: &dma,
+      doorbells: &doorbells, inventory: inventory)
+  }
+
+  /// The same, for a machine whose slots carry DMA domains and doorbell
+  /// grants. The commit retires those exact object-owned mappings inside
+  /// the registry's mandatory group teardown order, and every group whose
+  /// revocation completes immediately withdraws its slot object: a driver
+  /// that keeps or never closes the handle cannot pin the dead lease's
+  /// object state. `dma` and `doorbells` are used synchronously under the
+  /// device lock and must not reenter this space.
+  // Invariant: As above; the hardware pointers are confined to this call.
+  @_semantics("tarwin.context.any")
+  public func publishHotplug<
+    P: GroupTeardown, H: DeviceRestartHardware, D: DeviceDmaHardware,
+    B: DeviceDoorbellHardware
+  >(
+    restarts: UnsafePointer<KernelDeviceRestarts>, teardown: P, hardware: H,
+    dma: inout D, doorbells: inout B,
+    inventory: (borrowing HardwareRegistry) -> DeviceHotplugInventory?
+  ) -> DeviceHotplugPublication {
     let staged = reconcile { registry -> Bool in
       registry.freeze()
       guard let snapshot = inventory(registry) else { return false }
@@ -661,8 +685,9 @@ extension KernelDeviceSpace {
         snapshot.devices, replaced: snapshot.replaced, reason: snapshot.removalReason)
     }
     guard staged else { return .inventoryRefused }
-    return unsafe commit(restarts: restarts, teardown: teardown, hardware: hardware)
-      ? .committed : .commitPending
+    return unsafe commit(
+      restarts: restarts, teardown: teardown, hardware: hardware, dma: &dma,
+      doorbells: &doorbells) ? .committed : .commitPending
   }
 
   /// Commit the staged inventory (Tarwin §19.1) on a machine with
@@ -678,26 +703,60 @@ extension KernelDeviceSpace {
   public func commit<P: GroupTeardown, H: DeviceRestartHardware>(
     restarts: UnsafePointer<KernelDeviceRestarts>, teardown: P, hardware: H
   ) -> Bool {
-    var steps = unsafe RestartTeardown(
-      restarts: restarts, inner: teardown, hardware: hardware, announce: false)
-    let committed = reconcile { registry -> Bool in
-      let before = registry.revision
-      guard registry.commit(&steps) else { return false }
-      guard registry.revision != before else { return true }
-      // What the step to the new revision removed: no more than changed.
-      var index = 0
-      while let event = registry.event(at: index) {
-        if case .removed(let node, _) = event {
-          unsafe restarts.pointee.removed(node: node, hardware: &steps.hardware)
+    var dma = NoDeviceDma()
+    var doorbells = NoDeviceDoorbells()
+    return unsafe commit(
+      restarts: restarts, teardown: teardown, hardware: hardware, dma: &dma,
+      doorbells: &doorbells)
+  }
+
+  /// The same, for a machine whose slots carry DMA domains and doorbell
+  /// grants. Both are retired inside the affected group's ordered teardown;
+  /// the exact completed group revocation is reported by the registry and
+  /// queues only that slot object for withdrawal. False while any step is
+  /// unfinished, with completed unmaps remaining idempotently retired.
+  // Invariant: As above; the hardware pointers are confined to this call.
+  @_semantics("tarwin.context.any")
+  public func commit<
+    P: GroupTeardown, H: DeviceRestartHardware, D: DeviceDmaHardware,
+    B: DeviceDoorbellHardware
+  >(
+    restarts: UnsafePointer<KernelDeviceRestarts>, teardown: P, hardware: H,
+    dma: inout D, doorbells: inout B
+  ) -> Bool {
+    withUnsafePointer(to: self) { space in
+      withUnsafeMutablePointer(to: &dma) { dma in
+        withUnsafeMutablePointer(to: &doorbells) { doorbells in
+          var restart = unsafe RestartTeardown(
+            restarts: restarts, inner: teardown, hardware: hardware, announce: false)
+          var steps = unsafe KernelHotplugTeardown(
+            space: space, inner: restart, dma: dma, doorbells: doorbells)
+          let committed = reconcile { registry -> Bool in
+            let before = registry.revision
+            guard
+              registry.commit(&steps, revoked: { group in
+                unsafe space.pointee.withdrawGroup(group)
+              })
+            else { return false }
+            guard registry.revision != before else { return true }
+            // What the step to the new revision removed: no more than changed.
+            var index = 0
+            while let event = registry.event(at: index) {
+              if case .removed(let node, _) = event {
+                unsafe restarts.pointee.removed(node: node, hardware: &steps.inner.hardware)
+              }
+              index += 1
+            }
+            return true
+          }
+          // The groups that stayed report their restart now, whether or not
+          // the commit has finished: their requests are already kept.
+          unsafe restarts.pointee.poll(
+            limit: restarts.pointee.waitingCount, hardware: &steps.inner.hardware)
+          return committed
         }
-        index += 1
       }
-      return true
     }
-    // The groups that stayed report their restart now, whether or not the
-    // commit has finished: their requests are already kept.
-    unsafe restarts.pointee.poll(limit: restarts.pointee.waitingCount, hardware: &steps.hardware)
-    return committed
   }
 }
 

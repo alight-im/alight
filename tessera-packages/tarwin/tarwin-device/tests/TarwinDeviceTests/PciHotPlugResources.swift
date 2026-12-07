@@ -19,6 +19,15 @@ private struct Card {
   var memoryWindow: UInt32 = 0x0000_fff0
   var prefetchableWindow: UInt32 = 0x0000_fff0
   var prefetchableBaseHigh: UInt32 = 0, prefetchableLimitHigh: UInt32 = 0
+  /// The dword at 0x1c: byte 0 the I/O base, byte 1 the I/O limit, the high
+  /// half the secondary status the model never raises. Bit 0 of the base
+  /// byte is the 32-bit decode type nibble.
+  var ioWindow: UInt32 = 0
+  /// The dword at 0x30: I/O base and limit upper words.
+  var ioUpper: UInt32 = 0
+  /// Additional aligned dwords: conventional capability-list entries,
+  /// PCI Express device registers and extended capabilities.
+  var registers: [UInt32: UInt32] = [:]
 
   func memory32(_ index: Int, size: UInt32, prefetchable: Bool = false) -> Card {
     var copy = self
@@ -33,9 +42,9 @@ private struct Card {
     copy.flags[index] = 4 | (prefetchable ? 8 : 0)
     return copy
   }
-  func io(_ index: Int) -> Card {
+  func io(_ index: Int, size: UInt32 = 0x100, wide: Bool = true) -> Card {
     var copy = self
-    copy.masks[index] = 0xffff_ff00
+    copy.masks[index] = wide ? ~(size - 1) : ~(size - 1) & 0xffff
     copy.flags[index] = 1
     return copy
   }
@@ -50,6 +59,33 @@ private struct Card {
     copy.header |= 0x80
     return copy
   }
+  /// A conventional PCI Express capability at 0x40. The test machine needs
+  /// only the capability-list link, Device Capabilities 2 and Device Control
+  /// 2 words the forwarding logic reads.
+  func pciExpress(ariForwarding: Bool = false, enabled: Bool = false) -> Card {
+    var copy = self
+    copy.command |= 0x0010_0000
+    copy.registers[0x34] = 0x40
+    copy.registers[0x40] = 0x10
+    copy.registers[0x64] = ariForwarding ? 0x20 : 0
+    copy.registers[0x68] = enabled ? 0x20 : 0
+    return copy
+  }
+  /// An ARI extended capability at 0x100 whose next-function field is
+  /// `next` (zero ends the chain).
+  func ari(next: UInt8) -> Card {
+    var copy = self
+    copy.registers[0x100] = 0x000e
+    copy.registers[0x104] = UInt32(next) << 8
+    return copy
+  }
+  /// Malformed extended-capability evidence: a first header whose next
+  /// pointer goes backwards, so the ARI capability is unreachable.
+  var malformedExtendedCapabilities: Card {
+    var copy = self
+    copy.registers[0x100] = 0x1000_0001
+    return copy
+  }
   /// A PCI-to-PCI bridge whose prefetchable window can use 64-bit addresses.
   static func bridge() -> Card {
     var bridge = Card()
@@ -61,7 +97,7 @@ private struct Card {
   /// A port on bus `primary` forwarding `memory` and `prefetchable`.
   static func port(
     primary: UInt32 = 0, secondary: UInt32 = 1, subordinate: UInt32? = nil,
-    memory: Range<UInt64>?, prefetchable: Range<UInt64>?
+    memory: Range<UInt64>?, prefetchable: Range<UInt64>?, io: Range<UInt64>? = nil
   ) -> Card {
     var port = Card()
     port.identity = 0x000c_1b36
@@ -77,6 +113,13 @@ private struct Card {
         | UInt32(prefetchable.lowerBound >> 16 & 0xfff0) | 1
       port.prefetchableBaseHigh = UInt32(prefetchable.lowerBound >> 32)
       port.prefetchableLimitHigh = UInt32((prefetchable.upperBound - 1) >> 32)
+    }
+    if let io {
+      port.ioWindow =
+        (UInt32((io.upperBound - 1) >> 12) & 0xf) << 12 | (UInt32(io.lowerBound >> 12) & 0xf) << 4
+      port.ioUpper =
+        UInt32(truncatingIfNeeded: (io.upperBound - 1) >> 16) << 16
+        | UInt32(truncatingIfNeeded: io.lowerBound >> 16)
     }
     return port
   }
@@ -97,6 +140,7 @@ private struct Machine: PciEnumerationAccess {
     guard let card = functions[UInt32(segment) << 16 | UInt32(requester)] else {
       return 0xffff_ffff
     }
+    if let value = card.registers[offset] { return value }
     switch offset {
     case 0x00: return card.identity
     case 0x04: return card.command
@@ -106,10 +150,12 @@ private struct Machine: PciEnumerationAccess {
       let index = Int(offset - 0x10) / 4
       return card.bars[index] | card.flags[index]
     case 0x18 where card.header & 0x7f == 1: return card.buses
+    case 0x1c where card.header & 0x7f == 1: return card.ioWindow
     case 0x20 where card.header & 0x7f == 1: return card.memoryWindow
     case 0x24 where card.header & 0x7f == 1: return card.prefetchableWindow
     case 0x28 where card.header & 0x7f == 1: return card.prefetchableBaseHigh
     case 0x2c where card.header & 0x7f == 1: return card.prefetchableLimitHigh
+    case 0x30 where card.header & 0x7f == 1: return card.ioUpper
     default: return 0
     }
   }
@@ -117,18 +163,37 @@ private struct Machine: PciEnumerationAccess {
     accesses += 1
     let key = UInt32(segment) << 16 | UInt32(requester)
     guard functions[key] != nil else { return }
+    if functions[key]!.registers[offset] != nil {
+      if offset == 0x68, (functions[key]!.registers[0x40] ?? 0) & 0xff == 0x10 {
+        functions[key]!.registers[offset] =
+          (functions[key]!.registers[offset]! & 0xffff_0000) | (value & 0xffff)
+      } else {
+        functions[key]!.registers[offset] = value
+      }
+      return
+    }
     let type = functions[key]!.header & 0x7f
     switch offset {
-    case 0x04: functions[key]!.command = value & 0xffff
+    case 0x04:
+      // The Capabilities List status bit is read-only hardware evidence;
+      // the command write must not erase it in the model.
+      functions[key]!.command =
+        (functions[key]!.command & 0x0010_0000) | (value & 0xffff)
     case 0x18 where type == 1:
       functions[key]!.buses = value
       let secondary = UInt16((value >> 8) & 0xff)
       let subordinate = UInt16((value >> 16) & 0xff)
       if secondary <= subordinate { visibleBuses.formUnion(secondary...subordinate) }
+    case 0x1c where type == 1:
+      // The byte registers keep their type nibbles, which are hardware
+      // evidence of the decode width rather than writable control.
+      let typeNibble = functions[key]!.ioWindow & 0x1
+      functions[key]!.ioWindow = (value & 0xffff) | typeNibble
     case 0x20 where type == 1: functions[key]!.memoryWindow = value
     case 0x24 where type == 1: functions[key]!.prefetchableWindow = value
     case 0x28 where type == 1: functions[key]!.prefetchableBaseHigh = value
     case 0x2c where type == 1: functions[key]!.prefetchableLimitHigh = value
+    case 0x30 where type == 1: functions[key]!.ioUpper = value
     case 0x10...0x24 where type == 0, 0x10...0x14:
       let index = Int(offset - 0x10) / 4
       if functions[key]!.command & 3 != 0 { barWritesWhileDecoding += 1 }
@@ -153,11 +218,11 @@ final class PciHotPlugResourceTests: XCTestCase {
   private func machine(
     memory: Range<UInt64>? = 0xe000_0000..<0xe020_0000,
     prefetchable: Range<UInt64>? = 0x80_0000_0000..<0x80_1000_0000,
-    subordinate: UInt32? = nil
+    subordinate: UInt32? = nil, io: Range<UInt64>? = nil
   ) -> Machine {
     var machine = Machine()
     machine.functions[0x0008] = .port(
-      subordinate: subordinate, memory: memory, prefetchable: prefetchable)
+      subordinate: subordinate, memory: memory, prefetchable: prefetchable, io: io)
     return machine
   }
 
@@ -166,12 +231,13 @@ final class PciHotPlugResourceTests: XCTestCase {
   /// every other.
   private func check(
     _ assignment: PciHotPlugAssignment, _ machine: Machine, memory: Range<UInt64>?,
-    prefetchable: Range<UInt64>?, granule: UInt64 = 4096, file: StaticString = #filePath,
-    line: UInt = #line
+    prefetchable: Range<UInt64>?, granule: UInt64 = 4096, io: Range<UInt64>? = nil,
+    file: StaticString = #filePath, line: UInt = #line
   ) {
     XCTAssertEqual(machine.barWritesWhileDecoding, 0, file: file, line: line)
     XCTAssertEqual(machine.strayReads, 0, file: file, line: line)
     var spans: [Range<UInt64>] = []
+    var ioSpans: [Range<UInt64>] = []
     for bar in assignment.placed {
       let key = UInt32(bar.bus) << 8 | UInt32(bar.device) << 3 | UInt32(bar.function)
       let card = machine.functions[key]!
@@ -180,8 +246,18 @@ final class PciHotPlugResourceTests: XCTestCase {
       let wide = card.flags[index] & 4 != 0
       if wide { held |= UInt64(card.bars[index + 1]) << 32 }
       XCTAssertEqual(held, bar.range.base, file: file, line: line)
-      XCTAssertEqual(bar.range.base & (max(bar.range.length, granule) - 1), 0, file: file, line: line)
       let end = bar.range.base + bar.range.length
+      if bar.ioPort {
+        // A port aperture owes no page: its own size is its alignment, the
+        // architected port space its ceiling, the forwarded window its home.
+        XCTAssertEqual(bar.range.base & (bar.range.length - 1), 0, file: file, line: line)
+        XCTAssertLessThanOrEqual(end, 0x1_0000, file: file, line: line)
+        let inIo = io.map { $0.lowerBound <= bar.range.base && end <= $0.upperBound } ?? false
+        XCTAssertTrue(inIo, file: file, line: line)
+        ioSpans.append(bar.range.base..<end)
+        continue
+      }
+      XCTAssertEqual(bar.range.base & (max(bar.range.length, granule) - 1), 0, file: file, line: line)
       let inMemory = memory.map { $0.lowerBound <= bar.range.base && end <= $0.upperBound } ?? false
       let inPrefetchable =
         prefetchable.map { $0.lowerBound <= bar.range.base && end <= $0.upperBound } ?? false
@@ -191,6 +267,10 @@ final class PciHotPlugResourceTests: XCTestCase {
     }
     spans.sort { $0.lowerBound < $1.lowerBound }
     for (before, after) in zip(spans, spans.dropFirst()) {
+      XCTAssertLessThanOrEqual(before.upperBound, after.lowerBound, file: file, line: line)
+    }
+    ioSpans.sort { $0.lowerBound < $1.lowerBound }
+    for (before, after) in zip(ioSpans, ioSpans.dropFirst()) {
       XCTAssertLessThanOrEqual(before.upperBound, after.lowerBound, file: file, line: line)
     }
     for bar in assignment.unplaced {
@@ -326,6 +406,98 @@ final class PciHotPlugResourceTests: XCTestCase {
     XCTAssertEqual(machine.functions[0x0101]!.command, 7)
   }
 
+  func testAriChainDiscoversOnlyItsExactFunctionsAndEnablesForwarding() throws {
+    var machine = machine()
+    var port = machine.functions[0x0008]!.pciExpress(ariForwarding: true)
+    port.registers[0x68] = 0xbeef_0000
+    machine.functions[0x0008] = port
+    machine.add(Card().memory32(0, size: 0x1000).multifunction.ari(next: 128))
+    machine.add(Card().memory32(0, size: 0x1000).ari(next: 255), function: 128)
+    machine.add(Card().memory32(0, size: 0x1000).ari(next: 0), function: 255)
+    // These requesters exist in the model but are not in the ARI chain. The
+    // chain is authoritative: they must neither be probed nor written.
+    machine.add(Card().memory32(0, size: 0x1000), function: 1)
+    machine.add(Card().memory32(0, size: 0x1000), function: 9)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.map(\.function), [0, 128, 255])
+    XCTAssertEqual(assignment.unplaced, [])
+    XCTAssertEqual(machine.functions[0x0008]?.registers[0x68], 0xbeef_0020)
+    for function: UInt32 in [0, 128, 255] {
+      XCTAssertEqual((machine.functions[0x100 | function]?.command ?? 0xff) & 7, 0)
+    }
+    for function: UInt32 in [1, 9] {
+      XCTAssertEqual((machine.functions[0x100 | function]?.command ?? 0) & 7, 7)
+      XCTAssertEqual(machine.functions[0x100 | function]?.bars[0], 0)
+    }
+  }
+
+  func testAriForwardingIsConfiguredOnEachRecursiveDownstreamBridge() throws {
+    var machine = machine(subordinate: 3)
+    machine.add(Card.bridge().pciExpress(ariForwarding: true), bus: 1)
+    machine.add(Card().memory32(0, size: 0x1000).ari(next: 128), bus: 2)
+    machine.add(Card().memory32(0, size: 0x1000).ari(next: 0), bus: 2, function: 128)
+    machine.add(Card().memory32(0, size: 0x1000), bus: 2, function: 1)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(
+      assignment.placed.filter { $0.bus == 2 }.map(\.function), [0, 128])
+    XCTAssertEqual(machine.functions[0x0100]?.registers[0x68], 0x20)
+    XCTAssertEqual((machine.functions[0x0201]?.command ?? 0) & 7, 7)
+    XCTAssertTrue(assignment.placed.allSatisfy { $0.function != 1 })
+  }
+
+  func testAriCapabilityIsIgnoredWithoutForwardingSupport() throws {
+    var machine = machine()
+    machine.add(Card().memory32(0, size: 0x1000).multifunction.ari(next: 128))
+    machine.add(Card().memory32(0, size: 0x1000), function: 1)
+    machine.add(Card().memory32(0, size: 0x1000), function: 128)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.map(\.function), [0, 1])
+    XCTAssertEqual((machine.functions[0x100 | 128]?.command ?? 0) & 7, 7)
+  }
+
+  func testConventionalMultifunctionCardClearsStaleAriForwarding() throws {
+    var machine = machine()
+    var port = machine.functions[0x0008]!.pciExpress(ariForwarding: true, enabled: true)
+    port.registers[0x68] = 0x5a00_0020
+    machine.functions[0x0008] = port
+    machine.add(Card().memory32(0, size: 0x1000).multifunction)
+    machine.add(Card().memory32(0, size: 0x1000), function: 1)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.map(\.function), [0, 1])
+    XCTAssertEqual(machine.functions[0x0008]?.registers[0x68], 0x5a00_0000)
+  }
+
+  func testNonMonotonicAriChainEndsWithoutRepetitionOrConventionalFanout() throws {
+    var machine = machine()
+    machine.functions[0x0008] = machine.functions[0x0008]!.pciExpress(ariForwarding: true)
+    machine.add(Card().memory32(0, size: 0x1000).multifunction.ari(next: 4))
+    machine.add(Card().memory32(0, size: 0x1000).ari(next: 4), function: 4)
+    machine.add(Card().memory32(0, size: 0x1000), function: 1)
+    machine.add(Card().memory32(0, size: 0x1000), function: 8)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.map(\.function), [0, 4])
+    XCTAssertEqual((machine.functions[0x100 | 1]?.command ?? 0) & 7, 7)
+    XCTAssertEqual((machine.functions[0x100 | 8]?.command ?? 0) & 7, 7)
+  }
+
+  func testMalformedExtendedCapabilityListFallsBackToConventionalFunctions() throws {
+    var machine = machine()
+    machine.functions[0x0008] = machine.functions[0x0008]!.pciExpress(ariForwarding: true)
+    machine.add(
+      Card().memory32(0, size: 0x1000).multifunction.malformedExtendedCapabilities)
+    machine.add(Card().memory32(0, size: 0x1000), function: 1)
+    machine.add(Card().memory32(0, size: 0x1000), function: 128)
+
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.map(\.function), [0, 1])
+    XCTAssertEqual((machine.functions[0x100 | 128]?.command ?? 0) & 7, 7)
+  }
+
   func testSmallAperturesNeverShareAGranule() throws {
     for granule: UInt64 in [4096, 16384, 65536] {
       var machine = machine()
@@ -447,6 +619,158 @@ final class PciHotPlugResourceTests: XCTestCase {
     XCTAssertEqual(machine.functions[0x0100]!.bars[0], 0)
   }
 
+  func testIoBarsAreAssignedInsideThePortWindow() throws {
+    var machine = machine(io: 0x4000..<0x8000)
+    machine.add(Card().io(0).io(1, size: 0x400).memory32(2, size: 0x1000).multifunction)
+    machine.add(Card().io(0, size: 0x40, wide: false), function: 1)
+    let assignment = try XCTUnwrap(machine.assign())
+    let ioBars = assignment.placed.filter(\.ioPort)
+    XCTAssertEqual(ioBars.count, 3)
+    XCTAssertEqual(assignment.unplaced, [])
+    // Largest first inside the window, each at its own natural alignment.
+    XCTAssertEqual(ioBars.map(\.range.length).sorted(), [0x40, 0x100, 0x400])
+    for bar in ioBars {
+      XCTAssertGreaterThanOrEqual(bar.range.base, 0x4000)
+      XCTAssertLessThanOrEqual(bar.range.base + bar.range.length, 0x8000)
+    }
+    check(
+      assignment, machine, memory: 0xe000_0000..<0xe020_0000,
+      prefetchable: 0x80_0000_0000..<0x80_1000_0000, io: 0x4000..<0x8000)
+  }
+
+  func testIoBarWithoutAnyWindowIsUnroutableEvidenceRatherThanShortage() throws {
+    var machine = machine()
+    machine.add(Card().io(0).memory32(1, size: 0x1000))
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.map(\.index), [1])
+    XCTAssertEqual(
+      assignment.unplaced,
+      [.init(bus: 1, function: 0, index: 0, reason: .ioPort)])
+  }
+
+  func testIoWindowThatCannotHoldEveryApertureIsAnExactShortage() throws {
+    // One 4 KiB window, two apertures that together exceed it: the larger
+    // is served, the smaller is named noRoom rather than ioPort because the
+    // machine does forward ports.
+    var machine = machine(io: 0x4000..<0x5000)
+    machine.add(Card().io(0, size: 0x1000).io(1, size: 0x100))
+    let assignment = try XCTUnwrap(machine.assign())
+    let ioBars = assignment.placed.filter(\.ioPort)
+    XCTAssertEqual(ioBars.count, 1)
+    XCTAssertEqual(ioBars.first?.index, 0)
+    XCTAssertEqual(
+      assignment.unplaced,
+      [.init(bus: 1, function: 0, index: 1, reason: .noRoom)])
+    check(
+      assignment, machine, memory: 0xe000_0000..<0xe020_0000,
+      prefetchable: 0x80_0000_0000..<0x80_1000_0000, io: 0x4000..<0x5000)
+  }
+
+  func testIoRoutingReachesAcrossASwitchHierarchy() throws {
+    var machine = machine(subordinate: 8, io: 0x4000..<0x8000)
+    machine.add(Card.bridge().multifunction)
+    machine.add(Card().io(0).memory32(1, size: 0x1000), bus: 2)
+    machine.add(Card().io(0, size: 0x1000), bus: 2, device: 4)
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.placed.filter(\.ioPort).count, 2)
+    XCTAssertEqual(assignment.unplaced, [])
+    let bridge = try XCTUnwrap(assignment.bridgeTopology.first)
+    let ioWindow = try XCTUnwrap(bridge.io)
+    // The window is whole 4 KiB granules inside the port's own window.
+    XCTAssertEqual(ioWindow.base & 0xfff, 0)
+    XCTAssertEqual(ioWindow.length & 0xfff, 0)
+    XCTAssertGreaterThanOrEqual(ioWindow.base, 0x4000)
+    XCTAssertLessThanOrEqual(ioWindow.base + ioWindow.length, 0x8000)
+    // What the answer says is what the bridge registers hold, with the
+    // secondary status half untouched.
+    let bridgeCard = machine.functions[0x100]!
+    let baseByte = bridgeCard.ioWindow & 0xff
+    let limitByte = (bridgeCard.ioWindow >> 8) & 0xff
+    XCTAssertEqual(UInt64(baseByte & 0xf0) << 8, ioWindow.base)
+    XCTAssertEqual(UInt64(limitByte & 0xf0) << 8 | 0xfff, ioWindow.base + ioWindow.length - 1)
+    XCTAssertEqual(bridgeCard.ioWindow & 0xffff_0000, 0)
+    // Every port aperture below the bridge is inside its window.
+    for bar in assignment.placed where bar.ioPort {
+      XCTAssertGreaterThanOrEqual(bar.range.base, ioWindow.base)
+      XCTAssertLessThanOrEqual(bar.range.base + bar.range.length, ioWindow.base + ioWindow.length)
+    }
+    check(
+      assignment, machine, memory: 0xe000_0000..<0xe020_0000,
+      prefetchable: 0x80_0000_0000..<0x80_1000_0000, io: 0x4000..<0x8000)
+  }
+
+  func testABridgeWithoutIoNeedHasItsWindowClosed() throws {
+    var machine = machine(subordinate: 8, io: 0x4000..<0x8000)
+    machine.add(Card.bridge().multifunction)
+    machine.add(Card().memory32(0, size: 0x1000), bus: 2)
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(assignment.unplaced, [])
+    let bridgeCard = machine.functions[0x100]!
+    // Base above limit is the exact closed encoding, so a card exchange
+    // leaves no stale port routing behind.
+    let baseByte = bridgeCard.ioWindow & 0xff
+    let limitByte = (bridgeCard.ioWindow >> 8) & 0xff
+    XCTAssertGreaterThan(baseByte & 0xf0, limitByte & 0xf0)
+    XCTAssertNil(assignment.bridgeTopology.first?.io)
+  }
+
+  func testIoWindowDecodeIsExact() throws {
+    struct Access: PciEnumerationAccess {
+      var dword1c: UInt32 = 0
+      var dword30: UInt32 = 0
+      mutating func read32(segment: UInt16, requester: UInt16, offset: UInt32) -> UInt32 {
+        switch offset {
+        case 0x00: return 0x000c_1b36
+        case 0x0c: return 1 << 16
+        case 0x18: return 8 << 16 | 1 << 8
+        case 0x1c: return dword1c
+        case 0x30: return dword30
+        default: return 0
+        }
+      }
+      mutating func write32(segment: UInt16, requester: UInt16, offset: UInt32, value: UInt32) {}
+    }
+    var access = Access()
+    // Hardwired zero is no window at all.
+    var windows = PciBridgeMemoryWindows.read(segment: 0, requester: 0x0008, access: &access)
+    XCTAssertEqual(windows?.io, nil)
+    // 16-bit window 0x4000...0x4fff: base byte 0x40, limit byte 0x40.
+    access.dword1c = 0x4000 | 0x40
+    windows = PciBridgeMemoryWindows.read(segment: 0, requester: 0x0008, access: &access)
+    XCTAssertEqual(windows?.io, DeviceRange(base: 0x4000, length: 0x1000))
+    // Base above limit is closed.
+    access.dword1c = 0x0000 | 0x40 << 8 | 0x50
+    windows = PciBridgeMemoryWindows.read(segment: 0, requester: 0x0008, access: &access)
+    XCTAssertEqual(windows?.io, nil)
+    // Both type nibbles decode 32-bit: the upper words join the range.
+    access.dword1c = 0x41 << 8 | 0x41
+    access.dword30 = 0x1 << 16 | 0x1
+    windows = PciBridgeMemoryWindows.read(segment: 0, requester: 0x0008, access: &access)
+    XCTAssertEqual(windows?.io, DeviceRange(base: 0x1_4000, length: 0x1000))
+  }
+
+  func testAMalformedIoBarIsNamedAndTheRestServed() throws {
+    var machine = machine(io: 0x4000..<0x8000)
+    // A 256 KiB aperture is beyond the architected port space any machine
+    // can route; its implemented bits are not a size the specification
+    // allows here. Index 5's implemented bits leave holes in the decode,
+    // which is not a power-of-two aperture.
+    machine.add(
+      Card().typed(0, flags: 1, mask: 0xfffc_0000).io(1).memory32(2, size: 0x1000)
+        .typed(5, flags: 1, mask: 0xffff_f0f0))
+    let assignment = try XCTUnwrap(machine.assign())
+    XCTAssertEqual(
+      assignment.unplaced,
+      [
+        .init(bus: 1, function: 0, index: 0, reason: .malformed),
+        .init(bus: 1, function: 0, index: 5, reason: .malformed),
+      ])
+    XCTAssertEqual(assignment.placed.count, 2)
+    check(
+      assignment, machine, memory: 0xe000_0000..<0xe020_0000,
+      prefetchable: 0x80_0000_0000..<0x80_1000_0000, io: 0x4000..<0x8000)
+  }
+
   func testRandomCardsKeepEveryApertureApartAndInItsWindow() throws {
     var seed: UInt64 = 0x9e37_79b9_7f4a_7c15
     func next(_ bound: UInt64) -> UInt64 {
@@ -460,7 +784,13 @@ final class PciHotPlugResourceTests: XCTestCase {
       let prefetchableBase: UInt64 = high ? 0x80_0000_0000 : 0xf000_0000
       let prefetchable: Range<UInt64>? =
         next(4) == 0 ? nil : prefetchableBase..<prefetchableBase + (1 + next(16)) << 20
-      var machine = machine(memory: memory, prefetchable: prefetchable)
+      // The window, when there is one, always holds the most a machine of
+      // this shape can ask for: at most six small apertures a function, so
+      // alignment loses nothing and a shortage is never the io half of what
+      // the memory assertions below mean by noRoom.
+      let io: Range<UInt64>? =
+        next(2) == 0 ? nil : 0x4000..<0x4000 + (4 + next(9)) << 12
+      var machine = machine(memory: memory, prefetchable: prefetchable, io: io)
       let functions = 1 + next(4)
       var demand: UInt64 = 0
       for function in 0..<functions {
@@ -477,7 +807,7 @@ final class PciHotPlugResourceTests: XCTestCase {
             demand += max(size, 4096)
             index += 2
           case 2:
-            card = card.io(index)
+            card = card.io(index, size: UInt32(1) << (2 + next(7)), wide: next(2) == 0)
             index += 1
           default:
             card = card.memory32(index, size: UInt32(size), prefetchable: fetch)
@@ -488,11 +818,19 @@ final class PciHotPlugResourceTests: XCTestCase {
         machine.add(card, function: UInt32(function))
       }
       let assignment = try XCTUnwrap(machine.assign())
-      check(assignment, machine, memory: memory, prefetchable: prefetchable)
+      check(assignment, machine, memory: memory, prefetchable: prefetchable, io: io)
       // Everything a card asks for fits a memory window that is larger than
       // the sum: largest first loses nothing to alignment.
       if let memory, demand <= UInt64(memory.count) {
         XCTAssertFalse(assignment.unplaced.contains { $0.reason == .noRoom })
+      }
+      // Without a forwarded window every I/O BAR is unroutable evidence and
+      // none is placed; with one none is unroutable, because the window
+      // always holds them.
+      if io == nil {
+        XCTAssertFalse(assignment.placed.contains { $0.ioPort })
+      } else {
+        XCTAssertFalse(assignment.unplaced.contains { $0.reason == .ioPort })
       }
     }
   }

@@ -227,6 +227,9 @@ final class PciHotPlugOwnerTests: XCTestCase {
     }
     XCTAssertEqual(publication.event, .arrived)
     XCTAssertEqual(machine.wroteStatusThroughControlDword, 0)
+    let cardLocation = DeviceLocation.pci(segment: 0, requester: 0x0100)
+    let arrivalWindow = try! XCTUnwrap(publication.downstreamWindow)
+    XCTAssertTrue(arrivalWindow.contains(cardLocation))
 
     let assignment = try! XCTUnwrap(publication.assignment)
     XCTAssertEqual(assignment.placed.count, 1)
@@ -235,7 +238,6 @@ final class PciHotPlugOwnerTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(bar.range.base, 0xe000_0000)
     XCTAssertLessThanOrEqual(bar.range.base + bar.range.length, 0xe020_0000)
 
-    let cardLocation = DeviceLocation.pci(segment: 0, requester: 0x0100)
     let card = try! XCTUnwrap(
       publication.inventory.devices.first { $0.location == cardLocation })
     XCTAssertEqual(card.mmio.count, 1)
@@ -252,6 +254,49 @@ final class PciHotPlugOwnerTests: XCTestCase {
     let cardIndex = try! XCTUnwrap(
       publication.inventory.devices.firstIndex { $0.location == cardLocation })
     XCTAssertLessThan(portIndex, cardIndex)
+  }
+
+  /// The downstream window the replacement-generation rule needs is exact
+  /// register evidence of the same serialized service: after arrival
+  /// assignment it covers the card's bus and nothing outside the port's
+  /// hierarchy.
+  func testDownstreamWindowCoversTheArrivedHierarchyExactly() {
+    let machine = OwnerMachine()
+    guard var owner = PciHotPlugPortOwner(
+      access: machine, segment: 0, port: machine.port, facts: ownerFacts(), input: ownerInput())
+    else { return XCTFail("valid host input was refused") }
+    // Before any card is enumerated the window is still the bridge's own
+    // register evidence; here firmware left a valid one-bus hierarchy.
+    let initial = try! XCTUnwrap(owner.downstreamWindow())
+    XCTAssertEqual(initial.secondary, 1)
+    XCTAssertEqual(initial.subordinate, 3)
+    XCTAssertTrue(initial.contains(.pci(segment: 0, requester: 0x0100)))
+    XCTAssertFalse(initial.contains(.pci(segment: 0, requester: machine.port)))
+    XCTAssertTrue(owner.start())
+
+    machine.insertCard()
+    let outcome = nextOutcome(&owner, machine: machine)
+    guard case .published = outcome else {
+      XCTFail("arrival produced \(outcome)")
+      return
+    }
+    let window = try! XCTUnwrap(owner.downstreamWindow())
+    XCTAssertTrue(window.contains(.pci(segment: 0, requester: 0x0100)))
+    // The port itself is upstream of its own window, never inside it.
+    XCTAssertFalse(window.contains(.pci(segment: 0, requester: machine.port)))
+  }
+
+  /// A non-completing read of the port's bus-number register is not topology
+  /// evidence. Treating all ones as secondary/subordinate bus 255 would make
+  /// a vanished or inaccessible port manufacture replacement evidence for a
+  /// bus it never proved downstream.
+  func testDownstreamWindowRejectsNonCompletingBusRegisterEvidence() {
+    let machine = OwnerMachine()
+    guard let owner = PciHotPlugPortOwner(
+      access: machine, segment: 0, port: machine.port, facts: ownerFacts(), input: ownerInput())
+    else { return XCTFail("valid host input was refused") }
+    machine.functions.removeValue(forKey: UInt32(machine.port))
+    XCTAssertNil(owner.downstreamWindow())
   }
 
   func testRemovalPublishesCompleteInventoryWithoutAssigningResources() {
@@ -274,6 +319,12 @@ final class PciHotPlugOwnerTests: XCTestCase {
     }
     XCTAssertEqual(publication.event, .removed(.surprise))
     XCTAssertNil(publication.assignment)
+    // Removal carries the pre-power-down topology evidence separately from
+    // the new inventory: the card is absent from the machine, but its former
+    // downstream window is exactly what marks a same-looking reinsertion as
+    // a fresh hardware generation.
+    let removalWindow = try! XCTUnwrap(publication.downstreamWindow)
+    XCTAssertTrue(removalWindow.contains(.pci(segment: 0, requester: 0x0100)))
     XCTAssertNil(
       publication.inventory.devices.first {
         $0.location == .pci(segment: 0, requester: 0x0100)

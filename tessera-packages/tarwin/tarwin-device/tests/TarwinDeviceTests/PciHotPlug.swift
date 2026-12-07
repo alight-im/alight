@@ -9,11 +9,14 @@ import XCTest
 private final class SlotMachine {
   var clock: UInt64 = 5_000_000_000
   var hasButton = true, hasPower = true, hasIndicators = true
+  var hasMrl = false, hasInterlock = false
   var noCommandCompleted = false, linkReporting = true
   /// Power off, both indicators off.
   var control: UInt16 = 0x07c0
   var latched: UInt16 = 0
   var cardPresent = false
+  var mrlOpen = false
+  var interlockEngaged = false
   var portPresent = true
   var identity: UInt32 = 0x1042_1af4
   var trainingNanoseconds: UInt64 = 20_000_000
@@ -31,13 +34,14 @@ private final class SlotMachine {
   private var linkUpAt: UInt64 = 0
 
   var writesWhileBusy = 0, touchedTooEarly = 0, repoweredTooSoon = 0, askedWithoutLink = 0
+  var badInterlockWrites = 0, interlockToggles = 0
   var controlWrites = 0, services = 0, accesses = 0
 
   var powered: Bool { !hasPower || control & 0x400 == 0 }
   var powerIndicator: UInt16 { control >> 8 & 3 }
   var attentionIndicator: UInt16 { control >> 6 & 3 }
   private var linkActive: Bool {
-    guard powered, cardPresent, !linkBroken, let poweredAt else { return false }
+    guard powered, cardPresent, !(hasMrl && mrlOpen), !linkBroken, let poweredAt else { return false }
     return clock >= poweredAt + trainingNanoseconds
   }
   /// Bring the latches up to the clock.
@@ -68,6 +72,7 @@ private final class SlotMachine {
     var mask: UInt16 = 0
     if control & 0x01 != 0 { mask |= 0x01 }
     if control & 0x02 != 0 { mask |= 0x02 }
+    if control & 0x04 != 0 { mask |= 0x04 }
     if control & 0x08 != 0 { mask |= 0x08 }
     if control & 0x10 != 0 { mask |= 0x10 }
     if control & 0x1000 != 0 { mask |= 0x100 }
@@ -89,6 +94,20 @@ private final class SlotMachine {
   }
   func press() { latched |= 0x01 }
   func powerFault() { latched |= 0x02 }
+  func openLatch() {
+    refresh()
+    guard !mrlOpen else { return }
+    mrlOpen = true
+    latched |= 0x04
+    refresh()
+  }
+  func closeLatch() {
+    refresh()
+    guard mrlOpen else { return }
+    mrlOpen = false
+    latched |= 0x04
+    refresh()
+  }
   /// A card firmware brought up before the kernel started.
   func bootWithCard() {
     cardPresent = true
@@ -124,11 +143,15 @@ private final class SlotMachine {
       var slot: UInt32 = 0x40 | 7 << 19
       if hasButton { slot |= 0x01 }
       if hasPower { slot |= 0x02 }
+      if hasMrl { slot |= 0x04 }
       if hasIndicators { slot |= 0x18 }
+      if hasInterlock { slot |= 1 << 17 }
       if noCommandCompleted { slot |= 1 << 18 }
       return slot
     case 0x58:
-      let levels: UInt16 = cardPresent ? 0x40 : 0
+      var levels: UInt16 = cardPresent ? 0x40 : 0
+      if hasMrl, mrlOpen { levels |= 0x20 }
+      if hasInterlock, interlockEngaged { levels |= 0x80 }
       return UInt32(control) | UInt32(latched | levels) << 16
     default: return 0
     }
@@ -148,8 +171,13 @@ private final class SlotMachine {
     precondition(offset == 0x58)
     controlWrites += 1
     if commandAt != nil, !noCommandCompleted { writesWhileBusy += 1 }
+    if value & 0x0800 != 0, !hasInterlock { badInterlockWrites += 1 }
     let wasPowered = powered
-    control = value
+    control = value & ~0x0800
+    if value & 0x0800 != 0, hasInterlock {
+      interlockEngaged.toggle()
+      interlockToggles += 1
+    }
     if !noCommandCompleted { commandAt = clock }
     if hasPower, powered != wasPowered {
       if powered {
@@ -222,13 +250,18 @@ final class PciHotPlugTests: XCTestCase {
     XCTAssertEqual(machine.touchedTooEarly, 0, "a function was asked too early", file: file, line: line)
     XCTAssertEqual(machine.repoweredTooSoon, 0, "power came back too soon", file: file, line: line)
     XCTAssertEqual(machine.askedWithoutLink, 0, "a function was asked without a link", file: file, line: line)
+    XCTAssertEqual(machine.badInterlockWrites, 0, "the interlock pulse was written on a slot without one", file: file, line: line)
   }
 
   func testOnlyAHotPlugCapableSlotIsDiscovered() {
     let machine = SlotMachine()
+    machine.hasMrl = true
+    machine.hasInterlock = true
     let facts = PciHotPlugSlotFacts.discover(read: { machine.read(.bridge, $0) })
     XCTAssertEqual(facts?.physicalSlot, 7)
     XCTAssertEqual(facts?.attentionButton, true)
+    XCTAssertEqual(facts?.mrlSensor, true)
+    XCTAssertEqual(facts?.electromechanicalInterlock, true)
     // An endpoint, a port without a slot, a slot that is not hot-plug
     // capable, a looping list and an absent function have none.
     func changed(_ change: @escaping (UInt32, UInt32?) -> UInt32?) -> PciHotPlugSlotFacts? {
@@ -261,6 +294,84 @@ final class PciHotPlugTests: XCTestCase {
     XCTAssertEqual(slot.phase, .on)
     XCTAssertNil(slot.wake)
     XCTAssertLessThan(machine.services, 200)
+    assertClean(machine)
+  }
+
+  func testAnOpenRetentionLatchIsAbsenceAndClosingItArrives() {
+    let machine = SlotMachine()
+    machine.hasMrl = true
+    machine.mrlOpen = true
+    var slot = makeSlot(machine)
+    machine.insert()
+    XCTAssertEqual(runSlot(&slot, machine, for: 2_000_000_000), [])
+    XCTAssertFalse(machine.powered)
+    XCTAssertEqual(slot.phase, .empty)
+    machine.closeLatch()
+    XCTAssertEqual(runSlot(&slot, machine, for: 3_000_000_000), [.arrived])
+    XCTAssertTrue(machine.powered)
+    machine.openLatch()
+    let writes = machine.controlWrites
+    XCTAssertEqual(slot.service(), .removed(.surprise))
+    XCTAssertEqual(machine.controlWrites, writes, "removal is reported before slot state is written")
+    XCTAssertEqual(runSlot(&slot, machine, for: 2_000_000_000), [])
+    XCTAssertFalse(machine.powered)
+    XCTAssertEqual(slot.phase, .empty)
+    machine.closeLatch()
+    XCTAssertEqual(runSlot(&slot, machine, for: 3_000_000_000), [.arrived])
+    assertClean(machine)
+  }
+
+  func testTheInterlockFollowsServiceAuthorityExactlyOncePerTransition() {
+    let machine = SlotMachine()
+    machine.hasInterlock = true
+    machine.noCommandCompleted = true
+    machine.bootWithCard()
+    var slot = makeSlot(machine)
+    XCTAssertEqual(runSlot(&slot, machine, for: 10_000_000), [])
+    XCTAssertTrue(machine.interlockEngaged)
+    XCTAssertEqual(machine.interlockToggles, 1)
+    machine.press()
+    XCTAssertEqual(runSlot(&slot, machine, for: 6_000_000_000), [.removalRequested])
+    XCTAssertTrue(machine.interlockEngaged, "the card stays locked while its driver is stopped")
+    XCTAssertEqual(machine.interlockToggles, 1)
+    XCTAssertTrue(slot.release())
+    XCTAssertEqual(runSlot(&slot, machine, for: 2_000_000_000), [.removed(.orderly)])
+    XCTAssertFalse(machine.interlockEngaged)
+    XCTAssertEqual(machine.interlockToggles, 2)
+    machine.press()
+    XCTAssertEqual(runSlot(&slot, machine, for: 8_000_000_000), [.arrived])
+    XCTAssertTrue(machine.interlockEngaged)
+    XCTAssertEqual(machine.interlockToggles, 3)
+    machine.pull()
+    XCTAssertEqual(runSlot(&slot, machine, for: 2_000_000_000), [.removed(.surprise)])
+    XCTAssertFalse(machine.interlockEngaged)
+    XCTAssertEqual(machine.interlockToggles, 4)
+    assertClean(machine)
+  }
+
+  func testStartAdoptsAnAlreadyEngagedInterlockWithoutTogglingItOpen() {
+    let machine = SlotMachine()
+    machine.hasInterlock = true
+    machine.interlockEngaged = true
+    machine.bootWithCard()
+    var slot = makeSlot(machine)
+    XCTAssertEqual(runSlot(&slot, machine, for: 10_000_000), [])
+    XCTAssertTrue(machine.interlockEngaged)
+    XCTAssertEqual(machine.interlockToggles, 0)
+    assertClean(machine)
+  }
+
+
+  func testStartKeepsAnUnpoweredCardsEngagedInterlockClosed() {
+    let machine = SlotMachine()
+    machine.hasInterlock = true
+    machine.interlockEngaged = true
+    machine.cardPresent = true
+    var slot = makeSlot(machine)
+    XCTAssertEqual(machine.interlockToggles, 0, "takeover is not a removal and must not unlock the card")
+    XCTAssertEqual(runSlot(&slot, machine, for: 3_000_000_000), [.arrived])
+    XCTAssertTrue(machine.interlockEngaged)
+    XCTAssertEqual(machine.interlockToggles, 0)
     assertClean(machine)
   }
 
@@ -457,6 +568,33 @@ final class PciHotPlugTests: XCTestCase {
     XCTAssertEqual(machine.touchedTooEarly, 0)
   }
 
+  func testAReplacementOrFlapBetweenLooksIsStillTheOldCardsRemoval() {
+    let machine = SlotMachine()
+    machine.hasMrl = true
+    machine.bootWithCard()
+    var slot = makeSlot(machine)
+    XCTAssertEqual(runSlot(&slot, machine, for: 10_000_000), [])
+    machine.pull()
+    machine.insert()
+    XCTAssertEqual(slot.service(), .removed(.surprise))
+    XCTAssertEqual(runSlot(&slot, machine, for: 5_000_000_000), [.arrived])
+    XCTAssertEqual(slot.phase, .on)
+
+    machine.openLatch()
+    machine.closeLatch()
+    machine.clock += machine.trainingNanoseconds
+    XCTAssertEqual(slot.service(), .removed(.surprise))
+    XCTAssertEqual(runSlot(&slot, machine, for: 5_000_000_000), [.arrived])
+
+    machine.linkBroken = true
+    machine.refresh()
+    machine.linkBroken = false
+    machine.refresh()
+    XCTAssertEqual(slot.service(), .removed(.surprise))
+    XCTAssertEqual(runSlot(&slot, machine, for: 5_000_000_000), [.arrived])
+    assertClean(machine)
+  }
+
   func testAPortThatIsGoneIsReportedAndNothingIsWritten() {
     let machine = SlotMachine()
     machine.bootWithCard()
@@ -493,16 +631,27 @@ final class PciHotPlugTests: XCTestCase {
     }
     for _ in 0..<40 {
       let machine = SlotMachine()
+      machine.hasMrl = random() & 1 == 0
+      machine.hasInterlock = random() & 1 == 0
       machine.trainingNanoseconds = random() % 200_000_000
       machine.deafNanoseconds = random() % 300_000_000
       machine.completionNanoseconds = 1 + random() % 50_000_000
       var slot = makeSlot(machine)
+      func logicallyPresent() -> Bool {
+        machine.cardPresent && !(machine.hasMrl && machine.mrlOpen)
+      }
       var serving = false, requested = false
       var arrivals = 0
       for _ in 0..<60 {
-        switch random() % 5 {
+        switch random() % 7 {
         case 0, 1: if !machine.cardPresent { machine.insert() }
         case 2: if machine.cardPresent { machine.pull() }
+        case 3:
+          if machine.hasMrl {
+            if machine.mrlOpen { machine.closeLatch() } else { machine.openLatch() }
+          } else {
+            machine.press()
+          }
         default: machine.press()
         }
         let events = runSlot(&slot, machine, for: random() % 7_000_000_000) { event, slot in
@@ -512,7 +661,7 @@ final class PciHotPlugTests: XCTestCase {
           switch event {
           case .arrived:
             XCTAssertFalse(serving)
-            XCTAssertTrue(machine.cardPresent && machine.powered)
+            XCTAssertTrue(logicallyPresent() && machine.powered)
             serving = true
             requested = false
             arrivals += 1
@@ -527,7 +676,7 @@ final class PciHotPlugTests: XCTestCase {
             XCTFail("\(event)")
           }
         }
-        if serving, !requested { XCTAssertTrue(machine.cardPresent && machine.powered) }
+        if serving, !requested { XCTAssertTrue(logicallyPresent() && machine.powered) }
         if !machine.cardPresent, slot.wake == nil { XCTAssertFalse(serving) }
       }
       XCTAssertGreaterThan(arrivals, 0)

@@ -22,16 +22,23 @@ public struct PciBridgeMemoryWindows: Equatable, Sendable {
   /// The non-prefetchable window, always below 4 GiB.
   public let memory: DeviceRange?
   public let prefetchable: DeviceRange?
+  /// The I/O port window, always inside the architected 64 KiB port space.
+  /// A bridge whose I/O base and limit registers both read zero implements
+  /// no I/O window at all: hardwired-zero registers and a genuine window at
+  /// port zero are indistinguishable, and firmware never forwards the legacy
+  /// ISA ports a window at zero would cover, so the pair is read as absent.
+  public let io: DeviceRange?
 
   public init(
     secondaryBus: UInt8, memory: DeviceRange?, prefetchable: DeviceRange?,
-    primaryBus: UInt8 = 0, subordinateBus: UInt8? = nil
+    primaryBus: UInt8 = 0, subordinateBus: UInt8? = nil, io: DeviceRange? = nil
   ) {
     self.primaryBus = primaryBus
     self.secondaryBus = secondaryBus
     self.subordinateBus = subordinateBus ?? secondaryBus
     self.memory = memory
     self.prefetchable = prefetchable
+    self.io = io
   }
 
   /// Read a bridge's bus numbers and memory windows. Nil when the function
@@ -69,9 +76,35 @@ public struct PciBridgeMemoryWindows: Equatable, Sendable {
       limit |= UInt64(read(&access, 0x2c)) << 32
     }
     let prefetchable = base <= limit ? DeviceRange(base: base, length: limit - base + 1) : nil
+
+    // The I/O window is byte-granular registers inside the dword at 0x1c:
+    // bits 7...4 of each byte carry address bits 15...12, bit 0 of each type
+    // nibble says the bridge decodes 32-bit port addresses. The window is
+    // 4 KiB granular. The range is read exactly, including the upper words
+    // when both type nibbles decode them; allocation nevertheless never
+    // routes a port above the architected 16-bit space, because no system
+    // architecture Tarwin runs on addresses ports above 64 KiB.
+    let ioDword = read(&access, 0x1c)
+    let ioBaseByte = ioDword & 0xff
+    let ioLimitByte = (ioDword >> 8) & 0xff
+    var io: DeviceRange?
+    if ioBaseByte != 0 || ioLimitByte != 0 {
+      // Bits 7...4 of the byte are address bits 15...12; the type nibble in
+      // bits 3...0 is not part of the address.
+      var ioBase = UInt64(ioBaseByte & 0xf0) << 8
+      var ioLimit = UInt64(ioLimitByte & 0xf0) << 8 | 0xfff
+      if ioBaseByte & 1 == 1, ioLimitByte & 1 == 1 {
+        let upper = read(&access, 0x30)
+        ioBase |= UInt64(upper & 0xffff) << 16
+        ioLimit |= UInt64(upper >> 16) << 16
+      }
+      if ioBase <= ioLimit {
+        io = DeviceRange(base: ioBase, length: ioLimit - ioBase + 1)
+      }
+    }
     return PciBridgeMemoryWindows(
       secondaryBus: UInt8(secondary), memory: memory, prefetchable: prefetchable,
-      primaryBus: UInt8(primary), subordinateBus: UInt8(subordinate))
+      primaryBus: UInt8(primary), subordinateBus: UInt8(subordinate), io: io)
   }
 }
 
@@ -83,9 +116,11 @@ public struct PciHotPlugBar: Equatable, Sendable {
   public let index: UInt8
   public let range: DeviceRange
   public let prefetchable: Bool
+  /// True for an I/O port BAR: its range is in the port space, not memory.
+  public let ioPort: Bool
   public init(
     bus: UInt8 = 0, device: UInt8 = 0, function: UInt8, index: UInt8,
-    range: DeviceRange, prefetchable: Bool
+    range: DeviceRange, prefetchable: Bool, ioPort: Bool = false
   ) {
     self.bus = bus
     self.device = device
@@ -93,12 +128,16 @@ public struct PciHotPlugBar: Equatable, Sendable {
     self.index = index
     self.range = range
     self.prefetchable = prefetchable
+    self.ioPort = ioPort
   }
 }
 
 /// Why a BAR of an arrived hierarchy has no address.
 public enum PciHotPlugUnplacedReason: Equatable, Sendable {
-  /// An I/O port BAR: the port forwards no port range to a hot-plugged card.
+  /// An I/O port BAR no bridge above it forwards an I/O window for. PCI
+  /// Express root ports commonly implement none; the aperture then stays
+  /// unassigned because there is no routing for it at all, which is exact
+  /// evidence rather than a shortage.
   case ioPort
   /// The BAR's size or type is not one the PCI specification allows.
   case malformed
@@ -147,12 +186,15 @@ public struct PciHotPlugBridge: Equatable, Sendable {
   public let subordinateBus: UInt8?
   public let memory: DeviceRange?
   public let prefetchable: DeviceRange?
+  /// The I/O port window programmed below the bridge, when the hierarchy
+  /// required one and the upstream windows could serve it.
+  public let io: DeviceRange?
   public let failure: PciHotPlugBridgeFailure?
 
   public init(
     bus: UInt8, device: UInt8, function: UInt8, secondaryBus: UInt8?,
     subordinateBus: UInt8?, memory: DeviceRange?, prefetchable: DeviceRange?,
-    failure: PciHotPlugBridgeFailure?
+    failure: PciHotPlugBridgeFailure?, io: DeviceRange? = nil
   ) {
     self.bus = bus
     self.device = device
@@ -162,6 +204,7 @@ public struct PciHotPlugBridge: Equatable, Sendable {
     self.memory = memory
     self.prefetchable = prefetchable
     self.failure = failure
+    self.io = io
   }
 }
 
@@ -197,6 +240,7 @@ private struct PciHotPlugBarRequest {
   var size: UInt64
   var wide: Bool
   var prefetchable: Bool
+  var io: Bool
   var base: UInt64?
 }
 
@@ -215,6 +259,12 @@ private struct PciHotPlugBridgeScan {
   var memory: DeviceRange?
   var prefetchable: DeviceRange?
   var prefetchable64: Bool
+  var ioNeed: UInt64 = 0
+  var ioAlignment: UInt64 = 1 << 12
+  var io: DeviceRange?
+  /// Bit 0 of the bridge's I/O base type nibble: the bridge decodes 32-bit
+  /// port addresses, so its upper base and limit words exist.
+  var io32: Bool
   var failure: PciHotPlugBridgeFailure?
 }
 
@@ -234,7 +284,18 @@ private struct PciHotPlugAllocationObject {
 /// first and is left that way: decode is the driver's to enable (section
 /// 19.2). Each BAR is sized, set to zero, and then given a range of its own
 /// size, or of `granule` when it is smaller, so that no two apertures share a
-/// page a driver could map. A prefetchable BAR goes into the containing
+/// page a driver could map. I/O port BARs are served the same way inside
+/// the I/O window firmware left on the port, at their own natural alignment
+/// because a port aperture is never memory-mapped and owes no page, and
+/// always inside the architected 16-bit port space. A bridge below the card
+/// whose hierarchy needs ports receives its own 4 KiB granular window,
+/// written with base above limit when there is nothing to forward, so a
+/// card exchange never leaves stale routing. A port that forwards no I/O
+/// window at all, the common PCI Express case, leaves every I/O BAR
+/// unassigned and named `ioPort`, exact unroutable evidence rather than a
+/// shortage.
+///
+/// A prefetchable BAR goes into the containing
 /// bridge's prefetchable window, the largest first. The other window serves
 /// the BARs that are not prefetchable, which may use no other, the largest
 /// first; a prefetchable BAR that found no room in its own window joins them
@@ -255,9 +316,16 @@ private struct PciHotPlugAllocationObject {
 /// exact topology. The bus range is never extended past the hot-plug port's
 /// firmware-programmed subordinate number.
 ///
-/// The work is bounded by the eight functions of device 0 on the first bus,
+/// The work is bounded by the 256 function numbers an ARI device can express
+/// (or the eight function numbers of conventional multifunction scanning),
 /// the 256 bus numbers and 32 device numbers PCI can express, and six BARs a
-/// function can have; it does not inspect unrelated devices.
+/// function can have; it does not inspect unrelated devices. When the
+/// downstream function 0 carries ARI evidence and the immediate upstream
+/// bridge supports forwarding, the scan enables that bridge bit and follows
+/// the authoritative next-function chain; absent or malformed function-0
+/// evidence leaves conventional multifunction behavior intact, while a
+/// non-monotonic chain ends the walk rather than inventing hardware or
+/// looping forever.
 public func assignHotPluggedBars<A: PciEnumerationAccess>(
   segment: UInt16, port: UInt16, granule: UInt64 = 4096, access: inout A
 ) -> Result<PciHotPlugAssignment, PciHotPlugAssignmentError> {
@@ -298,17 +366,124 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
   }
   func parentKey(_ bridge: Int?) -> Int { bridge.map { $0 + 1 } ?? 0 }
 
-  func scanBus(_ bus: UInt8, firstDeviceOnly: Bool, parentBridge: Int?) {
+  func directRead(_ requester: UInt16, _ offset: UInt32) -> UInt32 {
+    access.read32(segment: segment, requester: requester, offset: offset)
+  }
+  func directWrite(_ requester: UInt16, _ offset: UInt32, _ value: UInt32) {
+    access.write32(segment: segment, requester: requester, offset: offset, value: value)
+  }
+
+  /// The aligned position of one conventional capability of `requester`, or
+  /// nil when the capability list is absent or malformed. Configuration
+  /// access here is dword-granular, as it is throughout enumeration.
+  func capabilityOffset(_ requester: UInt16, _ id: UInt32) -> UInt32? {
+    let statusAndCommand = directRead(requester, 0x04)
+    guard statusAndCommand & 0x0010_0000 != 0 else { return nil }
+    var at = directRead(requester, 0x34) & 0xfc
+    var budget = 48
+    while at != 0 {
+      guard at >= 0x40, budget > 0 else { return nil }
+      budget -= 1
+      let head = directRead(requester, at)
+      if head & 0xff == id { return at }
+      at = head >> 8 & 0xfc
+    }
+    return nil
+  }
+
+  /// Configure the bridge at `requester` for the device number 0 below it.
+  /// ARI forwarding is enabled only when both sides offer it: enabling it
+  /// under a conventional multifunction device would make its conventional
+  /// function numbers unreachable, while leaving it enabled after such a
+  /// device replaces an ARI device would misroute conventional traffic. The
+  /// answer is whether ARI chain scanning may be used below this bridge.
+  func configureAriForwarding(_ requester: UInt16, deviceHasAri: Bool) -> Bool {
+    guard let express = capabilityOffset(requester, 0x10) else { return false }
+    let capabilities2 = directRead(requester, express &+ 0x24)
+    guard capabilities2 & 0x20 != 0 else { return false }
+    let control2Offset = express &+ 0x28
+    let control2 = directRead(requester, control2Offset)
+    var low = control2 & 0xffff
+    if deviceHasAri { low |= 0x20 } else { low &= ~UInt32(0x20) }
+    if low != control2 & 0xffff {
+      // Device Control 2 is the low half of the dword and Device Status 2
+      // the high half. Configuration access is dword-wide here. Zeros in the
+      // status half are the only safe value beside the low-half control write:
+      // read-only status ignores them, while RW1C status is not cleared.
+      directWrite(requester, control2Offset, low)
+    }
+    return deviceHasAri && directRead(requester, control2Offset) & 0x20 != 0
+  }
+
+  /// The function-number chain evidence of one function's ARI extended
+  /// capability. `present` is distinct from `next` because an implemented
+  /// capability whose chain ends is authoritative single-chain evidence,
+  /// while no capability falls back to conventional multifunction scanning.
+  /// A malformed extended-capability list is no evidence at all.
+  func ariEvidence(
+    _ bus: UInt8, _ device: UInt8, _ function: UInt8
+  ) -> (present: Bool, next: Int?) {
+    var at: UInt32 = 0x100
+    var budget = 48
+    while at >= 0x100, at <= 0xffc, budget > 0 {
+      budget -= 1
+      let head = read(bus, device, function, at)
+      guard head != 0, head != 0xffff_ffff else { return (false, nil) }
+      if head & 0xffff == 0x000e {
+        let capability = read(bus, device, function, at &+ 4)
+        return (true, Int((capability >> 8) & 0xff))
+      }
+      let next = head >> 20 & 0xffc
+      guard next > at else { return (false, nil) }
+      at = next
+    }
+    return (false, nil)
+  }
+
+  func scanBus(_ bus: UInt8, firstDeviceOnly: Bool, parentBridge: Int?, upstream: UInt16) {
     let lastDevice = firstDeviceOnly ? 0 : 31
+    var ariOnBus = false
     for device in 0...lastDevice {
       var function = 0
       var functionCount = 1
+      var ariFunctions = false
       while function < functionCount {
-        defer { function += 1 }
+        defer {
+          if ariFunctions {
+            let evidence = ariEvidence(bus, UInt8(device), UInt8(function))
+            if evidence.present, let next = evidence.next, next > function, next < 256 {
+              function = next
+            } else {
+              // No next function, a non-monotonic answer or malformed chain
+              // evidence ends the walk. A loop must never make hot-plug
+              // enumeration unbounded or repeat a function as new hardware.
+              function = functionCount
+            }
+          } else {
+            function += 1
+          }
+        }
         let identity = read(bus, UInt8(device), UInt8(function), 0)
         guard identity & 0xffff != 0xffff else { continue }
         let headerByte = (read(bus, UInt8(device), UInt8(function), 0x0c) >> 16) & 0xff
-        if function == 0, headerByte & 0x80 != 0 { functionCount = 8 }
+        if function == 0 {
+          // Forwarding is configured from function 0's own evidence, never
+          // enabled blindly: a conventional multifunction device keeps its
+          // functions 1...7, while an ARI device's next-function chain is
+          // authoritative for every further function it has. This is the
+          // Linux PCI probe ordering (`pci_configure_ari` followed by
+          // `next_ari_fn`), reduced to the exact register behavior here.
+          if device == 0 {
+            ariFunctions = configureAriForwarding(
+              upstream, deviceHasAri: ariEvidence(bus, 0, 0).present)
+            ariOnBus = ariFunctions
+          }
+          if ariFunctions {
+            functionCount = 256
+          } else if headerByte & 0x80 != 0 {
+            functionCount = 8
+          }
+        }
         let header = headerByte & 0x7f
         let barCount: UInt32 = header == 0 ? 6 : header == 1 ? 2 : 0
 
@@ -322,15 +497,34 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
           let at = 0x10 + index * 4
           let original = read(bus, UInt8(device), UInt8(function), at)
           if original & 1 != 0 {
-            // Sized to know whether it is there at all.
+            // Sized to know whether it is there at all. A 16-bit I/O BAR
+            // reads zeros in its upper half, so the implemented bits decide
+            // the decode width rather than the write reaching bit 31.
             write(bus, UInt8(device), UInt8(function), at, 0xffff_ffff)
             let mask = read(bus, UInt8(device), UInt8(function), at) & ~UInt32(3)
             write(bus, UInt8(device), UInt8(function), at, 0)
             if mask != 0 {
-              unplaced.append(
-                .init(
-                  bus: bus, device: UInt8(device), function: UInt8(function),
-                  index: UInt8(index), reason: .ioPort))
+              let size: UInt64
+              if mask & 0xffff_0000 == 0 {
+                let low = mask & 0xffff
+                size = UInt64((~low & 0xffff) &+ 1)
+              } else {
+                size = UInt64(~mask &+ 1)
+              }
+              if size < 4 || size > 0x1_0000 || size & (size - 1) != 0 {
+                unplaced.append(
+                  .init(
+                    bus: bus, device: UInt8(device), function: UInt8(function),
+                    index: UInt8(index), reason: .malformed))
+              } else {
+                let requestIndex = requests.count
+                requests.append(
+                  PciHotPlugBarRequest(
+                    bus: bus, device: UInt8(device), function: UInt8(function),
+                    index: UInt8(index), parentBridge: parentBridge, size: size,
+                    wide: false, prefetchable: false, io: true))
+                requestIndexes[parentKey(parentBridge), default: []].append(requestIndex)
+              }
             }
             index += 1
             continue
@@ -368,7 +562,7 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
                 PciHotPlugBarRequest(
                   bus: bus, device: UInt8(device), function: UInt8(function),
                   index: UInt8(index), parentBridge: parentBridge, size: size, wide: wide,
-                  prefetchable: original & 8 != 0))
+                  prefetchable: original & 8 != 0, io: false))
               requestIndexes[parentKey(parentBridge), default: []].append(requestIndex)
             }
           }
@@ -383,7 +577,8 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
           PciHotPlugBridgeScan(
             bus: bus, device: UInt8(device), function: UInt8(function),
             parentBridge: parentBridge,
-            prefetchable64: (prefetchWindow & 0x0001_0001) == 0x0001_0001))
+            prefetchable64: (prefetchWindow & 0x0001_0001) == 0x0001_0001,
+            io32: read(bus, UInt8(device), UInt8(function), 0x1c) & 1 == 1))
         if let parentBridge { bridges[parentBridge].children.append(bridgeIndex) }
         guard nextBus <= lastBus else {
           bridges[bridgeIndex].failure = .noBusNumbers
@@ -394,14 +589,17 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
         bridges[bridgeIndex].secondaryBus = childBus
         bridges[bridgeIndex].subordinateBus = childBus
         writeBuses(bridgeIndex)
-        scanBus(childBus, firstDeviceOnly: false, parentBridge: bridgeIndex)
+        scanBus(
+          childBus, firstDeviceOnly: false, parentBridge: bridgeIndex,
+          upstream: requester(bus, UInt8(device), UInt8(function)))
         bridges[bridgeIndex].subordinateBus = UInt8(nextBus - 1)
         writeBuses(bridgeIndex)
       }
+      if ariOnBus { break }
     }
   }
 
-  scanBus(rootBus, firstDeviceOnly: true, parentBridge: nil)
+  scanBus(rootBus, firstDeviceOnly: true, parentBridge: nil, upstream: port)
   guard requests.contains(where: { $0.bus == rootBus && $0.device == 0 && $0.function == 0 })
     || rootBridges.contains(0)
     || read(rootBus, 0, 0, 0) & 0xffff != 0xffff
@@ -420,13 +618,29 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
     return sum & ~(granularity - 1)
   }
 
+  /// I/O windows are 4 KiB granular rather than megabyte granular.
+  func roundedIoWindow(_ bytes: UInt64) -> UInt64 {
+    guard bytes != 0 else { return 0 }
+    let granularity: UInt64 = 1 << 12
+    let (sum, overflow) = bytes.addingReportingOverflow(granularity - 1)
+    guard !overflow else { return UInt64.max & ~(granularity - 1) }
+    return sum & ~(granularity - 1)
+  }
+
   func computeRequirements(_ bridge: Int) {
     var memory: UInt64 = 0
     var prefetchable: UInt64 = 0
+    var io: UInt64 = 0
     var memoryAlignment: UInt64 = 1 << 20
     var prefetchableAlignment: UInt64 = 1 << 20
+    var ioAlignment: UInt64 = 1 << 12
     for requestIndex in requestIndexes[parentKey(bridge)] ?? [] {
       let request = requests[requestIndex]
+      if request.io {
+        io = saturatingAdd(io, request.size)
+        ioAlignment = max(ioAlignment, request.size)
+        continue
+      }
       let size = extent(request.size)
       if request.prefetchable {
         prefetchable = saturatingAdd(prefetchable, size)
@@ -442,11 +656,18 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
       memoryAlignment = max(memoryAlignment, bridges[child].memoryAlignment)
       prefetchable = saturatingAdd(prefetchable, bridges[child].prefetchableNeed)
       prefetchableAlignment = max(prefetchableAlignment, bridges[child].prefetchableAlignment)
+      io = saturatingAdd(io, bridges[child].ioNeed)
+      ioAlignment = max(ioAlignment, bridges[child].ioAlignment)
     }
     bridges[bridge].memoryNeed = roundedWindow(memory)
     bridges[bridge].prefetchableNeed = roundedWindow(prefetchable)
     bridges[bridge].memoryAlignment = memoryAlignment
     bridges[bridge].prefetchableAlignment = prefetchableAlignment
+    // The alignment of the window itself stays at the 4 KiB granularity of
+    // the bridge registers; a member BAR's stricter natural alignment only
+    // positions it inside the window.
+    bridges[bridge].ioNeed = roundedIoWindow(io)
+    bridges[bridge].ioAlignment = ioAlignment
   }
   for bridge in bridges.indices where bridges[bridge].parentBridge == nil {
     computeRequirements(bridge)
@@ -519,15 +740,56 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
     }
   }
 
+  /// Open I/O window: base and limit bytes inside the dword at 0x1c, with
+  /// the upper words when the bridge decodes them. The dword's high half is
+  /// the secondary status register: zeros written there leave its read-only
+  /// bits untouched and do not clear its write-one-to-clear bits. Allocation
+  /// never routes above 64 KiB, so the upper words are written exactly and
+  /// are zero in practice.
+  func writeOpenIoWindow(_ scan: PciHotPlugBridgeScan, range: DeviceRange) {
+    let last = range.base + range.length - 1
+    // Bits 7...4 of each byte register carry address bits 15...12.
+    let baseByte = UInt32((range.base >> 12) & 0xf) << 4
+    let limitByte = UInt32((last >> 12) & 0xf) << 4
+    write(scan.bus, scan.device, scan.function, 0x1c, limitByte << 8 | baseByte)
+    if scan.io32 {
+      write(
+        scan.bus, scan.device, scan.function, 0x30,
+        UInt32(truncatingIfNeeded: last >> 16) << 16
+          | UInt32(truncatingIfNeeded: range.base >> 16))
+    }
+  }
+
+  /// A closed I/O window forwards nothing: base above limit. The upper
+  /// words are zeroed with it so no stale high decode survives the card
+  /// exchange.
+  func writeClosedIoWindow(_ scan: PciHotPlugBridgeScan) {
+    write(scan.bus, scan.device, scan.function, 0x1c, 0x0000_00f0)
+    if scan.io32 {
+      write(scan.bus, scan.device, scan.function, 0x30, 0)
+    }
+  }
+
   func allocateContext(
-    _ parentBridge: Int?, memoryWindow: DeviceRange?, prefetchableWindow: DeviceRange?
+    _ parentBridge: Int?, memoryWindow: DeviceRange?, prefetchableWindow: DeviceRange?,
+    ioWindow: DeviceRange?
   ) {
     var prefetchObjects: [PciHotPlugAllocationObject] = []
     var memoryObjects: [PciHotPlugAllocationObject] = []
+    var ioObjects: [PciHotPlugAllocationObject] = []
     var directPrefetchKeys: [Int] = []
 
     for requestIndex in requestIndexes[parentKey(parentBridge)] ?? [] {
       let request = requests[requestIndex]
+      if request.io {
+        // An I/O aperture is never memory-mapped, so no granule page is
+        // owed; its own size is its natural alignment.
+        ioObjects.append(
+          PciHotPlugAllocationObject(
+            key: objectKey(request: requestIndex), size: request.size,
+            alignment: request.size, constrainedTo32: false))
+        continue
+      }
       let object = PciHotPlugAllocationObject(
         key: objectKey(request: requestIndex), size: extent(request.size),
         alignment: extent(request.size), constrainedTo32: !request.wide)
@@ -560,7 +822,23 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
             key: objectKey(bridge: child), size: bridges[child].memoryNeed,
             alignment: bridges[child].memoryAlignment, constrainedTo32: false))
       }
+      if bridges[child].ioNeed != 0 {
+        ioObjects.append(
+          PciHotPlugAllocationObject(
+            key: objectKey(bridge: child), size: bridges[child].ioNeed,
+            alignment: max(bridges[child].ioAlignment, 1 << 12), constrainedTo32: false))
+      }
     }
+
+    // No port is ever routed above the architected 16-bit port space: the
+    // specification's 32-bit I/O decode has no system architecture behind
+    // it on any machine Tarwin runs. The clamped window is the exact
+    // serviceable part of what firmware or the upstream bridge forwards.
+    let clampedIoWindow: DeviceRange? = { window in
+      guard let window, window.valid(), window.base < 0x1_0000 else { return nil }
+      return DeviceRange(base: window.base, length: min(window.length, 0x1_0000 - window.base))
+    }(ioWindow)
+    let ioBases = pack(ioObjects, clampedIoWindow)
 
     let prefetchBases = pack(prefetchObjects, prefetchableWindow)
     var memoryBases = pack(memoryObjects, memoryWindow)
@@ -620,6 +898,9 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
       guard object.key > 0 else { continue }
       requests[object.key - 1].base = prefetchBases[object.key] ?? memoryBases[object.key]
     }
+    for object in ioObjects where object.key > 0 {
+      requests[object.key - 1].base = ioBases[object.key]
+    }
 
     for child in children {
       guard bridges[child].failure == nil else { continue }
@@ -633,6 +914,9 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
         bridges[child].prefetchable = DeviceRange(
           base: base, length: bridges[child].prefetchableNeed)
       }
+      if bridges[child].ioNeed != 0, let base = ioBases[objectKey(bridge: child)] {
+        bridges[child].io = DeviceRange(base: base, length: bridges[child].ioNeed)
+      }
       let scan = bridges[child]
       if let memory = scan.memory {
         writeOpenWindow(scan, range: memory, prefetchable: false)
@@ -644,19 +928,33 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
       } else {
         writeClosedWindow(scan, prefetchable: true)
       }
+      // The I/O window is independent of the memory failure half: a
+      // hierarchy whose memory cannot be served fails whole and forwards no
+      // ports either, while an unservable I/O window only leaves the port
+      // apertures below unassigned, because I/O forwarding is optional
+      // routing rather than part of the memory topology.
       let prefetchableNeed = collapsed ? 0 : scan.prefetchableNeed
       if (memoryNeed == 0 || scan.memory != nil)
         && (prefetchableNeed == 0 || scan.prefetchable != nil)
       {
+        if let io = scan.io {
+          writeOpenIoWindow(scan, range: io)
+        } else {
+          writeClosedIoWindow(scan)
+        }
         allocateContext(
-          child, memoryWindow: scan.memory, prefetchableWindow: scan.prefetchable)
+          child, memoryWindow: scan.memory, prefetchableWindow: scan.prefetchable,
+          ioWindow: scan.io)
       } else {
+        writeClosedIoWindow(scan)
         bridges[child].failure = .noRoom
       }
     }
   }
 
-  allocateContext(nil, memoryWindow: portWindows.memory, prefetchableWindow: portWindows.prefetchable)
+  allocateContext(
+    nil, memoryWindow: portWindows.memory, prefetchableWindow: portWindows.prefetchable,
+    ioWindow: portWindows.io)
 
   func bridgeFailure(above request: PciHotPlugBarRequest) -> Bool {
     var bridge = request.parentBridge
@@ -667,15 +965,29 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
     return false
   }
 
+  // An I/O BAR with no address is unroutable evidence when the port
+  // forwards no I/O window at all, and a shortage when it does: the
+  // distinction records a platform property rather than the exact bridge
+  // the packing failed at, because I/O routing either reaches the whole
+  // hierarchy from the root port or is absent from the machine's design.
+  let ioRouted = portWindows.io != nil
+
   var placed: [PciHotPlugBar] = []
   for index in requests.indices {
     let request = requests[index]
     guard let base = request.base else {
+      let reason: PciHotPlugUnplacedReason
+      if bridgeFailure(above: request) {
+        reason = .bridgeNotConfigured
+      } else if request.io, !ioRouted {
+        reason = .ioPort
+      } else {
+        reason = .noRoom
+      }
       unplaced.append(
         .init(
           bus: request.bus, device: request.device, function: request.function,
-          index: request.index,
-          reason: bridgeFailure(above: request) ? .bridgeNotConfigured : .noRoom))
+          index: request.index, reason: reason))
       continue
     }
     let at = 0x10 + UInt32(request.index) * 4
@@ -685,8 +997,11 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
     if request.wide {
       write(request.bus, request.device, request.function, at + 4, high)
     }
+    // An I/O BAR's low two bits are its hardwired type and a reserved bit,
+    // a memory BAR's low four its type and attributes; neither is address.
+    let typeBits: UInt32 = request.io ? 0x3 : 0xf
     var kept =
-      read(request.bus, request.device, request.function, at) & ~UInt32(0xf) == low
+      read(request.bus, request.device, request.function, at) & ~typeBits == low & ~typeBits
     if request.wide, kept {
       kept = read(request.bus, request.device, request.function, at + 4) == high
     }
@@ -705,7 +1020,7 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
       PciHotPlugBar(
         bus: request.bus, device: request.device, function: request.function,
         index: request.index, range: DeviceRange(base: base, length: request.size),
-        prefetchable: request.prefetchable))
+        prefetchable: request.prefetchable, ioPort: request.io))
   }
   placed.sort {
     ($0.bus, $0.device, $0.function, $0.index) < ($1.bus, $1.device, $1.function, $1.index)
@@ -720,6 +1035,7 @@ public func assignHotPluggedBars<A: PciEnumerationAccess>(
         PciHotPlugBridge(
           bus: $0.bus, device: $0.device, function: $0.function,
           secondaryBus: $0.secondaryBus, subordinateBus: $0.subordinateBus,
-          memory: $0.memory, prefetchable: $0.prefetchable, failure: $0.failure)
+          memory: $0.memory, prefetchable: $0.prefetchable, failure: $0.failure,
+          io: $0.io)
       }))
 }

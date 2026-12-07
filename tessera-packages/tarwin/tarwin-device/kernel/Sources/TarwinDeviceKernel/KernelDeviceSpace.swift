@@ -35,6 +35,7 @@ public struct DeviceSlotRecord: ~Copyable {
   // object's place in the chain of pending lifecycle work.
   fileprivate var next = -1
   fileprivate var chain = -1
+  fileprivate var groupChain = -1
   fileprivate var koid: UInt64 = 0
   fileprivate var work: UInt8 = 0
   fileprivate var workNext = -1
@@ -75,8 +76,8 @@ public enum SlotCreation: Equatable {
 /// sizes at boot; the registry is the composition's too, in its own storage
 /// (DV-091), and is reached only through this space once the space exists.
 /// A slot object is found from its header address by arithmetic and from its
-/// koid through a chained index, so no operation's cost grows with the
-/// number of devices or slots.
+/// koid or hot-plug group through two virtual chains in one fixed index, so
+/// no operation's cost grows with the number of devices or slots.
 ///
 /// A slot object carries the `MmioRange` objects of its device's register
 /// regions (Tarwin §19.3), one per enumerated aperture, in a parallel slab
@@ -494,31 +495,72 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     Int(truncatingIfNeeded: (koid &* 0x9e37_79b9_7f4a_7c15) >> 32) & (index.count - 1)
   }
 
+  // Index entries are virtual: even is a slot's koid chain node, odd its
+  // group chain node. One fixed bucket array therefore answers both lookups
+  // without scanning the slot pool.
   @_semantics("tarwin.context.any")
-  private func unlink(_ slot: Int) {
-    let b = bucket(records[slot].koid)
+  private static func entry(_ slot: Int, group: Bool) -> Int { slot << 1 | (group ? 1 : 0) }
+
+  @_semantics("tarwin.context.any")
+  private func nextInIndex(_ entry: Int) -> Int {
+    entry & 1 == 0 ? records[entry >> 1].chain : records[entry >> 1].groupChain
+  }
+
+  @_semantics("tarwin.context.any")
+  private func unlinkIndex(_ slot: Int, group: Bool, key: UInt64) {
+    let wanted = Self.entry(slot, group: group)
+    let b = bucket(key)
     var at = index[b]
-    if at == slot {
-      index[b] = records[slot].chain
+    if at == wanted {
+      index[b] = nextInIndex(at)
     } else {
       while at != -1 {
-        let next = records[at].chain
-        if next == slot {
-          records[at].chain = records[slot].chain
+        let next = nextInIndex(at)
+        if next == wanted {
+          if at & 1 == 0 {
+            records[at >> 1].chain = nextInIndex(wanted)
+          } else {
+            records[at >> 1].groupChain = nextInIndex(wanted)
+          }
           break
         }
         at = next
       }
     }
-    records[slot].chain = -1
+    if group {
+      records[slot].groupChain = -1
+    } else {
+      records[slot].chain = -1
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private func unlink(_ slot: Int) {
+    unlinkIndex(slot, group: false, key: records[slot].koid)
+    unlinkIndex(slot, group: true, key: records[slot].group)
     records[slot].koid = 0
   }
 
   @_semantics("tarwin.context.any")
   private func find(_ koid: UInt64) -> Int {
     var at = index[bucket(koid)]
-    while at != -1, records[at].koid != koid { at = records[at].chain }
-    return at
+    while at != -1 {
+      let slot = at >> 1
+      if at & 1 == 0, records[slot].koid == koid { return slot }
+      at = nextInIndex(at)
+    }
+    return -1
+  }
+
+  @_semantics("tarwin.context.any")
+  private func find(group: UInt64) -> Int {
+    var at = index[bucket(group)]
+    while at != -1 {
+      let slot = at >> 1
+      if at & 1 != 0, records[slot].group == group { return slot }
+      at = nextInIndex(at)
+    }
+    return -1
   }
 
   @_semantics("tarwin.context.any")
@@ -685,17 +727,23 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
         spaces[slot] = Self.noDomain()
       }
     }
-    plane.unlock()
     let koid = headers[slot].koid
+    // Publish while the device lock is still held: a hot-plug commit ordered
+    // after this creation either finds this exact slot by group or runs
+    // before the lease existed. Lock order is device lock, then gate.
     gate.lock()
     records[slot].work = 0
     records[slot].koid = koid
     records[slot].rangesAlive = children
     records[slot].parked = false
-    let b = bucket(koid)
-    records[slot].chain = index[b]
-    index[b] = slot
+    let koidBucket = bucket(koid)
+    records[slot].chain = index[koidBucket]
+    index[koidBucket] = Self.entry(slot, group: false)
+    let groupBucket = bucket(lease.group)
+    records[slot].groupChain = index[groupBucket]
+    index[groupBucket] = Self.entry(slot, group: true)
     gate.unlock()
+    plane.unlock()
     live.wrappingAdd(1, ordering: .relaxed)
     return .created(slot)
   }
@@ -735,7 +783,11 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return nil }
     plane.lock()
     defer { plane.unlock() }
-    return records[slot].revoked ? nil : lease(slot)
+    guard !records[slot].revoked else { return nil }
+    let lease = lease(slot)
+    // Hot-plug can revoke the registry lease before the object's queued
+    // withdrawal has run. Never admit or use that in-between state as live.
+    return unsafe registry.pointee.holds(lease) ? lease : nil
   }
 
   // Caller holds the device lock.
@@ -1456,6 +1508,59 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
   @_semantics("tarwin.context.any")
   public func withdraw(koid: UInt64) { lastHandleClosed(koid: koid) }
 
+  /// The registry tore down `group` itself in a hot-plug commit: withdraw
+  /// the lease of the slot object standing for it even while its driver
+  /// keeps the handle. Constant work under the device lock the hot-plug
+  /// commit already holds; `settle` drops the space's object references and
+  /// every further use of the handle answers `DeviceLost`.
+  // Invariant: The group index entry was published under the same lock
+  // ordering as the lease it names.
+  @_semantics("tarwin.context.any")
+  public func withdrawGroup(_ group: UInt64) {
+    gate.lock()
+    let slot = find(group: group)
+    if slot != -1, records[slot].work & workDestroyed == 0 { enqueue(slot, workClose) }
+    gate.unlock()
+  }
+
+  // The slot object and exact lease currently indexed for `group`. The
+  // caller holds the device lock; this method takes the gate in the
+  // documented order. nil means the hot-plug teardown has no object state
+  // of this space to retire.
+  // Invariant: The record of an indexed live slot is stable while the
+  // device lock excludes its revocation.
+  @_semantics("tarwin.context.any")
+  func hotplugLease(group: UInt64) -> (slot: Int, lease: GroupLease)? {
+    gate.lock()
+    defer { gate.unlock() }
+    let slot = find(group: group)
+    guard slot != -1, !records[slot].revoked else { return nil }
+    return (slot, lease(slot))
+  }
+
+  // Doorbell half of a hot-plug revocation. The caller holds the device
+  // lock; false keeps the registry transaction quarantined for retry.
+  // Invariant: `hardware` is valid for the synchronous commit.
+  @_semantics("tarwin.context.any")
+  func revokeHotplugDoorbells<B: DeviceDoorbellHardware>(
+    group: UInt64, hardware: UnsafeMutablePointer<B>
+  ) -> Bool {
+    guard let found = hotplugLease(group: group) else { return true }
+    return unsafe revokeDoorbells(
+      doorbells, found.slot, doorbellsPerSlot, found.lease, hardware)
+  }
+
+  // DMA half of a hot-plug revocation after the platform answers whether
+  // requesters are stopped and drained. The caller holds the device lock.
+  // Invariant: `dma` is valid for the synchronous commit.
+  @_semantics("tarwin.context.any")
+  func retireHotplugDma<D: DeviceDmaHardware>(
+    group: UInt64, stopped: Bool, dma: UnsafeMutablePointer<D>
+  ) -> Bool {
+    guard let found = hotplugLease(group: group) else { return stopped }
+    return unsafe revokeDomain(spaces, found.slot, found.lease, stopped: stopped, dma: dma)
+  }
+
   /// The last reference to `header` has gone (the kernel's
   /// `CallMachine.destroy`). True when it was one of the space's objects, a
   /// slot, one of a slot's register ranges, a slot's domain or a DMA
@@ -1886,5 +1991,60 @@ private struct DomainTeardown<
   @_semantics("tarwin.context.any")
   mutating func reset(group: UInt64) -> Bool {
     unsafe teardown.pointee.reset(group: group)
+  }
+}
+
+/// The registry's teardown steps for a hot-plug commit: restart-aware
+/// platform teardown plus the exact slot object's doorbell and DMA state.
+/// The group index makes each lookup constant-work; no commit scans the
+/// slot pool. Every method runs under the device lock, and object lookup
+/// takes the space's gate only in the documented outer-to-inner order.
+// Invariant: All pointers are valid only for the synchronous commit that
+// made this value, on that caller's CPU.
+@unsafe
+public struct KernelHotplugTeardown<
+  P: GroupTeardown & ~Copyable, D: DeviceDmaHardware, B: DeviceDoorbellHardware
+>: GroupTeardown {
+  private let space: UnsafePointer<KernelDeviceSpace>
+  public var inner: P
+  private let dma: UnsafeMutablePointer<D>
+  private let doorbells: UnsafeMutablePointer<B>
+
+  /// `space`, `dma` and `doorbells` are pinned or caller storage valid for
+  /// the synchronous commit.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(
+    space: UnsafePointer<KernelDeviceSpace>, inner: P,
+    dma: UnsafeMutablePointer<D>, doorbells: UnsafeMutablePointer<B>
+  ) {
+    unsafe self.space = space
+    self.inner = inner
+    unsafe self.dma = dma
+    unsafe self.doorbells = doorbells
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func maskInterrupts(group: UInt64) -> Bool {
+    inner.maskInterrupts(group: group)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func revokeMaps(group: UInt64) -> Bool {
+    // Both halves are idempotent and both run on every attempt, so one
+    // unfinished platform cannot leave client doorbells mapped behind it.
+    let clients = unsafe space.pointee.revokeHotplugDoorbells(group: group, hardware: doorbells)
+    return inner.revokeMaps(group: group) && clients
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func retireDma(group: UInt64) -> Bool {
+    let stopped = inner.retireDma(group: group)
+    return unsafe space.pointee.retireHotplugDma(group: group, stopped: stopped, dma: dma)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func reset(group: UInt64) -> Bool {
+    inner.reset(group: group)
   }
 }

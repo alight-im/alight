@@ -583,7 +583,12 @@ public struct HardwareRegistry: ~Copyable {
 
   /// A failed drain keeps the transaction and all old mappings quarantined.
   /// Do not unmask/enable new requesters until the new slot is assigned.
-  public mutating func commit<P: GroupTeardown & ~Copyable>(_ provider: inout P) -> Bool {
+  /// `revoked` runs once for each group whose assigned lease completely
+  /// finished the mandatory teardown order in this transaction, before the
+  /// cursor advances; it is synchronous, non-escaping and constant-work.
+  public mutating func commit<P: GroupTeardown & ~Copyable>(
+    _ provider: inout P, revoked: (UInt64) -> Void = { _ in }
+  ) -> Bool {
     guard pending else { return false }
     while cursor < affectedCount {
       let g = affected[cursor]
@@ -596,6 +601,7 @@ public struct HardwareRegistry: ~Copyable {
             { provider.retireDma(group: g) }, { provider.reset(group: g) })
         else { return false }
         removeSlot(at: i)
+        revoked(g)
       }
       cursor += 1
     }

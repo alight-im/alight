@@ -166,9 +166,12 @@ public enum MsiXEntryActivationPhase: Equatable, Sendable {
 /// First activation of one programmed MSI-X vector. The programmed batch
 /// leaves every entry masked. Before the bound interrupt can be unmasked,
 /// prove that the table still carries the exact remapped message for that
-/// vector; never unmask a stale or substituted entry. The platform's table
-/// lock serializes this check-and-unmask sequence against kernel allocation
-/// and retirement operations.
+/// vector; never unmask a stale or substituted entry. Verification and the
+/// control-zero write are one serialized platform operation so a retry after
+/// an uncertain but completed unmask accepts the already exact control-zero
+/// entry instead of demanding the old masked value forever. The platform's
+/// table lock serializes this sequence against kernel allocation and
+/// retirement operations.
 public struct MsiXEntryActivation: Equatable, Sendable {
   public let table: MsiXBarStructure
   public let assignment: MsiXVectorAssignment
@@ -193,8 +196,12 @@ public struct MsiXEntryActivation: Equatable, Sendable {
     while true {
       switch phase {
       case .verifyingEntry:
-        guard platform.verifyMaskedEntry(table: table, assignment: assignment)
-        else { return false }
+        // Verification and unmasking must be one serialized platform
+        // operation. Verifying the masked control first and then calling
+        // unmask would make a retry after an uncertain but completed unmask
+        // impossible: the entry would correctly read control zero while the
+        // sequencer still demanded control one. `unmaskEntry` is therefore
+        // the exact evidence edge; this phase only enters it once.
         phase = .unmaskingEntry
       case .unmaskingEntry:
         guard platform.unmaskEntry(table: table, assignment: assignment)

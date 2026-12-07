@@ -18,8 +18,12 @@ public struct AcpiStatus: Equatable, Sendable {
 /// One device object of the ACPI namespace.
 public struct AcpiDevice: Equatable, Sendable {
   public let node: AcpiNodeID
-  /// The nearest enclosing device, nil directly under a scope.
+  /// The nearest enclosing device, nil directly under a scope. Interpreter
+  /// node keys can be renumbered across hot-plug enumeration and are not
+  /// hardware identity.
   public let parent: AcpiNodeID?
+  /// The stable absolute namespace path of `parent` when one exists.
+  public let parentPath: [UInt8]?
   /// The absolute path, for example `\_SB_.PCI0.ISA_.COM1`: the hardware
   /// bus-path evidence stable identity derivation uses.
   public let path: [UInt8]
@@ -56,10 +60,12 @@ public struct AcpiDevice: Equatable, Sendable {
     node: AcpiNodeID, parent: AcpiNodeID?, path: [UInt8], hardwareID: [UInt8]?,
     compatibleIDs: [[UInt8]], uniqueID: [UInt8]?, address: UInt64?, status: AcpiStatus,
     resources: [AcpiResource]?, pciRoot: AcpiPciRoot?, powerStates: UInt8,
-    wakeCapable: Bool, dmaCoherent: Bool?, properties: [AcpiDeviceProperty], faulted: Bool
+    wakeCapable: Bool, dmaCoherent: Bool?, properties: [AcpiDeviceProperty], faulted: Bool,
+    parentPath: [UInt8]? = nil
   ) {
     self.node = node
     self.parent = parent
+    self.parentPath = parentPath
     self.path = path
     self.hardwareID = hardwareID
     self.compatibleIDs = compatibleIDs
@@ -467,7 +473,8 @@ extension AcpiInterpreter {
       compatibleIDs: compatible, uniqueID: uniqueID, address: address, status: status,
       resources: resources, pciRoot: pciRoot, powerStates: power,
       wakeCapable: hasChild(node, acpiSegment("_PRW")), dmaCoherent: coherent,
-      properties: properties, faulted: faulted)
+      properties: properties, faulted: faulted,
+      parentPath: enclosing.flatMap { path(of: $0) })
   }
 
   // MARK: Firmware services

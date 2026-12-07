@@ -102,13 +102,15 @@ extension MsiCapability {
   }
 
   /// Exact message-control content for one allocation state. Static
-  /// capability bits are included so readback comparison is complete even
-  /// though config writes to those read-only bits are ignored by hardware.
+  /// capability bits — including the read-only multiple-message-capable
+  /// encoding — are included so readback comparison is complete even though
+  /// config writes to those read-only bits are ignored by hardware.
   /// Dynamic reserved bits are zero; no firmware or device state is inherited.
   public func controlValue(enabled: Bool, count: UInt16) -> UInt16? {
     guard validMsiCapability(self), supportsExactAllocation(count: count)
     else { return nil }
     var value = UInt16(count.trailingZeroBitCount) << 4
+    value |= UInt16(capableVectorCount.trailingZeroBitCount) << 1
     if uses64BitAddress { value |= 0x80 }
     if perVectorMasking { value |= 0x100 }
     if enabled { value |= 1 }

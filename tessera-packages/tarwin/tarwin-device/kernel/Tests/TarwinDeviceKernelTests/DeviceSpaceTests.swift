@@ -129,10 +129,12 @@ extension Host {
         registry.stage(devices, replaced: UnsafeBufferPointer(start: nil, count: 0), reason: reason)
       }
     }
+    var dma = HostDma(board: board)
+    var doorbells = BoardDoorbells(board: board)
     return staged
       && devices.pointee.commit(
         restarts: UnsafePointer(restarts), teardown: BoardTeardown(board: board),
-        hardware: BoardRestart(board: board))
+        hardware: BoardRestart(board: board), dma: &dma, doorbells: &doorbells)
   }
 
   /// The restart table's deferred work.
@@ -171,6 +173,39 @@ extension Host {
 }
 
 final class DeviceSpaceTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  /// Nanoseconds per exact group withdrawal while that many leased slots
+  /// exist. Setup is outside the measurement; the measured operation must
+  /// use the group index rather than scan the slot pool.
+  private func measureWithdrawals(population: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      // Every round uses a fresh population, so the timed work really queues
+      // one object per lookup instead of measuring already queued no-ops.
+      let host = Host(slots: population + 1, devices: population + 1)
+      XCTAssertTrue(host.plug((1...population).map { function(UInt16($0), group: UInt64($0)) }))
+      var driver = DeviceKernel(host, host.process(handles: population + 16))
+      for id in 1...population { _ = driver.slot(host.node(UInt16(id))) }
+      let start = Self.nanoseconds()
+      for group in 1...population { host.devices.pointee.withdrawGroup(UInt64(group)) }
+      best = min(best, Self.nanoseconds() - start)
+      XCTAssertEqual(host.devices.pointee.pendingCount, population)
+    }
+    return Double(best) / Double(population)
+  }
+
+  func testGroupWithdrawalIsFlatInTheSlotPopulation() {
+    let small = measureWithdrawals(population: 16)
+    let large = measureWithdrawals(population: 2_000)
+    print("hot-plug group withdrawal: \(small) ns at 16 slots, \(large) ns at 2000")
+    XCTAssertLessThan(large, small * 4)
+  }
+
   /// A hot-plug publication freezes slot admission before the platform
   /// inventory is sampled, and the committed removal changes the registry.
   func testHotplugPublicationFreezesEnumerationThenCommitsRemoval() {
@@ -195,6 +230,120 @@ final class DeviceSpaceTests: XCTestCase {
     XCTAssertEqual(result, .committed)
     XCTAssertTrue(observedFrozen)
     XCTAssertNil(host.devices.pointee.reconcile { registry in registry.snapshotNode(at: 0) })
+  }
+
+  /// A hot-plug commit is the lease's revocation boundary, not a hint the
+  /// driver may close later: the group's doorbell and DMA mappings are
+  /// retired inside that commit and the still-open slot object is queued as
+  /// withdrawn. Settling then drops the space's references without waiting
+  /// for the uncooperative driver to close its handle.
+  func testHotplugCommitRetiresObjectMappingsAndWithdrawsAnOpenSlot() {
+    let page: UInt64 = 4096
+    let base: UInt64 = 0x4000_0000
+    let card = function(
+      1, group: 7,
+      mmio: [MmioAperture(range: DeviceRange(base: base, length: 4 * page), frameBuffer: false)])
+    let neighbour = function(2, group: 8)
+    let host = Host(slots: 4, mappings: 4, buffers: 4, interrupts: 2, doorbells: 2)
+    XCTAssertTrue(host.plug([card, neighbour]))
+    let node = host.node(1)
+    host.board.designated[node] = [.init(aperture: 0, offset: page)]
+
+    var driver = DeviceKernel(host, host.process(handles: 32))
+    let slot = driver.slot(node)
+    let neighbourSlot = driver.slot(host.node(2))
+    let ranges = driver.ranges(slot)
+    let clientProcess = host.process(handles: 4)
+    let client = driver.install(clientProcess.pointee.header, rights: TarwinRights.transfer)
+    XCTAssertEqual(driver.grant(ranges[0], client, page), 0)
+    let domain = driver.domain(of: slot)
+    let memory = driver.memory(bytes: 2 * page)
+    let mapping = driver.map(domain, memory, bytes: page)
+    XCTAssertEqual(mapping.status, 0)
+    XCTAssertEqual(host.board.bellMappings.count, 1)
+    XCTAssertEqual(host.board.pins.count, 1)
+    XCTAssertTrue(host.board.reaches(group: 7, mapping.second))
+
+    let remaining = [neighbour]
+    var publication: DeviceHotplugPublication?
+    remaining.withUnsafeBufferPointer { devices in
+      let replaced = UnsafeBufferPointer<DeviceLocation>(start: nil, count: 0)
+      var dma = HostDma(board: host.board)
+      var doorbells = BoardDoorbells(board: host.board)
+      publication = host.devices.pointee.publishHotplug(
+        restarts: UnsafePointer(host.restarts), teardown: BoardTeardown(board: host.board),
+        hardware: BoardRestart(board: host.board), dma: &dma, doorbells: &doorbells
+      ) { _ in
+        DeviceHotplugInventory(devices: devices, replaced: replaced, removalReason: .surprise)
+      }
+    }
+    XCTAssertEqual(publication, .committed)
+    // The hardware-visible state is gone synchronously, before the driver
+    // closes anything and before the lifecycle settler runs.
+    XCTAssertEqual(host.board.bellMappings, [])
+    XCTAssertFalse(host.board.reaches(group: 7, mapping.second))
+    XCTAssertEqual(host.board.pins.count, 0)
+    XCTAssertTrue(host.board.teardown.contains("bell-7"))
+    XCTAssertEqual(driver.read(slot, 0).status, status(70))
+    XCTAssertEqual(host.devices.pointee.pendingCount, 1)
+
+    // The queued withdrawal is exact even though the handle stays open.
+    host.settleAll()
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
+    XCTAssertEqual(driver.read(slot, 0).status, status(70))
+    // Exact withdrawal is not a pool-wide invalidation: the unaffected
+    // neighbour's still-open slot keeps working.
+    XCTAssertEqual(driver.read(neighbourSlot, 0).status, 0)
+  }
+
+  /// A doorbell unmap that cannot finish keeps the hot-plug transaction
+  /// quarantined; retrying the same commit resumes exactly there and only
+  /// then withdraws the open slot object.
+  func testHotplugCommitRetriesAnUnfinishedDoorbellUnmapBeforeWithdrawal() {
+    let page: UInt64 = 4096
+    let card = function(
+      1, group: 7,
+      mmio: [MmioAperture(range: DeviceRange(base: 0x4000_0000, length: 4 * page), frameBuffer: false)])
+    let host = Host(slots: 2, doorbells: 1)
+    XCTAssertTrue(host.plug([card]))
+    let node = host.node(1)
+    host.board.designated[node] = [.init(aperture: 0, offset: page)]
+    var driver = DeviceKernel(host, host.process(handles: 16))
+    let slot = driver.slot(node)
+    let ranges = driver.ranges(slot)
+    let clientProcess = host.process(handles: 4)
+    let client = driver.install(clientProcess.pointee.header, rights: TarwinRights.transfer)
+    XCTAssertEqual(driver.grant(ranges[0], client, page), 0)
+
+    host.board.stuck = ["bell-7"]
+    let empty: [HardwareDevice] = []
+    var publication: DeviceHotplugPublication?
+    empty.withUnsafeBufferPointer { devices in
+      let replaced = UnsafeBufferPointer<DeviceLocation>(start: nil, count: 0)
+      var dma = HostDma(board: host.board)
+      var doorbells = BoardDoorbells(board: host.board)
+      publication = host.devices.pointee.publishHotplug(
+        restarts: UnsafePointer(host.restarts), teardown: BoardTeardown(board: host.board),
+        hardware: BoardRestart(board: host.board), dma: &dma, doorbells: &doorbells
+      ) { _ in
+        DeviceHotplugInventory(devices: devices, replaced: replaced, removalReason: .surprise)
+      }
+    }
+    XCTAssertEqual(publication, .commitPending)
+    XCTAssertEqual(host.board.bellMappings.count, 1)
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
+
+    host.board.stuck = []
+    var dma = HostDma(board: host.board)
+    var doorbells = BoardDoorbells(board: host.board)
+    XCTAssertTrue(
+      host.devices.pointee.commit(
+        restarts: UnsafePointer(host.restarts), teardown: BoardTeardown(board: host.board),
+        hardware: BoardRestart(board: host.board), dma: &dma, doorbells: &doorbells))
+    XCTAssertEqual(host.board.bellMappings, [])
+    XCTAssertEqual(host.devices.pointee.pendingCount, 1)
+    host.settleAll()
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
   }
 
   /// When enumeration cannot produce trustworthy evidence the machine stays

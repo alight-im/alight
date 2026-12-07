@@ -144,13 +144,22 @@ public struct PciHotPlugInventoryPublication: Equatable {
   /// evidence only: the kernel still owns admission freezing, staging and
   /// restart-aware commit.
   public let inventory: MachineInventory
+  /// The port's downstream bus window captured at the generation boundary
+  /// of this event: after arrival resource assignment, or before the slot
+  /// service that reported a removal could power the hierarchy down or
+  /// rewrite its bus numbers. The kernel hot-plug publication buffer uses
+  /// it for replacement-generation evidence; nil means no representable
+  /// downstream hierarchy existed at that boundary.
+  public let downstreamWindow: PciHotPlugDownstreamWindow?
 
   public init(
-    event: PciHotPlugEvent, assignment: PciHotPlugAssignment?, inventory: MachineInventory
+    event: PciHotPlugEvent, assignment: PciHotPlugAssignment?, inventory: MachineInventory,
+    downstreamWindow: PciHotPlugDownstreamWindow?
   ) {
     self.event = event
     self.assignment = assignment
     self.inventory = inventory
+    self.downstreamWindow = downstreamWindow
   }
 }
 
@@ -196,11 +205,12 @@ public enum PciHotPlugOwnerOutcome: Equatable {
 /// driver stop path has finished.
 ///
 /// The owner is deliberately not the kernel registry boundary. Its caller
-/// still invokes `KernelDeviceSpace.publishHotplug` with admission frozen and
-/// copies the returned publication into that boundary's caller-pinned fixed
-/// buffers. In the kernel the enumeration closure must be bounded to the
-/// publication call; this owner is the cold machine-composition object that
-/// makes the correct sequence available to that closure.
+/// still invokes `KernelDeviceSpace.publishHotplug` with admission frozen —
+/// the DMA/doorbell-aware overload on a machine whose slots carry those
+/// objects — and copies the returned publication into that boundary's
+/// caller-pinned fixed buffers. In the kernel the enumeration closure must be
+/// bounded to the publication call; this owner is the cold machine-composition
+/// object that makes the correct sequence available to that closure.
 ///
 /// `Access` is a reference endpoint because the slot and enumeration accesses
 /// must be the same mediated authority. Serialize the whole owner with the
@@ -241,6 +251,29 @@ public struct PciHotPlugPortOwner<Access: PciHotPlugAccess>: ~Copyable {
   /// When `service` must run if no port interrupt arrives first.
   public var wake: UInt64? { slot.wake }
 
+  /// The downstream bus window of the port as its Secondary/Subordinate Bus
+  /// Number registers currently bound it, for the replacement-generation
+  /// rule of `KernelHotplugInventory.markReplaced`. Read it under the same
+  /// serialized service as the event being published: after arrival
+  /// assignment it is the new hierarchy, and a removal publication must
+  /// capture it before slot power release or re-enumeration rewrites the
+  /// registers. Nil when the registers describe no enumerated card or the
+  /// port does not complete the read — both correct publication evidence for
+  /// a removal, because no trustworthy downstream hierarchy survives to need
+  /// a generation boundary.
+  public func downstreamWindow() -> PciHotPlugDownstreamWindow? {
+    let buses = access.hotPlugRead32(segment: segment, requester: port, offset: 0x18)
+    // This access layer reports configuration non-completion as all ones,
+    // PCI enumeration's absence convention. That value is not accepted as a
+    // programmed bus window, because a vanished or inaccessible port must not
+    // manufacture replacement evidence for bus 255.
+    guard buses != 0xffff_ffff else { return nil }
+    return PciHotPlugDownstreamWindow(
+      segment: segment,
+      secondary: UInt8(truncatingIfNeeded: buses >> 8),
+      subordinate: UInt8(truncatingIfNeeded: buses >> 16))
+  }
+
   /// Take the slot over and enable its events. False when the port did not
   /// answer. No inventory is published by adoption itself: a card firmware
   /// left running is already part of the boot inventory, while a card being
@@ -260,6 +293,7 @@ public struct PciHotPlugPortOwner<Access: PciHotPlugAccess>: ~Copyable {
 
   private func enumerate(
     event: PciHotPlugEvent, assignment: PciHotPlugAssignment?,
+    downstreamWindow: PciHotPlugDownstreamWindow?,
     access: inout Access, stableIdentity: ([UInt8]) -> StableDeviceID?
   ) -> PciHotPlugOwnerOutcome {
     do throws(MachineEnumerationError) {
@@ -269,7 +303,8 @@ public struct PciHotPlugPortOwner<Access: PciHotPlugAccess>: ~Copyable {
         limit: input.limit, access: &access, stableIdentity: stableIdentity)
       return .published(
         PciHotPlugInventoryPublication(
-          event: event, assignment: assignment, inventory: inventory))
+          event: event, assignment: assignment, inventory: inventory,
+          downstreamWindow: downstreamWindow))
     } catch {
       return .enumerationFailed(error, event: event)
     }
@@ -287,6 +322,12 @@ public struct PciHotPlugPortOwner<Access: PciHotPlugAccess>: ~Copyable {
   public mutating func service(
     stableIdentity: ([UInt8]) -> StableDeviceID?
   ) -> PciHotPlugOwnerOutcome {
+    // Removal evidence must be captured before the slot state machine acts on
+    // the event: the same service call may power the hierarchy down, and a
+    // later bridge re-enumeration may rewrite the bus window. Arrival uses
+    // the post-assignment window below instead, because the pre-arrival
+    // window can describe an empty or stale hierarchy.
+    let removalBoundaryWindow = downstreamWindow()
     let event = slot.service()
     switch event {
     case .none:
@@ -304,13 +345,14 @@ public struct PciHotPlugPortOwner<Access: PciHotPlugAccess>: ~Copyable {
         return .assignmentFailed(error)
       case .success(let assignment):
         return enumerate(
-          event: event, assignment: assignment, access: &access,
-          stableIdentity: stableIdentity)
+          event: event, assignment: assignment, downstreamWindow: downstreamWindow(),
+          access: &access, stableIdentity: stableIdentity)
       }
     case .removed:
       var access = self.access
       return enumerate(
-        event: event, assignment: nil, access: &access, stableIdentity: stableIdentity)
+        event: event, assignment: nil, downstreamWindow: removalBoundaryWindow,
+        access: &access, stableIdentity: stableIdentity)
     }
   }
 }

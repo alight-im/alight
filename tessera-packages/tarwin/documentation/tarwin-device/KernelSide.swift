@@ -40,6 +40,14 @@ enum TarwinDeviceKernelGuide {
         `DeviceHotplugInventory` is the caller-pinned complete snapshot used by that boundary. `KernelDeviceSpace.publishHotplug` returns three exact outcomes: committed, commit pending while an uncertain idempotent teardown step is retried, or inventory refused when enumeration cannot produce trustworthy evidence. Inventory refusal leaves admission frozen because the hardware change has already been noticed; a later repaired publication is required.
         """#)
 
+        DocText(#"""
+        On a machine with DMA or doorbells, composition calls the overloads that receive those hardware interfaces. Hot-plug commit then retires the exact slot object's client doorbell mappings in the register-mapping step and its domain mappings in the DMA step, inside the same retryable registry transaction. When the registry reports a group's revocation complete, that group is resolved through a constant-time index and only its slot object is queued for withdrawal. A driver keeping the handle can observe `DeviceLost`, but cannot keep the dead lease's hardware mappings or object references alive.
+        """#)
+
+        DocText(#"""
+        `KernelHotplugInventory` is the pinned publication buffer the enumeration closure fills. Because it is sized once at boot and never allocates, building an inventory while admission is frozen cannot wait on heap ownership a departing driver may be involved in. `fill(devices:downstream:)` copies machine evidence an owner constructed before the freeze into that buffer without allocating and resets it empty when the boot-time capacity cannot represent the complete machine. Its replacement list carries the generation rule of the event port: identical hardware reinserted at the same address is a new device generation whenever slot power evidence says the card left, even when no content comparison can see the difference.
+        """#)
+
         DocText("Restart composition").docHeading(1).tocID("restart-composition")
 
         DocText(#"""
@@ -53,7 +61,7 @@ enum TarwinDeviceKernelGuide {
         DocText("Platform boundary").docHeading(1).tocID("platform-boundary")
 
         DocText(#"""
-        The kernel package supplies ordering and validation. It does not invent platform primitives. Composition must supply group isolation and translation invalidation, interrupt controller operations, configuration access, firmware methods, power domains, reset primitives, clock and diagnostic sinks. Those primitives must be idempotent and must report uncertainty honestly: the kernel's retry machinery depends on that contract.
+        The kernel package supplies ordering and validation. It does not invent platform primitives. Composition must supply group isolation and translation invalidation, interrupt controller operations, configuration access, firmware methods, power domains, reset primitives, clock and diagnostic sinks. `PciMsiConfigPlatform` and `PciMsiXTablePlatform`, with their ECAM and memory-BAR adapters, already reduce synchronous message-signaled programming to those mediated configuration and BAR dwords; they do not replace interrupt-remapping or board routing. Every primitive must be idempotent and must report uncertainty honestly: the kernel's retry machinery depends on that contract.
         """#)
 
         DocText(#"""

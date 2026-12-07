@@ -98,7 +98,7 @@ public func profileMachine(
     guard let bridge = MachinePciHost(acpi: device, lastBus: 0xff) else { continue }
     hosts.append(bridge)
     if case .success(let table?) = acpi.interruptRouting(of: device.node, programming: &load) {
-      routing[device.node.firmwareLocation] = MachinePciRouting(acpi: table)
+      routing[device.firmwareLocation] = MachinePciRouting(acpi: table)
     }
   }
   var access = access

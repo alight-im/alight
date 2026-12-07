@@ -8,7 +8,7 @@ import TarwinDevice
 /// evidence. Reserved words and trailing aperture slots are part of the wire
 /// contract: accepting nonzero data there would let a future or corrupted
 /// writer smuggle semantics a version-1 manager cannot enforce.
-public enum DeviceRootNodeRecordRejection: Equatable, Sendable {
+public enum DeviceRootNodeRecordRejection: Error, Equatable, Sendable {
   /// Fewer than 512 bytes were presented.
   case truncated(expected: Int, actual: Int)
   /// Word zero is not the version this manager implements.
@@ -45,7 +45,7 @@ public enum DeviceRootNodeRecordRejection: Equatable, Sendable {
 
 /// Why one fixed 528-byte DeviceRoot event record is not usable as a hardware
 /// registry event.
-public enum DeviceRootEventRecordRejection: Equatable, Sendable {
+public enum DeviceRootEventRecordRejection: Error, Equatable, Sendable {
   /// Fewer than 528 bytes were presented.
   case truncated(expected: Int, actual: Int)
   case unknownKind(UInt64)
