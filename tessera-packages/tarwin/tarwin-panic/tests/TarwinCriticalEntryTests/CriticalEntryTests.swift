@@ -11,9 +11,17 @@ import TarwinEntryTestPlatform
 @_extern(c, "tarwin_critical_register_supervisor")
 func registerSupervisorEntry(_ process: UInt64) -> Bool
 @_extern(c, "tarwin_critical_register")
-func registerEntry(_ service: UInt64, _ process: UInt64, _ caller: UInt64) -> UInt8
+func registerEntry(_ service: UInt64, _ process: UInt64, _ caller: UInt64, _ now: UInt64) -> UInt8
 @_extern(c, "tarwin_critical_process_lost")
 func processLostEntry(_ process: UInt64, _ reason: UInt64, _ now: UInt64, _ cpu: UInt32) -> UInt8
+@_extern(c, "tarwin_critical_process_ended")
+func processEndedEntry(
+  _ process: UInt64, _ reason: UInt64, _ now: UInt64, _ cpu: UInt32, _ critical: UInt8
+) -> UInt8
+@_extern(c, "tarwin_critical_process_would_jetsam")
+func wouldJetsamEntry(
+  _ process: UInt64, _ footprint: UInt64, _ cpu: UInt32, _ critical: UInt8
+) -> UInt8
 @_extern(c, "tarwin_critical_restart_failed")
 func restartFailedEntry(_ service: UInt64, _ caller: UInt64, _ cpu: UInt32)
 @_extern(c, "tarwin_critical_next_deadline")
@@ -27,6 +35,7 @@ func pollEntry(_ now: UInt64, _ cpu: UInt32)
 final class CriticalWorld: @unchecked Sendable {
   private let lock = NSLock()
   private var maskDepth = 0
+  private var masks = 0
   private(set) var maskImbalance = 0
   private(set) var relaxes = 0
   private(set) var restarts: [(service: UInt64, deadline: UInt64, masked: Bool)] = []
@@ -40,6 +49,7 @@ final class CriticalWorld: @unchecked Sendable {
   func mask() -> UInt64 {
     locked {
       maskDepth += 1
+      masks += 1
       return UInt64(maskDepth)
     }
   }
@@ -61,8 +71,11 @@ final class CriticalWorld: @unchecked Sendable {
     locked { restarts.append((service, deadline, maskDepth != 0)) }
   }
 
-  func snapshot() -> (restarts: [(service: UInt64, deadline: UInt64, masked: Bool)], imbalance: Int) {
-    locked { (restarts, maskImbalance) }
+  func snapshot() -> (
+    restarts: [(service: UInt64, deadline: UInt64, masked: Bool)], imbalance: Int,
+    maskCalls: Int
+  ) {
+    locked { (restarts, maskImbalance, masks) }
   }
 }
 
@@ -146,7 +159,7 @@ final class CriticalEntryTests: XCTestCase {
 
   func testUninstalledEntriesAreInert() {
     XCTAssertFalse(registerSupervisorEntry(1))
-    XCTAssertEqual(registerEntry(7, 100, 1), 0)
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 0)
     XCTAssertEqual(processLostEntry(100, 0, 0, 0), 0)
     restartFailedEntry(7, 1, 0)
     pollEntry(.max, 0)
@@ -174,15 +187,15 @@ final class CriticalEntryTests: XCTestCase {
   func testSupervisorAndServiceRegistrationThroughTheLinkedEntries() {
     XCTAssertTrue(install(capacity: 2))
     XCTAssertFalse(registerSupervisorEntry(0))
-    XCTAssertEqual(registerEntry(7, 100, 1), 0, "no supervisor yet")
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 0, "no supervisor yet")
     XCTAssertTrue(registerSupervisorEntry(1))
     XCTAssertFalse(registerSupervisorEntry(2), "the supervisor is never replaced")
-    XCTAssertEqual(registerEntry(7, 100, 100), 0, "only the supervisor registers")
-    XCTAssertEqual(registerEntry(7, 100, 1), 1)
-    XCTAssertEqual(registerEntry(7, 101, 1), 0, "a running service is not replaced")
-    XCTAssertEqual(registerEntry(8, 100, 1), 0, "one process backs one service")
-    XCTAssertEqual(registerEntry(8, 102, 1), 1)
-    XCTAssertEqual(registerEntry(9, 103, 1), 0, "the fixed table is full")
+    XCTAssertEqual(registerEntry(7, 100, 100, 0), 0, "only the supervisor registers")
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
+    XCTAssertEqual(registerEntry(7, 101, 1, 0), 0, "a running service is not replaced")
+    XCTAssertEqual(registerEntry(8, 100, 1, 0), 0, "one process backs one service")
+    XCTAssertEqual(registerEntry(8, 102, 1, 0), 1)
+    XCTAssertEqual(registerEntry(9, 103, 1, 0), 0, "the fixed table is full")
     XCTAssertEqual(nextDeadlineEntry(), .max)
     XCTAssertEqual(criticalWorld.snapshot().imbalance, 0)
   }
@@ -190,7 +203,7 @@ final class CriticalEntryTests: XCTestCase {
   func testALossPublishesOneMaskedRestartAndAReplacementClearsTheDeadline() {
     XCTAssertTrue(install())
     XCTAssertTrue(registerSupervisorEntry(1))
-    XCTAssertEqual(registerEntry(7, 100, 1), 1)
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
 
     XCTAssertEqual(processLostEntry(100, 9, 1_000, 0), 1)
     let afterLoss = criticalWorld.snapshot()
@@ -200,7 +213,7 @@ final class CriticalEntryTests: XCTestCase {
     XCTAssertEqual(afterLoss.restarts.first?.masked, true)
     XCTAssertEqual(nextDeadlineEntry(), 1_100)
 
-    XCTAssertEqual(registerEntry(7, 101, 1), 2)
+    XCTAssertEqual(registerEntry(7, 101, 1, 1_001), 2)
     XCTAssertEqual(nextDeadlineEntry(), .max)
     pollEntry(1_200, 0)
     XCTAssertTrue(world.published.isEmpty)
@@ -214,7 +227,7 @@ final class CriticalEntryTests: XCTestCase {
     var threads: [Thread] = []
     for process in 100..<108 as Range<UInt64> {
       threads.append(Thread {
-        if registerEntry(7, process, 1) == 1 {
+        if registerEntry(7, process, 1, 0) == 1 {
           accepted.append(process)
         }
       })
@@ -232,8 +245,8 @@ final class CriticalEntryTests: XCTestCase {
   func testIndependentLossesPublishIndependentRestartsAndTheEarliestDeadline() {
     XCTAssertTrue(install(capacity: 2))
     XCTAssertTrue(registerSupervisorEntry(1))
-    XCTAssertEqual(registerEntry(7, 100, 1), 1)
-    XCTAssertEqual(registerEntry(8, 200, 1), 1)
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
+    XCTAssertEqual(registerEntry(8, 200, 1, 0), 1)
     XCTAssertEqual(processLostEntry(100, 9, 1_000, 0), 1)
     XCTAssertEqual(processLostEntry(200, 9, 900, 0), 1)
     let snapshot = criticalWorld.snapshot()
@@ -243,10 +256,30 @@ final class CriticalEntryTests: XCTestCase {
     XCTAssertEqual(snapshot.imbalance, 0)
   }
 
+  func testALateReplacementThroughTheLinkedEntryLeavesTheDeadlineOutstanding() {
+    XCTAssertTrue(install())
+    XCTAssertTrue(registerSupervisorEntry(1))
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
+    XCTAssertEqual(processLostEntry(100, 9, 1_000, 0), 1)
+
+    XCTAssertEqual(registerEntry(7, 101, 1, 1_100), 0)
+    XCTAssertEqual(nextDeadlineEntry(), 1_100)
+
+    Thread.detachNewThread {
+      pollEntry(1_100, 2)
+    }
+    let bytes = waitForPanic()
+    guard let decoded = PanicCauseEncoding.decode(byteCount: bytes.count, { bytes[$0] }) else {
+      return XCTFail("the published cause is not canonical panic-cause evidence")
+    }
+    XCTAssertEqual(decoded.cause.reason, .criticalServiceNotRestarted)
+    XCTAssertEqual(decoded.cause.subject, 7)
+  }
+
   func testAMissedDeadlineEscapesTheTimerEntryAsTheSpecifiedPanic() {
     XCTAssertTrue(install())
     XCTAssertTrue(registerSupervisorEntry(1))
-    XCTAssertEqual(registerEntry(7, 100, 1), 1)
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
     XCTAssertEqual(processLostEntry(100, 9, 1_000, 0), 1)
 
     Thread.detachNewThread {
@@ -265,7 +298,7 @@ final class CriticalEntryTests: XCTestCase {
   func testTheSupervisorsOwnFailureReportEscapesAsAPanic() {
     XCTAssertTrue(install())
     XCTAssertTrue(registerSupervisorEntry(1))
-    XCTAssertEqual(registerEntry(7, 100, 1), 1)
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
     XCTAssertEqual(processLostEntry(100, 9, 1_000, 0), 1)
 
     Thread.detachNewThread {
@@ -278,5 +311,71 @@ final class CriticalEntryTests: XCTestCase {
     XCTAssertEqual(decoded.cause.reason, .criticalServiceNotRestarted)
     XCTAssertEqual(decoded.cause.subject, 7)
     XCTAssertEqual(decoded.cause.cpu, 3)
+  }
+
+  func testOrdinaryProcessEndingsDoNotSerializeOnTheSupervisionTable() {
+    XCTAssertTrue(install())
+    XCTAssertTrue(registerSupervisorEntry(1))
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
+    let before = criticalWorld.snapshot().maskCalls
+
+    for process in 1_000..<1_096 as Range<UInt64> {
+      XCTAssertEqual(processEndedEntry(process, 9, 2_000, 0, 0), 0)
+    }
+
+    let after = criticalWorld.snapshot()
+    XCTAssertEqual(after.maskCalls, before)
+    XCTAssertTrue(after.restarts.isEmpty)
+    XCTAssertTrue(world.published.isEmpty)
+  }
+
+  func testACriticalProcessEndingThroughTheLifecycleEntryReachesSupervision() {
+    XCTAssertTrue(install())
+    XCTAssertTrue(registerSupervisorEntry(1))
+    XCTAssertEqual(registerEntry(7, 100, 1, 0), 1)
+
+    XCTAssertEqual(processEndedEntry(100, 9, 1_000, 0, 1), 1)
+    let snapshot = criticalWorld.snapshot()
+    XCTAssertEqual(snapshot.restarts.count, 1)
+    XCTAssertEqual(snapshot.restarts.first?.service, 7)
+    XCTAssertEqual(snapshot.restarts.first?.masked, true)
+  }
+
+  func testOrdinaryJetsamSelectionsReturnWithoutEnteringThePanicOrTablePaths() {
+    XCTAssertTrue(install())
+    XCTAssertTrue(registerSupervisorEntry(1))
+    let before = criticalWorld.snapshot().maskCalls
+
+    XCTAssertEqual(wouldJetsamEntry(200, 4096, 0, 0), 0)
+    XCTAssertEqual(wouldJetsamEntry(0, 4096, 0, 1), 0)
+
+    XCTAssertEqual(criticalWorld.snapshot().maskCalls, before)
+    XCTAssertTrue(world.published.isEmpty)
+  }
+
+  func testJetsammingACriticalProcessPanicsBeforeTheProcessIsTaken() {
+    Thread.detachNewThread {
+      _ = wouldJetsamEntry(222, 64 * 1024 * 1024, 4, 1)
+    }
+    let bytes = waitForPanic()
+    guard let decoded = PanicCauseEncoding.decode(byteCount: bytes.count, { bytes[$0] }) else {
+      return XCTFail("the published cause is not canonical panic-cause evidence")
+    }
+    XCTAssertEqual(decoded.cause.code, .systemCriticalProcessLost)
+    XCTAssertEqual(decoded.cause.reason, .criticalProcessJetsam)
+    XCTAssertEqual(decoded.cause.subject, 222)
+    XCTAssertEqual(decoded.cause.detail, 64 * 1024 * 1024)
+    XCTAssertEqual(decoded.cause.cpu, 4)
+  }
+
+  func testOrdinaryProcessExitBenchmarkStaysOffTheSupervisionLock() {
+    XCTAssertTrue(install())
+    let before = criticalWorld.snapshot().maskCalls
+    measure {
+      for process in 1_000..<11_000 as Range<UInt64> {
+        _ = processEndedEntry(process, 0, 0, 0, 0)
+      }
+    }
+    XCTAssertEqual(criticalWorld.snapshot().maskCalls, before)
   }
 }

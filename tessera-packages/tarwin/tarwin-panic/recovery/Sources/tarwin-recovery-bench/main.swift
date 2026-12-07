@@ -738,6 +738,7 @@ if arguments.count == 4, arguments[1] == "probe-media",
   runInspect()
   runLink()
   runSerial()
+  runUsb()
   runHost()
 } else {
   fail("usage: tarwin-recovery-bench [probe-media <directory> <RAM base, hexadecimal> | probe-check <directory> <kept|erased>]")

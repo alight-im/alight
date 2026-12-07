@@ -130,12 +130,15 @@ public enum CriticalServiceRegistration: Sendable, Equatable {
   /// The supervisor started `service` as `process`, for the first time or
   /// as the replacement of a lost one. `caller` is the registering process:
   /// only the supervisor may register. A service that is running cannot be
-  /// registered again, and one process cannot back two services.
+  /// registered again, and one process cannot back two services. A
+  /// replacement is within its deadline only when `now` is before it; one at
+  /// or after the deadline is refused and the outstanding deadline is left
+  /// for the timer to panic on.
   // Invariant: every index comes from `slots.indices`, and the table is the
   // storage's only user.
   @_semantics("tarwin.context.any")
   public mutating func register(
-    service: UInt64, process: UInt64, caller: UInt64
+    service: UInt64, process: UInt64, caller: UInt64, now: UInt64
   ) -> CriticalServiceRegistration {
     guard supervisor != 0, caller == supervisor, service != 0, process != 0,
       process != supervisor
@@ -146,9 +149,10 @@ public enum CriticalServiceRegistration: Sendable, Equatable {
       return .refused
     }
     if let i = index(service: service) {
-      guard unsafe slots[i].lost else { return .refused }
+      guard unsafe slots[i].lost, now < (unsafe slots[i].deadline) else { return .refused }
       unsafe slots[i].lost = false
       unsafe slots[i].process = process
+      unsafe slots[i].deadline = 0
       lostCount -= 1
       refreshDeadline()
       return .restarted

@@ -112,13 +112,21 @@ public struct GenericWatchdog<IO: WatchdogRegisterIO & ~Copyable>: PlatformWatch
     // Stop first: an offset written to a running watchdog reloads it at
     // once, and its two halves cannot be written together.
     io.write(space: 0, address: controlFrame + Register.control, width: 4, 0)
-    io.write(
-      space: 0, address: controlFrame + Register.offsetLow, width: 4,
-      UInt32(truncatingIfNeeded: offset))
+    let low = UInt32(truncatingIfNeeded: offset)
+    io.write(space: 0, address: controlFrame + Register.offsetLow, width: 4, low)
+    // The offset is the reset time. Do not trust a write merely because the
+    // bus accepted it: a wrong or ignored offset would otherwise arm a guard
+    // for a different time than the one the kernel promised. Prove both
+    // halves before enabling. Revision 0 has no high half to write.
+    guard io.read(space: 0, address: controlFrame + Register.offsetLow, width: 4) == low else {
+      return false
+    }
     if maximumOffset > UInt64(UInt32.max) {
-      io.write(
-        space: 0, address: controlFrame + Register.offsetHigh, width: 4,
-        UInt32(truncatingIfNeeded: offset >> 32))
+      let high = UInt32(truncatingIfNeeded: offset >> 32)
+      io.write(space: 0, address: controlFrame + Register.offsetHigh, width: 4, high)
+      guard io.read(space: 0, address: controlFrame + Register.offsetHigh, width: 4) == high else {
+        return false
+      }
     }
     io.write(space: 0, address: controlFrame + Register.control, width: 4, Control.enable)
     return control() & Control.enable != 0

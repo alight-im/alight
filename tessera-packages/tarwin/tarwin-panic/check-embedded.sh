@@ -45,7 +45,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     # symbols left for the kernel composition to supply are the platform's.
     "$nm" --defined-only "$stage/TarwinPanicEntry.o" | awk '$2 == "T" { print $3 }' >"$stage/entries"
     for symbol in tarwin_stack_check_failed tarwin_panic_stop tarwin_panic_in_progress \
-        tarwin_panic_capture_register_byte tarwin_panic_capture_frame
+        tarwin_panic_capture_register_byte tarwin_panic_capture_frame \
+        tarwin_assertion_failed tarwin_assert tarwin_allocator_corruption tarwin_lock_order_cycle
     do
         grep -Fxq "$symbol" "$stage/entries" || {
             echo "$target: the panic entries do not define $symbol" >&2; exit 1; }
@@ -119,6 +120,8 @@ EOF
 tarwin_critical_register_supervisor
 tarwin_critical_register
 tarwin_critical_process_lost
+tarwin_critical_process_ended
+tarwin_critical_process_would_jetsam
 tarwin_critical_restart_failed
 tarwin_critical_next_deadline
 tarwin_critical_poll

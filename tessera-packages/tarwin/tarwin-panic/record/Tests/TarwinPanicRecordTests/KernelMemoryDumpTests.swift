@@ -102,6 +102,10 @@ final class KernelMemoryDumpTests: XCTestCase {
     // the inventory must reject it rather than overflow its ordering proof.
     let top = DumpInventoryFixture(entries: [(UInt64.max, 1, 0, 0)])
     XCTAssertNil(top.inventory)
+    let noEvidence = DumpInventoryFixture(entries: [
+      (0x1000, 0x1000, 1, 0), (0x2000, 0x1000, 5, 0),
+    ])
+    XCTAssertNil(noEvidence.inventory)
   }
 
   func testExactFitStorageIsRequiredForTheParallelSortMetadata() {

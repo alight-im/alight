@@ -82,7 +82,7 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     # would ask for none of its parts.
     for part in media_read media_write boot_set_read boot_set_write slot_state_write \
         manifest_authentic boot_set_claims check_credential discard_user_data memory_base \
-        link_receive link_send
+        memory_bytes memory_virtual link_receive link_send
     do
         grep -Fxq "recovery_gate_device_$part" "$dir/undefined" || {
             echo "$target: the linked program never uses the device's $part" >&2; exit 1; }

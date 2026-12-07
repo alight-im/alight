@@ -121,6 +121,25 @@ private func everyByte(_ count: Int) -> [UInt8] {
     #expect(cfgetospeed(&before) != cfgetospeed(&reference))
   }
 
+  @Test func platformBaudTranslationCooperatesWithTheOperatingSystem() throws {
+    // Darwin's termios representation is the numeric rate; Linux and musl
+    // use encoded constants. Check the translation against the platform's
+    // own serial API rather than baking one platform's spelling into the
+    // portable recovery host.
+    #if canImport(Darwin)
+      #expect(termiosBaudValue(921_600) == speed_t(921_600))
+      #expect(termiosBaudValue(4_000_000) == speed_t(4_000_000))
+      // Any nonzero rate is representable in Darwin's numeric encoding;
+      // whether a piece of serial hardware accepts it remains a tcsetattr
+      // result, not a translation failure.
+      #expect(termiosBaudValue(12_345) == speed_t(12_345))
+    #else
+      #expect(termiosBaudValue(921_600) == speed_t(B921600))
+      #expect(termiosBaudValue(4_000_000) == speed_t(B4000000))
+      #expect(termiosBaudValue(12_345) == nil)
+    #endif
+  }
+
   @Test func aSpeedNoTerminalRunsAtIsRefusedAndTheTerminalIsLeftAsItWas() throws {
     let cable = try SerialCable()
     let before = cable.settings

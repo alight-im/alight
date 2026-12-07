@@ -323,6 +323,75 @@ public func tarwinPanic(_ cause: PanicCause, context: UnsafeRawPointer? = nil) -
   haltForever()
 }
 
+/// The image kind the installed kernel panics as. Before installation a
+/// lock-order report cannot be trusted as a debug validator's report, so it
+/// takes the release-image reading.
+// Invariant: the installation, once published, is never moved or freed.
+@_semantics("tarwin.context.any")
+private func panicEntryImageKind() -> KernelImageKind {
+  guard let installation = unsafe panicInstallation else { return .release }
+  return unsafe installation.pointee.image
+}
+
+/// A failed internal assertion (§30.1). `site` is the build's assertion
+/// identifier and `pc` the checking code's program counter. Never returns.
+///
+/// Assertion mechanisms across the kernel differ in how they prove the site,
+/// but once an invariant has failed they all reach the panic path through
+/// this one entry rather than inventing their own cause encoding.
+@_cdecl("tarwin_assertion_failed")
+@_semantics("tarwin.context.any")
+public func tarwinAssertionFailed(_ site: UInt64, _ pc: UInt64) {
+  platformMaskInterrupts()
+  let cpu = platformCPU()
+  _ = panicSequence(.assertion(cpu: cpu, pc: pc, site: site), cpu: cpu, context: nil)
+  haltForever()
+}
+
+/// The kernel's assertion check. A nonzero `condition` returns in the
+/// healthy path; zero is the failed internal assertion of §30.1 and never
+/// returns. The check is a fixed linked-kernel entry so assertion machinery
+/// does not duplicate the panic sequence or its cause encoding.
+@_cdecl("tarwin_assert")
+@_semantics("tarwin.context.any")
+public func tarwinAssert(_ condition: UInt8, _ site: UInt64, _ pc: UInt64) {
+  guard condition == 0 else { return }
+  tarwinAssertionFailed(site, pc)
+}
+
+/// Allocator-detected kernel memory corruption (§30.1). `address` is the
+/// damaged object or free-list word the allocator was examining, `type` the
+/// allocation type identifier and `check` the allocator check that failed.
+/// Never returns.
+@_cdecl("tarwin_allocator_corruption")
+@_semantics("tarwin.context.any")
+public func tarwinAllocatorCorruption(
+  _ address: UInt64, _ type: UInt64, _ check: UInt64, _ pc: UInt64
+) {
+  platformMaskInterrupts()
+  let cpu = platformCPU()
+  _ = panicSequence(
+    .allocatorCorruption(cpu: cpu, pc: pc, address: address, type: type, check: check),
+    cpu: cpu, context: nil)
+  haltForever()
+}
+
+/// A lock-order cycle found by a debug image's validator (§30.1). `held` is
+/// the lock class already held and `acquiring` the class whose proposed
+/// acquisition closes the cycle. On a release image the impossible report is
+/// itself unexpected kernel evidence, exactly as
+/// `PanicCause.lockOrderCycle` defines. Never returns.
+@_cdecl("tarwin_lock_order_cycle")
+@_semantics("tarwin.context.any")
+public func tarwinLockOrderCycle(_ held: UInt64, _ acquiring: UInt64, _ pc: UInt64) {
+  platformMaskInterrupts()
+  let cpu = platformCPU()
+  let cause = PanicCause.lockOrderCycle(
+    image: panicEntryImageKind(), cpu: cpu, pc: pc, held: held, acquiring: acquiring)
+  _ = panicSequence(cause, cpu: cpu, context: nil)
+  haltForever()
+}
+
 /// The stack protector's failure entry (§25.2): a kernel frame found its
 /// guard changed. A memory-corruption panic, `TARWIN-P0003`. Never returns.
 @_cdecl("tarwin_stack_check_failed")

@@ -213,6 +213,15 @@ public func tarwin_panic_capture_register_byte_entry(_ cpu: UInt32, _ offset: UI
   -> Bool
 @_extern(c, "tarwin_panic_capture_frame")
 public func tarwin_panic_capture_frame_entry(_ cpu: UInt32, _ pc: UInt64) -> Bool
+@_extern(c, "tarwin_assertion_failed")
+public func tarwin_assertion_failed_entry(_ site: UInt64, _ pc: UInt64)
+@_extern(c, "tarwin_assert")
+public func tarwin_assert_entry(_ condition: UInt8, _ site: UInt64, _ pc: UInt64)
+@_extern(c, "tarwin_allocator_corruption")
+public func tarwin_allocator_corruption_entry(
+  _ address: UInt64, _ type: UInt64, _ check: UInt64, _ pc: UInt64)
+@_extern(c, "tarwin_lock_order_cycle")
+public func tarwin_lock_order_cycle_entry(_ held: UInt64, _ acquiring: UInt64, _ pc: UInt64)
 
 // MARK: The composition's symbols
 

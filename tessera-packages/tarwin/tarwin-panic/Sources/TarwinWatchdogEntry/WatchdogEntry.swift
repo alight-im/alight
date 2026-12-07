@@ -318,7 +318,7 @@ public func tarwinWatchdogTimerInterrupt(_ cpu: UInt32, _ now: UInt64, _ context
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogHardSourceArm(_ cpu: UInt32) -> Bool {
   guard let installation = unsafe watchdogInstallation,
-    cpu < unsafe installation.pointee.detector.cpuCount
+    cpu < (unsafe installation.pointee.detector.cpuCount)
   else { return false }
   return platformHardArm(cpu)
 }
@@ -333,7 +333,7 @@ public func tarwinWatchdogHardSourceArm(_ cpu: UInt32) -> Bool {
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogHardSourceDisarm(_ cpu: UInt32) {
   guard let installation = unsafe watchdogInstallation,
-    cpu < unsafe installation.pointee.detector.cpuCount
+    cpu < (unsafe installation.pointee.detector.cpuCount)
   else { return }
   platformHardDisarm(cpu)
 }
@@ -354,7 +354,7 @@ public func tarwinWatchdogHardInterrupt(
   _ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer
 ) -> UInt8 {
   guard let installation = unsafe watchdogInstallation,
-    cpu < unsafe installation.pointee.detector.cpuCount
+    cpu < (unsafe installation.pointee.detector.cpuCount)
   else { return 0 }
   let claim = platformHardClaim(cpu)
   guard claim != 0 else { return 0 }

@@ -96,8 +96,8 @@ public func memoryMapTypeIsKernelDumpEvidence(_ type: UInt32) -> Bool {
         if rightBase > largestBase { largest = right }
       }
       guard largest != root else { return }
-      swap(extents, root, largest)
-      swap(types, root, largest)
+      unsafe swap(extents, root, largest)
+      unsafe swap(types, root, largest)
       root = largest
     }
   }
@@ -115,14 +115,14 @@ public func memoryMapTypeIsKernelDumpEvidence(_ type: UInt32) -> Bool {
     var root = count / 2
     while root > 0 {
       root -= 1
-      siftDown(extents, types, root: root, count: count)
+      unsafe siftDown(extents, types, root: root, count: count)
     }
     var end = count
     while end > 1 {
       end -= 1
-      swap(extents, 0, end)
-      swap(types, 0, end)
-      siftDown(extents, types, root: 0, count: end)
+      unsafe swap(extents, 0, end)
+      unsafe swap(types, 0, end)
+      unsafe siftDown(extents, types, root: 0, count: end)
     }
   }
 
@@ -150,7 +150,7 @@ public func memoryMapTypeIsKernelDumpEvidence(_ type: UInt32) -> Bool {
       entryCount <= UInt64(Int.max), directMapPhysicalBytes != 0,
       directMapPhysicalBytes - 1 <= UInt64.max - directMapPhysicalBase,
       directMapPhysicalBytes - 1 <= UInt64.max - directMapVirtualBase,
-      let baseAddress = unsafe storage.baseAddress
+      let baseAddress = storage.baseAddress
     else { return nil }
 
     // Initialize the whole backing before sorting so every typed subscript
@@ -173,7 +173,7 @@ public func memoryMapTypeIsKernelDumpEvidence(_ type: UInt32) -> Bool {
     let entries = unsafe UnsafeMutableBufferPointer(start: baseAddress, count: count)
     let types = unsafe UnsafeMutableBufferPointer(
       start: baseAddress.advanced(by: count), count: count)
-    sort(entries, types, count: count)
+    unsafe Self.sort(entries, types, count: count)
 
     var previousEnd: UInt64 = 0
     var sortedIndex = 0
@@ -257,11 +257,11 @@ public func writePanicKernelMemoryDump<Device: PolledBlockDevice & ~Copyable>(
   context: DumpContext,
   inventory: KernelDumpMemoryInventory
 ) -> KernelDumpResult {
-  writeKernelDump(
+  unsafe writeKernelDump(
     debugImage: debugImage,
     device: &device,
     context: context,
     extentCount: inventory.extentCount,
     extent: { inventory.extent($0) },
-    map: { inventory.map($0) })
+    map: { unsafe inventory.map($0) })
 }

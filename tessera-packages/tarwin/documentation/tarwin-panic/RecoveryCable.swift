@@ -33,20 +33,30 @@ enum RecoveryCable {
         The host receive window is compacted as frames are consumed. Fragmentation is normal wire behavior, not an error: a frame may arrive one byte at a time and must be reassembled exactly before its checksum and kind are interpreted. The host-side tests include a dribbling cable specifically so a large export crosses repeated compaction and refill cycles byte-for-byte.
         """#)
 
-        DocText("Serial terminals").docHeading(1).tocID("serial-terminals")
+        DocText("USB CDC ACM").docHeading(1).tocID("usb-cdc-acm")
 
         DocText(#"""
-        A serial device opened by `tarwin-recover` is put into raw eight-bit mode with no flow control. Raw mode is not optional hygiene: canonical input, echo, carriage-return translation and control-character handling all corrupt binary frames. Pseudoterminal tests intentionally begin in cooked mode so the host kernel proves that the open path really enters raw mode before any frame is trusted.
+        `UsbCdcAcmFunction` is the device's USB form of that same byte stream. It enumerates as one communications-class device with a control interface, an interrupt notification endpoint and a pair of bulk endpoints. Full speed advertises 64-byte bulk packets and high speed 512-byte packets. Enumeration follows the host's control-read length exactly, and string descriptors use `wIndex` as the USB language field: the language table is requested with zero, while text is answered only in the advertised language. ACM line coding and control-line state are accepted and reported because host serial drivers expect them, but they do not reframe recovery bytes: the bulk pipes carry the ordered bytes unchanged. Reserved control-line bits are refused rather than being silently discarded.
         """#)
 
         DocText(#"""
-        Baud-rate encoding is platform-specific. Darwin termios speed values are numeric rates; Linux and musl use `B…` encoded constants. `openRecoveryDevice` translates the requested rate into the platform representation and refuses a rate the platform cannot express before changing the terminal. A successful speed test therefore compares against the platform's own `cfsetspeed` reference rather than assuming the integer 115200 has the same meaning on every host.
+        USB packet boundaries are transport mechanics, not message boundaries. OUT packets, including legal zero-length packets, are concatenated exactly before the recovery frame scanner sees them; IN traffic is chunked no larger than the advertised endpoint packet. When a nonempty write is an exact multiple of that packet size the device appends a zero-length packet, because otherwise a host controller read for more than one packet can remain open even though every byte reached the wire; the terminator contributes no recovery byte. A controller error, a reset/disconnect after configuration, deconfiguration or a repeated configuration can drop bytes already committed to a frame, so the link fails instead of silently inventing a contiguous stream. Endpoint halt is not a software pretence either: endpoint status reads the controller's state and the standard feature requests perform the exact hardware transition or stall. The composition-owned `UsbDeviceController` copies each control or bulk payload synchronously into controller storage; no asynchronous DMA buffer lifetime crosses into the recovery program. The function erases its own pinned receive packet bytes as they are consumed and erases the bounded scratch after a stream-ending bus event, because erase credentials must not survive as a second transport copy after the recovery program scrubs its frame memory.
+        """#)
+
+        DocText("Serial terminals").docHeading(1).tocID("serial-terminals")
+
+        DocText(#"""
+        A serial device opened by `tarwin-recover` is put into raw eight-bit mode with no flow control. Raw mode is not optional hygiene: canonical input, echo, carriage-return translation and control-character handling all corrupt binary frames. Pseudoterminal tests intentionally begin in cooked mode so the host kernel proves that the open path really enters raw mode before any frame is trusted. The open itself is non-blocking because a physically absent line must not trap the recovery operator before bounded cable behavior can begin.
+        """#)
+
+        DocText(#"""
+        Baud-rate encoding is platform-specific. Darwin termios speed values are numeric rates; Linux and musl use `B…` encoded constants, including their extended rates through 4 Mbit/s where those constants exist. `openRecoveryDevice` translates the requested rate into the platform representation and refuses a rate the platform cannot express before changing the terminal. A successful speed test therefore compares against the platform's own `cfsetspeed` reference rather than assuming the integer 115200 has the same meaning on every host.
         """#)
 
         DocText("Evidence boundaries").docHeading(1).tocID("evidence-boundaries")
 
         DocText(#"""
-        Unix-socket tests prove framing, reassembly, recovery sequencing and file export behavior. Pseudoterminal tests additionally prove the host terminal discipline on that host kernel. QEMU serial tests prove the recovery program and UART drivers on machine code. None of these alone proves a physical serial cable, USB recovery function or production storage stack; report each boundary separately.
+        Unix-socket tests prove framing, reassembly, recovery sequencing and file export behavior. Pseudoterminal tests additionally prove the host terminal discipline on that host kernel. QEMU serial tests prove the recovery program and UART drivers on machine code. USB CDC ACM tests prove device-side enumeration, control behavior, endpoint-halt status/feature transitions, stream loss at endpoint-retiring configuration changes and packet-to-stream behavior against the controller contract, but not a concrete controller, host operating-system enumeration or a physical cable. None of these alone proves production storage or machine composition; report each boundary separately.
         """#)
     }
 }

@@ -21,6 +21,9 @@ final class HardwareWatchdogTests: XCTestCase {
     /// Something else holds the enable bit low.
     var enableStuckLow = false
     var enableStuckHigh = false
+    /// A broken register leaves the corresponding offset half unchanged.
+    var offsetLowWriteBroken = false
+    var offsetHighWriteBroken = false
 
     init(hertz: UInt64, revision: UInt32 = 1) {
       self.hertz = hertz
@@ -57,6 +60,9 @@ final class HardwareWatchdogTests: XCTestCase {
       switch address {
       case HardwareWatchdogTests.controlFrame:
         return (chip.enabled ? 1 : 0) | (chip.firstExpiry ? 2 : 0) | (chip.secondExpiry ? 4 : 0)
+      case HardwareWatchdogTests.controlFrame + 0x8: return UInt32(truncatingIfNeeded: chip.offset)
+      case HardwareWatchdogTests.controlFrame + 0xc:
+        return chip.revision >= 1 ? UInt32(truncatingIfNeeded: chip.offset >> 32) : 0
       case HardwareWatchdogTests.controlFrame + 0xfcc: return chip.revision << 16 | 0x43b
       default: return 0
       }
@@ -70,12 +76,16 @@ final class HardwareWatchdogTests: XCTestCase {
         chip.enabled = (value & 1 != 0 && !chip.enableStuckLow) || chip.enableStuckHigh
         chip.reload()
       case HardwareWatchdogTests.controlFrame + 0x8:
-        chip.offset = chip.offset & ~0xffff_ffff | UInt64(value)
-        chip.reload()
+        if !chip.offsetLowWriteBroken {
+          chip.offset = chip.offset & ~0xffff_ffff | UInt64(value)
+          chip.reload()
+        }
       case HardwareWatchdogTests.controlFrame + 0xc:
         guard chip.revision >= 1 else { return }
-        chip.offset = chip.offset & 0xffff_ffff | UInt64(value & 0xffff) << 32
-        chip.reload()
+        if !chip.offsetHighWriteBroken {
+          chip.offset = chip.offset & 0xffff_ffff | UInt64(value & 0xffff) << 32
+          chip.reload()
+        }
       default: XCTFail("write outside the watchdog's registers")
       }
     }
@@ -165,6 +175,30 @@ final class HardwareWatchdogTests: XCTestCase {
       GenericWatchdog(
         io: GenericBus(chip: GenericChip(hertz: 1)), controlFrame: Self.controlFrame,
         refreshFrame: Self.refreshFrame, counterHertz: 0) == nil)
+  }
+
+  func testGenericWatchdogBelievesTheOffsetItReadsBack() throws {
+    // A low half that ignores writes is caught before the watchdog is armed.
+    let low = GenericChip(hertz: 1_000_000_000, revision: 1)
+    low.offsetLowWriteBroken = true
+    var lowWatchdog = generic(low)!
+    XCTAssertFalse(lowWatchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertFalse(low.enabled)
+    // The 48-bit revision must prove its high half too; a zero that stayed
+    // behind would otherwise make a long timeout a much shorter one.
+    let high = GenericChip(hertz: 1_000_000_000, revision: 1)
+    high.offsetHighWriteBroken = true
+    var highWatchdog = generic(high)!
+    XCTAssertFalse(highWatchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertFalse(high.enabled)
+    // Same hardware with working registers: the proof does not keep a valid
+    // timeout from arming.
+    let working = GenericChip(hertz: 1_000_000_000, revision: 1)
+    var workingWatchdog = generic(working)!
+    XCTAssertTrue(workingWatchdog.start(timeoutNanoseconds: 30 * second))
+    XCTAssertTrue(working.enabled)
+    working.advance(toNanoseconds: 31 * second)
+    XCTAssertNotNil(working.resetAtNanoseconds)
   }
 
   func testGenericWatchdogBelievesTheEnableBitItReadsBack() throws {

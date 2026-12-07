@@ -23,6 +23,16 @@ enum PanicArchitecture {
         `TarwinPanicRecord` is the kernel-facing identity of a captured panic: which cause class fired, which processor or service context was associated with it and which evidence bytes were committed. Host tools inspect the canonical form through `tarwin-panic-inspect` and the library validation entry points `readPanicEvidence` and `validatePanicRecordEvidence`. Test-only hex patterns are never acceptable as production panic evidence.
         """#)
 
+        DocText("Invariant failure entries").docHeading(1).tocID("invariant-entries")
+
+        DocText(#"""
+        Detection and panic entry are separate responsibilities. An assertion mechanism proves that its own invariant failed; the allocator proves which object or free-list check it was evaluating; the debug lock-order validator proves which held and incoming lock classes close a cycle. Once that proof exists, however, none of those subsystems may invent its own panic sequence or evidence encoding. `TarwinPanicEntry` therefore exposes fixed linked-kernel symbols for those invariant failures: `tarwin_assertion_failed` and its healthy-path companion `tarwin_assert`, `tarwin_allocator_corruption` and `tarwin_lock_order_cycle`. Each enters the same single-owner panic sequence as an explicit `tarwinPanic` while preserving the subject fields §30.1 requires.
+        """#)
+
+        DocText(#"""
+        The image kind remains part of the evidence. A lock-order cycle is the `TARWIN-P0004` debug-image panic only when the installed kernel is a debug image. On a release image there is no validator whose report can be trusted, so the same entry is unexpected-kernel-fault evidence rather than a false claim that lock-order validation existed. Assertion checks that pass return without touching panic state; failures never return.
+        """#)
+
         DocText("Kernel trap-site tables").docHeading(1).tocID("trap-sites")
 
         DocText(#"""
@@ -69,6 +79,18 @@ enum PanicArchitecture {
 
         DocText(#"""
         A hardware watchdog reset is deliberately outside the panic record: the machine reset because the kernel could not even complete panic capture. Where the watchdog hardware keeps a reset indication, the linked watchdog entries expose it through `tarwin_watchdog_take_reset_indication` exactly once as yes, no or unknown. Unknown is semantically different from no. The boot composition must preserve a known answer for recovery; losing that distinction would make the one reset with no panic record indistinguishable from an ordinary reboot.
+        """#)
+
+        DocText(#"""
+        Firmware and register writes are evidence to be proved, not commands to be assumed successful. The x64 chipset watchdog's ACPI Watchdog Action Table is validated as a complete contract before a register is touched: structure, format revision, checksum, watchdog header length, exact entry extent, reserved bytes, action and instruction numbers, generic-address geometry, nonzero masks and nonwrapping addresses. Required reset, set-countdown and set-running actions must contain writes. The set-countdown action must also carry every countdown bit needed up to the firmware-declared maximum across the union of its write-countdown masks; otherwise a long timeout can silently become a short or constant count.
+        """#)
+
+        DocText(#"""
+        The watchdog header length is the length of the watchdog-specific header after ACPI's standard table header. A parser that always starts entries at the current format's byte 68 would misread a table whose header is legitimately larger, while treating trailing garbage as entries would conflate damage with extension. Tarwin therefore uses the declared length to find the first entry and requires the declared entries to fill the remaining table exactly. Unknown action numbers, instruction numbers or register geometries remain refusals: a half-understood firmware sequence is not a watchdog.
+        """#)
+
+        DocText(#"""
+        The Arm generic watchdog has the same proof discipline at architectural scale. Its offset is the reset time, so start writes the low half and reads it back before enabling; on the 48-bit revision the high half is written and read back as well. A mismatch refuses the start while the watchdog remains stopped. Enable, service and stop separately believe the control register they read back. This does not make broken hardware trustworthy; it prevents the driver from reporting a guard as armed when the register evidence says the requested timeout or running state was never established.
         """#)
 
         DocText("Boot-chain handoff").docHeading(1).tocID("handoff")

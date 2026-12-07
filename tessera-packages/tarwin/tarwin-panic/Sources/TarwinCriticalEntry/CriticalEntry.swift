@@ -192,13 +192,21 @@ public func tarwinCriticalRegisterSupervisor(_ process: UInt64) -> Bool {
   withCriticalTable { $0.registerSupervisor(process: process) } ?? false
 }
 
-/// The supervisor started `service` as `process`. Returns 1 for the first
-/// registration, 2 when this is the replacement of a lost service and 0 when
-/// registration is refused or the entries are not installed.
+/// The supervisor started `service` as `process` at Monotonic time `now`.
+/// Returns 1 for the first registration, 2 when this is the replacement of
+/// a lost service before its deadline and 0 when registration is refused or
+/// the entries are not installed. A replacement at or after its deadline is
+/// refused: it is not within the deadline, and the outstanding timer remains
+/// the panic path for the service that was not restarted in time.
 @_cdecl("tarwin_critical_register")
 @_semantics("tarwin.context.any")
-public func tarwinCriticalRegister(_ service: UInt64, _ process: UInt64, _ caller: UInt64) -> UInt8 {
-  switch withCriticalTable({ $0.register(service: service, process: process, caller: caller) }) {
+public func tarwinCriticalRegister(
+  _ service: UInt64, _ process: UInt64, _ caller: UInt64, _ now: UInt64
+) -> UInt8 {
+  let registration = withCriticalTable {
+    $0.register(service: service, process: process, caller: caller, now: now)
+  }
+  switch registration {
   case .registered: return 1
   case .restarted: return 2
   default: return 0
@@ -210,12 +218,59 @@ public func tarwinCriticalRegister(_ service: UInt64, _ process: UInt64, _ calle
 /// the supervisor was told to restart the service. When the loss is the
 /// supervisor's, an unsupervised critical process or a crash loop this entry
 /// raises the §30.1 panic and does not return.
+///
+/// This is the already-filtered form. The process lifecycle normally calls
+/// `tarwin_critical_process_ended`, which applies the critical-band test
+/// before taking the table lock.
 @_cdecl("tarwin_critical_process_lost")
 @_semantics("tarwin.context.any")
 public func tarwinCriticalProcessLost(
   _ process: UInt64, _ reason: UInt64, _ now: UInt64, _ cpu: UInt32
 ) -> UInt8 {
   criticalEvent { $0.processLost(process: process, reason: reason, now: now, cpu: cpu) }
+}
+
+/// A process exited, terminated or crashed. `critical` is nonzero exactly
+/// when process management's band state says the process was in the
+/// system-critical band (§13.10); a zero value is the ordinary fast path and
+/// returns 0 without taking the supervision lock. For a critical process the
+/// behavior is exactly `tarwin_critical_process_lost`: 1 means the supervisor
+/// was told to restart the service, while an unrecoverable loss panics and
+/// does not return.
+///
+/// The kernel calls this for every process exit rather than trying to filter
+/// critical processes in an unserialized side table. Keeping the test at the
+/// fixed boundary makes the cheap ordinary path explicit while ensuring every
+/// critical loss reaches the one supervision mechanism. Process 0 is never a
+/// process and is ignored even when marked critical.
+@_cdecl("tarwin_critical_process_ended")
+@_semantics("tarwin.context.any")
+public func tarwinCriticalProcessEnded(
+  _ process: UInt64, _ reason: UInt64, _ now: UInt64, _ cpu: UInt32, _ critical: UInt8
+) -> UInt8 {
+  guard critical != 0, process != 0 else { return 0 }
+  return tarwinCriticalProcessLost(process, reason, now, cpu)
+}
+
+/// Jetsam selected `process` for termination while trying to reclaim
+/// `footprint` bytes. `critical` is nonzero exactly when the process is in
+/// the system-critical band. A noncritical selection returns 0 and the
+/// memory manager may terminate it. A critical selection is the §13.10
+/// configuration failure and raises `criticalProcessJetsam`; it never
+/// returns, so no system-critical process is killed in order to keep the
+/// kernel running.
+///
+/// Process 0 is not a jetsam victim and returns 0 even when marked critical:
+/// there is no process identity to put in the diagnostic. Everything else
+/// trusts the band the caller passes because process bands are process
+/// management's state, not state this table duplicates.
+@_cdecl("tarwin_critical_process_would_jetsam")
+@_semantics("tarwin.context.any")
+public func tarwinCriticalProcessWouldJetsam(
+  _ process: UInt64, _ footprint: UInt64, _ cpu: UInt32, _ critical: UInt8
+) -> UInt8 {
+  guard critical != 0, process != 0 else { return 0 }
+  tarwinPanic(.criticalProcessJetsam(cpu: cpu, process: process, footprint: footprint))
 }
 
 /// The supervisor reports that it cannot restart `service`. A valid report

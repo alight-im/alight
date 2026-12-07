@@ -10,6 +10,7 @@ final class ChipsetWatchdogTests: XCTestCase {
   final class Chip {
     var control: UInt32 = 0xab00
     var countdown: UInt32 = 0xffff_0000
+    var highCountdown: UInt32 = 0
     var reloads = 0
     var accesses: [String] = []
     var stuck = false
@@ -29,6 +30,7 @@ final class ChipsetWatchdogTests: XCTestCase {
       switch (space, address) {
       case (1, 0x460): if !chip.stuck { chip.control = value }
       case (0, 0xfed0_0010): chip.countdown = value
+      case (0, 0xfed0_0014): chip.highCountdown = value
       case (1, 0x464): if value == 1 { chip.reloads += 1 }
       default: XCTFail("write to an unlisted register")
       }
@@ -78,6 +80,7 @@ final class ChipsetWatchdogTests: XCTestCase {
       for index in 0..<4 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (8 * index)) }
     }
     bytes.replaceSubrange(0..<4, with: Array("WDAT".utf8))
+    bytes[8] = 1
     put32(36, 32)
     put32(48, period)
     put32(52, maximum)
@@ -103,6 +106,11 @@ final class ChipsetWatchdogTests: XCTestCase {
     return bytes
   }
 
+  private func repairedChecksum(_ bytes: inout [UInt8]) {
+    bytes[9] = 0
+    bytes[9] = 0 &- bytes.reduce(0, &+)
+  }
+
   private let storage = UnsafeMutableBufferPointer<WatchdogInstruction>.allocate(capacity: 32)
 
   private func make(_ bytes: [UInt8], chip: Chip = Chip(), capacity: Int = 32)
@@ -111,6 +119,11 @@ final class ChipsetWatchdogTests: XCTestCase {
     ChipsetWatchdog.make(
       io: Bus(chip: chip), storage: UnsafeMutableBufferPointer(rebasing: storage[0..<capacity]),
       length: bytes.count) { bytes[$0] }
+  }
+
+  private func tableError(_ bytes: [UInt8], capacity: Int = 32) -> WatchdogTableError? {
+    if case .failure(let error) = make(bytes, capacity: capacity) { return error }
+    return nil
   }
 
   func testStartProgramsTheCountdownAndRunsTheWatchdog() throws {
@@ -208,13 +221,19 @@ final class ChipsetWatchdogTests: XCTestCase {
   /// bits of nanoseconds cannot hold is refused when the table is read,
   /// and every accepted table can state its range and be started at it.
   func testATableWhoseRangeCannotBeStatedIsRefused() {
+    // This test varies the count range itself, so give its countdown field
+    // a mask able to carry even the largest count; the coverage rule is
+    // exercised separately rather than accidentally here.
+    var wide = standardEntries
+    wide[2].shift = 0
+    wide[2].mask = .max
     for (period, maximum) in [(UInt32.max, UInt32.max), (UInt32.max, 1 << 13), (1 << 20, UInt32.max)] {
-      guard case .failure(let error) = make(table(standardEntries, period: period, maximum: maximum))
+      guard case .failure(let error) = make(table(wide, period: period, maximum: maximum))
       else { return XCTFail("accepted \(period) ms x \(maximum)") }
       XCTAssertEqual(error, .unrepresentableRange)
     }
     for (period, maximum) in [(UInt32.max, UInt32(1 << 12)), (1, UInt32.max), (4096, UInt32.max)] {
-      guard case .success(var dog) = make(table(standardEntries, period: period, maximum: maximum))
+      guard case .success(var dog) = make(table(wide, period: period, maximum: maximum))
       else { return XCTFail("refused \(period) ms x \(maximum)") }
       let range = dog.maximumTimeoutNanoseconds
       XCTAssertEqual(range / 1_000_000 / UInt64(period), UInt64(maximum))
@@ -238,6 +257,10 @@ final class ChipsetWatchdogTests: XCTestCase {
     XCTAssertEqual(error(bad), .damaged, "signature")
     XCTAssertEqual(error(Array(good.dropLast())), .damaged, "truncated")
     XCTAssertEqual(error(Array(good.prefix(40))), .damaged)
+    bad = good
+    bad[8] = 0
+    bad[9] &+= 1
+    XCTAssertEqual(error(bad), .unsupportedRevision, "format revision zero")
     XCTAssertEqual(error(table(standardEntries, flags: 0)), .disabled)
     XCTAssertEqual(error(table(standardEntries, period: 0)), .incomplete)
     XCTAssertEqual(error(table(standardEntries, maximum: 1, minimum: 2)), .incomplete)
@@ -260,11 +283,93 @@ final class ChipsetWatchdogTests: XCTestCase {
     odd = standardEntries
     odd[2].shift = 32
     XCTAssertEqual(error(table(odd)), .unsupportedInstruction)
+    odd = standardEntries
+    odd[1].action = 0x14
+    XCTAssertEqual(error(table(odd)), .unsupportedInstruction, "a reserved action")
     // An entry count that overruns the table.
     bad = good
     bad[64] = 200
     bad[9] = bad[9] &- (200 &- good[64])
     XCTAssertEqual(error(bad), .damaged)
+  }
+
+  /// A count is written exactly as the parameter's masked bits. If no
+  /// instruction can carry a bit, a large timeout becomes a smaller one;
+  /// such firmware is refused before a register is touched. Split masks
+  /// are valid when their union carries the whole programmable range.
+  func testCountdownCoverageIsProvedAcrossTheWholeAction() throws {
+    var narrow = standardEntries
+    narrow[2].mask = 0xff
+    guard case .failure(let error) = make(table(narrow, maximum: 0x100))
+    else { return XCTFail("a table that truncates bit 8 was accepted") }
+    XCTAssertEqual(error, .incomplete)
+
+    var split = standardEntries
+    split.remove(at: 2)
+    split.insert(
+      Entry(action: 0x06, operation: 0x03, space: 0, access: 3, address: 0xfed0_0010,
+        value: 0, mask: 0xffff),
+      at: 2)
+    split.insert(
+      Entry(action: 0x06, operation: 0x03, space: 0, access: 3, address: 0xfed0_0014,
+        value: 0, mask: 0xf0000),
+      at: 3)
+    let chip = Chip()
+    var dog = try make(table(split, maximum: 0xf_ffff), chip: chip).get()
+    XCTAssertTrue(dog.start(timeoutNanoseconds: UInt64(0xf_ffff) * 600 * 1_000_000))
+    XCTAssertEqual(chip.countdown, 0xffff)
+    XCTAssertEqual(chip.highCountdown, 0xf0000)
+  }
+
+  /// Presence of an action byte is not evidence of the action. Firmware
+  /// whose required sequence never writes hardware, or whose countdown is
+  /// only a fixed value, is incomplete.
+  func testRequiredActionsMustChangeHardware() throws {
+    var entries = standardEntries
+    entries[0].operation = 0x00  // set-running only reads
+    XCTAssertEqual(tableError(table(entries)), .incomplete)
+    entries = standardEntries
+    entries[1].operation = 0x00  // reset only reads
+    XCTAssertEqual(tableError(table(entries)), .incomplete)
+    entries = standardEntries
+    entries[2].operation = 0x82  // set-countdown writes only a fixed value
+    entries[2].value = 17
+    XCTAssertEqual(tableError(table(entries)), .incomplete)
+  }
+
+  /// The watchdog-specific header length tells an old driver where a newer
+  /// table's entries begin. Reserved bytes in the known header remain zero;
+  /// extension bytes are skipped, never interpreted.
+  func testTheHeaderLengthSelectsWhereEntriesBegin() throws {
+    var extended = table(standardEntries)
+    extended.insert(contentsOf: [UInt8](repeating: 0xa5, count: 8), at: 68)
+    extended[36] = 40
+    for byte in 0..<4 { extended[4 + byte] = UInt8(truncatingIfNeeded: UInt32(extended.count) >> (8 * byte)) }
+    repairedChecksum(&extended)
+    let chip = Chip()
+    var dog = try make(extended, chip: chip).get()
+    XCTAssertTrue(dog.start(timeoutNanoseconds: 30_000_000_000))
+    XCTAssertEqual((chip.countdown >> 4) & 0x3ff, 50)
+
+    var trailing = table(standardEntries)
+    trailing.append(0)
+    for byte in 0..<4 { trailing[4 + byte] = UInt8(truncatingIfNeeded: UInt32(trailing.count) >> (8 * byte)) }
+    repairedChecksum(&trailing)
+    XCTAssertEqual(tableError(trailing), .damaged)
+
+    var shortHeader = table(standardEntries)
+    shortHeader[36] = 31
+    repairedChecksum(&shortHeader)
+    XCTAssertEqual(tableError(shortHeader), .damaged)
+
+    var reserved = table(standardEntries)
+    reserved[61] = 1
+    repairedChecksum(&reserved)
+    XCTAssertEqual(tableError(reserved), .damaged)
+    var entryReserved = table(standardEntries)
+    entryReserved[68 + 2] = 1
+    repairedChecksum(&entryReserved)
+    XCTAssertEqual(tableError(entryReserved), .unsupportedInstruction)
   }
 
   func testAnActionsInstructionsRunInTableOrder() throws {
@@ -286,11 +391,12 @@ final class ChipsetWatchdogTests: XCTestCase {
   /// found by binary search, so the cost is the action's own instructions.
   func testServiceBenchmarkWithAFullTable() throws {
     var entries = standardEntries
+    let unusedActions: [UInt8] = [0x04, 0x05, 0x10, 0x12, 0x13]
     for filler in 0..<23 {
       entries.append(
         Entry(
-          action: UInt8(0x30 + filler), operation: 0x02, space: 1, access: 1, address: 0x470,
-          value: 0, mask: 0))
+          action: unusedActions[filler % unusedActions.count], operation: 0x00, space: 1,
+          access: 1, address: 0x470, value: 0, mask: 1))
     }
     let chip = Chip()
     var dog = try make(table(entries), chip: chip).get()

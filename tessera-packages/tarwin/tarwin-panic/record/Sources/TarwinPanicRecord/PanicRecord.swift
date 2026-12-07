@@ -143,8 +143,8 @@ public func withStoppedMachine<Result>(
   guard let record = PanicCauseLogRecord(cause, time: time) else { return nil }
   // Invariant: the two pointers are used only inside these closures, while
   // the borrows they were made from are held.
-  return withUnsafePointer(to: area) { area in
-    withUnsafePointer(to: log) { log in
+  return unsafe withUnsafePointer(to: area) { area in
+    unsafe withUnsafePointer(to: log) { log in
       body(unsafe StoppedMachineSnapshots(area: area, log: log, trace: trace, cause: record))
     }
   }

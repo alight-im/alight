@@ -170,6 +170,19 @@ func termiosBaudValue(_ bitsPerSecond: UInt32) -> speed_t? {
     case 38_400: return speed_t(B38400)
     case 57_600: return speed_t(B57600)
     case 115_200: return speed_t(B115200)
+    case 230_400: return speed_t(B230400)
+    case 460_800: return speed_t(B460800)
+    case 500_000: return speed_t(B500000)
+    case 576_000: return speed_t(B576000)
+    case 921_600: return speed_t(B921600)
+    case 1_000_000: return speed_t(B1000000)
+    case 1_152_000: return speed_t(B1152000)
+    case 1_500_000: return speed_t(B1500000)
+    case 2_000_000: return speed_t(B2000000)
+    case 2_500_000: return speed_t(B2500000)
+    case 3_000_000: return speed_t(B3000000)
+    case 3_500_000: return speed_t(B3500000)
+    case 4_000_000: return speed_t(B4000000)
     default: return nil
     }
   #endif
@@ -213,7 +226,12 @@ public func openRecoveryDevice(
     }
     return FileDescriptorStream(descriptor: descriptor, waitMilliseconds: waitMilliseconds)
   }
-  let descriptor = open(path, O_RDWR | O_NOCTTY)
+  // Open non-blocking as well as without making this the controlling
+  // terminal: a physically absent serial line must not leave the operator's
+  // recovery tool stuck inside `open` before raw mode can even be requested.
+  // `FileDescriptorStream` keeps the descriptor non-blocking for the cable's
+  // bounded reads and writes.
+  let descriptor = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
   guard descriptor >= 0 else { throw .open(errno) }
   if isatty(descriptor) == 1 {
     var settings = termios()

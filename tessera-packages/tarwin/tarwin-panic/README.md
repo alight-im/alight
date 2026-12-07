@@ -14,17 +14,18 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Panic sequence (§30.1) | `PanicCoordinator.swift` | One owner; stop the other CPUs (interrupt, then NMI), write the record through `PanicPlatform`, dump on debug images, reset through firmware |
 | Lockups (§30.2 item 2) | `Lockup.swift` | Soft (10 s without scheduling) and hard (20 s without interrupts) detectors; `timerInterrupt` is the timer path's one call, `checkHard` the NMI path's |
 | Watchdog servicing (§30.2 item 1) | `Watchdog.swift` | Services a `PlatformWatchdog` only while the scheduler makes decisions |
-| Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog, the chipset watchdog (ACPI WDAT) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
+| Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog (with offset readback proof), the chipset watchdog (exact ACPI WDAT validation, including countdown-bit coverage) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
-| Critical-service entries (§30.2 item 3, §25.2) | `Sources/TarwinCriticalEntry/CriticalEntry.swift` | The linked kernel's fixed symbols for supervisor/service registration, process loss, restart-failure reports and deadline polling, over one serialized table built in boot-provided memory |
-| Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
+| Critical-service entries (§30.2 item 3, §25.2) | `Sources/TarwinCriticalEntry/CriticalEntry.swift` | The linked kernel's fixed symbols for supervisor/service registration, band-filtered process loss, pre-jetsam protection, restart-failure reports and deadline polling, over one serialized table built in boot-provided memory |
+| Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, the fixed invariant entries for failed assertions, allocator corruption and lock-order cycles, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
 | Watchdog entries (§30.2, §25.2) | `Sources/TarwinWatchdogEntry/WatchdogEntry.swift` | The linked kernel's fixed symbols for CPU online/offline, idle transitions, scheduler heartbeats, timer and hard-interrupt lockup checks, hardware watchdog service, suspend/resume and the panic path's last service, over one installation built in boot-provided memory |
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord`, and `readPanicEvidence` the validated streaming reader for archived boot-failure evidence; `tarwin-panic-inspect` the host renderer that turns exact exported records into a canonical human-readable diagnosis; `KernelDumpMemoryInventory` the allocation-free boot memory-map inventory that feeds `writePanicKernelMemoryDump` and `tarwin-debug-image`'s commit-last full-memory dump writer |
 | Kernel faults and fatal machine checks (§18.3, §18.5, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace; the architecture-specific machine-check conversion preserves fatal memory-error evidence as `TARWIN-P0007` |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts with panic records gated by `validatePanicRecordEvidence`, `MemoryRecoveryLog` is the bounded canonical recovery-operation audit exported as the recovery-log artifact, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
 | Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64, x64 and rv64 machines against `tarwin-recover` (PN-057, PN-066). |
-| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64, x64 and rv64, the boot information decoded and the recovery slot required, the runs that have `tarboot` verify the set and enter it on emulated aarch64 and rv64 machines (PN-059, PN-060), the x64 kernel-image build and entry (PN-067) and the q35 UEFI recovery-chain harness (PN-076). |
+| Recovery link over USB CDC ACM (§30.3) | `recovery/Sources/TarwinPanicRecovery/UsbLink.swift` | `UsbCdcAcmFunction`, a polled USB device-side CDC ACM function over a composition's `UsbDeviceController` (descriptors, enumeration, ACM controls, endpoint halt as controller state, full/high-speed bulk packets with exact-full-packet termination, and fail-closed stream loss across wire damage, reset, deconfiguration or reconfiguration), and `UsbCdcRecoveryLink` adapting its byte stream to the unchanged closed recovery protocol (PN-088, PN-090); consumed receive-packet scratch is erased so no second credential copy survives the program's frame scrub (PN-089). |
+| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64, x64 and rv64, the boot information admitted through tarboot's canonical deep ownership validator and generated 52-train window, the recovery slot required, the runs that have `tarboot` verify the set and enter it on emulated aarch64 and rv64 machines (PN-059, PN-060, PN-091), the x64 kernel-image build and entry (PN-067) and the q35 UEFI recovery-chain harness (PN-076). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool; `TarwinRecoveryInspect` and `tarwin-recovery-inspect` validate and render exported recovery-log, slot-state and measurement-log evidence |
 
 ## Boundaries
@@ -37,7 +38,10 @@ the fixed entry modules instead.
 The linked kernel uses the `TarwinPanicEntry` module instead of composing
 `PanicPlatform` itself. Boot calls `installPanicEntry` once with pinned
 memory (`panicEntryBytesRequired` says how much); from then on any kernel
-code panics with `tarwinPanic`, and the stop interrupt and NMI handlers
+code panics with `tarwinPanic`, assertion, allocator and lock-order
+mechanisms report their §30.1 invariant failures through the fixed
+`tarwin_assertion_failed`, `tarwin_assert`, `tarwin_allocator_corruption`
+and `tarwin_lock_order_cycle` entries, and the stop interrupt and NMI handlers
 call `tarwin_panic_stop`. The module reaches the machine through fourteen
 link-time symbols, `tarwin_panic_platform_*`, listed with their contracts
 at the top of `PanicEntry.swift`; each must be callable with interrupts
@@ -87,13 +91,22 @@ service registration, process loss and restart-failure reports go through
 `tarwin_critical_register_supervisor`, `tarwin_critical_register`,
 `tarwin_critical_process_lost` and `tarwin_critical_restart_failed`; the
 timer owner reads `tarwin_critical_next_deadline` and calls
-`tarwin_critical_poll`. The module itself serializes the table with a short
-spin lock after masking interrupts, publishes each restart through
-`tarwin_critical_platform_restart` while that serialization still holds, and
-raises unrecoverable losses through `tarwinPanic` only after the table is
-unlocked. The machine boundary is `tarwin_critical_platform_mask_interrupts`,
-`unmask_interrupts`, `relax` and `restart`; all are leaf operations in kernel
-context and must not allocate, sleep or re-enter the entries.
+`tarwin_critical_poll`. Process management can report every exit through
+`tarwin_critical_process_ended` with the band evidence it already owns:
+ordinary exits return without taking the supervision lock, while critical
+exits enter the serialized loss path. Before memory pressure terminates a
+selected victim, `tarwin_critical_process_would_jetsam` either lets a
+noncritical victim proceed or panics as §13.10 requires, preserving the
+victim and footprint evidence (PN-094). Service registration carries the
+registration's Monotonic time, so a replacement at or after its deadline is
+refused without clearing the outstanding panic timer (PN-093). The module
+itself serializes the table with a short spin lock after masking interrupts,
+publishes each restart through `tarwin_critical_platform_restart` while that
+serialization still holds, and raises unrecoverable losses through
+`tarwinPanic` only after the table is unlocked. The machine boundary is
+`tarwin_critical_platform_mask_interrupts`, `unmask_interrupts`, `relax`
+and `restart`; all are leaf operations in kernel context and must not
+allocate, sleep or re-enter the entries.
 
 A kernel fault the architecture port classifies as a panic
 (`armExceptionDisposition`, `x64ExceptionDisposition`,
@@ -340,8 +353,11 @@ a serial line or a socket. It puts the descriptor in non-blocking mode:
 a full cable write waits only the stream's configured deadline, as a silent
 read does. When a serial terminal is opened with a rate, the rate is first
 translated into the host platform's termios representation — numeric on
-Darwin, encoded `B…` constants on Linux and musl — and an unrepresentable
-rate is refused before terminal settings are changed.
+Darwin, encoded `B…` constants on Linux and musl, including those systems'
+extended rates through 4 Mbit/s where they exist — and an unrepresentable
+rate is refused before terminal settings are changed. The terminal is opened
+non-blocking, so an absent physical line cannot leave the tool inside `open`
+before the cable's bounded read/write behavior starts.
 
 `tarwin-recover <device> <command>` takes a serial device path or
 `unix:<socket>`: `status`, `recover [--train-a <dir>] [--train-b <dir>]`,
@@ -458,8 +474,10 @@ set and enters the kernel under §6.6: `aarch64/Entry.S` and `rv64/Entry.S`
 (PN-060: HS-mode, Sv48, landing pads where a chain enforces them, reset
 through SBI) map the image at the
 virtual base `tarboot` drew before any compiled code runs, and `Kernel.swift`
-decodes the boot information block and serves only when it says the
-recovery slot was booted. From there the run is the probe's (status,
+admits the boot information block and memory map through tarboot's canonical
+deep ownership validator, with the producer held to the build's generated
+52-train compatibility window (PN-091), then serves only when the admitted
+block says the recovery slot was booted. From there the run is the probe's (status,
 export, repair, restore, erase, reinstall, restart, each change checked
 from saved memory), with two differences that come from the boot loader:
 the measurement log exported is the TCG event log `tarboot` wrote, and no
@@ -491,11 +509,14 @@ evidence. Its device parts remain the probe's models. On the aarch64 and
 rv64 SoC boot-set path `tarboot` hands over no panic record address (boot
 information offset 208 is zero and no map entry has the panic-record type);
 the x64 UEFI harness seeds canonical evidence at the region tarboot itself
-reserves, while the bare probe's harness states one directly. `RecoveryLink` is implemented for a serial port only
-(`SerialRecoveryLink`, PN-056), polled, on QEMU's PL011 and 16550, whose
-lines lose and damage nothing and have no speed: damage, overrun and a
-real baud rate have been met only by the host tests' models. There is no
-USB function. The probe's concrete `RecoveryMachine` and erase hardware
+reserves, while the bare probe's harness states one directly. `RecoveryLink` has serial and USB CDC ACM implementations
+(`SerialRecoveryLink`, PN-056; `UsbCdcRecoveryLink`, PN-088), both polled.
+The serial implementation runs on QEMU's PL011 and 16550, whose lines lose
+and damage nothing and have no speed: damage, overrun and a real baud rate
+have been met only by the host tests' models. The USB function is behavioral
+model evidence only: no machine composition supplies a concrete USB device
+controller yet, no enumeration has run against a host kernel, and no physical
+USB cable or controller has carried recovery bytes. The probe's concrete `RecoveryMachine` and erase hardware
 remain test models. The package does now own the canonical
 `SecureElementEraseDevice` bridge (PN-083): it destroys keys through the
 secure-element destruction inventory while credential enrollment and
@@ -579,7 +600,9 @@ kernel-fault module.
 `swift test --filter TarwinPanicRecoveryTests` (including
 `RecoveryInspectTests` for exact diagnostic rendering,
 `RecoveryMemoryDeviceTests` for the memory-map device acceptance rule,
-`DirectMapDiagnosticsTests` for physical-map bounds and translation and
+`DirectMapDiagnosticsTests` for physical-map bounds and translation,
+`BootHandoffTests` for wire-level recovery-handoff admission across the
+compatibility train window and deep ownership refusals, and
 `SecureElementEraseTests` for canonical key-destruction custody) and
 `swift run -c release tarwin-recovery-bench` in `recovery/` for the recovery
 operations; `recovery/check-kernel-profile.sh` runs the §8.1 kernel-profile

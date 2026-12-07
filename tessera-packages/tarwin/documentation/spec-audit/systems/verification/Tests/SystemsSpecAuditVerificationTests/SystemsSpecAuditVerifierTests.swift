@@ -90,6 +90,49 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     XCTAssertEqual(payload[1].sourceEnd, 24)
   }
 
+  func testMarkdownTransformationScalesAcrossDocumentationSizedLedger() {
+    let body = (0..<3_000).flatMap { index in
+      [
+        "- requirement \(index)",
+        "  continued evidence \(index)",
+        "  - nested citation \(index)",
+        "  parent continuation \(index)",
+      ]
+    }
+
+    measure {
+      var verifier = SystemsSpecAuditVerifier()
+      let nodes = verifier.transformBody(body, firstSourceLine: 1)
+      XCTAssertEqual(nodes.count, 9_000)
+      XCTAssertEqual(nodes.reduce(0) { $0 + $1.lines.count }, 12_000)
+      XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+    }
+  }
+
+  func testPayloadExtractionScalesAcrossDocumentationSizedPages() {
+    let source = (0..<4_000).map { index in
+      [
+        "        DocMarkdown(#\"\"\"",
+        "        requirement \(index)",
+        "          continued evidence \(index)",
+        "          further evidence \(index)",
+        "        \"\"\"#)",
+        "            .docListItem(level: 1)",
+        "            .docAttribute(\"audit-list-level\", \"0\")",
+        "            .docAttribute(\"audit-node-index\", \"\(index + 1)\")",
+        "            .docAttribute(\"audit-node-source-lines\", \"\(index * 3 + 1)-\(index * 3 + 3)\")",
+      ].joined(separator: "\n")
+    }.joined(separator: "\n\n")
+
+    measure {
+      let payload = SystemsSpecAuditVerifier().extractSwiftBlocks(source)
+      XCTAssertEqual(payload.count, 4_000)
+      XCTAssertEqual(payload.reduce(0) { $0 + $1.lines.count }, 12_000)
+      XCTAssertEqual(payload.last?.nodeIndex, 4_000)
+      XCTAssertEqual(payload.last?.sourceEnd, 12_000)
+    }
+  }
+
   func testSectionSpansEndAtFinalNonblankRowBeforeNextSection() {
     let spans = SystemsSpecAuditVerifier().sectionSpans([
       "intro",
@@ -235,7 +278,52 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
       perSection: [19: (topLevelEntries: 1, lines: 7, nodes: 6)]
     )
 
-    XCTAssertEqual(verifier.failures.filter { $0.check == "verification-census" }.count, 2)
+    XCTAssertTrue(
+      verifier.failures.contains {
+        $0.check == "verification-census" && $0.message.contains("documented payload nodes")
+      } && verifier.failures.contains {
+        $0.check == "verification-census" && $0.message.contains("documented payload lines")
+      },
+      failureText(verifier)
+    )
+  }
+
+  func testSectionCheckScalesAcrossDocumentationSizedLedger() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let entryCount = 3_000
+    let markdownLines = ["### §35 Diagnostics — Partial"] + (0..<entryCount).flatMap { index in
+      [
+        "- requirement \(index)",
+        "  continued evidence \(index)",
+        "  further evidence \(index)",
+        "  final evidence \(index)",
+      ]
+    }
+    try writeBenchmarkSection35Page(
+      entryCount: entryCount,
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory
+    )
+
+    measure {
+      var verifier = SystemsSpecAuditVerifier()
+      let result = verifier.checkSection(
+        35,
+        markdownLines: markdownLines,
+        span: (start: 1, end: markdownLines.count),
+        shardDirectory: shardDirectory
+      )
+      XCTAssertEqual(result?.markdownNodes.count, entryCount)
+      XCTAssertEqual(
+        result?.markdownNodes.reduce(0) { $0 + $1.lines.count },
+        entryCount * 4
+      )
+      XCTAssertTrue(verifier.failures.isEmpty, failureText(verifier))
+    }
   }
 
   func testSectionCheckAcceptsExactSyntheticConversion() throws {
@@ -354,6 +442,38 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     )
   }
 
+  func testSectionCheckRejectsMalformedNodeSourceLines() throws {
+    let temporaryRoot = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
+    let shardDirectory = (temporaryRoot as NSString).appendingPathComponent("shard")
+    try FileManager.default.createDirectory(atPath: shardDirectory, withIntermediateDirectories: true)
+
+    let markdownLines = syntheticMarkdownLines()
+    try writeSyntheticSection35Page(
+      markdownLines: markdownLines,
+      shardDirectory: shardDirectory,
+      transform: { page in
+        page.replacingOccurrences(
+          of: #"docAttribute("audit-node-source-lines", "2-3")"#,
+          with: #"docAttribute("audit-node-source-lines", "2-3,6-8")"#
+        )
+      }
+    )
+
+    var verifier = SystemsSpecAuditVerifier()
+    _ = verifier.checkSection(
+      35,
+      markdownLines: markdownLines,
+      span: (start: 1, end: 8),
+      shardDirectory: shardDirectory
+    )
+
+    XCTAssertTrue(
+      verifier.failures.contains { $0.check == "node-provenance" },
+      failureText(verifier)
+    )
+  }
+
   func testSectionCheckRejectsNonCanonicalDocPath() throws {
     let temporaryRoot = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(atPath: temporaryRoot) }
@@ -404,6 +524,69 @@ final class SystemsSpecAuditVerifierTests: XCTestCase {
     let digestVerifier = SystemsSpecAuditVerifier()
     let digest = digestVerifier.sourceSpanDigest(markdownLines: markdownLines, start: 1, end: 8)
     let page = transform(syntheticSection35Page(digest: digest))
+    try page.write(
+      toFile: (shardDirectory as NSString).appendingPathComponent("Section35DiagnosticsAudit.swift"),
+      atomically: true,
+      encoding: .utf8
+    )
+  }
+
+  private func writeBenchmarkSection35Page(
+    entryCount: Int,
+    markdownLines: [String],
+    shardDirectory: String
+  ) throws {
+    let sourceEnd = markdownLines.count
+    let digest = SystemsSpecAuditVerifier().sourceSpanDigest(
+      markdownLines: markdownLines,
+      start: 1,
+      end: sourceEnd
+    )
+    var page = """
+    import DocKit
+
+    /// Specification audit for §35, Diagnostics. Status: Partial.
+    ///
+    /// Converted at full fidelity from `tessera-packages/tarwin/docs/spec-audit.md` lines 1–\(sourceEnd).
+    /// The markdown original remains canonical until the DocKit pipeline renders this tree end-to-end.
+    @DocPage(title: "§35 Diagnostics — Partial", path: "tarwin/spec-audit/systems/35-diagnostics")
+    enum Section35DiagnosticsAudit {
+        static let content: [DocNode] = DocContentBuilder.build {
+            DocText("Status: Partial")
+                .docAttribute("audit-status", "partial")
+
+            DocText("This page preserves every requirement audit, evidence citation and unresolved gap from the markdown ledger. Source span: `tessera-packages/tarwin/docs/spec-audit.md` lines 1–\(sourceEnd).")
+                .docAttribute("audit-source-path", "tessera-packages/tarwin/docs/spec-audit.md")
+                .docAttribute("audit-source-lines", "1-\(sourceEnd)")
+                .docAttribute("audit-source-sha256", "\(digest)")
+
+            DocText("Requirement and evidence ledger").docHeading(1).tocID("requirement-and-evidence-ledger")
+
+    """
+
+    for index in 0..<entryCount {
+      let sourceStart = index * 4 + 2
+      let sourceLineEnd = sourceStart + 3
+      page += [
+        "        DocMarkdown(#\"\"\"",
+        "        requirement \(index)",
+        "          continued evidence \(index)",
+        "          further evidence \(index)",
+        "          final evidence \(index)",
+        "        \"\"\"#)",
+        "            .docListItem(level: 1)",
+        "            .docAttribute(\"audit-list-level\", \"0\")",
+        "            .docAttribute(\"audit-node-index\", \"\(index + 1)\")",
+        "            .docAttribute(\"audit-node-source-lines\", \"\(sourceStart)-\(sourceLineEnd)\")",
+        "",
+        "",
+      ].joined(separator: "\n")
+    }
+    page += """
+        }
+    }
+    """
+
     try page.write(
       toFile: (shardDirectory as NSString).appendingPathComponent("Section35DiagnosticsAudit.swift"),
       atomically: true,

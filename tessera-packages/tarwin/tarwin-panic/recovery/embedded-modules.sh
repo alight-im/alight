@@ -71,6 +71,7 @@ TRFS trfs/Sources/TRFS
 TarwinBoot tarwin-boot/Sources/TarwinBoot
 TarwinSecurity tarwin-security/Sources/TarwinSecurity
 TarwinAttest tarwin-security/attest/Sources/TarwinAttest
+TarwinDebugImage tarwin-trace/debug-image/Sources/TarwinDebugImage
 TarwinTrace tarwin-trace/Sources/TarwinTrace
 TarwinUpdateDigest tarwin-update/Sources/TarwinUpdateDigest
 TarwinUpdateVersion tarwin-update/Sources/TarwinUpdateVersion

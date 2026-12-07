@@ -1,5 +1,7 @@
 import TarwinBoot
 import TarwinPanic
+import TarwinPanicRecovery
+import TarwinUpdate
 
 // The kernel of a recovery boot set (Tarwin §6.5 rule 4, §30.3; decision
 // PN-059): entered by `tarboot` under §6.6 with the boot information block,
@@ -7,23 +9,16 @@ import TarwinPanic
 // nothing else. The slot, the memory map and the previous kernel's panic
 // record are the ones `tarboot` states; the device's parts are the probe's.
 
-/// Decode the block `tarboot` left at `physical`, from a producer of a train
-/// this kernel accepts.
+/// Admit the block `tarboot` left at `physical` through the recovery
+/// module's canonical surface and this build's generated train window.
 private func decodeHandoff(_ physical: UInt64) -> BootInfo? {
-  guard physical != 0, let block = UnsafeRawPointer(bitPattern: UInt(physical)) else { return nil }
-  var decoder = beginBootInfo(physical, capacity: 4096)
-  for offset in 0..<4096 {
-    guard acceptBootByte(&decoder, byte: block.load(fromByteOffset: offset, as: UInt8.self))
-    else { return nil }
-  }
-  guard let info = decoder.decoded else { return nil }
-  var current = TarwinTrainVersion.current
-  let accepted = withUnsafePointer(to: &current) {
-    bootTrainAccepted(
-      producerYear: info.year, producerMonth: info.month, producerWeek: info.week,
-      current: $0.pointee, history: UnsafeBufferPointer(start: $0, count: 1))
-  }
-  return accepted ? info : nil
+  guard
+    let direct = DirectMapDiagnosticMemory(
+      physicalBase: UInt64(machineMemoryBase), physicalBytes: UInt64(machineMemoryBytes),
+      virtualBase: UInt64(machineMemoryBase))
+  else { return nil }
+  return admitRecoveryBootHandoff(
+    physical: physical, memory: direct, compatibilityWindow: runningTrainWindow)
 }
 
 /// Returns only when the kernel cannot serve, with why: 20 the boot

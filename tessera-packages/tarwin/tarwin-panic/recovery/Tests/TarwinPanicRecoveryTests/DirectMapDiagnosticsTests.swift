@@ -34,6 +34,27 @@ struct DirectMapDiagnosticsTests {
     }
   }
 
+  @Test func viewsExposeTheSameBytesWithoutCopying() throws {
+    try withMap { direct, memory in
+      let view = try #require(direct.view(physical: 0x10_0000 + 91, byteCount: 37))
+      #expect(Array(view) == Array(memory[91..<128]))
+      memory[100] = 0x5a
+      #expect(view[9] == 0x5a)
+    }
+  }
+
+  @Test func viewBoundariesAreExactAndHostileRequestsCannotWrap() throws {
+    try withMap { direct, memory in
+      #expect(direct.view(physical: 0x10_0000 - 1, byteCount: 0) == nil)
+      #expect(direct.view(physical: 0x10_0000 + UInt64(memory.count) + 1, byteCount: 0) == nil)
+      #expect(direct.view(physical: UInt64.max, byteCount: 1) == nil)
+      #expect(direct.view(physical: 0x10_0000 + UInt64(memory.count) - 1, byteCount: 2) == nil)
+      #expect(direct.view(physical: 0x10_0000 + UInt64(memory.count), byteCount: 1) == nil)
+      #expect(direct.view(physical: 0x10_0000 + UInt64(memory.count), byteCount: 0) != nil)
+      #expect(direct.view(physical: 0x10_0000, byteCount: memory.count) != nil)
+    }
+  }
+
   @Test func endBoundaryAndEmptyReadAreExact() throws {
     try withMap { direct, memory in
       var output = [UInt8](repeating: 0, count: 8)

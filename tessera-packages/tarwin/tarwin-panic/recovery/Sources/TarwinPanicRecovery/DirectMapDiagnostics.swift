@@ -44,6 +44,32 @@ public struct DirectMapDiagnosticMemory: DiagnosticMemory {
     self.virtualBase = virtualBase
   }
 
+  /// The contiguous virtual bytes at which physical `address` appears, or
+  /// nil when the requested byte interval is not wholly inside the declared
+  /// extent. A zero-length interval at the exact end is valid and has no
+  /// bytes, matching `read`.
+  ///
+  /// This is the no-copy form for boot-chain validators whose input is already
+  /// a raw byte buffer. It confers no provenance and widens no mapping: callers
+  /// still decide separately whether the physical address may be interpreted,
+  /// and the composition's invariant remains that every byte of the declared
+  /// physical extent is readable at the corresponding virtual offset.
+  // Invariant: the caller guarantees the whole declared physical extent is contiguously mapped and readable for the life of the value at virtualBase plus its physical offset.
+  public func view(physical address: UInt64, byteCount: Int) -> UnsafeRawBufferPointer? {
+    guard byteCount >= 0, address >= physicalBase else { return nil }
+    let offset = address - physicalBase
+    let count = UInt64(byteCount)
+    guard offset <= physicalBytes, count <= physicalBytes - offset else { return nil }
+    // Invariant: a nil-start buffer is empty, so constructing it creates no dereferenceable memory.
+    if byteCount == 0 { return unsafe UnsafeRawBufferPointer(start: nil, count: 0) }
+    let virtual = virtualBase + offset
+    // Invariant: the constructor's bounds proof and the caller's direct-map guarantee make this integer the readable virtual address of the first requested byte.
+    guard let bits = UInt(exactly: virtual), let start = unsafe UnsafeRawPointer(bitPattern: bits)
+    else { return nil }
+    // Invariant: the caller's direct-map guarantee covers every byte of the constructed range for the life of the value.
+    return unsafe UnsafeRawBufferPointer(start: start, count: byteCount)
+  }
+
   /// Copy `bytes.count` bytes from physical `address`.
   ///
   /// The arithmetic is subtraction-first so a hostile or corrupt address at
@@ -52,15 +78,8 @@ public struct DirectMapDiagnosticMemory: DiagnosticMemory {
   /// the kernel composition declared readable; nothing is read in that case.
   // Invariant: the caller guarantees the whole declared physical extent is contiguously mapped, readable and non-volatile for each copy at virtualBase plus its physical offset, and `bytes` is valid writable memory for the call.
   public mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    guard address >= physicalBase else { return false }
-    let offset = address - physicalBase
-    let count = UInt64(bytes.count)
-    guard offset <= physicalBytes, count <= physicalBytes - offset else { return false }
-    if count == 0 { return true }
-    let virtual = virtualBase + offset
-    guard let bits = UInt(exactly: virtual), let start = UnsafeRawPointer(bitPattern: bits)
-    else { return false }
-    unsafe bytes.copyMemory(from: UnsafeRawBufferPointer(start: start, count: bytes.count))
+    guard let source = view(physical: address, byteCount: bytes.count) else { return false }
+    if !source.isEmpty { unsafe bytes.copyMemory(from: source) }
     return true
   }
 }

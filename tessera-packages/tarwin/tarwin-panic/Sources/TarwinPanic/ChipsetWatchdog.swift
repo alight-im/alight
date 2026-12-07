@@ -24,6 +24,7 @@ public struct WatchdogInstruction: Sendable, Equatable {
   var operation: UInt8 = 0
   var preserve = false
   var space: UInt8 = 0
+  var bitWidth: UInt8 = 0
   var width: UInt8 = 0
   var shift: UInt8 = 0
   var address: UInt64 = 0
@@ -34,17 +35,26 @@ public struct WatchdogInstruction: Sendable, Equatable {
 }
 
 public enum WatchdogTableError: Error, Sendable, Equatable {
-  /// Shorter than its header says, wrong signature, or a bad checksum.
+  /// Shorter than its header says, wrong signature or checksum, an invalid
+  /// watchdog header length, nonzero known-format reserved bytes, or an
+  /// entry vector that does not fill the table exactly.
   case damaged
+  /// The table is not the WDAT format revision this driver understands.
+  /// Later or earlier instructions may look similar while meaning something
+  /// else; guessing at them is not an option.
+  case unsupportedRevision
   /// The firmware marked the watchdog disabled.
   case disabled
-  /// An entry uses an instruction, address space or access size this
-  /// driver does not know. Guessing at a register write is not an option.
+  /// An entry uses a reserved action, unknown instruction, unsupported
+  /// address space or access size, invalid register geometry or wrapping
+  /// address. Guessing at a register write is not an option.
   case unsupportedInstruction
   /// The table has more entries than the storage supplied.
   case tooManyInstructions
-  /// The table lacks the reset, set-countdown or set-running action, or
-  /// its timer period or count range is empty.
+  /// The table lacks the reset, set-countdown or set-running action, a
+  /// required action never writes hardware, its countdown writes cannot
+  /// represent the declared count range, or its timer period or count range
+  /// is empty.
   case incomplete
   /// The longest timeout the table describes (its timer period times its
   /// largest count) is more nanoseconds than 64 bits hold. Every timeout
@@ -95,11 +105,28 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
   /// The hardware stops counting by itself in sleep states.
   public let stopsInSleep: Bool
 
-  /// Bytes of the fixed part of the table, before the instruction entries.
+  /// Bytes of the smallest watchdog-specific header. The field at offset
+  /// 36 is the length after ACPI's 36-byte standard header, so entries of
+  /// a table with a larger backwards-compatible header begin after it.
   @_semantics("tarwin.context.any")
-  private static var headerBytes: Int { 68 }
+  private static var minimumTableBytes: Int { 68 }
+  @_semantics("tarwin.context.any")
+  private static var minimumHeaderBytes: Int { 32 }
   @_semantics("tarwin.context.any")
   private static var entryBytes: Int { 24 }
+
+  /// Whether WDAT format revision 1 defines this action. The gaps are
+  /// reserved, not optional actions a driver may ignore.
+  @_semantics("tarwin.context.any")
+  private static func definedAction(_ action: UInt8) -> Bool {
+    switch action {
+    case 0x01, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b,
+      0x10, 0x11, 0x12, 0x13, 0x20, 0x21:
+      return true
+    default:
+      return false
+    }
+  }
 
   /// Parse and validate the table of `length` bytes read through `byte`.
   /// `storage` receives the instructions, grouped by action; it must stay
@@ -116,10 +143,22 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
       UInt32(byte(offset)) | UInt32(byte(offset + 1)) << 8 | UInt32(byte(offset + 2)) << 16
         | UInt32(byte(offset + 3)) << 24
     }
-    guard length >= headerBytes, byte(0) == 0x57, byte(1) == 0x44, byte(2) == 0x41,
-      byte(3) == 0x54, u32(4) <= UInt32(clamping: length), Int(u32(4)) >= headerBytes
+    guard length >= minimumTableBytes, byte(0) == 0x57, byte(1) == 0x44, byte(2) == 0x41,
+      byte(3) == 0x54, u32(4) <= UInt32(clamping: length), Int(u32(4)) >= minimumTableBytes
     else { return .failure(.damaged) }
+    guard byte(8) == 1 else { return .failure(.unsupportedRevision) }
     let total = Int(u32(4))
+    let watchdogHeaderBytes = Int(u32(36))
+    guard watchdogHeaderBytes >= minimumHeaderBytes,
+      watchdogHeaderBytes <= total - 36
+    else { return .failure(.damaged) }
+    let headerBytes = 36 + watchdogHeaderBytes
+    // Header fields marked Reserved in the WDAT format carry no meaning.
+    // Nonzero bytes are damage, not forward-compatible data: the header
+    // length already says where any future extension ends.
+    for offset in [45, 46, 47, 61, 62, 63] where byte(offset) != 0 {
+      return .failure(.damaged)
+    }
     var sum: UInt8 = 0
     var index = 0
     while index < total {
@@ -128,7 +167,9 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
     }
     guard sum == 0 else { return .failure(.damaged) }
     let entries = Int(u32(64))
-    guard entries <= (total - headerBytes) / entryBytes else { return .failure(.damaged) }
+    guard entries == (total - headerBytes) / entryBytes,
+      (total - headerBytes) % entryBytes == 0
+    else { return .failure(.damaged) }
     let flags = byte(60)
     guard flags & 1 != 0 else { return .failure(.disabled) }
     let period = u32(48)
@@ -152,6 +193,7 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
       entry.preserve = operation & 0x80 != 0
       entry.space = byte(base + 4)
       let bits = byte(base + 5)
+      entry.bitWidth = bits
       entry.shift = byte(base + 6)
       let access = byte(base + 7)
       entry.address = UInt64(u32(base + 8)) | UInt64(u32(base + 12)) << 32
@@ -165,9 +207,16 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
       case 0 where bits == 8 || bits == 16 || bits == 32: entry.width = bits / 8
       default: return .failure(.unsupportedInstruction)
       }
-      guard entry.operation <= Operation.writeCountdown, entry.space <= 1, entry.address != 0,
-        entry.shift < 32,
-        entry.space == 0 || entry.address <= 0xffff
+      let registerBits = UInt32(bits == 0 ? entry.width * 8 : bits)
+      let highestMaskBit = entry.mask == 0 ? 0 : UInt32(31 - entry.mask.leadingZeroBitCount)
+      let (endAddress, addressOverflow) = entry.address.addingReportingOverflow(
+        UInt64(entry.width) - 1)
+      guard definedAction(entry.action), byte(base + 2) == 0, byte(base + 3) == 0,
+        entry.operation <= Operation.writeCountdown, entry.space <= 1, entry.address != 0,
+        bits == 0 || bits == 8 || bits == 16 || bits == 32,
+        entry.mask != 0, UInt32(entry.shift) < registerBits,
+        UInt32(entry.shift) + highestMaskBit < registerBits,
+        !addressOverflow, entry.space == 0 || endAddress <= 0xffff
       else { return .failure(.unsupportedInstruction) }
       // Keep the entries grouped by action and, within an action, in table
       // order: an action is its instructions executed in sequence.
@@ -183,8 +232,29 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
       io: io, instructions: storage, count: entries, period: period, minimum: minimum,
       maximum: maximum, stopsInSleep: flags & 0x80 != 0)
     guard watchdog.has(Action.reset), watchdog.has(Action.setCountdown),
-      watchdog.has(Action.setRunning)
+      watchdog.has(Action.setRunning),
+      watchdog.actionPerformsWrite(Action.reset), watchdog.actionPerformsWrite(Action.setRunning)
     else { return .failure(.incomplete) }
+    // A countdown instruction whose mask cannot hold the whole count range
+    // silently truncates large timeouts. The masks of every write-countdown
+    // instruction form one value-wide coverage union; because every count up
+    // to the maximum is programmable, every bit below its highest bit must be
+    // covered. Write-value instructions may unlock or configure the action,
+    // but at least one real countdown write is required.
+    var coverage: UInt32 = 0
+    var writes = 0
+    var scan = watchdog.first(Action.setCountdown)
+    while scan < entries, unsafe storage[scan].action == Action.setCountdown {
+      let instruction = unsafe storage[scan]
+      if instruction.operation == Operation.writeCountdown {
+        coverage |= instruction.mask
+        writes += 1
+      }
+      scan += 1
+    }
+    let highestCountBit = UInt32(31 - maximum.leadingZeroBitCount)
+    let needed = highestCountBit == 31 ? UInt32.max : (UInt32(1) << (highestCountBit + 1)) - 1
+    guard writes > 0, coverage & needed == needed else { return .failure(.incomplete) }
     return .success(watchdog)
   }
 
@@ -225,6 +295,19 @@ public enum WatchdogTableError: Error, Sendable, Equatable {
     let index = first(action)
     guard index < count else { return false }
     return unsafe instructions[index].action == action
+  }
+
+  /// Whether an action has at least one instruction that changes hardware.
+  // Invariant: `count` entries of `instructions` were initialized by `make`.
+  @_semantics("tarwin.context.any")
+  private func actionPerformsWrite(_ action: UInt8) -> Bool {
+    var index = first(action)
+    while index < count, unsafe instructions[index].action == action {
+      let operation = unsafe instructions[index].operation
+      if operation == Operation.writeValue || operation == Operation.writeCountdown { return true }
+      index += 1
+    }
+    return false
   }
 
   /// Perform `action`. Returns nil when the table does not define it;

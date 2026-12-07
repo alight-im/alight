@@ -153,6 +153,55 @@ final class PanicEntryTests: XCTestCase {
     XCTAssertEqual(world.journal.filter { $0 == "reset" }.count, 1)
   }
 
+  // MARK: Invariant entries
+
+  func testAssertionEntryPanicsWithTheAssertionSiteAndCheckingPC() {
+    world = World(cpus: 2)
+    world.idle(1)
+    world.run(on: 0) { tarwin_assertion_failed_entry(0x5150, 0x60f0) }
+    world.waitForHalt(of: [0, 1])
+    XCTAssertEqual(decode(world.recorded.first), .assertion(cpu: 0, pc: 0x60f0, site: 0x5150))
+  }
+
+  func testAssertionCheckReturnsOnlyWhenTheInvariantHolds() {
+    world = World(cpus: 1)
+    tarwin_assert_entry(1, 0x5150, 0x60f0)
+    XCTAssertTrue(world.journal.isEmpty)
+    world.run(on: 0) { tarwin_assert_entry(0, 0x5150, 0x60f0) }
+    world.waitForHalt(of: [0])
+    XCTAssertEqual(decode(world.recorded.first), .assertion(cpu: 0, pc: 0x60f0, site: 0x5150))
+  }
+
+  func testAllocatorCorruptionEntryPreservesTheDamagedAddressTypeAndCheck() {
+    world = World(cpus: 1)
+    world.run(on: 0) { tarwin_allocator_corruption_entry(0xdead, 17, 23, 0xbeef) }
+    world.waitForHalt(of: [0])
+    XCTAssertEqual(
+      decode(world.recorded.first),
+      .allocatorCorruption(cpu: 0, pc: 0xbeef, address: 0xdead, type: 17, check: 23))
+  }
+
+  func testLockOrderEntryPanicsAsACycleOnlyOnADebugImage() {
+    world = World(cpus: 1, image: .debug)
+    world.run(on: 0) { tarwin_lock_order_cycle_entry(11, 13, 0x7000) }
+    world.waitForHalt(of: [0])
+    let cause = decode(world.recorded.first)
+    XCTAssertEqual(cause, .lockOrderCycle(image: .debug, cpu: 0, pc: 0x7000, held: 11, acquiring: 13))
+    XCTAssertEqual(cause?.code, .lockOrderCycle)
+    world.finish()
+    world = nil
+    panicInstallation = nil
+    earlyPanic.storeRelease(0)
+
+    world = World(cpus: 1, image: .release)
+    world.run(on: 0) { tarwin_lock_order_cycle_entry(11, 13, 0x7000) }
+    world.waitForHalt(of: [0])
+    let releaseCause = decode(world.recorded.first)
+    XCTAssertEqual(
+      releaseCause, .lockOrderCycle(image: .release, cpu: 0, pc: 0x7000, held: 11, acquiring: 13))
+    XCTAssertEqual(releaseCause?.code, .unexpectedKernelFault)
+  }
+
   // MARK: Stop requests
 
   func testAStopRequestWithNoPanicBehindItReturns() {
