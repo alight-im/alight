@@ -112,6 +112,16 @@ struct ReplicationPositionTests {
 
   @Test("restart uses the durable position rather than scanning a long log")
   func restartUsesDurablePositionOverLongLog() async throws {
+    // What a restart reads must not grow with the log: the same rows on a
+    // 100-entry log as on one twelve times as long.
+    let short = try await Self.rowsReadByRestart(logLength: 100)
+    let long = try await Self.rowsReadByRestart(logLength: 1_199)
+    #expect(long == short, "a restart read \(long) rows of a 1,199-entry log, \(short) of a 100-entry one")
+  }
+
+  /// Rows a follower's log reads while the node opens and starts over a
+  /// retained log of `logLength` entries.
+  private static func rowsReadByRestart(logLength: Int64) async throws -> Int {
     let root = FileManager.default.temporaryDirectory.appending(path: "restart-position-\(UUID().uuidString)")
     defer {
       do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
@@ -121,17 +131,15 @@ struct ReplicationPositionTests {
     let logDirectory = root.appending(path: "follower-log")
     let log = try ReplicationLog(directory: logDirectory)
     var entries: [ReplicationEntry] = []
-    for index in Int64(1)...Int64(1_199) {
+    for index in Int64(1)...logLength {
       var writes = WriteBatch()
       let byte = UInt8(index % 251)
       writes.put(Array(repeating: byte, count: 2_048), for: [byte])
-      entries.append(ReplicationEntry(index: Number(index), term: Number(index == 1_199 ? 2 : 1), batch: writes))
+      entries.append(ReplicationEntry(index: Number(index), term: Number(index == logLength ? 2 : 1), batch: writes))
     }
     try await log.append(contentsOf: entries)
     try await log.close()
 
-    let clock = ContinuousClock()
-    let started = clock.now
     let database = try Database(directory: root.appending(path: "follower-data"))
     let follower = try ReplicationNode(
       group: try Group(members: members, me: "follower"),
@@ -139,14 +147,12 @@ struct ReplicationPositionTests {
       replicationDirectory: logDirectory
     )
     try await follower.start(at: Date(timeIntervalSince1970: 8_000))
-    let elapsed = clock.now - started
-
-    #expect(await follower.status().last == Number(1_199))
-    print("replication restart latency over a 1,199-entry log: \(elapsed)")
-    #expect(elapsed < .milliseconds(200), "restart took \(elapsed)")
+    let rows = follower.log.rowsRead.count
+    #expect(await follower.status().last == Number(logLength))
 
     try await follower.close()
     try await database.close()
+    return rows
   }
 
   private static func entry(index: Int64, members: [Member]? = nil) -> ReplicationEntry {

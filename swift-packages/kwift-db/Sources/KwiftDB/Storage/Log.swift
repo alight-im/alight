@@ -44,6 +44,9 @@ internal final class LogWriter {
     return LogWriter(file: file, end: validByteCount)
   }
 
+  /// Synchronizes the log file as it stands (a new, empty log's creation).
+  func synchronize() throws { try file.synchronize() }
+
   /// Appends a checksummed record and waits for the file sync to finish.
   func append(_ batch: SequencedBatch) throws {
     let payload = batch.encodePayload()

@@ -107,6 +107,9 @@ struct StoreRewriteTests {
       await #expect(throws: KwiftDBError.self) {
         _ = try await store.rewrite([KeyRange(start: Array("a".utf8), end: Array("c".utf8))], with: rewriter)
       }
+      // Background upkeep resumed after the rewrite; let its job finish so
+      // the files compared are the rewrite's alone.
+      await store.stopAutomaticUpkeep()
       let files = try tableFiles(root)
       #expect(try await store.scan(from: [], to: [255]) == before)
       try await store.close()
@@ -139,6 +142,9 @@ struct StoreRewriteTests {
   func surveyWritesNothing() async throws {
     try await withStore { store, root in
       try await fill(store)
+      // Background upkeep finishes its job and stops, so only the survey
+      // could change a file.
+      await store.stopAutomaticUpkeep()
       let files = try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
       let manifest = try Data(contentsOf: root.appending(path: "MANIFEST"))
       let version = try await store.version()

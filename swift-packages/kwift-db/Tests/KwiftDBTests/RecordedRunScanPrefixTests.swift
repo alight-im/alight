@@ -70,9 +70,9 @@ struct RecordedRunScanPrefixTests {
     try await database.close()
   }
 
-  @Test("a page stays fast when many pending writes sort after it")
+  @Test("a page reads only through its last key when many pending writes sort after it")
   func farPendingWritesDoNotExpandPrefixScan() async throws {
-    let root = FileManager.default.temporaryDirectory.appending(path: "scan-prefix-latency-\(UUID().uuidString)")
+    let root = FileManager.default.temporaryDirectory.appending(path: "scan-prefix-far-\(UUID().uuidString)")
     defer {
       do { try FileManager.default.removeItem(at: root) }
       catch { Issue.record("could not remove \(root.path): \(error)") }
@@ -81,29 +81,25 @@ struct RecordedRunScanPrefixTests {
     let database = try Database(directory: root)
     var batch = WriteBatch()
     let value = [UInt8](repeating: 1, count: 512)
-    for row in 0..<20_000 { batch.put(value, for: Self.key(row)) }
+    for row in 0..<2_000 { batch.put(value, for: Self.key(row)) }
     try await database.writeBatch(batch)
 
     let result = try await database.runRecorded { run in
-      for row in 0..<20_000 {
+      for row in 0..<2_000 {
         try await run.put(value, for: Array("z\(String(format: "%05d", row))".utf8))
       }
-      let clock = ContinuousClock()
-      var slowest = Duration.zero
-      for _ in 0..<10 {
-        let started = clock.now
-        let page = try await run.scanPrefix(from: [], to: [255], count: 10)
-        slowest = max(slowest, clock.now - started)
-        if page.count != 10 { throw KwiftDBError.table("prefix page is short") }
-      }
-      return slowest
+      return try await run.scanPrefix(from: [], to: [255], count: 10)
     }
-    guard case .success(let slowest) = result.outcome else {
+    guard case .success(let page) = result.outcome else {
       Issue.record("scanPrefix failed: \(result.outcome.failureText ?? "unknown error")")
       return
     }
-    print("recorded prefix scan latency with far pending writes: slowest \(slowest)")
-    #expect(slowest < .milliseconds(20), "slowest scan took \(slowest)")
+    // The page is the first ten committed rows, and the run depends on the
+    // range through the tenth key only: the pending writes after it neither
+    // joined the page nor widened what it read.
+    #expect(page.map(\.key) == (0..<10).map(Self.key))
+    #expect(result.ranges.contains(KeyRange(start: [], end: Self.key(9) + [0])))
+    #expect(!result.ranges.contains { $0.end == [255] })
     try await database.close()
   }
 

@@ -54,10 +54,12 @@ public actor Database: DatabaseSession {
 
   /// Opens or creates a database directory and recovers its committed state.
   ///
-  /// - Parameter directory: A directory dedicated to this database instance.
+  /// - Parameters:
+  ///   - directory: A directory dedicated to this database instance.
+  ///   - writeTuning: Buffer and level sizes; see ``StoreWriteTuning``.
   /// - Throws: `KwiftDBError` when recovery or file creation fails.
-  public init(directory: URL) throws {
-    store = try Store(directory: directory)
+  public init(directory: URL, writeTuning: StoreWriteTuning = .standard) throws {
+    store = try Store(directory: directory, writeTuning: writeTuning)
   }
 
   /// Reads the bytes stored for an encoded storage key.
@@ -66,7 +68,7 @@ public actor Database: DatabaseSession {
   /// and merging happen outside it, so reads do not queue behind writes or
   /// other readers.
   public nonisolated func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     return try snapshot.get(key)
   }
 
@@ -76,7 +78,7 @@ public actor Database: DatabaseSession {
   /// a change feed's records) pays one actor hop for the page instead of one
   /// per key, and every read sees the same committed state.
   public nonisolated func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     return try snapshot.getAll(keys)
   }
 
@@ -84,14 +86,14 @@ public actor Database: DatabaseSession {
   /// materializing the range, for passes over databases whose values are
   /// large (``Store/scanEach(from:to:_:)``).
   public nonisolated func scanEach(from start: [UInt8], to end: [UInt8], _ visit: sending (KeyValue) throws -> Void) async throws {
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     try snapshot.scanEach(from: start, to: end, visit)
   }
 
   /// Visits visible pairs in `[start, end)` in key order until `visit`
   /// answers false (``Store/scan(from:to:visitingWhile:)``).
   public nonisolated func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: sending (KeyValue) throws -> Bool) async throws {
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     try snapshot.scan(from: start, to: end, visitingWhile: visit)
   }
 
@@ -116,7 +118,7 @@ public actor Database: DatabaseSession {
 
   /// Scans the encoded-key range `[start, end)` in byte order.
   public nonisolated func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     return try snapshot.scanPairs(from: start, to: end)
   }
 
@@ -127,7 +129,7 @@ public actor Database: DatabaseSession {
   /// not continue through the rows after a bounded page.
   public nonisolated func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
     guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     var page: [KeyValue] = []
     try snapshot.scan(from: start, to: end) { pair in
       page.append(pair)
@@ -140,7 +142,7 @@ public actor Database: DatabaseSession {
   /// it in pieces outside both actors. Replication pins the result while it
   /// streams one consistent snapshot.
   func storageSnapshot() async throws -> StoreReadSnapshot {
-    try await store.readSnapshot()
+    try await store.currentReadSnapshot()
   }
 
   /// Commits the supplied operations as one durable sequence.
@@ -221,9 +223,11 @@ public actor Database: DatabaseSession {
     }
   }
 
-  /// Keeps the store in shape in the background until the calling task is
-  /// cancelled (``Store/maintain()``). Without it, writes that fill the
-  /// memory table do the flush and compaction work themselves.
+  /// Runs the store's flushes and compactions on the calling task's executor
+  /// until it is cancelled (``Store/maintain()``). Optional: the store keeps
+  /// itself in shape in the background from its first write until
+  /// ``close()``, and no write ever compacts; call this only to choose where
+  /// upkeep runs. The store's own upkeep hands over to it and resumes after.
   public nonisolated func maintain() async throws { try await store.maintain() }
 
   /// Closes the database's log and table handles.
@@ -234,6 +238,14 @@ public actor Database: DatabaseSession {
 
   /// Every damaged table the store knows of (``Store/knownDamage()``).
   public func knownDamage() async -> [StorageDamage] { await store.knownDamage() }
+
+  /// How long writes waited for upkeep since the database opened: pacing
+  /// while level 0 grows, and waits for frozen memory tables to be written.
+  public func upkeepWaits() async -> StoreWriteWaits { await store.upkeepWaits() }
+
+  /// What this database holds in memory tables (``StoreMemoryUse``): for a
+  /// server's memory report, beside ``BlockCacheBudget/heldBytes``.
+  public func memoryUse() async -> StoreMemoryUse { await store.memoryUse() }
 
   /// Damage and failed upkeep as they happen (``Store/storageEvents()``).
   public func storageEvents() async -> AsyncStream<StorageEvent> { await store.storageEvents() }
@@ -308,7 +320,7 @@ public actor RecordedRun: DatabaseSession {
   private var readOnly: Bool
   private let isolateCatalog: Bool
   private let runID = UUID()
-  private var held = WriteBatch()
+  private var held = HeldWrites()
   private var ranges: [KeyRange] = []
   private var finished = false
 
@@ -327,7 +339,7 @@ public actor RecordedRun: DatabaseSession {
       if case .put(_, let value) = operation { return value }
       return nil
     }
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     return try snapshot.get(storageKey)
   }
 
@@ -338,7 +350,7 @@ public actor RecordedRun: DatabaseSession {
   public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
     try ensureActive()
     guard !keys.isEmpty else { return [] }
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     var values: [[UInt8]?] = []
     values.reserveCapacity(keys.count)
     for key in keys {
@@ -364,16 +376,17 @@ public actor RecordedRun: DatabaseSession {
     let range = KeyRange(start: start, end: end)
     ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
-    let snapshot = try await store.readSnapshot()
+    let snapshot = try await store.currentReadSnapshot()
     var values = Dictionary(
       uniqueKeysWithValues: try snapshot.scanPairs(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
     )
-    for operation in held.operations where operation.key.lexicographicallyPrecedes(storageRange.end)
-      && !operation.key.lexicographicallyPrecedes(storageRange.start) {
+    var pending = held.operations(from: storageRange.start, below: storageRange.end)
+    while let operation = pending.current {
       switch operation {
       case .put(let key, let value): values[Data(key)] = value
       case .delete(let key): values.removeValue(forKey: Data(key))
       }
+      pending.advance()
     }
     return values.map {
       let key = Array($0.key)
@@ -394,36 +407,34 @@ public actor RecordedRun: DatabaseSession {
     guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
     let range = KeyRange(start: start, end: end)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
-    let overlapping = held.operations.filter {
-      KeyOrder.precedes($0.key, storageRange.end) && !KeyOrder.precedes($0.key, storageRange.start)
-    }.sorted { KeyOrder.precedes($0.key, $1.key) }
-    let snapshot = try await store.readSnapshot()
+    // Held writes are read in key order from the range's start, one at a
+    // time, so a page visits only the held writes before its last key.
+    var pending = held.operations(from: storageRange.start, below: storageRange.end)
+    let snapshot = try await store.currentReadSnapshot()
     var page: [KeyValue] = []
-    var pendingIndex = 0
     try snapshot.scan(from: storageRange.start, to: storageRange.end) { pair in
-      while pendingIndex < overlapping.count,
-            KeyOrder.precedes(overlapping[pendingIndex].key, pair.key) {
-        if case .put(let key, let value) = overlapping[pendingIndex] {
+      while let operation = pending.current, KeyOrder.precedes(operation.key, pair.key) {
+        if case .put(let key, let value) = operation {
           page.append(KeyValue(key: key, value: value))
           guard page.count < count else { return false }
         }
-        pendingIndex += 1
+        pending.advance()
       }
-      if pendingIndex < overlapping.count, overlapping[pendingIndex].key == pair.key {
-        if case .put(_, let value) = overlapping[pendingIndex] {
+      if let operation = pending.current, operation.key == pair.key {
+        if case .put(_, let value) = operation {
           page.append(KeyValue(key: pair.key, value: value))
         }
-        pendingIndex += 1
+        pending.advance()
       } else {
         page.append(pair)
       }
       return page.count < count
     }
-    while page.count < count, pendingIndex < overlapping.count {
-      if case .put(let key, let value) = overlapping[pendingIndex] {
+    while page.count < count, let operation = pending.current {
+      if case .put(let key, let value) = operation {
         page.append(KeyValue(key: key, value: value))
       }
-      pendingIndex += 1
+      pending.advance()
     }
     var scannedEnd = storageRange.end
     if page.count == count, let last = page.last { scannedEnd = last.key + [0] }
@@ -480,7 +491,7 @@ public actor RecordedRun: DatabaseSession {
   public func rollback(to mark: RecordedRunMark) throws {
     try ensureActive()
     guard mark.runID == runID else { throw KwiftDBError.table("recorded-run mark belongs to another run") }
-    held = WriteBatch()
+    held = HeldWrites()
     for operation in mark.operations {
       switch operation {
       case .put(let key, let value): held.put(value, for: key)
@@ -515,7 +526,7 @@ public actor RecordedRun: DatabaseSession {
 
   fileprivate func finish() -> (ranges: [KeyRange], batch: WriteBatch) {
     finished = true
-    return (ranges, held)
+    return (ranges, held.batch)
   }
 
   /// Records the invalidation range of one public key, translating it when

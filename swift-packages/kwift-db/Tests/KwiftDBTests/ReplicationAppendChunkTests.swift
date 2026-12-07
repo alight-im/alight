@@ -103,6 +103,17 @@ struct ReplicationAppendChunkTests {
 
   @Test("an empty heartbeat does not reread a long follower log")
   func emptyHeartbeatDoesNotRereadLongFollowerLog() async throws {
+    // What a heartbeat reads must not grow with the log: the same rows on a
+    // 100-entry log as on one twelve times as long.
+    let short = try await Self.rowsReadByEmptyHeartbeats(logLength: 100)
+    let long = try await Self.rowsReadByEmptyHeartbeats(logLength: 1_199)
+    #expect(long == short, "a heartbeat read \(long) rows of a 1,199-entry log, \(short) of a 100-entry one")
+  }
+
+  /// Rows the follower's log reads to answer eight identical empty
+  /// heartbeats, after the first one established the term and leader, on a
+  /// log of `logLength` entries.
+  private static func rowsReadByEmptyHeartbeats(logLength: Int64) async throws -> Int {
     let root = FileManager.default.temporaryDirectory.appending(path: "heartbeat-log-\(UUID().uuidString)")
     defer {
       do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
@@ -110,7 +121,7 @@ struct ReplicationAppendChunkTests {
 
     let members = [Member(id: "leader", address: "leader"), Member(id: "follower", address: "follower")]
     let logDirectory = root.appending(path: "follower-log")
-    try await Self.writeLogEntries(1...1_199, batchBytes: 2_048, in: logDirectory)
+    try await writeLogEntries(1...logLength, batchBytes: 2_048, in: logDirectory)
 
     let database = try Database(directory: root.appending(path: "follower-data"))
     let follower = try ReplicationNode(
@@ -122,25 +133,20 @@ struct ReplicationAppendChunkTests {
     try await follower.start(at: date)
 
     let heartbeat = ReplicationMessage.append(
-      term: Number(2), leader: "leader", previousIndex: Number(1_199), previousTerm: Number(1),
+      term: Number(2), leader: "leader", previousIndex: Number(logLength), previousTerm: Number(1),
       entries: [], commit: Number(1), live: ["leader", "follower"]
     )
-    // The first heartbeat establishes the term and leader. Measure later
-    // identical heartbeats, when no log entry changes at all.
     _ = try await follower.receive(from: "leader", message: heartbeat, at: date)
-    let clock = ContinuousClock()
-    var slowest = Duration.zero
+    let before = follower.log.rowsRead.count
     for offset in 1...8 {
-      let started = clock.now
       _ = try await follower.receive(from: "leader", message: heartbeat, at: date.addingTimeInterval(Double(offset) / 100))
-      slowest = max(slowest, clock.now - started)
     }
-    print("replication empty heartbeat latency over a 1,199-entry log: slowest \(slowest)")
-    #expect(slowest < .milliseconds(5), "slowest heartbeat took \(slowest)")
-    #expect(await follower.status().last == Number(1_199))
+    let rows = follower.log.rowsRead.count - before
+    #expect(await follower.status().last == Number(logLength))
 
     try await follower.close()
     try await database.close()
+    return rows
   }
 
   @Test("replayed entries do not restore an older membership")

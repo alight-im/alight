@@ -132,8 +132,15 @@ public actor ReplicationCoordinator {
 
   /// Advances the member's timers: heartbeats, elections. A transport calls it
   /// every few tens of milliseconds.
+  ///
+  /// A leader's heartbeat goes out first, outside the gate, so a long
+  /// submit or apply holding the gate never silences the leader long enough
+  /// for its followers to elect another. The rest of the tick runs only when
+  /// no other call holds the gate; the next tick does it otherwise, rather
+  /// than queueing ticks behind that call.
   public func tick() async throws {
-    try await nodeGate.run { try await self.step { try await $0.tick() } }
+    for message in await node.heartbeat() { outgoingSink.yield(message) }
+    _ = try await nodeGate.runIfFree { try await self.step { try await $0.tick() } }
     try await refreshLive()
   }
 

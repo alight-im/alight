@@ -117,11 +117,25 @@ internal final class SortedTable: @unchecked Sendable {
     at url: URL,
     format: TableCodec.Format = .v2
   ) throws -> (record: TableRecord, size: UInt64) {
-    guard let first = entries.first, let last = entries.last else {
-      throw KwiftDBError.io("cannot write an empty sorted table")
-    }
+    guard !entries.isEmpty else { throw KwiftDBError.io("cannot write an empty sorted table") }
+    var iterator = entries.makeIterator()
+    return try write(level: level, number: number, at: url, format: format) { iterator.next() }
+  }
+
+  /// Writes the entries `next` yields, in the same order as
+  /// ``write(entries:level:number:at:format:)``, holding only one block of
+  /// them at a time: a merge of large tables streams through it.
+  static func write(
+    level: Int,
+    number: DatabaseUInt,
+    at url: URL,
+    format: TableCodec.Format = .v2,
+    next: () throws -> Entry?
+  ) throws -> (record: TableRecord, size: UInt64) {
     let file = try StorageFile.createNew(at: url)
     do {
+      var first: Entry?
+      var last: Entry?
       var handles: [BlockHandle] = []
       var firstKeys: [[UInt8]] = []
       var keys: [[UInt8]] = []
@@ -129,7 +143,9 @@ internal final class SortedTable: @unchecked Sendable {
       var blockFirstKey: [UInt8] = []
       var previousKey: [UInt8] = []
 
-      for entry in entries {
+      while let entry = try next() {
+        if first == nil { first = entry }
+        last = entry
         if block.isEmpty {
           blockFirstKey = entry.key
           previousKey = []
@@ -145,6 +161,7 @@ internal final class SortedTable: @unchecked Sendable {
           block.removeAll(keepingCapacity: true)
         }
       }
+      guard let first, let last else { throw KwiftDBError.io("cannot write an empty sorted table") }
       if !block.isEmpty {
         try appendDataBlock(block, lastKey: last.key, firstKey: blockFirstKey, format: format, to: file, handles: &handles, firstKeys: &firstKeys)
       }

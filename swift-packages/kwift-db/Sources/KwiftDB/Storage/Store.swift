@@ -18,16 +18,53 @@ import Foundation
 /// operating-system lock rejects a second opener, including one in another
 /// process.
 public actor Store {
+  #if !os(WASI)
+    /// Runs the store's turns off the cooperative pool (``StoreExecutor``).
+    private nonisolated let executor = StoreExecutor()
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+  #endif
   let directory: URL
   let directoryLock: StoreDirectoryLock
+  /// Buffer and level sizes for this store; see ``StoreWriteTuning``.
+  let writeTuning: StoreWriteTuning
+  /// Bytes of sorted tables flushes and compactions have installed since the
+  /// store opened: with the bytes written, the store's write amplification.
+  public internal(set) var upkeepBytesWritten: UInt64 = 0
   var manifest: Manifest
   private var log: LogWriter
-  var memory: MemoryTable
+  var memory: MemoryTable {
+    didSet { publishedSnapshot.clear() }
+  }
   /// The logs that hold the memory table's writes, oldest first.
   var memoryLogs: [DatabaseUInt]
   /// Full memory tables waiting to be written out, oldest first.
-  var frozen: [FrozenMemory] = []
-  var tables: [SortedTable]
+  var frozen: [FrozenMemory] = [] {
+    didSet { publishedSnapshot.clear() }
+  }
+  var tables: [SortedTable] {
+    didSet {
+      readPins = nil
+      publishedSnapshot.clear()
+    }
+  }
+  /// The read snapshot `get` and `scan` answer from without a turn on the
+  /// store's executor (``PublishedSnapshot``); cleared, inside the turn that
+  /// changes them, whenever memory, the frozen tables or the table list
+  /// change, so a caller always reads its own writes.
+  nonisolated let publishedSnapshot = PublishedSnapshot()
+
+  // A store dropped without `close()` ends its upkeep lanes: they hold it
+  // only while running jobs, so nothing keeps it, or its directory lock,
+  // alive after its owner.
+  deinit {
+    maintenanceWake?.finish()
+    compactionWake?.finish()
+    mergeWake?.finish()
+  }
+  /// One pin on every table of ``tables``, shared by every read snapshot
+  /// taken while the list stands; nil until the next snapshot after it
+  /// changes (``PinnedTables``).
+  var readPins: PinnedTables?
   /// Tables retired from the manifest whose files still have read-snapshot
   /// pins. They close and disappear once the last reader releases them.
   var retiringTables: [SortedTable] = []
@@ -36,8 +73,44 @@ public actor Store {
   /// scan cannot evict the hot point-read set.
   var scanCache = KeptBlocks(count: Tuning.cachedScanBlocks)
   private var closed = false
-  /// Wakes the running ``maintain()``; nil when none runs.
+  /// Wakes the running upkeep loop; nil when none runs.
   var maintenanceWake: AsyncStream<Void>.Continuation?
+  /// Wakes the running upkeep loop's compaction lane; nil when none runs.
+  var compactionWake: AsyncStream<Void>.Continuation?
+  /// Wakes the running upkeep loop's level-0 merge lane; nil when none runs.
+  var mergeWake: AsyncStream<Void>.Continuation?
+  /// When the next paced write may commit (``waitForFrozenRoom()``).
+  var nextPacedWrite = ContinuousClock.now
+  /// The store's own upkeep task (``startAutomaticUpkeep()``), nil while a
+  /// ``maintain()`` caller runs upkeep, before the first write, and after
+  /// close.
+  var automaticUpkeep: Task<Void, Never>?
+  /// Whether a ``maintain()`` caller runs upkeep.
+  var callerMaintains = false
+  /// Set while the store's own upkeep is asked to stop between jobs.
+  var upkeepStopRequested = false
+  /// Set once ``close()`` starts: no upkeep loop starts again.
+  var closing = false
+  /// Tables an upkeep job in flight is replacing; no other job takes them.
+  var tablesInFlight: Set<DatabaseUInt> = []
+  /// How long writes waited for upkeep since the store opened.
+  var writeWaits = StoreWriteWaits()
+  /// ``close()`` waiting for a ``maintain()`` caller's loop to end.
+  var callerUpkeepWaiters: [CheckedContinuation<Void, Never>] = []
+  /// Writes waiting for upkeep to write a frozen memory table out
+  /// (``waitForFrozenRoom()``).
+  var frozenRoomWaiters: [CheckedContinuation<Void, Never>] = []
+  /// The last flush's failure, nil once one succeeds: a write waiting for
+  /// room fails with it rather than wait out a broken disk.
+  var flushFailure: (any Error)?
+  /// The next rotation's log, made ahead of it (``SpareLog``).
+  var spareLog: SpareLog?
+  /// The task making ``spareLog``, nil when none runs.
+  var spareLogTask: Task<Void, Never>?
+  /// Where the store's own compactions run in place of
+  /// ``UpkeepThreads/compactions``: a `TaskExecutor`, set by tests to hold
+  /// compactions back and show what does not wait for them.
+  var compactionExecutorOverride: (any Sendable)?
   /// Where each level's next compaction starts, so levels compact round-robin.
   var compactionPointers: [Int: [UInt8]] = [:]
   /// Damaged tables by file number, found when opening, compacting or
@@ -59,12 +132,16 @@ public actor Store {
   /// complete checksummed record in the active log, and truncates any torn
   /// unacknowledged tail before new writes can be appended.
   ///
-  /// - Parameter directory: The directory that owns `MANIFEST`, numbered logs,
-  ///   and numbered sorted-table files.
+  /// - Parameters:
+  ///   - directory: The directory that owns `MANIFEST`, numbered logs,
+  ///     and numbered sorted-table files.
+  ///   - writeTuning: Buffer and level sizes; ``StoreWriteTuning/standard``
+  ///     unless the store ingests large values.
   /// - Throws: `KwiftDBError.io` for file-system failures or when another
   ///   process already has this directory open, or `KwiftDBError.corruptStorage`
   ///   when a referenced file cannot be decoded.
-  public init(directory: URL) throws {
+  public init(directory: URL, writeTuning: StoreWriteTuning = .standard) throws {
+    self.writeTuning = writeTuning
     let manager = FileManager.default
     var isDirectory: ObjCBool = false
     if manager.fileExists(atPath: directory.path, isDirectory: &isDirectory) {
@@ -196,19 +273,12 @@ public actor Store {
   /// - Parameter key: The order-preserving key bytes.
   /// - Returns: Encoded value bytes, or `nil` when the key is absent or deleted.
   /// - Throws: `KwiftDBError` if a table block cannot be read or verified.
-  public func get(_ key: [UInt8]) throws -> [UInt8]? {
-    try ensureOpen()
-    let snapshot = manifest.lastSequence
-    if let version = memory.find(key, at: snapshot) { return value(of: version) }
-    for held in frozen.reversed() {
-      if let version = held.memory.find(key, at: snapshot) { return value(of: version) }
-    }
-    for table in tables where table.record.covers(key) {
-      if let version = try table.find(key, at: snapshot, cache: cache) {
-        return value(of: version)
-      }
-    }
-    return nil
+  ///
+  /// Answers from the store's published read snapshot, on the caller's own
+  /// executor: no turn on the store's, unless a write since the last read
+  /// means a new snapshot has to be taken first.
+  public nonisolated func get(_ key: [UInt8]) async throws -> [UInt8]? {
+    try await currentReadSnapshot().get(key)
   }
 
   /// The last committed sequence, used by synchronization transitions.
@@ -230,10 +300,10 @@ public actor Store {
   ///   - end: The exclusive upper key bound.
   /// - Returns: Visible values in key order.
   /// - Throws: `KwiftDBError` if a relevant table block is corrupt or unreadable.
-  public func scan(from start: [UInt8], to end: [UInt8]) throws -> [KeyValue] {
-    var result: [KeyValue] = []
-    try scanEach(from: start, to: end) { result.append($0) }
-    return result
+  ///
+  /// Like ``get(_:)``, reads the published snapshot on the caller's executor.
+  public nonisolated func scan(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
+    try await currentReadSnapshot().scanPairs(from: start, to: end)
   }
 
   /// Reads every block of every sorted table, so a corrupt table is found
@@ -257,12 +327,12 @@ public actor Store {
   }
 
   /// Replaces the visible keyspace with one snapshot batch.
-  public func replaceAll(with pairs: [KeyValue]) throws {
+  public func replaceAll(with pairs: [KeyValue]) async throws {
     try ensureOpen()
     var batch = WriteBatch()
     for pair in try allPairs() { batch.delete(pair.key) }
     for pair in pairs { batch.put(pair.value, for: pair.key) }
-    try write(batch)
+    try await write(batch)
   }
 
   /// Commits every operation in `batch` under one new sequence number.
@@ -270,19 +340,22 @@ public actor Store {
   /// Empty batches change nothing. A non-empty batch is synchronized to the
   /// active write-ahead log before it becomes visible in memory. A memory table
   /// that passes the configured byte threshold is frozen behind a new log;
-  /// writing it out is ``maintain()``'s work, or this write's when no
-  /// `maintain()` runs.
+  /// writing it out, and compacting, is upkeep's work (``maintain()``, or
+  /// the store's own task this write starts), never the write's. While
+  /// upkeep is behind by ``frozenMemoryLimit`` memory tables, a write waits
+  /// for it to write one out, so memory stays bounded however slow upkeep is.
   ///
   /// - Parameter batch: Ordered puts and deletes to commit atomically.
   /// - Throws: `KwiftDBError.io` if the batch cannot be committed. Upkeep
   ///   failures after the log is synchronized are reported separately.
-  public func write(_ batch: WriteBatch) throws {
+  public func write(_ batch: WriteBatch) async throws {
     try ensureOpen()
     try ensureNotRewriting()
     guard !batch.isEmpty else { return }
+    try await waitForFrozenRoom()
     // Do not grow an already full memory table when its previous rotation
     // failed. Any error here precedes the new batch's durable record.
-    if memory.bytes > Tuning.memoryTableBytes {
+    if memory.bytes > writeTuning.memoryTableBytes {
       try freeze()
       maintenanceWake?.yield()
     }
@@ -293,21 +366,29 @@ public actor Store {
     try log.append(sequenced)
     memory.insert(sequenced)
     manifest.lastSequence = sequenced.sequence
-    if memory.bytes > Tuning.memoryTableBytes {
+    if memory.bytes > writeTuning.memoryTableBytes {
       do {
         try freeze()
       } catch {
         reportMaintenanceFailure(operation: "rotate the write-ahead log", error: error, retryAfterSeconds: 0)
       }
     }
+    republishForReaders()
+    // The first write starts the store's own upkeep; it flushes and
+    // compacts off this actor from then on.
+    startAutomaticUpkeep()
+    // The next rotation's log is made off the write path.
+    prepareSpareLog()
     guard !frozen.isEmpty else { return }
     if let maintenanceWake {
       maintenanceWake.yield()
-    } else {
+    } else if upkeepOwner == .none {
+      // No loop can run (a bulk rewrite's tail): write the frozen tables
+      // here, never compacting, so memory stays bounded.
       do {
-        try maintainHere()
+        try flushHere()
       } catch {
-        reportMaintenanceFailure(operation: "maintain the committed store", error: error, retryAfterSeconds: 0)
+        reportMaintenanceFailure(operation: "flush the committed store", error: error, retryAfterSeconds: 0)
       }
     }
   }
@@ -315,8 +396,7 @@ public actor Store {
   /// Moves the memory table to the frozen list and starts a new log for the
   /// writes after it.
   func freeze() throws {
-    let number = manifest.takeFileNumber()
-    let newLog = try LogWriter.create(at: Self.logURL(directory, number: number))
+    let (number, newLog) = try takeRotationLog()
     let previousLog = log
     frozen.append(FrozenMemory(memory: memory, logs: memoryLogs))
     log = newLog
@@ -341,6 +421,10 @@ public actor Store {
 
   /// Closes the active log and all opened sorted tables.
   ///
+  /// Upkeep stops first, the store's own or a ``maintain()`` caller's (that
+  /// call returns), and the memory tables it had not written out yet are
+  /// written now, so the next open reads tables rather than replaying logs.
+  ///
   /// The store cannot be used after closing. Calling `close()` more than once
   /// is safe.
   ///
@@ -349,7 +433,42 @@ public actor Store {
     guard !closed else { return }
     // The rewrite is reading the tables; it ends, or fails, before closing.
     try ensureNotRewriting()
+    // The store's own upkeep finishes its job and stops, and so does a
+    // maintain() caller's loop. The spare log for the next rotation is removed unused. A write while
+    // either stops may start it again; stop until neither runs. No
+    // suspension follows before `closed` is set, so neither can start after.
+    closing = true
+    // A maintain() caller's loop is stopped the same way and waited for: its
+    // job in flight must not write the frozen table this close writes.
+    while callerMaintains {
+      upkeepStopRequested = true
+      maintenanceWake?.finish()
+      await withCheckedContinuation { callerUpkeepWaiters.append($0) }
+      upkeepStopRequested = false
+    }
+    while automaticUpkeep != nil || spareLogTask != nil || spareLog != nil {
+      await stopAutomaticUpkeep()
+      await discardSpareLog()
+    }
+    guard !closed else { return }
+    try ensureNotRewriting()
+    // Frozen memory tables upkeep had not reached yet are written out,
+    // whoever ran upkeep, so the next open reads tables instead of
+    // replaying their logs. A failure is reported and leaves them to that
+    // replay. Never compacts below the level-0 cap.
+    do {
+      try flushHere()
+    } catch {
+      reportMaintenanceFailure(operation: "flush the store before closing", error: error, retryAfterSeconds: 0)
+    }
     closed = true
+    // A maintain() caller's loop ends instead of waiting for a wake.
+    maintenanceWake?.finish()
+    // Writes waiting for room fail: the store is closed.
+    resumeFrozenRoomWaiters()
+    // The store's own share of the read pins (``readPins``).
+    readPins = nil
+    publishedSnapshot.clear()
     // Read snapshots pin every table they use and finish outside this actor.
     // Closing must not pull an immutable file from under one; the pins are
     // short-lived scan/page lifetimes, so wait for them before closing files.
@@ -379,11 +498,6 @@ public actor Store {
 
   func ensureOpen() throws {
     if closed { throw KwiftDBError.io("store is closed") }
-  }
-
-  private func value(of version: Version) -> [UInt8]? {
-    if case .put(let bytes) = version { return bytes }
-    return nil
   }
 
   func removeFile(_ url: URL) throws {

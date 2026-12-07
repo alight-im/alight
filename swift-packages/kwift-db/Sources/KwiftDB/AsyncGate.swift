@@ -26,6 +26,15 @@ actor AsyncGate {
     }
   }
 
+  /// Runs `body` while holding the gate when no other task holds it; nil,
+  /// without waiting, when one does.
+  func runIfFree<T: Sendable>(_ body: @Sendable () async throws -> T) async rethrows -> T? {
+    guard !held else { return nil }
+    held = true
+    defer { release() }
+    return try await body()
+  }
+
   /// Runs `body` while holding the gate.
   func run<T: Sendable>(_ body: @Sendable () async throws -> T) async rethrows -> T {
     await acquire()

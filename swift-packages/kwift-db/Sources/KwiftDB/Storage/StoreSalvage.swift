@@ -154,7 +154,7 @@ extension Store {
     }
   }
 
-  private static func withDirectoryLock<T>(_ directory: URL, _ body: () throws -> T) throws -> T {
+  static func withDirectoryLock<T>(_ directory: URL, _ body: () throws -> T) throws -> T {
     let lock = try StoreDirectoryLock(directory: directory)
     let result: T
     do {

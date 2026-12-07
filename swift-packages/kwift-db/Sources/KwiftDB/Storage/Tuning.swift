@@ -31,6 +31,23 @@ internal enum Tuning {
   static let filterProbes = 7
   /// Compact level zero when it contains four tables.
   static let levelZeroTables = 4
+  /// Merge the newest level-0 tables into one (``Store/nextJob(lane:)``)
+  /// once level 0 holds this many times ``StoreWriteTuning/levelZeroTables``
+  /// beside a compaction in flight.
+  static let levelZeroMergeMultiple = 2
+  /// Pace writes once level 0 holds this many times
+  /// ``StoreWriteTuning/levelZeroTables`` beside a compaction in flight:
+  /// merges are falling behind, so writes are spaced out, more the further
+  /// behind (``Store/levelZeroPace``).
+  static let levelZeroSlowdownMultiple = 3
+  /// The spacing between paced writes at the slowdown.
+  static let levelZeroSlowdownStep = Duration.milliseconds(1)
+  /// The widest spacing between paced writes.
+  static let levelZeroSlowdownLimit = Duration.seconds(1)
+  /// The last resort: stop flushing into level zero once it holds this many
+  /// times ``StoreWriteTuning/levelZeroTables`` in all, so a disk too slow
+  /// for any pacing still bounds what a read merges.
+  static let levelZeroStopMultiple = 9
   /// Give level one a ten MiB target; deeper levels grow by a factor of ten.
   static let levelBytes: UInt64 = 10_485_760
   /// Use sixteen levels in the deterministic skip-list implementation.

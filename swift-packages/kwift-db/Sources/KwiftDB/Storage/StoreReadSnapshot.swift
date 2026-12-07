@@ -24,23 +24,19 @@ struct StoreScanChunk: Sendable {
 final class StoreReadSnapshot: @unchecked Sendable {
   private let memory: MemoryTable
   private let frozen: [FrozenMemory]
-  private let tables: [SortedTable]
+  private let pins: PinnedTables
+  private var tables: [SortedTable] { pins.tables }
   private let sequence: DatabaseUInt
   private let pointCache: KeptBlocks
   private let scanCache: KeptBlocks
 
-  init(memory: MemoryTable, frozen: [FrozenMemory], tables: [SortedTable], sequence: DatabaseUInt, pointCache: KeptBlocks, scanCache: KeptBlocks) {
+  init(memory: MemoryTable, frozen: [FrozenMemory], pins: PinnedTables, sequence: DatabaseUInt, pointCache: KeptBlocks, scanCache: KeptBlocks) {
     self.memory = memory
     self.frozen = frozen
-    self.tables = tables
+    self.pins = pins
     self.sequence = sequence
     self.pointCache = pointCache
     self.scanCache = scanCache
-    for table in tables { table.pinForRead() }
-  }
-
-  deinit {
-    for table in tables { table.unpinForRead() }
   }
 
   /// Returns the newest visible version of `key`, or nil when it is absent or
@@ -144,6 +140,32 @@ extension Store {
   /// store actor.
   func readSnapshot() throws -> StoreReadSnapshot {
     try ensureOpen()
-    return StoreReadSnapshot(memory: memory, frozen: frozen, tables: tables, sequence: manifest.lastSequence, pointCache: cache, scanCache: scanCache)
+    let pins = readPins ?? PinnedTables(tables)
+    readPins = pins
+    return StoreReadSnapshot(memory: memory, frozen: frozen, pins: pins, sequence: manifest.lastSequence, pointCache: cache, scanCache: scanCache)
+  }
+}
+
+/// One read pin on every table of a store's table list, shared by all the
+/// read snapshots taken while that list stands.
+///
+/// A snapshot used to pin and unpin each table itself, under each table's
+/// lock: hundreds of lock round trips per point read on a store of hundreds
+/// of tables, taken inside the store actor and contended by every reader
+/// releasing its own. Under 400 concurrent clients Cairn's server spent more
+/// time waiting on those locks than reading (2026-12-07). Now the pins are
+/// taken once per table list, and a snapshot only retains this object; the
+/// tables are released when the store has moved on to a new list and the
+/// last snapshot of this one is gone.
+final class PinnedTables: @unchecked Sendable {
+  let tables: [SortedTable]
+
+  init(_ tables: [SortedTable]) {
+    self.tables = tables
+    for table in tables { table.pinForRead() }
+  }
+
+  deinit {
+    for table in tables { table.unpinForRead() }
   }
 }

@@ -298,6 +298,9 @@ public enum ReplicationFrameCodec {
 /// Persisted state and log access for one member's `replication` directory.
 public actor ReplicationLog {
   private let database: Database
+  /// Rows this log has read from its database: what a test counts to show an
+  /// operation reads what it answers, not the whole log.
+  nonisolated let rowsRead = RowCounter()
 
   /// Opens the separate durable database used for term/vote and log records.
   public init(directory: URL) throws { database = try Database(directory: directory) }
@@ -332,6 +335,12 @@ public actor ReplicationLog {
     // The compatibility scan is linear once, but it does not materialize the
     // log a second time in memory while looking for two positions.
     try await database.scan(from: start, to: end) { row in
+      rowsRead.add(1)
+      // A key under the log's prefix that is not an entry key (`r/log/<n>`)
+      // holds no entry, so it neither is the tip nor names the membership.
+      // Decoding it as one threw, and the log could not take its first
+      // append (ReplicationLogScanTests).
+      guard (try? KeyDecoder.decodeTuple(row.key)) != nil else { return true }
       guard let entry = try Self.decodeEntryRow(row, after: afterSnapshot) else { return true }
       tip = entry
       if entry.members != nil { membershipEntry = entry }
@@ -422,6 +431,7 @@ public actor ReplicationLog {
   public func entries(after index: Number = .zero) async throws -> [ReplicationEntry] {
     let (start, end) = try suffixRange(after: index)
     let rows = try await database.scanKeys(from: start, to: end)
+    rowsRead.add(rows.count)
     return try rows.compactMap { try Self.decodeEntryRow($0, after: index) }.sorted { $0.index < $1.index }
   }
 
@@ -431,6 +441,7 @@ public actor ReplicationLog {
     let (start, _) = try suffixRange(after: index)
     let end = try Self.entryKey(last) + [0]
     let rows = try await database.scanKeys(from: start, to: end)
+    rowsRead.add(rows.count)
     return try rows.compactMap { try Self.decodeEntryRow($0, after: index) }.sorted { $0.index < $1.index }
   }
 
@@ -446,6 +457,7 @@ public actor ReplicationLog {
     var entries: [ReplicationEntry] = []
     var bytes = 0
     try await database.scan(from: start, to: end) { row in
+      rowsRead.add(1)
       guard let entry = try Self.decodeEntryRow(row, after: index) else { return true }
       let entryBytes = row.key.count + row.value.count
       if !entries.isEmpty, bytes + entryBytes > maximumBytes { return false }
@@ -474,6 +486,7 @@ public actor ReplicationLog {
     var members: [Member]?
     if firstRetained < index {
       try await database.scan(from: try Self.entryKey(firstRetained), to: try Self.entryKey(index)) { row in
+        rowsRead.add(1)
         guard let entry = try Self.decodeEntryRow(row, after: .zero), entry.index < index else { return true }
         tipEntry = entry
         if let entryMembers = entry.members {
@@ -495,6 +508,7 @@ public actor ReplicationLog {
 
     var batch = WriteBatch()
     try await database.scan(from: try Self.entryKey(index), to: DocumentCollection.upperBound(after: prefix)) { row in
+      rowsRead.add(1)
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number >= index { batch.delete(row.key) }
       return true
@@ -526,12 +540,24 @@ public actor ReplicationLog {
     }
     try putPosition(position, into: &batch)
 
-    let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    // The upper bound is immediately after the snapshot's own hypothetical
-    // entry key. Retained entries after it, including the live tail that can
-    // be arbitrarily large, are outside the scan rather than read and filtered.
+    // The lower bound is just past the previous snapshot: the entries it
+    // covered were deleted when it was stored, so scanning from the start of
+    // the log walked the tombstones of every entry ever compacted, on every
+    // compaction (on a busy leader, nearly every commit). In Cairn's server
+    // that scan was most of each commit (2026-12-07). The upper bound is
+    // immediately after the snapshot's own hypothetical entry key. Retained
+    // entries after it, including the live tail that can be arbitrarily
+    // large, are outside the scan rather than read and filtered.
+    let previous = try await readValue(Self.stateKey("snapshot")).map { try Self.decodeSnapshot($0) }
+    let start: [UInt8]
+    if let previous, previous.index < snapshot.index {
+      start = try Self.entryKey(previous.index) + [0]
+    } else {
+      start = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
+    }
     let end = try Self.entryKey(snapshot.index) + [0]
-    try await database.scan(from: prefix, to: end) { row in
+    try await database.scan(from: start, to: end) { row in
+      rowsRead.add(1)
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number <= snapshot.index { batch.delete(row.key) }
       return true
@@ -551,6 +577,7 @@ public actor ReplicationLog {
     try putPosition(ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil), into: &batch)
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
     try await database.scan(from: prefix, to: DocumentCollection.upperBound(after: prefix)) { row in
+      rowsRead.add(1)
       batch.delete(row.key)
       return true
     }
@@ -581,6 +608,7 @@ public actor ReplicationLog {
   }
 
   private func readValue(_ key: [UInt8]) async throws -> Value? {
+    rowsRead.add(1)
     guard let data = try await database.readKey(key) else { return nil }
     return try ValueCodec.decode(Data(data))
   }
@@ -686,5 +714,24 @@ public actor ReplicationLog {
       throw KwiftDBError.corruptStorage("malformed replication snapshot")
     }
     return ReplicationSnapshot(index: index, term: term, members: try values.map(ReplicationMessage.member))
+  }
+}
+
+/// A count of rows read, safe to bump from any thread (``ReplicationLog/rowsRead``).
+final class RowCounter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = 0
+
+  /// The rows counted so far.
+  var count: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+
+  func add(_ rows: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    value += rows
   }
 }

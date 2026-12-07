@@ -44,9 +44,19 @@ extension Store {
     progress: @Sendable (StoreRewriteProgress) -> Void = { _ in }
   ) async throws -> (rewriter: R, summary: StoreRewriteSummary) {
     try checkRewrite(ranges, streamCount: rewriter.streamCount)
+    // The store's own upkeep finishes its job and waits out the rewrite. A
+    // write while it stops may start it again; stop until none runs (no
+    // suspension follows before `rewriting` is set).
+    while automaticUpkeep != nil {
+      await stopAutomaticUpkeep()
+    }
+    try checkRewrite(ranges, streamCount: rewriter.streamCount)
     try flushMemory()
     rewriting = true
-    defer { rewriting = false }
+    defer {
+      rewriting = false
+      startAutomaticUpkeep()
+    }
     let sequence = manifest.lastSequence.incremented()
     let firstNumber = manifest.nextFile
     let producer = RewriteProducer(
@@ -152,14 +162,17 @@ extension Store {
   /// The largest key each memory table holds, so a survey's last gap reaches
   /// writes no table holds yet.
   private func memoryLargestKeys() -> [[UInt8]] {
-    (frozen.map(\.memory) + [memory]).compactMap { $0.entries.last?.key }
+    (frozen.map(\.memory) + [memory]).compactMap { $0.last?.key }
   }
 
   /// What a rewrite and its survey both refuse before reading anything.
   private func checkRewrite(_ ranges: [KeyRange], streamCount: Int) throws {
     try ensureOpen()
     try ensureNotRewriting()
-    guard maintenanceWake == nil else {
+    // The store's own upkeep steps aside for a rewrite (and a survey reads
+    // in one turn of the actor, where no upkeep job installs); a maintain()
+    // caller's loop does not.
+    guard !callerMaintains else {
       throw KwiftDBError.io("a bulk rewrite needs the store to itself, but maintain() is running")
     }
     guard damage.isEmpty else {
@@ -177,7 +190,7 @@ extension Store {
   /// Writes the memory table and every frozen one out as level-zero
   /// tables, so the store's whole state is in tables.
   func flushMemory() throws {
-    if !memory.entries.isEmpty { try freeze() }
+    if !memory.isEmpty { try freeze() }
     while let oldest = frozen.first {
       let job = MaintenanceJob(
         work: .flush(oldest.memory), level: 0, numbers: [manifest.takeFileNumber()], directory: directory)

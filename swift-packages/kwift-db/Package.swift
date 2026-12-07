@@ -25,7 +25,7 @@ let package = Package(
   name: "KwiftDB",
   // SwiftNIO QUIC needs the 27 releases on Apple platforms, so every
   // KwiftDBQUIC type is `@available(anyAppleOS 27, *)`.
-  platforms: [.iOS(.v16), .macOS(.v26)],
+  platforms: [.iOS(.v17), .macOS(.v26)],
   products: [
     .library(name: "KwiftDB", targets: ["KwiftDB"]),
     .library(name: "KwiftDBQUIC", targets: ["KwiftDBQUIC"]),
@@ -69,7 +69,11 @@ let package = Package(
       ],
       swiftSettings: quicSettings
     ),
-    .testTarget(name: "KwiftDBTests", dependencies: ["KwiftDB"], swiftSettings: languageSettings),
+    // Store write and read latency at scale, run alone (``kwiftdb-store-benchmark``).
+    .executableTarget(name: "kwiftdb-store-benchmark", dependencies: ["KwiftDB"], swiftSettings: languageSettings),
+    // The process ReplicationCrashRecoveryTests kills mid-write.
+    .executableTarget(name: "kwiftdb-crash-writer", dependencies: ["KwiftDB"], swiftSettings: languageSettings),
+    .testTarget(name: "KwiftDBTests", dependencies: ["KwiftDB", "kwiftdb-crash-writer"], swiftSettings: languageSettings),
     .testTarget(
       name: "KwiftDBQUICTests",
       dependencies: [

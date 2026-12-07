@@ -16,6 +16,20 @@ struct MaintenanceJob: Sendable {
     /// newest version and dropping every deletion that no table in
     /// `shadowing` needs it to hide.
     case compact(inputs: [TableRecord], shadowing: [TableRecord])
+    /// Merges level-0 `inputs`, the newest level-0 tables, into one
+    /// level-0 table, keeping every deletion: older tables may still hold
+    /// what they hide. It costs what those tables hold, never what the
+    /// levels below hold, so it keeps level 0 small while a long compaction
+    /// into level 1 runs (``Store/nextJob(lane:)``).
+    case mergeLevelZero(inputs: [TableRecord])
+  }
+
+  /// The tables the job replaces; none for a flush.
+  var inputs: [TableRecord] {
+    switch work {
+    case .flush: []
+    case .compact(let inputs, _), .mergeLevelZero(let inputs): inputs
+    }
   }
 
   let work: Work
@@ -24,15 +38,19 @@ struct MaintenanceJob: Sendable {
   /// File numbers reserved for the new tables, used in order.
   let numbers: [DatabaseUInt]
   let directory: URL
+  /// Where compaction cuts its output tables.
+  var tableBytes: Int = Tuning.tableBytes
 
   /// Writes the job's tables, synchronized, and returns them.
   func run() throws -> [WrittenTable] {
     switch work {
     case .flush(let memory):
-      guard !memory.entries.isEmpty, let number = numbers.first else { return [] }
+      guard !memory.isEmpty, let number = numbers.first else { return [] }
       return [try write(memory.entries, number: number)]
     case .compact(let inputs, let shadowing):
       return try compact(inputs, shadowing: shadowing)
+    case .mergeLevelZero(let inputs):
+      return try merge(inputs)
     }
   }
 
@@ -41,11 +59,39 @@ struct MaintenanceJob: Sendable {
     switch work {
     case .flush: "flush"
     case .compact: "compaction"
+    case .mergeLevelZero: "level-0 merge"
     }
   }
 
   /// Runs ``run()`` off the caller's actor.
   @concurrent func runConcurrently() async throws -> [WrittenTable] { try run() }
+
+  /// Merges level-0 `inputs` into one table, streamed: it holds a block
+  /// of output at a time, however large the inputs, and keeps every
+  /// key's newest version, deletions included.
+  private func merge(_ inputs: [TableRecord]) throws -> [WrittenTable] {
+    guard let number = numbers.first else { return [] }
+    let tables = try inputs.map {
+      try SortedTable.open(record: $0, at: Store.tableURL(directory, number: $0.number), toleratingFilter: true)
+    }
+    defer { for table in tables { try? table.close() } }
+    var cursors = tables.map(TableCursor.init)
+    let cache = KeptBlocks()
+    var lastKey: [UInt8]?
+    let url = Store.tableURL(directory, number: number)
+    let artifact = try SortedTable.write(level: level, number: number, at: url) {
+      while let index = try Self.smallest(&cursors, cache: cache) {
+        guard let entry = try cursors[index].current(cache: cache) else { return nil }
+        cursors[index].advance()
+        if entry.key == lastKey { continue }
+        lastKey = entry.key
+        return entry
+      }
+      return nil
+    }
+    try SortedTable.readBack(artifact.record, at: url)
+    return [WrittenTable(record: artifact.record, size: artifact.size)]
+  }
 
   private func compact(_ inputs: [TableRecord], shadowing: [TableRecord]) throws -> [WrittenTable] {
     let tables = try inputs.map {
@@ -89,7 +135,7 @@ struct MaintenanceJob: Sendable {
       lastKey = entry.key
       if case .delete = entry.version, !(try shadowKeys.contains(entry.key, cache: shadowCache)) { continue }
       // Cut only between keys, and never in the last reserved table.
-      if pendingBytes >= Tuning.tableBytes, nextNumber < numbers.count - 1 { try cut() }
+      if pendingBytes >= tableBytes, nextNumber < numbers.count - 1 { try cut() }
       pending.append(entry)
       pendingBytes += entry.key.count + entry.version.valueByteCount + Tuning.entryOverhead
     }

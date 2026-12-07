@@ -92,6 +92,148 @@ extension Store {
     try lock.close()
   }
 
+  /// Writes the files needed to update one closed checkpoint from another.
+  ///
+  /// The result is a transfer package, not an independently openable
+  /// database. It contains the base manifest, the new manifest, all live
+  /// logs, and sorted tables that cannot be shared with the base. Both checkpoints
+  /// must descend from the same database, whose table numbers are never
+  /// reused. Use ``reconstructCheckpoint(base:delta:into:)`` to apply it.
+  ///
+  /// - Throws: `KwiftDBError.io` if a directory is open or a file operation fails.
+  public static func checkpointDelta(base: URL, newer: URL, into destination: URL) throws {
+    guard base.resolvingSymlinksInPath() != newer.resolvingSymlinksInPath() else {
+      throw KwiftDBError.io("base and newer checkpoint must be different directories")
+    }
+    try withDirectoryLock(base) {
+      try withDirectoryLock(newer) {
+        let files = FileManager.default
+        guard !files.fileExists(atPath: destination.path) else {
+          throw KwiftDBError.io("checkpoint delta destination already exists: \(destination.path)")
+        }
+        let old = try ManifestFile.load(from: base)
+        let current = try ManifestFile.load(from: newer)
+        let oldTables = try checkpointTablesByNumber(old)
+        let partial = destination.deletingLastPathComponent()
+          .appending(path: destination.lastPathComponent + ".partial", directoryHint: .isDirectory)
+        try removeItemIfPresent(partial)
+        try createDirectory(partial)
+        var transferredTables: [String] = []
+        for table in current.tables {
+          let previous = tableURL(base, number: table.number)
+          let updated = tableURL(newer, number: table.number)
+          if oldTables[table.number] == table, try sameCheckpointFile(previous, updated) { continue }
+          try linkOrCopy(updated, to: tableURL(partial, number: table.number))
+          transferredTables.append("\(table.number)")
+        }
+        let logs = try liveLogs(in: newer, from: current.log)
+        guard logs.first == current.log else {
+          throw KwiftDBError.corruptStorage("newer checkpoint is missing its first live log")
+        }
+        for number in logs {
+          try copySynchronized(logURL(newer, number: number), to: logURL(partial, number: number))
+        }
+        try copySynchronized(base.appending(path: ManifestFile.name), to: partial.appending(path: "BASE-MANIFEST"))
+        try DurableFile.store(Data((transferredTables.joined(separator: "\n") + "\n").utf8),
+                              at: partial.appending(path: "DELTA-TABLES"))
+        try ManifestFile.store(current, in: partial)
+        try moveItem(partial, to: destination)
+        try synchronizeDirectory(destination.deletingLastPathComponent())
+      }
+    }
+  }
+
+  /// Reconstructs a complete checkpoint from its base and transfer package.
+  ///
+  /// The base manifest must match the one recorded in the package exactly.
+  /// The destination is published only after all tables and logs are
+  /// synchronized and the new manifest has been written last.
+  ///
+  /// - Throws: `KwiftDBError.corruptStorage` for a mismatched or incomplete
+  ///   package, or `KwiftDBError.io` for a lock or file operation failure.
+  public static func reconstructCheckpoint(base: URL, delta: URL, into destination: URL) throws {
+    try withDirectoryLock(base) {
+      let files = FileManager.default
+      guard !files.fileExists(atPath: destination.path) else {
+        throw KwiftDBError.io("checkpoint destination already exists: \(destination.path)")
+      }
+      let expectedBase = try Data(contentsOf: delta.appending(path: "BASE-MANIFEST"))
+      guard try Data(contentsOf: base.appending(path: ManifestFile.name)) == expectedBase else {
+        throw KwiftDBError.corruptStorage("checkpoint delta does not match its base")
+      }
+      let old = try ManifestFile.load(from: base)
+      let current = try ManifestFile.load(from: delta)
+      let oldTables = try checkpointTablesByNumber(old)
+      let currentTables = try checkpointTablesByNumber(current)
+      let transferredNames = try String(contentsOf: delta.appending(path: "DELTA-TABLES"), encoding: .utf8)
+        .split(whereSeparator: \.isNewline).map(String.init)
+      let transferred = Set(transferredNames)
+      guard transferred.count == transferredNames.count else {
+        throw KwiftDBError.corruptStorage("checkpoint delta repeats a table")
+      }
+      for name in transferred {
+        guard !name.isEmpty, name.utf8.allSatisfy({ (48...57).contains($0) }) else {
+          throw KwiftDBError.corruptStorage("checkpoint delta names an invalid table")
+        }
+        let number = try DatabaseUInt(name)
+        guard currentTables[number] != nil,
+              name == "\(number)" else {
+          throw KwiftDBError.corruptStorage("checkpoint delta names an invalid table")
+        }
+      }
+      let logs = try liveLogs(in: delta, from: current.log)
+      guard logs.first == current.log else {
+        throw KwiftDBError.corruptStorage("checkpoint delta is missing its first live log")
+      }
+      let partial = destination.deletingLastPathComponent()
+        .appending(path: destination.lastPathComponent + ".partial", directoryHint: .isDirectory)
+      try removeItemIfPresent(partial)
+      try createDirectory(partial)
+      for table in current.tables {
+        let deltaTable = tableURL(delta, number: table.number)
+        let source: URL
+        if transferred.contains("\(table.number)") {
+          guard files.fileExists(atPath: deltaTable.path) else {
+            throw KwiftDBError.corruptStorage("checkpoint delta is missing table \(table.number)")
+          }
+          source = delta
+        } else if oldTables[table.number] == table {
+          source = base
+        } else {
+          throw KwiftDBError.corruptStorage("checkpoint delta is missing table \(table.number)")
+        }
+        try linkOrCopy(tableURL(source, number: table.number), to: tableURL(partial, number: table.number))
+      }
+      for number in logs {
+        try copySynchronized(logURL(delta, number: number), to: logURL(partial, number: number))
+      }
+      try ManifestFile.store(current, in: partial)
+      try moveItem(partial, to: destination)
+      try synchronizeDirectory(destination.deletingLastPathComponent())
+    }
+  }
+
+  private static func checkpointTablesByNumber(_ manifest: Manifest) throws -> [DatabaseUInt: TableRecord] {
+    var tables: [DatabaseUInt: TableRecord] = [:]
+    for table in manifest.tables {
+      guard tables.updateValue(table, forKey: table.number) == nil else {
+        throw KwiftDBError.corruptStorage("checkpoint manifest repeats table \(table.number)")
+      }
+    }
+    return tables
+  }
+
+  private static func sameCheckpointFile(_ first: URL, _ second: URL) throws -> Bool {
+    let files = FileManager.default
+    let left = try files.attributesOfItem(atPath: first.path)
+    let right = try files.attributesOfItem(atPath: second.path)
+    guard let leftDevice = left[.systemNumber] as? NSNumber,
+          let rightDevice = right[.systemNumber] as? NSNumber,
+          let leftInode = left[.systemFileNumber] as? NSNumber,
+          let rightInode = right[.systemFileNumber] as? NSNumber else { return false }
+    return leftDevice == rightDevice && leftInode == rightInode
+  }
+
   /// Replaces the database in `directory` with the checkpoint at `checkpoint`.
   ///
   /// Every store file in `directory` (`MANIFEST` and the numbered logs and

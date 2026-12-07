@@ -22,20 +22,36 @@ struct ReplicationLeadershipTransferTests {
     }
     let group = peers
     try await withThrowingTaskGroup(of: Void.self) { tasks in
+      // One link per sender and receiver, in order, as a transport keeps: a
+      // receiver busy with a large entry delays only what is sent to it.
       for (id, peer) in group {
+        var links: [String: AsyncStream<ReplicationMessage>.Continuation] = [:]
+        for (target, receiver) in group where target != id {
+          let (messages, link) = AsyncStream.makeStream(of: ReplicationMessage.self)
+          links[target] = link
+          tasks.addTask {
+            for await message in messages { try await receiver.node.receive(from: id, message: message) }
+          }
+        }
+        let outbound = links
         tasks.addTask {
+          defer { for link in outbound.values { link.finish() } }
           for await outgoing in peer.node.outgoing {
-            guard let target = group[outgoing.member]?.node else { throw ReplicationError.unavailable }
-            let message = try ReplicationMessage.decodeValue(outgoing.message.encodedValue())
-            try await target.receive(from: id, message: message)
+            guard let link = outbound[outgoing.member] else { throw ReplicationError.unavailable }
+            link.yield(try ReplicationMessage.decodeValue(outgoing.message.encodedValue()))
           }
         }
       }
-      tasks.addTask {
-        while !Task.isCancelled {
-          for peer in group.values { try await peer.node.tick() }
-          do { try await Task.sleep(for: .milliseconds(25)) }
-          catch is CancellationError { return }
+      // Each member ticks on its own, as each host's transport does: one
+      // shared loop would hold every member's timers behind the slowest
+      // member's turn, so a busy follower would silence the leader.
+      for peer in group.values {
+        tasks.addTask {
+          while !Task.isCancelled {
+            try await peer.node.tick()
+            do { try await Task.sleep(for: .milliseconds(25)) }
+            catch is CancellationError { return }
+          }
         }
       }
       defer { tasks.cancelAll() }

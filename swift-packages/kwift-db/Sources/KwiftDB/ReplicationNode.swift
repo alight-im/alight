@@ -65,6 +65,23 @@ public enum ReplicationTuning {
   static let appendChunkBytes = 256 * 1_024
 }
 
+/// How much of its applied history a member's replication log keeps.
+public struct ReplicationLogRetention: Sendable, Equatable {
+  /// Applied entries kept past the compaction point, so a follower a little
+  /// behind catches up from the log instead of a snapshot.
+  public var retainedAppliedEntries: UInt64
+  /// Most entries one compaction drops, so trimming a long log never holds
+  /// the node for one huge batch; later rounds continue where it stopped.
+  public var compactionStep: UInt64
+
+  public init(retainedAppliedEntries: UInt64, compactionStep: UInt64) {
+    self.retainedAppliedEntries = retainedAppliedEntries
+    self.compactionStep = max(1, compactionStep)
+  }
+
+  public static let standard = ReplicationLogRetention(retainedAppliedEntries: 1_024, compactionStep: 4_096)
+}
+
 /// A single-member and Raft-style multi-member replication engine.
 ///
 /// The engine owns the separate durable replication log but not a socket. The
@@ -75,7 +92,7 @@ public enum ReplicationTuning {
 public actor ReplicationNode {
   private let group: Group
   private let database: Database
-  private let log: ReplicationLog
+  nonisolated let log: ReplicationLog
   private let writeAppliedBatch: @Sendable (WriteBatch) async throws -> Void
   private let logger = Logger(label: "kwiftdb.replication")
   private var started = false
@@ -83,6 +100,7 @@ public actor ReplicationNode {
   private var term = Number.zero
   private var vote: String?
   private var snapshot: ReplicationSnapshot?
+  private let logRetention: ReplicationLogRetention
   private var members: [Member]
   private var knownLeader: String?
   private var leadershipTransfer: (target: String, term: Number, until: Date)?
@@ -93,6 +111,11 @@ public actor ReplicationNode {
   private var applyRetry: (after: Date, delay: TimeInterval)?
   private var electionDeadline = Date.distantFuture
   private var lastHeartbeat = Date.distantPast
+  /// The term this member leads and the index of the entry it appended on
+  /// winning it: every entry from there on is of that term, so a heartbeat
+  /// can name a follower's matched entry and its term without reading the
+  /// log (``heartbeat(at:)``).
+  private var leadership: (term: Number, firstIndex: Number)?
   private var votes: Set<String> = []
   private var nextIndex: [String: Number] = [:]
   private var matchIndex: [String: Number] = [:]
@@ -105,16 +128,20 @@ public actor ReplicationNode {
   private var majority: Int { members.count / 2 + 1 }
 
   /// Opens the primary database and this member's dedicated replication directory.
-  public init(group: Group, database: Database, replicationDirectory: URL) throws {
-    try self.init(group: group, database: database, replicationDirectory: replicationDirectory) { batch in
+  /// - Parameter logRetention: how much applied history the log keeps.
+  public init(
+    group: Group, database: Database, replicationDirectory: URL, logRetention: ReplicationLogRetention = .standard
+  ) throws {
+    try self.init(group: group, database: database, replicationDirectory: replicationDirectory, logRetention: logRetention) { batch in
       try await database.writeBatch(batch)
     }
   }
 
   init(
-    group: Group, database: Database, replicationDirectory: URL,
+    group: Group, database: Database, replicationDirectory: URL, logRetention: ReplicationLogRetention = .standard,
     writeAppliedBatch: @escaping @Sendable (WriteBatch) async throws -> Void
   ) throws {
+    self.logRetention = logRetention
     self.group = group
     self.database = database
     self.writeAppliedBatch = writeAppliedBatch
@@ -220,6 +247,36 @@ public actor ReplicationNode {
     }
     try await retryCommittedEntries(at: date)
     return takeMessages()
+  }
+
+  /// The leader's heartbeat, when one is due, without reading the log or
+  /// waiting for the call in progress: it runs between the suspensions of a
+  /// long submit or apply, so followers keep hearing from a busy leader
+  /// instead of electing another. Each follower is sent an empty append
+  /// naming the entry it last matched, which is of this leader's term; a
+  /// follower not yet matched in this term is left to ``tick(at:)``.
+  ///
+  /// - Returns: The messages to send now; empty when this member does not
+  ///   lead or no heartbeat is due.
+  public func heartbeat(at date: Date = Date()) -> [PeerMessage] {
+    guard started, role == .leader, let leadership, leadership.term == term,
+          date.timeIntervalSince(lastHeartbeat) >= ReplicationTuning.heartbeatSeconds else { return [] }
+    let live = members.filter { isLive($0.id, at: date) }.map(\.id)
+    var messages: [PeerMessage] = []
+    var everyFollower = true
+    for member in members where member.id != group.me {
+      guard let matched = matchIndex[member.id], matched >= leadership.firstIndex else {
+        everyFollower = false
+        continue
+      }
+      messages.append(PeerMessage(member: member.id, message: .append(
+        term: term, leader: group.me, previousIndex: matched, previousTerm: term,
+        entries: [], commit: commitIndex, live: live
+      )))
+    }
+    // A follower left out still needs ``tick(at:)``'s heartbeat.
+    if everyFollower { lastHeartbeat = date }
+    return messages
   }
 
   /// Applies one consensus message and returns all messages this node must send.
@@ -410,7 +467,8 @@ public actor ReplicationNode {
       matchIndex[member.id] = .zero
     }
     matchIndex[group.me] = lastIndex
-    _ = try await appendLocal(WriteBatch(), notes: [])
+    let firstIndex = try await appendLocal(WriteBatch(), notes: [])
+    if role == .leader { leadership = (term, firstIndex) }
     if members.count == 1 {
       commitIndex = lastIndex
       try await applyCommittedEntries()
@@ -433,6 +491,11 @@ public actor ReplicationNode {
     knownLeader = leader
     resetElectionDeadline(from: date)
     if leader != sender { throw KwiftDBError.invalidEncoding("append sender does not match its leader id") }
+    // Time this member spends writing and applying the leader's entries is
+    // not the leader's silence: the timeout restarts when handling ends, or
+    // a follower slowed by a large entry would depose the leader that sent it.
+    let handling = ContinuousClock.now
+    defer { resetElectionDeadline(from: date.addingTimeInterval((ContinuousClock.now - handling).seconds)) }
     events.append(.followedLeader(id: leader, term: term))
     let localPreviousTerm = try await term(at: previousIndex)
     guard localPreviousTerm == previousTerm else {
@@ -497,7 +560,9 @@ public actor ReplicationNode {
     lastHeard[sender] = date
     if success {
       if last > (matchIndex[sender] ?? .zero) { matchIndex[sender] = last }
-      nextIndex[sender] = try Self.incremented(last)
+      // An acknowledged heartbeat (``heartbeat(at:)``) names an older entry
+      // than an append still in flight; it never moves the next send back.
+      nextIndex[sender] = max(nextIndex[sender] ?? .zero, try Self.incremented(last))
       let committedBefore = commitIndex
       try await advanceCommitIndex()
       // A byte-bounded append can be only the first piece of a long suffix.
@@ -528,6 +593,10 @@ public actor ReplicationNode {
     knownLeader = leader
     resetElectionDeadline(from: date)
     guard leader == sender else { throw KwiftDBError.invalidEncoding("snapshot sender does not match its leader id") }
+    // Installing the leader's snapshot is not the leader's silence either
+    // (``handleAppend``).
+    let handling = ContinuousClock.now
+    defer { resetElectionDeadline(from: date.addingTimeInterval((ContinuousClock.now - handling).seconds)) }
     let offsetValue = try Self.unsigned(offset)
     if offsetValue.isZero {
       installBuffer = SnapshotBuffer(leaderTerm: incoming, index: index, term: indexTerm, members: newMembers, pairs: [], nextOffset: .zero)
@@ -729,6 +798,7 @@ public actor ReplicationNode {
       }
     }
     applyRetry = nil
+    try await compactAppliedEntries()
     if !members.contains(where: { $0.id == group.me }) {
       role = .follower
       knownLeader = nil
@@ -766,6 +836,34 @@ public actor ReplicationNode {
 
   private static func appliedKey() -> [UInt8] {
     KeyEncoder.encodeTextTuple(["r", "applied"])
+  }
+
+  /// Drops log entries the database of record already holds: every entry
+  /// applied more than ``ReplicationLogRetention/retainedAppliedEntries``
+  /// ago, at most ``ReplicationLogRetention/compactionStep`` per round.
+  ///
+  /// The log only exists to bring members up to date. Without this, a group
+  /// that never has to send a snapshot (one member, or members that never
+  /// fall behind) keeps every write it ever made; a member behind the
+  /// compaction point gets a snapshot (`sendAppend`).
+  private func compactAppliedEntries() async throws {
+    guard let applied = Self.integer(appliedIndex), applied > logRetention.retainedAppliedEntries else { return }
+    let floor = snapshot.flatMap { Self.integer($0.index) } ?? 0
+    let target = applied - logRetention.retainedAppliedEntries
+    // Compaction is a write of its own: once per commit, it was a third of
+    // every commit's cost on a busy leader (Cairn, 2026-12-07). It waits
+    // until a quarter of the retained window (at most a quarter of a step)
+    // has passed the floor, then drops it in one round.
+    let batch = max(1, min(logRetention.compactionStep, logRetention.retainedAppliedEntries) / 4)
+    guard target >= floor + batch else { return }
+    let through = Number(Int64(min(target, floor + logRetention.compactionStep)))
+    let compacted = ReplicationSnapshot(index: through, term: try await term(at: through), members: members)
+    try await log.store(snapshot: compacted)
+    snapshot = compacted
+  }
+
+  private static func integer(_ number: Number) -> UInt64? {
+    number.unsignedIntegerText.flatMap { UInt64($0) }
   }
 
   private static func incremented(_ number: Number) throws -> Number {

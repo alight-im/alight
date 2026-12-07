@@ -19,6 +19,8 @@ internal final class KeptBlocks: @unchecked Sendable {
     var table: DatabaseUInt
     var block: Int
     var entries: [Entry]
+    /// What the decoded block holds in memory (``BlockCacheBudget``).
+    var cost: Int
   }
 
   private final class SlotState: @unchecked Sendable {
@@ -28,8 +30,44 @@ internal final class KeptBlocks: @unchecked Sendable {
 
   private let slots: [SlotState]
 
-  init(count: Int = Tuning.cachedBlocks) {
+  /// The largest decompressed block a slot keeps: twice
+  /// ``Tuning/blockBytes``, so the cache stays near its intended size.
+  static let largestKeptBlock = 2 * Tuning.blockBytes
+
+  /// What its kept blocks count against.
+  private let budget: BlockCacheBudget
+
+  init(count: Int = Tuning.cachedBlocks, budget: BlockCacheBudget = .shared) {
     slots = (0..<count).map { _ in SlotState() }
+    self.budget = budget
+    budget.register(self)
+  }
+
+  /// Drops the block of a random slot no reader is using, giving its bytes
+  /// back to the budget; false when the tries found none.
+  fileprivate func evictOne() -> Bool {
+    for _ in 0..<4 {
+      let state = slots[Int.random(in: 0..<slots.count)]
+      guard state.lock.try() else { continue }
+      let dropped = state.slot
+      state.slot = nil
+      state.lock.unlock()
+      if let dropped {
+        budget.release(dropped.cost)
+        return true
+      }
+    }
+    return false
+  }
+
+  deinit {
+    var held = 0
+    for state in slots {
+      state.lock.lock()
+      held += state.slot?.cost ?? 0
+      state.lock.unlock()
+    }
+    budget.release(held)
   }
 
   /// Returns a block's entries in table order, from its slot or read,
@@ -71,7 +109,31 @@ internal final class KeptBlocks: @unchecked Sendable {
     case .v2: block = try BlockCompression.load(Data(content))
     }
     let entries = try Self.decode(block, format: format)
-    state.slot = Slot(table: table, block: number, entries: entries)
+    // A block far over the target size holds a large value (a blob chunk is
+    // 256 KiB): kept, it would make a slot cost several times what the cache
+    // is sized for, and a cache of them grew to hundreds of megabytes in
+    // Cairn's server (2026-12-07). Reading one again costs one read and
+    // decode, which a value that size dwarfs anyway.
+    // Every entry is two arrays besides its bytes; with the bytes, about
+    // what the decoded block holds.
+    let cost = block.count + entries.count * 128
+    // Past the budget, a random kept block somewhere (in any store) makes
+    // room: without that, whichever blocks came first stayed forever and a
+    // newly hot block was decoded again on every read (the 2026-12-07
+    // storm: most of blobs/missing's time).
+    var kept = false
+    if block.count <= Self.largestKeptBlock {
+      let old = state.slot?.cost ?? 0
+      kept = budget.replace(old, with: cost)
+      var tries = 0
+      while !kept, tries < 8, budget.evictSomewhere() {
+        kept = budget.replace(old, with: cost)
+        tries += 1
+      }
+    }
+    if kept {
+      state.slot = Slot(table: table, block: number, entries: entries, cost: cost)
+    }
     return entries
   }
 
@@ -94,5 +156,86 @@ internal final class KeptBlocks: @unchecked Sendable {
       entries.append(entry)
     }
     return entries
+  }
+}
+
+/// How much memory the decoded blocks of every store in the process may
+/// hold together.
+///
+/// Each store keeps a point-read cache of 2,048 blocks and a scan cache of
+/// 256, sized for 64 MiB of block bytes; decoded, a block of small entries
+/// takes about twice that (two arrays per entry), and a process with five
+/// stores (Cairn's records, blobs, accounts, replication log) and the
+/// compactions' own caches could hold well over a gigabyte that way. On
+/// 2026-12-07 Cairn's server reached 1.9 GiB under load, most of it decoded
+/// blocks, on a machine with 1.3 GiB. Past the limit a newly read block
+/// takes the place of a random kept one, in whichever store holds it.
+public final class BlockCacheBudget: @unchecked Sendable {
+  /// The process's budget.
+  public static let shared = BlockCacheBudget()
+
+  private let lock = NSLock()
+  private var limit: Int
+  private var held = 0
+
+  init(limit: Int = 256 << 20) {
+    self.limit = limit
+  }
+
+  /// Sets the bytes every store's decoded blocks may hold together
+  /// (256 MiB unless set). A smaller limit than what is held now applies as
+  /// blocks are replaced.
+  public func setLimit(bytes: Int) {
+    lock.lock()
+    limit = max(bytes, 0)
+    lock.unlock()
+  }
+
+  /// The bytes decoded blocks hold now.
+  public var heldBytes: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return held
+  }
+
+  /// Swaps a kept block of `old` bytes for one of `new`, when the budget
+  /// allows; false keeps the old one.
+  func replace(_ old: Int, with new: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard new <= old || held - old + new <= limit else { return false }
+    held += new - old
+    return true
+  }
+
+  func release(_ bytes: Int) {
+    lock.lock()
+    held -= bytes
+    lock.unlock()
+  }
+
+  private struct Registered {
+    weak var cache: KeptBlocks?
+  }
+
+  /// Every live cache charged here, for eviction.
+  private var caches: [Registered] = []
+
+  func register(_ cache: KeptBlocks) {
+    lock.lock()
+    caches.removeAll { $0.cache == nil }
+    caches.append(Registered(cache: cache))
+    lock.unlock()
+  }
+
+  /// Drops one kept block from a random cache; false when none was found.
+  /// Called without any budget lock held: the victim takes its slot's lock
+  /// only if it is free, so two readers evicting at once cannot deadlock.
+  func evictSomewhere() -> Bool {
+    lock.lock()
+    let live = caches.compactMap(\.cache)
+    lock.unlock()
+    guard !live.isEmpty else { return false }
+    return live.randomElement()!.evictOne()
   }
 }

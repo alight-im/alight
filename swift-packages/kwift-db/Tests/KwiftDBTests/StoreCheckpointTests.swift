@@ -16,6 +16,93 @@ struct StoreCheckpointTests {
     try await database.readKey(Array(key.utf8)).map { String(decoding: $0, as: UTF8.self) }
   }
 
+  @Test("a checkpoint delta reconstructs later writes and rejects a different base")
+  func checkpointDeltaRoundTrip() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "checkpoint-delta-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    let data = root.appending(path: "data")
+    let base = root.appending(path: "base")
+    let newer = root.appending(path: "newer")
+    let delta = root.appending(path: "delta")
+    let rebuilt = root.appending(path: "rebuilt")
+    let database = try Database(directory: data)
+    for round in 0..<40 {
+      var batch = WriteBatch()
+      for index in 0..<200 {
+        batch.put(Array("round-\(round)-\(String(repeating: "z", count: 1000))".utf8),
+                  for: Array("key-\(index)".utf8))
+      }
+      try await database.writeBatch(batch)
+    }
+    try await Self.put("state", "base", in: database)
+    try await database.checkpoint(into: base)
+    for round in 0..<40 {
+      var batch = WriteBatch()
+      for index in 0..<200 {
+        batch.put(Array("new-\(round)-\(String(repeating: "q", count: 1000))".utf8),
+                  for: Array("new-key-\(index)".utf8))
+      }
+      try await database.writeBatch(batch)
+    }
+    try await Self.put("state", "new", in: database)
+    try await Self.put("added", "after base", in: database)
+    // The store's background upkeep writes a table the base does not have,
+    // for the delta to transfer. A checkpoint holds only installed tables (a
+    // table still being written is not one), so retake it until it has one.
+    let tables = { (directory: URL) in
+      Set(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".table") })
+    }
+    try await database.checkpoint(into: newer)
+    for _ in 0..<3_000 where try tables(newer).isSubset(of: tables(base)) {
+      try FileManager.default.removeItem(at: newer)
+      try await Task.sleep(for: .milliseconds(10))
+      try await database.checkpoint(into: newer)
+    }
+    try await database.close()
+
+    try Store.checkpointDelta(base: base, newer: newer, into: delta)
+    try Store.reconstructCheckpoint(base: base, delta: delta, into: rebuilt)
+    #expect(try Store.damagedTables(in: rebuilt).isEmpty)
+    let copy = try Database(directory: rebuilt)
+    #expect(try await Self.value("state", in: copy) == "new")
+    #expect(try await Self.value("added", in: copy) == "after base")
+    #expect(try await Self.value("key-42", in: copy) != nil)
+    try await copy.close()
+    #expect(throws: KwiftDBError.self) {
+      try Store.reconstructCheckpoint(base: newer, delta: delta, into: root.appending(path: "wrong"))
+    }
+    let transferred = try #require(
+      try FileManager.default.contentsOfDirectory(at: delta, includingPropertiesForKeys: nil)
+        .first { $0.pathExtension == "table" })
+    try FileManager.default.removeItem(at: transferred)
+    #expect(throws: KwiftDBError.self) {
+      try Store.reconstructCheckpoint(base: base, delta: delta, into: root.appending(path: "incomplete"))
+    }
+  }
+
+  @Test("benchmark a production-size checkpoint delta",
+        .enabled(if: ProcessInfo.processInfo.environment["KWIFTDB_DELTA_BENCHMARK_BASE"] != nil))
+  func benchmarkCheckpointDelta() throws {
+    let environment = ProcessInfo.processInfo.environment
+    let base = URL(fileURLWithPath: try #require(environment["KWIFTDB_DELTA_BENCHMARK_BASE"]), isDirectory: true)
+    let newer = URL(fileURLWithPath: try #require(environment["KWIFTDB_DELTA_BENCHMARK_NEWER"]), isDirectory: true)
+    let root = FileManager.default.temporaryDirectory.appending(path: "checkpoint-delta-bench-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    let delta = root.appending(path: "delta")
+    let rebuilt = root.appending(path: "rebuilt")
+    let clock = ContinuousClock()
+    let start = clock.now
+    try Store.checkpointDelta(base: base, newer: newer, into: delta)
+    try Store.reconstructCheckpoint(base: base, delta: delta, into: rebuilt)
+    print("Production-size checkpoint delta and reconstruction took \(start.duration(to: clock.now))")
+    #expect(try Store.damagedTables(in: rebuilt).isEmpty)
+  }
+
   @Test("a checkpoint opens as the database it copied, and restoring it drops later writes")
   func checkpointAndRestore() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: "checkpoint-\(UUID().uuidString)")
@@ -34,7 +121,12 @@ struct StoreCheckpointTests {
       try await database.writeBatch(batch)
     }
     try await Self.put("state", "checkpointed", in: database)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".table") })
+    // The store's background upkeep writes the frozen memory tables out.
+    let hasTable = { try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".table") } }
+    for _ in 0..<3_000 where try !hasTable() {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(try hasTable())
     try await database.checkpoint(into: checkpoint)
     try await Self.put("state", "later", in: database)
     try await Self.put("added", "later", in: database)
