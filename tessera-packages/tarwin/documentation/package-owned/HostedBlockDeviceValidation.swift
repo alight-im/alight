@@ -41,16 +41,27 @@ enum HostedBlockDeviceValidation {
           generation-checksummed copies of every zone record, so a power loss can
           tear at most the copy being replaced and the older acknowledged state
           survives. Zone records carry the empty/open/closed/full condition and the
-          zone-relative write pointer. Writes, FUA writes, write-zeroes and atomic
-          writes are sequential within one zone, never cross a zone boundary and
-          implicitly open an empty or closed zone; finish moves the pointer to the
-          end and reset zeroes the zone for reuse. The image is synchronized before
-          a pointer advance is committed, so durable control state cannot claim
-          non-durable data. If a completion is lost after the pointer advanced, the
+          zone-relative write pointer and the durable zone model. On the default
+          host-managed model, writes, FUA writes, write-zeroes and atomic writes
+          are sequential within one zone, never cross a zone boundary and
+          implicitly open an empty or closed zone. An explicitly created host-aware
+          image accepts the same write-like operations anywhere in a zone, including
+          conventional rewrites of a full zone;
+          a write that begins at the pointer still advances it, while a conventional
+          write away from the pointer leaves the pointer unchanged and only opens
+          the zone implicitly. In both models finish moves the pointer to the end
+          and reset zeroes the zone for reuse, and no write crosses a zone boundary.
+          The image is synchronized before a pointer or condition transition is
+          committed, so durable control state cannot claim non-durable data. If a
+          host-managed completion is lost after the pointer advanced, the
           scheduler's byte-exact replay ends at the pointer; the hosted device
           compares the payload with the medium and acknowledges only identical
           bytes without moving the pointer twice, while a different rewrite is
-          still refused. Zone-management operations are idempotent when their
+          still refused. Host-aware replay is an ordinary idempotent rewrite behind
+          the advanced pointer and needs no payload comparison edge. The model is
+          written in version 2 of the sidecar header; version 1 headers predate it
+          and are reopened as host-managed rather than changing existing images.
+          Zone-management operations are idempotent when their
           result is already the zone state. Discard is not advertised on zoned
           hosted media: reset is the zone reuse operation. Zoned support is a
           hosted medium model for integration and conformance, not evidence of a
@@ -94,6 +105,28 @@ enum HostedBlockDeviceValidation {
           compositions. Its `drain` serves a caller-bounded batch per scheduling turn
           and returns the canonical ring accounting, while `pump` preserves the
           legacy single-step wake shape.
+        - `HostedBlockRingSetService`: the multi-queue production binding. It derives
+          one registration from the hosted driver's media limits and the composition's
+          queue geometry, binds exactly that shape to `BlockDriverRingSet` and serves
+          every registered lane through bounded round-robin drains. Its completion-only
+          drain retries retained replies without consuming a request or starting media
+          work, which is the recovery/backpressure path for a stopped synchronous
+          driver. Pair order, epoch equality and malformed-record containment are
+          therefore object invariants rather than wiring conventions.
+        - `HostedBlockRestartableRingSetService`: the production restart composition
+          for the same multi-queue hosted backend. It binds the media driver to
+          `BlockDriverSyncService` rather than the raw fanout, so draining is a
+          lifecycle transition: once it starts, a drain is completion-only and cannot
+          consume scheduler-owned work as new media. `drainCompletions` is also the
+          serving-time completion-consumer wake path: it publishes retained
+          exactly-once replies without consuming a request, starting media work or
+          changing lifecycle state. Exact drain evidence is followed
+          by replacement lane pairs at the next epoch under the immutable registered
+          geometry; wrong lane order, count or epoch stays on the dying instance and
+          machine reset/IOMMU revocation remain the embedding worker's proof. This is
+          the binding new hosted multi-queue compositions should use; the immutable
+          ring-set binding remains for compositions that explicitly own restart
+          themselves.
 
         `HostedLoopbackTests` wires the real pieces together the way a booted
         composition does: the in-kernel `BlockQueue` scheduler is constructed from
@@ -122,11 +155,28 @@ enum HostedBlockDeviceValidation {
         to the wrong queue's `finish` is refused with the operation kept in flight,
         and that a driver restart replays each in-flight operation on the queue its
         command names under the new epoch — never migrated across ring pairs — with
-        stale-epoch completions of either queue refused. `HostedZoneTests` exercises
+        stale-epoch completions of either queue refused. `HostedDriverFanoutTests`
+        uses the bound multi-queue service rather than manually repeated endpoint
+        wiring: distinct writes through two lanes land byte-exactly in one image,
+        round-robin service shares continuous load, and a completion-only recovery
+        drain publishes retained exactly-once evidence without consuming the next
+        request. `HostedRestartableRingSetTests` wires the production restartable
+        binding against real rings and the sparse image: valid queued work cannot
+        become new media after draining starts, retained old-epoch completions are
+        published before replacement, wrong replacement epochs and lane counts are
+        refused, a second drain/replacement cycle advances exactly once more, and the
+        kernel scheduler's byte-exact replay reaches the replacement at the next
+        epoch, writes the same byte range idempotently and retires through exactly
+        one accepted completion. `HostedZoneTests` exercises
         the zoned medium itself: durable state across close/open, sequential write
         pointer advancement, byte-exact lost-completion replay without a double
         advance, refusal of gaps, rewrites and cross-zone writes, write-zero
-        pointer accounting and finish/reset reuse. `HostedZoneRecoveryTests` proves
+        pointer accounting and finish/reset reuse. The host-aware cases prove the
+        model survives close/open into registration, conventional writes away from
+        the pointer are accepted without advancing it, sequential writes still
+        advance it, closed zones implicitly reopen and version-1 metadata remains
+        host-managed while reserved version-2 bytes fail closed.
+        `HostedZoneRecoveryTests` proves
         the sidecar's power-loss contract against the real files: a torn newest
         record copy falls back to the older acknowledged state and the control
         plane keeps accepting mutations, a torn older copy costs nothing, both

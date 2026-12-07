@@ -32,7 +32,6 @@ public struct MemoryComposition: ~Copyable {
     fileprivate var options: UInt64 = 0
     fileprivate var parentKoid: UInt64 = 0
     fileprivate var mappedBytes: UInt64 = 0
-    fileprivate var everMapped = false
     fileprivate var retired = false
     /// Intrusive free-list membership while unpublished. Reservation pops one
     /// known-free binding rather than scanning bindings that belong to live
@@ -516,24 +515,9 @@ public struct MemoryComposition: ~Copyable {
 
   public mutating func noteMapped(_ koid: UInt64, bytes: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
-    bindings[slot].everMapped = true
-    objects.noteMapping(bindings[slot].object)
     bindings[slot].mappedBytes = bindings[slot].mappedBytes > UInt64.max - bytes
       ? UInt64.max : bindings[slot].mappedBytes + bytes
     updateRetiredZeroBinding(slot)
-  }
-
-  /// Record a successful private mapping without claiming the clone's bytes.
-  public func notePrivateMapping(_ koid: UInt64) {
-    guard let slot = binding(forKoid: koid) else { return }
-    bindings[slot].everMapped = true
-    objects.noteMapping(bindings[slot].object)
-  }
-
-  /// Whether a mapping of this source has ever been published.
-  public func hasEverBeenMapped(_ koid: UInt64) -> Bool {
-    guard let slot = binding(forKoid: koid) else { return false }
-    return bindings[slot].everMapped || objects.hasEverBeenMapped(bindings[slot].object)
   }
 
   public mutating func noteUnmapped(_ koid: UInt64, bytes: UInt64) {

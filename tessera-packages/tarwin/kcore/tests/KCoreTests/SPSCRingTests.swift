@@ -93,6 +93,80 @@ private func allocateSPSCControl() -> (storage: UnsafeMutableRawBufferPointer, c
   #expect(exact)
 }
 
+@Test func spscRingBatchesPublishAndConsumeExactPrefixesAcrossWrap() {
+  let capacity = 8
+  guard let allocation = allocateSPSCControl() else {
+    Issue.record("SPSC control storage was not initialized")
+    return
+  }
+  let elements = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: capacity)
+  elements.initialize(repeating: 0)
+  let input = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 10)
+  input.initialize(repeating: 0)
+  let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 10)
+  output.initialize(repeating: 0xff)
+  defer {
+    KernelSPSCRing<UInt64>.deinitializeControl(allocation.control)
+    allocation.storage.deallocate()
+    elements.deallocate()
+    input.deallocate()
+    output.deallocate()
+  }
+  guard let ring = KernelSPSCRing(storage: elements, control: allocation.control),
+    let inputBase = input.baseAddress, let outputBase = output.baseAddress
+  else {
+    Issue.record("SPSC batch fixture was not initialized")
+    return
+  }
+  func source(_ count: Int) -> UnsafeBufferPointer<UInt64> {
+    UnsafeBufferPointer(start: inputBase, count: count)
+  }
+  func destination(_ count: Int) -> UnsafeMutableBufferPointer<UInt64> {
+    UnsafeMutableBufferPointer(start: outputBase, count: count)
+  }
+  func fillInput(_ values: [UInt64]) {
+    for index in values.indices { inputBase[index] = values[index] }
+  }
+  var exact = true
+
+  fillInput([0, 1, 2, 3, 4])
+  exact = exact && ring.produceBatch(source(5)) == 5
+  fillInput([5, 6, 7, 8])
+  // Only three slots remain. The batch must publish exactly that prefix and
+  // leave the excess input unrepresented rather than dropping or reordering it.
+  exact = exact && ring.produceBatch(source(4)) == 3
+  exact = exact && ring.availableToConsume() == capacity
+  exact = exact && ring.availableToProduce() == 0
+
+  for index in 0..<10 { outputBase[index] = 0xff }
+  exact = exact && ring.consumeBatch(into: destination(6)) == 6
+  for index in 0..<6 { exact = exact && outputBase[index] == UInt64(index) }
+  exact = exact && outputBase[6] == 0xff
+  exact = exact && ring.availableToConsume() == 2
+
+  for index in 0..<10 { outputBase[index] = 0xff }
+  exact = exact && ring.consumeBatch(into: destination(8)) == 2
+  exact = exact && outputBase[0] == 6 && outputBase[1] == 7 && outputBase[2] == 0xff
+  exact = exact && ring.consumeBatch(into: destination(8)) == 0
+
+  // Wrap both monotonic positions around the slot array. One older element
+  // remains when a seven-element batch exactly fills the ring behind it.
+  fillInput([10, 11, 12])
+  exact = exact && ring.produceBatch(source(3)) == 3
+  exact = exact && ring.consume() == 10 && ring.consume() == 11
+  fillInput([20, 21, 22, 23, 24, 25, 26])
+  exact = exact && ring.produceBatch(source(7)) == 7
+  exact = exact && ring.availableToProduce() == 0
+  let expected: [UInt64] = [12, 20, 21, 22, 23, 24, 25, 26]
+  for index in 0..<10 { outputBase[index] = 0xff }
+  exact = exact && ring.consumeBatch(into: destination(8)) == 8
+  for index in expected.indices { exact = exact && outputBase[index] == expected[index] }
+  exact = exact && outputBase[8] == 0xff
+  exact = exact && ring.availableToConsume() == 0
+  exact = exact && ring.availableToProduce() == capacity
+  #expect(exact)
+}
+
 @Test func spscRingConcurrentProducerAndConsumerExchangeAnExactSequence() {
   let capacity = 64
   let total = 20_000
@@ -123,18 +197,28 @@ private func allocateSPSCControl() -> (storage: UnsafeMutableRawBufferPointer, c
       group.leave()
       return
     }
+    let batch = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 17)
+    batch.initialize(repeating: 0)
+    defer { batch.deallocate() }
+    guard let batchBase = batch.baseAddress else {
+      outcome.pointee = -1
+      group.leave()
+      return
+    }
     var value = 0
     var stalled = false
+    var spins = 0
     while value < total, !stalled {
-      var spins = 0
-      while !ring.produce(UInt64(value)) {
+      let desired = min(1 + value % 17, total - value)
+      for index in 0..<desired { batchBase[index] = UInt64(value + index) }
+      let written = ring.produceBatch(UnsafeBufferPointer(start: batchBase, count: desired))
+      if written == 0 {
         spins += 1
-        if spins > 20_000_000 {
-          stalled = true
-          break
-        }
+        stalled = spins > 20_000_000
+      } else {
+        spins = 0
+        value += written
       }
-      value += 1
     }
     outcome.pointee = stalled ? -1 : value
     group.leave()
@@ -145,16 +229,29 @@ private func allocateSPSCControl() -> (storage: UnsafeMutableRawBufferPointer, c
     group.wait()
     return
   }
+  let batch = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 19)
+  batch.initialize(repeating: 0)
+  defer { batch.deallocate() }
+  guard let batchBase = batch.baseAddress else {
+    Issue.record("consumer batch storage was not initialized")
+    group.wait()
+    return
+  }
   var expected = 0
   var exact = true
   var emptySpins = 0
   while expected < total, emptySpins <= 40_000_000 {
-    if let value = ring.consume() {
-      exact = exact && value == UInt64(expected)
-      expected += 1
-      emptySpins = 0
-    } else {
+    let room = min(19, total - expected)
+    let consumed = ring.consumeBatch(
+      into: UnsafeMutableBufferPointer(start: batchBase, count: room))
+    if consumed == 0 {
       emptySpins += 1
+    } else {
+      for index in 0..<consumed {
+        exact = exact && batchBase[index] == UInt64(expected + index)
+      }
+      expected += consumed
+      emptySpins = 0
     }
   }
   group.wait()

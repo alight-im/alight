@@ -190,20 +190,37 @@ extension KernelMemoryContext: MemoryCallContext {
     }
   }
 
-  // Invariant: As for `withCallerSpace`.
-  public func revokeWritableTranslations(
-    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  /// The object-range revocation edge used before backing copy,
+  /// cache-policy mutation and copy-on-write snapshot authority changes. CPU
+  /// table removal and shared-virtual device invalidation are one serialized
+  /// proof. False means some translation owner refused; authority already
+  /// withdrawn remains withdrawn and may be republished only by later faults.
+  ///
+  /// Invariant: As for `withCallerSpace`.
+  public func revokeTranslations(
+    _ revocation: TranslationRevocation, of object: MemoryObjectHandle,
+    offset: UInt64, length: UInt64
   ) -> Bool {
     let page = UInt64(memory.objects.pageSize)
     guard length != 0, offset <= UInt64.max - length, offset % page == 0, length % page == 0,
       (offset + length) / page <= UInt64(Int.max)
     else { return false }
     return unsafe space.pointee.revokeTranslations(
-      .write, of: object, pageRange: Int(offset / page)..<Int((offset + length) / page),
+      revocation, of: object, pageRange: Int(offset / page)..<Int((offset + length) / page),
       translations: calls.machine.translations
     ) { device, pasid, base, size in
       calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
     }
+  }
+
+  /// Revoke write authority alone through the joint CPU/device object-range
+  /// edge, as copy-on-write snapshotting requires.
+  ///
+  /// Invariant: As for `withCallerSpace`.
+  public func revokeWritableTranslations(
+    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> Bool {
+    revokeTranslations(.write, of: object, offset: offset, length: length)
   }
 
   // The pages lose their frames: no address space keeps a translation of

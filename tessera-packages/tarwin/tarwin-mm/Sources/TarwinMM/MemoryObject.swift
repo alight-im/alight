@@ -145,7 +145,6 @@ public struct MemoryObjectRecord {
   fileprivate var physicalUse: PhysicalMemoryUse?
   fileprivate var cachePolicy = MemoryCachePolicy.writeBack
   fileprivate var cachePolicyGeneration: UInt64 = 0
-  fileprivate var everMapped = false
   fileprivate var purge = PurgeState(isVolatile: false, lost: false)
   fileprivate var sealed = false
   fileprivate var fileObject: UInt64 = 0
@@ -2323,7 +2322,6 @@ public struct MemoryObjectSpace: ~Copyable {
       ? UInt64(contiguousFirstPage) * UInt64(pageSize) : physicalBase ?? 0
     objects[slot].physicalUse = physicalUse
     objects[slot].cachePolicy = kind == .physical && physicalUse == .mmioRange ? .device : .writeBack
-    objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
     objects[slot].fileObject = kind == .file ? fileObject : 0
@@ -2631,7 +2629,6 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].fileAccessStride = 0
     objects[slot].fileAccessPattern = .random
     objects[slot].cachePolicy = objects[source].cachePolicy
-    objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
@@ -2767,7 +2764,6 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].physicalBase = physicalBase
     objects[slot].physicalUse = nil
     objects[slot].cachePolicy = objects[source].cachePolicy
-    objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
     objects[slot].fileObject = 0
@@ -5488,22 +5484,34 @@ public struct MemoryObjectSpace: ~Copyable {
     return objects[owner].kind == .physical && objects[owner].physicalUse == .mmioRange
   }
 
-  /// Record the first mapping of an object or any shared view of its backing.
-  public borrowing func noteMapping(_ handle: MemoryObjectHandle) {
-    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object) else { return }
-    objects[owner].everMapped = true
+  /// The exact backing object and page extent whose cache-policy domain a
+  /// mutation of `handle` changes. For an owner this is the object itself;
+  /// for a shared window it is the whole backing object, never merely the
+  /// window, because every frame in the domain must carry one caching
+  /// attribute. nil when the handle or its backing shape is invalid.
+  public borrowing func cachePolicyDomain(
+    _ handle: MemoryObjectHandle
+  ) -> (object: MemoryObjectHandle, pages: Int)? {
+    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object) else { return nil }
+    return (
+      MemoryObjectHandle(slot: owner, generation: objects[owner].generation),
+      objects[owner].pages)
   }
 
-  /// Shared views have the same first-mapping gate as their backing object.
-  public borrowing func hasEverBeenMapped(_ handle: MemoryObjectHandle) -> Bool {
-    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object) else { return true }
-    return objects[owner].everMapped
-  }
-
-  // Invariant: each buffer is the caller's, valid for its count for the
-  // duration of the call, or this structure's own storage, fixed for its
-  // life. Every position and byte count used comes from those counts or from
-  // the structure's page geometry, so no access leaves them.
+  /// Change the caching attribute of the exact backing domain named by
+  /// `handle`. A shared window changes the whole backing object and every
+  /// live shared view with it. Copy-on-write frames are privately separated
+  /// before the attribute changes so two independent objects never carry
+  /// different attributes for one frame. The caller must already have revoked
+  /// every processor and device consumer of the domain; this serialized
+  /// object operation owns backing metadata, not translation shootdown.
+  /// False refuses sealed, file-backed, pinned, generation-exhausted,
+  /// misplaced or otherwise inseparable backing without changing policy.
+  ///
+  /// Invariant: each buffer is the caller's, valid for its count for the
+  /// duration of the call, or this structure's own storage, fixed for its
+  /// life. Every position and byte count used comes from those counts or from
+  /// the structure's page geometry, so no access leaves them.
   public borrowing func setCachePolicy(
     _ handle: MemoryObjectHandle, policy: MemoryCachePolicy
   ) -> Bool {
@@ -5539,7 +5547,8 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.lastCachePolicyObjectVisits = domainVisits
     if objects[owner].cachePolicy != policy {
       // Independent COW snapshots must not map one frame with different
-      // attributes. The caller excludes published mappings of this domain.
+      // attributes. The caller has already revoked every published processor
+      // and device consumer of this domain before invoking the mutation.
       guard !fileBacked(owner) else { return false }
       var copies = 0
       for page in 0..<objects[owner].pages {
@@ -5582,9 +5591,13 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
-  /// Monotonic change evidence for the architecture layer: any successful
-  /// policy mutation increments the generation, so already-published
-  /// translations carrying an older attribute can be invalidated exactly once.
+  /// Monotonic change evidence for diagnostics and architecture integration:
+  /// every successful policy mutation increments the generation. Production
+  /// memory ownership does not rely on lazy architecture invalidation for
+  /// safety; it revokes all CPU and device consumers before invoking the
+  /// mutation. The generation remains exact evidence when an architecture or
+  /// test needs to prove that two publications came from different policy
+  /// epochs.
   public borrowing func cachePolicyGeneration(_ handle: MemoryObjectHandle) -> UInt64? {
     guard let object = objectIndex(handle) else { return nil }
     return objects[object].cachePolicyGeneration

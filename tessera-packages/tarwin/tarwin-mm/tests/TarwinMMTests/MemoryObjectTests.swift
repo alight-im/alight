@@ -1035,6 +1035,9 @@ private func withMemorySpace(
           views.append(view)
         }
 
+        let domain = space.cachePolicyDomain(views[2])
+        #expect(domain?.object == parent)
+        #expect(domain?.pages == 1)
         let combiningChanged = space.setCachePolicy(views[2], policy: .writeCombining)
         #expect(combiningChanged)
         #expect(memoryIndex.lastCachePolicyObjectVisits == 6)

@@ -89,6 +89,7 @@ let package = Package(
       dependencies: [
         "LibTesseraNative",
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCServices", package: "TarwinIPCServices"),
       ]),
     .executableTarget(

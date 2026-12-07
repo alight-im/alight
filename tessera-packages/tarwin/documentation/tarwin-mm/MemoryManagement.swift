@@ -40,6 +40,10 @@ enum TarwinMemoryManagementGuide {
         Reclamation and backing mutation are bounded revocation protocols. The director enumerates only the consumers in the required scope, invalidates a bounded batch, removes each relation and unpublished consumer count in one serialized completion, and permits mutation only when the exact count reaches zero. Read-only consumers do not block a write-authority revocation they do not hold; all consumers block storage reuse. Refusal rewinds the retry cursor to the refused relation rather than silently dropping it.
         """#)
 
+        DocText(#"""
+        Cache-policy mutation is an object operation rather than a first-mapping permission gate. Mapping history cannot make caching attributes safe, because the hazard is mixed attributes of one physical frame. `Memory.setCachePolicy` therefore validates the object domain, treats a shared window as a name for its whole backing object rather than merely the window's pages, revokes every processor translation and shared-virtual device translation of every backing page in the same revocation class as backing migration, and only then changes the object or separates copy-on-write frames. A refused shootdown leaves policy unchanged; translations already withdrawn simply fault again. Fault publication does not trust the policy captured when backing work began: the generation-qualified publication bridge re-reads the serialized object's live cache policy immediately before writing the processor table entry or answering PRI/ATS. That ordering lets a mapping remain semantically valid across the operation while guaranteeing that no consumer retains or republishes the old attribute.
+        """#)
+
         DocText("Memory-health evacuation").docHeading(1).tocID("memory-health")
 
         DocText(#"""

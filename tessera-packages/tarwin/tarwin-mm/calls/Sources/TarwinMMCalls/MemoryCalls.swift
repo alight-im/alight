@@ -95,15 +95,26 @@ public protocol MemoryCallContext {
   func revokeCallerTranslations(
     base: UInt64, size: UInt64, revocation: TranslationRevocation
   ) -> Bool
-  /// Take the write permission off every published translation of the
+  /// Take the stated authority off every published translation of the
   /// frames behind this page-aligned object range, in every address space
   /// and through every object that shares those frames (the object and its
-  /// shared slices), and complete the TLB shootdown before returning. It runs
-  /// before a copy-on-write snapshot of the range is taken: the snapshot
-  /// shares the frames, so a translation that stayed writable would let its
-  /// owner change the snapshot without the write fault that copies. False
-  /// leaves every translation as it was. The default below is correct only
-  /// where no translations are published, as for `revokeCallerTranslations`.
+  /// shared slices), and complete the TLB shootdown before returning. The
+  /// all-access form is the cache-policy mutation edge: caching attributes
+  /// of one physical frame may never be mixed, so even a read-only consumer
+  /// of the old attribute is withdrawn before the object's policy changes.
+  /// False leaves backing ownership unchanged; translations already revoked
+  /// stay revoked and may be restored only by later faults. The default
+  /// below is correct only where no translations are published, as for
+  /// `revokeCallerTranslations`.
+  func revokeTranslations(
+    _ revocation: TranslationRevocation, of object: MemoryObjectHandle,
+    offset: UInt64, length: UInt64
+  ) -> Bool
+  /// Take the write permission off every published translation of the
+  /// frames behind this page-aligned object range. It runs before a
+  /// copy-on-write snapshot of the range is taken: the snapshot shares the
+  /// frames, so a translation that stayed writable would let its owner
+  /// change the snapshot without the write fault that copies.
   func revokeWritableTranslations(
     of object: MemoryObjectHandle, offset: UInt64, length: UInt64
   ) -> Bool
@@ -136,12 +147,19 @@ extension MemoryCallContext {
   public func mappingAdded(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) -> Bool { true }
   public func mappingRemoved(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) {}
 
-  public func revokeWritableTranslations(
-    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  public func revokeTranslations(
+    _ revocation: TranslationRevocation, of object: MemoryObjectHandle,
+    offset: UInt64, length: UInt64
   ) -> Bool {
     validExtent(offset, length: length)
       && alignedTo(offset, alignment: UInt64(memory.objects.pageSize))
       && alignedTo(length, alignment: UInt64(memory.objects.pageSize))
+  }
+
+  public func revokeWritableTranslations(
+    of object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> Bool {
+    revokeTranslations(.write, of: object, offset: offset, length: length)
   }
 
   public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
@@ -258,7 +276,9 @@ public func memoryCallArgumentCount(_ number: UInt64) -> UInt32? {
 ///   lock:          memory                             first = survived
 ///   unlock:        memory
 ///   setCachePolicy: memory, policy (0 write-back, 1 write-combining,
-///                                  2 uncached, 3 device)
+///                                  2 uncached, 3 device); mapped objects are
+///                                  mutated only after exact all-consumer CPU
+///                                  and device translation revocation
 /// Subsystem 1 (Kernel) in every error status.
 public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   public var context: C
@@ -781,14 +801,12 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           of: object, offset: 0, length: UInt64(pages) * UInt64(context.memory.objects.pageSize)),
         let clone = context.cloneMemoryObject(object)
       else { return memoryCallError(30) }
-      let result = mapInternalObject(
+      return mapInternalObject(
         clone, backing: nil, queryKoid: koid, objectOffset: offset, length: length,
         protection: protection, readRight: readRight, writeRight: writeRight,
         executeRight: executeRight, fixed: fixed, dynamicBase: dynamicBase,
         guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options),
         noCommit: context.memory.noCommit(koid))
-      if result.status == 0 { context.memory.notePrivateMapping(koid) }
-      return result
     }, fileBody: { fileKoid, backing, rights in
       let readRight = rights & TarwinRights.read != 0
       let writeRight = isPrivate || rights & TarwinRights.write != 0
@@ -1142,10 +1160,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     let policy = words[1]
     guard policy <= 3 else { return memoryCallError(1) }
     if context.callerEntitlements() & TarwinEntitlement.driver == 0 { return memoryCallError(5) }
-    return withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
-      // Unmapping does not undo the first publication of the object.
-      guard !self.context.memory.hasEverBeenMapped(koid) else { return memoryCallError(22) }
-      guard policy < 2 || self.context.memory.objects.isDeviceMemory(object)
+    return withMemory(words[0], need: TarwinRights.manage) { _, object, _ in
+      guard policy < 2 || self.context.memory.objects.isDeviceMemory(object),
+        let domain = self.context.memory.objects.cachePolicyDomain(object)
       else { return memoryCallError(23) }
       let cachePolicy: MemoryCachePolicy
       switch policy {
@@ -1154,6 +1171,19 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       case 2: cachePolicy = .uncached
       default: cachePolicy = .device
       }
+      // A successful map is not a permanent semantic boundary: the object
+      // operation itself owns cache policy. What is forbidden is mixed
+      // caching attributes of one frame. Withdraw every CPU and device
+      // consumer of the whole backing domain through the same frame-sharing
+      // revocation edge as backing migration before mutating policy or
+      // separating copy-on-write frames; publication then runs only after
+      // this serialized change and carries the object's live policy. A shared
+      // window names its backing object here, not merely the window's pages.
+      let pageSize = UInt64(self.context.memory.objects.pageSize)
+      let length = UInt64(domain.pages) * pageSize
+      guard length == 0
+        || self.context.revokeTranslations(.all, of: domain.object, offset: 0, length: length)
+      else { return memoryCallError(30) }
       return self.context.memory.objects.setCachePolicy(object, policy: cachePolicy)
         ? CallResult(status: 0) : memoryCallError(23)
     }

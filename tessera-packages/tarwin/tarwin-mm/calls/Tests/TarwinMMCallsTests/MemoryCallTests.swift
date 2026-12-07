@@ -45,7 +45,10 @@ final class MockMemoryContext: MemoryCallContext {
   var revokedTranslationScopes: [(base: UInt64, size: UInt64, revocation: TranslationRevocation)] = []
   var translationRevocationSucceeds = true
   var revokedWritableRanges: [(object: MemoryObjectHandle, offset: UInt64, length: UInt64)] = []
+  var revokedObjectRanges:
+    [(object: MemoryObjectHandle, offset: UInt64, length: UInt64, revocation: TranslationRevocation)] = []
   var writableRevocationSucceeds = true
+  var objectRevocationSucceeds = true
   var translationRevocationAction: ((UInt64, UInt64) -> Bool)?
 
   func setup() {
@@ -197,6 +200,14 @@ final class MockMemoryContext: MemoryCallContext {
 
   func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
     spacePtr!.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+  }
+
+  func revokeTranslations(
+    _ revocation: TranslationRevocation, of object: MemoryObjectHandle,
+    offset: UInt64, length: UInt64
+  ) -> Bool {
+    revokedObjectRanges.append((object, offset, length, revocation))
+    return objectRevocationSucceeds
   }
 
   func revokeWritableTranslations(
@@ -1666,25 +1677,28 @@ final class MemoryCallTests: XCTestCase {
       syscallStatus(23, 1))
     let policy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
     XCTAssertEqual(policy.status, 0)
-    // After mapping the second page, cache-policy change is Busy because any
-    // mapping exists. Resize itself is range-exact: growth and removal of an
+    // After mapping the second page, cache-policy change is not a permanent
+    // Busy edge: all consumers are revoked first, then the object attribute
+    // changes. Resize itself is range-exact: growth and removal of an
     // unmapped tail remain valid, while removing the mapped second page is Busy.
     let floor = UInt64(1) << 43
     let mapped = invoke(&provider, TarwinCall.memoryMap, [handle, 4096, 4096, 3, 0, floor])
     XCTAssertEqual(mapped.status, 0)
-    let busyPolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
-    XCTAssertEqual(busyPolicy.status, syscallStatus(22, 1))
+    let mappedPolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
+    XCTAssertEqual(mappedPolicy.status, 0)
     let growWhileMapped = invoke(&provider, TarwinCall.memoryResize, [handle, 3 * 4096])
     XCTAssertEqual(growWhileMapped.status, 0)
     let shrinkUnmappedTail = invoke(&provider, TarwinCall.memoryResize, [handle, 2 * 4096])
     XCTAssertEqual(shrinkUnmappedTail.status, 0)
     let busyResize = invoke(&provider, TarwinCall.memoryResize, [handle, 4096])
     XCTAssertEqual(busyResize.status, syscallStatus(22, 1))
-    // A successful mapping permanently closes the cache-policy gate.
+    // Unmapping is irrelevant to the object operation: every later change
+    // performs the same consumer revocation rather than consulting mapping
+    // history.
     let unmapped = invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096])
     XCTAssertEqual(unmapped.status, 0)
     let freePolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
-    XCTAssertEqual(freePolicy.status, syscallStatus(22, 1))
+    XCTAssertEqual(freePolicy.status, 0)
     // Shared-window slices use write-through aliasing; CopyOnWrite remains a snapshot.
     let shared = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
     XCTAssertEqual(shared.status, 0)
@@ -1739,7 +1753,7 @@ final class MemoryCallTests: XCTestCase {
     }
     var provider = MemorySyncCalls(context)
     let page: UInt64 = 4096
-    let source = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    let source = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 0])
     context.flatMemoryBox.bytes[0x100] = 0x5a
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [source.first, 0, 0x100, 1]).status, 0)
     guard let sourceKoid = context.koidByHandle[source.first],
@@ -1764,7 +1778,13 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.memory.objects.pageDebugState(sourceObject, page: 0)?.shared, true)
     let copyMap = invoke(&provider, TarwinCall.memoryMap, [copy.first, 0, page, 1, 0, (UInt64(1) << 43) + 8 * page])
     XCTAssertEqual(copyMap.status, 0)
+    context.revokedObjectRanges.removeAll()
     XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [shared.first, 1]).status, 0)
+    XCTAssertEqual(context.revokedObjectRanges.count, 1)
+    XCTAssertEqual(context.revokedObjectRanges.first?.object, sourceObject)
+    XCTAssertEqual(context.revokedObjectRanges.first?.offset, 0)
+    XCTAssertEqual(context.revokedObjectRanges.first?.length, 2 * page)
+    XCTAssertEqual(context.revokedObjectRanges.first?.revocation, .all)
     XCTAssertEqual(context.memory.objects.info(sourceObject)?.cachePolicy, .writeCombining)
     XCTAssertEqual(context.memory.objects.info(sharedObject)?.cachePolicy, .writeCombining)
     XCTAssertEqual(context.memory.objects.info(copyObject)?.cachePolicy, .writeBack)
@@ -1776,17 +1796,13 @@ final class MemoryCallTests: XCTestCase {
     let mapped = invoke(&provider, TarwinCall.memoryMap, [shared.first, 0, page, 1, 0, UInt64(1) << 43])
     XCTAssertEqual(mapped.status, 0)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [mapped.first, page]).status, 0)
-    XCTAssertEqual(
-      invoke(&provider, TarwinCall.memorySetCachePolicy, [source.first, 0]).status,
-      syscallStatus(22, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [source.first, 0]).status, 0)
     let later = invoke(&provider, TarwinCall.memorySlice, [source.first, 0, page, 0])
     XCTAssertEqual(later.status, 0)
-    XCTAssertEqual(
-      invoke(&provider, TarwinCall.memorySetCachePolicy, [later.first, 0]).status,
-      syscallStatus(22, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [later.first, 0]).status, 0)
   }
 
-  func testPrivateMappingPermanentlyClosesCachePolicyGate() {
+  func testPrivateMappingCachePolicyChangeRevokesEveryConsumer() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
       XCTFail("context")
@@ -1803,10 +1819,45 @@ final class MemoryCallTests: XCTestCase {
     let mapped = invoke(
       &provider, TarwinCall.memoryMap, [memory.first, 0, 4096, 3, 2, floor])
     XCTAssertEqual(mapped.status, 0)
-    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [mapped.first, 4096]).status, 0)
+    context.revokedObjectRanges.removeAll()
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [memory.first, 0]).status, 0)
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    XCTAssertEqual(context.revokedObjectRanges.count, 1)
+    XCTAssertEqual(context.revokedObjectRanges.first?.object, object)
+    XCTAssertEqual(context.revokedObjectRanges.first?.offset, 0)
+    XCTAssertEqual(context.revokedObjectRanges.first?.length, 4096)
+    XCTAssertEqual(context.revokedObjectRanges.first?.revocation, .all)
+    XCTAssertEqual(context.memory.objects.info(object)?.cachePolicy, .writeBack)
+  }
+
+  func testCachePolicyRevocationRefusalLeavesPolicyUnchanged() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(memory.status, 0)
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, 4096, 3, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.status, 0)
+    context.objectRevocationSucceeds = false
     XCTAssertEqual(
-      invoke(&provider, TarwinCall.memorySetCachePolicy, [memory.first, 0]).status,
-      syscallStatus(22, 1))
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [memory.first, 1]).status,
+      syscallStatus(30, 1))
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    XCTAssertEqual(context.memory.objects.info(object)?.cachePolicy, .writeBack)
   }
 
   func testResizeReportsBusyForSharedSliceInRemovedRange() {

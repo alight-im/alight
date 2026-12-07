@@ -156,6 +156,50 @@ public struct KernelSPSCRing<Element: BitwiseCopyable>: ~Copyable, @unchecked Se
     return true
   }
 
+  /// Append as much of `elements` as currently fits, returning the prefix
+  /// length published. Only the one producer may call this operation for a
+  /// ring. A short result is exact backpressure, never a partially ordered
+  /// publication: no element of the batch is visible to the consumer until
+  /// every copied element of the prefix is covered by one release store of
+  /// the advanced producer cursor. Batch publication therefore costs one
+  /// cursor publication for the whole prefix rather than one per element.
+  ///
+  /// The input is read only during this call. It must not overlap the ring's
+  /// element storage; overlapping input would make the copy order part of the
+  /// caller's memory-layout proof rather than a FIFO transport operation.
+  // Invariant: Every slot index is reduced modulo capacity. The consumer
+  // cannot observe unwritten slots because the producer cursor remains at its
+  // old value until after all prefix copies complete; input indices below the
+  // returned count are inside the input buffer, whose count bounded `count`.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func produceBatch(_ elements: UnsafeBufferPointer<Element>) -> Int {
+    let producer = unsafe control.producer.pointee.loadRelaxed()
+    let consumer = unsafe control.consumer.pointee.loadAcquire()
+    let room = capacity - Int(producer &- consumer)
+    let count = Swift.min(room, elements.count)
+    if count != 0 {
+      // At most one wrap: the copied prefix is bounded by both capacity and
+      // currently free slots. Splitting it avoids a modulo division for every
+      // element on device-ring sized transfers.
+      let firstSlot = slotIndex(producer)
+      let firstCount = Swift.min(count, capacity - firstSlot)
+      var offset = 0
+      while offset < firstCount {
+        unsafe storage[firstSlot + offset] = elements[offset]
+        offset += 1
+      }
+      let wrappedCount = count - firstCount
+      offset = 0
+      while offset < wrappedCount {
+        unsafe storage[offset] = elements[firstCount + offset]
+        offset += 1
+      }
+      unsafe control.producer.pointee.storeRelease(producer &+ UInt64(count))
+    }
+    return count
+  }
+
   /// Remove the oldest published element, or nil when the ring is empty at
   /// the observed producer cursor. Only the one consumer may call this
   /// operation for a ring. The slot's bit pattern is copied out before the
@@ -171,5 +215,48 @@ public struct KernelSPSCRing<Element: BitwiseCopyable>: ~Copyable, @unchecked Se
     let value = unsafe storage[slotIndex(consumer)]
     unsafe control.consumer.pointee.storeRelease(consumer &+ 1)
     return value
+  }
+
+  /// Copy the oldest published elements into as much of `output` as they fill,
+  /// returning the prefix length consumed. Only the one consumer may call this
+  /// operation for a ring. Consumption is FIFO and exact even when the answer
+  /// is short: every copied slot is read before one release store advances the
+  /// consumer cursor, so no slot is offered for reuse before its value has
+  /// left ring storage. Batch consumption costs one cursor release for the
+  /// whole prefix rather than one per element.
+  ///
+  /// Bytes beyond the returned prefix are not written. The output is written
+  /// only during this call and must be initialized storage disjoint from the
+  /// ring's slots.
+  // Invariant: Acquire of the producer cursor proves every slot below the
+  // copied prefix was published. Output indices below the returned count are
+  // inside the output buffer, whose count bounded `count`; all slot reads
+  // finish before the atomic release that permits reuse.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func consumeBatch(into output: UnsafeMutableBufferPointer<Element>) -> Int {
+    let consumer = unsafe control.consumer.pointee.loadRelaxed()
+    let producer = unsafe control.producer.pointee.loadAcquire()
+    let available = Int(producer &- consumer)
+    let count = Swift.min(available, output.count)
+    if count != 0 {
+      // The consumed prefix is bounded by the published population and is
+      // therefore contiguous except for at most one wrap of the slot array.
+      let firstSlot = slotIndex(consumer)
+      let firstCount = Swift.min(count, capacity - firstSlot)
+      var offset = 0
+      while offset < firstCount {
+        unsafe output[offset] = storage[firstSlot + offset]
+        offset += 1
+      }
+      let wrappedCount = count - firstCount
+      offset = 0
+      while offset < wrappedCount {
+        unsafe output[firstCount + offset] = storage[offset]
+        offset += 1
+      }
+      unsafe control.consumer.pointee.storeRelease(consumer &+ UInt64(count))
+    }
+    return count
   }
 }

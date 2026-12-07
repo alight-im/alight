@@ -81,7 +81,12 @@ public func firmwarePowerLinkProfile(
   _ basicClockRates: UnsafeMutablePointer<DeviceTreeBasicClockRateResolution>,
   _ basicClockOrder: UnsafeMutablePointer<Int>,
   _ basicClockChain: UnsafeMutablePointer<Int>,
-  _ basicClockState: UnsafeMutablePointer<UInt8>
+  _ basicClockState: UnsafeMutablePointer<UInt8>,
+  _ gpioClockRows: UnsafeMutablePointer<DeviceTreeGPIOControlledClock>,
+  _ gpioClockCount: Int,
+  _ gpioControllerProviders: UnsafeMutablePointer<DeviceTreeFirmwareProvider>,
+  _ gpioProviderCount: Int,
+  _ gpioClockScratch: UnsafeMutablePointer<DeviceTreeGPIOControlledClockScanFrame>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
@@ -131,6 +136,17 @@ public func firmwarePowerLinkProfile(
         {
           total += resolved
         }
+      }
+      if clocks,
+        case .success(let gpioClocks) = deviceTreeGPIOControlledClocks(
+        tree,
+        clockProviders: UnsafeBufferPointer(start: providers, count: tables.providerCount),
+        into: UnsafeMutableBufferPointer(start: gpioClockRows, count: gpioClockCount),
+        gpioProviders: UnsafeMutableBufferPointer(
+          start: gpioControllerProviders, count: gpioProviderCount),
+        scratchNodes: UnsafeMutableBufferPointer(start: gpioClockScratch, count: depthCount))
+      {
+        total += gpioClocks.clockCount + gpioClocks.gpioProviderCount
       }
     }
   }

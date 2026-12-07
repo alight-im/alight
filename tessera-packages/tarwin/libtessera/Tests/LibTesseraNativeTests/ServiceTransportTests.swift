@@ -215,6 +215,123 @@ private struct TransportEchoHandler: ServiceLoopHandler {
     }
   }
 
+  private struct TransportEventDispatcher: ServiceEventDispatcher {
+    var ordinal: UInt64?
+    var version: UInt32?
+    var body: [UInt8]?
+    var handles: [UInt64]?
+    var accepts = true
+
+    mutating func dispatchEvent(
+      _ event: ServiceEventMessage,
+      handles eventHandles: UnsafeBufferPointer<UInt64>
+    ) -> Bool {
+      guard accepts else { return false }
+      ordinal = event.ordinal
+      version = event.version
+      body = Array(event.body)
+      handles = Array(eventHandles)
+      return true
+    }
+  }
+
+  private struct TransportClientEncoder: ServiceClientRequestEncoder {
+    var payload: [UInt8]
+    var handle: UInt64?
+
+    mutating func encodeRequestBody(
+      into body: UnsafeMutableRawBufferPointer,
+      handles: UnsafeMutableBufferPointer<UInt64>
+    ) -> (bytes: Int, handles: Int)? {
+      guard payload.count <= body.count else { return nil }
+      for index in payload.indices { body[index] = payload[index] }
+      guard let handle else { return (payload.count, 0) }
+      guard !handles.isEmpty else { return nil }
+      handles[0] = handle
+      return (payload.count, 1)
+    }
+  }
+
+  /// The production fixed-storage client runtime over LibTessera's blocking
+  /// channel transport, including a moved handle in each direction.
+  @Test(arguments: 0..<3)
+  func serviceClientRunsOverLibTesserasBlockingTransport(index: Int) throws {
+    let isa: CallISA = [.aarch64, .x64, .rv64][index]
+    let kernel = ServiceKernel()
+    let channel = kernel.channel()
+    let gift = kernel.channel(kernel.client, kernel.client)
+    let giftKoid = try #require(kernel.koid(of: gift.b, in: kernel.client))
+
+    let serving = kernel.thread(transportServerSlot, qos: SchedClass.interactive) {
+      () -> ServiceLoopReport in
+      var transport = LibTesseraServiceChannel(
+        tessera: kernel.tessera(kernel.server, slot: transportServerSlot, isa: isa),
+        endpoint: channel.b)
+      var handler = TransportEchoHandler()
+      var message = [UInt8](repeating: 0, count: 256)
+      var handles = [UInt64](repeating: 0, count: 4)
+      return message.withUnsafeMutableBytes { message in
+        handles.withUnsafeMutableBufferPointer { handles in
+          ServiceLoop.run(
+            channel: &transport, handler: &handler,
+            message: message, handles: handles)
+        }
+      }
+    }
+
+    let calling = kernel.thread(transportClientSlot, qos: SchedClass.background) {
+      () -> (ServiceClientOutcome, [UInt8], UInt64?, Int) in
+      var transport = LibTesseraClientChannel(
+        tessera: kernel.tessera(kernel.client, slot: transportClientSlot, isa: isa),
+        endpoint: channel.a)
+      var encoder = TransportClientEncoder(payload: [11, 22, 33, 44, 55], handle: gift.b.raw)
+      var request = [UInt8](repeating: 0, count: 128)
+      var requestHandles = [UInt64](repeating: 0, count: 2)
+      var response = [UInt8](repeating: 0, count: 128)
+      var responseHandles = [UInt64](repeating: 0, count: 2)
+      return request.withUnsafeMutableBytes { request in
+        requestHandles.withUnsafeMutableBufferPointer { requestHandles in
+          response.withUnsafeMutableBytes { response in
+            responseHandles.withUnsafeMutableBufferPointer { responseHandles in
+              let outcome = ServiceClient.call(
+                channel: &transport, ordinal: 0x5E71, version: transportVersion,
+                encoder: &encoder, request: request, requestHandles: requestHandles,
+                response: response, responseHandles: responseHandles)
+              var returnedKoid: UInt64?
+              var closeErrors = 0
+              if case .reply(_, _, _, let handleCount) = outcome, handleCount == 1 {
+                let returned = Handle(raw: responseHandles[0])
+                returnedKoid = kernel.koid(of: returned, in: kernel.client)
+                do { try transport.tessera.handleClose(returned) } catch { closeErrors += 1 }
+              } else {
+                closeErrors += 1
+              }
+              do { try transport.tessera.handleClose(channel.a) } catch { closeErrors += 1 }
+              return (outcome, Array(response), returnedKoid, closeErrors)
+            }
+          }
+        }
+      }
+    }
+
+    let called = try #require(calling.result())
+    let report = try #require(serving.result())
+    #expect(report.received == 1 && report.replies == 1)
+    #expect(report.malformed == 0 && report.transportFailures == 0)
+    guard case .reply(let version, let flags, let bodyBytes, let handleCount) = called.0 else {
+      Issue.record("expected a service reply, got \(called.0)")
+      return
+    }
+    #expect(version == transportVersion && flags == 0)
+    // The five payload bytes are canonically padded to one eight-byte body
+    // block; the echo server returns that whole wire body.
+    #expect(bodyBytes == 8 && handleCount == 1)
+    #expect(Array(called.1[24..<29]) == [11, 22, 33, 44, 55])
+    #expect(called.1[29] == 0 && called.1[30] == 0 && called.1[31] == 0)
+    #expect(called.2 == giftKoid)
+    #expect(called.3 == 0)
+  }
+
   @Test(arguments: 0..<3)
   func eventWriterPublishesThroughLibTesserasChannelTransport(index: Int) throws {
     let isa: CallISA = [.aarch64, .x64, .rv64][index]
@@ -278,5 +395,150 @@ private struct TransportEchoHandler: ServiceLoopHandler {
     #expect(received.3 == 1)
     #expect(received.4 == giftKoid)
     #expect(received.5 == nil)
+  }
+
+  /// A response whose identity does not match the request still moves its
+  /// handles into the client. The production client runtime must therefore
+  /// close them through the LibTessera transport, and the transport zeroes
+  /// the consumed words after closing rather than leaving a second owner.
+  @Test(arguments: 0..<3)
+  func serviceClientClosesHandlesOfAnIdentityMismatchedResponse(index: Int) throws {
+    let isa: CallISA = [.aarch64, .x64, .rv64][index]
+    let kernel = ServiceKernel()
+    let channel = kernel.channel()
+    let gift = kernel.channel(kernel.server, kernel.server)
+
+    let serving = kernel.thread(transportServerSlot, qos: SchedClass.interactive) {
+      () -> Int in
+      var tessera = kernel.tessera(kernel.server, slot: transportServerSlot, isa: isa)
+      var request = [UInt8](repeating: 0, count: 256)
+      var requestHandles = [Handle](repeating: .invalid, count: 2)
+      var response = [UInt8](repeating: 0, count: 64)
+      var moving = [gift.b]
+      var failures = 0
+      request.withUnsafeMutableBytes { requestBytes in
+        requestHandles.withUnsafeMutableBufferPointer { handles in
+          response.withUnsafeMutableBytes { responseBytes in
+            moving.withUnsafeBufferPointer { movingHandles in
+              do {
+                let received = try tessera.serviceReceive(
+                  channel.b, request: requestBytes, handles: handles)
+                MessageHeader(
+                  transactionId: received.transaction, ordinal: 0x5E72,
+                  flags: .response, version: transportVersion
+                ).encode(into: responseBytes)
+                try tessera.serviceReply(
+                  channel.b, transaction: received.transaction,
+                  response: UnsafeRawBufferPointer(rebasing: responseBytes[..<24]),
+                  handles: movingHandles)
+              } catch {
+                failures += 1
+              }
+            }
+          }
+        }
+      }
+      return failures
+    }
+
+    let calling = kernel.thread(transportClientSlot, qos: SchedClass.background) {
+      () -> (ServiceClientOutcome, [UInt64]) in
+      var transport = LibTesseraClientChannel(
+        tessera: kernel.tessera(kernel.client, slot: transportClientSlot, isa: isa),
+        endpoint: channel.a)
+      var encoder = TransportClientEncoder(payload: [], handle: nil)
+      var request = [UInt8](repeating: 0, count: 128)
+      var requestHandles = [UInt64](repeating: 0, count: 1)
+      var response = [UInt8](repeating: 0, count: 128)
+      var responseHandles = [UInt64](repeating: 0xFFFF, count: 1)
+      return request.withUnsafeMutableBytes { request in
+        requestHandles.withUnsafeMutableBufferPointer { requestHandles in
+          response.withUnsafeMutableBytes { response in
+            responseHandles.withUnsafeMutableBufferPointer { responseHandles in
+              let outcome = ServiceClient.call(
+                channel: &transport, ordinal: 0x5E71, version: transportVersion,
+                encoder: &encoder, request: request, requestHandles: requestHandles,
+                response: response, responseHandles: responseHandles)
+              return (outcome, Array(responseHandles))
+            }
+          }
+        }
+      }
+    }
+
+    #expect(try #require(serving.result()) == 0)
+    let called = try #require(calling.result())
+    #expect(called.0 == .failed(.responseIdentityMismatch))
+    #expect(called.1 == [0])
+  }
+
+  /// The production fixed-storage event reader consumes the production event
+  /// writer's publication through the two LibTessera transport adapters.
+  @Test(arguments: 0..<3)
+  func eventReaderReceivesLibTesserasPublishedEvent(index: Int) throws {
+    let isa: CallISA = [.aarch64, .x64, .rv64][index]
+    let kernel = ServiceKernel()
+    let channel = kernel.channel()
+    let gift = kernel.channel(kernel.client, kernel.server)
+    let giftKoid = try #require(kernel.koid(of: gift.b, in: kernel.server))
+
+    let publishing = kernel.thread(transportServerSlot, qos: SchedClass.interactive) {
+      () -> ServiceEventWrite in
+      var transport = LibTesseraEventChannel(
+        tessera: kernel.tessera(kernel.server, slot: transportServerSlot, isa: isa),
+        endpoint: channel.b)
+      var encoder = TransportEventEncoder(payload: [6, 7, 8, 9, 10], handle: gift.b.raw)
+      var message = [UInt8](repeating: 0, count: 128)
+      var handles = [UInt64](repeating: 0, count: 2)
+      return message.withUnsafeMutableBytes { message in
+        handles.withUnsafeMutableBufferPointer { handles in
+          ServiceEventWriter.write(
+            channel: &transport, ordinal: 0xE0E7, version: transportVersion,
+            encoder: &encoder, message: message, handles: handles)
+        }
+      }
+    }
+    #expect(try #require(publishing.result()) == .written)
+
+    let receiving = kernel.thread(transportClientSlot, qos: SchedClass.background) {
+      () -> (ServiceEventReception, TransportEventDispatcher, UInt64?, Int) in
+      var transport = LibTesseraEventReadChannel(
+        tessera: kernel.tessera(kernel.client, slot: transportClientSlot, isa: isa),
+        endpoint: channel.a)
+      var dispatcher = TransportEventDispatcher()
+      var message = [UInt8](repeating: 0, count: 128)
+      var handles = [UInt64](repeating: 0, count: 2)
+      return message.withUnsafeMutableBytes { message in
+        handles.withUnsafeMutableBufferPointer { handles in
+          let reception = ServiceEventReader.receive(
+            channel: &transport, dispatcher: &dispatcher,
+            message: message, handles: handles)
+          var returnedKoid: UInt64?
+          var closeErrors = 0
+          if let raw = dispatcher.handles?.first {
+            let received = Handle(raw: raw)
+            returnedKoid = kernel.koid(of: received, in: kernel.client)
+            do { try transport.tessera.handleClose(received) } catch { closeErrors += 1 }
+          } else {
+            closeErrors += 1
+          }
+          return (reception, dispatcher, returnedKoid, closeErrors)
+        }
+      }
+    }
+
+    let received = try #require(receiving.result())
+    guard case .dispatched(
+      let ordinal, let version, let flags, let bodyBytes, let handleCount) = received.0
+    else {
+      Issue.record("expected the event to dispatch, got \(received.0)")
+      return
+    }
+    #expect(ordinal == 0xE0E7 && version == transportVersion && flags == 0)
+    #expect(bodyBytes == 8 && handleCount == 1)
+    #expect(Array(try #require(received.1.body).prefix(5)) == [6, 7, 8, 9, 10])
+    #expect(received.1.body?.count == 8)
+    #expect(received.2 == giftKoid)
+    #expect(received.3 == 0)
   }
 }

@@ -2,6 +2,10 @@ import Foundation
 import KCore
 import Testing
 
+private struct ScaleSinglyRecord: IntrusiveNode {
+  var listLink = IntrusiveLink()
+}
+
 private struct ScaleDoublyRecord: IntrusiveDoublyNode {
   var doublyLink = IntrusiveDoublyLink()
 }
@@ -63,6 +67,48 @@ private func scaleMixed(_ state: inout UInt64) -> UInt64 {
 
 private func nanoseconds(_ duration: ContinuousClock.Duration) -> Double {
   Double(duration.components.seconds) * 1e9 + Double(duration.components.attoseconds) / 1e9
+}
+
+/// Singly linked endpoint, anchored-neighbour and round-robin rotation
+/// operations must remain link-local: their cost cannot scan the unrelated
+/// population of the list. The large list has more cache footprint, so a
+/// bounded constant factor is allowed; a scan would grow with the 64-fold
+/// capacity ratio.
+@Test func singlyListLinkLocalOperationCostDoesNotFollowPopulation() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleSinglyRecord>.allocate(capacity: capacity)
+    defer { storage.deallocate() }
+    for index in storage.indices { storage[index] = ScaleSinglyRecord() }
+    guard var list = IntrusiveList(nodes: storage) else {
+      Issue.record("scale singly list refused")
+      return .infinity
+    }
+    for index in 1..<capacity where !list.append(index) {
+      Issue.record("scale singly append failed")
+    }
+    let anchor = capacity / 2
+    var best = Double.infinity
+    for _ in 0..<5 {
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if !list.insert(0, after: anchor) || list.removeAfter(anchor) != 0
+            || !list.prepend(0) || list.popFirst() != 0 || !list.moveFirstToBack()
+          {
+            Issue.record("scale singly list operation failed")
+            return
+          }
+        }
+      }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 5))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 64, rounds: 20_000)
+  let large = cost(capacity: 4_096, rounds: 1_000)
+  print("singly link-local operations: \(small) ns at 64 nodes, \(large) ns at 4096 nodes")
+  #expect(large < small * 12 + 150)
 }
 
 /// Positional insertion, removal and LRU movement must remain link-local:
@@ -390,4 +436,70 @@ private struct ScaleHeapRecord: IntrusiveHeapNode {
   let large = cost(capacity: 8_192, rounds: 1_000)
   print("tree insertion/removal: \(small) ns at 256 live nodes, \(large) ns at 4096 live nodes")
   #expect(large < small * 8 + 150)
+}
+
+/// A fixed-size SPSC batch copies the elements it moves and publishes one
+/// cursor per batch. Neither cursor arithmetic nor slot lookup may scan the
+/// ring backing, so the same batch size must cost essentially the same in a
+/// small ring and a ring with 64 times the slot capacity.
+@Test func spscBatchOperationCostDoesNotFollowRingCapacity() {
+  let clock = ContinuousClock()
+  let batchCount = 16
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let controlStorage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: KernelSPSCRing<UInt64>.controlBytes,
+      alignment: KernelSPSCRing<UInt64>.controlAlignment)
+    let elements = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: capacity)
+    elements.initialize(repeating: 0)
+    let input = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: batchCount)
+    input.initialize(repeating: 1)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: batchCount)
+    output.initialize(repeating: 0)
+    guard let control = KernelSPSCRing<UInt64>.initializeControl(controlStorage) else {
+      controlStorage.deallocate()
+      elements.deallocate()
+      input.deallocate()
+      output.deallocate()
+      Issue.record("scale SPSC control refused")
+      return .infinity
+    }
+    defer {
+      KernelSPSCRing<UInt64>.deinitializeControl(control)
+      controlStorage.deallocate()
+      elements.deallocate()
+      input.deallocate()
+      output.deallocate()
+    }
+    guard let ring = KernelSPSCRing(storage: elements, control: control),
+      let inputBase = input.baseAddress, let outputBase = output.baseAddress
+    else {
+      Issue.record("scale SPSC ring refused")
+      return .infinity
+    }
+    let source = UnsafeBufferPointer(start: inputBase, count: batchCount)
+    let destination = UnsafeMutableBufferPointer(start: outputBase, count: batchCount)
+    var best = Double.infinity
+    for _ in 0..<5 {
+      var sink: UInt64 = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if ring.produceBatch(source) != batchCount
+            || ring.consumeBatch(into: destination) != batchCount
+          {
+            Issue.record("scale SPSC batch operation failed")
+            return
+          }
+          sink ^= outputBase[0]
+        }
+      }
+      if sink == UInt64.max { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * batchCount * 2))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 64, rounds: 10_000)
+  let large = cost(capacity: 4_096, rounds: 1_000)
+  print("SPSC batch operations: \(small) ns/element at 64 slots, \(large) ns/element at 4096 slots")
+  #expect(large < small * 12 + 100)
 }

@@ -5,7 +5,7 @@ import DocKit
 enum LibTesseraServiceTransportsGuide {
     static let content: [DocNode] = DocContentBuilder.build {
         DocText(#"""
-        A synchronous service on Tarwin is built from two separable pieces. The service implementation owns ordinals, schemas and the objects behind them; the transport owns the exact channel operations that move a request, its reply and any handles. `LibTesseraServiceTransport` is the user-space transport half. It adapts LibTessera's typed channel calls to the production `ServiceLoop` and `ServiceEventWriter` implementations rather than defining a second service protocol.
+        A synchronous service on Tarwin is built from two separable pieces. The service implementation owns ordinals, schemas and the objects behind them; the transport owns the exact channel operations that move a request, its reply and any handles. `LibTesseraServiceTransport` is the user-space transport half. It adapts LibTessera's typed channel calls to the production `ServiceLoop`, `ServiceClient`, `ServiceEventWriter` and `ServiceEventReader` implementations rather than defining a second service protocol.
         """#)
 
         DocText("Why the adapters are separate").docHeading(1).tocID("separate-adapters")
@@ -15,7 +15,7 @@ enum LibTesseraServiceTransportsGuide {
         """#)
 
         DocText(#"""
-        The dependency direction matters. LibTessera does not implement a parallel loop, duplicate header validation or invent a user-space event shape. `TarwinIPCServices` owns those wire invariants once, for kernel boot services and user services alike. The adapter supplies only the operations that are necessarily transport-specific: receive, the fused reply-and-receive, closing capabilities of an undispatched malformed message, and a one-way channel write.
+        The dependency direction matters. LibTessera does not implement a parallel loop, duplicate header validation or invent a user-space client or event shape. `TarwinIPCServices` owns those wire invariants once, for kernel boot services and user services alike. The adapters supply only the operations that are necessarily transport-specific: server receive, the fused reply-and-receive, the client's blocking `Channel.call`, closing capabilities of undispatched malformed input, and the one-way event write and dedicated-event-channel read.
         """#)
 
         DocText("The fused service loop").docHeading(1).tocID("fused-loop")
@@ -26,6 +26,16 @@ enum LibTesseraServiceTransportsGuide {
 
         DocText(#"""
         The adapter preserves the three edges exactly. A fused next request is returned with the transport's transaction and byte and handle counts. A reply accepted without a next request is only `.replied`; the loop then performs its ordinary fallback receive. Failure before the reply is accepted is `.failed`, because repeating the reply would violate exactly-once service behavior. Once the kernel has accepted a reply, an error of the following wait never means the reply failed.
+        """#)
+
+        DocText("The blocking client").docHeading(1).tocID("blocking-client")
+
+        DocText(#"""
+        `LibTesseraClientChannel` implements `ServiceClientChannel` with the blocking form of `Channel.call`. The transaction is deliberately minted inside LibTessera immediately before the kernel entry: the generic client runtime writes zero as scratch, never a second transaction source. Its ordinal, version, protocol flags, canonical final padding and reply-identity validation remain in `ServiceClient`, while the adapter reports only transport evidence: response byte and handle counts, or the structured failure of a call that produced no response.
+        """#)
+
+        DocText(#"""
+        A service error is not hidden as a transport failure. When the channel returns a well-formed error reply as response bytes, the production client runtime decodes the exact error body and exposes it as service evidence. Handles attached to malformed or identity-mismatched replies still belong to the receiving process, so the runtime calls `closeUndispatchedResponseHandles`; dropping them silently would leak capabilities just as surely as dispatching them would corrupt ownership.
         """#)
 
         DocText("Fixed handle conversion").docHeading(1).tocID("fixed-handle-conversion")
@@ -48,6 +58,10 @@ enum LibTesseraServiceTransportsGuide {
         Events are one-way messages, not replies with a missing waiter. Their transaction is zero and the EVENT flag is set. Services must therefore publish them through the event writer rather than reusing a response encoder with the transaction cleared. Keeping this distinction in one production writer prevents a service bug from becoming a second wire dialect.
         """#)
 
+        DocText(#"""
+        `LibTesseraEventReadChannel` is the matching receiver for a dedicated one-way event endpoint. A nonblocking `Channel.read` that finds no message is `.empty`; a message is passed to `ServiceEventReader` as untrusted transport evidence, and the reader proves transaction zero, the EVENT shape, block alignment and dispatch ownership before generated decoding may consume it. Handles of malformed, unknown or rejected events are closed rather than becoming accidental client state. If a process multiplexes events with replies or ordinary input on one channel, a channel pump that owns that routing must implement the reading protocol instead; the direct LibTessera adapter deliberately does not pretend dedicated input is a demultiplexer.
+        """#)
+
         DocText("Buffers and lifetimes").docHeading(1).tocID("buffers-and-lifetimes")
 
         DocText(#"""
@@ -61,7 +75,7 @@ enum LibTesseraServiceTransportsGuide {
         DocText("Evidence").docHeading(1).tocID("evidence")
 
         DocText(#"""
-        `ServiceTransportTests` runs the adapters through the kernel's real channel pool, service call context and scheduler-backed direct-switch machine on all three system-call argument conventions. The loop test carries a capability in both directions across two requests and distinguishes the fused receive edge from the final fallback receive after peer close. The event test reads the published message through the kernel channel and validates it with the production event parser. The benchmark measures empty and maximum 64-handle conversion shapes with an immediate gate, so the numbers isolate adapter cost rather than scheduler or wire latency.
+        `ServiceTransportTests` runs the adapters through the kernel's real channel pool, service call context and scheduler-backed direct-switch machine on all three system-call argument conventions. The loop test carries a capability in both directions across two requests and distinguishes the fused receive edge from the final fallback receive after peer close. The client test runs `ServiceClient` against that production loop with a capability moving in each direction and exact canonical body padding. One event test reads a publication through the kernel channel and validates it with the production event parser; the other composes the production writer and reader through both LibTessera adapters and closes the delivered capability exactly once. The benchmark measures empty and maximum 64-handle conversion shapes with an immediate gate, so the numbers isolate adapter cost rather than scheduler or wire latency.
         """#)
     }
 }

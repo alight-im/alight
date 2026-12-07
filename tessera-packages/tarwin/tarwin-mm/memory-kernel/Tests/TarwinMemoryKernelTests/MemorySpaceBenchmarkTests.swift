@@ -371,6 +371,62 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
     XCTAssertLessThan(many, few * 4 + 2000)
   }
 
+  /// Nanoseconds for each consumer a cache-policy mutation has to withdraw:
+  /// one toggle of an object `sharers` address spaces map and have published.
+  /// As with backing migration the total work is necessarily linear in live
+  /// consumers; the evidence is that unrelated sharer population does not
+  /// make each consumer more expensive.
+  private func measureCachePolicyRevocation(sharers: Int) -> Double {
+    let host = Host(
+      objects: 16, pages: 32, pagesPerObject: 1, processes: sharers + 2,
+      shares: sharers * 2 + 8, mappingsPerSpace: 4, tableFrames: sharers * 4 + 64)
+    host.entitlements = TarwinEntitlement.driver
+    var owner = Client(host)
+    let shared = owner.create(pages: 1).first
+    let base: UInt64 = 0x800_0040_0000
+    var others: [Client] = []
+    for _ in 0..<sharers {
+      var other = Client(host, handles: 4)
+      let name = other.receive(shared, from: &owner)
+      guard other.map(name, pages: 1, at: base).status == 0 else {
+        XCTFail("the sharers could not be built")
+        return .infinity
+      }
+      others.append(other)
+    }
+    var best = UInt64.max
+    for round in 0..<8 {
+      for other in others {
+        guard host.fault(other.process, base, .write) == .resume else {
+          XCTFail("the fault was not resolved")
+          return .infinity
+        }
+      }
+      let start = Self.nanoseconds()
+      let changed = owner.memory.call(
+        TarwinCall.memorySetCachePolicy, [shared, UInt64(1 - round % 2)])
+      best = min(best, Self.nanoseconds() - start)
+      guard changed.status == 0,
+        others.allSatisfy({ host.translation($0.process, base) == nil })
+      else {
+        XCTFail("cache-policy mutation left a consumer of the old attribute")
+        return .infinity
+      }
+      host.tick()
+    }
+    print("sharers \(sharers): cache-policy revocation \(Double(best) / Double(sharers)) ns each")
+    return Double(best) / Double(sharers)
+  }
+
+  func testCachePolicyRevocationCostsTheConsumersOfTheBackingDomain() {
+    let few = measureCachePolicyRevocation(sharers: 64)
+    let many = measureCachePolicyRevocation(sharers: 4096)
+    // Linear in the consumers of the object being mutated: each one costs
+    // what it cost among few, and no unrelated object or address space is
+    // enumerated.
+    XCTAssertLessThan(many, few * 4 + 2000)
+  }
+
   /// Nanoseconds for one page of a process to lose its frame, get one
   /// again, and for the process's footprint to be read after each, while
   /// `resident` other pages of the same mapping hold frames and

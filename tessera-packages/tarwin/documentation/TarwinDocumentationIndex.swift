@@ -71,7 +71,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 474 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        Catalogue completeness at this ledger revision: all 482 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -491,6 +491,22 @@ enum TarwinDocumentationIndex {
         DocLink(title: "LibTessera performance sessions (`tarwin/libtessera/performance-sessions`) — `libtessera/PerformanceSessions.swift`.", destination: "doc:tarwin/libtessera/performance-sessions")
 
         DocLink(title: "Debug exceptions (`tarwin/libtessera/debug-exceptions`) — `libtessera/DebugAndExceptions.swift`.", destination: "doc:tarwin/libtessera/debug-exceptions")
+
+        DocLink(title: "Attestation evidence (`tarwin/libtessera/attestation-evidence`) — `libtessera/AttestationEvidence.swift`.", destination: "doc:tarwin/libtessera/attestation-evidence")
+
+        DocLink(title: "Channels, files and namespaces (`tarwin/libtessera/channels-files-namespaces`) — `libtessera/ChannelsFilesAndNamespaces.swift`.", destination: "doc:tarwin/libtessera/channels-files-namespaces")
+
+        DocLink(title: "Devices, power and performance (`tarwin/libtessera/devices-power-performance`) — `libtessera/DevicesPowerAndPerformance.swift`.", destination: "doc:tarwin/libtessera/devices-power-performance")
+
+        DocLink(title: "Kernel log text (`tarwin/libtessera/kernel-log-text`) — `libtessera/KernelLogText.swift`.", destination: "doc:tarwin/libtessera/kernel-log-text")
+
+        DocLink(title: "Memory, threads and time (`tarwin/libtessera/memory-threads-time`) — `libtessera/MemoryThreadsAndTime.swift`.", destination: "doc:tarwin/libtessera/memory-threads-time")
+
+        DocLink(title: "LibTessera power and wake locks (`tarwin/libtessera/power-wake-locks`) — `libtessera/PowerAndWakeLocks.swift`.", destination: "doc:tarwin/libtessera/power-wake-locks")
+
+        DocLink(title: "LibTessera service transports (`tarwin/libtessera/service-transports`) — `libtessera/ServiceTransports.swift`.", destination: "doc:tarwin/libtessera/service-transports")
+
+        DocLink(title: "LibTessera task object information (`tarwin/libtessera/task-object-info`) — `libtessera/TaskObjectInfo.swift`.", destination: "doc:tarwin/libtessera/task-object-info")
 
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
 
@@ -1217,7 +1233,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline renders the complete converted page tree end-to-end with zero diagnostics, with executable `verification` host-tool packages excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals is therefore satisfied; their actual deletion remains a separate coordinated migration outside this documentation shard. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 21,123 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision processed 3,628 page units with zero diagnostics.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline does not yet render the complete converted page tree end-to-end: strict extraction rejects the foreign malformed `@DocPage` annotation in `tarwin-task/LifecycleUserExceptionProjectionDoc.swift`, outside this documentation lane's owned shard. Executable `verification` host-tool packages are excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals therefore remains blocked by that foreign page, not by missing conversion content; markdown deletion remains prohibited until the strict tree renders end-to-end. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 21,404 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision has not processed 3,636 page units with zero diagnostics; extraction stops at that foreign malformed annotation.
         """#)
 
         DocText(#"""

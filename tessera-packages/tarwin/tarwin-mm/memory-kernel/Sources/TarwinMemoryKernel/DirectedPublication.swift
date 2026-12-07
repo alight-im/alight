@@ -102,6 +102,10 @@ extension KernelMemorySpace {
   /// - `backing` must be the final backing identity returned in the
   ///   transaction's publish step. It is revalidated against the memory
   ///   owner's current object entry before any table edit.
+  /// - `publication.cachePolicy` is fault-plan history, not authority. The
+  ///   serialized object's live policy is re-read immediately before the
+  ///   table edit or joint device answer, so backing work that re-enters
+  ///   after a cache-policy mutation cannot republish the old attribute.
   /// - A CPU consumer invokes the shared-table publication closure directly.
   ///   A device consumer must supply `publishDevice`, whose owner performs
   ///   the shared-table edit and PRI/ATS answer as one joint operation and
@@ -148,8 +152,17 @@ extension KernelMemorySpace {
         if currentIdentity == backing,
           currentIdentity.object == backing.object,
           currentIdentity.objectGeneration == backing.objectGeneration,
-          currentIdentity.page == backing.page
+          currentIdentity.page == backing.page,
+          let objectInfo = unsafe composition.pointee.objects.info(object)
         {
+          // Cache policy is object metadata at the publication instant, not
+          // immutable fault-plan history. A policy mutation revokes every
+          // existing consumer, but it cannot cancel an already in-flight
+          // backing operation whose publication re-enters after that
+          // mutation. Re-reading the serialized object's live policy here is
+          // what prevents that operation from republishing the pre-mutation
+          // caching attribute with otherwise current backing.
+          let liveCachePolicy = objectInfo.cachePolicy
           let writable = publication.permission == .writable
           let executable = publication.permission == .executable
           // The plan's span is only a hint because backing resolution may
@@ -170,7 +183,7 @@ extension KernelMemorySpace {
               PageFaultPublication(
                 pageBase: pageBase, object: object, objectPage: backing.page,
                 writable: writable, executable: executable,
-                cachePolicy: publication.cachePolicy, largePage: largePage))
+                cachePolicy: liveCachePolicy, largePage: largePage))
             let settlement = translations.settleReporting(
               slot: slot, outcome, objects: unsafe compositionPointer.pointee.objects)
             return settlement.disposition == .resume && settlement.publicationPresent
@@ -181,7 +194,7 @@ extension KernelMemorySpace {
             let devicePublication = DirectedDevicePublication(
               consumer: consumer, pageBase: pageBase, object: object,
               objectPage: backing.page, permission: publication.permission,
-              cachePolicy: publication.cachePolicy, largePage: largePage)
+              cachePolicy: liveCachePolicy, largePage: largePage)
             if let proof = publishDevice(devicePublication, publishSharedTable) {
               published = proof.consumer == consumer && proof.pageBase == pageBase
                 && proof.permission == publication.permission

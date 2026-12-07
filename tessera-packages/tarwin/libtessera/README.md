@@ -63,6 +63,16 @@ waiting `Service.reply`, and `ServiceEventChannel` over one direct
 handle words and typed LibTessera handles in fixed 64-handle scratch, so a
 request, reply or event never allocates. Services that do not use the
 production loop or event writer can link `LibTesseraNative` alone.
+| `KernelLogText.swift` | `Log.kernelText` as the logger service's bounded no-trap composition over the canonical kernel log ring: newest complete lines in dmesg form, exact byte suffixes, malformed-ring refusal and no consumer-tail movement |
+
+Module `LibTesseraServiceTransport` is the fixed-storage user-space edge of
+the production service machinery. It adapts typed channel operations to
+`TarwinIPCServices` without reimplementing their wire rules: the server's
+receive and fused reply/receive, the blocking service client's transactioned
+`Channel.call`, undispatched-handle cleanup, one-way event publication and
+receipt on a dedicated event endpoint. It is a separate product so programs
+that do not implement or call synchronous services do not link that service
+composition.
 
 ## Tests
 
@@ -342,6 +352,15 @@ a waiting caller, deadlines and a closed peer are the kernel's.
 `BlockingCallTests` keeps a scripted channel only for what a test cannot bring
 about on the kernel at will: a reply left queued for a second call with more
 room, and a reply that is not the response to its request.
+`ServiceTransportTests` runs `LibTesseraServiceTransport` on the same kernel
+service machine. The production `ServiceLoop` serves callers through the
+server adapter's receive and fused reply/receive edges, with capabilities
+moving in both directions; the production `ServiceClient` reaches that loop
+through the blocking-client adapter, proving transaction minting, canonical
+padding and handle conversion on the wire; and the production event writer
+and reader compose through the event adapters, including exact closure of a
+delivered event capability. Each composition runs on all three ISAs rather
+than against a reimplementation of the channel.
 `RandomKernelTests` runs the Random row on the kernel's generator (LT-046):
 a `ThreadRandom` over the generation page is seeded through the dispatcher
 by `RandomCalls` from a `KernelRandom` (`tarwin-security/random`). What a

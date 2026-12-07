@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the devicetree idle-state, thermal-zone, thermal-cooling,
 # operating-point, operating-point-dependency, clock, assigned-clock,
-# basic-clock and basic-clock-rate resolution, interconnect, wake-source,
+# basic-clock, GPIO-controlled-clock and basic-clock-rate resolution, interconnect, wake-source,
 # power-domain, regulator, system-power decoders and terminal-handler chain projections
 # (Sources/TarwinPowerFirmware) as
 # non-allocating Embedded Swift for the three ISAs, with

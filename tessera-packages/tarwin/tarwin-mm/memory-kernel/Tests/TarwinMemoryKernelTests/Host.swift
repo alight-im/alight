@@ -135,13 +135,15 @@ struct PlainFormat: TranslationFormat {
   func table(physical: UInt64) -> UInt64 { physical | 3 }
   func tablePhysical(_ entry: UInt64) -> UInt64 { entry & ~0xFFF }
   func leaf(_ leaf: TranslationLeaf, depth: Int, grouped: Bool) -> UInt64 {
-    guard !grouped, leaf.cachePolicy == .writeBack, !leaf.tagged else { return 0 }
+    guard !grouped, !leaf.tagged else { return 0 }
+    let policy = UInt64(leaf.cachePolicy.rawValue) << 6
     switch depth {
     case 0:
-      return leaf.physical | 1 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
+      return leaf.physical | 1 | policy | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
     case 1:
       guard leaf.physical & (2 * 1024 * 1024 - 1) == 0 else { return 0 }
-      return leaf.physical | 1 | 0x10 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
+      return leaf.physical | 1 | 0x10 | policy | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+        | 0x200
     default: return 0
     }
   }
@@ -150,7 +152,8 @@ struct PlainFormat: TranslationFormat {
     return (
       TranslationLeaf(
         physical: entry & ~0xFFF, writable: entry & 4 != 0, executable: entry & 8 != 0,
-        cachePolicy: .writeBack, tagged: false), false
+        cachePolicy: MemoryCachePolicy(rawValue: UInt8((entry >> 6) & 3)) ?? .writeBack,
+        tagged: false), false
     )
   }
   func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x200 != 0 }

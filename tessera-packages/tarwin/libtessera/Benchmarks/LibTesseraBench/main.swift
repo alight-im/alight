@@ -954,6 +954,18 @@ struct ServiceTransportBenchGate: NativeGate {
       let room = (registers[5] >> 32) & 0x7FFF_FFFF
       return CallResult(first: 1, second: 24 << 32 | room)
     }
+    if number == TarwinCall.channelCall || number == TarwinCall.channelRead {
+      // Produce the smallest possible message-shaped reply and as many
+      // response handles as the caller offered room for. Client and event
+      // adapters both pay their complete fixed conversion shape.
+      let bytesAddress = number == TarwinCall.channelCall ? registers[5] : registers[1]
+      let byteCapacity = number == TarwinCall.channelCall ? registers[6] : registers[2]
+      let handleCapacity = number == TarwinCall.channelCall ? registers[8] : registers[4]
+      if byteCapacity >= 24, let out = UnsafeMutableRawPointer(bitPattern: UInt(bytesAddress)) {
+        out.initializeMemory(as: UInt8.self, repeating: 0, count: 24)
+      }
+      return CallResult(first: 24, second: handleCapacity)
+    }
     return CallResult(first: 1)
   }
 }
@@ -978,6 +990,39 @@ for handleCount in [0, 64] {
         _ = serviceTransport.replyAndReceive(
           transaction: 77, message: message, responseBytes: 280,
           responseHandles: handleCount, handles: capacity)
+      }
+    }
+  }
+}
+var clientTransport = LibTesseraClientChannel(
+  tessera: LibTessera(gate: ServiceTransportBenchGate()), endpoint: Handle(raw: 5))
+var eventReadTransport = LibTesseraEventReadChannel(
+  tessera: LibTessera(gate: ServiceTransportBenchGate()), endpoint: Handle(raw: 5))
+var clientResponse = [UInt8](repeating: 0, count: 4096)
+var clientResponseWords = [UInt64](repeating: 0, count: 64)
+for handleCount in [0, 64] {
+  measure("client transport blocking call (\(handleCount)-handle capacity)", iterations: iterations) { _ in
+    loopBuffer.withUnsafeMutableBytes { request in
+      clientResponse.withUnsafeMutableBytes { response in
+        transportWords.withUnsafeBufferPointer { requestWords in
+          clientResponseWords.withUnsafeMutableBufferPointer { responseWords in
+            _ = clientTransport.call(
+              request: request,
+              requestHandles: UnsafeBufferPointer(start: requestWords.baseAddress, count: handleCount),
+              response: response,
+              responseHandles: UnsafeMutableBufferPointer(
+                start: responseWords.baseAddress, count: handleCount))
+          }
+        }
+      }
+    }
+  }
+  measure("event transport read (\(handleCount)-handle capacity)", iterations: iterations) { _ in
+    loopBuffer.withUnsafeMutableBytes { message in
+      clientResponseWords.withUnsafeMutableBufferPointer { words in
+        _ = eventReadTransport.readEvent(
+          into: message,
+          handles: UnsafeMutableBufferPointer(start: words.baseAddress, count: handleCount))
       }
     }
   }

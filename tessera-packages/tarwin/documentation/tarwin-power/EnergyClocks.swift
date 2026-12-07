@@ -51,6 +51,10 @@ enum EnergyClocksGuide {
         """#)
 
         DocText(#"""
+        GPIO-controlled clocks are control evidence rather than rate arithmetic. `deviceTreeGPIOControlledClocks` validates the closed `gpio-gate-clock` and `gpio-mux-clock` bindings over the same generic clock-provider table: a gate has `enable-gpios` and at most one parent, while a mux has `select-gpios` and exactly two parents. Parent tuples remain variable-width immutable clock specifiers, and the control tuple preserves the GPIO controller's leading cells plus the final polarity flags. The package does not infer an initial line level, select a mux input, enable a gate or derive a rate; those effects belong to the serialized clock-controller composition that owns both GPIO and clock hardware.
+        """#)
+
+        DocText(#"""
         Regulator supplies use a different devicetree shape and are decoded differently. Every `<supply>-supply` property of an enabled consumer is one single-phandle link; the prefix is the exact supply position, not a semantic request the kernel may reinterpret. `deviceTreeRegulators` accepts a target as regulator evidence even when the rail node has no optional regulator properties, because simple fixed rails can be identified by being referenced, while unrelated phandle nodes stay outside the regulator namespace. A regulator's own `vin-supply` is part of the same graph, so dependency projection orders a rail behind the rail feeding it as well as a device behind its supply.
         """#)
 
