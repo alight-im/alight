@@ -8,6 +8,26 @@ public enum Merge: Equatable, Sendable {
   case conflict(Data?)
 }
 
+/// The names conflict markers give the three sides, as git's `-L` labels:
+/// `<<<<<<< main`, `||||||| base`, `>>>>>>> ours`.
+public struct MergeLabels: Sendable, Equatable {
+  /// The first section: main's text.
+  public var main: String
+  /// The middle section: the common base.
+  public var base: String
+  /// The last section: the change being merged.
+  public var ours: String
+
+  public init(main: String, base: String = "base", ours: String) {
+    self.main = main
+    self.base = base
+    self.ours = ours
+  }
+
+  /// What the server's lander writes: main, base, changeset.
+  public static let changeset = MergeLabels(main: "main", base: "base", ours: "changeset")
+}
+
 /// Binary the way git decides it: a zero byte near the start.
 public func isBinary(_ bytes: Data) -> Bool {
   bytes.prefix(8000).contains(0)
@@ -16,8 +36,10 @@ public func isBinary(_ bytes: Data) -> Bool {
 /// Three-way merge of `base`, `main` and `ours` (the changeset's content):
 /// diff3 first, then, where diff3 conflicts, the two sides' edits composed
 /// line by line (`composeEdits`).
-public func threeWay(base: Data, main: Data, ours: Data) -> Merge {
-  let merged = diff3Merge(base: base, main: main, ours: ours)
+public func threeWay(
+  base: Data, main: Data, ours: Data, labels: MergeLabels = .changeset
+) -> Merge {
+  let merged = diff3Merge(base: base, main: main, ours: ours, labels: labels)
   guard case .conflict(.some) = merged else { return merged }
   // diff3 calls any two edits that touch, or two insertions at one
   // place, a conflict. Composing the two sides' edits, under two diff
@@ -29,7 +51,9 @@ public func threeWay(base: Data, main: Data, ours: Data) -> Merge {
 }
 
 /// diff3 alone, exactly as diffy merges: the first pass of `threeWay`.
-func diff3Merge(base: Data, main: Data, ours: Data) -> Merge {
+func diff3Merge(
+  base: Data, main: Data, ours: Data, labels: MergeLabels = .changeset
+) -> Merge {
   if main == base || ours == main {
     return .clean(ours)
   }
@@ -40,55 +64,13 @@ func diff3Merge(base: Data, main: Data, ours: Data) -> Merge {
     return .conflict(nil)
   }
   // diffy names the sides: ancestor, ours, theirs. Main goes first so the
-  // markers read "main" then "changeset".
-  switch mergeBytes(ancestor: base, ours: main, theirs: ours) {
+  // markers read main, then the change.
+  switch mergeBytes(ancestor: base, ours: main, theirs: ours, labels: labels) {
   case .merged(let merged):
     return .clean(merged)
   case .conflicted(let marked):
-    return .conflict(relabel(marked))
+    return .conflict(marked)
   }
-}
-
-/// diffy labels the sides "ours", "original" and "theirs"; here they are
-/// main, the base and the changeset.
-private func relabel(_ marked: Data) -> Data {
-  var out = Data()
-  out.reserveCapacity(marked.count + 64)
-  var index = marked.startIndex
-  while index < marked.endIndex {
-    var end = marked.endIndex
-    if let newline = marked[index...].firstIndex(of: 0x0A) {
-      end = newline + 1
-    }
-    let line = marked[index..<end]
-    // Strip "\n" then "\r" to get the line body.
-    var bodyEnd = line.endIndex
-    if bodyEnd > line.startIndex, marked[bodyEnd - 1] == 0x0A {
-      bodyEnd -= 1
-    }
-    if bodyEnd > line.startIndex, marked[bodyEnd - 1] == 0x0D {
-      bodyEnd -= 1
-    }
-    let body = marked[line.startIndex..<bodyEnd]
-    let swapped: [UInt8]?
-    if body.elementsEqual("<<<<<<< ours".utf8) {
-      swapped = Array("<<<<<<< main".utf8)
-    } else if body.elementsEqual("||||||| original".utf8) {
-      swapped = Array("||||||| base".utf8)
-    } else if body.elementsEqual(">>>>>>> theirs".utf8) {
-      swapped = Array(">>>>>>> changeset".utf8)
-    } else {
-      swapped = nil
-    }
-    if let swapped {
-      out.append(contentsOf: swapped)
-      out.append(contentsOf: marked[bodyEnd..<line.endIndex])
-    } else {
-      out.append(contentsOf: line)
-    }
-    index = end
-  }
-  return out
 }
 
 // MARK: - diffy port
@@ -876,7 +858,9 @@ private func appendLines(
   }
 }
 
-private func renderMerge(_ merge: [MergeRegion], lines: [[ArraySlice<UInt8>]])
+private func renderMerge(
+  _ merge: [MergeRegion], lines: [[ArraySlice<UInt8>]], labels: MergeLabels
+)
   -> MergeOutcome
 {
   var conflicts = 0
@@ -887,14 +871,23 @@ private func renderMerge(_ merge: [MergeRegion], lines: [[ArraySlice<UInt8>]])
     case .equal(let range, _, _):
       appendLines(&output, lines[0], range)
     case .conflict(let ancestorRange, let oursRange, let theirsRange):
-      addConflictMarker(&output, marker: 0x3C, label: Array("ours".utf8))  // '<'
+      // A section whose last line has no newline gets one before the next
+      // marker, as git's markers always start a line.
+      func endLine() {
+        if let last = output.last, last != 0x0A { output.append(0x0A) }
+      }
+      endLine()
+      addConflictMarker(&output, marker: 0x3C, label: Array(labels.main.utf8))  // '<'
       appendLines(&output, lines[1], oursRange)
+      endLine()
       // ConflictStyle::Diff3 also renders the original lines.
-      addConflictMarker(&output, marker: 0x7C, label: Array("original".utf8))  // '|'
+      addConflictMarker(&output, marker: 0x7C, label: Array(labels.base.utf8))  // '|'
       appendLines(&output, lines[0], ancestorRange)
+      endLine()
       addConflictMarker(&output, marker: 0x3D, label: nil)  // '='
       appendLines(&output, lines[2], theirsRange)
-      addConflictMarker(&output, marker: 0x3E, label: Array("theirs".utf8))  // '>'
+      endLine()
+      addConflictMarker(&output, marker: 0x3E, label: Array(labels.ours.utf8))  // '>'
       conflicts += 1
     case .ours(let range):
       appendLines(&output, lines[1], range)
@@ -909,7 +902,9 @@ private func renderMerge(_ merge: [MergeRegion], lines: [[ArraySlice<UInt8>]])
 }
 
 /// diffy's `MergeOptions::merge_bytes` with `ConflictStyle::Diff3`.
-private func mergeBytes(ancestor: Data, ours: Data, theirs: Data) -> MergeOutcome {
+private func mergeBytes(
+  ancestor: Data, ours: Data, theirs: Data, labels: MergeLabels
+) -> MergeOutcome {
   var classifier = LineClassifier()
   let ancestorLines = splitLines(ancestor)
   let ourLines = splitLines(ours)
@@ -925,7 +920,7 @@ private func mergeBytes(ancestor: Data, ours: Data, theirs: Data) -> MergeOutcom
   var merge = diff3RegionsToMergeRegions(diff3)
   cleanupConflicts(&merge, ids: [ancestorIDs, ourIDs, theirIDs])
 
-  return renderMerge(merge, lines: [ancestorLines, ourLines, theirLines])
+  return renderMerge(merge, lines: [ancestorLines, ourLines, theirLines], labels: labels)
 }
 
 

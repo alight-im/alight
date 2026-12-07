@@ -19,6 +19,11 @@ public enum StatusText {
     }
   }
 
+  /// `text` padded with spaces to `width` characters.
+  static func padded(_ text: String, _ width: Int) -> String {
+    text.count >= width ? text : text + String(repeating: " ", count: width - text.count)
+  }
+
   /// Render the whole human-readable status, including its final newline.
   public static func render(_ status: Status) -> String {
     var lines: [String] = []
@@ -47,11 +52,14 @@ public enum StatusText {
       lines.append("downloading \(status.downloading) file(s)")
     }
     if !status.conflicts.isEmpty {
-      lines.append(
-        "unmerged paths (resolve with `cairn add <path>` or `cairn checkout --ours|--theirs <path>`; `cairn merge --abort` undoes the sync):")
+      lines.append("Unmerged paths:")
+      lines.append("  (edit each file: remove the conflict markers, or settle path~ours/path~theirs; then `cairn push`)")
+      lines.append("  (`cairn checkout --ours|--theirs <path>` takes one side; `cairn merge --abort` undoes the merge)")
       for conflict in status.conflicts {
         let moved = conflict.movedTo.map { "; moved to \($0.joined(separator: ", "))" } ?? ""
-        lines.append("  \(conflict.code) \(conflict.path)  (\(conflict.label)\(moved))")
+        let remains = conflict.remains.map { ": \($0)" } ?? ""
+        lines.append(
+          "  \(conflict.code) \(Self.padded(conflict.label + ":", 17)) \(conflict.path)  (\(remains.dropFirst(2))\(moved))")
       }
     }
     let conflicted = Set(status.conflicts.map(\.path))

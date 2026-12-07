@@ -50,6 +50,11 @@ func driftWarnings(state st: WorkspaceState, main: UInt64?, hasChanges: Bool, no
   -> [String]
 {
   var warnings: [String] = []
+  if !st.fetching.isEmpty {
+    let shown = st.fetching.sorted().map { $0.isEmpty ? "the whole workspace" : $0 }
+    warnings.append(
+      "a fetch of \(shown.joined(separator: ", ")) did not finish: files there may still be placeholders, which read as zeros. Run `cairn fetch \(st.fetching.sorted().map { $0.isEmpty ? "--all" : $0 }.joined(separator: " "))` again")
+  }
   let drift = st.drift ?? Drift()
   if st.merge == nil, !drift.wouldConflict.isEmpty, let checked = drift.checkedMain,
     checked > st.base

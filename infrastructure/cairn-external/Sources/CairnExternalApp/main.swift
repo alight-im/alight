@@ -437,12 +437,12 @@ func run(_ raw: [String]) async throws {
     let conflicts = result["conflicts"]?.array ?? []
     for conflict in conflicts {
       print(
-        "CONFLICT (\(conflictLabel(conflict))): \(conflict["path"]?.string ?? "")"
+        "CONFLICT (\(conflictLabel(conflict))): \(conflict["path"]?.string ?? ""): \(conflict["remains"]?.string ?? "")"
       )
     }
     if !conflicts.isEmpty {
       throw ClientError(
-        "sync left \(conflicts.count) conflict(s); your files keep your version. Resolve with `cairn add <path>` or `cairn checkout --ours|--theirs <path>`, or undo with `cairn merge --abort`")
+        "sync left \(conflicts.count) conflict(s), written into the files: text has git's diff3 markers (main first, your change last), anything else its two sides as path~ours and path~theirs. Edit them away and `cairn push`; `cairn checkout --ours|--theirs <path>` takes one side; `cairn merge --abort` undoes the sync")
     }
     return
   case "add":
@@ -560,6 +560,35 @@ func run(_ raw: [String]) async throws {
         "\(padLeft(shown(entry["sequence"]), 6))  #\(padRight(String(entry["changeset"]?.unsignedInteger ?? 0), 5)) \(padRight(entry["landing"]?.string ?? "", 9)) \(padRight(entry["author"]?.string ?? "", 12)) \(entry["title"]?.string ?? "")"
       )
     }
+  case "rebase":
+    let repo = try arg(arguments, 0, "repository")
+    let id = try number(arg(arguments, 1, "id"), "id")
+    let result = try await api.post(
+      "/repos/\(percentEncode(repo))/changesets/\(id)/rebase", body: .object([:]))
+    if json { return try printJson(result) }
+    if let revision = result["revision"], revision != .null {
+      print("rebased #\(id) onto \(shown(result["onto"])): revision \(shown(revision["number"])) is in review")
+      return
+    }
+    let conflicts = result["conflicts"]?.array ?? []
+    if conflicts.isEmpty {
+      print("#\(id) is already built on main (\(shown(result["onto"])))")
+      return
+    }
+    for conflict in conflicts {
+      print("CONFLICT (\(conflict["kind"]?.string ?? "")): \(conflict["path"]?.string ?? "")")
+      if let marked = conflict["merged"]?.string {
+        let text = String(decoding: try await api.blob(marked), as: UTF8.self)
+        print(text.split(separator: "\n", omittingEmptySubsequences: false)
+          .map { "    \($0)" }.joined(separator: "\n"))
+      }
+    }
+    throw ClientError(
+      "#\(id) does not merge onto main \(shown(result["onto"])): sync its workspace (or `cairn claim` its task), edit the markers away and push")
+  case "revert", "reapply", "cherry-pick":
+    try await revertOrReapply(
+      api: api, arguments: arguments, direction: command == "revert" ? "revert" : "reapply",
+      json: json)
   case "entry", "show":
     let sequence = try number(arg(arguments, 1, "sequence"), "sequence")
     let result = try await api.get(
@@ -587,6 +616,11 @@ func run(_ raw: [String]) async throws {
         mark = "M"
       }
       print("  \(mark) \(change["path"]?.string ?? "")")
+    }
+    for relation in result["revertedBy"]?.array ?? [] {
+      let kind = relation["kind"]?.string == "reapply" ? "applied again" : "reverted"
+      print(
+        "\(kind) by #\(shown(relation["changeset"])) (\(relation["state"]?.string ?? "")): \(relation["title"]?.string ?? "")")
     }
   case "ls":
     var query =
@@ -1583,4 +1617,104 @@ func conflictLabel(_ conflict: JSONValue) -> String {
   let destinations = (conflict["movedTo"]?.array ?? []).compactMap(\.string)
   return destinations.isEmpty
     ? label : "\(label); moved to \(destinations.joined(separator: ", "))"
+}
+
+
+/// `cairn revert` / `cairn reapply`: undo or redo landed changes on top of
+/// main. Clean and pushed: the server opens the request, no workspace
+/// needed. Conflicted, `--no-push` or `--into`: the server works it out for
+/// this workspace's base and the daemon writes it in (conflicts as markers
+/// or side files); `--into` then pushes it to that request.
+func revertOrReapply(
+  api: ClientApi, arguments: Cli.Args, direction: String, json: Bool
+) async throws {
+  var sequences: [UInt64] = []
+  var changesets: [UInt64] = []
+  for target in arguments.positionalArguments() {
+    if target.hasPrefix("#") {
+      changesets.append(try number(String(target.dropFirst()), "request"))
+    } else {
+      sequences.append(try number(target, "sequence"))
+    }
+  }
+  let intoId = try arguments.value("into").map { try number($0, "--into") }
+  let noPush = arguments.has("no-push")
+  if noPush && intoId != nil {
+    throw usage("--no-push and --into do not go together")
+  }
+  // The workspace this runs in, when it runs in one.
+  var workspace: JSONValue? = nil
+  do {
+    workspace = try await Control.call("workspace", .object(["cwd": .string(try cwd())]))
+  } catch {
+    workspace = nil
+  }
+  guard let repo = arguments.value("repo") ?? workspace?["repo"]?.string else {
+    throw usage("run it in a workspace, or name the repository with --repo")
+  }
+  func request(open: Bool, onto: UInt64?) async throws -> JSONValue {
+    try await api.post(
+      "/repos/\(percentEncode(repo))/revert",
+      body: .object([
+        "direction": .string(direction),
+        "sequences": .array(sequences.map { .number(Double($0)) }),
+        "changesets": .array(changesets.map { .number(Double($0)) }),
+        "paths": .array(arguments.list("path").map { .string($0) }),
+        "open": .bool(open),
+        "description": .string(arguments.value("description") ?? ""),
+        "onto": onto.map { .number(Double($0)) } ?? .null,
+      ]))
+  }
+  let verb = direction == "revert" ? "revert" : "reapply"
+  if !noPush && intoId == nil && arguments.value("message") == nil {
+    let answer = try await request(open: true, onto: nil)
+    if json { return try printJson(answer) }
+    if let changeset = answer["changeset"], changeset != .null {
+      print(
+        "opened changeset request #\(shown(changeset["id"])): \(changeset["title"]?.string ?? "") (\(answer["plan"]?["ops"]?.array?.count ?? 0) files on sequence \(shown(answer["plan"]?["onto"])))")
+      return
+    }
+    guard workspace != nil else {
+      let paths = (answer["plan"]?["conflicts"]?.array ?? []).compactMap { $0["path"]?.string }
+      throw ClientError(
+        "the \(verb) conflicts with main in \(paths.joined(separator: ", ")): run `cairn \(verb)` in a workspace to resolve it there")
+    }
+    print("the \(verb) conflicts with main; writing it into this workspace to resolve")
+  }
+  guard let base = workspace?["base"]?.unsignedInteger else {
+    throw usage("--no-push, --into and -m need a workspace: run it in one")
+  }
+  let plan = try await request(open: false, onto: base)["plan"] ?? .null
+  let applied = try await Control.call(
+    "revert", .object(["cwd": .string(try cwd()), "plan": plan]))
+  if json { return try printJson(applied) }
+  let conflicts = applied["conflicts"]?.array ?? []
+  print("\(applied["title"]?.string ?? verb): \(shown(applied["files"])) file(s) written on sequence \(shown(applied["base"]))")
+  for conflict in conflicts {
+    print(
+      "CONFLICT (\(conflictLabel(conflict))): \(conflict["path"]?.string ?? ""): \(conflict["remains"]?.string ?? "")")
+  }
+  if !conflicts.isEmpty {
+    print(
+      "resolve by editing: remove the conflict markers (or the path~ours/path~theirs files), then `cairn push`; `cairn merge --abort` undoes it")
+    return
+  }
+  if noPush {
+    print("not pushed: `cairn push` opens it as \"\(applied["title"]?.string ?? "")\"")
+    return
+  }
+  let pushed = try await Control.call(
+    "push",
+    .object([
+      "cwd": .string(try cwd()),
+      "title": arguments.value("message").map { .string($0) } ?? applied["title"] ?? .null,
+      "description": arguments.value("description").map { .string($0) } ?? .null,
+      "new": .bool(intoId == nil),
+      "to": intoId.map { .number(Double($0)) } ?? .null,
+      "on": .null,
+      "paths": .array([]),
+      "empty_ok": .bool(false),
+    ]))
+  print(
+    "pushed revision \(shown(pushed["revision"])) of changeset request #\(shown(pushed["changeset"]))")
 }

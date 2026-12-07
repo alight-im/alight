@@ -16,8 +16,10 @@
 //!
 //! **Sync** rebases the workspace onto main: files nobody touched here are
 //! repointed to their new contents (and download again when read), edited
-//! files are merged with what landed, and a conflict keeps the file as it was
-//! (never conflict markers) with the other sides recorded in the state.
+//! files are merged with what landed, and a conflict is written into the
+//! files as git does (diff3 markers in text, `path~ours`/`path~theirs` beside
+//! anything else) with the sides also recorded in the state; it is resolved
+//! when no marker or side file remains (WorkspaceConflicts.swift).
 //!
 //! Port of `client/src/workspace.rs`, plus the `client/src/lib.rs` helpers
 //! (`join`, `parent`, `hash`). The per-prefix tree view it drives,
@@ -112,6 +114,13 @@ public struct WorkspaceState: Codable, Sendable {
   /// What `cairn fetch` downloaded (pathspecs; "" for everything): a sync
   /// downloads what main adds or changes there, so builds see it at once.
   public var fetched: Set<String>
+  /// What a `cairn fetch` set out to download and has not finished: set
+  /// before the first file comes down, cleared when the last one has. While
+  /// it is set, files there may still be placeholders, which read as zeros
+  /// in a plain folder, so status says so until a fetch completes. A fetch
+  /// whose command was killed, timed out or failed is never mistaken for
+  /// one that finished.
+  public var fetching: Set<String> = []
   /// Where the files really are, when that is not `root`: Linux keeps them
   /// in a backing folder that FUSE shows at `root`; macOS in the File
   /// Provider domain's folder, which `root` links to.
@@ -136,6 +145,9 @@ public struct WorkspaceState: Codable, Sendable {
   /// The record stays so `cairn mount` brings it back at once; a pruned
   /// workspace is not connected.
   public var pruned: UInt64?
+  /// The landed changes the workspace's edits revert or reapply
+  /// (`cairn revert --no-push`), until a push opens their request.
+  public var origin: PendingOrigin?
 
   public init(
     id: String, repo: String, root: String, requestedRoot: String? = nil,
@@ -167,7 +179,7 @@ public struct WorkspaceState: Codable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case id, repo, root, prefix, base, changeset, task, populated, fetched, files, merge, full, drift
-    case projection, pinned, pruned
+    case projection, pinned, pruned, origin, fetching
     case requestedRoot = "requested_root"
     case keepDownloaded = "keep_downloaded"
   }
@@ -194,6 +206,8 @@ public struct WorkspaceState: Codable, Sendable {
       try container.decodeIfPresent(WorkspaceProjection.self, forKey: .projection) ?? .folder
     pinned = Set(try container.decodeIfPresent([String].self, forKey: .pinned) ?? [])
     pruned = try container.decodeIfPresent(UInt64.self, forKey: .pruned)
+    origin = try container.decodeIfPresent(PendingOrigin.self, forKey: .origin)
+    fetching = try container.decodeIfPresent(Set<String>.self, forKey: .fetching) ?? []
   }
 
   public func encode(to encoder: any Encoder) throws {
@@ -216,6 +230,8 @@ public struct WorkspaceState: Codable, Sendable {
     try container.encode(projection, forKey: .projection)
     try container.encode(pinned.sorted(), forKey: .pinned)
     try container.encodeIfPresent(pruned, forKey: .pruned)
+    try container.encodeIfPresent(origin, forKey: .origin)
+    if !fetching.isEmpty { try container.encode(fetching, forKey: .fetching) }
   }
 
   /// `root` as a URL.
@@ -269,16 +285,24 @@ public struct Conflict: Codable, Sendable, Equatable {
   /// Where the content of a path deleted on one side went, when a sync
   /// found it moved but could not carry the edits with confidence.
   public var movedTo: [String]?
+  /// The text with conflict markers as it was written into the file (a
+  /// blob id), for remembering how its hunks get resolved.
+  public var marked: String?
+  /// Whether the sides were written beside the file as `path~ours` and
+  /// `path~theirs`, because markers cannot show this conflict.
+  public var sides: Bool?
 
   public init(
     kind: ConflictKind, base: String? = nil, ours: String? = nil, theirs: String? = nil,
-    movedTo: [String]? = nil
+    movedTo: [String]? = nil, marked: String? = nil, sides: Bool? = nil
   ) {
     self.kind = kind
     self.base = base
     self.ours = ours
     self.theirs = theirs
     self.movedTo = movedTo
+    self.marked = marked
+    self.sides = sides
   }
 
   /// The blob of git stage `1` (base), `2` (ours) or `3` (theirs); outer
@@ -329,6 +353,11 @@ public struct ConflictEntry: Codable, Sendable, Equatable {
   /// Where the content went, for a path deleted on one side (see
   /// `Conflict.movedTo`).
   public var movedTo: [String]?
+  /// What resolving it still needs, in words (`ConflictRemains.note`).
+  public var remains: String?
+  /// The side files beside it (`path~ours`, `path~theirs`), when markers
+  /// cannot show this conflict.
+  public var sideFiles: [String]?
 
   public init(path: String, conflict: Conflict) {
     self.path = path
@@ -339,6 +368,7 @@ public struct ConflictEntry: Codable, Sendable, Equatable {
     self.ours = conflict.ours
     self.theirs = conflict.theirs
     self.movedTo = conflict.movedTo
+    self.sideFiles = conflict.sides == true ? ConflictSide.allCases.map { $0.file(path) } : nil
   }
 }
 
@@ -488,6 +518,9 @@ public struct FileStat: Sendable {
   /// `st_ctim` — the inode change time dedupe compares.
   public var changedSeconds: Int64
   public var changedNanoseconds: Int64
+  /// `st_blocks * 512`: the bytes the file system holds for the file. A
+  /// placeholder is sparse and holds none (see ``isPlaceholder(_:_:)``).
+  public var allocatedBytes: UInt64 = 0
 
   public var isExecutable: Bool { mode & 0o111 != 0 }
   public var modifiedDate: Date {
@@ -567,7 +600,8 @@ public struct FileStat: Sendable {
       accessedSeconds: Int64(accessed.tv_sec),
       accessedNanoseconds: Int64(accessed.tv_nsec),
       changedSeconds: Int64(changed.tv_sec),
-      changedNanoseconds: Int64(changed.tv_nsec))
+      changedNanoseconds: Int64(changed.tv_nsec),
+      allocatedBytes: UInt64(max(0, Int64(info.st_blocks))) * 512)
   }
 }
 
@@ -848,7 +882,7 @@ public actor Workspace {
     return true
   }
 
-  private func acquireOperation() async {
+  func acquireOperation() async {
     if !operationHeld {
       operationHeld = true
       return
@@ -858,7 +892,7 @@ public actor Workspace {
     }
   }
 
-  private func releaseOperation() {
+  func releaseOperation() {
     if operationWaiters.isEmpty {
       operationHeld = false
     } else {
@@ -1247,7 +1281,11 @@ public actor Workspace {
       ignored: ignored.filter { within($0, only: only) },
       conflicts: st.merge?.conflicts.filter { within($0.key, only: only) }
         .sorted { $0.key < $1.key }
-        .map { ConflictEntry(path: $0.key, conflict: $0.value) } ?? [],
+        .map { path, conflict in
+          var entry = ConflictEntry(path: path, conflict: conflict)
+          entry.remains = remains(st, path, conflict).note
+          return entry
+        } ?? [],
       mergingFrom: st.merge?.from,
       warnings: driftWarnings(
         state: st, main: main, hasChanges: !changes.isEmpty, now: Date()))
@@ -1258,11 +1296,16 @@ public actor Workspace {
   /// invalidation journal exists, the scan itself.
   func changes(_ st: WorkspaceState, only: [String] = []) async throws -> ([String: Change], [String]) {
     #if os(Linux)
-      let found = try await watchedChanges(st, only: only)
+      var found = try await watchedChanges(st, only: only)
     #else
-      let found = try await scanFilesystem(st, only: only)
+      var found = try await scanFilesystem(st, only: only)
     #endif
     saveHashes()
+    // A conflict's `path~ours` / `path~theirs` are part of the conflict.
+    let sides = conflictSideFiles(st.merge)
+    if !sides.isEmpty {
+      found.0 = found.0.filter { !sides.contains($0.key) }
+    }
     return found
   }
 
@@ -1846,11 +1889,15 @@ public actor Workspace {
         if let base {
           if base.isDirectory {
             // A filled folder is scanned in its own turn; a real one never
-            // filled (not a placeholder) is scanned too. The actor owns the
-            // dynamically growing queue, so workers only report candidates.
+            // filled (not a placeholder) is scanned too, and so is an
+            // unfetched one that holds anything: Cairn leaves those empty,
+            // so whatever is in one was put there here (copied in, or
+            // copied whole from another workspace with its marker) and is
+            // the user's to push. The actor owns the dynamically growing
+            // queue, so workers only report candidates.
             if !populated.contains(path),
               !platform.isDehydrated(file: child, metadata: meta),
-              !hasXattr(child, BackingAttributes.unfilled)
+              !hasXattr(child, BackingAttributes.unfilled) || holdsEntries(child)
             {
               scanned.realDirectories.append(path)
             }
@@ -2543,7 +2590,7 @@ public actor Workspace {
     defer { releaseOperation() }
     let st = state()
     try SyncJournal.recover(state: state(), store: store)
-    try refuseUnresolved("push")
+    try await refuseUnresolved("push")
     var (changes, _) = try await self.changes(st, only: only)
     changes = changes.filter { within($0.key, only: only) }
     if changes.isEmpty {
@@ -2712,7 +2759,12 @@ public actor Workspace {
           "parentRevision": parentRevision.map { .number(Double($0)) } ?? .null,
         ]))
     } else {
-      guard let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      // A revert or reapply made here (`cairn revert --no-push`) names its
+      // request, and links it to what it reverts.
+      let origin = st.origin
+      guard
+        let title = title.flatMap({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 })
+          ?? origin?.title
       else {
         throw ClientError("a new changeset request needs a title (-m)")
       }
@@ -2725,12 +2777,14 @@ public actor Workspace {
           "ops": .array(ops),
           "parent": parent.map { .number(Double($0)) } ?? .null,
           "parentRevision": parentRevision.map { .number(Double($0)) } ?? .null,
+          "origin": origin.map(\.value) ?? .null,
         ]))
     }
     let id = value["changeset"]?["id"]?.unsignedInteger
     try await update { state in
       state.changeset = id
       state.task = nil
+      state.origin = nil
     }
     return .object([
       "changeset": id.map { .number(Double($0)) } ?? .null,
@@ -2811,12 +2865,9 @@ public actor Workspace {
   public func sync() async throws -> JSONValue {
     await acquireOperation()
     defer { releaseOperation() }
+    try SyncJournal.recover(state: state(), store: store)
+    try await refuseUnresolved("sync")
     let st = state()
-    try SyncJournal.recover(state: st, store: store)
-    if let merge = st.merge, !merge.conflicts.isEmpty {
-      throw ClientError(
-        "sync refused: unresolved conflicts in \(merge.conflicts.keys.sorted().joined(separator: ", ")); resolve them (`cairn add`, `cairn checkout --ours|--theirs`) or run `cairn merge --abort`")
-    }
     let main = try await api.main(repo: st.repo)
     guard main >= st.base else {
       throw ClientError("cannot sync workspace at \(st.base) to older main sequence \(main)")
@@ -2915,6 +2966,10 @@ public actor Workspace {
     upstream: JSONValue, hydrate: Set<String>, journal: inout SyncJournal
   ) async throws -> JSONValue {
     var conflicts: [String: Conflict] = [:]
+    // For each conflict, the blobs its markers show (main's first, ours
+    // last) and whether a link is involved, for writing it out once the
+    // moves are answered.
+    var shown: [String: (first: String?, last: String?, linked: Bool)] = [:]
     // What each locally changed path held before this sync, for `merge --abort`.
     var restore: [String: String?] = [:]
     var updated = 0
@@ -3006,6 +3061,7 @@ public actor Workspace {
           .flatMap { $0.isDirectory ? nil : $0.id }
         conflicts[path] = Conflict(
           kind: .deletedByUs, base: base, ours: nil, theirs: theirs)
+        shown[path] = (theirs, nil, change["link"]?.boolean == true)
         if let base {
           moveQuestions.append(
             MoveQuestion(path: path, base: base, edited: theirs, kind: .deletedByUs))
@@ -3015,6 +3071,8 @@ public actor Workspace {
         let full = diskPath(st.filesRootURL, path)
         let ourSide = try await localSide(full)
         _ = try await api.uploadMissing([(blobId: ourBlob, path: ourSide.upload)])
+        // Kept here too: a conflict writes this side into the files.
+        try await cache.store(ourSide.bytes)
         restore[path] = ourBlob
         if ourSide.isLink { restoreLinks.insert(path) }
         let baseEntry = try await view.entry(api: api, at: editBase, path: path)
@@ -3041,10 +3099,11 @@ public actor Workspace {
             try writeThrough(full, bytes)
           }
         } else {
-          // The file keeps our side; the other sides are kept in the state.
+          // Written once the moves are answered: markers, or side files.
           let kind: ConflictKind = base == nil ? .bothAdded : .bothModified
           conflicts[path] = Conflict(
             kind: kind, base: base, ours: ourBlob, theirs: theirs)
+          shown[path] = (theirs, ourBlob, !sameKinds || ourSide.isLink || theirsIsLink)
         }
       case (.some(.deleted), .none):
         // Both deleted it: nothing to do now, but undoing the sync must keep
@@ -3055,12 +3114,15 @@ public actor Workspace {
         let full = diskPath(st.filesRootURL, path)
         let ourSide = try await localSide(full)
         _ = try await api.uploadMissing([(blobId: ourBlob, path: ourSide.upload)])
+        // Kept here too: a conflict writes this side into the files.
+        try await cache.store(ourSide.bytes)
         restore[path] = ourBlob
         if ourSide.isLink { restoreLinks.insert(path) }
         let base = try await view.entry(api: api, at: editBase, path: path)
           .flatMap { $0.isDirectory ? nil : $0.id }
         conflicts[path] = Conflict(
           kind: .deletedByThem, base: base, ours: ourBlob, theirs: nil)
+        shown[path] = (nil, ourBlob, ourSide.isLink)
         if let base {
           // Main deleted what we changed: perhaps it moved the content.
           moveQuestions.append(
@@ -3096,6 +3158,18 @@ public actor Workspace {
           break
         }
       }
+    }
+    // The conflicts left go into the files, the way git leaves them: text
+    // gets diff3 markers, anything else its two sides beside it. A hunk
+    // resolved before on this machine is resolved the same way again.
+    let labels = MergeLabels(main: "main (seq \(main))", base: "base", ours: "your change")
+    for (path, conflict) in conflicts.sorted(by: { $0.key < $1.key }) {
+      let sides = shown[path]
+      let written = try await materializeConflict(
+        st, path: path, conflict: conflict, first: sides?.first, last: sides?.last,
+        labels: labels, linked: sides?.linked ?? false
+      ) { written in try journal.recordFile(written) }
+      conflicts[path] = written
     }
     // Folders that main no longer has go, once empty. Only a folder that
     // held a file main deleted can have gone, so only those are looked
@@ -3199,6 +3273,10 @@ public actor Workspace {
   public func noteFetched(_ specs: [String]) async throws {
     try await update { state in
       state.fetched.formUnion(specs)
+      // A finished fetch covers every unfinished one at or under it.
+      state.fetching = state.fetching.filter { pending in
+        !within(pending, only: specs)
+      }
     }
   }
 
@@ -3211,13 +3289,26 @@ public actor Workspace {
     guard let merge = st.merge else {
       throw ClientError("no sync is waiting on conflicts; there is nothing to abort")
     }
-    let upstream = try await api.get(
-      "/repos/\(percentEncode(st.repo))/changes?from=\(merge.from)&to=\(st.base)&path=\(percentEncode(st.prefix))")
+    // What the merge changed: main's changes since `from` (none for a
+    // revert applied here), and every path it kept a way back for.
+    var touched: [String] = []
+    if merge.from != st.base {
+      let upstream = try await api.get(
+        "/repos/\(percentEncode(st.repo))/changes?from=\(merge.from)&to=\(st.base)&path=\(percentEncode(st.prefix))")
+      touched = (upstream["items"]?.array ?? []).compactMap { $0["path"]?.string }
+    }
+    let seen = Set(touched)
+    touched.append(contentsOf: merge.restore.keys.sorted().filter { !seen.contains($0) })
+    for path in merge.conflicts.keys {
+      try removeSideFiles(st, path)
+    }
+    // Folders whose files were all downloaded get theirs back whole, as the
+    // sync wrote them: an abort leaves no placeholder where a file was.
+    let downloaded = st.full ? Set<String>() : downloadedFolders(st, among: Set(touched.map(parent)))
     var placed = Set<String>()
     var restored = 0
-    for change in upstream["items"]?.array ?? [] {
-      let path = change["path"]?.string ?? ""
-      if !view.covers(path) { continue }
+    for path in touched {
+      if path.isEmpty || !view.covers(path) { continue }
       restored += 1
       let full = diskPath(st.filesRootURL, path)
       switch merge.restore[path] {
@@ -3240,7 +3331,9 @@ public actor Workspace {
         if let entry = try await view.entry(api: api, at: merge.from, path: path),
           !entry.isDirectory
         {
-          try await place(st, path: path, at: merge.from, placed: &placed)
+          try await place(
+            st, path: path, at: merge.from, placed: &placed,
+            materialize: st.full || downloaded.contains(parent(path)))
         } else if FileManager.default.fileExists(atPath: full.path(percentEncoded: false)) {
           do {
             try FileManager.default.removeItem(at: full)
@@ -3253,6 +3346,7 @@ public actor Workspace {
     try await update { state in
       state.base = merge.from
       state.merge = nil
+      state.origin = nil
     }
     if !st.full {
       await platform.changed(workspace: self)
@@ -3271,10 +3365,15 @@ public actor Workspace {
   /// actor's queue; every merge write already went to the state file, so
   /// that file is the freshest copy, as `state()` merges it in Rust.
   public nonisolated func conflicts(only: [String]) -> [ConflictEntry] {
-    (store.loadWorkspace(id: workspaceId)?.merge?.conflicts ?? [:])
+    guard let st = store.loadWorkspace(id: workspaceId) else { return [] }
+    return (st.merge?.conflicts ?? [:])
       .filter { within($0.key, only: only) }
       .sorted { $0.key < $1.key }
-      .map { ConflictEntry(path: $0.key, conflict: $0.value) }
+      .map { path, conflict in
+        var entry = ConflictEntry(path: path, conflict: conflict)
+        entry.remains = remains(st, path, conflict).note
+        return entry
+      }
   }
 
   /// Marks the conflicts at or under `only` resolved, as `git add` does:
@@ -3285,6 +3384,12 @@ public actor Workspace {
     defer { releaseOperation() }
     let st = state()
     let done = (st.merge?.conflicts.keys.sorted() ?? []).filter { within($0, only: only) }
+    for path in done {
+      try removeSideFiles(st, path)
+      if let marked = st.merge?.conflicts[path]?.marked {
+        rememberResolution(marked: marked, resolved: diskPath(st.filesRootURL, path))
+      }
+    }
     try await update { state in
       for path in done {
         state.merge?.conflicts.removeValue(forKey: path)
@@ -3310,6 +3415,7 @@ public actor Workspace {
     }
     for (path, blob) in picked {
       let full = diskPath(st.filesRootURL, path)
+      try removeSideFiles(st, path)
       if let blob {
         try await ensureDirectory(parent(path))
         // Main's side is a link when main has one there; ours is a link
@@ -3347,12 +3453,14 @@ public actor Workspace {
     return side
   }
 
-  /// Fails, naming them, when a conflict is unresolved.
-  private func refuseUnresolved(_ what: String) throws {
-    let st = state()
-    guard let merge = st.merge, !merge.conflicts.isEmpty else { return }
+  /// Ends the conflicts whose files are resolved, and fails, naming each
+  /// with what it still needs, when one is not.
+  func refuseUnresolved(_ what: String) async throws {
+    let open = try await settleConflicts()
+    guard !open.isEmpty else { return }
+    let list = open.map { "\($0.path): \($0.remains.note)" }.joined(separator: "; ")
     throw ClientError(
-      "\(what) refused: unresolved conflicts in \(merge.conflicts.keys.sorted().joined(separator: ", ")); resolve them (`cairn add`, `cairn checkout --ours|--theirs`) or run `cairn merge --abort`")
+      "\(what) refused: unresolved conflicts: \(list). `cairn checkout --ours|--theirs <path>` takes one side; `cairn merge --abort` undoes the merge")
   }
 
   /// Puts what main has at `path` on disk, as a placeholder: under the
@@ -3486,6 +3594,8 @@ public actor Workspace {
     defer { releaseOperation() }
     let st = state()
     let specs = only.isEmpty ? [st.prefix] : only
+    // Recorded first: however this ends, an unfinished download shows.
+    try await update { state in state.fetching.formUnion(specs) }
     for spec in specs {
       try await ensureDirectory(parent(spec))
     }
@@ -3497,7 +3607,9 @@ public actor Workspace {
     var placeholders: [(path: String, entry: ViewEntry)] = []
     for target in targets {
       let full = diskPath(st.filesRootURL, target.path)
-      if hasXattr(full, BackingAttributes.blob) {
+      // Only Cairn's own placeholders: a file copied in with the marker
+      // holds the user's work and is never overwritten.
+      if let meta = try FileStat.lookup(full), isPlaceholder(full, meta) {
         placeholders.append(target)
       }
     }
@@ -3733,6 +3845,14 @@ public actor Workspace {
       default:
         break
       }
+    }
+    // Into the files, as a sync leaves them: markers with main first and
+    // the request's lines last, or both sides beside the file.
+    let labels = MergeLabels(main: "main (seq \(st.base))", base: "base", ours: "request #\(changeset)")
+    for (path, conflict) in conflicts.sorted(by: { $0.key < $1.key }) {
+      conflicts[path] = try await materializeConflict(
+        st, path: path, conflict: conflict, first: conflict.theirs, last: conflict.ours,
+        labels: labels, linked: false)
     }
     let marked = conflicts.sorted { $0.key < $1.key }
       .map { "\($0.key) (\($0.value.kind.label))" }
@@ -3975,6 +4095,20 @@ func joinFileSystemPath(_ directory: String, _ name: String) -> String {
 /// monorepo scale: Foundation's listing stats every child on Linux, doubling
 /// the metadata syscalls of a clean status scan before the scanner's own
 /// `lstat` even starts.
+/// Whether the folder at `url` has any entry: one read of its first names,
+/// never a whole listing.
+func holdsEntries(_ url: URL) -> Bool {
+  guard let stream = opendir(url.path(percentEncoded: false)) else { return false }
+  defer { closedir(stream) }
+  while let entry = readdir(stream) {
+    let isDot = withUnsafeBytes(of: entry.pointee.d_name) { bytes in
+      bytes[0] == 0x2E && (bytes[1] == 0 || (bytes[1] == 0x2E && bytes[2] == 0))
+    }
+    if !isDot { return true }
+  }
+  return false
+}
+
 func listDirectory(_ url: URL) -> [String]? {
   guard let stream = opendir(url.path(percentEncoded: false)) else { return nil }
   defer { closedir(stream) }
@@ -4161,9 +4295,7 @@ func writeThrough(_ full: URL, _ bytes: Data) throws {
       throw posixFailure("replace link", path: full)
     }
   }
-  if let meta = try FileStat.lookupFollowing(full),
-    meta.isFile && hasXattr(full, BackingAttributes.blob)
-  {
+  if let meta = try FileStat.lookupFollowing(full), isPlaceholder(full, meta) {
     do {
       try FileManager.default.removeItem(at: full)
     } catch {
@@ -4317,6 +4449,8 @@ func conflictEntryValue(_ entry: ConflictEntry) -> JSONValue {
     "ours": entry.ours.map { .string($0) } ?? .null,
     "theirs": entry.theirs.map { .string($0) } ?? .null,
     "movedTo": entry.movedTo.map { .array($0.map { .string($0) }) } ?? .null,
+    "remains": entry.remains.map { .string($0) } ?? .null,
+    "sideFiles": entry.sideFiles.map { .array($0.map { .string($0) }) } ?? .null,
   ])
 }
 

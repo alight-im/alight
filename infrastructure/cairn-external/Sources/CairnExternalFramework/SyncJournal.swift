@@ -97,9 +97,15 @@ struct SyncJournal: Sendable {
               }
             }
             if record.before == .file {
-              try manager.copyItem(at: backup, to: full)
               if let placeholder = record.placeholder {
-                try setXattr(full, BackingAttributes.blob, Data(placeholder.utf8))
+                // A placeholder comes back as one (sparse, marked), never as
+                // a copy whose zeros would read as contents.
+                let backed = try FileStat.lookup(backup)
+                try writeSparsePlaceholder(
+                  full, blob: placeholder, size: backed?.size ?? 0,
+                  executable: backed?.isExecutable ?? false)
+              } else {
+                try manager.copyItem(at: backup, to: full)
               }
             }
           }

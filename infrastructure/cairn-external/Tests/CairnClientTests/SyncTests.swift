@@ -12,7 +12,7 @@ import Testing
 // MARK: - a server with history
 
 /// One file or link of a snapshot.
-private struct FakeFile: Sendable {
+struct FakeFile: Sendable {
   var bytes: Data
   var link = false
   var executable = false
@@ -20,9 +20,11 @@ private struct FakeFile: Sendable {
 
 /// A `WorkspaceApi` holding a whole history: one snapshot per sequence. It
 /// answers the routes a sync, a push and a status use.
-private actor HistoryApi: WorkspaceApi {
+actor HistoryApi: WorkspaceApi {
   var snapshots: [UInt64: [String: FakeFile]]
   var pushedOps: [JSONValue] = []
+  /// The body of the last request opened.
+  var pushedBody: JSONValue?
   /// What `main` answers; nil means the latest sequence.
   var reportedMain: UInt64?
 
@@ -132,6 +134,7 @@ private actor HistoryApi: WorkspaceApi {
   func post(_ path: String, body: JSONValue) async throws -> JSONValue {
     if path.hasSuffix("/changesets") {
       pushedOps = body["ops"]?.array ?? []
+      pushedBody = body
     }
     return .object(["changeset": .object(["id": .number(7)]), "revision": .number(1)])
   }
@@ -147,7 +150,7 @@ private actor HistoryApi: WorkspaceApi {
   func pushed() -> [JSONValue] { pushedOps }
 }
 
-private struct SyncFixture {
+struct SyncFixture {
   var workspace: Workspace
   var root: URL
   var scratch: URL
@@ -155,8 +158,9 @@ private struct SyncFixture {
 
 /// A workspace at `base`, every folder on the way to `filled` filled and
 /// its files written whole (as `cairn fetch` would leave them).
-private func makeWorkspace(
-  _ api: HistoryApi, base: UInt64, filled: [String: FakeFile], fetched: Set<String> = []
+func makeWorkspace(
+  _ api: HistoryApi, base: UInt64, filled: [String: FakeFile], fetched: Set<String> = [],
+  home: URL? = nil
 ) throws -> SyncFixture {
   let scratch = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-sync-\(UUID().uuidString)", isDirectory: true)
@@ -186,14 +190,14 @@ private func makeWorkspace(
     api: api,
     cache: BlobCache(directory: scratch.appendingPathComponent("blobs", isDirectory: true)),
     state: state,
-    store: LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true)))
+    store: LocalStore(home: home ?? scratch.appendingPathComponent("home", isDirectory: true)))
   return SyncFixture(workspace: workspace, root: root, scratch: scratch)
 }
 
-private func text(_ string: String) -> FakeFile { FakeFile(bytes: Data(string.utf8)) }
-private func link(_ target: String) -> FakeFile { FakeFile(bytes: Data(target.utf8), link: true) }
+func text(_ string: String) -> FakeFile { FakeFile(bytes: Data(string.utf8)) }
+func link(_ target: String) -> FakeFile { FakeFile(bytes: Data(target.utf8), link: true) }
 
-private func read(_ url: URL) throws -> String {
+func read(_ url: URL) throws -> String {
   String(decoding: try Data(contentsOf: url), as: UTF8.self)
 }
 

@@ -834,10 +834,18 @@ public actor Daemon {
   private var connections: [String: any ProjectionConnection] = [:]
   /// Whether the workspaces mounted before are still being reconnected.
   private var restoring = true
+  /// The roots (normalized) of the workspaces mounted before that are not
+  /// reconnected yet. A command waits only for its own workspace: one slow
+  /// reconnect, or a slow platform call before it, never holds commands for
+  /// every other workspace or for folders that are no workspace at all.
+  private var pendingRoots: Set<String> = []
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
   private var stopping = false
   /// Set by the control loop: when the last request arrived (epoch seconds).
   private var lastRequestAt = Control.nowSecs()
+  /// Removes the app's File Provider domains. They are the machine's, not
+  /// this home's: only a home that had a workspace in one removes them.
+  private let removeFileProviderDomains: @Sendable (LocalStore) async throws -> Void
 
   public init() throws {
     // Following the file, not a copy read once: a daemon runs for days,
@@ -855,11 +863,23 @@ public actor Daemon {
     }
     self.cache = BlobCache()
     self.store = LocalStore()
+    self.removeFileProviderDomains = Self.removeAppDomains
+  }
+
+  /// The real removal: every Cairn File Provider domain of this user.
+  private static let removeAppDomains: @Sendable (LocalStore) async throws -> Void = { store in
+    #if canImport(FileProvider)
+      try await FileProviderProjection(store: store).removeAllDomains()
+    #endif
   }
 
   /// A daemon over the Cairn home `store` talking to `api`: for tests,
   /// which drive `handle` the way the command line does.
-  init(store: LocalStore, api: any WorkspaceApi) {
+  init(
+    store: LocalStore, api: any WorkspaceApi,
+    removeFileProviderDomains: @escaping @Sendable (LocalStore) async throws -> Void = { _ in }
+  ) {
+    self.removeFileProviderDomains = removeFileProviderDomains
     self.api = api
     self.settings = { ("test", "") }
     self.binary = nil
@@ -871,19 +891,29 @@ public actor Daemon {
   /// Reconnects every workspace mounted before.
   public func restore() async {
     restoring = true
+    pendingRoots = Set(
+      store.loadWorkspaces().filter { $0.pruned == nil }.map { Control.norm($0.root) })
     await leaveFileProvider()
     await reconnectAll()
+    pendingRoots = []
     restoring = false
   }
 
   /// File Provider is off: a workspace still rooted inside a Cairn domain
   /// under `~/Library/CloudStorage` moves to plain backing — its shadow's
-  /// materialized files go to the folder it was mounted at — and every
-  /// registered domain goes with the extension's life behind it.
-  private func leaveFileProvider() async {
+  /// materialized files go to the folder it was mounted at — and the
+  /// registered domains go with the extension's life behind it.
+  ///
+  /// The domains are registered for the user, not for a Cairn home, so
+  /// they are removed only by a home that had a workspace in one, as part
+  /// of moving it out. Any other daemon (a second home, a test, a fresh
+  /// build run beside the installed one) leaves them alone: removing them
+  /// from there pulled the domain out from under the home still using it.
+  func leaveFileProvider() async {
+    let inProvider = store.loadWorkspaces().filter { $0.root.contains("/Library/CloudStorage/") }
+    guard !inProvider.isEmpty else { return }
     #if canImport(FileProvider)
-      for var state in store.loadWorkspaces()
-      where state.root.contains("/Library/CloudStorage/") {
+      for var state in inProvider {
         let from = state.root
         let root = migrationRoot(for: state)
         do {
@@ -899,13 +929,13 @@ public actor Daemon {
             "cairnd: could not move \(from) out of File Provider: \(error)\n".utf8))
         }
       }
+    #endif
       do {
-        try await FileProviderProjection(store: store).removeAllDomains()
+        try await removeFileProviderDomains(store)
       } catch {
         FileHandle.standardError.write(Data(
           "cairnd: could not remove Cairn File Provider domains: \(error)\n".utf8))
       }
-    #endif
   }
 
   /// The real folder a File Provider workspace's files move to: the
@@ -943,6 +973,7 @@ public actor Daemon {
         continue
       }
       let started = ContinuousClock.now
+      defer { pendingRoots.remove(Control.norm(state.root)) }
       do {
         let mount = try await connect(state)
         // macOS may hold item metadata from an older provider build.
@@ -1020,10 +1051,11 @@ public actor Daemon {
   }
 
   /// The workspace containing `cwd`. Right after the daemon starts, the
-  /// workspaces mounted before are still reconnecting; one not live yet is
-  /// waited for rather than reported missing. Kept `nonisolated` so waiting
+  /// workspaces mounted before are still reconnecting; when `cwd` is in
+  /// one not live yet, it is waited for rather than reported missing. Any
+  /// other folder is answered at once. Kept `nonisolated` so waiting
   /// requests do not serialize on the actor.
-  private nonisolated func find(_ cwd: String) async throws -> Workspace {
+  nonisolated func find(_ cwd: String) async throws -> Workspace {
     let deadline = ContinuousClock.now + .seconds(120)
     while true {
       do {
@@ -1032,7 +1064,7 @@ public actor Daemon {
         mount.noteUse()
         return mount
       } catch {
-        if await !restoringFlag() || ContinuousClock.now > deadline {
+        if await !stillReconnecting(cwd) || ContinuousClock.now > deadline {
           throw error
         }
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -1040,8 +1072,11 @@ public actor Daemon {
     }
   }
 
-  private func restoringFlag() -> Bool {
-    restoring
+  /// Whether `cwd` is inside a workspace that is still reconnecting.
+  private func stillReconnecting(_ cwd: String) -> Bool {
+    guard restoring else { return false }
+    let here = Control.norm(cwd)
+    return pendingRoots.contains { root in here == root || here.hasPrefix(root + "\\") }
   }
 
   private func findLive(_ cwd: String) async throws -> Workspace {
@@ -1511,6 +1546,20 @@ public actor Daemon {
       ])
     case "resolve":
       return try await resolve(body)
+    case "revert":
+      // A revert or reapply plan the server worked out for this
+      // workspace's base, written in as local edits and conflicts.
+      let mount = try await find(try here())
+      guard let plan = body["plan"], plan != .null else { throw ClientError("plan is required") }
+      return try await mount.applyRevert(plan)
+    case "workspace":
+      // Which workspace `cwd` is in: its repository and base.
+      let state = await (try await find(try here())).state()
+      return .object([
+        "repo": .string(state.repo),
+        "base": .number(Double(state.base)),
+        "root": .string(state.root),
+      ])
     case "pin":
       return try await pin(body)
     case "convert" where body["to"]?.string == "plain":
@@ -2169,5 +2218,7 @@ private func conflictObject(_ conflict: ConflictEntry) -> JSONValue {
     "ours": conflict.ours.map { .string($0) } ?? .null,
     "theirs": conflict.theirs.map { .string($0) } ?? .null,
     "movedTo": conflict.movedTo.map { .array($0.map { .string($0) }) } ?? .null,
+    "remains": conflict.remains.map { .string($0) } ?? .null,
+    "sideFiles": conflict.sideFiles.map { .array($0.map { .string($0) }) } ?? .null,
   ])
 }

@@ -67,9 +67,9 @@ public enum Agent {
 
       \(list)
 
-      The file on disk is the changeset request's version; no conflict markers are written. The other versions are kept by Cairn: `cairn show :1:<path>` prints the file before either change, `cairn show :2:<path>` the changeset request's version and `cairn show :3:<path>` what is on main now (`cairn diff <path>` compares the two sides).
+      Each text file holds the hunks that did not merge between git's diff3 conflict markers: `<<<<<<< main (seq N)` starts main's lines, `||||||| base` the lines both started from, `=======` the changeset request's lines, and `>>>>>>> request #<id>` ends the hunk. A binary file, a link or a file one side deleted keeps the request's version, with the two sides beside it as `<path>~ours` (the request's) and `<path>~theirs` (main's). `cairn show :1:<path>`, `:2:` and `:3:` print the base, the request's and main's version whole.
 
-      Edit each file so it keeps the intent of both sides and change nothing else, then run `cairn add <path>` for it. Or take one side whole with `cairn checkout --ours <path>` (the changeset request's) or `--theirs <path>` (main's). A note in parentheses after a file name says how it conflicts: for "deleted by us" or "deleted by them" decide whether the file should exist.
+      Edit each file so it keeps the intent of both sides and change nothing else: remove every marker line, or make the file right and delete its `~ours`/`~theirs` files. `cairn status` lists what is left. Or take one side whole with `cairn checkout --ours <path>` (the changeset request's) or `--theirs <path>` (main's). A note in parentheses after a file name says how it conflicts: for "deleted by us" or "deleted by them" decide whether the file should exist. Push refuses while any marker or side file remains.
 
       What the changeset request is for:
       \(description)

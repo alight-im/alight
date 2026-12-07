@@ -296,16 +296,14 @@ public enum Cli {
     switch name {
     case "commit", "stage":
       return "Cairn has no commits or staging area; `cairn push -m <title>` sends your changes as a changeset request"
-    case "rebase":
-      return "`cairn sync` moves the workspace to current main"
     case "clone":
       return "`cairn mount <repo> <folder>` makes a workspace"
     case "pr", "mr":
       return "changeset requests are `cairn changesets`, `cairn review`, `cairn approve`"
     case "branch", "switch", "tag":
       return "Cairn has one line of history and no branches; releases are `cairn release`"
-    case "restore", "reset", "stash", "revert":
-      return "edit the files back, or `cairn unmount` and mount again; the server never loses history; `cairn merge --abort` undoes a sync"
+    case "restore", "reset", "stash":
+      return "edit the files back, or `cairn unmount` and mount again; the server never loses history; `cairn merge --abort` undoes a sync; `cairn revert <sequence>` undoes a landed change"
     case "blame", "grep":
       return "not available; `cairn cat <repo> <path>` reads a file at main or `--at N`"
     case "ls-files":
@@ -467,9 +465,11 @@ public enum Cli {
       name: "sync", aliases: ["merge", "pull"], group: "Workspaces", usage: "[--abort]",
       summary: "move the workspace to current main, keeping local edits",
       details: """
-        Like `git pull`. A path that changed here and on main in a way that does not merge is a conflict: the file keeps your
-        version (never conflict markers), the command lists it and exits 1, and `cairn status` shows it as unmerged until you
-        resolve it (`cairn add`, `cairn checkout --ours|--theirs`). `--abort` undoes the sync.
+        Like `git pull`. A path that changed here and on main in a way that does not merge is a conflict, written into the
+        file as git does: text gets diff3 markers (`<<<<<<< main (seq N)`, `||||||| base`, `=======`, `>>>>>>> your change`),
+        anything else keeps your version with both sides beside it as `path~ours` and `path~theirs`. The command lists each
+        one and exits 1; `cairn status` shows it as unmerged until no marker or side file is left. Resolve by editing, then
+        `cairn push`; `cairn checkout --ours|--theirs` takes one side whole. `--abort` undoes the sync.
         """,
       min: 0, max: 0,
       flags: [Flag(long: "abort", help: "return to how the workspace was before the sync that left conflicts")]),
@@ -526,6 +526,49 @@ public enum Cli {
         Flag(long: "to", value: "ID", help: "another revision of request ID"),
         Flag(long: "on", value: "ID", help: "a new request stacked on request ID; it lands after it"),
         pathListFlag,
+      ]),
+    Spec(
+      name: "revert", group: "Workspaces",
+      usage: "<sequence | #request>... [--path P] [--no-push | --into <id>] [-m <title>]",
+      summary: "undo landed changes on top of current main, as a new changeset request",
+      details: """
+        Builds the inverse of each landed sequence (or of the sequence a landed request #N landed as)
+        on top of current main and opens it as a changeset request titled "Revert: <original title>",
+        linked to what it reverts. Each touched file is merged three ways (base: the file as the change
+        left it; ours: main now; theirs: the file before the change), so later edits to the same files
+        survive. Several sequences revert as one request, newest first. Without a workspace it runs on
+        the server; when it conflicts, it is written into the workspace you run it in: conflict markers
+        in text files, `path~ours`/`path~theirs` beside anything else. Edit them away and `cairn push`.
+        --no-push writes the result into this workspace as local edits (a later `cairn push` opens the
+        request, titled and linked); --into adds it to an existing request of this workspace.
+        """,
+      min: 1, max: nil,
+      flags: [
+        Flag(long: "repo", value: "REPO", help: "the repository (default: this workspace's)"),
+        pathListFlag,
+        Flag(long: "no-push", help: "only write it into this workspace, as local edits"),
+        Flag(long: "into", value: "ID", help: "push it as another revision of request ID"),
+        messageFlag,
+        Flag(long: "description", value: "TEXT", help: "the request's description"),
+      ]),
+    Spec(
+      name: "reapply", aliases: ["cherry-pick"], group: "Workspaces",
+      usage: "<sequence | #request>... [--path P] [--no-push | --into <id>] [-m <title>]",
+      summary: "apply landed changes again on top of current main (a revert's original, for a revert)",
+      details: """
+        The same as `cairn revert`, the other way: each file goes from how it was before the change
+        towards how the change left it, merged three ways onto current main. Reapplying a revert
+        reapplies what it undid; reverting a revert gives the same files. The request is titled
+        "Reapply: <original title>".
+        """,
+      min: 1, max: nil,
+      flags: [
+        Flag(long: "repo", value: "REPO", help: "the repository (default: this workspace's)"),
+        pathListFlag,
+        Flag(long: "no-push", help: "only write it into this workspace, as local edits"),
+        Flag(long: "into", value: "ID", help: "push it as another revision of request ID"),
+        messageFlag,
+        Flag(long: "description", value: "TEXT", help: "the request's description"),
       ]),
     Spec(
       name: "keep-downloaded", group: "Workspaces", usage: "[on|off]",
@@ -604,6 +647,17 @@ public enum Cli {
       summary: "approve a changeset request (all its files, or the given paths)",
       details: "Once every file is covered the request queues and lands on main.",
       min: 2, max: 2, flags: [pathListFlag]),
+    Spec(
+      name: "rebase", group: "Review", usage: "<repo> <id>",
+      summary: "re-merge a changeset request onto current main, on the server",
+      details: """
+        Merges the request's latest revision onto main as it is now, path by path, with the lander's
+        three-way rules, without a workspace. A clean merge is pushed as a new revision built on main
+        (it goes back to review); a conflicted one changes nothing and lists each conflicted file with
+        its conflict markers (main first, the request's lines last). To resolve those, `cairn sync`
+        the request's workspace (or `cairn claim` its task) and edit the markers away.
+        """,
+      min: 2, max: 2, flags: [jsonFlag]),
     Spec(
       name: "abandon", group: "Review", usage: "<repo> <id>", summary: "abandon a changeset request",
       min: 2, max: 2, flags: []),

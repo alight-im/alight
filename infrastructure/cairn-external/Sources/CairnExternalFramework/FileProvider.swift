@@ -1222,9 +1222,7 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
     // path: a rename that moved the sparse file would keep pointing at the
     // old blob, so materialize the new contents instead.
     var remotePlaceholder: (contents: Data, executable: Bool)?
-    if (try FileStat.lookupFollowing(from))?.isFile == true,
-      hasXattr(from, BackingAttributes.blob)
-    {
+    if let metadata = try FileStat.lookupFollowing(from), isPlaceholder(from, metadata) {
       guard let entry = try await workspace.providerSnapshot()[oldPath] else {
         throw ClientError("no such Cairn item: \(oldPath)")
       }

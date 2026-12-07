@@ -666,7 +666,7 @@ private func dropPlaceholders(in dir: URL) throws -> Bool {
         _ = rmdir(child.path(percentEncoded: false))
         continue
       }
-    } else if metadata.isFile && hasXattr(child, BackingAttributes.blob) {
+    } else if isPlaceholder(child, metadata) {
       if unlink(child.path(percentEncoded: false)) != 0 {
         throw posixFailure("remove", path: child)
       }
@@ -709,9 +709,26 @@ func updateBackingFile(at full: URL, entry: ViewEntry) throws {
   try writePlaceholder(full, entry)
 }
 
-/// `backing.rs`'s `is_dehydrated`: a real file carrying its blob id.
+/// `backing.rs`'s `is_dehydrated`: a placeholder whose contents never came
+/// down (see ``isPlaceholder(_:_:)``).
 func backingIsDehydrated(_ path: URL, _ metadata: FileStat) -> Bool {
-  metadata.isFile && hasXattr(path, BackingAttributes.blob)
+  isPlaceholder(path, metadata)
+}
+
+/// Whether the file at `path` is a placeholder Cairn wrote: it carries the
+/// blob marker and the file system holds none of its bytes.
+///
+/// The marker alone proves nothing about the contents. Copies carry
+/// extended attributes (Finder, `cp`, `cp -p`, `rsync -X`), so a file
+/// copied from another workspace arrives marked; and writing into a
+/// placeholder keeps its marker. Such a file holds the user's work: it
+/// must show in status and push, and must never be removed, repointed or
+/// overwritten as a placeholder would be. Cairn makes every placeholder
+/// sparse (`ftruncate`, no data written), so one that holds data is not
+/// one, whatever its attributes say. (An empty marked file stays a
+/// placeholder: a placeholder whose size was not known is made empty.)
+func isPlaceholder(_ path: URL, _ metadata: FileStat) -> Bool {
+  metadata.isFile && metadata.allocatedBytes == 0 && hasXattr(path, BackingAttributes.blob)
 }
 
 /// `symlink_metadata(...).is_ok()` — anything at `path`, even a broken link.
@@ -744,20 +761,28 @@ private func writePlaceholder(_ full: URL, _ entry: ViewEntry) throws {
     }
     try setXattr(full, BackingAttributes.unfilled, Data(entry.id.utf8))
   } else {
-    let descriptor = open(
-      full.path(percentEncoded: false), O_WRONLY | O_CREAT | O_EXCL, 0o666)
-    guard descriptor >= 0 else {
-      throw ClientError("create \(full.path(percentEncoded: false))", underlying: posixError())
-    }
-    defer { close(descriptor) }
-    if ftruncate(descriptor, off_t(entry.size ?? 0)) != 0 {
-      throw posixFailure("size", path: full)
-    }
-    if fchmod(descriptor, mode_t(entry.executable ? 0o755 : 0o644)) != 0 {
-      throw posixFailure("set mode of", path: full)
-    }
-    try setXattr(full, BackingAttributes.blob, Data(entry.id.utf8))
+    try writeSparsePlaceholder(
+      full, blob: entry.id, size: entry.size ?? 0, executable: entry.executable)
   }
+}
+
+/// Creates a new placeholder file at `full`: `size` bytes, none of them
+/// written (sparse), marked with `blob`. The only way Cairn makes one, so
+/// every placeholder satisfies ``isPlaceholder(_:_:)``.
+func writeSparsePlaceholder(_ full: URL, blob: String, size: UInt64, executable: Bool) throws {
+  let descriptor = open(
+    full.path(percentEncoded: false), O_WRONLY | O_CREAT | O_EXCL, 0o666)
+  guard descriptor >= 0 else {
+    throw ClientError("create \(full.path(percentEncoded: false))", underlying: posixError())
+  }
+  defer { close(descriptor) }
+  if ftruncate(descriptor, off_t(size)) != 0 {
+    throw posixFailure("size", path: full)
+  }
+  if fchmod(descriptor, mode_t(executable ? 0o755 : 0o644)) != 0 {
+    throw posixFailure("set mode of", path: full)
+  }
+  try setXattr(full, BackingAttributes.blob, Data(blob.utf8))
 }
 
 /// `errno` as a `ClientError`.
@@ -1056,7 +1081,10 @@ public actor InodeJournal {
 /// The blob a placeholder stands for, `nil` for a file whose contents are
 /// on disk.
 func placeholderBlob(_ file: URL) -> String? {
-  getXattr(file, BackingAttributes.blob).flatMap { String(data: $0, encoding: .utf8) }
+  guard let metadata = try? FileStat.lookupFollowing(file), isPlaceholder(file, metadata) else {
+    return nil
+  }
+  return getXattr(file, BackingAttributes.blob).flatMap { String(data: $0, encoding: .utf8) }
 }
 
 /// A file opened for one read (`Backing.openForReading`).
@@ -1435,9 +1463,10 @@ public struct Backing: Sendable {
   /// orphan), serialized on `lockKey`. Attributes set on the placeholder
   /// through the workspace come along.
   private func hydrate(file full: URL, lockKey: String) async throws {
-    guard hasXattr(full, BackingAttributes.blob) else { return }
+    guard let found = try FileStat.lookupFollowing(full), isPlaceholder(full, found) else { return }
     try await underLock(lockKey) {
-      guard let id = getXattr(full, BackingAttributes.blob)
+      guard let current = try FileStat.lookupFollowing(full), isPlaceholder(full, current),
+        let id = getXattr(full, BackingAttributes.blob)
         .flatMap({ String(data: $0, encoding: .utf8) })
       else {
         return
@@ -2263,8 +2292,7 @@ public struct BackingPlatform: WorkspacePlatform {
       try writeLink(file, target: try await fetch())
       return
     }
-    let metadata = try FileStat.lookup(file)
-    if metadata?.isFile == true, hasXattr(file, BackingAttributes.blob) {
+    if let metadata = try FileStat.lookup(file), isPlaceholder(file, metadata) {
       try updateBackingFile(at: file, entry: entry)
       return
     }
