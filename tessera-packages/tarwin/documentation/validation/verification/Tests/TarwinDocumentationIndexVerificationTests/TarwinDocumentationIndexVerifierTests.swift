@@ -994,140 +994,6 @@ enum TestPage {
     )
   }
 
-  func testCatalogueIntegrationIsEmptyWhenTheCatalogueIsComplete() throws {
-    let root = try makeTarwinFixture()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let indexText = try String(
-      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
-      encoding: .utf8
-    )
-
-    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
-      indexText: indexText,
-      documentationRoot: root.appendingPathComponent("documentation").path
-    )
-
-    XCTAssertTrue(integration.missingRows.isEmpty, integration.missingRows.joined(separator: "\n"))
-  }
-
-  func testCatalogueIntegrationEmitsTheExactAuditedRowForAnUncataloguedPage() throws {
-    let root = try makeTarwinFixture()
-    defer { try? FileManager.default.removeItem(at: root) }
-    try writeFixture(
-      ##"""
-      import DocKit
-
-      @DocPage(title: "Uncatalogued probe", path: "tarwin/validation/uncatalogued-probe")
-      enum UncataloguedProbe {
-          static let content: [DocNode] = DocContentBuilder.build {
-              DocMarkdown(#"""
-              Newly landed navigation.
-              """#)
-          }
-      }
-      """##,
-      to: root.appendingPathComponent("documentation/validation/UncataloguedProbe.swift")
-    )
-    let indexText = try String(
-      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
-      encoding: .utf8
-    )
-
-    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
-      indexText: indexText,
-      documentationRoot: root.appendingPathComponent("documentation").path
-    )
-
-    XCTAssertEqual(
-      integration.missingRows,
-      [#"        DocLink(title: "Uncatalogued probe (`tarwin/validation/uncatalogued-probe`) — `validation/UncataloguedProbe.swift`.", destination: "doc:tarwin/validation/uncatalogued-probe")"#]
-    )
-  }
-
-  func testCatalogueIntegrationEscapesTheEmittedRowStringLiteral() throws {
-    let root = try makeTarwinFixture()
-    defer { try? FileManager.default.removeItem(at: root) }
-    try writeFixture(
-      ##"""
-      import DocKit
-
-      @DocPage(title: "Quoted \"probe\" title", path: "tarwin/validation/quoted-probe")
-      enum QuotedProbe {
-          static let content: [DocNode] = DocContentBuilder.build {
-          }
-      }
-      """##,
-      to: root.appendingPathComponent("documentation/validation/QuotedProbe.swift")
-    )
-    let indexText = try String(
-      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
-      encoding: .utf8
-    )
-
-    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
-      indexText: indexText,
-      documentationRoot: root.appendingPathComponent("documentation").path
-    )
-
-    XCTAssertEqual(
-      integration.missingRows,
-      [#"        DocLink(title: "Quoted \"probe\" title (`tarwin/validation/quoted-probe`) — `validation/QuotedProbe.swift`.", destination: "doc:tarwin/validation/quoted-probe")"#]
-    )
-  }
-
-  func testCatalogueIntegrationNamesAStaleCataloguedFile() throws {
-    let root = try makeTarwinFixture()
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.removeItem(
-      at: root.appendingPathComponent("documentation/validation/GuideExtras.swift")
-    )
-    let indexText = try String(
-      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
-      encoding: .utf8
-    )
-
-    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
-      indexText: indexText,
-      documentationRoot: root.appendingPathComponent("documentation").path
-    )
-
-    XCTAssertEqual(integration.staleCataloguedFiles, ["validation/GuideExtras.swift"])
-  }
-
-  func testCatalogueIntegrationCountsMatchTheFixtureTree() throws {
-    let root = try makeTarwinFixture()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let indexText = try String(
-      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
-      encoding: .utf8
-    )
-
-    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
-      indexText: indexText,
-      documentationRoot: root.appendingPathComponent("documentation").path
-    )
-
-    XCTAssertEqual(
-      [integration.nonDecisionPageCount, integration.pageUnitCount],
-      [2, 3]
-    )
-  }
-
-  func testEmitIntegrationModePerformsTheSameSuccessfulAudit() throws {
-    let root = try makeTarwinFixture()
-    defer { try? FileManager.default.removeItem(at: root) }
-    var verifier = TarwinDocumentationIndexVerifier()
-    verifier.printsFailures = false
-
-    let exitCode = verifier.run(arguments: [
-      "verify-tarwin-documentation-index",
-      "--tarwin-root", root.path,
-      "--emit-integration",
-    ])
-
-    XCTAssertEqual(exitCode, 0)
-  }
-
   func testRepairReemitsADriftedPageAndMovesTheCounts() throws {
     let root = try makeTarwinFixture()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1198,21 +1064,8 @@ enum TestPage {
       """##,
       to: root.appendingPathComponent("documentation/validation/MultilineAnnotation.swift")
     )
-    let indexText = try String(
-      contentsOf: root.appendingPathComponent("documentation/TarwinDocumentationIndex.swift"),
-      encoding: .utf8
-    )
-
-    let integration = TarwinDocumentationIndexVerifier.catalogueIntegration(
-      indexText: indexText,
-      documentationRoot: root.appendingPathComponent("documentation").path
-    )
-
-    XCTAssertEqual(integration.missingRows.count, 1)
-    XCTAssertTrue(
-      integration.missingRows.first?.contains("tarwin/validation/multiline-annotation") == true,
-      integration.missingRows.joined(separator: "\n")
-    )
+    let scan = TarwinDocumentationIndexVerifier.scanDocumentationTree(under: root.appendingPathComponent("documentation").path)
+    XCTAssertEqual(scan.annotations["validation/MultilineAnnotation.swift"]?.path, "tarwin/validation/multiline-annotation")
   }
 
   func testRepairRecountsAboveOneThousandLinesInPlainDigits() throws {
@@ -1241,23 +1094,7 @@ enum TestPage {
     XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
   }
 
-  func testTypedCatalogueRequiresARealArticleInABook() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer {
-      do { try FileManager.default.removeItem(at: root) }
-      catch { XCTFail("Unable to remove fixture: \(error)") }
-    }
-    let catalogue = "DocLink(to: Page.self)"
-    try writeFixture("enum Page: DocArticle {}", to: root.appendingPathComponent("Page.swift"))
-    XCTAssertFalse(try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: catalogue, sourceRoot: root).isEmpty)
-    try writeFixture("enum Guide: DocBook { static var contents: [Chapter] { Chapter(\"Guide\") { Page.self } } }", to: root.appendingPathComponent("Guide.swift"))
-    XCTAssertTrue(try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: catalogue, sourceRoot: root).isEmpty)
-    try writeFixture("enum OtherPage: DocArticle {}", to: root.appendingPathComponent("Page.swift"))
-    XCTAssertFalse(try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: catalogue, sourceRoot: root).isEmpty)
-  }
-
-  func testVerifierChecksMigratedLinksWithoutDiscardingLegacyChecks() throws {
+  func testAutomaticNavigationRetainsLegacyConversionChecks() throws {
     let fixture = try makeTarwinFixture()
     let container = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let tarwin = container.appendingPathComponent("tessera-packages/tarwin")
@@ -1267,26 +1104,24 @@ enum TestPage {
       do { try FileManager.default.removeItem(at: container) }
       catch { XCTFail("Unable to remove fixture: \(error)") }
     }
-    let sources = container.appendingPathComponent("docs/tessera-packages/Sources/TesseraPackagesDocumentation")
-    try writeFixture("enum Page: DocArticle {}", to: sources.appendingPathComponent("Page.swift"))
-    try writeFixture("enum Guide: DocBook { static var contents: [Chapter] { Chapter(\"Guide\") { Page.self } } }", to: sources.appendingPathComponent("TarwinDesignDecisions.swift"))
-    let sibling = sources.deletingLastPathComponent().appendingPathComponent("AnotherSubsystem")
-    try writeFixture("enum Unrelated: DocArticle {}", to: sibling.appendingPathComponent("Unrelated.swift"))
-    try writeFixture("enum OtherGuide: DocBook { static var contents: [Chapter] { Chapter(\"Other\") { Unrelated.self } } }", to: sibling.appendingPathComponent("OtherGuide.swift"))
     let index = tarwin.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
-    let original = try String(contentsOf: index, encoding: .utf8)
-    let linked = original.replacingOccurrences(of: "DocText(\"Conversion coverage\")", with: "DocLink(to: Page.self)\nDocLink(to: Unrelated.self)\nDocText(\"Conversion coverage\")")
-    try linked.write(to: index, atomically: true, encoding: .utf8)
+    let originalIndex = try String(contentsOf: index, encoding: .utf8)
+    let automaticIndex = originalIndex.replacingOccurrences(
+      of: "DocText(\"Conversion coverage\")",
+      with: "DocText(\"Navigation\").docHeading(1).tocID(\"pages\")\nDocText(\"Conversion coverage\")"
+    )
+    try automaticIndex.write(to: index, atomically: true, encoding: .utf8)
     var verifier = TarwinDocumentationIndexVerifier()
     verifier.printsFailures = false
     verifier.verify(tarwinRoot: tarwin.path)
     XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
-    try writeFixture("enum Guide: DocBook {}", to: sources.appendingPathComponent("TarwinDesignDecisions.swift"))
+    try automaticIndex.replacingOccurrences(of: "DocText(\"Conversion coverage\")", with: "DocText(\"Pages\")\nDocText(\"Conversion coverage\")")
+      .write(to: index, atomically: true, encoding: .utf8)
     verifier = TarwinDocumentationIndexVerifier()
     verifier.printsFailures = false
     verifier.verify(tarwinRoot: tarwin.path)
-    XCTAssertTrue(verifier.failures.contains { $0.check == "catalogue-typed-links" })
-    try writeFixture("enum Guide: DocBook { static var contents: [Chapter] { Chapter(\"Guide\") { Page.self } } }", to: sources.appendingPathComponent("TarwinDesignDecisions.swift"))
+    XCTAssertTrue(verifier.failures.contains { $0.check == "catalogue-navigation" })
+    try automaticIndex.write(to: index, atomically: true, encoding: .utf8)
     try writeFixture("# Guide\n\nChanged source.", to: tarwin.appendingPathComponent("docs/guide.md"))
     verifier = TarwinDocumentationIndexVerifier()
     verifier.printsFailures = false
@@ -1294,28 +1129,5 @@ enum TestPage {
     XCTAssertTrue(verifier.failures.contains { $0.check == "pair:docs/guide.md" })
   }
 
-  func testTypedCatalogueVerificationAtScale() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer {
-      do { try FileManager.default.removeItem(at: root) }
-      catch { XCTFail("Unable to remove fixture: \(error)") }
-    }
-    var links = ""
-    var placements = ""
-    for index in 0..<1_000 {
-      let name = "Page\(index)"
-      try writeFixture("enum \(name): DocArticle {}", to: root.appendingPathComponent("\(name).swift"))
-      links += "DocLink(to: \(name).self)\n"
-      placements += "\(name).self\n"
-    }
-    try writeFixture("enum Guide: DocBook { \(placements) }", to: root.appendingPathComponent("Guide.swift"))
-    measure {
-      do {
-        let problems = try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: links, sourceRoot: root)
-        XCTAssertTrue(problems.isEmpty)
-      }
-      catch { XCTFail("Typed catalogue verification failed: \(error)") }
-    }
-  }
+
 }

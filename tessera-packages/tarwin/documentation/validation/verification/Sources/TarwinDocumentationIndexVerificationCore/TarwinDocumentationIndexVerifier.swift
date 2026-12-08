@@ -1167,115 +1167,6 @@ public struct TarwinDocumentationIndexVerifier {
     Set(parseCatalogueEntries(in: indexText).map(\.filePath))
   }
 
-  /// Mechanical integration material for pages landed in the documentation
-  /// tree but not yet catalogued in the central index. The rows are emitted
-  /// in exactly the audited `DocLink` spelling with the page's annotated
-  /// title, visible DocKit path and source-file provenance, so integrating a
-  /// lane's newly landed pages is a paste of verified rows rather than a
-  /// hand-copying exercise that can drift. The count fields carry the correct
-  /// documented totals for the same request, because the index prose records
-  /// them and the audit rejects a catalogue row without its count update.
-  public struct CatalogueIntegration: Equatable {
-    public var missingRows: [String]
-    public var staleCataloguedFiles: [String]
-    public var decisionShardCounts: [String: Int]
-    public var nonDecisionPageCount: Int
-    public var decisionRootPageCount: Int
-    public var decisionGatewayPageCount: Int
-    public var decisionRowPageTotal: Int
-    public var pageUnitCount: Int
-
-    public init(
-      missingRows: [String],
-      staleCataloguedFiles: [String],
-      decisionShardCounts: [String: Int],
-      nonDecisionPageCount: Int,
-      decisionRootPageCount: Int,
-      decisionGatewayPageCount: Int,
-      decisionRowPageTotal: Int,
-      pageUnitCount: Int
-    ) {
-      self.missingRows = missingRows
-      self.staleCataloguedFiles = staleCataloguedFiles
-      self.decisionShardCounts = decisionShardCounts
-      self.nonDecisionPageCount = nonDecisionPageCount
-      self.decisionRootPageCount = decisionRootPageCount
-      self.decisionGatewayPageCount = decisionGatewayPageCount
-      self.decisionRowPageTotal = decisionRowPageTotal
-      self.pageUnitCount = pageUnitCount
-    }
-  }
-
-  /// Build the mechanical integration material by scanning the documentation
-  /// tree once and comparing it against the parsed central catalogue. A page
-  /// whose annotation is malformed has no trustworthy title or path, so it is
-  /// excluded from emission and remains an audit failure to repair first.
-  public static func catalogueIntegration(indexText: String, documentationRoot: String) -> CatalogueIntegration {
-    let scan = scanDocumentationTree(under: documentationRoot)
-    let inventory = catalogueInventory(scan: scan)
-    let entries = parseCatalogueEntries(in: indexText)
-    let cataloguedFiles = Set(entries.map(\.filePath))
-
-    var missingFiles = inventory.nonDecisionPages.union(inventory.decisionRootPages)
-    missingFiles.subtract(cataloguedFiles)
-    missingFiles.subtract(inventory.malformedAnnotationPages)
-
-    let rows = missingFiles.sorted().compactMap { file -> String? in
-      guard let annotation = scan.annotations[file] else { return nil }
-      let visibleRow = "\(annotation.title) (`\(annotation.path)`) — `\(file)`."
-      return "        DocLink(title: \"\(swiftEscape(visibleRow))\", destination: \"doc:\(annotation.path)\")"
-    }
-
-    let staleFiles = cataloguedFiles
-      .subtracting(inventory.nonDecisionPages)
-      .subtracting(inventory.decisionRootPages)
-      .sorted()
-
-    let gatewayPageCount = inventory.decisionRootPages.filter { page in
-      page.split(separator: "/").last?.hasPrefix("DecisionShard") == true
-    }.count
-
-    return CatalogueIntegration(
-      missingRows: rows,
-      staleCataloguedFiles: staleFiles,
-      decisionShardCounts: inventory.decisionRowCounts,
-      nonDecisionPageCount: inventory.nonDecisionPages.count,
-      decisionRootPageCount: inventory.decisionRootPages.count - gatewayPageCount,
-      decisionGatewayPageCount: gatewayPageCount,
-      decisionRowPageTotal: inventory.decisionRowCounts.values.reduce(0, +),
-      pageUnitCount: inventory.pageUnitCount
-    )
-  }
-
-  /// Render the integration report printed by `--emit-integration`. The row
-  /// spelling is exactly what the central index builder carries, including
-  /// the eight-space content indentation, so a lane integrates by pasting
-  /// the lines into the appropriate shard group of the catalogue.
-  public static func renderCatalogueIntegration(_ integration: CatalogueIntegration) -> String {
-    var output = ""
-    if integration.missingRows.isEmpty {
-      output += "integration: no uncatalogued pages\n"
-    } else {
-      output += "integration: \(integration.missingRows.count) uncatalogued pages, paste these rows into the matching shard groups:\n"
-      for row in integration.missingRows {
-        output += row + "\n"
-      }
-    }
-    for file in integration.staleCataloguedFiles {
-      output += "integration: stale catalogue entry naming absent page \(debug(file)); remove or repair its row\n"
-    }
-    let shards = integration.decisionShardCounts.keys.sorted().map { shard in
-      "`decisions/\(shard)` (\(integration.decisionShardCounts[shard] ?? 0) pages)"
-    }.joined(separator: ", ")
-    output += "integration counts: non-decision \(integration.nonDecisionPageCount), " +
-      "decision-root \(integration.decisionRootPageCount), " +
-      "decision-gateway \(integration.decisionGatewayPageCount), " +
-      "decision-row \(integration.decisionRowPageTotal), " +
-      "page-unit \(integration.pageUnitCount)\n"
-    output += "integration decision shards: \(shards.isEmpty ? "none" : shards)\n"
-    return output
-  }
-
   /// The outcome of a mechanical batch conversion repair. Pages are only
   /// ever rewritten through the same audited one-pair transformation; the
   /// batch driver exists because other lanes legitimately edit package-owned
@@ -1468,21 +1359,15 @@ public struct TarwinDocumentationIndexVerifier {
   public mutating func run(arguments: [String]) -> Int {
     var explicitRoot: String?
     var benchmark = false
-    var emitIntegration = false
     var index = 1
     while index < arguments.count {
       let argument = arguments[index]
       if argument == "--help" {
-        print("usage: verify-tarwin-documentation-index [--tarwin-root <tessera-packages/tarwin>] [--benchmark] [--emit-integration]")
+        print("usage: verify-tarwin-documentation-index [--tarwin-root <tessera-packages/tarwin>] [--benchmark]")
         return 0
       }
       if argument == "--benchmark" {
         benchmark = true
-        index += 1
-        continue
-      }
-      if argument == "--emit-integration" {
-        emitIntegration = true
         index += 1
         continue
       }
@@ -1527,16 +1412,6 @@ public struct TarwinDocumentationIndexVerifier {
 
     let auditStarted = Date()
     verify(tarwinRoot: tarwinRoot)
-    if emitIntegration {
-      let documentationRoot = Self.path(tarwinRoot, "documentation")
-      let indexPath = Self.path(documentationRoot, "TarwinDocumentationIndex.swift")
-      if let indexText = try? Self.readText(indexPath) {
-        let integration = Self.catalogueIntegration(indexText: indexText, documentationRoot: documentationRoot)
-        print(Self.renderCatalogueIntegration(integration), terminator: "")
-      } else {
-        print("integration: unable to read the central index at \(Self.debug(indexPath))")
-      }
-    }
     if benchmark {
       let elapsedMilliseconds = Int((Date().timeIntervalSince(auditStarted) * 1000).rounded())
       print(Self.benchmarkReport(elapsedMilliseconds: elapsedMilliseconds, statistics: statistics))
@@ -1552,17 +1427,13 @@ public struct TarwinDocumentationIndexVerifier {
   mutating func verify(tarwinRoot: String) {
     statistics = AuditStatistics()
     let documentationRoot = Self.path(tarwinRoot, "documentation")
-    let repositoryRoot = URL(fileURLWithPath: tarwinRoot, isDirectory: true)
-      .deletingLastPathComponent().deletingLastPathComponent()
-    let migratedRoot = repositoryRoot.appendingPathComponent("docs/tessera-packages/Sources/TesseraPackagesDocumentation")
-    let migratedBook = migratedRoot.appendingPathComponent("TarwinDesignDecisions.swift")
-    let usesTypedCatalogue = FileManager.default.fileExists(atPath: migratedBook.path)
     let conversionIntegrityPath = Self.path(documentationRoot, "validation/ConversionIntegrity.swift")
     let indexPath = Self.path(documentationRoot, "TarwinDocumentationIndex.swift")
 
     do {
       let conversionIntegrity = try Self.readText(conversionIntegrityPath)
       let indexText = try Self.readText(indexPath)
+      let usesAutomaticNavigation = indexText.contains(#"DocText("Navigation").docHeading(1).tocID("pages")"#)
       let pairs = Self.parsePairs(in: conversionIntegrity)
       if pairs.isEmpty {
         fail("source-map", "no source/page pairs were parsed from ConversionIntegrity.swift")
@@ -1574,7 +1445,7 @@ public struct TarwinDocumentationIndexVerifier {
         tarwinRoot: tarwinRoot,
         documentationRoot: documentationRoot
       )
-      if !usesTypedCatalogue {
+      if !usesAutomaticNavigation {
         verifyDocumentedTotals(
           label: "conversion-integrity",
           text: conversionIntegrity,
@@ -1591,13 +1462,13 @@ public struct TarwinDocumentationIndexVerifier {
         indexText: indexText,
         pairs: pairs,
         documentationRoot: documentationRoot,
-        verifyDocumentedCounts: !usesTypedCatalogue
+        verifyDocumentedCounts: !usesAutomaticNavigation
       )
       let catalogueInventory = verifyCatalogue(
         indexText: indexText,
         conversionIntegrityText: conversionIntegrity,
         documentationRoot: documentationRoot,
-        migratedRoot: usesTypedCatalogue ? migratedRoot.deletingLastPathComponent() : nil
+        automaticNavigation: usesAutomaticNavigation
       )
       statistics = AuditStatistics(
         markdownSources: markdownSourceCount,
@@ -1995,52 +1866,8 @@ public struct TarwinDocumentationIndexVerifier {
     }
   }
 
-  /// Verify that migrated typed links name an article placed in a book.
-  /// Read one source at a time so memory stays bounded by the largest page.
-  static func migratedCatalogueProblems(indexText: String, sourceRoot: URL) throws -> [String] {
-    guard let files = FileManager.default.enumerator(at: sourceRoot, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
-      throw CocoaError(.fileReadNoSuchFile)
-    }
-    let articlePattern = RegularExpression(#"\b(?:enum|struct|class)\s+(\w+)\s*:\s*Doc(?:Sectioned)?Article\b"#)
-    let bookPattern = RegularExpression(#"\b(?:enum|struct|class)\s+\w+\s*:\s*DocBook\b"#)
-    let referencePattern = RegularExpression(#"\b(\w+)\.self\b"#)
-    let linkPattern = RegularExpression(#"DocLink\(\s*to:\s*(\w+)\.self\s*\)"#)
-    var articles: [String: Int] = [:]
-    var placements: [String: Int] = [:]
-    var decisionPages = Set<String>()
-    for case let file as URL in files where file.pathExtension == "swift" {
-      guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-      let source = try String(contentsOf: file, encoding: .utf8)
-      for match in articlePattern.matches(in: source) {
-        if let name = capture(match, 1, in: source) { articles[name, default: 0] += 1 }
-      }
-      if bookPattern.firstMatch(in: source) != nil {
-        for match in referencePattern.matches(in: source) {
-          if let name = capture(match, 1, in: source) {
-            placements[name, default: 0] += 1
-            if file.lastPathComponent == "TarwinDesignDecisions.swift" { decisionPages.insert(name) }
-          }
-        }
-      }
-    }
-    let end = indexText.range(of: #"DocText("Conversion coverage")"#)?.lowerBound ?? indexText.endIndex
-    let catalogue = String(indexText[..<end])
-    var problems: [String] = []
-    var linked = Set<String>()
-    for match in linkPattern.matches(in: catalogue) {
-      guard let name = capture(match, 1, in: catalogue) else { continue }
-      if !linked.insert(name).inserted { problems.append("duplicate typed catalogue link to \(name)") }
-      if articles[name] != 1 { problems.append("typed catalogue link to \(name) does not identify exactly one article") }
-      if placements[name] != 1 { problems.append("typed catalogue link to \(name) is not placed exactly once in a documentation book") }
-    }
-    for name in decisionPages where !linked.contains(name) {
-      problems.append("decision article \(name) is absent from the catalogue")
-    }
-    return problems.sorted()
-  }
-
   @discardableResult
-  mutating func verifyCatalogue(indexText: String, conversionIntegrityText: String, documentationRoot: String, migratedRoot: URL? = nil) -> CatalogueInventory {
+  mutating func verifyCatalogue(indexText: String, conversionIntegrityText: String, documentationRoot: String, automaticNavigation: Bool = false) -> CatalogueInventory {
     let treeScan = Self.scanDocumentationTree(under: documentationRoot)
     let inventory = Self.catalogueInventory(scan: treeScan)
     let entries = Self.catalogueEntries(in: indexText)
@@ -2063,6 +1890,24 @@ public struct TarwinDocumentationIndexVerifier {
 
     if !treeScan.invalidVerificationRoots.isEmpty {
       fail("catalogue-verification-tooling", "\(treeScan.invalidVerificationRoots.count) verification directories have no Package.swift host-tool manifest and therefore cannot exempt sources from the documentation page inventory: \(Self.summarize(treeScan.invalidVerificationRoots))")
+    }
+
+    // Current navigation is derived from books. Preserve the legacy
+    // conversion and page-path checks, but do not require duplicated rows in
+    // the conversion ledger merely to make a page navigable.
+    if automaticNavigation {
+      if indexText.contains(#"DocText("Pages")"#) {
+        fail("catalogue-navigation", "the legacy index must not duplicate navigation supplied by books")
+      }
+      var owners: [String: [String]] = [:]
+      if let root = treeScan.rootAnnotation { owners[root.path, default: []].append("TarwinDocumentationIndex.swift") }
+      for (file, annotation) in inventory.pageAnnotations { owners[annotation.path, default: []].append(file) }
+      let duplicates = owners.filter { $0.value.count > 1 }
+      if !duplicates.isEmpty {
+        let summary = duplicates.keys.sorted().prefix(8).map { "\($0): \(owners[$0]?.sorted().joined(separator: ", ") ?? "")" }.joined(separator: "; ")
+        fail("catalogue-page-paths", "\(duplicates.count) DocKit page paths have multiple page files: \(summary)")
+      }
+      return inventory
     }
 
     let missingNonDecision = inventory.nonDecisionPages.subtracting(nonDecisionEntries)
@@ -2119,17 +1964,6 @@ public struct TarwinDocumentationIndexVerifier {
     }
 
     verifyCatalogueEntryDetails(indexText: indexText, inventory: inventory)
-
-    if let migratedRoot {
-      do {
-        for problem in try Self.migratedCatalogueProblems(indexText: indexText, sourceRoot: migratedRoot) {
-          fail("catalogue-typed-links", problem)
-        }
-      } catch {
-        fail("catalogue-typed-links", "unable to read typed documentation catalogue: \(error.localizedDescription)")
-      }
-      return inventory
-    }
 
     verifyDocumentedTotal(
       label: "catalogue-counts",

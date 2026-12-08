@@ -211,7 +211,7 @@ struct LogCategoryInfo {
 - Existing `log` calls keep working unchanged (implicit category).
 - No probe, smoke-test code, or temporary `print` may be committed. Use a
   category, and enable it with `KIRA_LOG` or `Log.enable` when debugging. A
-  `print` is only for a command's own output to its user (`idiomatic-kira.md`).
+  `print` is only for a command's own output to its user (the Idiomatic Kira guide under `docs/languages`).
 - Framework `print`-based debug leftovers move to a category when trivial; this
   change converts none (none were in the framework's Foundation files).
 

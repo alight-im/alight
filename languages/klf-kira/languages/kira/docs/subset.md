@@ -1003,7 +1003,7 @@ for literals or tracing reports 3400:
 - a content call with no callee.
 
 The generated [diagnostic reference](diagnostics.md) is the source for current
-codes. [Idiomatic Kira](idiomatic-kira.md) describes the intended style.
+codes. [Idiomatic Kira](../../../../../docs/languages/Sources/LanguagesDocumentation/IdiomaticKiraGuide.swift) describes the intended style.
 
 
 ## Unsafe operations (implemented; full parity not yet proven)

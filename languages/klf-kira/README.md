@@ -115,7 +115,7 @@ the detail.
 
 The standard library bundles `Foundation`, which carries the test support, and
 `Heap`. Test builds load `Test` and its runner without copying harness files.
-See [Idiomatic Kira](languages/kira/docs/idiomatic-kira.md) for the intended
+See [Idiomatic Kira](../../docs/languages/Sources/LanguagesDocumentation/IdiomaticKiraGuide.swift) for the intended
 style. Regenerate diagnostic references with `python3 tools/generate-diagnostics.py`;
 use `--check` to detect drift.
 
