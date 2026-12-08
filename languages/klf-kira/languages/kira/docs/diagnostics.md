@@ -250,7 +250,7 @@ band identifies the phase: 1xxx lexer, 2xxx parser, 3xxx semantics,
 | 3400 | error | Foundation is required here | add `import Foundation` to this file; text literals and value rendering require its runtime declarations |
 | 3401 | error | type test on a crossing family | a public family of a library, or a framework's, is a RIDL trait whose values any module may declare: `is` and `as` cannot list them, so ask the value through a member of the family instead |
 | 3402 | error | unknown annotation | the name is no built-in attribute, and no macro or property wrapper in scope takes it up: declare one by that name, import the module declaring it, or remove the annotation |
-| 3403 | error | annotation does not apply here | this built-in attribute is not written on this kind of declaration; see `docs/subset.md` for where each one goes |
+| 3403 | error | annotation does not apply here | this built-in attribute is not written on this kind of declaration; see the Kira subset guide for where each one goes |
 | 3404 | error | private member | the member is written `private`, which keeps it to the declaration writing it and to that file's extensions of its type: use it there, or drop `private` |
 | 3405 | error | length change of a crossing array borrow | a `borrow mut [T]` parameter of a public function crosses RIDL as its elements and their count, so its caller never sees a new length: write its elements in place, or pass a struct holding the array, which crosses by address |
 | 3406 | error | private family extended from another module | a family its module does not export is an enum of that module's own declarations, so another module cannot join it: write the family `public`, which makes it a RIDL trait any module may declare members of |
@@ -314,7 +314,7 @@ band identifies the phase: 1xxx lexer, 2xxx parser, 3xxx semantics,
 | 6010 | warning | failure replaced with an empty value | a Result's Error is being converted by otherwise into an empty string, empty array, false or -1; preserve the failure unless the caller intentionally handles this case |
 | 6011 | warning | literal-only function | a private free function with no parameters and a single literal return is a constant, not a computation |
 | 6012 | warning | Result failure absorbed by bare return | a Result-typed try uses otherwise return: the failure is recorded in the trail but neither propagated to the caller nor explicitly handled |
-| 9001 | error | outside the supported subset | kira does not compile this construct yet; see docs/subset.md |
+| 9001 | error | outside the supported subset | kira does not compile this construct yet; see the Kira subset guide |
 
 <!-- hand-written: diagnostic standards -->
 

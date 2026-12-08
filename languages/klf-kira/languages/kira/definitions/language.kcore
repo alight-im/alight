@@ -650,7 +650,7 @@ construct Kira() extends Language<Tree, Program> {
         DiagnosticSpec { code = 3402, severity = .Error, title = "unknown annotation",
             explanation = "the name is no built-in attribute, and no macro or property wrapper in scope takes it up: declare one by that name, import the module declaring it, or remove the annotation", help = "declare a macro or property wrapper by this name, import the module that declares it, or remove the annotation" },
         DiagnosticSpec { code = 3403, severity = .Error, title = "annotation does not apply here",
-            explanation = "this built-in attribute is not written on this kind of declaration; see `docs/subset.md` for where each one goes", help = "write this built-in attribute on the kind of declaration it applies to, as `docs/subset.md` lists" },
+            explanation = "this built-in attribute is not written on this kind of declaration; see the Kira subset guide for where each one goes", help = "write this built-in attribute on the kind of declaration it applies to, as the Kira subset guide lists" },
         DiagnosticSpec { code = 3404, severity = .Error, title = "private member",
             explanation = "the member is written `private`, which keeps it to the declaration writing it and to that file's extensions of its type: use it there, or drop `private`", help = "use the member only in the declaration that writes it, or drop `private` from it" },
         DiagnosticSpec { code = 3405, severity = .Error, title = "length change of a crossing array borrow",
@@ -692,7 +692,7 @@ construct Kira() extends Language<Tree, Program> {
         DiagnosticSpec { code = 6012, severity = .Warning, title = "Result failure absorbed by bare return",
             explanation = "a Result-typed try uses otherwise return: the failure is recorded in the trail but neither propagated to the caller nor explicitly handled", help = "propagate a typed Error or handle the failure explicitly; document an intentional skip policy" },
         DiagnosticSpec { code = 9001, severity = .Error, title = "outside the supported subset",
-            explanation = "kira does not compile this construct yet; see docs/subset.md", help = "rewrite the construct in a supported form (docs/subset.md); a missing `String` or `Number` usually means `import Foundation` is absent" }
+            explanation = "kira does not compile this construct yet; see the Kira subset guide", help = "rewrite the construct in a supported form (the Kira subset guide); a missing `String` or `Number` usually means `import Foundation` is absent" }
     ]
 
     // One unit per package (section 27.1): the package the first input

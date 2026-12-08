@@ -7,7 +7,7 @@ Kira, hosted on the Kira Language Framework (KLF-RIDL section 27: `name =
 loads them and builds the native `kira` driver from them.
 
 The reference for Kira's syntax and meaning is the deprecated Rust implementation in
-`../deprecated-kira-rust`. kira compiles a subset of it, listed in `docs/subset.md`.
+`../deprecated-kira-rust`. kira compiles a subset of it, listed in the Kira subset guide under `docs/languages`.
 
 ## What's here
 
@@ -29,7 +29,7 @@ This repository defines two languages, each a definition package under
     from `corpus/packages/`, and `ffi` and `ffi-diagnostics` call C through the
     `.klffi` forms.
   - `tests/` and `tests-ffi/` hold the harness ported from `../deprecated-kira-rust`.
-  - `docs/` has `subset.md` (what kira accepts) and `diagnostics.md`.
+  - `docs/diagnostics.md` contains generated diagnostic references; the Kira subset guide lives under `docs/languages`.
 - `languages/ksl/` is KSL, Kira's shading language, with its `definitions/`,
   `library/`, `corpus/`, `tests/` and `docs/`.
 - `toolchain.kcore` lists both languages and what an installed toolchain of each
@@ -45,7 +45,7 @@ This repository defines two languages, each a definition package under
 A program is a package: `package.kira`, a `construct ... extends Package`
 declaration, beside an `app/` directory whose files
 form one module, and `import` for the libraries the manifest lists
-(`docs/subset.md`). The whole package is one unit. `parse` finds the package,
+(the Kira subset guide under `docs/languages`). The whole package is one unit. `parse` finds the package,
 then lexes and parses every `app/` file and every imported library into one
 syntax tree. `elaborate` resolves names
 and checks types into a checked program. `lower` builds a `KirModule` from the
