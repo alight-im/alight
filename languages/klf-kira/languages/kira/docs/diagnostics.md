@@ -61,13 +61,13 @@ band identifies the phase: 1xxx lexer, 2xxx parser, 3xxx semantics,
 | 2098 | error | `@Native` is not valid on a Kira function | remove `@Native`; foreign declarations use `@FFI.Extern` or `@FFI.Syscall` |
 | 2099 | error | declaration shadows a builtin | rename the function, method or binding; `code`, `compare`, `hash`, `print` and `traceText` are builtin functions |
 | 2100 | error | generic family | a family takes no type parameters; a declaration backed by it may, as `construct TabView<Selection>(selection: Binding<Selection>) extends Widget` |
-| 2101 | error | doc comment without a declaration | a `///` doc comment documents the declaration written right after it; move it onto one, or change it to `//` when it explains code rather than the API (docs/documentation.md) |
+| 2101 | error | doc comment without a declaration | a `///` doc comment documents the declaration written right after it; move it onto one, or change it to `//` when it explains code rather than the API (the Kira documentation comments guide) |
 | 2102 | error | inner doc comment after the first token | a `//!` doc comment documents the file and must come before the file's first token; write it at the top of the file |
-| 2103 | error | public declaration without documentation | `kira doc --check` needs a `///` doc comment on every public declaration and on each field, method and case of a public type (docs/documentation.md) |
-| 2104 | error | unknown documentation format | `kira doc --format` takes `markdown` (the default) or `json` (docs/documentation.md) |
+| 2103 | error | public declaration without documentation | `kira doc --check` needs a `///` doc comment on every public declaration and on each field, method and case of a public type (the Kira documentation comments guide) |
+| 2104 | error | unknown documentation format | `kira doc --format` takes `markdown` (the default) or `json` (the Kira documentation comments guide) |
 | 2105 | error | log category not written Enum.Case | `category:` names the case a log is written to, as `Enum.Case` (for example `log(category: Tls.Handshake, "sent")`); a log has one category |
-| 2106 | error | unresolved intra-doc link | a `[`name`]` link in a doc comment names no item of the package, so `kira doc` cannot link it (docs/documentation.md) |
-| 2107 | error | doc example does not compile | a fenced code block under `# Examples` is checked by `kira doc --check`, which compiles it as Kira in a package that imports the documented one (docs/documentation.md) |
+| 2106 | error | unresolved intra-doc link | a `[`name`]` link in a doc comment names no item of the package, so `kira doc` cannot link it (the Kira documentation comments guide) |
+| 2107 | error | doc example does not compile | a fenced code block under `# Examples` is checked by `kira doc --check`, which compiles it as Kira in a package that imports the documented one (the Kira documentation comments guide) |
 | 2108 | error | compile_fail doc example compiles | an example marked `compile_fail` must fail to compile, and this one compiled |
 | 3003 | error | duplicate function | a function with this name, these labels and these parameter types is already defined |
 | 3004 | error | duplicate type | a type with this name is already defined |

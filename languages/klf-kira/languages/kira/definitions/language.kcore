@@ -41,7 +41,7 @@ construct Kira() extends Language<Tree, Program> {
         // `doc-check` its undocumented public API as errors (`driver/documentation.klfd`).
         DriverFlag { name = "doc", default_value = .Boolean(false) },
         DriverFlag { name = "doc-check", default_value = .Boolean(false) },
-        // `kira doc --format json`: the documentation as JSON (docs/documentation.md).
+        // `kira doc --format json`: the documentation as JSON (the Kira documentation comments guide).
         DriverFlag { name = "doc-format", default_value = .String("markdown") }
     ]
 
@@ -262,19 +262,19 @@ construct Kira() extends Language<Tree, Program> {
         DiagnosticSpec { code = 2078, severity = .Error, title = "construct declaration names two families",
             explanation = "a construct declaration is backed by exactly one family", help = "back the construct declaration with exactly one family, as `construct Name extends Family`" },
         DiagnosticSpec { code = 2103, severity = .Error, title = "public declaration without documentation",
-            explanation = "`kira doc --check` needs a `///` doc comment on every public declaration and on each field, method and case of a public type (docs/documentation.md)", help = "write a `///` doc comment on the declaration, its fields and its cases, as the API page reads them" },
+            explanation = "`kira doc --check` needs a `///` doc comment on every public declaration and on each field, method and case of a public type (the Kira documentation comments guide)", help = "write a `///` doc comment on the declaration, its fields and its cases, as the API page reads them" },
         DiagnosticSpec { code = 2101, severity = .Error, title = "doc comment without a declaration",
-            explanation = "a `///` doc comment documents the declaration written right after it; move it onto one, or change it to `//` when it explains code rather than the API (docs/documentation.md)", help = "move the `///` comment onto the declaration it documents, or change it to `//` when it explains code" },
+            explanation = "a `///` doc comment documents the declaration written right after it; move it onto one, or change it to `//` when it explains code rather than the API (the Kira documentation comments guide)", help = "move the `///` comment onto the declaration it documents, or change it to `//` when it explains code" },
         DiagnosticSpec { code = 2102, severity = .Error, title = "inner doc comment after the first token",
             explanation = "a `//!` doc comment documents the file and must come before the file's first token; write it at the top of the file", help = "move the `//!` comment to the top of the file, before its first token" },
         DiagnosticSpec { code = 2107, severity = .Error, title = "doc example does not compile",
-            explanation = "a fenced code block under `# Examples` is checked by `kira doc --check`, which compiles it as Kira in a package that imports the documented one (docs/documentation.md)", help = "fix the example so it compiles, mark it `ignore` if it is not Kira, or `compile_fail` if it must not compile; a `# ` line is hidden in the docs and still compiled" },
+            explanation = "a fenced code block under `# Examples` is checked by `kira doc --check`, which compiles it as Kira in a package that imports the documented one (the Kira documentation comments guide)", help = "fix the example so it compiles, mark it `ignore` if it is not Kira, or `compile_fail` if it must not compile; a `# ` line is hidden in the docs and still compiled" },
         DiagnosticSpec { code = 2108, severity = .Error, title = "compile_fail doc example compiles",
             explanation = "an example marked `compile_fail` must fail to compile, and this one compiled", help = "remove the `compile_fail` mark, or change the example so that it does not compile" },
         DiagnosticSpec { code = 2106, severity = .Error, title = "unresolved intra-doc link",
-            explanation = "a `[`name`]` link in a doc comment names no item of the package, so `kira doc` cannot link it (docs/documentation.md)", help = "write the name of a declaration or member of this package between the backticks, as [`Name`], [`Type.member`] or [`package::Item`]; the `did you mean` line under the error names the nearest name the package has" },
+            explanation = "a `[`name`]` link in a doc comment names no item of the package, so `kira doc` cannot link it (the Kira documentation comments guide)", help = "write the name of a declaration or member of this package between the backticks, as [`Name`], [`Type.member`] or [`package::Item`]; the `did you mean` line under the error names the nearest name the package has" },
         DiagnosticSpec { code = 2104, severity = .Error, title = "unknown documentation format",
-            explanation = "`kira doc --format` takes `markdown` (the default) or `json` (docs/documentation.md)", help = "pass `--format markdown` or `--format json` to `kira doc`" },
+            explanation = "`kira doc --format` takes `markdown` (the default) or `json` (the Kira documentation comments guide)", help = "pass `--format markdown` or `--format json` to `kira doc`" },
         DiagnosticSpec { code = 2100, severity = .Error, title = "generic family",
             explanation = "a family takes no type parameters; a declaration backed by it may, as `construct TabView<Selection>(selection: Binding<Selection>) extends Widget`", help = "give the family no type parameters, and put them on the declaration that is backed by it, as `construct Tab<Selection>(...) extends Widget`" },
         DiagnosticSpec { code = 2066, severity = .Error, title = "computed member without a type",

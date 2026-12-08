@@ -962,7 +962,7 @@ methods, and enum cases and methods; a doc comment that documents nothing is
 error 2101, and a `//!` after the file's first token is 2102. `kira doc`
 renders the package's public API from them, and `kira doc --check` reports
 public declarations without one (2103). The format is in
-docs/documentation.md.
+the Kira documentation comments guide under `docs/languages`.
 
 ## Outside the subset
 
