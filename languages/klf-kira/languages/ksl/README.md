@@ -6,7 +6,7 @@ one KSIR module through the `klf.shader.*` services. The kernel validates the
 module, assigns binding slots and writes MSL, SPIR-V, HLSL, GLSL 4.30 and
 WGSL, plus a `.resources` digest (`KLF-KSL.md`).
 
-The semantics follow the oracle's `kira/crates/kira-ksl-*`. `docs/diagnostics.md`
+The semantics follow the oracle's `kira/crates/kira-ksl-*`. The KSL diagnostics guide under `docs/languages`
 lists every code.
 
 ## Build and use
