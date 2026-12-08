@@ -478,23 +478,9 @@ enum TarwinDocumentationIndex {
 
         DocText("aarch64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-aarch64")
 
-        DocLink(title: "Tarwin aarch64 architecture (`tarwin/arch-aarch64`) — `tarwin-arch-aarch64/ArchitectureOverview.swift`.", destination: "doc:tarwin/arch-aarch64")
+        DocLink(to: TarwinAArch64Architecture.self)
 
-        DocLink(title: "aarch64 execution protection (`tarwin/arch-aarch64/execution-protection`) — `tarwin-arch-aarch64/ExecutionProtection.swift`.", destination: "doc:tarwin/arch-aarch64/execution-protection")
-
-        DocLink(title: "aarch64 firmware, power and hypervisor boundary (`tarwin/arch-aarch64/firmware-power-hypervisor`) — `tarwin-arch-aarch64/FirmwarePowerHypervisor.swift`.", destination: "doc:tarwin/arch-aarch64/firmware-power-hypervisor")
-
-        DocLink(title: "aarch64 interrupts and time (`tarwin/arch-aarch64/interrupts-time`) — `tarwin-arch-aarch64/InterruptsAndTime.swift`.", destination: "doc:tarwin/arch-aarch64/interrupts-time")
-
-        DocLink(title: "aarch64 memory and translation (`tarwin/arch-aarch64/memory-translation`) — `tarwin-arch-aarch64/MemoryAndTranslation.swift`.", destination: "doc:tarwin/arch-aarch64/memory-translation")
-
-        DocLink(title: "aarch64 stage-two translation control (`tarwin/arch-aarch64/stage-two-translation-control`) — `tarwin-arch-aarch64/HypervisorStageTwoTranslation.swift`.", destination: "doc:tarwin/arch-aarch64/stage-two-translation-control")
-
-        DocLink(title: "aarch64 nested virtualization (`tarwin/arch-aarch64/nested-virtualization`) — `tarwin-arch-aarch64/NestedVirtualization.swift`.", destination: "doc:tarwin/arch-aarch64/nested-virtualization")
-
-        DocLink(title: "aarch64 Arm CCA realms (`tarwin/arch-aarch64/arm-cca-realms`) — `tarwin-arch-aarch64/ConfidentialComputing.swift`.", destination: "doc:tarwin/arch-aarch64/arm-cca-realms")
-
-        DocLink(title: "aarch64 virtual interrupt CPU interface (`tarwin/arch-aarch64/virtual-interrupt-cpu-interface`) — `tarwin-arch-aarch64/VirtualInterruptCPUInterface.swift`.", destination: "doc:tarwin/arch-aarch64/virtual-interrupt-cpu-interface")
+        DocLink(to: TarwinAArch64Memory.self)
 
         DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
 
