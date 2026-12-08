@@ -540,45 +540,13 @@ enum TarwinDocumentationIndex {
 
         DocText("x64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-x64")
 
-        DocLink(title: "Tarwin x64 architecture port (`tarwin/arch-x64`) — `tarwin-arch-x64/X64ArchitectureOverview.swift`.", destination: "doc:tarwin/arch-x64")
+        DocLink(to: TarwinX64Architecture.self)
 
-        DocLink(title: "x64 instruction-cache publication (`tarwin/arch-x64/instruction-cache`) — `tarwin-arch-x64/X64InstructionCacheGuide.swift`.", destination: "doc:tarwin/arch-x64/instruction-cache")
+        DocLink(to: TarwinX64Memory.self)
 
-        DocLink(title: "x64 cache maintenance (`tarwin/arch-x64/cache-maintenance`) — `tarwin-arch-x64/X64CacheMaintenanceGuide.swift`.", destination: "doc:tarwin/arch-x64/cache-maintenance")
+        DocLink(to: TarwinX64Virtualization.self)
 
-        DocLink(title: "x64 retired-instruction meter (`tarwin/arch-x64/instruction-meter`) — `tarwin-arch-x64/X64InstructionMeterGuide.swift`.", destination: "doc:tarwin/arch-x64/instruction-meter")
-
-        DocLink(title: "x64 native-probe machine boundary (`tarwin/arch-x64/native-probes`) — `tarwin-arch-x64/X64NativeProbeGuide.swift`.", destination: "doc:tarwin/arch-x64/native-probes")
-
-        DocLink(title: "x64 counters, stop stacks and translation evidence (`tarwin/arch-x64/counters-stacks-evidence`) — `tarwin-arch-x64/X64CounterStacksEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/counters-stacks-evidence")
-
-        DocLink(title: "x64 confidential computing evidence (`tarwin/arch-x64/confidential-computing`) — `tarwin-arch-x64/X64ConfidentialComputingGuide.swift`.", destination: "doc:tarwin/arch-x64/confidential-computing")
-
-        DocLink(title: "x64 virtualization activation (`tarwin/arch-x64/virtualization-activation`) — `tarwin-arch-x64/X64VirtualizationActivationGuide.swift`.", destination: "doc:tarwin/arch-x64/virtualization-activation")
-
-        DocLink(title: "x64 memory types and PAT publication (`tarwin/arch-x64/memory-types`) — `tarwin-arch-x64/X64MemoryTypeGuide.swift`.", destination: "doc:tarwin/arch-x64/memory-types")
-
-        DocLink(title: "x64 call-chain capture (`tarwin/arch-x64/call-chain-capture`) — `tarwin-arch-x64/X64CallChainCaptureGuide.swift`.", destination: "doc:tarwin/arch-x64/call-chain-capture")
-
-        DocLink(title: "x64 frequency control (`tarwin/arch-x64/frequency-control`) — `tarwin-arch-x64/X64FrequencyControlGuide.swift`.", destination: "doc:tarwin/arch-x64/frequency-control")
-
-        DocLink(title: "x64 I/O permissions (`tarwin/arch-x64/io-permissions`) — `tarwin-arch-x64/X64IOPermissionsGuide.swift`.", destination: "doc:tarwin/arch-x64/io-permissions")
-
-        DocLink(title: "x64 device interrupt vectors (`tarwin/arch-x64/device-interrupt-vectors`) — `tarwin-arch-x64/X64DeviceInterruptVectorGuide.swift`.", destination: "doc:tarwin/arch-x64/device-interrupt-vectors")
-
-        DocLink(title: "x64 nested virtualization evidence (`tarwin/arch-x64/nested-virtualization`) — `tarwin-arch-x64/X64NestedVirtualizationGuide.swift`.", destination: "doc:tarwin/arch-x64/nested-virtualization")
-
-        DocLink(title: "x64 VT-d device isolation (`tarwin/arch-x64/vtd-isolation`) — `tarwin-arch-x64/X64VtdIsolationGuide.swift`.", destination: "doc:tarwin/arch-x64/vtd-isolation")
-
-        DocLink(title: "x64 AMD-Vi device isolation (`tarwin/arch-x64/amdvi-isolation`) — `tarwin-arch-x64/X64AmdViIsolationGuide.swift`.", destination: "doc:tarwin/arch-x64/amdvi-isolation")
-
-        DocLink(title: "x64 processor feature evidence (`tarwin/arch-x64/processor-feature-evidence`) — `tarwin-arch-x64/X64ProcessorFeatureEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-feature-evidence")
-
-        DocLink(title: "x64 processor address-width evidence (`tarwin/arch-x64/processor-widths`) — `tarwin-arch-x64/X64ProcessorWidthEvidenceGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-widths")
-
-        DocLink(title: "x64 trap frames and user resume (`tarwin/arch-x64/trap-frames`) — `tarwin-arch-x64/X64TrapFrameGuide.swift`.", destination: "doc:tarwin/arch-x64/trap-frames")
-
-        DocLink(title: "x64 processor topology evidence (`tarwin/arch-x64/processor-topology`) — `tarwin-arch-x64/X64ProcessorTopologyGuide.swift`.", destination: "doc:tarwin/arch-x64/processor-topology")
+        DocLink(to: TarwinX64Performance.self)
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
