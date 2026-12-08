@@ -28,67 +28,13 @@ targets: [
 ]
 ```
 
-## Derive a key
-
-```swift
-import AlightKeys
-import Crypto
-
-let root = SymmetricKey(size: .bits256)
-let path = KeyHierarchy.Path([
-  KeyHierarchy.Segment("customer", "acme"),
-  KeyHierarchy.Segment("user", "u-123"),
-  KeyHierarchy.Segment("device", "d-abc"),
-])
-let deviceKey = try KeyHierarchy.derive(root: root, path: path)
-```
-
-Every path segment is one HKDF expansion. An intermediate key can therefore be
-handed to a customer's own infrastructure without exposing the hierarchy root,
-while keys for different customers, purposes and hours remain independent.
-
-`KeyHierarchy.hourly(key:purpose:hour:)` derives the rotating leaf for a
-purpose and epoch hour. `KeyHierarchy.acceptanceWindow(at:)` returns the
-current hour and the preceding hour so messages crossing a rotation boundary
-remain verifiable without keeping older keys alive.
-
-## Seal with a bound context
-
-```swift
-let sealed = try KeySeal.seal(data, with: deviceKey, context: "meshscale-transport")
-let opened = try KeySeal.open(sealed, with: deviceKey, context: "meshscale-transport")
-```
-
-The wire form is `nonce(12) || ciphertext || tag(16)`. The context is
-authenticated data: opening with another context fails with
-`KeySeal.SealError.wrongKeyOrContext`, so ciphertext cannot be moved between
-purposes.
-
-## Enroll a device and pull a pair key
-
-```swift
-import AlightKeysClient
-
-let client = ACSKeyClient(baseURL: URL(string: "https://keys.example.com")!)
-let enrollment = try await client.enroll(bootstrap: bootstrapSecret)
-let device = client.device(enrollment)
-let pair = try await device.pairKey(with: "d-other", purpose: "meshscale-transport")
-```
-
-Enrollment trades a one-time bootstrap secret for the device key. After that,
-devices derive hourly channel keys locally and authenticate authority requests
-with HMAC signatures rather than bearer tokens. A pair-key answer is sealed
-under the requesting device's channel key; the other device pulls its own
-envelope. The client accepts an answer only when its echoed device, purpose
-and explicitly requested hour match the request, and enrolled or pair keys
-only when they are 256 bits. `KeyClientSession` is the transport seam, with
-`URLSessionKeyTransport` as the system implementation.
+The complete guide is `../../docs/swift-packages/Sources/SwiftPackagesDocumentation/AlightKeysGuide.swift`.
 
 ## Develop
 
 ```sh
-swift build
-swift test --filter AlightKeysTests
+swiftq run kcode build --no-kios
+swiftq run kcode test --no-kios --filter AlightKeysTests
 ```
 
 CI runs on macOS 27, the iOS 27 simulator and Linux. AlightKeys is developed

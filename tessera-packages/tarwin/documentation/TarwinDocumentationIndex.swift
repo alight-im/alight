@@ -920,45 +920,15 @@ enum TarwinDocumentationIndex {
 
         DocText("Tasks and threads").docHeading(2).tocID("catalogue-tarwin-task")
 
-        DocLink(title: "Job policy lifecycle (`tarwin/task/job-policy-lifecycle`) — `tarwin-task/JobPolicyLifecycle.swift`.", destination: "doc:tarwin/task/job-policy-lifecycle")
+        DocLink(to: TarwinTaskLifecycle.self)
 
-        DocLink(title: "Thread execution registry (`tarwin/task/thread-execution-registry`) — `tarwin-task/ThreadExecutionRegistry.swift`.", destination: "doc:tarwin/task/thread-execution-registry")
+        DocLink(to: TarwinTaskJobs.self)
 
-        DocLink(title: "Thread creation geometry and machine context (`tarwin/task/thread-creation-geometry`) — `tarwin-task/ThreadCreationGeometry.swift`.", destination: "doc:tarwin/task/thread-creation-geometry")
+        DocLink(to: TarwinTaskProcesses.self)
 
-        DocLink(title: "Process execution lifecycle (`tarwin/task/process-execution-lifecycle`) — `tarwin-task/ProcessExecutionLifecycle.swift`.", destination: "doc:tarwin/task/process-execution-lifecycle")
+        DocLink(to: TarwinTaskThreads.self)
 
-        DocLink(title: "Process shadow-stack configuration (`tarwin/task/process-shadow-stack-configuration`) — `tarwin-task/ProcessShadowStackConfiguration.swift`.", destination: "doc:tarwin/task/process-shadow-stack-configuration")
-
-        DocLink(title: "Exception backtrace capture (`tarwin/task/exception-backtrace-capture`) — `tarwin-task/ExceptionBacktraceCapture.swift`.", destination: "doc:tarwin/task/exception-backtrace-capture")
-
-        DocLink(title: "Exception delivery lifecycle (`tarwin/task/exception-delivery-lifecycle`) — `tarwin-task/ExceptionDeliveryLifecycle.swift`.", destination: "doc:tarwin/task/exception-delivery-lifecycle")
-
-        DocLink(title: "Job freeze execution (`tarwin/task/job-freeze-execution`) — `tarwin-task/JobFreezeExecution.swift`.", destination: "doc:tarwin/task/job-freeze-execution")
-
-        DocLink(title: "Job termination lifecycle (`tarwin/task/job-termination-lifecycle`) — `tarwin-task/JobTerminationLifecycle.swift`.", destination: "doc:tarwin/task/job-termination-lifecycle")
-
-        DocLink(title: "Exception message wire contract (`tarwin/task/exception-message-wire`) — `tarwin-task/ExceptionMessageWire.swift`.", destination: "doc:tarwin/task/exception-message-wire")
-
-        DocLink(title: "Exception register projection (`tarwin/task/exception-register-projection`) — `tarwin-task/ExceptionRegisterProjection.swift`.", destination: "doc:tarwin/task/exception-register-projection")
-
-        DocLink(title: "Job table structure (`tarwin/task/job-table-structure`) — `tarwin-task/JobTableStructure.swift`.", destination: "doc:tarwin/task/job-table-structure")
-
-        DocLink(title: "Process creation options (`tarwin/task/process-create-options`) — `tarwin-task/ProcessCreateOptions.swift`.", destination: "doc:tarwin/task/process-create-options")
-
-        DocLink(title: "Process launch contract (`tarwin/task/process-launch-contract`) — `tarwin-task/ProcessLaunchContract.swift`.", destination: "doc:tarwin/task/process-launch-contract")
-
-        DocLink(title: "Process launch options (`tarwin/task/process-launch-options`) — `tarwin-task/ProcessLaunchOptions.swift`.", destination: "doc:tarwin/task/process-launch-options")
-
-        DocLink(title: "Process stop-watch lifecycle (`tarwin/task/process-stop-watch-lifecycle`) — `tarwin-task/ProcessStopWatchLifecycle.swift`.", destination: "doc:tarwin/task/process-stop-watch-lifecycle")
-
-        DocLink(title: "Process termination contract (`tarwin/task/process-termination-contract`) — `tarwin-task/ProcessTerminationContract.swift`.", destination: "doc:tarwin/task/process-termination-contract")
-
-        DocLink(title: "Startup message contract (`tarwin/task/startup-message-contract`) — `tarwin-task/StartupMessageContract.swift`.", destination: "doc:tarwin/task/startup-message-contract")
-
-        DocLink(title: "Task lifecycle composition (`tarwin/task/task-lifecycle-composition`) — `tarwin-task/TaskLifecycleComposition.swift`.", destination: "doc:tarwin/task/task-lifecycle-composition")
-
-        DocLink(title: "Thread resource teardown (`tarwin/task/thread-resource-teardown`) — `tarwin-task/ThreadResourceReclaim.swift`.", destination: "doc:tarwin/task/thread-resource-teardown")
+        DocLink(to: TarwinTaskExceptions.self)
 
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
 
@@ -970,17 +940,9 @@ enum TarwinDocumentationIndex {
 
         DocText("Observability and tracing").docHeading(2).tocID("catalogue-tarwin-trace")
 
-        DocLink(title: "Tarwin observability and tracing (`tarwin/trace`) — `tarwin-trace/TraceIndex.swift`.", destination: "doc:tarwin/trace")
+        DocLink(to: TarwinObservability.self)
 
-        DocLink(title: "Tarwin observability architecture (`tarwin/trace/architecture`) — `tarwin-trace/TraceArchitecture.swift`.", destination: "doc:tarwin/trace/architecture")
-
-        DocLink(title: "Counters, sampling and Perfetto export (`tarwin/trace/counters-export`) — `tarwin-trace/TraceCountersExport.swift`.", destination: "doc:tarwin/trace/counters-export")
-
-        DocLink(title: "Panic recovery, dumps and remote debugging (`tarwin/trace/debug-recovery`) — `tarwin-trace/TraceDebugRecovery.swift`.", destination: "doc:tarwin/trace/debug-recovery")
-
-        DocLink(title: "Tarwin trace wire formats (`tarwin/trace/wire-formats`) — `tarwin-trace/TraceWireFormats.swift`.", destination: "doc:tarwin/trace/wire-formats")
-
-        DocLink(title: "Tarwin system logger (`tarwin/trace/logger`) — `tarwin-trace/TraceLogger.swift`.", destination: "doc:tarwin/trace/logger")
+        DocLink(to: TarwinDiagnostics.self)
 
         DocText("Updates and soft reboot").docHeading(2).tocID("catalogue-tarwin-update")
 
