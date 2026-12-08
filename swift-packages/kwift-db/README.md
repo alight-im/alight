@@ -5,7 +5,7 @@ It is the Swift implementation of KiraDB: one ordered key-value store with a
 document face (collections of documents by key) and a table face (typed
 tables, rows and indexes), plus the sync protocol that keeps each client's
 replica in step with the database of record. KiraDB's specification
-(`docs/SPEC.md` in [kira-lang-com/kira-db](https://github.com/kira-lang-com/kira-db))
+(`../../docs/kira-packages/Sources/KiraDBDocumentation/KiraDBGuide.swift`)
 is the rule for both.
 
 | Product | What it holds |

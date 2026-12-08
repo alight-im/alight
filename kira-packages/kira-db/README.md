@@ -10,7 +10,7 @@ The same engine runs embedded over a local directory, as a sync server whose
 clients each hold a replica, and as a member of a replication group that
 keeps one database of record on several servers.
 
-[`docs/SPEC.md`](docs/SPEC.md) is the rule for every layer:
+`../../docs/kira-packages/Sources/KiraDBDocumentation/KiraDBGuide.swift` is the rule for every layer:
 
 | Layer | Directory |
 | --- | --- |
@@ -24,12 +24,10 @@ keeps one database of record on several servers.
 
 ## Use it
 
-Add KiraDB to a package's dependencies in `package.kira`, then build and
-test with the Kira toolchain:
+Add KiraDB to a package's dependencies in `package.kira`, then build with the Kira toolchain:
 
 ```sh
 kira build
-kira test
 ```
 
 `RELEASE.md` holds the current week's notes. KiraDB is developed in the

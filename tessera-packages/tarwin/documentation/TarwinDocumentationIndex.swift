@@ -390,29 +390,11 @@ enum TarwinDocumentationIndex {
 
         DocText("Boot and release-packaging operator contracts").docHeading(2).tocID("catalogue-package-owned")
 
-        DocLink(title: "Processor startup and machine security (`tarwin/boot/processor-startup`) — `tarwin-boot/ProcessorStartup.swift`.", destination: "doc:tarwin/boot/processor-startup")
+        DocLink(to: TarwinBootAdmission.self)
 
-        DocLink(title: "Kernel boot handoff (`tarwin/boot/handoff`) — `tarwin-boot/BootHandoff.swift`.", destination: "doc:tarwin/boot/handoff")
+        DocLink(to: TarwinBootTrust.self)
 
-        DocLink(title: "Measured boot and firmware services (`tarwin/boot/measured-boot`) — `tarwin-boot/MeasuredBoot.swift`.", destination: "doc:tarwin/boot/measured-boot")
-
-        DocLink(title: "Early debug console authority (`tarwin/boot/early-debug-console`) — `tarwin-boot/EarlyDebugConsole.swift`.", destination: "doc:tarwin/boot/early-debug-console")
-
-        DocLink(title: "Boot entropy and the secure element (`tarwin/boot/entropy-and-secure-element`) — `tarwin-boot/BootEntropyAndSecureElement.swift`.", destination: "doc:tarwin/boot/entropy-and-secure-element")
-
-        DocLink(title: "Kernel boot-set inventory (`tarwin/boot/boot-set-inventory`) — `tarwin-boot/BootSetInventory.swift`.", destination: "doc:tarwin/boot/boot-set-inventory")
-
-        DocLink(title: "Device-tree overlay application (`tarwin/boot/device-tree-overlays`) — `tarwin-boot/DeviceTreeOverlays.swift`.", destination: "doc:tarwin/boot/device-tree-overlays")
-
-        DocLink(title: "Firmware services admission (`tarwin/boot/firmware-services`) — `tarwin-boot/FirmwareServices.swift`.", destination: "doc:tarwin/boot/firmware-services")
-
-        DocLink(title: "Kernel entry admission (`tarwin/boot/kernel-entry`) — `tarwin-boot/KernelEntryAdmission.swift`.", destination: "doc:tarwin/boot/kernel-entry")
-
-        DocLink(title: "Memory inventory and heap establishment (`tarwin/boot/memory-and-heap`) — `tarwin-boot/MemoryAndHeap.swift`.", destination: "doc:tarwin/boot/memory-and-heap")
-
-        DocLink(title: "Runtime measurement continuation (`tarwin/boot/runtime-measurement`) — `tarwin-boot/RuntimeMeasurement.swift`.", destination: "doc:tarwin/boot/runtime-measurement")
-
-        DocLink(title: "Boot slot selection and rollback floor (`tarwin/boot/slot-selection`) — `tarwin-boot/SlotSelection.swift`.", destination: "doc:tarwin/boot/slot-selection")
+        DocLink(to: TarwinBootHardware.self)
 
         DocLink(title: "End-to-end QEMU boot validation (`tarwin/boot/end-to-end-validation`) — `package-owned/EndToEndBootValidation.swift`.", destination: "doc:tarwin/boot/end-to-end-validation")
 
@@ -898,25 +880,9 @@ enum TarwinDocumentationIndex {
 
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
 
-        DocLink(title: "Tarwin channel system calls (`tarwin/syscall/channels`) — `tarwin-syscall/ChannelCallsGuide.swift`.", destination: "doc:tarwin/syscall/channels")
+        DocLink(to: TarwinSystemCalls.self)
 
-        DocLink(title: "Tarwin system-call dispatch (`tarwin/syscall/dispatch`) — `tarwin-syscall/SyscallDispatchGuide.swift`.", destination: "doc:tarwin/syscall/dispatch")
-
-        DocLink(title: "Tarwin launch and diagnostics (`tarwin/syscall/launch-diagnostics`) — `tarwin-syscall/LaunchDiagnosticsGuide.swift`.", destination: "doc:tarwin/syscall/launch-diagnostics")
-
-        DocLink(title: "Tarwin exception control (`tarwin/syscall/exception-control`) — `tarwin-syscall/ExceptionControlGuide.swift`.", destination: "doc:tarwin/syscall/exception-control")
-
-        DocLink(title: "Tarwin streams and work intervals (`tarwin/syscall/streams-work-intervals`) — `tarwin-syscall/StreamWorkIntervalGuide.swift`.", destination: "doc:tarwin/syscall/streams-work-intervals")
-
-        DocLink(title: "Tarwin blocking-call edges (`tarwin/syscall/blocking-restart`) — `tarwin-syscall/BlockingRestartGuide.swift`.", destination: "doc:tarwin/syscall/blocking-restart")
-
-        DocLink(title: "Tarwin system crash report store (`tarwin/syscall/crash-report-store`) — `tarwin-syscall/CrashReportStoreGuide.swift`.", destination: "doc:tarwin/syscall/crash-report-store")
-
-        DocLink(title: "Tarwin fault joins (`tarwin/syscall/fault-join`) — `tarwin-syscall/FaultJoinGuide.swift`.", destination: "doc:tarwin/syscall/fault-join")
-
-        DocLink(title: "Tarwin user copy and first entry (`tarwin/syscall/user-copy-first-entry`) — `tarwin-syscall/UserCopyFirstEntryGuide.swift`.", destination: "doc:tarwin/syscall/user-copy-first-entry")
-
-        DocLink(title: "Tarwin wait donation (`tarwin/syscall/wait-donation`) — `tarwin-syscall/WaitDonationGuide.swift`.", destination: "doc:tarwin/syscall/wait-donation")
+        DocLink(to: TarwinSystemCallDiagnostics.self)
 
         DocText("Tasks and threads").docHeading(2).tocID("catalogue-tarwin-task")
 
@@ -946,11 +912,7 @@ enum TarwinDocumentationIndex {
 
         DocText("Updates and soft reboot").docHeading(2).tocID("catalogue-tarwin-update")
 
-        DocLink(title: "Tarwin live activation (`tarwin/update/live-activation`) — `tarwin-update/LiveActivation.swift`.", destination: "doc:tarwin/update/live-activation")
-
-        DocLink(title: "Tarwin soft reboot and trampoline (`tarwin/update/soft-reboot`) — `tarwin-update/SoftReboot.swift`.", destination: "doc:tarwin/update/soft-reboot")
-
-        DocLink(title: "Tarwin update trains (`tarwin/update/trains`) — `tarwin-update/UpdateTrains.swift`.", destination: "doc:tarwin/update/trains")
+        DocLink(to: TarwinUpdates.self)
 
         DocLink(title: "tarwin-update (`tarwin/update/operator-contract`) — `package-owned/UpdateOperatorContract.swift`.", destination: "doc:tarwin/update/operator-contract")
 
