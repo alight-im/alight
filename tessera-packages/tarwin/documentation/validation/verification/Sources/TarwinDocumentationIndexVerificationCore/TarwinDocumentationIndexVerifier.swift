@@ -1595,7 +1595,7 @@ public struct TarwinDocumentationIndexVerifier {
         indexText: indexText,
         conversionIntegrityText: conversionIntegrity,
         documentationRoot: documentationRoot,
-        migratedRoot: usesTypedCatalogue ? migratedRoot : nil
+        migratedRoot: usesTypedCatalogue ? migratedRoot.deletingLastPathComponent() : nil
       )
       statistics = AuditStatistics(
         markdownSources: markdownSourceCount,

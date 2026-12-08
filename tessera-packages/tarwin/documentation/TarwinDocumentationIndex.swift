@@ -696,21 +696,21 @@ enum TarwinDocumentationIndex {
 
         DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
 
-        DocLink(title: "Tarwin hypervisor object and admission model (`tarwin/hv/model`) — `tarwin-hv/HypervisorModel.swift`.", destination: "doc:tarwin/hv/model")
+        DocLink(to: TarwinHypervisorModel.self)
 
-        DocLink(title: "Tarwin nested virtualization architecture (`tarwin/hv/nested`) — `tarwin-hv/NestedVirtualization.swift`.", destination: "doc:tarwin/hv/nested")
+        DocLink(to: TarwinNestedVirtualization.self)
 
-        DocLink(title: "Tarwin aarch64 virtual CPU run path (`tarwin/hv/arm-run-path`) — `tarwin-hv/ArmRunPath.swift`.", destination: "doc:tarwin/hv/arm-run-path")
+        DocLink(to: TarwinArmRunPath.self)
 
-        DocLink(title: "Tarwin rv64 virtual CPU run path (`tarwin/hv/rv-run-path`) — `tarwin-hv/RVRunPath.swift`.", destination: "doc:tarwin/hv/rv-run-path")
+        DocLink(to: TarwinRVRunPath.self)
 
-        DocLink(title: "Tarwin confidential guest lifecycle and attestation (`tarwin/hv/confidential`) — `tarwin-hv/ConfidentialGuests.swift`.", destination: "doc:tarwin/hv/confidential")
+        DocLink(to: TarwinConfidentialGuests.self)
 
-        DocLink(title: "Tarwin virtual-CPU context and migration state (`tarwin/hv/context`) — `tarwin-hv/ContextStates.swift`.", destination: "doc:tarwin/hv/context")
+        DocLink(to: TarwinHVContextStates.self)
 
-        DocLink(title: "Tarwin guest physical address spaces (`tarwin/hv/guest-address-spaces`) — `tarwin-hv/GuestAddressSpaces.swift`.", destination: "doc:tarwin/hv/guest-address-spaces")
+        DocLink(to: TarwinGuestAddressSpaces.self)
 
-        DocLink(title: "Tarwin x64 virtual CPU run paths (`tarwin/hv/x64-run-path`) — `tarwin-hv/X64RunPath.swift`.", destination: "doc:tarwin/hv/x64-run-path")
+        DocLink(to: TarwinX64RunPath.self)
 
         DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
 
