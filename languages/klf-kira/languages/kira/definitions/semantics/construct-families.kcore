@@ -16,7 +16,7 @@
 
 // The cases of a family enum are kept in name order, so every unit that builds
 // a family declares the same cases in the same order, whichever constructs its
-// tree holds first (`docs/conformers.md`). A unit's enum must not depend on
+// tree holds first (see the Kira conformance guide under `docs/languages`). A unit's enum must not depend on
 // the order its own syntax was read in.
 function withCase(cases: [CaseDeclaration], added: CaseDeclaration) -> [CaseDeclaration] {
     var result: [CaseDeclaration] = []
