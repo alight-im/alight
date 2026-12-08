@@ -15,4 +15,4 @@ targets: [
 ]
 ```
 
-The complete guide is `../../docs/swift-packages/Sources/SwiftPackagesDocumentation/KtenGuide.swift`.
+The complete guide is `../../docs/swift-packages/Sources/SwiftPackagesDocumentation/Kten.swift`.

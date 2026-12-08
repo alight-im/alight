@@ -5,7 +5,7 @@ It is the Swift implementation of KiraDB: one ordered key-value store with a
 document face (collections of documents by key) and a table face (typed
 tables, rows and indexes), plus the sync protocol that keeps each client's
 replica in step with the database of record. KiraDB's specification
-(`../../docs/kira-packages/Sources/KiraDBDocumentation/KiraDBGuide.swift`)
+(`../../docs/kira-packages/Sources/KiraDBDocumentation/Specification.swift`)
 is the rule for both.
 
 | Product | What it holds |
@@ -19,7 +19,7 @@ the package remains consumable as a dependency; storage hot paths use memory
 comparisons and unsafe-buffer walks rather than whole-target optimization
 overrides.
 
-The complete guide is `../../docs/swift-packages/Sources/SwiftPackagesDocumentation/KwiftDBGuide.swift`.
+The complete guide is `../../docs/swift-packages/Sources/SwiftPackagesDocumentation/KwiftDB.swift`.
 
 ## Add KwiftDB to a package
 

@@ -1,7 +1,7 @@
 # KArc
 
 KArc is the C++ hosted language of the Kira Language Framework. Its guide is
-`../../docs/languages/Sources/LanguagesDocumentation/KArcGuide.swift`.
+`../../docs/languages/Sources/LanguagesDocumentation/KArc.swift`.
 
 ## Build
 
@@ -25,6 +25,6 @@ files. It uses the KLF shared layout and keeps preprocessor directives intact.
 The unfinished SQLite target has a pinned build and SQL smoke test in
 [validation/sqlite](validation/sqlite/README.md).
 
-This covers a small C++ subset — see the frontend section of `../../docs/languages/Sources/LanguagesDocumentation/KArcGuide.swift` — not C++20
+This covers a small C++ subset — see the frontend section of `../../docs/languages/Sources/LanguagesDocumentation/KArc.swift` — not C++20
 conformance.
 

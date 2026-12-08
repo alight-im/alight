@@ -16,4 +16,4 @@ Xcode replacement.
   directory on `PATH` ahead of `/usr/bin` so tools that shell out to them
   get KCode.
 
-The KCode guide is in `../../docs/apps/Sources/AppsDocumentation/KCodeGuide.swift`.
+The KCode guide is in `../../docs/apps/Sources/AppsDocumentation/KCode.swift`.
