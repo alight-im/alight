@@ -66,6 +66,56 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
 
 // MARK: - request shapes
 
+@Test func testRepositoryStatisticsQueriesAndFiltersStoredCounts() async throws {
+  let transport = FakeTransport([
+    .respond(status: 200, body: Data("{\"status\":\"ready\",\"sequence\":10,\"path\":\"some folder\",\"rulesVersion\":1,\"languages\":[{\"language\":\"swift\",\"files\":2,\"bytes\":20,\"code\":7,\"comments\":3,\"blank\":2},{\"language\":\"c\",\"files\":1,\"bytes\":5,\"code\":1,\"comments\":0,\"blank\":0}],\"excluded\":[]}".utf8)),
+    .respond(status: 200, body: Data("{\"status\":\"indexing\"}".utf8)),
+  ])
+  let api = try testApi(transport)
+  let spec = try #require(Cli.find("stats"))
+  guard case .run(let args) = try Cli.parse(spec, ["repo", "some folder", "--at", "10", "--lang", "swift", "--no-blank", "--no-comments"]) else {
+    Issue.record("unexpected help")
+    return
+  }
+  let query = try RepositoryStatistics(arguments: args)
+  let result = try query.project(await query.execute(using: api))
+  let rows = try #require(result["languages"]?.array)
+  #expect(rows.count == 1)
+  #expect(rows.first?["lines"]?.integer == 7)
+  #expect(rows.first?["language"]?.string == "swift")
+  #expect(try query.project(await query.execute(using: api))["status"]?.string == "indexing")
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  #expect(requests.first?.url?.absoluteString == "http://one/api/vcs/repos/repo/stats?path=some%20folder&at=10")
+}
+
+@Test func testRequestStatisticsUseRevisionAndKeepSignedDeltas() async throws {
+  let transport = FakeTransport([
+    .respond(status: 200, body: Data("{\"status\":\"ready\",\"sequence\":10,\"path\":\"Sources\",\"rulesVersion\":1,\"languages\":[{\"language\":\"swift\",\"files\":-1,\"bytes\":-9,\"code\":-4,\"comments\":1,\"blank\":1}],\"excluded\":[]}".utf8))
+  ])
+  let api = try testApi(transport)
+  let spec = try #require(Cli.find("stats"))
+  guard case .run(let args) = try Cli.parse(spec, ["repo", "Sources", "--request", "7", "--revision", "2"]) else {
+    Issue.record("unexpected help")
+    return
+  }
+  let query = try RepositoryStatistics(arguments: args)
+  let result = try query.project(await query.execute(using: api))
+  #expect(result["languages"]?.array?.first?["lines"]?.integer == -2)
+  #expect(await transport.requests.first?.url?.absoluteString == "http://one/api/vcs/repos/repo/changesets/7/stats?path=Sources&revision=2")
+}
+
+@Test func testStatisticsRejectConflictingRevisionOptions() throws {
+  let spec = try #require(Cli.find("stats"))
+  for words in [["repo", "--revision", "1"], ["repo", "--request", "4", "--at", "3"], ["repo", "--request", "0"]] {
+    guard case .run(let arguments) = try Cli.parse(spec, words) else {
+      Issue.record("unexpected help for \(words)")
+      continue
+    }
+    #expect(throws: UsageError.self) { try RepositoryStatistics(arguments: arguments) }
+  }
+}
+
 @Test func testRepositoryRefusalCommandsSendAtomicPatternRequests() async throws {
   let transport = FakeTransport([
     .respond(status: 200, body: Data("{\"items\":[]}".utf8)),

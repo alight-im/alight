@@ -526,6 +526,8 @@ func run(_ raw: [String]) async throws {
   }
   let json = arguments.has("json")
   switch command {
+  case "stats":
+    try await statisticsCommand(api: api, arguments, json: json)
   case "refusals":
     let result = try await RepositoryRefusals(arguments: arguments).execute(using: api)
     if json { return try printJson(result) }

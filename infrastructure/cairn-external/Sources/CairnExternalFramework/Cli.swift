@@ -336,6 +336,23 @@ public enum Cli {
       name: "repos", group: "Repositories", usage: "", summary: "list repositories and their main sequence",
       min: 0, max: 0, flags: [jsonFlag]),
     Spec(
+      name: "stats", group: "Repositories", usage: "<repo> [<path>] [options]",
+      summary: "show indexed language and line statistics",
+      details: """
+        Counts come from the server's indexed snapshot. Vendored and generated files are shown
+        separately. Use --request to show signed changes for a changeset request instead.
+        Examples: `cairn stats tessera swift-packages --lang swift --no-blank`
+        and `cairn stats tessera --request 42 --revision 2`.
+        """,
+      min: 1, max: 2, flags: [
+        atFlag, jsonFlag,
+        Flag(long: "lang", value: "ID", help: "show one language identifier, such as swift"),
+        Flag(long: "no-blank", help: "exclude blank lines from displayed totals"),
+        Flag(long: "no-comments", help: "exclude comment lines from displayed totals"),
+        Flag(long: "request", value: "ID", help: "show signed changes for a changeset request"),
+        Flag(long: "revision", value: "N", help: "the request revision (requires --request)"),
+      ]),
+    Spec(
       name: "refusals", group: "Repositories", usage: "<repo> [add <pattern> | remove <pattern>]",
       summary: "list or change repository path refusal patterns",
       details: """
