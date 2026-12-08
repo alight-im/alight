@@ -534,6 +534,7 @@ public struct SwiftPMDriver: Sendable {
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
+    if let swiftSDK = request.swiftSDK { arguments += ["--swift-sdk", swiftSDK] }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
@@ -626,6 +627,7 @@ public struct SwiftPMDriver: Sendable {
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
+    if let swiftSDK = request.swiftSDK { arguments += ["--swift-sdk", swiftSDK] }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
@@ -767,6 +769,7 @@ public struct SwiftPMDriver: Sendable {
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
+    if let swiftSDK = request.swiftSDK { arguments += ["--swift-sdk", swiftSDK] }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
@@ -910,6 +913,7 @@ public struct SwiftPMDriver: Sendable {
     if !request.automaticallyResolveDependencies {
       arguments += Self.resolutionPinningFlags
     }
+    if let swiftSDK = request.swiftSDK { arguments += ["--swift-sdk", swiftSDK] }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags

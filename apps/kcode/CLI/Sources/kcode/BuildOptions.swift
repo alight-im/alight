@@ -29,6 +29,9 @@ struct BuildOptions: ParsableArguments {
   @Option(help: "SDK to compile against: a name from `kcode sdk list` or a path to a .sdk directory.")
   var sdk: String?
 
+  @Option(help: "Installed Swift SDK target triple or artifact identifier (SwiftPM --swift-sdk).")
+  var swiftSDK: String?
+
   @Flag(inversion: .prefixedNo, help: "Resolve Apple framework imports to KiOS (SwiftUI → KwiftUI, …). On by default.")
   var kios: Bool = true
 
@@ -62,6 +65,7 @@ struct BuildOptions: ParsableArguments {
     request.buildSystem = try buildSystem.map(BuildSystem.init(argument:))
     request.destination = try destination.map(Destination.init(specifier:))
     request.sdk = sdk
+    request.swiftSDK = swiftSDK
     request.kiosAliasing = kios
     request.kiosModules = kiosModules.map(URL.init(fileURLWithPath:))
     request.extraSwiftFlags = extraSwiftFlags

@@ -56,4 +56,16 @@ struct BuildSystemTests {
     let indexedCommand = try driver.buildCommand(for: indexed)
     #expect(!indexedCommand.arguments.contains("--disable-index-store"))
   }
+
+  @Test func swiftSDKReachesBuildTestAndRun() throws {
+    var request = BuildRequest(package: URL(fileURLWithPath: NSTemporaryDirectory()))
+    request.swiftSDK = "aarch64-swift-linux-musl"
+    let driver = SwiftPMDriver(console: .quiet)
+    for command in [try driver.buildCommand(for: request), try driver.testCommand(for: request),
+                    try driver.runCommand(for: request)] {
+      let option = try #require(command.arguments.firstIndex(of: "--swift-sdk"))
+      #expect(command.arguments[option + 1] == request.swiftSDK)
+    }
+  }
+
 }

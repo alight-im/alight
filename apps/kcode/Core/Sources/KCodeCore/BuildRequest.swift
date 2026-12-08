@@ -16,6 +16,8 @@ public struct BuildRequest: Sendable {
   /// or a path to a `.sdk` directory. Nil uses the toolchain's default
   /// sysroot.
   public var sdk: String?
+  /// An installed Swift SDK identifier or target triple, forwarded to SwiftPM.
+  public var swiftSDK: String?
   /// A product to build (`swift build --product`).
   public var product: String?
   /// A target to build (`swift build --target`).
@@ -73,6 +75,7 @@ public struct BuildRequest: Sendable {
     buildSystem = nil
     destination = nil
     sdk = nil
+    swiftSDK = nil
     product = nil
     target = nil
     kiosAliasing = ProcessInfo.processInfo.environment["KCODE_NO_KIOS"] != "1"
