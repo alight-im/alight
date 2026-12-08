@@ -762,7 +762,7 @@ boot matrix row passed.
 When a milestone lands, update the durable records in the same request:
 
 - behavior or API contract: the package specification/readme;
-- design choice: `decisions.md`;
+- design choice: the typed Tarwin subsystem decisions guides;
 - requirement evidence or remaining boundary: `coverage.md`;
 - landed-sequence audit: `spec-audit.md` when the audit lane folds it;
 - operator command, host requirement or evidence interpretation: this file.

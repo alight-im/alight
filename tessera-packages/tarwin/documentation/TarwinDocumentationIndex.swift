@@ -22,7 +22,7 @@ enum TarwinDocumentationIndex {
         - [coverage.md](coverage.md) — the requirement-by-requirement evidence ledger.
           It records what exists, what the evidence does not prove and what remains
           before a requirement can be called implemented.
-        - [decisions.md](decisions.md) — the implementation decision ledger. Entries
+        - Implementation decisions are organized into typed subsystem guides. Entries
           record the exact mechanism chosen where the specification leaves a design
           choice, together with the reason and the tests that pin it.
         - [spec-audit.md](spec-audit.md) — the rolling audit of landed implementation
@@ -71,7 +71,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Catalogue completeness at this ledger revision: all 482 other non-decision DocKit page files under `tessera-packages/tarwin/documentation` are named below, as are the 4 root decision-ledger pages and the 49 additive decision shard gateway pages. The additive decision inventory matches the tree exactly at those 49 prefix shards carrying 3,100 row pages. A newly landed page is integrated only when its exact `@DocPage` title, DocKit path and file path appear here or, for a decision row, when its prefix shard count moves in the same request. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
+        The catalogue links the remaining legacy pages and the typed articles that have moved into the site. Catalogue presence is navigation rather than conversion proof: a subsystem page does not move its markdown source out of the unreconciled inventory unless the conversion ledger records the exact full-fidelity correspondence.
         """#)
 
         DocText("Coverage ledger").docHeading(2).tocID("catalogue-coverage")
@@ -156,119 +156,73 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Tarwin coverage sequences 19105–19160 (`tarwin/coverage/sequences-19105-19160`) — `coverage/Sequence19105To19160.swift`.", destination: "doc:tarwin/coverage/sequences-19105-19160")
 
-        DocText("Implementation decision ledgers").docHeading(2).tocID("catalogue-decisions")
+        DocText("Implementation decisions").docHeading(2).tocID("catalogue-decisions")
 
-        DocLink(title: "Tarwin implementation decision ledger (`tarwin/decisions/ledger`) — `decisions/TarwinImplementationDecisionLedger.swift`.", destination: "doc:tarwin/decisions/ledger")
+        DocLink(to: TarwinArm64ArchitectureDecisions.self)
 
-        DocLink(title: "Tessera implementation decision log (`tarwin/decisions/tessera-log`) — `decisions/TesseraImplementationDecisionLog.swift`.", destination: "doc:tarwin/decisions/tessera-log")
+        DocLink(to: TarwinRiscVArchitectureDecisions.self)
 
-        DocLink(title: "Decision ledger conversion integrity (`tarwin/decisions/conversion-integrity`) — `decisions/DecisionsConversionIntegrity.swift`.", destination: "doc:tarwin/decisions/conversion-integrity")
+        DocLink(to: TarwinX64ArchitectureDecisions.self)
 
-        DocLink(title: "Tessera decision implementation evidence atlas (`tarwin/decisions/tessera-evidence`) — `decisions/TesseraDecisionEvidenceAtlas.swift`.", destination: "doc:tarwin/decisions/tessera-evidence")
+        DocLink(to: TarwinHostedArchitectureDecisions.self)
 
-        DocText("Additive decision shard gateways").docHeading(3).tocID("catalogue-decision-shard-gateways")
+        DocLink(to: TarwinHostedKernelDecisions.self)
 
-        DocLink(title: "AA decision shard (`tarwin/decisions/shards/aa`) — `decisions/DecisionShardAA.swift`.", destination: "doc:tarwin/decisions/shards/aa")
+        DocLink(to: TarwinBootDecisions.self)
 
-        DocLink(title: "AC decision shard (`tarwin/decisions/shards/ac`) — `decisions/DecisionShardAC.swift`.", destination: "doc:tarwin/decisions/shards/ac")
+        DocLink(to: TarwinKernelImagesDecisions.self)
 
-        DocLink(title: "AH decision shard (`tarwin/decisions/shards/ah`) — `decisions/DecisionShardAH.swift`.", destination: "doc:tarwin/decisions/shards/ah")
+        DocLink(to: TarwinImageLoadingDecisions.self)
 
-        DocLink(title: "AR decision shard (`tarwin/decisions/shards/ar`) — `decisions/DecisionShardAR.swift`.", destination: "doc:tarwin/decisions/shards/ar")
+        DocLink(to: TarwinServiceArchitectureDecisions.self)
 
-        DocLink(title: "AX decision shard (`tarwin/decisions/shards/ax`) — `decisions/DecisionShardAX.swift`.", destination: "doc:tarwin/decisions/shards/ax")
+        DocLink(to: TarwinKernelCollectionsDecisions.self)
 
-        DocLink(title: "BO decision shard (`tarwin/decisions/shards/bo`) — `decisions/DecisionShardBO.swift`.", destination: "doc:tarwin/decisions/shards/bo")
+        DocLink(to: TarwinSystemCallsDecisions.self)
 
-        DocLink(title: "BR decision shard (`tarwin/decisions/shards/br`) — `decisions/DecisionShardBR.swift`.", destination: "doc:tarwin/decisions/shards/br")
+        DocLink(to: TarwinInterprocessCommunicationDecisions.self)
 
-        DocLink(title: "DG decision shard (`tarwin/decisions/shards/dg`) — `decisions/DecisionShardDG.swift`.", destination: "doc:tarwin/decisions/shards/dg")
+        DocLink(to: TarwinMemoryManagementDecisions.self)
 
-        DocLink(title: "DV decision shard (`tarwin/decisions/shards/dv`) — `decisions/DecisionShardDV.swift`.", destination: "doc:tarwin/decisions/shards/dv")
+        DocLink(to: TarwinMemoryReclamationDecisions.self)
 
-        DocLink(title: "E2E decision shard (`tarwin/decisions/shards/e2e`) — `decisions/DecisionShardE2E.swift`.", destination: "doc:tarwin/decisions/shards/e2e")
+        DocLink(to: TarwinSynchronizationDecisions.self)
 
-        DocLink(title: "EN decision shard (`tarwin/decisions/shards/en`) — `decisions/DecisionShardEN.swift`.", destination: "doc:tarwin/decisions/shards/en")
+        DocLink(to: TarwinTaskLifecycleDecisions.self)
 
-        DocLink(title: "EV decision shard (`tarwin/decisions/shards/ev`) — `decisions/DecisionShardEV.swift`.", destination: "doc:tarwin/decisions/shards/ev")
+        DocLink(to: TarwinSchedulingTimekeepingDecisions.self)
 
-        DocLink(title: "EX decision shard (`tarwin/decisions/shards/ex`) — `decisions/DecisionShardEX.swift`.", destination: "doc:tarwin/decisions/shards/ex")
+        DocLink(to: TarwinDevicesDecisions.self)
 
-        DocLink(title: "FZ decision shard (`tarwin/decisions/shards/fz`) — `decisions/DecisionShardFZ.swift`.", destination: "doc:tarwin/decisions/shards/fz")
+        DocLink(to: TarwinPlatformDriversDecisions.self)
 
-        DocLink(title: "GP decision shard (`tarwin/decisions/shards/gp`) — `decisions/DecisionShardGP.swift`.", destination: "doc:tarwin/decisions/shards/gp")
+        DocLink(to: TarwinGraphicsDecisions.self)
 
-        DocLink(title: "HK decision shard (`tarwin/decisions/shards/hk`) — `decisions/DecisionShardHK.swift`.", destination: "doc:tarwin/decisions/shards/hk")
+        DocLink(to: TarwinNetworkingDecisions.self)
 
-        DocLink(title: "HS decision shard (`tarwin/decisions/shards/hs`) — `decisions/DecisionShardHS.swift`.", destination: "doc:tarwin/decisions/shards/hs")
+        DocLink(to: TarwinStorageDecisions.self)
 
-        DocLink(title: "HV decision shard (`tarwin/decisions/shards/hv`) — `decisions/DecisionShardHV.swift`.", destination: "doc:tarwin/decisions/shards/hv")
+        DocLink(to: TarwinPowerManagementDecisions.self)
 
-        DocLink(title: "IM decision shard (`tarwin/decisions/shards/im`) — `decisions/DecisionShardIM.swift`.", destination: "doc:tarwin/decisions/shards/im")
+        DocLink(to: TarwinCompilerProtectionsDecisions.self)
 
-        DocLink(title: "IP decision shard (`tarwin/decisions/shards/ip`) — `decisions/DecisionShardIP.swift`.", destination: "doc:tarwin/decisions/shards/ip")
+        DocLink(to: TarwinSecurityDecisions.self)
 
-        DocLink(title: "JT decision shard (`tarwin/decisions/shards/jt`) — `decisions/DecisionShardJT.swift`.", destination: "doc:tarwin/decisions/shards/jt")
+        DocLink(to: TarwinRevocationDecisions.self)
 
-        DocLink(title: "KC decision shard (`tarwin/decisions/shards/kc`) — `decisions/DecisionShardKC.swift`.", destination: "doc:tarwin/decisions/shards/kc")
+        DocLink(to: TarwinPanicRecoveryDecisions.self)
 
-        DocLink(title: "LD decision shard (`tarwin/decisions/shards/ld`) — `decisions/DecisionShardLD.swift`.", destination: "doc:tarwin/decisions/shards/ld")
+        DocLink(to: TarwinSystemUpdatesDecisions.self)
 
-        DocLink(title: "LT decision shard (`tarwin/decisions/shards/lt`) — `decisions/DecisionShardLT.swift`.", destination: "doc:tarwin/decisions/shards/lt")
+        DocLink(to: TarwinVirtualizationDecisions.self)
 
-        DocLink(title: "MM decision shard (`tarwin/decisions/shards/mm`) — `decisions/DecisionShardMM.swift`.", destination: "doc:tarwin/decisions/shards/mm")
+        DocLink(to: TarwinVirtualMachinesDecisions.self)
 
-        DocLink(title: "NET decision shard (`tarwin/decisions/shards/net`) — `decisions/DecisionShardNET.swift`.", destination: "doc:tarwin/decisions/shards/net")
+        DocLink(to: TarwinLibTesseraDecisions.self)
 
-        DocLink(title: "OB decision shard (`tarwin/decisions/shards/ob`) — `decisions/DecisionShardOB.swift`.", destination: "doc:tarwin/decisions/shards/ob")
+        DocLink(to: TarwinAcceptanceDecisions.self)
 
-        DocLink(title: "OH decision shard (`tarwin/decisions/shards/oh`) — `decisions/DecisionShardOH.swift`.", destination: "doc:tarwin/decisions/shards/oh")
-
-        DocLink(title: "PD decision shard (`tarwin/decisions/shards/pd`) — `decisions/DecisionShardPD.swift`.", destination: "doc:tarwin/decisions/shards/pd")
-
-        DocLink(title: "PN decision shard (`tarwin/decisions/shards/pn`) — `decisions/DecisionShardPN.swift`.", destination: "doc:tarwin/decisions/shards/pn")
-
-        DocLink(title: "PO decision shard (`tarwin/decisions/shards/po`) — `decisions/DecisionShardPO.swift`.", destination: "doc:tarwin/decisions/shards/po")
-
-        DocLink(title: "PR decision shard (`tarwin/decisions/shards/pr`) — `decisions/DecisionShardPR.swift`.", destination: "doc:tarwin/decisions/shards/pr")
-
-        DocLink(title: "PT decision shard (`tarwin/decisions/shards/pt`) — `decisions/DecisionShardPT.swift`.", destination: "doc:tarwin/decisions/shards/pt")
-
-        DocLink(title: "PW decision shard (`tarwin/decisions/shards/pw`) — `decisions/DecisionShardPW.swift`.", destination: "doc:tarwin/decisions/shards/pw")
-
-        DocLink(title: "QE decision shard (`tarwin/decisions/shards/qe`) — `decisions/DecisionShardQE.swift`.", destination: "doc:tarwin/decisions/shards/qe")
-
-        DocLink(title: "RC decision shard (`tarwin/decisions/shards/rc`) — `decisions/DecisionShardRC.swift`.", destination: "doc:tarwin/decisions/shards/rc")
-
-        DocLink(title: "RV decision shard (`tarwin/decisions/shards/rv`) — `decisions/DecisionShardRV.swift`.", destination: "doc:tarwin/decisions/shards/rv")
-
-        DocLink(title: "SE decision shard (`tarwin/decisions/shards/se`) — `decisions/DecisionShardSE.swift`.", destination: "doc:tarwin/decisions/shards/se")
-
-        DocLink(title: "ST decision shard (`tarwin/decisions/shards/st`) — `decisions/DecisionShardST.swift`.", destination: "doc:tarwin/decisions/shards/st")
-
-        DocLink(title: "SW decision shard (`tarwin/decisions/shards/sw`) — `decisions/DecisionShardSW.swift`.", destination: "doc:tarwin/decisions/shards/sw")
-
-        DocLink(title: "SY decision shard (`tarwin/decisions/shards/sy`) — `decisions/DecisionShardSY.swift`.", destination: "doc:tarwin/decisions/shards/sy")
-
-        DocLink(title: "TA decision shard (`tarwin/decisions/shards/ta`) — `decisions/DecisionShardTA.swift`.", destination: "doc:tarwin/decisions/shards/ta")
-
-        DocLink(title: "TCP decision shard (`tarwin/decisions/shards/tcp`) — `decisions/DecisionShardTCP.swift`.", destination: "doc:tarwin/decisions/shards/tcp")
-
-        DocLink(title: "TH decision shard (`tarwin/decisions/shards/th`) — `decisions/DecisionShardTH.swift`.", destination: "doc:tarwin/decisions/shards/th")
-
-        DocLink(title: "TJ decision shard (`tarwin/decisions/shards/tj`) — `decisions/DecisionShardTJ.swift`.", destination: "doc:tarwin/decisions/shards/tj")
-
-        DocLink(title: "TL decision shard (`tarwin/decisions/shards/tl`) — `decisions/DecisionShardTL.swift`.", destination: "doc:tarwin/decisions/shards/tl")
-
-        DocLink(title: "TS decision shard (`tarwin/decisions/shards/ts`) — `decisions/DecisionShardTS.swift`.", destination: "doc:tarwin/decisions/shards/ts")
-
-        DocLink(title: "UP decision shard (`tarwin/decisions/shards/up`) — `decisions/DecisionShardUP.swift`.", destination: "doc:tarwin/decisions/shards/up")
-
-        DocLink(title: "VM decision shard (`tarwin/decisions/shards/vm`) — `decisions/DecisionShardVM.swift`.", destination: "doc:tarwin/decisions/shards/vm")
-
-        DocText(#"""
-        Additive row shards: `decisions/aa` (76 pages); `decisions/ac` (45 pages); `decisions/ah` (86 pages); `decisions/ar` (78 pages); `decisions/ax` (73 pages); `decisions/bo` (148 pages); `decisions/br` (1 page); `decisions/dg` (1 page); `decisions/dv` (162 pages); `decisions/e2e` (4 pages); `decisions/en` (2 pages); `decisions/ev` (1 page); `decisions/ex` (217 pages); `decisions/fz` (47 pages); `decisions/gp` (84 pages); `decisions/hk` (24 pages); `decisions/hs` (17 pages); `decisions/hv` (37 pages); `decisions/im` (59 pages); `decisions/ip` (101 pages); `decisions/jt` (7 pages); `decisions/kc` (28 pages); `decisions/ld` (156 pages); `decisions/lt` (69 pages); `decisions/mm` (242 pages); `decisions/net` (127 pages); `decisions/ob` (128 pages); `decisions/oh` (1 page); `decisions/pd` (134 pages); `decisions/pn` (73 pages); `decisions/po` (1 page); `decisions/pr` (62 pages); `decisions/pt` (3 pages); `decisions/pw` (151 pages); `decisions/qe` (21 pages); `decisions/rc` (28 pages); `decisions/rv` (5 pages); `decisions/se` (87 pages); `decisions/st` (87 pages); `decisions/sw` (1 page); `decisions/sy` (30 pages); `decisions/ta` (24 pages); `decisions/tcp` (1 page); `decisions/th` (5 pages); `decisions/tj` (9 pages); `decisions/tl` (5 pages); `decisions/ts` (194 pages); `decisions/up` (79 pages); `decisions/vm` (79 pages).
-        """#)
+        DocLink(to: TarwinObservabilityDecisions.self)
 
         DocText("Specification audit — foundation sections").docHeading(2).tocID("catalogue-spec-audit-foundation")
 
@@ -424,15 +378,15 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Platform implementation status — 26.11.1 (`tarwin/validation/platform-implementation-status`) — `package-owned/PlatformImplementationStatus.swift`.", destination: "doc:tarwin/validation/platform-implementation-status")
 
-        DocLink(title: "Tarwin conformance harness (`tarwin/conformance/harness`) — `conformance/ConformanceHarness.swift`.", destination: "doc:tarwin/conformance/harness")
+        DocLink(to: ConformanceHarness.self)
 
-        DocLink(title: "Tarwin limit conformance (`tarwin/conformance/limits`) — `conformance/LimitEvidence.swift`.", destination: "doc:tarwin/conformance/limits")
+        DocLink(to: LimitEvidence.self)
 
-        DocLink(title: "Tarwin performance evidence (`tarwin/conformance/performance`) — `conformance/PerformanceEvidence.swift`.", destination: "doc:tarwin/conformance/performance")
+        DocLink(to: PerformanceEvidence.self)
 
-        DocLink(title: "Tarwin QEMU execution evidence (`tarwin/conformance/qemu-execution`) — `conformance/QemuExecutionEvidence.swift`.", destination: "doc:tarwin/conformance/qemu-execution")
+        DocLink(to: QemuExecutionEvidence.self)
 
-        DocLink(title: "Tarwin reference-ISA evidence (`tarwin/conformance/reference-isa`) — `conformance/ReferenceISAEvidence.swift`.", destination: "doc:tarwin/conformance/reference-isa")
+        DocLink(to: ReferenceISAEvidence.self)
 
         DocText("Boot and release-packaging operator contracts").docHeading(2).tocID("catalogue-package-owned")
 
@@ -708,37 +662,37 @@ enum TarwinDocumentationIndex {
 
         DocText("Tarwin block pages").docHeading(2).tocID("catalogue-tarwin-block")
 
-        DocLink(title: "Tarwin block storage architecture (`tarwin/block/architecture`) — `tarwin-block/Architecture.swift`.", destination: "doc:tarwin/block/architecture")
+        DocLink(to: TarwinBlockArchitecture.self)
 
-        DocLink(title: "Tarwin block QoS and kernel ports (`tarwin/block/qos-kernel-ports`) — `tarwin-block/QosAndKernelPorts.swift`.", destination: "doc:tarwin/block/qos-kernel-ports")
+        DocLink(to: TarwinBlockQosKernelPorts.self)
 
         DocText("DeviceKit and device access").docHeading(2).tocID("catalogue-tarwin-device")
 
-        DocLink(title: "Tarwin device subsystem (`tarwin/device`) — `tarwin-device/Index.swift`.", destination: "doc:tarwin/device")
+        DocLink(to: TarwinDeviceDocumentationIndex.self)
 
-        DocLink(title: "Tarwin device access (`tarwin/device/access`) — `tarwin-device/DeviceAccess.swift`.", destination: "doc:tarwin/device/access")
+        DocLink(to: TarwinDeviceAccessGuide.self)
 
-        DocLink(title: "Device hot-plug reconciliation (`tarwin/device/hotplug`) — `tarwin-device/Hotplug.swift`.", destination: "doc:tarwin/device/hotplug")
+        DocLink(to: TarwinDeviceHotplugGuide.self)
 
-        DocLink(title: "DeviceKit kernel side (`tarwin/device/kernel`) — `tarwin-device/KernelSide.swift`.", destination: "doc:tarwin/device/kernel")
+        DocLink(to: TarwinDeviceKernelGuide.self)
 
-        DocLink(title: "Transparent driver restart (`tarwin/device/restart`) — `tarwin-device/Restart.swift`.", destination: "doc:tarwin/device/restart")
+        DocLink(to: TarwinDeviceRestartGuide.self)
 
         DocText("GPU and acceleration").docHeading(2).tocID("catalogue-tarwin-gpu")
 
-        DocLink(title: "Tarwin GPU and acceleration (`tarwin/gpu`) — `tarwin-gpu/GpuAndAcceleration.swift`.", destination: "doc:tarwin/gpu")
+        DocLink(to: GpuAndAccelerationGuide.self)
 
-        DocLink(title: "GPU contexts, resources and programs (`tarwin/gpu/contexts-objects`) — `tarwin-gpu/ContextsResourcesPrograms.swift`.", destination: "doc:tarwin/gpu/contexts-objects")
+        DocLink(to: GpuContextsResourcesProgramsGuide.self)
 
-        DocLink(title: "GPU fences and doorbells (`tarwin/gpu/fences-doorbells`) — `tarwin-gpu/FencesAndDoorbells.swift`.", destination: "doc:tarwin/gpu/fences-doorbells")
+        DocLink(to: GpuFencesAndDoorbellsGuide.self)
 
-        DocLink(title: "GPU memory charging and apertures (`tarwin/gpu/memory`) — `tarwin-gpu/MemoryChargingAndApertures.swift`.", destination: "doc:tarwin/gpu/memory")
+        DocLink(to: GpuMemoryChargingGuide.self)
 
-        DocLink(title: "GPU submission and queues (`tarwin/gpu/queues`) — `tarwin-gpu/QueuesAndSubmission.swift`.", destination: "doc:tarwin/gpu/queues")
+        DocLink(to: GpuQueuesGuide.self)
 
-        DocLink(title: "GPU kernel composition (`tarwin/gpu/kernel-composition`) — `tarwin-gpu/KernelComposition.swift`.", destination: "doc:tarwin/gpu/kernel-composition")
+        DocLink(to: GpuKernelCompositionGuide.self)
 
-        DocLink(title: "GPU observability and debugging (`tarwin/gpu/observability`) — `tarwin-gpu/ObservabilityAndDebugging.swift`.", destination: "doc:tarwin/gpu/observability")
+        DocLink(to: GpuObservabilityGuide.self)
 
         DocText("Hypervisor").docHeading(2).tocID("catalogue-tarwin-hv")
 
@@ -848,19 +802,19 @@ enum TarwinDocumentationIndex {
 
         DocText("Objects, handles and rights").docHeading(2).tocID("catalogue-tarwin-object")
 
-        DocLink(title: "Tarwin handles and rights (`tarwin/object-handles`) — `tarwin-object/HandlesAndRights.swift`.", destination: "doc:tarwin/object-handles")
+        DocLink(to: HandlesAndRights.self)
 
-        DocLink(title: "Tarwin objects, signals and lifetime (`tarwin/object-model`) — `tarwin-object/ObjectModel.swift`.", destination: "doc:tarwin/object-model")
+        DocLink(to: ObjectModel.self)
 
-        DocLink(title: "Tarwin revocation and exact cancellation (`tarwin/object-revocation`) — `tarwin-object/Revocation.swift`.", destination: "doc:tarwin/object-revocation")
+        DocLink(to: Revocation.self)
 
-        DocLink(title: "Tarwin Ring objects (`tarwin/object-rings`) — `tarwin-object/RingObjects.swift`.", destination: "doc:tarwin/object-rings")
+        DocLink(to: RingObjects.self)
 
-        DocLink(title: "Tarwin jobs, processes and threads (`tarwin/object-jobs`) — `tarwin-object/JobsAndProcesses.swift`.", destination: "doc:tarwin/object-jobs")
+        DocLink(to: JobsAndProcesses.self)
 
-        DocLink(title: "Tarwin resources and entitlements (`tarwin/object-resources`) — `tarwin-object/ResourcesAndEntitlements.swift`.", destination: "doc:tarwin/object-resources")
+        DocLink(to: ResourcesAndEntitlements.self)
 
-        DocLink(title: "Tarwin exceptions, events and object information (`tarwin/object-exceptions-events-info`) — `tarwin-object/ExceptionsEventsAndInfo.swift`.", destination: "doc:tarwin/object-exceptions-events-info")
+        DocLink(to: ExceptionsEventsAndInfo.self)
 
         DocText("Panics, watchdogs and recovery").docHeading(2).tocID("catalogue-tarwin-panic")
 
@@ -880,15 +834,15 @@ enum TarwinDocumentationIndex {
 
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
 
-        DocLink(title: "Tarwin power architecture (`tarwin/power/architecture`) — `tarwin-power/PowerArchitecture.swift`.", destination: "doc:tarwin/power/architecture")
+        DocLink(to: PowerArchitectureGuide.self)
 
-        DocLink(title: "Energy, clocks and firmware power (`tarwin/power/energy-clocks`) — `tarwin-power/EnergyClocks.swift`.", destination: "doc:tarwin/power/energy-clocks")
+        DocLink(to: EnergyClocksGuide.self)
 
-        DocLink(title: "Suspend and wake (`tarwin/power/suspend-wake`) — `tarwin-power/SuspendWake.swift`.", destination: "doc:tarwin/power/suspend-wake")
+        DocLink(to: SuspendWakeGuide.self)
 
-        DocLink(title: "Thermal zones and frequency (`tarwin/power/thermal-frequency`) — `tarwin-power/ThermalFrequency.swift`.", destination: "doc:tarwin/power/thermal-frequency")
+        DocLink(to: ThermalFrequencyGuide.self)
 
-        DocLink(title: "Firmware system power (`tarwin/power/firmware-system-power`) — `tarwin-power/FirmwareSystemPower.swift`.", destination: "doc:tarwin/power/firmware-system-power")
+        DocLink(to: FirmwareSystemPowerGuide.self)
 
         DocText("Probes").docHeading(2).tocID("catalogue-tarwin-probe")
 
@@ -900,15 +854,15 @@ enum TarwinDocumentationIndex {
 
         DocText("Scheduling").docHeading(2).tocID("catalogue-tarwin-sched")
 
-        DocLink(title: "Tarwin scheduler architecture (`tarwin/sched`) — `tarwin-sched/SchedulerArchitecture.swift`.", destination: "doc:tarwin/sched")
+        DocLink(to: TarwinSchedulerArchitecture.self)
 
-        DocLink(title: "Tarwin scheduler kernel composition (`tarwin/sched/kernel`) — `tarwin-sched/KernelComposition.swift`.", destination: "doc:tarwin/sched/kernel")
+        DocLink(to: TarwinSchedulerKernelComposition.self)
 
-        DocLink(title: "Tarwin scheduling placement and energy (`tarwin/sched/placement-energy`) — `tarwin-sched/PlacementEnergy.swift`.", destination: "doc:tarwin/sched/placement-energy")
+        DocLink(to: TarwinSchedulerPlacementEnergy.self)
 
-        DocLink(title: "Tarwin scheduler ports and validation (`tarwin/sched/ports-validation`) — `tarwin-sched/PortsValidation.swift`.", destination: "doc:tarwin/sched/ports-validation")
+        DocLink(to: TarwinSchedulerPortsValidation.self)
 
-        DocLink(title: "Tarwin scheduler idle ports (`tarwin/sched/idle-ports`) — `tarwin-sched/IdlePorts.swift`.", destination: "doc:tarwin/sched/idle-ports")
+        DocLink(to: TarwinSchedulerIdlePorts.self)
 
         DocText("Security").docHeading(2).tocID("catalogue-tarwin-security")
 
@@ -916,31 +870,31 @@ enum TarwinDocumentationIndex {
 
         DocText("Synchronization").docHeading(2).tocID("catalogue-tarwin-sync")
 
-        DocLink(title: "Tarwin synchronization architecture (`tarwin/sync/architecture`) — `tarwin-sync/SynchronizationArchitecture.swift`.", destination: "doc:tarwin/sync/architecture")
+        DocLink(to: SynchronizationArchitecture.self)
 
-        DocLink(title: "Advanced Tarwin synchronization edges (`tarwin/sync/advanced`) — `tarwin-sync/AdvancedBlocking.swift`.", destination: "doc:tarwin/sync/advanced")
+        DocLink(to: AdvancedBlocking.self)
 
-        DocLink(title: "Tarwin dynamic phase barriers (`tarwin/sync/dynamic-phases`) — `tarwin-sync/DynamicPhases.swift`.", destination: "doc:tarwin/sync/dynamic-phases")
+        DocLink(to: DynamicPhases.self)
 
-        DocLink(title: "Tarwin work groups (`tarwin/sync/work-groups`) — `tarwin-sync/WorkGroups.swift`.", destination: "doc:tarwin/sync/work-groups")
+        DocLink(to: WorkGroups.self)
 
-        DocLink(title: "Tarwin lock-free word rings (`tarwin/sync/lock-free-rings`) — `tarwin-sync/LockFreeRings.swift`.", destination: "doc:tarwin/sync/lock-free-rings")
+        DocLink(to: LockFreeRings.self)
 
-        DocLink(title: "Tarwin queued spinlocks (`tarwin/sync/queued-spinlocks`) — `tarwin-sync/QueuedSpinLocks.swift`.", destination: "doc:tarwin/sync/queued-spinlocks")
+        DocLink(to: QueuedSpinLocks.self)
 
-        DocLink(title: "Tarwin epoch publication (`tarwin/sync/epoch-publication`) — `tarwin-sync/EpochPublications.swift`.", destination: "doc:tarwin/sync/epoch-publication")
+        DocLink(to: EpochPublicationDocumentation.self)
 
-        DocLink(title: "Tarwin epoch reclamation (`tarwin/sync/epoch-reclamation`) — `tarwin-sync/EpochReclamation.swift`.", destination: "doc:tarwin/sync/epoch-reclamation")
+        DocLink(to: EpochReclamationDocumentation.self)
 
-        DocLink(title: "Tarwin lock-order validation (`tarwin/sync/lock-order-validation`) — `tarwin-sync/LockOrderValidation.swift`.", destination: "doc:tarwin/sync/lock-order-validation")
+        DocLink(to: LockOrderValidationDocumentation.self)
 
-        DocLink(title: "Tarwin sequence locks (`tarwin/sync/sequence-locks`) — `tarwin-sync/SequenceLocks.swift`.", destination: "doc:tarwin/sync/sequence-locks")
+        DocLink(to: SequenceLocksDocumentation.self)
 
-        DocLink(title: "Tarwin sleeping kernel locks (`tarwin/sync/sleeping-locks`) — `tarwin-sync/SleepingKernelLocks.swift`.", destination: "doc:tarwin/sync/sleeping-locks")
+        DocLink(to: SleepingKernelLocks.self)
 
-        DocLink(title: "Tarwin translation shootdowns (`tarwin/sync/translation-shootdowns`) — `tarwin-sync/TranslationShootdowns.swift`.", destination: "doc:tarwin/sync/translation-shootdowns")
+        DocLink(to: TranslationShootdowns.self)
 
-        DocLink(title: "Tarwin wait on address (`tarwin/sync/wait-on-address`) — `tarwin-sync/WaitOnAddress.swift`.", destination: "doc:tarwin/sync/wait-on-address")
+        DocLink(to: WaitOnAddress.self)
 
         DocText("System calls").docHeading(2).tocID("catalogue-tarwin-syscall")
 
@@ -1008,11 +962,11 @@ enum TarwinDocumentationIndex {
 
         DocText("Time and timers").docHeading(2).tocID("catalogue-tarwin-time")
 
-        DocLink(title: "Tarwin time architecture (`tarwin/time/architecture`) — `tarwin-time/TimeArchitecture.swift`.", destination: "doc:tarwin/time/architecture")
+        DocLink(to: TarwinTimeArchitecture.self)
 
-        DocLink(title: "Tarwin deep timers (`tarwin/time/deep-timers`) — `tarwin-time/DeepTimerArchitecture.swift`.", destination: "doc:tarwin/time/deep-timers")
+        DocLink(to: TarwinDeepTimerArchitecture.self)
 
-        DocLink(title: "Tarwin paravirtual timekeeping (`tarwin/time/paravirtual`) — `tarwin-time/ParavirtualTimekeeping.swift`.", destination: "doc:tarwin/time/paravirtual")
+        DocLink(to: TarwinParavirtualTimekeeping.self)
 
         DocText("Observability and tracing").docHeading(2).tocID("catalogue-tarwin-trace")
 
@@ -1237,7 +1191,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        Markdown inventory state counts at this ledger revision: 122 sources, 121 converted, 1 in progress, 0 pending. Of the converted sources, 119 use the line-preserving source-pair contract; the coverage and decision ledgers use their shard-specific conversion-integrity contracts because one source unfolds into many pages.
+        The remaining markdown sources retain their individual conversion states. The typed site owns the migrated implementation decisions.
         """#)
 
         DocText(#"""
@@ -1451,7 +1405,7 @@ enum TarwinDocumentationIndex {
         """#)
 
         DocText(#"""
-        `docs/decisions.md` — converted into the `decisions` shard. `TarwinImplementationDecisionLedger.swift` and `TesseraImplementationDecisionLog.swift` carry the ledger context and conversion shape; every row is an additive page below an identifier-prefix shard so later ledger additions do not rewrite a monolithic index.
+        Tarwin's implementation decisions are organized into typed subsystem guides. Each guide retains the decisions and their rationale in separately addressable sections. Cross-cutting repository decisions and their implementation evidence are maintained in the repository documentation package.
         """#)
 
         DocText(#"""

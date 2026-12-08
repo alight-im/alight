@@ -1552,6 +1552,11 @@ public struct TarwinDocumentationIndexVerifier {
   mutating func verify(tarwinRoot: String) {
     statistics = AuditStatistics()
     let documentationRoot = Self.path(tarwinRoot, "documentation")
+    let repositoryRoot = URL(fileURLWithPath: tarwinRoot, isDirectory: true)
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let migratedRoot = repositoryRoot.appendingPathComponent("docs/tessera-packages/Sources/TesseraPackagesDocumentation")
+    let migratedBook = migratedRoot.appendingPathComponent("TarwinDesignDecisions.swift")
+    let usesTypedCatalogue = FileManager.default.fileExists(atPath: migratedBook.path)
     let conversionIntegrityPath = Self.path(documentationRoot, "validation/ConversionIntegrity.swift")
     let indexPath = Self.path(documentationRoot, "TarwinDocumentationIndex.swift")
 
@@ -1583,12 +1588,14 @@ public struct TarwinDocumentationIndexVerifier {
       verifyConversionStates(
         indexText: indexText,
         pairs: pairs,
-        documentationRoot: documentationRoot
+        documentationRoot: documentationRoot,
+        verifyDocumentedCounts: !usesTypedCatalogue
       )
       let catalogueInventory = verifyCatalogue(
         indexText: indexText,
         conversionIntegrityText: conversionIntegrity,
-        documentationRoot: documentationRoot
+        documentationRoot: documentationRoot,
+        migratedRoot: usesTypedCatalogue ? migratedRoot : nil
       )
       statistics = AuditStatistics(
         markdownSources: markdownSourceCount,
@@ -1853,7 +1860,7 @@ public struct TarwinDocumentationIndexVerifier {
   /// converted source outside that map is valid only when a conversion-
   /// integrity page in the documentation tree names the source as the owner
   /// of its shard-specific contract.
-  mutating func verifyConversionStates(indexText: String, pairs: [Pair], documentationRoot: String) {
+  mutating func verifyConversionStates(indexText: String, pairs: [Pair], documentationRoot: String, verifyDocumentedCounts: Bool = true) {
     let entries = Self.parseLedgerEntries(in: indexText)
     var seenSources = Set<String>()
     var entriesBySource: [String: ConversionLedgerEntry] = [:]
@@ -1868,7 +1875,7 @@ public struct TarwinDocumentationIndexVerifier {
     }
 
     let actualCounts = Self.stateCounts(of: entries)
-    verifyDocumentedStateCounts(indexText: indexText, actual: actualCounts)
+    if verifyDocumentedCounts { verifyDocumentedStateCounts(indexText: indexText, actual: actualCounts) }
 
     var seenPairFiles = Set<String>()
     var seenPairPages = Set<String>()
@@ -1986,8 +1993,52 @@ public struct TarwinDocumentationIndexVerifier {
     }
   }
 
+  /// Verify that migrated typed links name an article placed in a book.
+  /// Read one source at a time so memory stays bounded by the largest page.
+  static func migratedCatalogueProblems(indexText: String, sourceRoot: URL) throws -> [String] {
+    guard let files = FileManager.default.enumerator(at: sourceRoot, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+      throw CocoaError(.fileReadNoSuchFile)
+    }
+    let articlePattern = RegularExpression(#"\b(?:enum|struct|class)\s+(\w+)\s*:\s*Doc(?:Sectioned)?Article\b"#)
+    let bookPattern = RegularExpression(#"\b(?:enum|struct|class)\s+\w+\s*:\s*DocBook\b"#)
+    let referencePattern = RegularExpression(#"\b(\w+)\.self\b"#)
+    let linkPattern = RegularExpression(#"DocLink\(\s*to:\s*(\w+)\.self\s*\)"#)
+    var articles: [String: Int] = [:]
+    var placements: [String: Int] = [:]
+    var decisionPages = Set<String>()
+    for case let file as URL in files where file.pathExtension == "swift" {
+      guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+      let source = try String(contentsOf: file, encoding: .utf8)
+      for match in articlePattern.matches(in: source) {
+        if let name = capture(match, 1, in: source) { articles[name, default: 0] += 1 }
+      }
+      if bookPattern.firstMatch(in: source) != nil {
+        for match in referencePattern.matches(in: source) {
+          if let name = capture(match, 1, in: source) {
+            placements[name, default: 0] += 1
+            if file.lastPathComponent == "TarwinDesignDecisions.swift" { decisionPages.insert(name) }
+          }
+        }
+      }
+    }
+    let end = indexText.range(of: #"DocText("Conversion coverage")"#)?.lowerBound ?? indexText.endIndex
+    let catalogue = String(indexText[..<end])
+    var problems: [String] = []
+    var linked = Set<String>()
+    for match in linkPattern.matches(in: catalogue) {
+      guard let name = capture(match, 1, in: catalogue) else { continue }
+      if !linked.insert(name).inserted { problems.append("duplicate typed catalogue link to \(name)") }
+      if articles[name] != 1 { problems.append("typed catalogue link to \(name) does not identify exactly one article") }
+      if placements[name] != 1 { problems.append("typed catalogue link to \(name) is not placed exactly once in a documentation book") }
+    }
+    for name in decisionPages where !linked.contains(name) {
+      problems.append("decision article \(name) is absent from the catalogue")
+    }
+    return problems.sorted()
+  }
+
   @discardableResult
-  mutating func verifyCatalogue(indexText: String, conversionIntegrityText: String, documentationRoot: String) -> CatalogueInventory {
+  mutating func verifyCatalogue(indexText: String, conversionIntegrityText: String, documentationRoot: String, migratedRoot: URL? = nil) -> CatalogueInventory {
     let treeScan = Self.scanDocumentationTree(under: documentationRoot)
     let inventory = Self.catalogueInventory(scan: treeScan)
     let entries = Self.catalogueEntries(in: indexText)
@@ -2066,6 +2117,17 @@ public struct TarwinDocumentationIndexVerifier {
     }
 
     verifyCatalogueEntryDetails(indexText: indexText, inventory: inventory)
+
+    if let migratedRoot {
+      do {
+        for problem in try Self.migratedCatalogueProblems(indexText: indexText, sourceRoot: migratedRoot) {
+          fail("catalogue-typed-links", problem)
+        }
+      } catch {
+        fail("catalogue-typed-links", "unable to read typed documentation catalogue: \(error.localizedDescription)")
+      }
+      return inventory
+    }
 
     verifyDocumentedTotal(
       label: "catalogue-counts",

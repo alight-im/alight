@@ -6,7 +6,8 @@ implementation. It separates three kinds of material that are easy to confuse:
 - [coverage.md](coverage.md) — the requirement-by-requirement evidence ledger.
   It records what exists, what the evidence does not prove and what remains
   before a requirement can be called implemented.
-- [decisions.md](decisions.md) — the implementation decision ledger. Entries
+- The DocKit implementation-decision guides under `docs/tessera-packages`.
+  Entries
   record the exact mechanism chosen where the specification leaves a design
   choice, together with the reason and the tests that pin it.
 - [spec-audit.md](spec-audit.md) — the rolling audit of landed implementation

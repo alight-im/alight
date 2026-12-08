@@ -1240,4 +1240,75 @@ enum TestPage {
     verifier.verify(tarwinRoot: root.path)
     XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
   }
+
+  func testTypedCatalogueRequiresARealArticleInABook() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { XCTFail("Unable to remove fixture: \(error)") }
+    }
+    let catalogue = "DocLink(to: Page.self)"
+    try writeFixture("enum Page: DocArticle {}", to: root.appendingPathComponent("Page.swift"))
+    XCTAssertFalse(try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: catalogue, sourceRoot: root).isEmpty)
+    try writeFixture("enum Guide: DocBook { static var contents: [Chapter] { Chapter(\"Guide\") { Page.self } } }", to: root.appendingPathComponent("Guide.swift"))
+    XCTAssertTrue(try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: catalogue, sourceRoot: root).isEmpty)
+    try writeFixture("enum OtherPage: DocArticle {}", to: root.appendingPathComponent("Page.swift"))
+    XCTAssertFalse(try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: catalogue, sourceRoot: root).isEmpty)
+  }
+
+  func testVerifierChecksMigratedLinksWithoutDiscardingLegacyChecks() throws {
+    let fixture = try makeTarwinFixture()
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let tarwin = container.appendingPathComponent("tessera-packages/tarwin")
+    try FileManager.default.createDirectory(at: tarwin.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.moveItem(at: fixture, to: tarwin)
+    defer {
+      do { try FileManager.default.removeItem(at: container) }
+      catch { XCTFail("Unable to remove fixture: \(error)") }
+    }
+    let sources = container.appendingPathComponent("docs/tessera-packages/Sources/TesseraPackagesDocumentation")
+    try writeFixture("enum Page: DocArticle {}", to: sources.appendingPathComponent("Page.swift"))
+    try writeFixture("enum Guide: DocBook { static var contents: [Chapter] { Chapter(\"Guide\") { Page.self } } }", to: sources.appendingPathComponent("TarwinDesignDecisions.swift"))
+    try writeFixture("enum Unrelated: DocArticle {}", to: sources.appendingPathComponent("Unrelated.swift"))
+    try writeFixture("enum OtherGuide: DocBook { static var contents: [Chapter] { Chapter(\"Other\") { Unrelated.self } } }", to: sources.appendingPathComponent("OtherGuide.swift"))
+    let index = tarwin.appendingPathComponent("documentation/TarwinDocumentationIndex.swift")
+    let original = try String(contentsOf: index, encoding: .utf8)
+    let linked = original.replacingOccurrences(of: "DocText(\"Conversion coverage\")", with: "DocLink(to: Page.self)\nDocText(\"Conversion coverage\")")
+    try linked.write(to: index, atomically: true, encoding: .utf8)
+    var verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+    verifier.verify(tarwinRoot: tarwin.path)
+    XCTAssertTrue(verifier.failures.isEmpty, verifier.failures.map { "\($0.check): \($0.message)" }.joined(separator: "\n"))
+    try writeFixture("enum Guide: DocBook {}", to: sources.appendingPathComponent("TarwinDesignDecisions.swift"))
+    verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+    verifier.verify(tarwinRoot: tarwin.path)
+    XCTAssertTrue(verifier.failures.contains { $0.check == "catalogue-typed-links" })
+  }
+
+  func testTypedCatalogueVerificationAtScale() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+      do { try FileManager.default.removeItem(at: root) }
+      catch { XCTFail("Unable to remove fixture: \(error)") }
+    }
+    var links = ""
+    var placements = ""
+    for index in 0..<1_000 {
+      let name = "Page\(index)"
+      try writeFixture("enum \(name): DocArticle {}", to: root.appendingPathComponent("\(name).swift"))
+      links += "DocLink(to: \(name).self)\n"
+      placements += "\(name).self\n"
+    }
+    try writeFixture("enum Guide: DocBook { \(placements) }", to: root.appendingPathComponent("Guide.swift"))
+    measure {
+      do {
+        let problems = try TarwinDocumentationIndexVerifier.migratedCatalogueProblems(indexText: links, sourceRoot: root)
+        XCTAssertTrue(problems.isEmpty)
+      }
+      catch { XCTFail("Typed catalogue verification failed: \(error)") }
+    }
+  }
 }
