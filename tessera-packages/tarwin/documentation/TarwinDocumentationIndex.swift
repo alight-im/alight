@@ -406,43 +406,13 @@ enum TarwinDocumentationIndex {
 
         DocText("libtessera pages").docHeading(2).tocID("catalogue-libtessera")
 
-        DocLink(title: "LibTessera native architecture (`tarwin/libtessera/architecture`) — `libtessera/Architecture.swift`.", destination: "doc:tarwin/libtessera/architecture")
+        DocLink(to: LibTesseraRuntime.self)
 
-        DocLink(title: "LibTessera channel wire format (`tarwin/libtessera/wire-format`) — `libtessera/WireFormat.swift`.", destination: "doc:tarwin/libtessera/wire-format")
+        DocLink(to: LibTesseraCommunication.self)
 
-        DocLink(title: "LibTessera submission rings (`tarwin/libtessera/submission-rings`) — `libtessera/SubmissionRings.swift`.", destination: "doc:tarwin/libtessera/submission-rings")
+        DocLink(to: LibTesseraServices.self)
 
-        DocLink(title: "LibTessera System services (`tarwin/libtessera/system-services`) — `libtessera/SystemServices.swift`.", destination: "doc:tarwin/libtessera/system-services")
-
-        DocLink(title: "LibTessera startup and runtime (`tarwin/libtessera/startup-runtime`) — `libtessera/StartupAndRuntime.swift`.", destination: "doc:tarwin/libtessera/startup-runtime")
-
-        DocLink(title: "LibTessera user trace rings (`tarwin/libtessera/trace-rings`) — `libtessera/TraceRings.swift`.", destination: "doc:tarwin/libtessera/trace-rings")
-
-        DocLink(title: "LibTessera grants and presence (`tarwin/libtessera/grants-presence`) — `libtessera/GrantsAndPresence.swift`.", destination: "doc:tarwin/libtessera/grants-presence")
-
-        DocLink(title: "LibTessera network endpoints (`tarwin/libtessera/network-endpoints`) — `libtessera/NetworkEndpoints.swift`.", destination: "doc:tarwin/libtessera/network-endpoints")
-
-        DocLink(title: "LibTessera stream formats (`tarwin/libtessera/stream-formats`) — `libtessera/StreamFormats.swift`.", destination: "doc:tarwin/libtessera/stream-formats")
-
-        DocLink(title: "LibTessera performance sessions (`tarwin/libtessera/performance-sessions`) — `libtessera/PerformanceSessions.swift`.", destination: "doc:tarwin/libtessera/performance-sessions")
-
-        DocLink(title: "Debug exceptions (`tarwin/libtessera/debug-exceptions`) — `libtessera/DebugAndExceptions.swift`.", destination: "doc:tarwin/libtessera/debug-exceptions")
-
-        DocLink(title: "Attestation evidence (`tarwin/libtessera/attestation-evidence`) — `libtessera/AttestationEvidence.swift`.", destination: "doc:tarwin/libtessera/attestation-evidence")
-
-        DocLink(title: "Channels, files and namespaces (`tarwin/libtessera/channels-files-namespaces`) — `libtessera/ChannelsFilesAndNamespaces.swift`.", destination: "doc:tarwin/libtessera/channels-files-namespaces")
-
-        DocLink(title: "Devices, power and performance (`tarwin/libtessera/devices-power-performance`) — `libtessera/DevicesPowerAndPerformance.swift`.", destination: "doc:tarwin/libtessera/devices-power-performance")
-
-        DocLink(title: "Kernel log text (`tarwin/libtessera/kernel-log-text`) — `libtessera/KernelLogText.swift`.", destination: "doc:tarwin/libtessera/kernel-log-text")
-
-        DocLink(title: "Memory, threads and time (`tarwin/libtessera/memory-threads-time`) — `libtessera/MemoryThreadsAndTime.swift`.", destination: "doc:tarwin/libtessera/memory-threads-time")
-
-        DocLink(title: "LibTessera power and wake locks (`tarwin/libtessera/power-wake-locks`) — `libtessera/PowerAndWakeLocks.swift`.", destination: "doc:tarwin/libtessera/power-wake-locks")
-
-        DocLink(title: "LibTessera service transports (`tarwin/libtessera/service-transports`) — `libtessera/ServiceTransports.swift`.", destination: "doc:tarwin/libtessera/service-transports")
-
-        DocLink(title: "LibTessera task object information (`tarwin/libtessera/task-object-info`) — `libtessera/TaskObjectInfo.swift`.", destination: "doc:tarwin/libtessera/task-object-info")
+        DocLink(to: LibTesseraDiagnostics.self)
 
         DocText("Release packaging subsystem").docHeading(2).tocID("catalogue-packaging")
 
@@ -800,19 +770,11 @@ enum TarwinDocumentationIndex {
 
         DocText("Panics, watchdogs and recovery").docHeading(2).tocID("catalogue-tarwin-panic")
 
-        DocLink(title: "Tarwin panic architecture (`tarwin/panic/architecture`) — `tarwin-panic/PanicArchitecture.swift`.", destination: "doc:tarwin/panic/architecture")
+        DocLink(to: TarwinPanicSupervision.self)
 
-        DocLink(title: "Critical-service supervision (`tarwin/panic/critical-services`) — `tarwin-panic/CriticalServiceSupervision.swift`.", destination: "doc:tarwin/panic/critical-services")
-
-        DocLink(title: "Tarwin recovery operations (`tarwin/panic/recovery`) — `tarwin-panic/RecoveryOperations.swift`.", destination: "doc:tarwin/panic/recovery")
-
-        DocLink(title: "Tarwin panic and recovery validation (`tarwin/panic/validation`) — `tarwin-panic/RecoveryValidation.swift`.", destination: "doc:tarwin/panic/validation")
-
-        DocLink(title: "Tarwin recovery cable (`tarwin/panic/recovery-cable`) — `tarwin-panic/RecoveryCable.swift`.", destination: "doc:tarwin/panic/recovery-cable")
+        DocLink(to: TarwinPanicRecovery.self)
 
         DocLink(title: "tarwin-panic (`tarwin/panic/operator-contract`) — `package-owned/PanicRecoveryOperatorContract.swift`.", destination: "doc:tarwin/panic/operator-contract")
-
-        DocLink(title: "Tarwin watchdog and lockup supervision (`tarwin/panic/watchdog-supervision`) — `tarwin-panic/WatchdogSupervision.swift`.", destination: "doc:tarwin/panic/watchdog-supervision")
 
         DocText("Tarwin power pages").docHeading(2).tocID("catalogue-tarwin-power")
 
@@ -918,19 +880,9 @@ enum TarwinDocumentationIndex {
 
         DocText("TRFS storage").docHeading(2).tocID("catalogue-trfs")
 
-        DocLink(title: "TRFS storage (`tarwin/trfs`) — `trfs/TrfsDocumentationIndex.swift`.", destination: "doc:tarwin/trfs")
+        DocLink(to: TarwinTRFSStorage.self)
 
-        DocLink(title: "TRFS architecture (`tarwin/trfs/architecture`) — `trfs/Architecture.swift`.", destination: "doc:tarwin/trfs/architecture")
-
-        DocLink(title: "TRFS encryption and block devices (`tarwin/trfs/block-encryption`) — `trfs/BlockEncryption.swift`.", destination: "doc:tarwin/trfs/block-encryption")
-
-        DocLink(title: "TRFS on-disk format and recovery (`tarwin/trfs/format`) — `trfs/Format.swift`.", destination: "doc:tarwin/trfs/format")
-
-        DocLink(title: "TRFS kernel objects and memory (`tarwin/trfs/kernel-objects`) — `trfs/KernelObjects.swift`.", destination: "doc:tarwin/trfs/kernel-objects")
-
-        DocLink(title: "TRFS server volumes and removable media (`tarwin/trfs/server-volumes`) — `trfs/ServerVolumes.swift`.", destination: "doc:tarwin/trfs/server-volumes")
-
-        DocLink(title: "TRFS validation and scale evidence (`tarwin/trfs/validation`) — `trfs/Validation.swift`.", destination: "doc:tarwin/trfs/validation")
+        DocLink(to: TarwinTRFSVolumes.self)
 
         DocText("Reference virtual machine monitor").docHeading(2).tocID("catalogue-tvmm")
 
