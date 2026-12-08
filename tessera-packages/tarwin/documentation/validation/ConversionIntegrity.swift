@@ -434,14 +434,6 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-ipc/README.md` — 688 carried lines, 20 typed headings, page `tarwin/ipc/operator-contract`, `package-owned/TarwinIpcOperatorContract.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-ipc/ring-memory/README.md` — 37 carried lines, page `tarwin/ipc/ring-memory/operator-contract`, `package-owned/TarwinIpcRingMemoryOperatorContract.swift`.
-        """#)
-
-        DocText(#"""
         `tarwin-loader/w0/README.md` — 159 carried lines, 1 typed heading, page `tarwin/loader/w0/operator-contract`, `package-owned/TarwinLoaderW0OperatorContract.swift`.
         """#)
 

@@ -738,23 +738,23 @@ enum TarwinDocumentationIndex {
 
         DocText("Inter-process communication").docHeading(2).tocID("catalogue-tarwin-ipc")
 
-        DocLink(title: "Tarwin IPC (`tarwin/ipc`) — `tarwin-ipc/IPCOverview.swift`.", destination: "doc:tarwin/ipc")
+        DocLink(to: IPCOverview.self)
 
-        DocLink(title: "Tarwin IPC channels (`tarwin/ipc/channels`) — `tarwin-ipc/IPCChannels.swift`.", destination: "doc:tarwin/ipc/channels")
+        DocLink(to: IPCChannels.self)
 
-        DocLink(title: "The Tarwin IPC kernel composition (`tarwin/ipc/kernel`) — `tarwin-ipc/IPCKernelComposition.swift`.", destination: "doc:tarwin/ipc/kernel")
+        DocLink(to: IPCKernelComposition.self)
 
-        DocLink(title: "Tarwin IPC large messages (`tarwin/ipc/large-messages`) — `tarwin-ipc/IPCLargeMessages.swift`.", destination: "doc:tarwin/ipc/large-messages")
+        DocLink(to: IPCLargeMessages.self)
 
-        DocLink(title: "Tarwin IPC observers and timers (`tarwin/ipc/observers`) — `tarwin-ipc/IPCObserversAndTimers.swift`.", destination: "doc:tarwin/ipc/observers")
+        DocLink(to: IPCObserversAndTimers.self)
 
-        DocLink(title: "Tarwin IPC ports and rings (`tarwin/ipc/ports-and-rings`) — `tarwin-ipc/IPCPortsAndRings.swift`.", destination: "doc:tarwin/ipc/ports-and-rings")
+        DocLink(to: IPCPortsAndRings.self)
 
-        DocLink(title: "The Tarwin IPC round-trip gate (`tarwin/ipc/round-trip`) — `tarwin-ipc/IPCRoundTrip.swift`.", destination: "doc:tarwin/ipc/round-trip")
+        DocLink(to: IPCRoundTrip.self)
 
-        DocLink(title: "Tarwin kernel-started services (`tarwin/ipc/services`) — `tarwin-ipc/IPCServices.swift`.", destination: "doc:tarwin/ipc/services")
+        DocLink(to: IPCServices.self)
 
-        DocLink(title: "Tarwin synchronous IPC (`tarwin/ipc/synchronous-calls`) — `tarwin-ipc/IPCSynchronousCalls.swift`.", destination: "doc:tarwin/ipc/synchronous-calls")
+        DocLink(to: IPCSynchronousCalls.self)
 
         DocText("Kernel core").docHeading(2).tocID("catalogue-kcore")
 
@@ -1164,9 +1164,9 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "kmetal-driver (`tarwin/gpu/kmetal-driver/operator-contract`) — `package-owned/TarwinGpuKmetalDriverOperatorContract.swift`.", destination: "doc:tarwin/gpu/kmetal-driver/operator-contract")
 
-        DocLink(title: "tarwin-ipc (`tarwin/ipc/operator-contract`) — `package-owned/TarwinIpcOperatorContract.swift`.", destination: "doc:tarwin/ipc/operator-contract")
+        DocLink(to: TarwinIPCOperations.self)
 
-        DocLink(title: "tarwin-ipc/ring-memory (`tarwin/ipc/ring-memory/operator-contract`) — `package-owned/TarwinIpcRingMemoryOperatorContract.swift`.", destination: "doc:tarwin/ipc/ring-memory/operator-contract")
+        DocLink(to: TarwinIPCRingMemory.self)
 
         DocLink(title: "Stage-0 QEMU verification (`tarwin/loader/w0/operator-contract`) — `package-owned/TarwinLoaderW0OperatorContract.swift`.", destination: "doc:tarwin/loader/w0/operator-contract")
 
@@ -1352,8 +1352,6 @@ enum TarwinDocumentationIndex {
         `tarwin-device/restart/README.md` — converted to `package-owned/TarwinDeviceRestartOperatorContract.swift` as page `tarwin/device/restart/operator-contract`.
         `tarwin-gpu/README.md` — converted to `package-owned/TarwinGpuOperatorContract.swift` as page `tarwin/gpu/operator-contract`.
         `tarwin-gpu/kmetal-driver/README.md` — converted to `package-owned/TarwinGpuKmetalDriverOperatorContract.swift` as page `tarwin/gpu/kmetal-driver/operator-contract`.
-        `tarwin-ipc/README.md` — converted to `package-owned/TarwinIpcOperatorContract.swift` as page `tarwin/ipc/operator-contract`.
-        `tarwin-ipc/ring-memory/README.md` — converted to `package-owned/TarwinIpcRingMemoryOperatorContract.swift` as page `tarwin/ipc/ring-memory/operator-contract`.
         `tarwin-loader/w0/README.md` — converted to `package-owned/TarwinLoaderW0OperatorContract.swift` as page `tarwin/loader/w0/operator-contract`.
         `tarwin-power/README.md` — converted to `package-owned/TarwinPowerOperatorContract.swift` as page `tarwin/power/operator-contract`.
         `tarwin-security/random/README.md` — converted to `package-owned/TarwinSecurityRandomOperatorContract.swift` as page `tarwin/security/random/operator-contract`.
