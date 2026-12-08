@@ -792,13 +792,13 @@ enum TarwinDocumentationIndex {
 
         DocText("Networking").docHeading(2).tocID("catalogue-tarwin-net")
 
-        DocLink(title: "Tarwin network architecture (`tarwin/net/architecture`) — `tarwin-net/NetworkingArchitecture.swift`.", destination: "doc:tarwin/net/architecture")
+        DocLink(to: TarwinNetArchitectureGuide.self)
 
-        DocLink(title: "Hosted Tarwin networking (`tarwin/net/hosted`) — `tarwin-net/HostedComposition.swift`.", destination: "doc:tarwin/net/hosted")
+        DocLink(to: TarwinNetHostedGuide.self)
 
-        DocLink(title: "Tarwin transport protocols (`tarwin/net/transport`) — `tarwin-net/TransportProtocols.swift`.", destination: "doc:tarwin/net/transport")
+        DocLink(to: TarwinNetTransportGuide.self)
 
-        DocLink(title: "TCP Fast Open (`tarwin/net/tcp-fast-open`) — `tarwin-net/TcpFastOpen.swift`.", destination: "doc:tarwin/net/tcp-fast-open")
+        DocLink(to: TarwinNetTcpFastOpenGuide.self)
 
         DocText("Objects, handles and rights").docHeading(2).tocID("catalogue-tarwin-object")
 
