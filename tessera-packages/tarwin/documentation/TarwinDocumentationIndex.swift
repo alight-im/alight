@@ -484,53 +484,13 @@ enum TarwinDocumentationIndex {
 
         DocText("Tarwin arch hosted pages").docHeading(2).tocID("catalogue-tarwin-arch-hosted")
 
-        DocLink(title: "Hosted translation-cache validation (`tarwin/arch-hosted/memory-validation`) — `tarwin-arch-hosted/HostedMemoryValidation.swift`.", destination: "doc:tarwin/arch-hosted/memory-validation")
+        DocLink(to: TarwinHostedExecution.self)
 
-        DocLink(title: "Hosted protected-memory validation (`tarwin/arch-hosted/protected-memory`) — `tarwin-arch-hosted/HostedProtectedMemoryValidation.swift`.", destination: "doc:tarwin/arch-hosted/protected-memory")
+        DocLink(to: TarwinHostedDevices.self)
 
-        DocLink(title: "Hosted TPM protected-state validation (`tarwin/arch-hosted/tpm-protected-state`) — `tarwin-arch-hosted/HostedTPMProtectedStateValidation.swift`.", destination: "doc:tarwin/arch-hosted/tpm-protected-state")
+        DocLink(to: TarwinHostedVirtualization.self)
 
-        DocLink(title: "Hosted device-interrupt validation (`tarwin/arch-hosted/device-interrupts`) — `tarwin-arch-hosted/HostedDeviceInterruptValidation.swift`.", destination: "doc:tarwin/arch-hosted/device-interrupts")
-
-        DocLink(title: "Hosted doorbell validation (`tarwin/arch-hosted/device-doorbells`) — `tarwin-arch-hosted/HostedDoorbellValidation.swift`.", destination: "doc:tarwin/arch-hosted/device-doorbells")
-
-        DocLink(title: "Hosted firmware validation (`tarwin/arch-hosted/device-firmware`) — `tarwin-arch-hosted/HostedFirmwareValidation.swift`.", destination: "doc:tarwin/arch-hosted/device-firmware")
-
-        DocLink(title: "Hosted serial-console validation (`tarwin/arch-hosted/serial-console`) — `tarwin-arch-hosted/HostedBootConsoleValidation.swift`.", destination: "doc:tarwin/arch-hosted/serial-console")
-
-        DocLink(title: "Hosted framebuffer-console validation (`tarwin/arch-hosted/framebuffer-console`) — `tarwin-arch-hosted/HostedFramebufferConsoleValidation.swift`.", destination: "doc:tarwin/arch-hosted/framebuffer-console")
-
-        DocLink(title: "Hosted runtime-services validation (`tarwin/arch-hosted/runtime-services`) — `tarwin-arch-hosted/HostedRuntimeServicesValidation.swift`.", destination: "doc:tarwin/arch-hosted/runtime-services")
-
-        DocLink(title: "Hosted panic validation (`tarwin/arch-hosted/panic`) — `tarwin-arch-hosted/HostedPanicValidation.swift`.", destination: "doc:tarwin/arch-hosted/panic")
-
-        DocLink(title: "Hosted debug-image validation (`tarwin/arch-hosted/debug-image`) — `tarwin-arch-hosted/HostedDebugImageValidation.swift`.", destination: "doc:tarwin/arch-hosted/debug-image")
-
-        DocLink(title: "Hosted frequency validation (`tarwin/arch-hosted/frequency`) — `tarwin-arch-hosted/HostedFrequencyValidation.swift`.", destination: "doc:tarwin/arch-hosted/frequency")
-
-        DocLink(title: "Hosted idle validation (`tarwin/arch-hosted/idle-validation`) — `tarwin-arch-hosted/HostedIdleValidation.swift`.", destination: "doc:tarwin/arch-hosted/idle-validation")
-
-        DocLink(title: "Hosted NVMe validation (`tarwin/arch-hosted/nvme-validation`) — `tarwin-arch-hosted/HostedNVMeValidation.swift`.", destination: "doc:tarwin/arch-hosted/nvme-validation")
-
-        DocLink(title: "Hosted nested virtualization validation (`tarwin/arch-hosted/nested-virtualization-validation`) — `tarwin-arch-hosted/HostedNestedVirtualizationValidation.swift`.", destination: "doc:tarwin/arch-hosted/nested-virtualization-validation")
-
-        DocLink(title: "Hosted PCI validation (`tarwin/arch-hosted/pci`) — `tarwin-arch-hosted/HostedPCIValidation.swift`.", destination: "doc:tarwin/arch-hosted/pci")
-
-        DocLink(title: "Hosted paravirtual guest validation (`tarwin/arch-hosted/paravirtual-guest-validation`) — `tarwin-arch-hosted/HostedParavirtualGuestValidation.swift`.", destination: "doc:tarwin/arch-hosted/paravirtual-guest-validation")
-
-        DocLink(title: "Hosted processor validation (`tarwin/arch-hosted/processors`) — `tarwin-arch-hosted/HostedProcessorValidation.swift`.", destination: "doc:tarwin/arch-hosted/processors")
-
-        DocLink(title: "Hosted security-admission validation (`tarwin/arch-hosted/security-admission`) — `tarwin-arch-hosted/HostedSecurityAdmissionValidation.swift`.", destination: "doc:tarwin/arch-hosted/security-admission")
-
-        DocLink(title: "Hosted system-call entry validation (`tarwin/arch-hosted/system-call-entry-validation`) — `tarwin-arch-hosted/HostedSystemCallEntryValidation.swift`.", destination: "doc:tarwin/arch-hosted/system-call-entry-validation")
-
-        DocLink(title: "Hosted time validation (`tarwin/arch-hosted/time-validation`) — `tarwin-arch-hosted/HostedTimeValidation.swift`.", destination: "doc:tarwin/arch-hosted/time-validation")
-
-        DocLink(title: "Hosted user-copy validation (`tarwin/arch-hosted/user-copy-validation`) — `tarwin-arch-hosted/HostedUserCopyValidation.swift`.", destination: "doc:tarwin/arch-hosted/user-copy-validation")
-
-        DocLink(title: "Hosted virtualization validation (`tarwin/arch-hosted/virtualization-validation`) — `tarwin-arch-hosted/HostedVirtualizationValidation.swift`.", destination: "doc:tarwin/arch-hosted/virtualization-validation")
-
-        DocLink(title: "Hosted shared virtual addressing validation (`tarwin/arch-hosted/shared-virtual-addressing`) — `tarwin-arch-hosted/HostedSharedAddressingValidation.swift`.", destination: "doc:tarwin/arch-hosted/shared-virtual-addressing")
+        DocLink(to: TarwinHostedDiagnostics.self)
 
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
 
