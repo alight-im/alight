@@ -210,18 +210,6 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-mm/hosted/README.md` — 44 carried lines, page `tarwin/validation/hosted-memory`, `package-owned/HostedTarwinMemoryValidation.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-net/hosted/tarwin-net-hosted/README.md` — 41 carried lines, page `tarwin/validation/hosted-network-endpoints`, `package-owned/HostedNetworkValidation.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-net/AUDIT.md` — 896 carried lines, 9 typed headings, page `tarwin/validation/net-adversarial-audit`, `package-owned/TarwinNetAuditValidation.swift`.
-        """#)
-
-        DocText(#"""
         `tarwin-probe/tests/NativeHitProbe/README.md` — 35 carried lines, page `tarwin/validation/native-hit-probe`, `package-owned/NativeHitProbeValidation.swift`.
         """#)
 
@@ -458,10 +446,6 @@ enum OperatorGuideConversionIntegrity {
         """#)
 
         DocText(#"""
-        `tarwin-net/README.md` — 106 carried lines, 1 typed heading, page `tarwin/net/operator-contract`, `package-owned/TarwinNetOperatorContract.swift`.
-        """#)
-
-        DocText(#"""
         `tarwin-power/README.md` — 1336 carried lines, 18 typed headings, page `tarwin/power/operator-contract`, `package-owned/TarwinPowerOperatorContract.swift`.
         """#)
 
@@ -505,14 +489,6 @@ enum OperatorGuideConversionIntegrity {
 
         DocText(#"""
         `tarwin-loader/INTEGRITY.md` — 17 carried lines, page `tarwin/loader/executable-page-integrity-source-contract`, `package-owned/ExecutablePageIntegritySourceContract.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-net/COMPOSITION.md` — 96 carried lines, 5 typed headings, page `tarwin/net/composition-layer-source-contract`, `package-owned/TarwinNetCompositionLayerSourceContract.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-net/WORKER.md` — 908 carried lines, 17 typed headings, page `tarwin/net/worker-composition-source-contract`, `package-owned/TarwinNetWorkerCompositionSourceContract.swift`.
         """#)
 
         DocText(#"""

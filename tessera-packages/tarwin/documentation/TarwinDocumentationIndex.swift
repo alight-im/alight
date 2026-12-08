@@ -354,11 +354,11 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Disposable QEMU signing fixture (`tarwin/validation/qemu-signing-fixture`) — `package-owned/SignFixtureValidation.swift`.", destination: "doc:tarwin/validation/qemu-signing-fixture")
 
-        DocLink(title: "Hosted Tarwin memory (`tarwin/validation/hosted-memory`) — `package-owned/HostedTarwinMemoryValidation.swift`.", destination: "doc:tarwin/validation/hosted-memory")
+        DocLink(to: TarwinHostedMemoryGuide.self)
 
-        DocLink(title: "Hosted network endpoints and filtering (H4) (`tarwin/validation/hosted-network-endpoints`) — `package-owned/HostedNetworkValidation.swift`.", destination: "doc:tarwin/validation/hosted-network-endpoints")
+        DocLink(to: TarwinHostedNetworkValidation.self)
 
-        DocLink(title: "tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15 (`tarwin/validation/net-adversarial-audit`) — `package-owned/TarwinNetAuditValidation.swift`.", destination: "doc:tarwin/validation/net-adversarial-audit")
+        DocLink(to: TarwinNetworkAudit.self)
 
         DocLink(title: "Native hit probe (`tarwin/validation/native-hit-probe`) — `package-owned/NativeHitProbeValidation.swift`.", destination: "doc:tarwin/validation/native-hit-probe")
 
@@ -780,15 +780,15 @@ enum TarwinDocumentationIndex {
 
         DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")
 
-        DocLink(title: "Tarwin memory management (`tarwin/memory`) — `tarwin-mm/MemoryManagement.swift`.", destination: "doc:tarwin/memory")
+        DocLink(to: TarwinMemoryManagementGuide.self)
 
-        DocLink(title: "Tarwin reclaim pressure passes (`tarwin/memory/reclaim-pressure`) — `tarwin-mm/ReclaimPressure.swift`.", destination: "doc:tarwin/memory/reclaim-pressure")
+        DocLink(to: TarwinMemoryReclaimPressureGuide.self)
 
-        DocLink(title: "Tarwin compressed backing formats (`tarwin/memory/compressed-backing`) — `tarwin-mm/CompressedBacking.swift`.", destination: "doc:tarwin/memory/compressed-backing")
+        DocLink(to: TarwinMemoryCompressedBackingGuide.self)
 
-        DocLink(title: "Tarwin kernel address space (`tarwin/memory/kernel-address-space`) — `tarwin-mm/KernelAddressSpace.swift`.", destination: "doc:tarwin/memory/kernel-address-space")
+        DocLink(to: TarwinKernelAddressSpaceGuide.self)
 
-        DocLink(title: "Tarwin memory-error retirement (`tarwin/memory/error-retirement`) — `tarwin-mm/MemoryErrorRetirement.swift`.", destination: "doc:tarwin/memory/error-retirement")
+        DocLink(to: TarwinMemoryErrorRetirementGuide.self)
 
         DocText("Networking").docHeading(2).tocID("catalogue-tarwin-net")
 
@@ -1036,9 +1036,9 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Executable page integrity (`tarwin/loader/executable-page-integrity-source-contract`) — `package-owned/ExecutablePageIntegritySourceContract.swift`.", destination: "doc:tarwin/loader/executable-page-integrity-source-contract")
 
-        DocLink(title: "tarwin-net composition layer — skeleton design (`tarwin/net/composition-layer-source-contract`) — `package-owned/TarwinNetCompositionLayerSourceContract.swift`.", destination: "doc:tarwin/net/composition-layer-source-contract")
+        DocLink(to: TarwinNetworkComposition.self)
 
-        DocLink(title: "tarwin-net worker composition — design (`tarwin/net/worker-composition-source-contract`) — `package-owned/TarwinNetWorkerCompositionSourceContract.swift`.", destination: "doc:tarwin/net/worker-composition-source-contract")
+        DocLink(to: TarwinNetworkWorker.self)
 
         DocLink(title: "Object type decisions proposed for the train log (`tarwin/object/package-decision-proposals`) — `package-owned/TarwinObjectPackageDecisionProposals.swift`.", destination: "doc:tarwin/object/package-decision-proposals")
 
@@ -1170,7 +1170,7 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Stage-0 QEMU verification (`tarwin/loader/w0/operator-contract`) — `package-owned/TarwinLoaderW0OperatorContract.swift`.", destination: "doc:tarwin/loader/w0/operator-contract")
 
-        DocLink(title: "tarwin-net (`tarwin/net/operator-contract`) — `package-owned/TarwinNetOperatorContract.swift`.", destination: "doc:tarwin/net/operator-contract")
+        DocLink(to: TarwinNetworkOperations.self)
 
         DocLink(title: "tarwin-power (`tarwin/power/operator-contract`) — `package-owned/TarwinPowerOperatorContract.swift`.", destination: "doc:tarwin/power/operator-contract")
 
@@ -1259,9 +1259,6 @@ enum TarwinDocumentationIndex {
         `tarwin-loader/hosted/README.md` — converted to `package-owned/HostedImageLoadingValidation.swift` as page `tarwin/validation/hosted-image-loading`.
         `tarwin-loader/tests/LoaderExecutionProbe/README.md` — converted to `package-owned/LoaderExecutionProbeValidation.swift` as page `tarwin/validation/loader-execution-probe`.
         `tarwin-loader/SIGN-FIXTURE.md` — converted to `package-owned/SignFixtureValidation.swift` as page `tarwin/validation/qemu-signing-fixture`.
-        `tarwin-mm/hosted/README.md` — converted to `package-owned/HostedTarwinMemoryValidation.swift` as page `tarwin/validation/hosted-memory`.
-        `tarwin-net/hosted/tarwin-net-hosted/README.md` — converted to `package-owned/HostedNetworkValidation.swift` as page `tarwin/validation/hosted-network-endpoints`.
-        `tarwin-net/AUDIT.md` — converted to `package-owned/TarwinNetAuditValidation.swift` as page `tarwin/validation/net-adversarial-audit`.
         `tarwin-probe/tests/NativeHitProbe/README.md` — converted to `package-owned/NativeHitProbeValidation.swift` as page `tarwin/validation/native-hit-probe`.
         `tarwin-security/tests/SecurityExecutionProbe/README.md` — converted to `package-owned/SecurityExecutionProbeValidation.swift` as page `tarwin/validation/security-execution-probe`.
         `tarwin-security/tests/SpeculationExecutionProbe/README.md` — converted to `package-owned/SpeculationExecutionProbeValidation.swift` as page `tarwin/validation/speculation-execution-probe`.
@@ -1358,7 +1355,6 @@ enum TarwinDocumentationIndex {
         `tarwin-ipc/README.md` — converted to `package-owned/TarwinIpcOperatorContract.swift` as page `tarwin/ipc/operator-contract`.
         `tarwin-ipc/ring-memory/README.md` — converted to `package-owned/TarwinIpcRingMemoryOperatorContract.swift` as page `tarwin/ipc/ring-memory/operator-contract`.
         `tarwin-loader/w0/README.md` — converted to `package-owned/TarwinLoaderW0OperatorContract.swift` as page `tarwin/loader/w0/operator-contract`.
-        `tarwin-net/README.md` — converted to `package-owned/TarwinNetOperatorContract.swift` as page `tarwin/net/operator-contract`.
         `tarwin-power/README.md` — converted to `package-owned/TarwinPowerOperatorContract.swift` as page `tarwin/power/operator-contract`.
         `tarwin-security/random/README.md` — converted to `package-owned/TarwinSecurityRandomOperatorContract.swift` as page `tarwin/security/random/operator-contract`.
         `tarwin-task/README.md` — converted to `package-owned/TarwinTaskOperatorContract.swift` as page `tarwin/task/operator-contract`.
@@ -1378,8 +1374,6 @@ enum TarwinDocumentationIndex {
         `tarwin-gpu/MosaicDisplay.md` — converted to `package-owned/MosaicDisplayParavirtualPresentation.swift` as page `tarwin/gpu/mosaic-display-paravirtual-presentation`.
         `tarwin-loader/IMAGE-WIRE.md` — converted to `package-owned/NativeImageWireSourceContract.swift` as page `tarwin/loader/native-image-wire-source-contract`.
         `tarwin-loader/INTEGRITY.md` — converted to `package-owned/ExecutablePageIntegritySourceContract.swift` as page `tarwin/loader/executable-page-integrity-source-contract`.
-        `tarwin-net/COMPOSITION.md` — converted to `package-owned/TarwinNetCompositionLayerSourceContract.swift` as page `tarwin/net/composition-layer-source-contract`.
-        `tarwin-net/WORKER.md` — converted to `package-owned/TarwinNetWorkerCompositionSourceContract.swift` as page `tarwin/net/worker-composition-source-contract`.
         `tarwin-object/decisions.md` — converted to `package-owned/TarwinObjectPackageDecisionProposals.swift` as page `tarwin/object/package-decision-proposals`.
         `tarwin-panic/decisions.md` — converted to `package-owned/TarwinPanicPackageDecisionProposals.swift` as page `tarwin/panic/package-decision-proposals`.
         `tarwin-power/decisions.md` — converted to `package-owned/TarwinPowerPackageDecisionProposals.swift` as page `tarwin/power/package-decision-proposals`.
