@@ -19,17 +19,7 @@ the package remains consumable as a dependency; storage hot paths use memory
 comparisons and unsafe-buffer walks rather than whole-target optimization
 overrides.
 
-## Migrations and checkpoints
-
-`DatabaseMigrator` applies an app's numbered `DatabaseMigration`s to a
-database once each, in id order, all or nothing. It records each in a ledger
-under the catalog key `("c", "migration", <id>)`. Before a run it checks
-every stored block and takes a checkpoint (`Database.checkpoint(into:)`: sorted
-tables hard-linked, logs copied). When anything fails, or after a crash, it
-puts the checkpoint back (`Store.restoreCheckpoint`). `status()` reads the
-ledger, and `rehearse(log:)` runs the pending migrations on a throwaway copy.
-A directory whose restore did not finish refuses to open until the restore
-is run again.
+The complete guide is `../../docs/swift-packages/Sources/SwiftPackagesDocumentation/KwiftDBGuide.swift`.
 
 ## Add KwiftDB to a package
 
@@ -48,8 +38,8 @@ targets: [
 ## Develop
 
 ```sh
-swift build
-swift test --filter KwiftDBTests
+swiftq run kcode build --no-kios
+swiftq run kcode test --no-kios --filter KwiftDBTests
 ```
 
 CI runs every test on macOS 27, the iOS 27 simulator and Linux. KwiftDB is
