@@ -336,6 +336,15 @@ public enum Cli {
       name: "repos", group: "Repositories", usage: "", summary: "list repositories and their main sequence",
       min: 0, max: 0, flags: [jsonFlag]),
     Spec(
+      name: "refusals", group: "Repositories", usage: "<repo> [add <pattern> | remove <pattern>]",
+      summary: "list or change repository path refusal patterns",
+      details: """
+        Patterns match repository path components and their descendants. Quote shell wildcards:
+        `cairn refusals tessera add '*.docc'` refuses .docc folders at any depth.
+        `cairn refusals tessera remove '*.docc'` removes that individual rule.
+        """,
+      min: 1, max: 3, flags: [jsonFlag]),
+    Spec(
       name: "create", group: "Repositories", usage: "<repo>", summary: "create an empty repository",
       min: 1, max: 1, flags: []),
     Spec(

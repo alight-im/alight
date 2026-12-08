@@ -526,6 +526,14 @@ func run(_ raw: [String]) async throws {
   }
   let json = arguments.has("json")
   switch command {
+  case "refusals":
+    let result = try await RepositoryRefusals(arguments: arguments).execute(using: api)
+    if json { return try printJson(result) }
+    let patterns = result["items"]?.array ?? []
+    if patterns.isEmpty { print("no refusal patterns") }
+    for pattern in patterns {
+      if let value = pattern.string { print(value) }
+    }
   case "repos":
     let result = try await api.get("/repos")
     if json {

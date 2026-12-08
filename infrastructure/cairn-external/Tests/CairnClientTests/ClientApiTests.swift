@@ -66,6 +66,62 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
 
 // MARK: - request shapes
 
+@Test func testRepositoryRefusalCommandsSendAtomicPatternRequests() async throws {
+  let transport = FakeTransport([
+    .respond(status: 200, body: Data("{\"items\":[]}".utf8)),
+    .respond(status: 200, body: Data("{\"items\":[\"*.docc\"]}".utf8)),
+    .respond(status: 200, body: Data("{\"items\":[]}".utf8)),
+  ])
+  let api = try testApi(transport)
+  let spec = try #require(Cli.find("refusals"))
+  for words in [["sample repo"], ["sample repo", "add", "*.docc"], ["sample repo", "remove", "*.docc"]] {
+    guard case .run(let arguments) = try Cli.parse(spec, words) else {
+      Issue.record("unexpected help for \(words)")
+      continue
+    }
+    _ = try await RepositoryRefusals(arguments: arguments).execute(using: api)
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 3)
+  #expect(requests.map(\.httpMethod) == ["GET", "POST", "POST"])
+  #expect(requests.map { $0.url?.absoluteString } == [
+    "http://one/api/vcs/repos/sample%20repo/refusals",
+    "http://one/api/vcs/repos/sample%20repo/refusals/add",
+    "http://one/api/vcs/repos/sample%20repo/refusals/remove",
+  ])
+  #expect(try jsonBody(requests[1]) == .object(["pattern": .string("*.docc")]))
+  #expect(try jsonBody(requests[2]) == .object(["pattern": .string("*.docc")]))
+}
+
+@Test func testRepositoryRefusalsRejectIncompleteOrUnknownOperations() throws {
+  let spec = try #require(Cli.find("refusals"))
+  for words in [["repo", "add"], ["repo", "remove"], ["repo", "replace", "*.docc"], ["repo", "add", ""]] {
+    guard case .run(let arguments) = try Cli.parse(spec, words) else {
+      Issue.record("unexpected help for \(words)")
+      continue
+    }
+    #expect(throws: UsageError.self) { try RepositoryRefusals(arguments: arguments) }
+  }
+  #expect(throws: UsageError.self) { try Cli.parse(spec, ["repo", "add", "a", "extra"]) }
+}
+
+@Test func testRepositoryRefusalsRejectMalformedServerLists() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("{\"items\":[1]}".utf8))])
+  let api = try testApi(transport)
+  await #expect(throws: ClientError.self) {
+    try await RepositoryRefusals.list(repository: "repo").execute(using: api)
+  }
+}
+
+@Test func testRepositoryRefusalPermissionFailureIsReported() async throws {
+  let transport = FakeTransport([.respond(status: 403, body: Data("{\"error\":\"forbidden\"}".utf8))])
+  let api = try testApi(transport)
+  await #expect(throws: (any Error).self) {
+    try await RepositoryRefusals.add(repository: "repo", pattern: "*.docc").execute(using: api)
+  }
+  #expect(await transport.requests.count == 1)
+}
+
 @Test func testGetSendsBearerAndVcsPath() async throws {
   let transport = FakeTransport([.respond(status: 200, body: Data("{}".utf8))])
   let api = try testApi(transport)
