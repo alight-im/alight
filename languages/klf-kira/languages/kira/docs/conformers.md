@@ -89,7 +89,7 @@ Open points for C:
 - Test-only conformers: `app/Tests` of a package read as app code makes its
   conformers part of the program in non-test builds. Option C then keeps
   them in non-test builds. Migrating those tests to `tests/` (the testing
-  design, `testing.md` section 3) removes them from non-test builds. That
+  design, the Kira testing guide under `docs/languages`, section 3) removes them from non-test builds. That
   migration is a precondition for a clean non-test build of the Harmony
   program; it is independent of C.
 

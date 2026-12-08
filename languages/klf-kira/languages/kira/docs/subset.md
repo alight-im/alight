@@ -547,7 +547,7 @@ artifacts on a clean build. A path that is not a `.ksl` file with a stem is
 ### `klist!`
 
 `klist!("Info.klist", "BundleVersion")` is the value at that key path in a
-`.klist` file (`docs/klist.md`), relative to the package root like `ksl!`'s.
+`.klist` file (the Kira klist guide under `docs/languages`), relative to the package root like `ksl!`'s.
 A dependency's file is named by its module first:
 `klist!(SharedLists, "Paths.klist", "Applications")`. The key path is dict
 keys and array indexes separated by dots. A string or date is a `String`, a
@@ -634,7 +634,7 @@ toolchain, leaves it as it was. Any other argument is 9001.
   `Log.categories()` change and list them; `KIRA_LOG` rules have the same paths,
   and a family `Network.Tls.*` names every path under `Network.Tls`. Precedence,
   lowest first: the declared default, `KIRA_LOG`, the calls. The design and what
-  is not yet built are in `logging.md`.
+  is not yet built are in the Kira logging guide under `docs/languages`.
 - Failures leave the trail too, with nothing written for them. `try X
   otherwise Y` is `X`'s value, or `Y` when it fails, recording that it fell
   back; `Y` may be `return ...`. `X` is a result, whose `Ok` value it gives
