@@ -645,8 +645,8 @@ public enum Cli {
     Spec(
       name: "approve", group: "Review", usage: "<repo> <id> [--path P,Q]",
       summary: "approve a changeset request (all its files, or the given paths)",
-      details: "Once every file is covered the request queues and lands on main.",
-      min: 2, max: 2, flags: [pathListFlag]),
+      details: "Report the request’s current review or landing state and any conflict task. A queued request may still be waiting on its base.",
+      min: 2, max: 2, flags: [pathListFlag, jsonFlag]),
     Spec(
       name: "rebase", group: "Review", usage: "<repo> <id>",
       summary: "re-merge a changeset request onto current main, on the server",

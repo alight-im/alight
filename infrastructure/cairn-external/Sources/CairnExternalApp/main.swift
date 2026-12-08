@@ -758,22 +758,8 @@ func run(_ raw: [String]) async throws {
       body: .object([
         "paths": .array(arguments.list("path").map { .string($0) })
       ]))
-    let coverage = result["coverage"]
-    print(
-      "approved #\(shown(result["changeset"]?["id"])): \(shown(coverage?["covered"])) of \(coverage?["paths"]?.array?.count ?? 0) files covered"
-    )
-    for outcome in result["landed"]?.array ?? [] {
-      switch outcome["result"]?.string {
-      case "landed":
-        print(
-          "  #\(shown(outcome["changeset"])) landed as sequence \(shown(outcome["sequence"])) (\(outcome["landing"]?.string ?? ""))"
-        )
-      default:
-        print(
-          "  #\(shown(outcome["changeset"])) conflicted: task \(shown(outcome["task"])) is open for an agent"
-        )
-      }
-    }
+    if json { return try printJson(result) }
+    print(try Cli.approvalReport(result))
   case "abandon":
     let changesetId = try number(arg(arguments, 1, "changeset request"), "changeset request")
     let result = try await api.post(
