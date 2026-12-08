@@ -1,4 +1,4 @@
-// Generated from Diagnostics.kira by tools/generate-diagnostics.py.
+// Generated from Diagnostics.kira by kira-diagnostics.
 
 function kiraErrorFromCode(text: borrow String) -> KiraError {
     return match text {

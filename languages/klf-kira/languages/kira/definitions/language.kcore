@@ -78,7 +78,7 @@ construct Kira() extends Language<Tree, Program> {
         annotation = .Some("@[A-Za-z_][A-Za-z0-9_]*")
     }
 
-    // Every code kira reports. docs/diagnostics.md maps each to Kira's
+    // Every code kira reports. the Kira diagnostic guide maps each to Kira's
     // family spelling.
     let diagnostics: [DiagnosticSpec] = [
         DiagnosticSpec { code = 1001, severity = .Error, title = "unexpected character",

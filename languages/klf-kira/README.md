@@ -29,7 +29,7 @@ This repository defines two languages, each a definition package under
     from `corpus/packages/`, and `ffi` and `ffi-diagnostics` call C through the
     `.klffi` forms.
   - `tests/` and `tests-ffi/` hold the harness ported from `../deprecated-kira-rust`.
-  - `docs/diagnostics.md` contains generated diagnostic references; the Kira subset guide lives under `docs/languages`.
+  - The Kira diagnostic and subset guides live under `docs/languages`.
 - `languages/ksl/` is KSL, Kira's shading language, with its `definitions/`,
   `library/`, `corpus/`, `tests/` and `docs/`.
 - `toolchain.kcore` lists both languages and what an installed toolchain of each
@@ -116,7 +116,7 @@ the detail.
 The standard library bundles `Foundation`, which carries the test support, and
 `Heap`. Test builds load `Test` and its runner without copying harness files.
 See [Idiomatic Kira](../../docs/languages/Sources/LanguagesDocumentation/IdiomaticKiraGuide.swift) for the intended
-style. Regenerate diagnostic references with `python3 tools/generate-diagnostics.py`;
+style. Regenerate diagnostic references from the workspace root with `swiftq run kcode run --package languages/klf-kira/tools/diagnostics-generator --product kira-diagnostics --no-kios --`;
 use `--check` to detect drift.
 
 `klf` is the framework's own driver and takes the same verbs for definition

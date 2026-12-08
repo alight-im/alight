@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classifies every Kira DiagnosticSpec for docs/diagnostics-audit.md.
+"""Classifies every Kira DiagnosticSpec for the Kira diagnostic audit.
 
 `--check` exits 1 unless every spec names a symbol and has a help or fix line.
 
