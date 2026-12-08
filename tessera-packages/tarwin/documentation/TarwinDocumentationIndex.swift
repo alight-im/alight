@@ -342,11 +342,11 @@ enum TarwinDocumentationIndex {
 
         DocLink(title: "Hosted block device (H4) (`tarwin/validation/hosted-block-device`) — `package-owned/HostedBlockDeviceValidation.swift`.", destination: "doc:tarwin/validation/hosted-block-device")
 
-        DocLink(title: "AArch64 stage-2 execution diagnostic (`tarwin/validation/aarch64-stage-two-execution`) — `package-owned/ArmStageTwoProbeValidation.swift`.", destination: "doc:tarwin/validation/aarch64-stage-two-execution")
+        DocLink(to: TarwinArmStageTwoDiagnostic.self)
 
-        DocLink(title: "Guest-entry and second-level translation diagnostics (§23.2–3) (`tarwin/validation/stage-two-translation-diagnostics`) — `package-owned/StageTwoHarnessValidation.swift`.", destination: "doc:tarwin/validation/stage-two-translation-diagnostics")
+        DocLink(to: TarwinStageTwoDiagnostics.self)
 
-        DocLink(title: "The VMX machine monitor (§23.3, decision HV-026) (`tarwin/validation/vmx-machine-monitor`) — `package-owned/VMXMachineValidation.swift`.", destination: "doc:tarwin/validation/vmx-machine-monitor")
+        DocLink(to: TarwinVMXMachineMonitor.self)
 
         DocLink(title: "Hosted image loading (`tarwin/validation/hosted-image-loading`) — `package-owned/HostedImageLoadingValidation.swift`.", destination: "doc:tarwin/validation/hosted-image-loading")
 
@@ -1187,7 +1187,7 @@ enum TarwinDocumentationIndex {
         DocText("Conversion coverage").docHeading(1).tocID("conversion-coverage")
 
         DocText(#"""
-        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline does not yet render the complete converted page tree end-to-end: strict extraction rejects the foreign malformed `@DocPage` annotation in `tarwin-task/LifecycleUserExceptionProjectionDoc.swift`, outside this documentation lane's owned shard. Executable `verification` host-tool packages are excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals therefore remains blocked by that foreign page, not by missing conversion content; markdown deletion remains prohibited until the strict tree renders end-to-end. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; at this ledger revision that map itself carries all 119 source/page pairs, 21,483 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings, and every pair satisfies the contract. The strict pipeline run behind this revision has not processed 3,636 page units with zero diagnostics; extraction stops at that foreign malformed annotation.
+        This ledger tracks every markdown source of Tarwin documentation and its DocKit conversion state. States: `converted` means the page or shard exists in this tree with the source's full content; `in progress` means part of the source has a recorded conversion but named sections remain unrepresented; `pending` means the source is not yet converted. At this ledger revision the strict DocKit pipeline does not yet render the complete converted page tree end-to-end: strict extraction rejects the foreign malformed `@DocPage` annotation in `tarwin-task/LifecycleUserExceptionProjectionDoc.swift`, outside this documentation lane's owned shard. Executable `verification` host-tool packages are excluded because they are audit tooling rather than page input. The render precondition for deleting markdown originals therefore remains blocked by that foreign page, not by missing conversion content; markdown deletion remains prohibited until the strict tree renders end-to-end. The validation, boot-validation, release-packaging, package-owned operator, architecture, wire-format and decision-source conversions use the line-preserving audit contract recorded at `tarwin/validation/conversion-integrity`; the map checks the current source/page pairs and their ordered content, titles and headings. The strict pipeline run behind this revision has not processed 3,636 page units with zero diagnostics; extraction stops at that foreign malformed annotation.
         """#)
 
         DocText(#"""
@@ -1256,9 +1256,6 @@ enum TarwinDocumentationIndex {
         `tarboot/tests/VHEProbe/README.md` — converted to `package-owned/VHEProbeValidation.swift` as page `tarwin/validation/vhe-host-exception-probe`.
         `tarboot/tests/X64TransferProbe/README.md` — converted to `package-owned/X64TransferProbeValidation.swift` as page `tarwin/validation/x64-transfer-probe`.
         `tarwin-block/hosted/tarwin-block-hosted/README.md` — converted to `package-owned/HostedBlockDeviceValidation.swift` as page `tarwin/validation/hosted-block-device`.
-        `tarwin-hv/tests/ArmStageTwoProbe/README.md` — converted to `package-owned/ArmStageTwoProbeValidation.swift` as page `tarwin/validation/aarch64-stage-two-execution`.
-        `tarwin-hv/tests/StageTwoHarness/README.md` — converted to `package-owned/StageTwoHarnessValidation.swift` as page `tarwin/validation/stage-two-translation-diagnostics`.
-        `tarwin-hv/tests/VMXMachine/README.md` — converted to `package-owned/VMXMachineValidation.swift` as page `tarwin/validation/vmx-machine-monitor`.
         `tarwin-loader/hosted/README.md` — converted to `package-owned/HostedImageLoadingValidation.swift` as page `tarwin/validation/hosted-image-loading`.
         `tarwin-loader/tests/LoaderExecutionProbe/README.md` — converted to `package-owned/LoaderExecutionProbeValidation.swift` as page `tarwin/validation/loader-execution-probe`.
         `tarwin-loader/SIGN-FIXTURE.md` — converted to `package-owned/SignFixtureValidation.swift` as page `tarwin/validation/qemu-signing-fixture`.

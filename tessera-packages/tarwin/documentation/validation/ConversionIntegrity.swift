@@ -37,11 +37,11 @@ enum OperatorGuideConversionIntegrity {
         DocText("Current audit result").docHeading(1).tocID("current-audit-result")
 
         DocText(#"""
-        At this ledger revision the operator conversion set contains 119 source/page pairs carrying 21,483 ordered nonheading content lines, 119 exact first-heading page titles and 371 typed lower-level headings. Every pair satisfies the transformation contract above. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
+        The operator conversion set is derived from the remaining source/page pairs. Each pair is checked for its ordered content, title and headings. The conformance acceptance page carries the current `tarwin-performance-health` version-3 contract, including positional rows, execution identity uniqueness, sealed machine logical-processor population cross-checks and the `machine-processors-cross-bound` performance definition rows exactly as the source specifies.
         """#)
 
         DocText(#"""
-        These counts are audit facts rather than caps. When a source gains or loses a line or heading, the source edit and the DocKit conversion move in the same request and this map moves with them. A source that no longer satisfies the line-preserving invariant is not converted for the purposes of the central ledger, even if a page with similar subject matter exists.
+        When a source gains or loses a line or heading, the source edit and the DocKit conversion move in the same request. A source that no longer satisfies the line-preserving invariant is not converted for the purposes of the central ledger, even if a page with similar subject matter exists.
         """#)
 
         DocText("End-to-end render gate").docHeading(1).tocID("end-to-end-render-gate")
@@ -195,18 +195,6 @@ enum OperatorGuideConversionIntegrity {
 
         DocText(#"""
         `tarwin-block/hosted/tarwin-block-hosted/README.md` — 190 carried lines, page `tarwin/validation/hosted-block-device`, `package-owned/HostedBlockDeviceValidation.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-hv/tests/ArmStageTwoProbe/README.md` — 26 carried lines, page `tarwin/validation/aarch64-stage-two-execution`, `package-owned/ArmStageTwoProbeValidation.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-hv/tests/StageTwoHarness/README.md` — 103 carried lines, 2 typed headings, page `tarwin/validation/stage-two-translation-diagnostics`, `package-owned/StageTwoHarnessValidation.swift`.
-        """#)
-
-        DocText(#"""
-        `tarwin-hv/tests/VMXMachine/README.md` — 35 carried lines, page `tarwin/validation/vmx-machine-monitor`, `package-owned/VMXMachineValidation.swift`.
         """#)
 
         DocText(#"""

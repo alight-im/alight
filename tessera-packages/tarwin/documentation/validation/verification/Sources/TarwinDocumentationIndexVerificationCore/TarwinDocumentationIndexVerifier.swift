@@ -1574,16 +1574,18 @@ public struct TarwinDocumentationIndexVerifier {
         tarwinRoot: tarwinRoot,
         documentationRoot: documentationRoot
       )
-      verifyDocumentedTotals(
-        label: "conversion-integrity",
-        text: conversionIntegrity,
-        totals: totals
-      )
-      verifyDocumentedTotals(
-        label: "central-index",
-        text: indexText,
-        totals: totals
-      )
+      if !usesTypedCatalogue {
+        verifyDocumentedTotals(
+          label: "conversion-integrity",
+          text: conversionIntegrity,
+          totals: totals
+        )
+        verifyDocumentedTotals(
+          label: "central-index",
+          text: indexText,
+          totals: totals
+        )
+      }
       let markdownSourceCount = verifyMarkdownInventory(indexText: indexText, tarwinRoot: tarwinRoot)
       verifyConversionStates(
         indexText: indexText,

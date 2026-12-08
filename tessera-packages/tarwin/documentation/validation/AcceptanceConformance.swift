@@ -13,7 +13,7 @@ enum AcceptanceConformance {
         DocMarkdown(#"""
         This is a host-side Swift lab controller and evidence checker. It does not emulate a kernel, benchmark a Mac as if it were a reference machine, or turn unit tests into acceptance evidence.
 
-        `sh conformance/check-guest-entry.sh` separately runs the [three-ISA QEMU protection and debug-guest boots, the implemented IRQ and timer checks, and Bochs VMX/EPT](../tarwin-hv/tests/StageTwoHarness/README.md). It does not invoke the lab adapter or emit acceptance receipts.
+        `sh conformance/check-guest-entry.sh` separately runs the three-ISA QEMU protection and debug-guest boots, the implemented IRQ and timer checks, and Bochs VMX/EPT. It does not invoke the lab adapter or emit acceptance receipts.
 
         ```sh
         swift test --package-path conformance --filter AcceptanceTests
@@ -509,5 +509,7 @@ enum AcceptanceConformance {
         """#)
 
         // tarwin-operator-conversion-source-end
+
+        DocLink("Guest-entry and second-level translation diagnostics", to: TarwinStageTwoDiagnostics.self)
     }
 }

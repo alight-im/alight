@@ -1286,6 +1286,12 @@ enum TestPage {
     verifier.printsFailures = false
     verifier.verify(tarwinRoot: tarwin.path)
     XCTAssertTrue(verifier.failures.contains { $0.check == "catalogue-typed-links" })
+    try writeFixture("enum Guide: DocBook { static var contents: [Chapter] { Chapter(\"Guide\") { Page.self } } }", to: sources.appendingPathComponent("TarwinDesignDecisions.swift"))
+    try writeFixture("# Guide\n\nChanged source.", to: tarwin.appendingPathComponent("docs/guide.md"))
+    verifier = TarwinDocumentationIndexVerifier()
+    verifier.printsFailures = false
+    verifier.verify(tarwinRoot: tarwin.path)
+    XCTAssertTrue(verifier.failures.contains { $0.check == "pair:docs/guide.md" })
   }
 
   func testTypedCatalogueVerificationAtScale() throws {
