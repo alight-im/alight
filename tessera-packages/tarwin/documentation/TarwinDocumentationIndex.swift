@@ -548,27 +548,9 @@ enum TarwinDocumentationIndex {
 
         DocText("rv64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-rv64")
 
-        DocLink(title: "Tarwin rv64 architecture port (`tarwin/arch/rv64`) — `tarwin-arch-rv64/ArchitecturePort.swift`.", destination: "doc:tarwin/arch/rv64")
+        DocLink(to: TarwinRV64Architecture.self)
 
-        DocLink(title: "rv64 control flow and hypervisor boundary (`tarwin/arch/rv64/control-flow-hypervisor`) — `tarwin-arch-rv64/ControlFlowHypervisor.swift`.", destination: "doc:tarwin/arch/rv64/control-flow-hypervisor")
-
-        DocLink(title: "rv64 interrupts, time and power (`tarwin/arch/rv64/interrupts-time-power`) — `tarwin-arch-rv64/InterruptsTimePower.swift`.", destination: "doc:tarwin/arch/rv64/interrupts-time-power")
-
-        DocLink(title: "rv64 translation and memory ownership (`tarwin/arch/rv64/translation`) — `tarwin-arch-rv64/TranslationMemory.swift`.", destination: "doc:tarwin/arch/rv64/translation")
-
-        DocLink(title: "Tarwin rv64 IOMMU (`tarwin/arch/rv64/iommu`) — `tarwin-arch-rv64/IOMMU.swift`.", destination: "doc:tarwin/arch/rv64/iommu")
-
-        DocLink(title: "rv64 confidential computing boundary (`tarwin/arch/rv64/confidential-computing`) — `tarwin-arch-rv64/ConfidentialComputing.swift`.", destination: "doc:tarwin/arch/rv64/confidential-computing")
-
-        DocLink(title: "rv64 debug triggers (`tarwin/arch/rv64/debug-triggers`) — `tarwin-arch-rv64/DebugTriggers.swift`.", destination: "doc:tarwin/arch/rv64/debug-triggers")
-
-        DocLink(title: "rv64 performance counters (`tarwin/arch/rv64/performance-counters`) — `tarwin-arch-rv64/PerformanceCounters.swift`.", destination: "doc:tarwin/arch/rv64/performance-counters")
-
-        DocLink(title: "rv64 pointer masking (`tarwin/arch/rv64/pointer-masking`) — `tarwin-arch-rv64/PointerMasking.swift`.", destination: "doc:tarwin/arch/rv64/pointer-masking")
-
-        DocLink(title: "rv64 supervisor-domain memory protection (`tarwin/arch/rv64/supervisor-domains`) — `tarwin-arch-rv64/SupervisorDomains.swift`.", destination: "doc:tarwin/arch/rv64/supervisor-domains")
-
-        DocLink(title: "rv64 later profile extensions (`tarwin/arch/rv64/later-profile-extensions`) — `tarwin-arch-rv64/LaterProfileExtensions.swift`.", destination: "doc:tarwin/arch/rv64/later-profile-extensions")
+        DocLink(to: TarwinRV64Memory.self)
 
         DocText("x64 architecture port").docHeading(2).tocID("catalogue-tarwin-arch-x64")
 
@@ -862,19 +844,9 @@ enum TarwinDocumentationIndex {
 
         DocText("Reference virtual machine monitor").docHeading(2).tocID("catalogue-tvmm")
 
-        DocLink(title: "TVMM architecture (`tarwin/tvmm/architecture`) — `tvmm/TVMMArchitecture.swift`.", destination: "doc:tarwin/tvmm/architecture")
+        DocLink(to: TVMMArchitectureGuide.self)
 
-        DocLink(title: "TVMM measured boot (`tarwin/tvmm/measured-boot`) — `tvmm/TVMMMeasuredBoot.swift`.", destination: "doc:tarwin/tvmm/measured-boot")
-
-        DocLink(title: "TVMM snapshots and migration state (`tarwin/tvmm/snapshots`) — `tvmm/TVMMSnapshots.swift`.", destination: "doc:tarwin/tvmm/snapshots")
-
-        DocLink(title: "TVMM migration security (`tarwin/tvmm/migration-security`) — `tvmm/TVMMMigrationSecurity.swift`.", destination: "doc:tarwin/tvmm/migration-security")
-
-        DocLink(title: "TVMM host services (`tarwin/tvmm/host-services`) — `tvmm/TVMMHostServices.swift`.", destination: "doc:tarwin/tvmm/host-services")
-
-        DocLink(title: "TVMM live migration (`tarwin/tvmm/live-migration`) — `tvmm/TVMMLiveMigration.swift`.", destination: "doc:tarwin/tvmm/live-migration")
-
-        DocLink(title: "TVMM network address translation (`tarwin/tvmm/nat`) — `tvmm/TVMMNat.swift`.", destination: "doc:tarwin/tvmm/nat")
+        DocLink(to: TVMMMigrationGuide.self)
 
         DocText("Package-owned architecture, wire and decision-source conversions").docHeading(2).tocID("catalogue-package-owned-source-contracts")
 
