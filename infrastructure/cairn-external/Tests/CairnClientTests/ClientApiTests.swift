@@ -68,8 +68,8 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
 
 @Test func testRepositoryStatisticsQueriesAndFiltersStoredCounts() async throws {
   let transport = FakeTransport([
-    .respond(status: 200, body: Data("{\"status\":\"ready\",\"sequence\":10,\"path\":\"some folder\",\"rulesVersion\":1,\"languages\":[{\"language\":\"swift\",\"files\":2,\"bytes\":20,\"code\":7,\"comments\":3,\"blank\":2},{\"language\":\"c\",\"files\":1,\"bytes\":5,\"code\":1,\"comments\":0,\"blank\":0}],\"excluded\":[]}".utf8)),
-    .respond(status: 200, body: Data("{\"status\":\"indexing\"}".utf8)),
+    .respond(status: 200, body: Data("{\"status\":\"ready\",\"sequence\":10,\"path\":\"some folder\",\"rulesVersion\":1,\"languages\":[{\"language\":\"swift\",\"files\":2,\"bytes\":20,\"code\":7,\"comments\":3,\"blank\":2},{\"language\":\"c\",\"files\":1,\"bytes\":5,\"code\":1,\"comments\":0,\"blank\":0}],\"excluded\":[{\"origin\":\"vendor\",\"language\":\"swift\",\"files\":1,\"bytes\":30,\"code\":10,\"comments\":2,\"blank\":1}]}".utf8)),
+    .respond(status: 202, body: Data("{\"status\":\"indexing\"}".utf8)),
   ])
   let api = try testApi(transport)
   let spec = try #require(Cli.find("stats"))
@@ -83,6 +83,8 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(rows.count == 1)
   #expect(rows.first?["lines"]?.integer == 7)
   #expect(rows.first?["language"]?.string == "swift")
+  #expect(result["excluded"]?.array?.first?["lines"]?.integer == 10)
+  #expect(result["excluded"]?.array?.first?["origin"]?.string == "vendor")
   #expect(try query.project(await query.execute(using: api))["status"]?.string == "indexing")
   let requests = await transport.requests
   #expect(requests.count == 2)
