@@ -666,25 +666,9 @@ enum TarwinDocumentationIndex {
 
         DocText("Images and boot artifacts").docHeading(2).tocID("catalogue-tarwin-image")
 
-        DocLink(title: "Tarwin image and boot artifacts (`tarwin/image`) — `tarwin-image/TarwinImageDocumentation.swift`.", destination: "doc:tarwin/image")
+        DocLink(to: TarwinImageFormat.self)
 
-        DocLink(title: "Boot-set composition and signing (`tarwin/image/composition`) — `tarwin-image/BootSetComposition.swift`.", destination: "doc:tarwin/image/composition")
-
-        DocLink(title: "Kernel image memory model (`tarwin/image/kernel-memory-model`) — `tarwin-image/KernelMemoryModel.swift`.", destination: "doc:tarwin/image/kernel-memory-model")
-
-        DocLink(title: "Boot options and kernel handoff (`tarwin/image/boot-options`) — `tarwin-image/BootOptionsHandoff.swift`.", destination: "doc:tarwin/image/boot-options")
-
-        DocLink(title: "Tarwin native image format (`tarwin/image/format`) — `tarwin-image/NativeImageFormat.swift`.", destination: "doc:tarwin/image/format")
-
-        DocLink(title: "Tarwin artifact verification pipeline (`tarwin/image/verification`) — `tarwin-image/ArtifactVerification.swift`.", destination: "doc:tarwin/image/verification")
-
-        DocLink(title: "Device-tree overlay staging (`tarwin/image/device-tree-overlay-staging`) — `tarwin-image/DeviceTreeOverlayStaging.swift`.", destination: "doc:tarwin/image/device-tree-overlay-staging")
-
-        DocLink(title: "Machine and execution admission (`tarwin/image/machine-admission`) — `tarwin-image/MachineAdmission.swift`.", destination: "doc:tarwin/image/machine-admission")
-
-        DocLink(title: "Measured-boot staging evidence (`tarwin/image/staged-measurement`) — `tarwin-image/MeasuredBootStaging.swift`.", destination: "doc:tarwin/image/staged-measurement")
-
-        DocLink(title: "Native image conversion (`tarwin/image/conversion`) — `tarwin-image/NativeImageConversion.swift`.", destination: "doc:tarwin/image/conversion")
+        DocLink(to: TarwinBootArtifacts.self)
 
         DocLink(title: "tarwin-image (`tarwin/image/operator-contract`) — `package-owned/ImageOperatorContract.swift`.", destination: "doc:tarwin/image/operator-contract")
 
@@ -718,17 +702,9 @@ enum TarwinDocumentationIndex {
 
         DocText("Tarwin loader pages").docHeading(2).tocID("catalogue-tarwin-loader")
 
-        DocLink(title: "Tarwin native image wire format (`tarwin/loader/image-wire`) — `tarwin-loader/ImageWireFormat.swift`.", destination: "doc:tarwin/loader/image-wire")
+        DocLink(to: TarwinProcessLoading.self)
 
-        DocLink(title: "Tarwin image integrity and paging proofs (`tarwin/loader/integrity`) — `tarwin-loader/ImageIntegrity.swift`.", destination: "doc:tarwin/loader/integrity")
-
-        DocLink(title: "Tarwin sealed-code integrity (`tarwin/loader/sealed-code-integrity`) — `tarwin-loader/SealedCodeIntegrity.swift`.", destination: "doc:tarwin/loader/sealed-code-integrity")
-
-        DocLink(title: "Tarwin certificate chain verification (`tarwin/loader/certificate-chain-verification`) — `tarwin-loader/CertificateChainVerification.swift`.", destination: "doc:tarwin/loader/certificate-chain-verification")
-
-        DocLink(title: "Tarwin process closure loading (`tarwin/loader/process-closure-loading`) — `tarwin-loader/ProcessClosureLoading.swift`.", destination: "doc:tarwin/loader/process-closure-loading")
-
-        DocLink(title: "Tarwin process startup (`tarwin/loader/process-startup`) — `tarwin-loader/ProcessStartup.swift`.", destination: "doc:tarwin/loader/process-startup")
+        DocLink(to: TarwinImageIntegrity.self)
 
         DocText("Memory management").docHeading(2).tocID("catalogue-tarwin-mm")
 
