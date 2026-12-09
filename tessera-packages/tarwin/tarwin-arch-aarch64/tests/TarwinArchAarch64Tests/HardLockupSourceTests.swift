@@ -20,7 +20,7 @@ private struct Machine: ArmPerformanceMonitorMachine {
   var dropsWrites = false
   var writes = 0
 
-  init(counterCount: UInt8 = 4, pmuVersion: UInt64 = 6) {
+  init(counterCount: UInt8 = 4, pmuVersion: UInt64 = 4) {
     debugFeature0 = pmuVersion << 8
     control = (UInt64(counterCount) << 11) | ArmPMU.controlLongEventCounters
     counters = [UInt64](repeating: 0, count: Int(counterCount))
@@ -48,7 +48,7 @@ private struct Machine: ArmPerformanceMonitorMachine {
   mutating func writeEventCounter(_ index: UInt8, _ value: UInt64) {
     guard index < counters.count else { return }
     writes += 1
-    if !dropsWrites { counters[Int(index)] = value & ArmPMU.counterMask }
+    if !dropsWrites { counters[Int(index)] = control & ArmPMU.controlLongEventCounters != 0 ? value : value & ArmPMU.counterMask }
   }
   mutating func readEventType(_ index: UInt8) -> UInt64 {
     index < eventTypes.count ? eventTypes[Int(index)] : 0
@@ -87,7 +87,8 @@ private struct Machine: ArmPerformanceMonitorMachine {
     guard control & ArmPMU.controlEnable != 0 else { return }
     for index in counters.indices where counterEnable & (UInt64(1) << index) != 0 {
       let old = counters[index]
-      let new = (old &+ cycles) & ArmPMU.counterMask
+      let mask = control & ArmPMU.controlLongEventCounters != 0 ? UInt64.max : ArmPMU.counterMask
+      let new = (old &+ cycles) & mask
       counters[index] = new
       if new < old {
         overflowStatus |= UInt64(1) << index
@@ -131,6 +132,22 @@ private func configuredSource(
   #expect(ArmHardLockupSource.configure(nanoseconds: 1, countsPerSecond: 1, machine: &noCycles) == nil)
 }
 
+
+@Test func machineWideWidthPolicyCanConstrainLongHardwareAndNeverInventsLongSupport() throws {
+  var wideMachine = Machine(pmuVersion: 6)
+  let constrained = try #require(ArmHardLockupSource.configure(
+    nanoseconds: 1000, countsPerSecond: 1_000_000_000,
+    machine: &wideMachine, requiredWidth: .bits32))
+  #expect(constrained.counter.width == .bits32)
+  #expect(constrained.arm(&wideMachine))
+  #expect(wideMachine.control & ArmPMU.controlLongEventCounters == 0)
+
+  var narrowMachine = Machine(pmuVersion: 4)
+  #expect(ArmHardLockupSource.configure(
+    nanoseconds: 1000, countsPerSecond: 1_000_000_000,
+    machine: &narrowMachine, requiredWidth: .bits64) == nil)
+}
+
 @Test func periodConversionIsExactAndFailClosed() {
   #expect(ArmHardLockupSource.period(nanoseconds: 4_500_000_000, countsPerSecond: 3_000_000_000) == 13_500_000_000)
   #expect(ArmHardLockupSource.period(nanoseconds: 1_500_000_001, countsPerSecond: 2_999_999_999) == 4_500_000_001)
@@ -138,6 +155,22 @@ private func configuredSource(
   #expect(ArmHardLockupSource.period(nanoseconds: 1, countsPerSecond: 0) == nil)
   #expect(ArmHardLockupSource.period(nanoseconds: 1, countsPerSecond: 1) == nil)
   #expect(ArmHardLockupSource.period(nanoseconds: .max, countsPerSecond: .max) == nil)
+}
+
+
+@Test func pmuv3p5HeartbeatUsesLongCounterMode() throws {
+  var machine = Machine(pmuVersion: 6)
+  let source = try configuredSource(&machine)
+  #expect(source.counter.width == .bits64)
+  #expect(source.arm(&machine))
+  #expect(machine.control & ArmPMU.controlLongEventCounters != 0)
+  machine.writeEventCounter(source.counter.index, UInt64.max - source.period)
+  machine.writeOverflowClear(source.counter.bit)
+  machine.writeInterruptEnableSet(source.counter.bit)
+  machine.writeCounterEnableSet(source.counter.bit)
+  machine.run(source.period + 1)
+  #expect(machine.delivered == 1)
+  #expect(machine.counters[Int(source.counter.index)] == 0)
 }
 
 @Test func anArmedSourceInterruptsOncePerPeriodOfUnhaltedCycles() throws {

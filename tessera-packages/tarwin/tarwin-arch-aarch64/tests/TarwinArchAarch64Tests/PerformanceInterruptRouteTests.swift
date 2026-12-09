@@ -6,7 +6,7 @@ import Testing
 /// registers and architectural set/clear behavior so the test observes the
 /// bits consumed and restarted rather than the route's implementation detail.
 private struct RouteCounterMachine: ArmPerformanceCounterMachine, ArmPerformanceCycleCounterMachine {
-  var debugFeature0: UInt64 = UInt64(6) << 8
+  var debugFeature0: UInt64 = UInt64(4) << 8
   var control: UInt64
   var support0: UInt64 = (UInt64(1) << ArmPMU.cpuCyclesEvent) | (UInt64(1) << 0x08)
   var support1: UInt64 = 1
@@ -41,7 +41,7 @@ private struct RouteCounterMachine: ArmPerformanceCounterMachine, ArmPerformance
   }
   mutating func writeEventCounter(_ index: UInt8, _ value: UInt64) {
     guard index < counters.count else { return }
-    counters[Int(index)] = value & ArmPMU.counterMask
+    counters[Int(index)] = control & ArmPMU.controlLongEventCounters != 0 ? value : value & ArmPMU.counterMask
   }
   mutating func readEventType(_ index: UInt8) -> UInt64 {
     index < eventTypes.count ? eventTypes[Int(index)] : 0

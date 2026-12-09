@@ -3,6 +3,15 @@ import KwiftLog
 import MeshScaleCore
 import NIOCore
 import NIOPosix
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#elseif canImport(Bionic)
+  import Bionic
+#endif
 
 /// The engine's UDP socket: binds the WireGuard listen port, forwards
 /// inbound datagrams to the engine, and sends outbound ones — it is the
@@ -82,8 +91,22 @@ private final class DatagramHandler: ChannelInboundHandler, @unchecked Sendable 
     deliver(Data(bytes), Endpoint(host: host, port: port))
   }
 
+  /// Per-datagram failures (an ICMP unreachable from a peer that went
+  /// away, a send to a dead endpoint) arrive here; they say nothing about
+  /// the socket itself, which every peer of this engine shares, so it
+  /// stays open.
   func errorCaught(context: ChannelHandlerContext, error: any Error) {
-    #log(.notice, "datagram channel error", in: "meshscale.wg") {
+    #if !os(Windows)
+      if let ioError = error as? IOError,
+        [ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EMSGSIZE, ENOBUFS].contains(ioError.errnoCode)
+      {
+        #log(.notice, "datagram error; the listener stays open", in: "meshscale.wg") {
+          "error" => "\(error)"
+        }
+        return
+      }
+    #endif
+    #log(.notice, "fatal datagram channel error; closing listener", in: "meshscale.wg") {
       "error" => "\(error)"
     }
     context.close(promise: nil)

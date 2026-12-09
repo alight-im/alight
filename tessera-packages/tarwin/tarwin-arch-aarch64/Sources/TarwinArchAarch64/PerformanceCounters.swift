@@ -6,9 +6,13 @@
 /// migration, call-chain capture or the entitlement decision separating an
 /// owner's per-thread session from a system-wide `Debug` session.
 ///
-/// These counters deliberately share the fixed 32-bit PMU composition of the
-/// hard-lockup and native-probe meter owners. PMCR.LP is kept clear because
-/// all three owners must interpret the same registers when they share one CPU.
+/// Indexed counters use the width published by the machine evidence: the
+/// architectural 64-bit mode on PMUv3p5 and later, legacy 32-bit mode before
+/// it. PMCR.LP is global to these counters, so the hard-lockup,
+/// instruction-meter and session owners must be programmed from one shared
+/// width policy on each CPU; heterogeneous machine-wide admission intersects
+/// to the narrow width and constrained discovery lets the other owners follow
+/// that policy without inventing long-counter support.
 
 /// Which parts of Tarwin's fixed host regime one event counter measures.
 /// Guest EL1 execution is never folded into these scopes: attribution of host
@@ -77,6 +81,10 @@ public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
   /// event bits are meaningless when the version itself is not architectural.
   public let hasArchitectedPMU: Bool
   public let counterCount: UInt8
+  /// Indexed event-counter width selected by this evidence. PMUv3p5 and
+  /// later use the architectural 64-bit mode; earlier architectural PMUs use
+  /// legacy 32-bit mode.
+  public let eventCounterWidth: ArmPerformanceCounterWidth
   public let architecturalEventSupport0: UInt64
   public let architecturalEventSupport1: UInt64
 
@@ -84,11 +92,13 @@ public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
   init(
     hasArchitectedPMU: Bool,
     counterCount: UInt8,
+    eventCounterWidth: ArmPerformanceCounterWidth,
     architecturalEventSupport0: UInt64,
     architecturalEventSupport1: UInt64
   ) {
     self.hasArchitectedPMU = hasArchitectedPMU
     self.counterCount = counterCount
+    self.eventCounterWidth = eventCounterWidth
     self.architecturalEventSupport0 = architecturalEventSupport0
     self.architecturalEventSupport1 = architecturalEventSupport1
   }
@@ -105,6 +115,7 @@ public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
       self.init(
         hasArchitectedPMU: false,
         counterCount: 0,
+        eventCounterWidth: .bits32,
         architecturalEventSupport0: 0,
         architecturalEventSupport1: 0)
       return
@@ -112,6 +123,26 @@ public struct ArmPerformanceCounterMachineEvidence: Equatable, Sendable {
     self.init(
       hasArchitectedPMU: true,
       counterCount: UInt8((control >> 11) & 0x1f),
+      eventCounterWidth: ArmPerformanceCounterWidth(pmuVersion: version),
+      architecturalEventSupport0: architecturalEventSupport0,
+      architecturalEventSupport1: architecturalEventSupport1)
+  }
+
+
+  /// Rebind this evidence to the machine-wide indexed-counter width policy.
+  /// Narrowing long hardware is always representable; requesting long counters
+  /// on hardware whose PMU train lacks FEAT_PMUv3p5 fails closed. PMCR.LP is
+  /// global, so this evidence is how performance sessions follow the same
+  /// policy the watchdog and instruction meter are configured with.
+  @_semantics("tarwin.context.any")
+  public func constrainingEventCounterWidth(
+    _ width: ArmPerformanceCounterWidth
+  ) -> ArmPerformanceCounterMachineEvidence? {
+    guard width == .bits32 || eventCounterWidth == .bits64 else { return nil }
+    return ArmPerformanceCounterMachineEvidence(
+      hasArchitectedPMU: hasArchitectedPMU,
+      counterCount: counterCount,
+      eventCounterWidth: width,
       architecturalEventSupport0: architecturalEventSupport0,
       architecturalEventSupport1: architecturalEventSupport1)
   }
@@ -177,6 +208,8 @@ public struct ArmPerformanceCounterProcessorSet: Equatable, Sendable {
     machineWide = ArmPerformanceCounterMachineEvidence(
       hasArchitectedPMU: existing.hasArchitectedPMU && cpu.hasArchitectedPMU,
       counterCount: min(existing.counterCount, cpu.counterCount),
+      eventCounterWidth:
+        existing.eventCounterWidth == .bits64 && cpu.eventCounterWidth == .bits64 ? .bits64 : .bits32,
       architecturalEventSupport0: existing.architecturalEventSupport0
         & cpu.architecturalEventSupport0,
       architecturalEventSupport1: existing.architecturalEventSupport1
@@ -269,17 +302,27 @@ public enum ArmPerformanceCounterOverflowClaim: UInt8, Equatable, Sendable {
 }
 
 /// One CPU-local general performance counter. `total` widens successive
-/// wrapping 32-bit readings; `overflows` counts only service events whose
-/// ownership was proved. The composition is responsible for calling `service`
-/// from the PMU interrupt and for capturing the interrupted call chain there.
+/// wrapping readings in the counter's architectural width across the lifetime
+/// of this session object, including stop/rearm transitions; `overflows`
+/// counts service events whose ownership was proved. A narrow free-running counter
+/// starts half a modulus below its wrap and uses overflow service to fold the
+/// total at a bounded rate, while a sixty-four-bit counter starts at zero.
+/// The composition is responsible for calling `service` from the PMU
+/// interrupt and for capturing the interrupted call chain there.
 public struct ArmPerformanceCounterSession: Equatable, Sendable {
   public let counterIndex: UInt8
   public let event: ArmPerformanceCounterEvent
   public let mode: ArmPerformanceCounterMode
+  public let width: ArmPerformanceCounterWidth
   public private(set) var lastRaw: UInt64 = 0
   public private(set) var total: UInt64 = 0
+  /// Events already consumed in the current sampling period. This is exact
+  /// session evidence, independent of context switches, so a resumed counter
+  /// loads only the unexpired remainder of its period.
+  public private(set) var samplePeriodElapsed: UInt64 = 0
   public private(set) var overflows: UInt64 = 0
   public private(set) var running = false
+  private var hasArmed = false
 
   @_semantics("tarwin.context.any")
   public init?(
@@ -292,12 +335,14 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
       evidence.implements(counter: counterIndex),
       evidence.supports(event)
     else { return nil }
+    let width = evidence.eventCounterWidth
     if case .sampling(let period) = mode {
-      guard period > 0, period <= ArmPMU.longestPeriod else { return nil }
+      guard width.samplingLoadValue(period: period) != nil else { return nil }
     }
     self.counterIndex = counterIndex
     self.event = event
     self.mode = mode
+    self.width = width
   }
 
   @_semantics("tarwin.context.any")
@@ -305,8 +350,29 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   private var loadValue: UInt64 {
-    guard let period = mode.samplePeriod else { return 0 }
-    return (0 &- period) & ArmPMU.counterMask
+    guard let period = mode.samplePeriod else { return width.countingLoadValue }
+    let elapsed = samplePeriodElapsed % period
+    let remaining = elapsed == 0 ? period : period - elapsed
+    // Constructor validation makes the optional conversion total here.
+    return width.samplingLoadValue(period: remaining) ?? 0
+  }
+
+  @_semantics("tarwin.context.any")
+  private mutating func accumulate(_ advance: UInt64) {
+    total &+= advance
+    if let period = mode.samplePeriod {
+      let advanceInPeriod = advance % period
+      let elapsed = samplePeriodElapsed + advanceInPeriod
+      samplePeriodElapsed = elapsed >= period ? elapsed - period : elapsed
+    }
+  }
+
+  /// Whether this session has overflow evidence that must be routed and
+  /// serviced. Narrow counting counters need the same route for folding;
+  /// sixty-four-bit counting counters do not.
+  @_semantics("tarwin.context.any")
+  public var usesOverflowService: Bool {
+    mode.samplePeriod != nil || width == .bits32
   }
 
   @_semantics("tarwin.context.any")
@@ -315,25 +381,30 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     machine.writeInterruptEnableClear(counterBit)
   }
 
-  /// Program and start the counter. Every security-significant write is read
-  /// back; failure leaves this counter and its interrupt disabled. User-mode
+  /// Program and start the counter. Rearming a stopped session preserves its
+  /// verified total and, for sampling, loads only the unexpired remainder of
+  /// the current period; creating a new session is the reset operation. Every
+  /// security-significant write is read back; failure leaves this counter and
+  /// its interrupt disabled. User-mode
   /// direct PMU access is not altered here because counter/timer user grants
   /// are separate composition state owned by the time and process surfaces.
   @_semantics("tarwin.context.any")
   public mutating func arm<M: ArmPerformanceMonitorMachine>(_ machine: inout M) -> Bool {
     running = false
     disable(&machine)
+    machine.writeControl(width.apply(toControl: machine.readControl()))
+    guard width.controlMatches(machine.readControl()) else { return false }
     machine.writeOverflowClear(counterBit)
     machine.writeEventType(counterIndex, event.eventType)
     guard machine.readEventType(counterIndex) & ArmPerformanceCounterEvent.eventTypeMask
       == event.eventType
     else { return false }
     machine.writeEventCounter(counterIndex, loadValue)
-    guard machine.readEventCounter(counterIndex) & ArmPMU.counterMask == loadValue else {
+    guard machine.readEventCounter(counterIndex) & width.mask == loadValue else {
       disable(&machine)
       return false
     }
-    if mode.samplePeriod != nil {
+    if usesOverflowService {
       machine.writeInterruptEnableSet(counterBit)
       guard machine.readInterruptEnable() & counterBit != 0 else {
         disable(&machine)
@@ -347,9 +418,10 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
       }
     }
     let control = machine.readControl()
-    machine.writeControl((control | ArmPMU.controlEnable) & ~ArmPMU.controlLongEventCounters)
-    guard machine.readControl() & ArmPMU.controlEnable != 0,
-      machine.readControl() & ArmPMU.controlLongEventCounters == 0
+    machine.writeControl(width.apply(toControl: control | ArmPMU.controlEnable))
+    let programmedControl = machine.readControl()
+    guard programmedControl & ArmPMU.controlEnable != 0,
+      width.controlMatches(programmedControl)
     else {
       disable(&machine)
       return false
@@ -360,8 +432,12 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
       return false
     }
     lastRaw = loadValue
-    total = 0
-    overflows = 0
+    if !hasArmed {
+      total = 0
+      samplePeriodElapsed = 0
+      overflows = 0
+      hasArmed = true
+    }
     running = true
     return true
   }
@@ -371,9 +447,9 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     guard machine.readEventType(counterIndex) & ArmPerformanceCounterEvent.eventTypeMask
       == event.eventType,
       machine.readControl() & ArmPMU.controlEnable != 0,
-      machine.readControl() & ArmPMU.controlLongEventCounters == 0
+      width.controlMatches(machine.readControl())
     else { return false }
-    if mode.samplePeriod == nil {
+    if !usesOverflowService {
       return machine.readInterruptEnable() & counterBit == 0
     }
     return machine.readInterruptEnable() & counterBit != 0
@@ -386,8 +462,8 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     guard running, machine.readCounterEnable() & counterBit != 0,
       ownershipEvidenceHolds(&machine)
     else { return nil }
-    let raw = machine.readEventCounter(counterIndex) & ArmPMU.counterMask
-    total &+= (raw &- lastRaw) & ArmPMU.counterMask
+    let raw = machine.readEventCounter(counterIndex) & width.mask
+    accumulate(width.advance(before: lastRaw, after: raw))
     lastRaw = raw
     return total
   }
@@ -400,7 +476,7 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     _ machine: inout M
   ) -> (verifiedTotal: UInt64?, rawCounter: UInt64) {
     let verified = read(&machine)
-    let raw = machine.readEventCounter(counterIndex) & ArmPMU.counterMask
+    let raw = machine.readEventCounter(counterIndex) & width.mask
     disable(&machine)
     running = false
     return (verified, raw)
@@ -433,7 +509,7 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
   public mutating func serviceOverflow<M: ArmPerformanceMonitorMachine>(
     pendingOverflows: UInt64, machine: inout M
   ) -> ArmPerformanceCounterOverflowClaim {
-    guard running, mode.samplePeriod != nil,
+    guard running, usesOverflowService,
       pendingOverflows & counterBit != 0,
       machine.readCounterEnable() & counterBit != 0,
       ownershipEvidenceHolds(&machine)
@@ -443,11 +519,11 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
       running = false
       return .restartFailed
     }
-    let raw = machine.readEventCounter(counterIndex) & ArmPMU.counterMask
-    total &+= (raw &- lastRaw) & ArmPMU.counterMask
+    let raw = machine.readEventCounter(counterIndex) & width.mask
+    accumulate(width.advance(before: lastRaw, after: raw))
     machine.writeOverflowClear(counterBit)
     machine.writeEventCounter(counterIndex, loadValue)
-    guard machine.readEventCounter(counterIndex) & ArmPMU.counterMask == loadValue else {
+    guard machine.readEventCounter(counterIndex) & width.mask == loadValue else {
       running = false
       return .restartFailed
     }
@@ -490,7 +566,7 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     memory: inout C
   ) -> (claim: ArmPerformanceCounterOverflowClaim, sample: ArmPerformanceSampleEvidence?) {
     let claim = serviceOverflow(pendingOverflows: pendingOverflows, machine: &machine)
-    guard claim == .restarted,
+    guard claim == .restarted, mode.samplePeriod != nil,
       let chain = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
     else { return (claim, nil) }
     return (
@@ -545,7 +621,7 @@ public struct ArmPerformanceCounterSession: Equatable, Sendable {
     guardedMemory: inout G
   ) -> (claim: ArmPerformanceCounterOverflowClaim, sample: ArmPerformanceSampleEvidence?) {
     let claim = serviceOverflow(pendingOverflows: pendingOverflows, machine: &machine)
-    guard claim == .restarted,
+    guard claim == .restarted, mode.samplePeriod != nil,
       let chain = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
     else { return (claim, nil) }
     let guarded = frame.captureGuardedControlCallChain(

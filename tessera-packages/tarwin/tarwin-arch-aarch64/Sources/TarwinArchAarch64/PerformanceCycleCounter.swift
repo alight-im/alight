@@ -39,11 +39,12 @@ public protocol ArmPerformanceCycleCounterMachine: ArmPerformanceMonitorMachine 
 }
 
 /// One CPU-local architected cycle-counter session. The counter always uses
-/// PMCR.LC sixty-four-bit operation while this session is armed; the general
-/// event counters independently keep PMCR.LP clear for the hard-lockup,
-/// instruction-meter and general-session composition. Counting sessions
-/// therefore widen only one exact modulo-2^64 counter, while sampling periods
-/// use the architectural negated-load contract in the same width.
+/// PMCR.LC sixty-four-bit operation while this session is armed. PMCR.LP is
+/// deliberately preserved rather than owned because it belongs jointly to
+/// the separate indexed event-counter owners. Counting sessions therefore
+/// widen only one exact modulo-2^64 counter, while sampling periods use the
+/// architectural negated-load contract in the same width and preserve their
+/// unexpired remainder across stop/rearm transitions.
 public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
   /// Architectural overflow-bit index used in PMCNTEN, PMINTEN and PMOVS.
   public static let counterIndex: UInt8 = 31
@@ -60,8 +61,12 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
   public let mode: ArmPerformanceCounterMode
   public private(set) var lastRaw: UInt64 = 0
   public private(set) var total: UInt64 = 0
+  /// Events already consumed in the current sampling period, preserved across
+  /// stop/rearm transitions so the next counter load is the exact remainder.
+  public private(set) var samplePeriodElapsed: UInt64 = 0
   public private(set) var overflows: UInt64 = 0
   public private(set) var running = false
+  private var hasArmed = false
 
   /// Admit a session only against evidence that the CPU really has an
   /// architected PMU. A machine with zero general event counters can still
@@ -96,7 +101,19 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   private var loadValue: UInt64 {
     guard let period = mode.samplePeriod else { return 0 }
-    return 0 &- period
+    let elapsed = samplePeriodElapsed % period
+    let remaining = elapsed == 0 ? period : period - elapsed
+    return 0 &- remaining
+  }
+
+  @_semantics("tarwin.context.any")
+  private mutating func accumulate(_ advance: UInt64) {
+    total &+= advance
+    if let period = mode.samplePeriod {
+      let advanceInPeriod = advance % period
+      let elapsed = samplePeriodElapsed + advanceInPeriod
+      samplePeriodElapsed = elapsed >= period ? elapsed - period : elapsed
+    }
   }
 
   @_semantics("tarwin.context.any")
@@ -110,8 +127,8 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
   /// interrupt disabled. PMCR.LC is part of ownership because a counter
   /// running in thirty-two-bit compatibility overflow mode is a different
   /// measurement contract even when the register read is sixty-four bits
-  /// wide. PMCR.LP remains clear because that bit belongs to the separate
-  /// general event-counter composition.
+  /// wide. PMCR.LP is preserved rather than owned because that bit belongs
+  /// jointly to the separate indexed event-counter composition.
   @_semantics("tarwin.context.any")
   public mutating func arm<M: ArmPerformanceCycleCounterMachine>(_ machine: inout M) -> Bool {
     running = false
@@ -139,13 +156,10 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
       }
     }
     let control = machine.readControl()
-    machine.writeControl(
-      (control | ArmPMU.controlEnable | ArmPMU.controlLongCycleCounter)
-        & ~ArmPMU.controlLongEventCounters)
+    machine.writeControl(control | ArmPMU.controlEnable | ArmPMU.controlLongCycleCounter)
     let programmedControl = machine.readControl()
     guard programmedControl & ArmPMU.controlEnable != 0,
-      programmedControl & ArmPMU.controlLongCycleCounter != 0,
-      programmedControl & ArmPMU.controlLongEventCounters == 0
+      programmedControl & ArmPMU.controlLongCycleCounter != 0
     else {
       disable(&machine)
       return false
@@ -156,8 +170,12 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
       return false
     }
     lastRaw = loadValue
-    total = 0
-    overflows = 0
+    if !hasArmed {
+      total = 0
+      samplePeriodElapsed = 0
+      overflows = 0
+      hasArmed = true
+    }
     running = true
     return true
   }
@@ -169,8 +187,7 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
     let control = machine.readControl()
     guard machine.readCycleCounterFilter() & ArmPMU.counterFilterMask == scope.filterBits,
       control & ArmPMU.controlEnable != 0,
-      control & ArmPMU.controlLongCycleCounter != 0,
-      control & ArmPMU.controlLongEventCounters == 0
+      control & ArmPMU.controlLongCycleCounter != 0
     else { return false }
     if mode.samplePeriod == nil {
       return machine.readInterruptEnable() & counterBit == 0
@@ -187,7 +204,7 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
       ownershipEvidenceHolds(&machine)
     else { return nil }
     let raw = machine.readCycleCounter()
-    total &+= raw &- lastRaw
+    accumulate(raw &- lastRaw)
     lastRaw = raw
     return total
   }
@@ -241,7 +258,7 @@ public struct ArmPerformanceCycleCounterSession: Equatable, Sendable {
       return .restartFailed
     }
     let raw = machine.readCycleCounter()
-    total &+= raw &- lastRaw
+    accumulate(raw &- lastRaw)
     machine.writeOverflowClear(counterBit)
     machine.writeCycleCounter(loadValue)
     guard machine.readCycleCounter() == loadValue else {

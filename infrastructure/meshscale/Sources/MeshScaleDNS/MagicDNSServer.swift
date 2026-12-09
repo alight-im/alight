@@ -3,6 +3,15 @@ import KwiftLog
 import MeshScaleCore
 import NIOCore
 import NIOPosix
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#elseif canImport(Bionic)
+  import Bionic
+#endif
 
 /// Magic DNS: the per-device resolver that answers mesh names straight out
 /// of the network map and forwards everything else to the configured
@@ -16,8 +25,8 @@ import NIOPosix
 public final class MagicDNSServer: @unchecked Sendable {
   private let registry: NameRegistry
   private let forwarder: UpstreamForwarder
-  /// The listener channel once bound.
-  private var channel: Channel?
+  /// The listener channel once bound; tests reach its address and pipeline.
+  private(set) var channel: Channel?
 
   public init(registry: NameRegistry, upstreams: [Endpoint]) {
     self.registry = registry
@@ -43,7 +52,7 @@ public final class MagicDNSServer: @unchecked Sendable {
   }
 
   public func close() async throws {
-    try await channel?.close()
+    if let channel, channel.isActive { try await channel.close() }
     try await forwarder.close()
   }
 }
@@ -162,8 +171,23 @@ private final class QueryHandler: ChannelInboundHandler, @unchecked Sendable {
       promise: nil)
   }
 
+  /// A datagram socket reports per-packet failures here — an ICMP port
+  /// unreachable for a reply to a client that already gave up, a send
+  /// to an unreachable upstream — and none of them is a fault of the
+  /// listener. It stays open: the system resolver points only at Magic
+  /// DNS, so closing it would end name resolution for the whole host.
   func errorCaught(context: ChannelHandlerContext, error: any Error) {
-    #log(.notice, "dns channel error", in: "meshscale.dns") {
+    #if !os(Windows)
+      if let ioError = error as? IOError,
+        [ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EMSGSIZE, ENOBUFS].contains(ioError.errnoCode)
+      {
+        #log(.notice, "datagram error; the listener stays open", in: "meshscale.dns") {
+          "error" => "\(error)"
+        }
+        return
+      }
+    #endif
+    #log(.notice, "fatal datagram channel error; closing listener", in: "meshscale.dns") {
       "error" => "\(error)"
     }
     context.close(promise: nil)

@@ -256,16 +256,25 @@ public actor ClientApi {
         outcome = .failure(error)
       }
       let transient: Bool
+      var wait = pause
       switch outcome {
-      case .success(let reply):
-        transient = [502, 503, 504].contains(reply.1.statusCode)
+      case .success((_, let response)):
+        transient = [502, 503, 504].contains(response.statusCode)
+        // Cairn's load shedder supplies Retry-After in seconds.
+        if response.statusCode == 503,
+          let delay = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespaces),
+          !delay.isEmpty, delay.utf8.allSatisfy({ (48...57).contains($0) })
+        {
+          wait = max(pause, .seconds(Int64(delay) ?? Int64.max))
+        }
       case .failure(let error as URLError):
         transient = error.code.retriesAfterAPause
       case .failure:
         transient = false
       }
-      guard transient, clock.now + pause < deadline else { return try outcome.get() }
-      try await Task.sleep(for: pause)
+      guard transient, wait < clock.now.duration(to: deadline) else { return try outcome.get() }
+      try await Task.sleep(for: wait)
       pause = min(pause * 2, .seconds(30))
     }
   }

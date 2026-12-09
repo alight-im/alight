@@ -154,16 +154,18 @@ public struct ArmPerformanceCounterOverflowRouter: Sendable {
     cycleCounterSession
   }
 
-  /// Register one not-yet-armed sampling session at its architectural counter
-  /// index. Installing transfers CPU-local mutation authority to the router:
-  /// arming, reading and stopping go through the methods below so the stored
-  /// ownership evidence cannot diverge from the hardware transition. Only
-  /// sampling sessions belong to overflow routing; counting sessions have no
-  /// interrupt owner to attribute. Duplicate, running or out-of-range
-  /// registration is false and leaves every existing registration intact.
+  /// Register one not-yet-armed session whose counter produces owned overflow
+  /// evidence. Sampling sessions always qualify; a narrow free-running
+  /// counting session also qualifies because its half-modulus overflows fold
+  /// the exact total. A sixty-four-bit counting session has no overflow owner
+  /// and is refused. Installing transfers CPU-local mutation authority to the
+  /// router: arming, reading and stopping go through the methods below so the
+  /// stored ownership evidence cannot diverge from the hardware transition.
+  /// Duplicate, running or out-of-range registration is false and leaves every
+  /// existing registration intact.
   @_semantics("tarwin.context.any")
   public mutating func install(_ session: ArmPerformanceCounterSession) -> Bool {
-    guard session.mode.samplePeriod != nil,
+    guard session.usesOverflowService,
       !session.running,
       let bit = eventBit(for: session.counterIndex),
       registeredCounters & bit == 0
@@ -609,7 +611,9 @@ public struct ArmPerformanceCounterOverflowRouter: Sendable {
       switch serviced.claim {
       case .restarted:
         summary.markRestarted(bit)
-        if let sample = serviced.sample, sink.consumeOverflowSample(sample) {
+        if session.mode.samplePeriod == nil {
+          // A narrow counting overflow folds the total; it is not sample loss.
+        } else if let sample = serviced.sample, sink.consumeOverflowSample(sample) {
           summary.markAcceptedSample(bit)
         } else {
           summary.markLostSample(bit)
@@ -842,7 +846,9 @@ public struct ArmPerformanceCounterOverflowRouter: Sendable {
       switch serviced.claim {
       case .restarted:
         summary.markRestarted(bit)
-        if let sample = serviced.sample, sink.consumeOverflowSample(sample) {
+        if session.mode.samplePeriod == nil {
+          // A narrow counting overflow folds the total; it is not sample loss.
+        } else if let sample = serviced.sample, sink.consumeOverflowSample(sample) {
           summary.markAcceptedSample(bit)
         } else {
           summary.markLostSample(bit)

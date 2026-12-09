@@ -28,21 +28,29 @@ public struct ArmInstructionMeterCounter: Equatable, Sendable {
   /// Hardware event-counter number. The architected cycle counter is outside
   /// the event-counter namespace and is never the instruction meter.
   public let index: UInt8
+  /// Shared indexed-counter width this CPU's PMU owners must publish.
+  public let width: ArmPerformanceCounterWidth
 
   /// Discover the highest implemented general counter outside
-  /// `reservedCounters` whose PMU can count retired instructions. Reserving
+  /// `reservedCounters` whose PMU can count retired instructions.
+  /// `requiredWidth` is the shared indexed-counter policy: narrow may
+  /// constrain long hardware, while long is refused when FEAT_PMUv3p5 is
+  /// absent. Reserving
   /// the hard-lockup heartbeat counter is how the boot composition keeps the
   /// two machine-wide PMU owners disjoint; profiling ownership of the rest is
   /// still the probe scheduler's busy-mask composition.
   @_semantics("tarwin.context.any")
   public init?(
     debugFeature0: UInt64, control: UInt64, commonEventSupport0: UInt64,
-    reservedCounters: UInt64
+    reservedCounters: UInt64,
+    requiredWidth: ArmPerformanceCounterWidth? = nil
   ) {
     let version = (debugFeature0 >> 8) & 0xf
     let count = UInt8((control >> 11) & 0x1f)
+    let supportedWidth = ArmPerformanceCounterWidth(pmuVersion: version)
     guard ArmPMU.architectedVersion(version), count > 0,
-      commonEventSupport0 & (UInt64(1) << ArmInstructionMeterEvent.retiredInstructions) != 0
+      commonEventSupport0 & (UInt64(1) << ArmInstructionMeterEvent.retiredInstructions) != 0,
+      requiredWidth != .bits64 || supportedWidth == .bits64
     else { return nil }
     var candidate = count
     var selected: UInt8?
@@ -55,6 +63,7 @@ public struct ArmInstructionMeterCounter: Equatable, Sendable {
     }
     guard let selected else { return nil }
     index = selected
+    width = requiredWidth ?? supportedWidth
   }
 
   @_semantics("tarwin.context.any")
@@ -74,14 +83,16 @@ public struct ArmInstructionMeter: Equatable, Sendable {
     self.counter = counter
   }
 
-  /// The architectural forward distance between two 32-bit counter readings.
-  /// One wrap is exact. The enforcement contract keeps two readings of one
-  /// hit far inside half the counter width, so the wrap cannot be ambiguous
-  /// there; long-running absolute use still accumulates one exact wrapping
-  /// difference at a time.
+  /// The architectural forward distance between two counter readings in the
+  /// published width. One wrap is exact. The enforcement contract keeps two
+  /// readings of one hit far inside half the counter width, so the wrap
+  /// cannot be ambiguous there; long-running absolute use still accumulates
+  /// one exact wrapping difference at a time.
   @_semantics("tarwin.context.any")
-  public static func advance(before: UInt64, after: UInt64) -> UInt64 {
-    (after &- before) & ArmPMU.counterMask
+  public static func advance(
+    before: UInt64, after: UInt64, width: ArmPerformanceCounterWidth
+  ) -> UInt64 {
+    width.advance(before: before, after: after)
   }
 
   /// Discover and configure the calling CPU's meter counter without starting
@@ -92,11 +103,14 @@ public struct ArmInstructionMeter: Equatable, Sendable {
   /// clear before configuration succeeds.
   @_semantics("tarwin.context.any")
   public static func configure<M: ArmPerformanceMonitorMachine>(
-    reservedCounters: UInt64, machine: inout M
+    reservedCounters: UInt64,
+    machine: inout M,
+    requiredWidth: ArmPerformanceCounterWidth? = nil
   ) -> ArmInstructionMeter? {
     guard let counter = ArmInstructionMeterCounter(
       debugFeature0: machine.readDebugFeature0(), control: machine.readControl(),
-      commonEventSupport0: machine.readCommonEventSupport0(), reservedCounters: reservedCounters)
+      commonEventSupport0: machine.readCommonEventSupport0(), reservedCounters: reservedCounters,
+      requiredWidth: requiredWidth)
     else { return nil }
     machine.writeUserEnable(0)
     machine.writeCounterEnableClear(counter.bit)
@@ -119,20 +133,24 @@ public struct ArmInstructionMeter: Equatable, Sendable {
     machine.writeOverflowClear(counter.bit)
   }
 
-  /// Start the meter from zero on the calling CPU. Long counters remain off:
-  /// the meter shares the PMU composition's fixed 32-bit event-counter
-  /// contract. Every ownership-significant write is read back; a write that
-  /// did not take leaves the counter and its interrupt disabled and answers
-  /// false.
+  /// Start the meter from zero on the calling CPU. The counter uses the same
+  /// architectural width as every other indexed PMU owner on this CPU:
+  /// sixty-four bits where FEAT_PMUv3p5 exists and thirty-two bits otherwise.
+  /// Width is published before the counter write so a long initial value is
+  /// not truncated by the legacy mode. Every ownership-significant write is
+  /// read back; a write that did not take leaves the counter and its
+  /// interrupt disabled and answers false.
   @_semantics("tarwin.context.any")
   public mutating func arm<M: ArmPerformanceMonitorMachine>(_ machine: inout M) -> Bool {
     disableCounter(&machine)
+    machine.writeControl(counter.width.apply(toControl: machine.readControl()))
+    guard counter.width.controlMatches(machine.readControl()) else { return false }
     machine.writeEventType(counter.index, ArmInstructionMeterEvent.eventType)
     guard machine.readEventType(counter.index) & ArmInstructionMeterEvent.eventTypeMask
       == ArmInstructionMeterEvent.eventType
     else { return false }
     machine.writeEventCounter(counter.index, 0)
-    guard machine.readEventCounter(counter.index) & ArmPMU.counterMask == 0 else {
+    guard machine.readEventCounter(counter.index) & counter.width.mask == 0 else {
       disableCounter(&machine)
       return false
     }
@@ -143,9 +161,10 @@ public struct ArmInstructionMeter: Equatable, Sendable {
       return false
     }
     let control = machine.readControl()
-    machine.writeControl((control | ArmPMU.controlEnable) & ~ArmPMU.controlLongEventCounters)
-    guard machine.readControl() & ArmPMU.controlEnable != 0,
-      machine.readControl() & ArmPMU.controlLongEventCounters == 0
+    machine.writeControl(counter.width.apply(toControl: control | ArmPMU.controlEnable))
+    let programmedControl = machine.readControl()
+    guard programmedControl & ArmPMU.controlEnable != 0,
+      counter.width.controlMatches(programmedControl)
     else {
       disableCounter(&machine)
       return false
@@ -172,10 +191,10 @@ public struct ArmInstructionMeter: Equatable, Sendable {
       machine.readEventType(counter.index) & ArmInstructionMeterEvent.eventTypeMask
         == ArmInstructionMeterEvent.eventType,
       machine.readControl() & ArmPMU.controlEnable != 0,
-      machine.readControl() & ArmPMU.controlLongEventCounters == 0
+      counter.width.controlMatches(machine.readControl())
     else { return nil }
-    let raw = machine.readEventCounter(counter.index) & ArmPMU.counterMask
-    total &+= Self.advance(before: lastRaw, after: raw)
+    let raw = machine.readEventCounter(counter.index) & counter.width.mask
+    total &+= Self.advance(before: lastRaw, after: raw, width: counter.width)
     lastRaw = raw
     return total
   }

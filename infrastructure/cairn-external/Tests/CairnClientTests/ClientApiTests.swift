@@ -13,7 +13,7 @@ import Testing
 /// round-trip, and every request is recorded for pinning.
 private actor FakeTransport: ClientTransport {
   enum Step {
-    case respond(status: Int, body: Data)
+    case respond(status: Int, body: Data, headers: [String: String] = [:])
     case fail(URLError)
   }
 
@@ -24,10 +24,10 @@ private actor FakeTransport: ClientTransport {
     self.steps = steps
   }
 
-  static func response(url: URL, status: Int) throws -> HTTPURLResponse {
+  static func response(url: URL, status: Int, headers: [String: String] = [:]) throws -> HTTPURLResponse {
     guard
       let response = HTTPURLResponse(
-        url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+        url: url, statusCode: status, httpVersion: nil, headerFields: headers)
     else {
       throw ClientError("could not build a test response")
     }
@@ -40,8 +40,8 @@ private actor FakeTransport: ClientTransport {
       throw ClientError("a test request had no canned answer")
     }
     switch steps.removeFirst() {
-    case .respond(let status, let body):
-      return (body, try Self.response(url: request.url ?? URL(filePath: "/"), status: status))
+    case .respond(let status, let body, let headers):
+      return (body, try Self.response(url: request.url ?? URL(filePath: "/"), status: status, headers: headers))
     case .fail(let error):
       throw error
     }
@@ -318,6 +318,30 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
     _ = try await api.post("/merge", body: json(["base": .number(1)]))
   }
   #expect(await transport.requests.count == 1)
+}
+
+@Test(arguments: ["120", "99999999999999999999999999999"])
+func testReadHonorsRetryAfterBeyondItsWindow(seconds: String) async throws {
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data(), headers: ["Retry-After": seconds]),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  await #expect(throws: ClientError.self) {
+    _ = try await api.get("/repos")
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test(arguments: ["0", "later", "-1"])
+func testReadUsesBackoffWhenRetryAfterAllowsIt(value: String) async throws {
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data(), headers: ["Retry-After": value]),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  _ = try await api.get("/repos")
+  #expect(await transport.requests.count == 2)
 }
 
 @Test func testReadDoesNotRetryAServerError() async throws {

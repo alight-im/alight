@@ -33,20 +33,21 @@ public enum ArmPMU {
   public static let lockupEventType: UInt64 = cpuCyclesEvent | excludeEL1 | includeEL2
   public static let lockupEventTypeMask: UInt64 = 0xffff | (0xff << 24)
 
-  /// PMUv3 general counters are 32-bit doubleword-width counters when PMCR.LP
-  /// is clear, the mode this source forces before arming. A period is loaded
-  /// as its negation with the top bit initially set; periods through
-  /// 2^31 - 1 therefore overflow exactly once at zero.
+  /// The legacy 32-bit event-counter modulus. PMUv3p5 machines can select
+  /// the architectural 64-bit counter mode through PMCR.LP; use
+  /// `ArmPerformanceCounterWidth` rather than assuming this mask.
   public static let counterMask: UInt64 = 0xffff_ffff
+  /// Legacy 32-bit sampling upper bound retained for old call sites. New
+  /// code asks the selected `ArmPerformanceCounterWidth` for its bound.
   public static let longestPeriod: UInt64 = 0x7fff_ffff
 
   /// PMCR.E, the global PMU enable bit, PMCR.LC, the architected cycle
   /// counter's 64-bit mode, and PMCR.LP, the optional long (64-bit)
-  /// event-counter mode. The watchdog owns the general-counter half of this
-  /// global mode for the PMU composition: profiling shares the other event
-  /// counters under the same base 32-bit contract, so every general-counter
-  /// control write keeps LP clear. LC is independent architectural state for
-  /// PMCCNTR and is owned by the architected cycle-counter session.
+  /// event-counter mode. LP is one machine-wide mode shared by every indexed
+  /// event counter on the CPU. All Tarwin PMU owners therefore derive the
+  /// same width from the same architectural version evidence and prove that
+  /// exact mode in their ownership readbacks. LC is independent architectural
+  /// state for PMCCNTR and is owned by the architected cycle-counter session.
   public static let controlEnable: UInt64 = 1
   public static let controlLongCycleCounter: UInt64 = 1 << 6
   public static let controlLongEventCounters: UInt64 = 1 << 7
@@ -70,6 +71,96 @@ public enum ArmPMU {
     default: return false
     }
   }
+
+  /// Whether the PMUv3 train contains FEAT_PMUv3p5's long event counters.
+  /// Encoding six is PMUv3p5; later architectural trains retain the feature.
+  /// Unassigned and implementation-defined encodings are not evidence.
+  @_semantics("tarwin.context.any")
+  public static func longEventCountersAvailable(pmuVersion field: UInt64) -> Bool {
+    architectedVersion(field) && field >= 6
+  }
+}
+
+/// The width of the indexed PMU event counters selected through PMCR.LP.
+/// Width is not an independent session preference: it is global to all
+/// indexed counters on one CPU, so the watchdog, instruction meter and
+/// performance sessions must publish the same value. The architecture uses
+/// 64-bit counters wherever the PMUv3p5 train supplies them and the legacy
+/// 32-bit mode otherwise.
+public enum ArmPerformanceCounterWidth: UInt8, Equatable, Sendable {
+  case bits32 = 32
+  case bits64 = 64
+
+  /// Select the architectural width supplied by one CPU's PMUVer field.
+  @_semantics("tarwin.context.any")
+  public init(pmuVersion field: UInt64) {
+    self = ArmPMU.longEventCountersAvailable(pmuVersion: field) ? .bits64 : .bits32
+  }
+
+  @_semantics("tarwin.context.any")
+  public var mask: UInt64 {
+    switch self {
+    case .bits32: return ArmPMU.counterMask
+    case .bits64: return UInt64.max
+    }
+  }
+
+  /// Longest sampling interval admitted under the PMU composition's
+  /// half-modulus phase contract. Keeping periods below half the counter
+  /// width leaves every wrapping distance unambiguous even when service is
+  /// delayed.
+  @_semantics("tarwin.context.any")
+  public var longestPeriod: UInt64 {
+    switch self {
+    case .bits32: return 0x7fff_ffff
+    case .bits64: return 0x7fff_ffff_ffff_ffff
+    }
+  }
+
+  /// First value of a free-running counting session. A narrow counter starts
+  /// half a modulus below its wrap so its overflow interrupt folds the total
+  /// at a bounded rate; a sixty-four-bit counter starts at zero because its
+  /// wrap is not a serviceable measurement event.
+  @_semantics("tarwin.context.any")
+  public var countingLoadValue: UInt64 {
+    switch self {
+    case .bits32: return UInt64(1) << 31
+    case .bits64: return 0
+    }
+  }
+
+  /// Initial counter value for an exact period below this width's wrap.
+  @_semantics("tarwin.context.any")
+  public func samplingLoadValue(period: UInt64) -> UInt64? {
+    guard period > 0, period <= longestPeriod else { return nil }
+    return (0 &- period) & mask
+  }
+
+  /// Modular forward distance in this counter width.
+  @_semantics("tarwin.context.any")
+  public func advance(before: UInt64, after: UInt64) -> UInt64 {
+    (after &- before) & mask
+  }
+
+  /// Set or clear PMCR.LP for this width without disturbing other control
+  /// bits. Width must be published before the initial counter write because
+  /// the architectural meaning of a long write depends on that mode.
+  @_semantics("tarwin.context.any")
+  public func apply(toControl control: UInt64) -> UInt64 {
+    switch self {
+    case .bits32: return control & ~ArmPMU.controlLongEventCounters
+    case .bits64: return control | ArmPMU.controlLongEventCounters
+    }
+  }
+
+  /// Whether the LP bit observed in PMCR is exactly this width.
+  @_semantics("tarwin.context.any")
+  public func controlMatches(_ control: UInt64) -> Bool {
+    switch self {
+    case .bits32: return control & ArmPMU.controlLongEventCounters == 0
+    case .bits64: return control & ArmPMU.controlLongEventCounters != 0
+    }
+  }
 }
 
 /// One local PMUv3 event counter usable as the CPU's lockup source.
@@ -77,25 +168,38 @@ public struct ArmHardLockupCounter: Equatable, Sendable {
   /// Hardware event-counter number. The cycle counter is outside this range
   /// and is deliberately left to the profiling composition.
   public let index: UInt8
+  /// Width every indexed counter owner on this CPU must publish through
+  /// PMCR.LP. PMUv3p5 and later use the architectural 64-bit mode.
+  public let width: ArmPerformanceCounterWidth
 
   /// Discover the highest implemented general counter. `debugFeature0` is the
   /// raw ID_AA64DFR0_EL1 value and `control` the raw PMCR_EL0 value;
   /// `commonEventSupport0` is PMCEID0_EL0, in which a set bit is support for
-  /// the same-numbered architectural common event.
+  /// the same-numbered architectural common event. `requiredWidth` is the
+  /// machine-wide indexed-counter policy: narrow may constrain long hardware,
+  /// while long is refused when FEAT_PMUv3p5 is absent.
   @_semantics("tarwin.context.any")
-  public init?(debugFeature0: UInt64, control: UInt64, commonEventSupport0: UInt64) {
+  public init?(
+    debugFeature0: UInt64,
+    control: UInt64,
+    commonEventSupport0: UInt64,
+    requiredWidth: ArmPerformanceCounterWidth? = nil
+  ) {
     let version = (debugFeature0 >> 8) & 0xf
     let count = (control >> 11) & 0x1f
+    let supportedWidth = ArmPerformanceCounterWidth(pmuVersion: version)
     guard ArmPMU.architectedVersion(version), count > 0,
-      commonEventSupport0 & (UInt64(1) << ArmPMU.cpuCyclesEvent) != 0
+      commonEventSupport0 & (UInt64(1) << ArmPMU.cpuCyclesEvent) != 0,
+      requiredWidth != .bits64 || supportedWidth == .bits64
     else { return nil }
     index = UInt8(count - 1)
+    width = requiredWidth ?? supportedWidth
   }
 
   @_semantics("tarwin.context.any")
   public var bit: UInt64 { UInt64(1) << index }
   @_semantics("tarwin.context.any")
-  public var longestPeriod: UInt64 { ArmPMU.longestPeriod }
+  public var longestPeriod: UInt64 { width.longestPeriod }
 }
 
 /// The result of asking one performance-monitor overflow interrupt whether it
@@ -188,7 +292,7 @@ public struct ArmHardLockupSource: Equatable, Sendable {
   }
 
   @_semantics("tarwin.context.any")
-  private var loadValue: UInt64 { (0 &- period) & ArmPMU.counterMask }
+  private var loadValue: UInt64 { (0 &- period) & counter.width.mask }
 
   /// Discover and configure the calling CPU's watchdog counter without
   /// starting it. Nil means this CPU has no architected overflow-capable
@@ -196,11 +300,14 @@ public struct ArmHardLockupSource: Equatable, Sendable {
   /// then the only coverage, exactly as a missing virtual PMU is on x64.
   @_semantics("tarwin.context.any")
   public static func configure<M: ArmPerformanceMonitorMachine>(
-    nanoseconds: UInt64, countsPerSecond: UInt64, machine: inout M
+    nanoseconds: UInt64,
+    countsPerSecond: UInt64,
+    machine: inout M,
+    requiredWidth: ArmPerformanceCounterWidth? = nil
   ) -> ArmHardLockupSource? {
     guard let counter = ArmHardLockupCounter(
       debugFeature0: machine.readDebugFeature0(), control: machine.readControl(),
-      commonEventSupport0: machine.readCommonEventSupport0()),
+      commonEventSupport0: machine.readCommonEventSupport0(), requiredWidth: requiredWidth),
       let period = period(nanoseconds: nanoseconds, countsPerSecond: countsPerSecond),
       period <= counter.longestPeriod,
       let source = ArmHardLockupSource(counter: counter, period: period)
@@ -234,14 +341,14 @@ public struct ArmHardLockupSource: Equatable, Sendable {
   public func arm<M: ArmPerformanceMonitorMachine>(_ machine: inout M) -> Bool {
     disableCounter(&machine)
     let modeControl = machine.readControl()
-    machine.writeControl(modeControl & ~ArmPMU.controlLongEventCounters)
-    guard machine.readControl() & ArmPMU.controlLongEventCounters == 0 else { return false }
+    machine.writeControl(counter.width.apply(toControl: modeControl))
+    guard counter.width.controlMatches(machine.readControl()) else { return false }
     machine.writeEventType(counter.index, ArmPMU.lockupEventType)
     guard machine.readEventType(counter.index) & ArmPMU.lockupEventTypeMask
       == ArmPMU.lockupEventType
     else { return false }
     machine.writeEventCounter(counter.index, loadValue)
-    guard machine.readEventCounter(counter.index) & ArmPMU.counterMask == loadValue else {
+    guard machine.readEventCounter(counter.index) & counter.width.mask == loadValue else {
       return false
     }
     machine.writeOverflowClear(counter.bit)
@@ -256,9 +363,10 @@ public struct ArmHardLockupSource: Equatable, Sendable {
       return false
     }
     let control = machine.readControl()
-    machine.writeControl((control | ArmPMU.controlEnable) & ~ArmPMU.controlLongEventCounters)
-    guard machine.readControl() & ArmPMU.controlEnable != 0,
-      machine.readControl() & ArmPMU.controlLongEventCounters == 0
+    machine.writeControl(counter.width.apply(toControl: control | ArmPMU.controlEnable))
+    let programmedControl = machine.readControl()
+    guard programmedControl & ArmPMU.controlEnable != 0,
+      counter.width.controlMatches(programmedControl)
     else {
       disableCounter(&machine)
       return false
@@ -308,13 +416,14 @@ public struct ArmHardLockupSource: Equatable, Sendable {
     machine.writeCounterEnableClear(counter.bit)
     machine.writeOverflowClear(counter.bit)
     machine.writeEventCounter(counter.index, loadValue)
-    guard machine.readEventCounter(counter.index) & ArmPMU.counterMask == loadValue else {
+    guard machine.readEventCounter(counter.index) & counter.width.mask == loadValue else {
       return .heartbeatWithoutRestart
     }
     let control = machine.readControl()
-    machine.writeControl((control | ArmPMU.controlEnable) & ~ArmPMU.controlLongEventCounters)
-    guard machine.readControl() & ArmPMU.controlEnable != 0,
-      machine.readControl() & ArmPMU.controlLongEventCounters == 0
+    machine.writeControl(counter.width.apply(toControl: control | ArmPMU.controlEnable))
+    let programmedControl = machine.readControl()
+    guard programmedControl & ArmPMU.controlEnable != 0,
+      counter.width.controlMatches(programmedControl)
     else {
       return .heartbeatWithoutRestart
     }

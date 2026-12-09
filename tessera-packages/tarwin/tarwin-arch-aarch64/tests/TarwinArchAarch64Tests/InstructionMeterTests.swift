@@ -20,7 +20,7 @@ private struct MeterMachine: ArmPerformanceMonitorMachine {
   var dropsWrites = false
   var writes = 0
 
-  init(counterCount: UInt8 = 4, pmuVersion: UInt64 = 6) {
+  init(counterCount: UInt8 = 4, pmuVersion: UInt64 = 4) {
     debugFeature0 = pmuVersion << 8
     control = UInt64(counterCount) << 11
     counters = [UInt64](repeating: 0, count: Int(counterCount))
@@ -48,7 +48,7 @@ private struct MeterMachine: ArmPerformanceMonitorMachine {
   mutating func writeEventCounter(_ index: UInt8, _ value: UInt64) {
     guard index < counters.count else { return }
     writes += 1
-    if !dropsWrites { counters[Int(index)] = value & ArmPMU.counterMask }
+    if !dropsWrites { counters[Int(index)] = control & ArmPMU.controlLongEventCounters != 0 ? value : value & ArmPMU.counterMask }
   }
   mutating func readEventType(_ index: UInt8) -> UInt64 {
     index < eventTypes.count ? eventTypes[Int(index)] : 0
@@ -99,7 +99,8 @@ private struct MeterMachine: ArmPerformanceMonitorMachine {
       let type = eventTypes[index]
       guard user ? countsUserWork(type) : countsKernelWork(type) else { continue }
       let old = counters[index]
-      let new = (old &+ instructions) & ArmPMU.counterMask
+      let mask = control & ArmPMU.controlLongEventCounters != 0 ? UInt64.max : ArmPMU.counterMask
+      let new = (old &+ instructions) & mask
       counters[index] = new
       if new < old { overflowStatus |= UInt64(1) << index }
     }
@@ -166,7 +167,7 @@ private func configuredMeter(
   #expect(meter.read(&machine) == ArmPMU.counterMask)
   machine.retire(7, user: false)
   #expect(meter.read(&machine) == ArmPMU.counterMask + 7)
-  #expect(ArmInstructionMeter.advance(before: ArmPMU.counterMask, after: 4) == 5)
+  #expect(ArmInstructionMeter.advance(before: ArmPMU.counterMask, after: 4, width: .bits32) == 5)
 }
 
 @Test func aMeterWithBrokenOwnershipEvidenceRefusesToAdvance() throws {
@@ -214,4 +215,33 @@ private func configuredMeter(
   }
   #expect(sum != 0)
   print("aarch64 instruction meter: 100000 configurations in \(elapsed)")
+}
+
+
+
+@Test func machineWideWidthPolicyCanConstrainTheMeterAndNeverInventsLongSupport() throws {
+  var wideMachine = MeterMachine(pmuVersion: 6)
+  var meter = try #require(ArmInstructionMeter.configure(
+    reservedCounters: 0, machine: &wideMachine, requiredWidth: .bits32))
+  #expect(meter.counter.width == .bits32)
+  let armed = meter.arm(&wideMachine)
+  #expect(armed)
+  #expect(wideMachine.control & ArmPMU.controlLongEventCounters == 0)
+
+  var narrowMachine = MeterMachine(pmuVersion: 4)
+  #expect(ArmInstructionMeter.configure(
+    reservedCounters: 0, machine: &narrowMachine, requiredWidth: .bits64) == nil)
+}
+
+@Test func pmuv3p5InstructionMeterCountsAcrossThirtyTwoBitsWithoutWrapping() throws {
+  var machine = MeterMachine(pmuVersion: 6)
+  var meter = try configuredMeter(&machine)
+  #expect(meter.counter.width == .bits64)
+  let armed = meter.arm(&machine)
+  #expect(armed)
+  #expect(machine.control & ArmPMU.controlLongEventCounters != 0)
+  machine.retire(UInt64(1) << 33, user: false)
+  let longRead = meter.read(&machine)
+  #expect(longRead == UInt64(1) << 33)
+  #expect(machine.overflowStatus == 0)
 }
