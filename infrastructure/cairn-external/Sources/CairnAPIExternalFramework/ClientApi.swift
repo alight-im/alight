@@ -282,6 +282,8 @@ public actor ClientApi {
       let index = (start + offset) % roots.count
       var request = try makeRequest(roots[index])
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      // The server refuses clients older than it serves, saying to update.
+      request.setValue(String(CairnClientRelease.current), forHTTPHeaderField: CairnClientRelease.header)
       // Packs and archives come back as LZFSE, which every platform
       // decodes without a system `libzstd`.
       request.setValue(PackEncoding.lzfse.rawValue, forHTTPHeaderField: PackEncoding.acceptHeader)
