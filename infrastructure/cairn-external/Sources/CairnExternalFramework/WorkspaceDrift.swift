@@ -28,6 +28,8 @@ public struct Drift: Codable, Sendable, Equatable {
   public var wouldConflict: [String]
   /// When the daemon last synced the workspace by itself.
   public var lastBackgroundSync: Date?
+  /// The last conflict check, carried into the next (``DriftCheck``).
+  public var check: DriftCheck?
 
   public init(
     changesSince: Date? = nil, checkedMain: UInt64? = nil, wouldConflict: [String] = [],
@@ -109,7 +111,8 @@ extension Workspace {
     }
     let conflicting: [String]
     do {
-      conflicting = try await pathsThatWouldConflict(st, to: main, local: local)
+      (conflicting, drift.check) = try await pathsThatWouldConflict(
+        st, to: main, local: local, previous: drift.check)
     } catch {
       noteFailure("preview a sync of \(st.root)", error)
       await saveDrift(drift)
@@ -128,6 +131,7 @@ extension Workspace {
       var after = state().drift ?? drift
       after.lastBackgroundSync = Date()
       after.wouldConflict = []
+      after.check = nil
       await saveDrift(after)
       return "synced \(st.root) from \(st.base) to \(main) in the background"
         + (left.isEmpty ? "" : "; it left conflicts in \(left.joined(separator: ", "))")
@@ -148,10 +152,21 @@ extension Workspace {
   /// The local changes that a sync to `main` could not merge, worked out
   /// without touching the workspace. Deletions on one side count as
   /// conflicts: whether a moved file's edits carry over is the sync's call.
+  ///
+  /// The daemon asks every few minutes, for every workspace, while main
+  /// keeps moving. Answering from scratch each time downloaded the whole
+  /// difference from the workspace's base to main, and the blobs of every
+  /// file both sides changed, again and again for a workspace that stayed
+  /// behind: on 2026-12-09 that was most of the server's traffic. So the
+  /// answer carries forward (`previous`): only the sequences since the last
+  /// check are asked for, files changed locally since then are looked up
+  /// one by one, and a file whose two sides did not change keeps its
+  /// verdict. The cost of a check is what changed since the last one,
+  /// never how far behind the workspace is.
   func pathsThatWouldConflict(
-    _ st: WorkspaceState, to main: UInt64, local: [String: Change]
-  ) async throws -> [String] {
-    guard !local.isEmpty else { return [] }
+    _ st: WorkspaceState, to main: UInt64, local: [String: Change], previous: DriftCheck? = nil
+  ) async throws -> (conflicting: [String], check: DriftCheck?) {
+    guard !local.isEmpty else { return ([], nil) }
     let repo = percentEncode(st.repo)
     // A landed request of this workspace is part of main: its edits' base
     // is the sequence it landed as, as in `sync`.
@@ -164,41 +179,128 @@ extension Workspace {
         editBase = landedAs
       }
     }
-    let upstream = try await changeRows(
-      api: api, repo: st.repo, from: st.base, to: main, path: st.prefix)
-    var conflicting: [String] = []
-    for change in upstream {
-      guard let path = change["path"]?.string, view.covers(path), let mine = local[path] else {
-        continue
+    let mine = local.mapValues(DriftCheck.Side.init)
+    // Main's side of every path both sides changed, at `main`.
+    var upstream: [String: DriftCheck.Side] = [:]
+    let carried = previous.flatMap {
+      $0.base == st.base && $0.editBase == editBase && $0.prefix == st.prefix && $0.main <= main ? $0 : nil
+    }
+    if let carried {
+      for (path, side) in carried.upstream where mine[path] != nil {
+        upstream[path] = side
       }
-      let theirs = change["after"]?.string
-      let base = try await view.entry(api: api, at: editBase, path: path)
-        .flatMap { $0.isDirectory ? nil : $0.id }
-      switch (mine, theirs) {
-      case (.deleted, nil):
-        continue
-      case (.deleted, .some(let theirs)):
-        if theirs != base { conflicting.append(path) }
-      case (_, nil):
-        if mine.blob != base { conflicting.append(path) }
-      case (_, .some(let theirs)):
-        guard let ours = mine.blob, ours != theirs, theirs != base, ours != base else { continue }
-        var baseBytes = Data()
-        if let base {
-          baseBytes = try await blob(base)
-        }
-        let ourSide = try await localSide(diskPath(st.filesRootURL, path))
-        if ourSide.isLink != (change["link"]?.boolean ?? false) {
-          conflicting.append(path)
-          continue
-        }
-        if case .conflict = threeWay(
-          base: baseBytes, main: try await blob(theirs), ours: ourSide.bytes)
+      // A path first changed here since the last check: whether main had
+      // changed it by then is one folder listing at each end.
+      for path in mine.keys where carried.local[path] == nil && view.covers(path) {
+        let before = try await view.entry(api: api, at: st.base, path: path)
+        let then = try await view.entry(api: api, at: carried.main, path: path)
+        let side = DriftCheck.Side(then)
+        if side != DriftCheck.Side(before) { upstream[path] = side }
+      }
+      if carried.main < main {
+        for change in try await changeRows(
+          api: api, repo: st.repo, from: carried.main, to: main, path: st.prefix)
         {
-          conflicting.append(path)
+          guard let path = change["path"]?.string, view.covers(path), mine[path] != nil else { continue }
+          upstream[path] = DriftCheck.Side(change)
         }
+      }
+    } else {
+      for change in try await changeRows(
+        api: api, repo: st.repo, from: st.base, to: main, path: st.prefix)
+      {
+        guard let path = change["path"]?.string, view.covers(path), mine[path] != nil else { continue }
+        upstream[path] = DriftCheck.Side(change)
       }
     }
-    return conflicting.sorted()
+    var conflicting: [String] = []
+    for (path, theirSide) in upstream {
+      guard let change = local[path], let ourSide = mine[path] else { continue }
+      if let carried, carried.local[path] == ourSide, carried.upstream[path] == theirSide {
+        if carried.conflicting.contains(path) { conflicting.append(path) }
+        continue
+      }
+      if try await wouldConflict(st, path: path, mine: change, theirs: theirSide, editBase: editBase) {
+        conflicting.append(path)
+      }
+    }
+    let check = DriftCheck(
+      base: st.base, editBase: editBase, prefix: st.prefix, main: main,
+      local: mine, upstream: upstream, conflicting: Set(conflicting))
+    return (conflicting.sorted(), check)
   }
+
+  /// Whether one file both sides changed would be left in conflict.
+  private func wouldConflict(
+    _ st: WorkspaceState, path: String, mine: Change, theirs side: DriftCheck.Side, editBase: UInt64
+  ) async throws -> Bool {
+    let theirs = side.blob
+    let base = try await view.entry(api: api, at: editBase, path: path)
+      .flatMap { $0.isDirectory ? nil : $0.id }
+    switch (mine, theirs) {
+    case (.deleted, nil):
+      return false
+    case (.deleted, .some(let theirs)):
+      return theirs != base
+    case (_, nil):
+      return mine.blob != base
+    case (_, .some(let theirs)):
+      guard let ours = mine.blob, ours != theirs, theirs != base, ours != base else { return false }
+      var baseBytes = Data()
+      if let base {
+        baseBytes = try await blob(base)
+      }
+      let ourSide = try await localSide(diskPath(st.filesRootURL, path))
+      if ourSide.isLink != side.link { return true }
+      if case .conflict = threeWay(base: baseBytes, main: try await blob(theirs), ours: ourSide.bytes) {
+        return true
+      }
+      return false
+    }
+  }
+}
+
+/// What one background conflict check found, kept so the next check asks
+/// only for what changed since (`Workspace.pathsThatWouldConflict`). Valid
+/// while the workspace's base, edit base and folder stay the same.
+public struct DriftCheck: Codable, Sendable, Equatable {
+  /// One side of a file: its blob (nil when deleted) and whether it is a
+  /// symbolic link.
+  public struct Side: Codable, Sendable, Equatable {
+    public var blob: String?
+    public var link: Bool
+
+    init(blob: String?, link: Bool) {
+      self.blob = blob
+      self.link = link
+    }
+
+    init(_ change: Change) {
+      self.init(blob: change.blob, link: false)
+    }
+
+    init(_ row: JSONValue) {
+      self.init(blob: row["after"]?.string, link: row["link"]?.boolean ?? false)
+    }
+
+    init(_ entry: ViewEntry?) {
+      guard let entry, !entry.isDirectory else {
+        self.init(blob: nil, link: false)
+        return
+      }
+      self.init(blob: entry.id, link: entry.isLink)
+    }
+  }
+
+  public var base: UInt64
+  public var editBase: UInt64
+  public var prefix: String
+  /// Main when the check ran.
+  public var main: UInt64
+  /// The local changes then.
+  public var local: [String: Side]
+  /// Main's side of each path both sides had changed.
+  public var upstream: [String: Side]
+  /// The paths among them that would conflict.
+  public var conflicting: Set<String>
 }
