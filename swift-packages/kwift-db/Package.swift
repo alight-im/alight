@@ -49,7 +49,7 @@ let package = Package(
     .target(
       name: "KwiftDB",
       dependencies: [
-        .target(name: "CKwiftDBFileLock", condition: .when(platforms: [.linux, .android])),
+        .target(name: "CKwiftDBFileLock", condition: .when(platforms: [.linux, .android, .macOS, .iOS, .tvOS, .watchOS, .visionOS, .macCatalyst])),
         .product(name: "Logging", package: "swift-log"),
       ],
       // No unsafe optimization flags: they make the package unusable as a

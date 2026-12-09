@@ -1,6 +1,6 @@
 import Foundation
 
-#if os(Linux) || os(Android)
+#if !os(Windows) && !os(WASI)
 import CKwiftDBFileLock
 #endif
 
@@ -47,7 +47,7 @@ internal final class StoreDirectoryLock {
   #if os(Windows)
     private var handle: HANDLE?
   #elseif !os(WASI)
-    private var descriptor: Int32?
+    private(set) var descriptor: Int32?
   #endif
 
   init(directory: URL) throws {
@@ -156,18 +156,18 @@ internal final class StoreDirectoryLock {
     #else
       guard let descriptor else { return }
       self.descriptor = nil
-      #if canImport(Darwin)
-        let closeResult = Self.systemClose(descriptor)
-        if closeResult != 0 { throw Self.failure("close", path: "database directory lock", code: errno) }
-      #else
-        let unlockResult = Self.lock(descriptor, operation: LOCK_UN)
-        let unlockError = unlockResult == 0 ? nil : errno
-        let closeResult = Self.systemClose(descriptor)
-        let closeError = closeResult == 0 ? nil : errno
-        if let code = unlockError ?? closeError {
-          throw Self.failure("close", path: "database directory lock", code: code)
-        }
-      #endif
+      // Unlocked before it is closed: closing releases the lock only once
+      // every descriptor of this open file is closed, and a child process
+      // being spawned holds a copy of each until its exec closes it (even
+      // with close-on-exec). Closing alone left the directory locked for that
+      // window, so a reopen in this process failed as "already open".
+      let unlockResult = Self.lock(descriptor, operation: LOCK_UN)
+      let unlockError = unlockResult == 0 ? nil : errno
+      let closeResult = Self.systemClose(descriptor)
+      let closeError = closeResult == 0 ? nil : errno
+      if let code = unlockError ?? closeError {
+        throw Self.failure("close", path: "database directory lock", code: code)
+      }
     #endif
   }
 
@@ -219,15 +219,15 @@ internal final class StoreDirectoryLock {
       #endif
     }
 
-    #if !canImport(Darwin)
-      private static func lock(_ descriptor: Int32, operation: Int32) -> Int32 {
-        // `fcntl` record locks belong to the whole process, so a second opener
-        // in the same process would not conflict with the first. `flock` locks
-        // one open file description instead, which is the exclusion the store
-        // documents and the behaviour `O_EXLOCK` has on Darwin.
-        return kwiftdb_file_lock(descriptor, operation)
-      }
-    #endif
+    private static func lock(_ descriptor: Int32, operation: Int32) -> Int32 {
+      // `fcntl` record locks belong to the whole process, so a second opener
+      // in the same process would not conflict with the first. `flock` locks
+      // one open file description instead, which is the exclusion the store
+      // documents, and the lock `O_EXLOCK` takes on Darwin. It goes through C
+      // everywhere: Darwin SDKs also declare a `struct flock`, which hides the
+      // function from Swift.
+      kwiftdb_file_lock(descriptor, operation)
+    }
 
     private static func failure(_ operation: String, path: String, code: Int32) -> KwiftDBError {
       #if canImport(Darwin)
@@ -242,3 +242,11 @@ internal final class StoreDirectoryLock {
     }
   #endif
 }
+
+#if !os(Windows) && !os(WASI)
+  extension Store {
+    /// The descriptor holding this store's directory lock, for a test to
+    /// share as a spawning child process does.
+    var directoryLockDescriptor: Int32? { directoryLock.descriptor }
+  }
+#endif
