@@ -104,6 +104,56 @@ struct XcodeProjectTests {
     #expect(!FileManager.default.fileExists(atPath: checkout.appending(path: "Package.swift").path))
   }
 
+  @Test func baseConfigurationVariablesExpandThroughTargetBuildSettings() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-xcodeproj-xcconfig-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let checkout = root.appending(path: "Checkout", directoryHint: .isDirectory)
+    let project = checkout.appending(path: "Sample.xcodeproj", directoryHint: .isDirectory)
+    let configuration = checkout.appending(path: "Configuration", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: configuration, withIntermediateDirectories: true)
+    // Food Truck's sample configuration uses this same indirection: its bundle
+    // identifier names SAMPLE_CODE_DISAMBIGUATOR, which the shared xcconfig
+    // defines as the target's DEVELOPMENT_TEAM build setting.
+    try Data("DISAMBIGUATOR = ${TEAM_TOKEN} // one per signing team\nEXTRA_CONDITIONS = EXTRA_FEATURE\nSWIFT_ACTIVE_COMPILATION_CONDITIONS = BASE_FEATURE\n".utf8)
+      .write(to: configuration.appending(path: "Sample.xcconfig"))
+
+    let objects: [String: Any] = [
+      "rootGroup": ["isa": "PBXGroup", "children": ["configurationGroup"], "sourceTree": "<group>"],
+      "configurationGroup": ["isa": "PBXGroup", "children": ["configFile"], "path": "Configuration", "sourceTree": "<group>"],
+      "configFile": ["isa": "PBXFileReference", "path": "Sample.xcconfig", "sourceTree": "<group>"],
+      "debug": [
+        "isa": "XCBuildConfiguration",
+        "name": "Debug",
+        "baseConfigurationReference": "configFile",
+        "buildSettings": [
+          "TEAM_TOKEN": "signed-",
+          "PRODUCT_NAME": "$(TARGET_NAME)",
+          "PRODUCT_BUNDLE_IDENTIFIER": "com.example.${DISAMBIGUATOR}My-App",
+          "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG $(inherited) ${EXTRA_CONDITIONS}",
+        ],
+      ],
+      "configurations": ["isa": "XCConfigurationList", "buildConfigurations": ["debug"]],
+      "target": [
+        "isa": "PBXNativeTarget",
+        "name": "My App",
+        "productName": "My App",
+        "productType": "com.apple.product-type.application",
+        "buildPhases": [],
+        "buildConfigurationList": "configurations",
+        "packageProductDependencies": [],
+      ],
+    ]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: ["objects": objects], format: .xml, options: 0)
+    try data.write(to: project.appending(path: "project.pbxproj"))
+
+    let parsed = try XcodeProject(url: project)
+    let target = try #require(parsed.target(named: "My App"))
+    #expect(target.bundleIdentifier == "com.example.signed-My-App")
+    #expect(target.compilationConditions == ["BASE_FEATURE", "EXTRA_FEATURE"])
+  }
+
   @Test func applicationTargetsKeepProjectOrderRatherThanObjectIdentifierOrder() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-xcodeproj-order-\(UUID().uuidString)", directoryHint: .isDirectory)

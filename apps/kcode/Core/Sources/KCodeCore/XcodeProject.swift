@@ -153,17 +153,37 @@ public struct XcodeProject: Sendable {
       return files.filter { seen.insert($0.path).inserted }
     }
 
-    func settings(for targetObject: Object) -> [String: String] {
+    let projectRoot = url.deletingLastPathComponent()
+
+    func baseConfigurationSettings(of configuration: Object) throws -> [String: String] {
+      guard let reference = configuration["baseConfigurationReference"] as? String else { return [:] }
+      guard let relativePath = referencePaths(reference).first else { return [:] }
+      let file = relativePath.hasPrefix("/")
+        ? URL(fileURLWithPath: relativePath)
+        : projectRoot.appending(path: relativePath)
+      return try Self.xcconfigSettings(at: file)
+    }
+
+    func settings(for targetObject: Object) throws -> [String: String] {
       guard let listIdentifier = targetObject["buildConfigurationList"] as? String,
             let list = objects[listIdentifier]
       else { return [:] }
       var merged: [String: String] = [:]
       for identifier in Self.strings(list["buildConfigurations"]) {
-        guard let configuration = objects[identifier],
-              let values = configuration["buildSettings"] as? [String: Any]
-        else { continue }
-        for (key, value) in values {
-          guard !key.contains("["), let string = value as? String else { continue }
+        guard let configuration = objects[identifier] else { continue }
+        var values = try baseConfigurationSettings(of: configuration)
+        if let targetValues = configuration["buildSettings"] as? [String: Any] {
+          for (key, value) in targetValues {
+            guard !key.contains("["), let string = value as? String else { continue }
+            var targetValue = string
+            if let inherited = values[key] {
+              targetValue = targetValue.replacingOccurrences(of: "$(inherited)", with: inherited)
+              targetValue = targetValue.replacingOccurrences(of: "${inherited}", with: inherited)
+            }
+            values[key] = targetValue
+          }
+        }
+        for (key, string) in values {
           if merged[key] == nil || (configuration["name"] as? String) == "Debug" {
             merged[key] = string
           }
@@ -188,7 +208,7 @@ public struct XcodeProject: Sendable {
             object["productType"] as? String == "com.apple.product-type.application",
             let name = object["name"] as? String
       else { continue }
-      let settings = settings(for: object)
+      let settings = try settings(for: object)
       let phases = Self.strings(object["buildPhases"])
       let sources = phases.flatMap { phase -> [File] in
         guard objects[phase]?["isa"] as? String == "PBXSourcesBuildPhase" else { return [] }
@@ -201,13 +221,17 @@ public struct XcodeProject: Sendable {
       let packageProducts = Self.strings(object["packageProductDependencies"]).compactMap { dependency in
         objects[dependency]?["productName"] as? String
       }
-      let conditions = ((settings["SWIFT_ACTIVE_COMPILATION_CONDITIONS"] ?? "")
-        .split(whereSeparator: \.isWhitespace).map(String.init))
-        .filter { !$0.hasPrefix("$(") && $0 != "DEBUG" && $0 != "RELEASE" }
+      var buildVariables = settings
+      buildVariables["TARGET_NAME"] = name
       let rawProductName = settings["PRODUCT_NAME"] ?? (object["productName"] as? String) ?? name
-      let productName = Self.expandingBuildVariables(rawProductName, targetName: name, productName: name)
+      buildVariables["PRODUCT_NAME"] = rawProductName
+      let productName = Self.expandingBuildVariables(rawProductName, variables: buildVariables)
+      let conditions = Self.expandingBuildVariables(
+        settings["SWIFT_ACTIVE_COMPILATION_CONDITIONS"] ?? "", variables: buildVariables)
+        .split(whereSeparator: \.isWhitespace).map(String.init)
+        .filter { !$0.hasPrefix("$(") && $0 != "DEBUG" && $0 != "RELEASE" }
       func expanded(_ value: String?) -> String? {
-        value.map { Self.expandingBuildVariables($0, targetName: name, productName: productName) }
+        value.map { Self.expandingBuildVariables($0, variables: buildVariables) }
       }
       targets.append(Target(
         name: name,
@@ -463,31 +487,100 @@ public struct XcodeProject: Sendable {
     return filtered
   }
 
-  /// Expands Xcode's `$(VARIABLE)` and `${VARIABLE}` spellings in a target
-  /// build-setting value. Undefined project variables expand empty, as they
-  /// do in Xcode; target/product names are the values this reader can know.
-  private static func expandingBuildVariables(
-    _ value: String, targetName: String, productName: String
-  ) -> String {
-    var result = value
-    var searchStart = result.startIndex
-    while let dollar = result[searchStart...].firstIndex(of: "$") {
-      let open = result.index(after: dollar)
-      guard open < result.endIndex, result[open] == "(" || result[open] == "{" else {
-        searchStart = open
+  /// Reads one xcconfig file's unconditional variable assignments. Conditional
+  /// assignments are skipped rather than guessed: KCode's project reader merges
+  /// configurations before it knows every Xcode conditioning dimension.
+  private static func xcconfigSettings(at file: URL) throws -> [String: String] {
+    let text: String
+    do {
+      text = try String(contentsOf: file, encoding: .utf8)
+    } catch {
+      throw KCodeError.invalidArgument("Xcode base configuration \(file.path) cannot be read: \(error)")
+    }
+
+    var logicalLines: [String] = []
+    var pending = ""
+    for physicalLine in text.components(separatedBy: .newlines) {
+      var line = physicalLine
+      if line.hasSuffix("\\") {
+        line.removeLast()
+        pending += line
         continue
       }
-      let closeCharacter: Character = result[open] == "(" ? ")" : "}"
-      guard let close = result[open...].firstIndex(of: closeCharacter) else { break }
-      let variable = String(result[result.index(after: open)..<close])
-      let replacement: String
-      switch variable {
-      case "TARGET_NAME": replacement = targetName
-      case "PRODUCT_NAME": replacement = productName
-      default: replacement = ""
+      logicalLines.append(pending + line)
+      pending = ""
+    }
+    if !pending.isEmpty { logicalLines.append(pending) }
+
+    var settings: [String: String] = [:]
+    for logicalLine in logicalLines {
+      let line = strippingXCconfigComment(from: logicalLine).trimmingCharacters(in: .whitespaces)
+      guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+      guard let equals = line.firstIndex(of: "=") else { continue }
+      let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+      guard !key.isEmpty, !key.contains("[") else { continue }
+      var value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+      if value.count >= 2, value.first == "\"", value.last == "\"" {
+        value.removeFirst()
+        value.removeLast()
       }
-      result.replaceSubrange(dollar...close, with: replacement)
-      searchStart = result.index(dollar, offsetBy: replacement.count)
+      settings[key] = value
+    }
+    return settings
+  }
+
+  /// Removes an xcconfig `//` comment while keeping the same characters inside
+  /// a quoted value. The format has no escape for a quote inside that value.
+  private static func strippingXCconfigComment(from line: String) -> String {
+    var quoted = false
+    var index = line.startIndex
+    while index < line.endIndex {
+      let character = line[index]
+      if character == "\"" { quoted.toggle() }
+      if character == "/", !quoted {
+        let next = line.index(after: index)
+        if next < line.endIndex, line[next] == "/" {
+          return String(line[..<index])
+        }
+      }
+      index = line.index(after: index)
+    }
+    return line
+  }
+
+  /// Expands Xcode's `$(VARIABLE)` and `${VARIABLE}` spellings recursively in
+  /// a target build-setting value. Undefined and cyclic variables expand empty,
+  /// as they do in Xcode; the caller supplies target/product names and the
+  /// settings inherited from the configuration's xcconfig file.
+  private static func expandingBuildVariables(
+    _ value: String, variables: [String: String], resolving: Set<String> = []
+  ) -> String {
+    var result = ""
+    var index = value.startIndex
+    while index < value.endIndex {
+      guard value[index] == "$" else {
+        result.append(value[index])
+        index = value.index(after: index)
+        continue
+      }
+      let open = value.index(after: index)
+      guard open < value.endIndex, value[open] == "(" || value[open] == "{" else {
+        result.append(value[index])
+        index = open
+        continue
+      }
+      let closeCharacter: Character = value[open] == "(" ? ")" : "}"
+      guard let close = value[open...].firstIndex(of: closeCharacter) else {
+        result.append(contentsOf: value[index...])
+        break
+      }
+      let variable = String(value[value.index(after: open)..<close])
+      if !resolving.contains(variable), let raw = variables[variable] {
+        var nested = resolving
+        nested.insert(variable)
+        result += expandingBuildVariables(raw, variables: variables, resolving: nested)
+      }
+      index = value.index(after: close)
     }
     return result
   }
