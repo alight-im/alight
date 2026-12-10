@@ -125,7 +125,10 @@ struct KiosModuleSupportTests {
       $0.trimmingCharacters(in: .whitespaces)
     }
     #expect(lines.contains("name: \"\(KiosTree.openSourceFoundationBootstrapTarget)\","))
-    #expect(lines.contains(".product(name: \"KFoundation\", package: \"KFoundation\")"))
+    #expect(lines.contains(".product(name: \"Foundation\", package: \"swift-corelibs-foundation\"),"))
+    #expect(lines.contains(".product(name: \"FoundationXML\", package: \"swift-corelibs-foundation\"),"))
+    #expect(lines.contains(".product(name: \"FoundationNetworking\", package: \"swift-corelibs-foundation\")"))
+    #expect(lines.contains(".product(name: \"KFoundation\", package: \"KFoundation\"),"))
     #expect(lines.contains("name: \"_PhotosUI_SwiftUI\","))
     #expect(!lines.contains("name: \"_AuthenticationServices_SwiftUI\","))
     #expect(lines.contains("\"_PhotosUI_SwiftUI\","))

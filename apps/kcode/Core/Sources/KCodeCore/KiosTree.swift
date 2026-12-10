@@ -546,9 +546,11 @@ public struct KiosTree: Sendable {
     }
 
     if names.contains("KFoundation") {
-      // The bootstrap stops at the replacement Foundation itself. Depending on
+      // The bootstrap stops at the replacement Foundation modules themselves. Depending on
       // KFoundation here would also build sibling frameworks, whose unordered
-      // Foundation imports defeat the bootstrap's purpose.
+      // Foundation imports defeat the bootstrap's purpose. XML and networking are part of
+      // that platform surface: framework sources import FoundationXML or FoundationNetworking
+      // without a SwiftPM manifest edge, so their modules must exist before the full graph starts.
       packageLines.append("    .package(path: \"../../ThirdParty/swift-corelibs-foundation\"),")
     }
 
@@ -561,7 +563,9 @@ public struct KiosTree: Sendable {
             .target(
               name: "\(Self.openSourceFoundationBootstrapTarget)",
               dependencies: [
-                .product(name: "Foundation", package: "swift-corelibs-foundation")
+                .product(name: "Foundation", package: "swift-corelibs-foundation"),
+                .product(name: "FoundationXML", package: "swift-corelibs-foundation"),
+                .product(name: "FoundationNetworking", package: "swift-corelibs-foundation")
               ],
               path: "Sources/\(Self.openSourceFoundationBootstrapTarget)"
             )
