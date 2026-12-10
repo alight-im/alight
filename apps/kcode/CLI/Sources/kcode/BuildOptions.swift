@@ -97,7 +97,7 @@ struct BuildOptions: ParsableArguments {
       xcodeProject = applicationProject
       var kiosTree = KiosTree.locate(from: applicationProject.url.deletingLastPathComponent())
       if kiosTree == nil {
-        kiosTree = KiosTree.locate(from: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, directoryHint: .isDirectory))
+        kiosTree = KiosTree.locate(from: URL(filePath: FileManager.default.currentDirectoryPath, directoryHint: .isDirectory))
       }
       if kiosTree == nil, let executable = Bundle.main.executableURL {
         kiosTree = KiosTree.locate(from: executable.deletingLastPathComponent())
