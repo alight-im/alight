@@ -60,6 +60,41 @@ extension JSONValue {
   }
 }
 
+// MARK: - daemon process lock
+
+/// The process-wide daemon lock. A successful acquisition deliberately keeps
+/// its descriptor open until process exit; closing it is what releases the
+/// lock, so there is no token object to keep alive accidentally.
+public enum DaemonProcessLock {
+  /// Returns false when another daemon already holds `daemon.lock`.
+  public static func acquire(home: URL) throws -> Bool {
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    let path = home.appendingPathComponent("daemon.lock")
+    let descriptor = open(path.path(percentEncoded: false), O_RDWR | O_CREAT, 0o600)
+    guard descriptor >= 0 else {
+      throw posixFailure("open", path: path)
+    }
+    guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+      let failure = errno
+      close(descriptor)
+      throw ClientError(
+        "close-on-exec \(path.path(percentEncoded: false))",
+        underlying: ClientError(String(cString: strerror(failure))))
+    }
+    if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+      let failure = errno
+      close(descriptor)
+      if failure == EWOULDBLOCK {
+        return false
+      }
+      throw ClientError(
+        "lock \(path.path(percentEncoded: false))",
+        underlying: ClientError(String(cString: strerror(failure))))
+    }
+    return true
+  }
+}
+
 // MARK: - path helpers
 
 /// `path` made absolute and free of `.`/`..` with symlinks resolved — Rust
@@ -571,6 +606,34 @@ public enum Control {
     let daemon = try daemonExecutable()
     let home = ClientConfig.home()
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+
+    // Concurrent commands notice a missing daemon together. Serialize the
+    // start and the wait for its first answer so only the first spawns it;
+    // the rest acquire the lock after it is answering and return to it.
+    let startLock = home.appendingPathComponent("daemon-start.lock")
+    let lockDescriptor = open(startLock.path(percentEncoded: false), O_RDWR | O_CREAT, 0o600)
+    guard lockDescriptor >= 0 else {
+      throw posixFailure("lock", path: startLock)
+    }
+    guard fcntl(lockDescriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+      let failure = errno
+      close(lockDescriptor)
+      throw ClientError(
+        "close-on-exec \(startLock.path(percentEncoded: false))",
+        underlying: ClientError(String(cString: strerror(failure))))
+    }
+    guard flock(lockDescriptor, LOCK_EX) == 0 else {
+      let failure = errno
+      close(lockDescriptor)
+      throw ClientError(
+        "lock \(startLock.path(percentEncoded: false))",
+        underlying: ClientError(String(cString: strerror(failure))))
+    }
+    defer { close(lockDescriptor) }
+    if let info = DaemonInfo.load(), await alive(info) {
+      return
+    }
+
     rotateDaemonLog(home: home, reopenOutput: false)
     let log = home.appendingPathComponent("daemon.log").path(percentEncoded: false)
 

@@ -166,6 +166,10 @@ func run(_ raw: [String]) async throws {
   case "daemon":
     switch arguments.positionalArguments().first {
     case nil:
+      guard try DaemonProcessLock.acquire(home: ClientConfig.home()) else {
+        stderr("cairnd: already running\n")
+        return
+      }
       let daemon = try Daemon()
       await daemon.restore()
       return try await daemon.serve()

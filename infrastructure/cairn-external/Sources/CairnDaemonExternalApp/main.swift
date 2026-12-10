@@ -23,24 +23,16 @@ func stderr(_ text: String) {
 // the workspaces the first already holds. The lock lasts as long as the
 // process.
 let home = ClientConfig.home()
+let locked: Bool
 do {
-  try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+  locked = try DaemonProcessLock.acquire(home: home)
 } catch {
-  // Already there.
-}
-let lockPath = home.appendingPathComponent("daemon.lock").path
-let lockDescriptor = open(lockPath, O_WRONLY | O_CREAT, 0o600)
-guard lockDescriptor >= 0 else {
-  stderr("cairnd: open \(lockPath): \(String(cString: strerror(errno)))\n")
+  stderr("cairnd: \(error)\n")
   exit(1)
 }
-if flock(lockDescriptor, LOCK_EX | LOCK_NB) != 0 {
-  if errno == EWOULDBLOCK {
-    stderr("cairnd: already running\n")
-    exit(0)
-  }
-  stderr("cairnd: lock \(lockPath): \(String(cString: strerror(errno)))\n")
-  exit(1)
+if !locked {
+  stderr("cairnd: already running\n")
+  exit(0)
 }
 
 if let info = DaemonInfo.load(),
