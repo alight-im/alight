@@ -21,18 +21,17 @@ public protocol ACSBridge: Sendable {
   ) async throws -> (device: String, bootstrap: String)
 }
 
-/// The production bridge: the authority's admin API over HTTPS.
+/// The production bridge: the authority's device API over HTTPS.
 public struct ACSHTTPBridge: ACSBridge {
   public var baseURL: URL
-  /// Admin bearer credential — the authority's CreateDevice is an
-  /// IAM-checked operation, never a device credential.
-  public var adminToken: String
+  /// Scoped service credential allowed `keys:CreateDevice` on the authority.
+  public var serviceToken: String
   /// The authority project devices land in.
   public var project: String
 
-  public init(baseURL: URL, adminToken: String, project: String = "default") {
+  public init(baseURL: URL, serviceToken: String, project: String = "default") {
     self.baseURL = baseURL
-    self.adminToken = adminToken
+    self.serviceToken = serviceToken
     self.project = project
   }
 
@@ -53,7 +52,7 @@ public struct ACSHTTPBridge: ACSBridge {
     }
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
-    request.setValue("Bearer \(adminToken)", forHTTPHeaderField: "authorization")
+    request.setValue("Bearer \(serviceToken)", forHTTPHeaderField: "authorization")
     request.setValue("application/json", forHTTPHeaderField: "content-type")
     request.httpBody = try JSONEncoder().encode(Body(user: user, organization: organization, name: name))
     let (data, response) = try await URLSession.shared.data(for: request)

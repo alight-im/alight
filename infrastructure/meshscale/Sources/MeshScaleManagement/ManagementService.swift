@@ -12,15 +12,13 @@ import NIOSSL
 /// peers call to refresh their reachability and publish external routes.
 ///
 /// Auth model: `POST /v1/enroll` needs a setup key or a TCS token;
-/// admin routes (setup keys, peers, federation) take the root admin token
-/// or an Alight Account session ACS allows `meshscale:Administer`;
+/// admin routes (setup keys, peers, federation) require an Alight Account
+/// session or ACS key that ACS allows `meshscale:Administer`;
 /// everything else takes the peer's bearer token.
 public struct ManagementService: Sendable {
   public struct Configuration: Sendable {
     public var host: String
     public var port: Int
-    /// Root operator credential for admin endpoints.
-    public var adminToken: String
     /// Where enrolled peers find the signal and relay servers.
     public var mesh: ManagementAPI.MeshConfig
     /// TCS gating — when set, `tcsToken` enrollments are validated and
@@ -39,8 +37,8 @@ public struct ManagementService: Sendable {
     public var tlsCertificate: String?
     public var tlsPrivateKey: String?
     /// The Alight Account service that mints ACS sessions for this control
-    /// plane, published in `v1/health` so the console can sign in with an
-    /// Alight Account instead of the admin token.
+    /// plane, published in `v1/health` so the console signs in with an
+    /// Alight Account.
     public var alightAccountURL: String?
     /// The key authority enrollment runs through. When present, every
     /// enrolling device is minted in the authority, the mesh's peers carry
@@ -53,7 +51,7 @@ public struct ManagementService: Sendable {
     public var acsAuthorityURL: String?
 
     public init(
-      host: String = "::", port: Int = 8081, adminToken: String,
+      host: String = "::", port: Int = 8081,
       mesh: ManagementAPI.MeshConfig, tcsBridge: TCSBridge? = nil,
       identity: MeshDescriptor? = nil, federationSecret: String? = nil,
       tlsCertificate: String? = nil, tlsPrivateKey: String? = nil,
@@ -67,7 +65,6 @@ public struct ManagementService: Sendable {
       self.tlsPrivateKey = tlsPrivateKey
       self.host = host
       self.port = port
-      self.adminToken = adminToken
       self.mesh = mesh
       self.tcsBridge = tcsBridge
       self.identity = identity
@@ -413,12 +410,11 @@ public struct ManagementService: Sendable {
     return String(header.dropFirst("Bearer ".count))
   }
 
-  /// Whether the request may use an admin route: it carries the root
-  /// `MESH_ADMIN_TOKEN`, or — with a TCS bridge — an Alight Account
-  /// session or ACS key that ACS allows `meshscale:Administer`.
+  /// Whether the request may use an admin route: with a TCS bridge, an
+  /// Alight Account session or scoped ACS key that ACS allows
+  /// `meshscale:Administer`. Static admin tokens are forbidden.
   private func isAdministrator(_ request: Request) async -> Bool {
     guard let token = bearerToken(in: request), !token.isEmpty else { return false }
-    if Self.constantTimeEqual(token, configuration.adminToken) { return true }
     guard let bridge = configuration.tcsBridge else { return false }
     if let remembered = await adminSessions.answer(for: token) { return remembered }
     let permitted: Bool

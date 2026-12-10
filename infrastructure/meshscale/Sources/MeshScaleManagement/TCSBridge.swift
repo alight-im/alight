@@ -67,7 +67,7 @@ public struct TCSBridge: Sendable {
   /// federation. ACS decides with `meshscale:Administer` on the mesh's
   /// ARN (`mesh/local` for a control plane without a federation
   /// identity), so the console signs in with Alight Account instead of
-  /// holding the root `MESH_ADMIN_TOKEN`.
+  /// through Alight Account / ACS IAM.
   public func administrationPermitted(token: String, meshID: String?) async throws -> Bool {
     try await permits(token: token, action: "meshscale:Administer", resource: resource(mesh: meshID ?? "local"))
   }

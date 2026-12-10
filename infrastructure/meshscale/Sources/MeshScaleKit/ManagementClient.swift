@@ -38,15 +38,15 @@ public struct ManagementClient: Sendable {
     try await call("GET", "v1/network-map?serial=\(serial)&wait=\(wait)")
   }
 
-  /// `POST /v1/setup-keys` — mints an enrollment key. Admin-token auth.
+  /// `POST /v1/setup-keys` — mints an enrollment key. Authenticated with an Alight Account session or scoped ACS key.
   public func createSetupKey(
     label: String, expiresInSeconds: Int? = nil, uses: Int? = nil,
-    adminToken: String
+    token: String
   ) async throws -> ManagementAPI.SetupKeyResponse {
     let body = ManagementAPI.CreateSetupKeyRequest(
       label: label, expiresInSeconds: expiresInSeconds, uses: uses)
     var request = try urlRequest("POST", "v1/setup-keys")
-    request.setValue("Bearer \(adminToken)", forHTTPHeaderField: "Authorization")
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try JSONEncoder().encode(body)
     return try await send(request, as: ManagementAPI.SetupKeyResponse.self)
@@ -68,32 +68,32 @@ public struct ManagementClient: Sendable {
       expectNoContent: true)
   }
 
-  /// `GET /v1/peers` — admin listing.
-  public func peers(adminToken: String) async throws -> [Peer] {
+  /// `GET /v1/peers` — operator listing.
+  public func peers(token: String) async throws -> [Peer] {
     var request = try urlRequest("GET", "v1/peers")
-    request.setValue("Bearer \(adminToken)", forHTTPHeaderField: "Authorization")
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     return try await send(request, as: [Peer].self)
   }
 
-  /// `POST /v1/federation/request` — admin: send a federation offer to
+  /// `POST /v1/federation/request` — operator: send a federation offer to
   /// another control plane. Returns the partner's descriptor on grant.
   public func requestFederation(
     endpoint: String, tcsToken: String? = nil, federationSecret: String? = nil,
-    adminToken: String
+    token: String
   ) async throws -> MeshDescriptor {
     let body = ManagementAPI.FederationRequest(
       endpoint: endpoint, tcsToken: tcsToken, federationSecret: federationSecret)
     var request = try urlRequest("POST", "v1/federation/request")
-    request.setValue("Bearer \(adminToken)", forHTTPHeaderField: "Authorization")
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try JSONEncoder().encode(body)
     return try await send(request, as: MeshDescriptor.self)
   }
 
-  /// `GET /v1/federation` — admin: established links.
-  public func federations(adminToken: String) async throws -> [ManagementAPI.FederationStatus] {
+  /// `GET /v1/federation` — operator: established links.
+  public func federations(token: String) async throws -> [ManagementAPI.FederationStatus] {
     var request = try urlRequest("GET", "v1/federation")
-    request.setValue("Bearer \(adminToken)", forHTTPHeaderField: "Authorization")
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     return try await send(request, as: [ManagementAPI.FederationStatus].self)
   }
 

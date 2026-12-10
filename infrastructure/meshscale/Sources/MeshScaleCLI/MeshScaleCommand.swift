@@ -73,10 +73,10 @@ public enum MeshScaleCommand {
       print("enrolled as \(status.meshName ?? "?")")
       return 0
     case "setup-key":
-      // Admin operation — goes to management, not the daemon.
-      guard let adminToken = flag("--admin-token", in: arguments) ?? env["MESH_ADMIN_TOKEN"]
+      // Operator operation — goes to management, not the daemon.
+      guard let token = flag("--token", in: arguments) ?? env["MESH_TOKEN"]
       else {
-        fputs("setup-key needs --admin-token or MESH_ADMIN_TOKEN\n", stderr)
+        fputs("setup-key needs --token or MESH_TOKEN\n", stderr)
         return 2
       }
       let management = flag("--management", in: arguments) ?? env["MESH_MANAGEMENT"] ?? "http://[::1]:8081"
@@ -87,7 +87,7 @@ public enum MeshScaleCommand {
       let mgmt = ManagementClient(baseURL: baseURL)
       let label = arguments.dropFirst().first { !$0.hasPrefix("-") } ?? "key"
       let response = try await mgmt.createSetupKey(
-        label: label, adminToken: adminToken)
+        label: label, token: token)
       print(response.key)
       return 0
     case "federation":
@@ -105,9 +105,9 @@ public enum MeshScaleCommand {
   /// `federation request | list` — admin operations against a control
   /// plane, like `setup-key`.
   private static func federation(_ arguments: [String]) async throws -> Int32 {
-    guard let adminToken = flag("--admin-token", in: arguments) ?? env["MESH_ADMIN_TOKEN"]
+    guard let token = flag("--token", in: arguments) ?? env["MESH_TOKEN"]
     else {
-      fputs("federation needs --admin-token or MESH_ADMIN_TOKEN\n", stderr)
+      fputs("federation needs --token or MESH_TOKEN\n", stderr)
       return 2
     }
     let management = flag("--management", in: arguments) ?? env["MESH_MANAGEMENT"] ?? "http://[::1]:8081"
@@ -127,11 +127,11 @@ public enum MeshScaleCommand {
         endpoint: endpoint,
         tcsToken: flag("--tcs-token", in: arguments) ?? env["MESH_TCS_TOKEN"],
         federationSecret: flag("--secret", in: arguments) ?? env["MESH_FED_SECRET"],
-        adminToken: adminToken)
+        token: token)
       print("federated with \(remote.name) (\(remote.id))")
       return 0
     case "list":
-      let links = try await mgmt.federations(adminToken: adminToken)
+      let links = try await mgmt.federations(token: token)
       if links.isEmpty {
         print("no federation links")
         return 0
@@ -184,12 +184,12 @@ public enum MeshScaleCommand {
       peers                         live peer sessions
       enroll [--setup-key K | --tcs-token T] [--name NAME] [--force]
       up | down                     bring the mesh up or down
-      setup-key [--management URL] --admin-token T [LABEL]
+      setup-key [--management URL] --token T [LABEL]
                                     mint an enrollment key on the control plane
-      federation request [--management URL] --admin-token T
+      federation request [--management URL] --token T
           --endpoint URL [--tcs-token T | --secret S]
                                     link this control plane to another mesh
-      federation list [--management URL] --admin-token T
+      federation list [--management URL] --token T
                                     show established federation links
 
     Options:
@@ -198,6 +198,6 @@ public enum MeshScaleCommand {
     Every option and credential also reads an environment variable, so
     agents and services keep secrets out of the process list:
       MESH_SOCKET, MESH_SETUP_KEY, MESH_TCS_TOKEN, MESH_NAME,
-      MESH_ADMIN_TOKEN, MESH_MANAGEMENT, MESH_FED_SECRET
+      MESH_TOKEN, MESH_MANAGEMENT, MESH_FED_SECRET
     """
 }

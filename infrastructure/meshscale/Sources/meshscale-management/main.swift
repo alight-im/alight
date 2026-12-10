@@ -7,7 +7,6 @@ import NIOPosix
 
 /// `meshscale-management` — the MeshScale control plane.
 ///
-///   MESH_ADMIN_TOKEN     admin credential        (required)
 ///   MESH_MGMT_HOST       bind address            (default ::)
 ///   MESH_MGMT_PORT       bind port               (default 8081)
 ///   MESH_TLS_CERT        PEM chain; with MESH_TLS_KEY serves over TLS
@@ -35,11 +34,11 @@ import NIOPosix
 ///                        sessions; published in v1/health so the console
 ///                        signs in with it (needs TCS_ADDRESS and TCS_TOKEN)
 ///   MESH_ACS_AUTHORITY   the ACS key authority URL this control plane
-///                        mints devices through; with MESH_ACS_ADMIN_TOKEN
+///                        mints devices through; with MESH_ACS_TOKEN
 ///                        every enrolling device is minted there and
 ///                        transport keys rotate hourly. Inside a fleet this
 ///                        is the local acsd — devices never see it.
-///   MESH_ACS_ADMIN_TOKEN admin credential for device creation
+///   MESH_ACS_TOKEN       scoped service credential for device creation
 ///   MESH_ACS_PUBLIC_URL  the authority URL enrolling devices are told:
 ///                        they are outside the fleet, so it must be the
 ///                        public name. Defaults to MESH_ACS_AUTHORITY,
@@ -51,10 +50,6 @@ let logShipper = HTTPLogShipper.install(endpoint: env["MESH_LOG_URL"], token: en
 
 guard (env["MESH_TLS_CERT"] == nil) == (env["MESH_TLS_KEY"] == nil) else {
   #log(.error, "TLS needs both MESH_TLS_CERT and MESH_TLS_KEY", in: "meshscale.mgmt")
-  exit(2)
-}
-guard let adminToken = env["MESH_ADMIN_TOKEN"], !adminToken.isEmpty else {
-  #log(.error, "MESH_ADMIN_TOKEN is required", in: "meshscale.mgmt")
   exit(2)
 }
 
@@ -94,14 +89,14 @@ if let endpoint = env["MESH_ENDPOINT"] {
 /// without the other is a misconfiguration worth failing on — a mesh that
 /// silently runs classical when its operator asked for rotation is a lie.
 var acsBridge: ACSHTTPBridge?
-if let authority = env["MESH_ACS_AUTHORITY"], let token = env["MESH_ACS_ADMIN_TOKEN"],
+if let authority = env["MESH_ACS_AUTHORITY"], let token = env["MESH_ACS_TOKEN"],
    let url = URL(string: authority) {
-  acsBridge = ACSHTTPBridge(baseURL: url, adminToken: token)
+  acsBridge = ACSHTTPBridge(baseURL: url, serviceToken: token)
   #log(.info, "key authority enabled; transport keys rotate hourly", in: "meshscale.mgmt") {
     "authority" => authority
   }
-} else if env["MESH_ACS_AUTHORITY"] != nil || env["MESH_ACS_ADMIN_TOKEN"] != nil {
-  #log(.error, "key authority needs both MESH_ACS_AUTHORITY and MESH_ACS_ADMIN_TOKEN", in: "meshscale.mgmt")
+} else if env["MESH_ACS_AUTHORITY"] != nil || env["MESH_ACS_TOKEN"] != nil {
+  #log(.error, "key authority needs both MESH_ACS_AUTHORITY and MESH_ACS_TOKEN", in: "meshscale.mgmt")
   exit(2)
 }
 
@@ -119,7 +114,6 @@ let service = ManagementService(
   configuration: .init(
     host: env["MESH_MGMT_HOST"] ?? "::",
     port: Int(env["MESH_MGMT_PORT"] ?? "8081") ?? 8081,
-    adminToken: adminToken,
     mesh: .init(
       signalURL: env["MESH_SIGNAL_URL"] ?? "[::1]:8082",
       relayURL: env["MESH_RELAY_URL"],

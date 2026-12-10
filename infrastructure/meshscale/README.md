@@ -94,9 +94,9 @@ Then, from either side:
 
 ```sh
 meshscale federation request --management https://mgmt-us:8081 \
-  --admin-token $MESH_ADMIN_TOKEN --endpoint https://mgmt-eu:8081 \
+  --token $MESH_TOKEN --endpoint https://mgmt-eu:8081 \
   --tcs-token $MY_TCS_TOKEN
-meshscale federation list --management https://mgmt-us:8081 --admin-token $MESH_ADMIN_TOKEN
+meshscale federation list --management https://mgmt-us:8081 --token $MESH_TOKEN
 ```
 
 The receiver asks tcsd whether the requester may `meshscale:Federate`
@@ -109,11 +109,11 @@ Pools must not overlap and DNS zones must differ.
 Every `meshscale` option and credential also reads an environment
 variable, so agents and services can keep secrets out of the process
 list: `MESH_SOCKET`, `MESH_SETUP_KEY`, `MESH_TCS_TOKEN`, `MESH_NAME`,
-`MESH_ADMIN_TOKEN`, `MESH_MANAGEMENT`, `MESH_FED_SECRET`. Flags win over
+`MESH_TOKEN`, `MESH_MANAGEMENT`, `MESH_FED_SECRET`. Flags win over
 the environment when both are set.
 
 ```sh
-MESH_ADMIN_TOKEN=… MESH_MANAGEMENT=https://mgmt:8081 meshscale setup-key laptop
+MESH_TOKEN=… MESH_MANAGEMENT=https://mgmt:8081 meshscale setup-key laptop
 MESH_SETUP_KEY=ms_… meshscale enroll
 ```
 
