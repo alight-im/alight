@@ -1,4 +1,5 @@
 import Foundation
+import Klist
 
 /// The application-target projection of an Xcode project KCode can build
 /// through SwiftPM without modifying the project checkout.
@@ -303,8 +304,11 @@ public struct XcodeProject: Sendable {
   /// than declared as SwiftPM target resources: they belong to the final
   /// `.app`'s main bundle, while SwiftPM target resources would become a
   /// `Bundle.module` bundle the unchanged application source never consults.
-  /// The generated manifest is the only synthesized source artifact.
-  public func synthesizePackage(in store: DerivedDataStore, platform requestedPlatform: Platform? = nil) throws -> URL {
+  /// The generated manifest and project configuration are the only synthesized
+  /// source artifacts.
+  public func synthesizePackage(
+    in store: DerivedDataStore, platform requestedPlatform: Platform? = nil, kiosTreePath: String? = nil
+  ) throws -> URL {
     guard !targets.isEmpty else {
       throw KCodeError.unsupportedOption("\(url.lastPathComponent) declares no application targets KCode can build")
     }
@@ -321,6 +325,13 @@ public struct XcodeProject: Sendable {
       try fileManager.removeItem(at: packageRoot)
     }
     try fileManager.createDirectory(at: packageRoot, withIntermediateDirectories: true)
+    if let kiosTreePath {
+      // The synthesized package lives in derived data rather than beside the
+      // project, so ancestor lookup cannot rediscover the workspace's KiOS
+      // tree. Pin the tree chosen at conversion time in the generated
+      // package's ordinary project configuration.
+      try Klist.write(["KiOSTree": kiosTreePath], to: packageRoot.appending(path: ProjectConfig.fileName))
+    }
 
     let projectRoot = url.deletingLastPathComponent()
     var localPackages: Set<String> = []

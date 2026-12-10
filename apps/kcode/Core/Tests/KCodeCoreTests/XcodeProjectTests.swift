@@ -96,9 +96,18 @@ struct XcodeProjectTests {
     #expect(target.version == "2.1")
     #expect(target.buildNumber == "7")
 
+    let treeRoot = root.appending(path: "kios", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(
+      at: treeRoot.appending(path: "KExample", directoryHint: .isDirectory), withIntermediateDirectories: true)
+    try Data("// swift-tools-version: 6.4\nimport PackageDescription\nlet package = Package(name: \"KExample\")\n".utf8)
+      .write(to: treeRoot.appending(path: "KExample/Package.swift"))
+    let tree = try #require(KiosTree(at: treeRoot))
+
     let store = DerivedDataStore(root: root.appending(path: "Derived", directoryHint: .isDirectory))
-    let package = try parsed.synthesizePackage(in: store)
+    let package = try parsed.synthesizePackage(in: store, kiosTreePath: tree.url.path)
     #expect(package.standardizedFileURL.path.hasPrefix(store.root.standardizedFileURL.path))
+    let generatedConfig = try ProjectConfig.load(for: package)
+    #expect(generatedConfig?.kiosTree == treeRoot.path)
     #expect(FileManager.default.fileExists(atPath: package.appending(path: "Sources/MyApp/App/main.swift").path))
     #expect(!FileManager.default.fileExists(atPath: package.appending(path: "Sources/MyApp/App/IOSOnlyFeature.swift").path))
     let iosPackage = try parsed.synthesizePackage(in: store, platform: .iOS)

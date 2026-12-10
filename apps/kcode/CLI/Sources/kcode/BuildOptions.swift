@@ -95,8 +95,15 @@ struct BuildOptions: ParsableArguments {
       }
       let applicationProject = try XcodeProject(url: URL(fileURLWithPath: project))
       xcodeProject = applicationProject
+      var kiosTree = KiosTree.locate(from: applicationProject.url.deletingLastPathComponent())
+      if kiosTree == nil {
+        kiosTree = KiosTree.locate(from: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, directoryHint: .isDirectory))
+      }
+      if kiosTree == nil, let executable = Bundle.main.executableURL {
+        kiosTree = KiosTree.locate(from: executable.deletingLastPathComponent())
+      }
       request.package = try applicationProject.synthesizePackage(
-        in: driver.derivedDataStore, platform: request.destination?.platform)
+        in: driver.derivedDataStore, platform: request.destination?.platform, kiosTreePath: kiosTree?.url.path)
       request.runAsApplication = true
       if let target = request.target, let application = applicationProject.target(named: target) {
         request.target = application.moduleName
