@@ -154,6 +154,76 @@ struct XcodeProjectTests {
     #expect(target.compilationConditions == ["BASE_FEATURE", "EXTRA_FEATURE"])
   }
 
+  @Test func projectSettingsAndXCConfigIncludesFlowIntoTargetBuildSettings() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-xcodeproj-project-settings-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let checkout = root.appending(path: "Checkout", directoryHint: .isDirectory)
+    let project = checkout.appending(path: "Sample.xcodeproj", directoryHint: .isDirectory)
+    let configuration = checkout.appending(path: "Configuration", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: configuration, withIntermediateDirectories: true)
+    try Data("ORDER_CONDITION = included\n".utf8)
+      .write(to: configuration.appending(path: "Ordering.xcconfig"))
+    try Data(
+      """
+      #include "Ordering.xcconfig"
+      #include? "Missing.xcconfig"
+      ORDER_CONDITION = shared
+      SHARED_CONDITION = $(ORDER_CONDITION)_PROJECT_FEATURE
+      INCLUDED_TEAM = included-
+      """.utf8
+    ).write(to: configuration.appending(path: "Shared.xcconfig"))
+
+    let objects: [String: Any] = [
+      "rootGroup": ["isa": "PBXGroup", "children": ["configurationGroup"], "sourceTree": "<group>"],
+      "configurationGroup": ["isa": "PBXGroup", "children": ["configFile"], "path": "Configuration", "sourceTree": "<group>"],
+      "configFile": ["isa": "PBXFileReference", "path": "Shared.xcconfig", "sourceTree": "<group>"],
+      "projectDebug": [
+        "isa": "XCBuildConfiguration",
+        "name": "Debug",
+        "baseConfigurationReference": "configFile",
+        "buildSettings": [
+          "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "$(SHARED_CONDITION)",
+          "PRODUCT_BUNDLE_IDENTIFIER": "com.example.${INCLUDED_TEAM}app",
+          "CURRENT_PROJECT_VERSION": "9",
+        ],
+      ],
+      "projectConfigurations": ["isa": "XCConfigurationList", "buildConfigurations": ["projectDebug"]],
+      "project": [
+        "isa": "PBXProject",
+        "targets": ["target"],
+        "buildConfigurationList": "projectConfigurations",
+      ],
+      "targetDebug": [
+        "isa": "XCBuildConfiguration",
+        "name": "Debug",
+        "buildSettings": [
+          "PRODUCT_NAME": "$(TARGET_NAME)",
+          "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG $(inherited) TARGET_FEATURE",
+        ],
+      ],
+      "targetConfigurations": ["isa": "XCConfigurationList", "buildConfigurations": ["targetDebug"]],
+      "target": [
+        "isa": "PBXNativeTarget",
+        "name": "My App",
+        "productName": "My App",
+        "productType": "com.apple.product-type.application",
+        "buildPhases": [],
+        "buildConfigurationList": "targetConfigurations",
+        "packageProductDependencies": [],
+      ],
+    ]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: ["objects": objects], format: .xml, options: 0)
+    try data.write(to: project.appending(path: "project.pbxproj"))
+
+    let parsed = try XcodeProject(url: project)
+    let target = try #require(parsed.target(named: "My App"))
+    #expect(target.compilationConditions == ["shared_PROJECT_FEATURE", "TARGET_FEATURE"])
+    #expect(target.bundleIdentifier == "com.example.included-app")
+    #expect(target.buildNumber == "9")
+  }
+
   @Test func applicationTargetsKeepProjectOrderRatherThanObjectIdentifierOrder() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-xcodeproj-order-\(UUID().uuidString)", directoryHint: .isDirectory)

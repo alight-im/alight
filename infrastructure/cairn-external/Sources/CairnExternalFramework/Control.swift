@@ -1133,6 +1133,7 @@ public actor Daemon {
   private func reconnectAll() async {
     // A pruned workspace has no folder until it is mounted again.
     for state in store.loadWorkspaces() where state.pruned == nil {
+      defer { pendingRoots.remove(Control.norm(state.root)) }
       // A mount left by a daemon that stopped answers nothing, so the
       // folder looks gone; its files are what count.
       if !FileManager.default.fileExists(atPath: state.root)
@@ -1146,7 +1147,6 @@ public actor Daemon {
         continue
       }
       let started = ContinuousClock.now
-      defer { pendingRoots.remove(Control.norm(state.root)) }
       do {
         let mount = try await connect(state)
         // macOS may hold item metadata from an older provider build.
@@ -1378,11 +1378,57 @@ public actor Daemon {
     ])
   }
 
+  private func missingStoredWorkspace(containing cwd: String) -> WorkspaceState? {
+    let wanted = Control.norm(cwd)
+    return store.loadWorkspaces().first { state in
+      let roots = [state.requestedRoot, state.root].compactMap { $0 }
+      guard roots.contains(where: { root in
+        let norm = Control.norm(root)
+        return wanted == norm || wanted.hasPrefix(norm + "\\")
+      }) else { return false }
+      if state.pruned != nil { return true }
+      return !FileManager.default.fileExists(atPath: state.root)
+        && !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
+    }
+  }
+
+  private func forgetMissingWorkspace(_ state: WorkspaceState) {
+    do {
+      try FileManager.default.removeItem(at: store.workspaceFile(id: state.id))
+    } catch {
+      // The record may still be a legacy `.json`, removed just below.
+    }
+    let legacy = store.workspacesDirectory.appendingPathComponent("\(state.id).json")
+    do {
+      try FileManager.default.removeItem(at: legacy)
+    } catch {
+      // Already gone, or never there.
+    }
+    store.removeDerivedState(id: state.id, includingLock: true)
+    WorkspaceActivity(store: store).forget(id: state.id)
+  }
+
   private func unmount(_ body: JSONValue) async throws -> JSONValue {
     guard let cwd = body["root"]?.string else {
       throw ClientError("root is required")
     }
-    let mount = try await find(cwd)
+    let mount: Workspace
+    do {
+      mount = try await find(cwd)
+    } catch {
+      guard let state = missingStoredWorkspace(containing: cwd) else { throw error }
+      if !state.full {
+        try await platform(for: state.projection).unregister(
+          root: state.requestedRootURL ?? state.rootURL, id: state.id,
+          files: state.filesURL)
+      }
+      forgetMissingWorkspace(state)
+      pendingRoots.remove(Control.norm(state.root))
+      if let requestedRoot = state.requestedRoot {
+        pendingRoots.remove(Control.norm(requestedRoot))
+      }
+      return .object(["root": .string(state.root), "repo": .string(state.repo)])
+    }
     // Stop it before its record goes: a download still running would write
     // the state back and resurrect the workspace.
     await mount.retire()
@@ -2018,7 +2064,7 @@ public actor Daemon {
           return
         }
         let idle = await self.idleTime()
-        let empty = await self.liveIsEmpty()
+        let empty = await self.liveIsEmptyForIdleExit()
         if idle >= idleSeconds && empty {
           if DaemonInfo.load()?.pid == UInt32(ProcessInfo.processInfo.processIdentifier) {
             do {
@@ -2338,8 +2384,8 @@ public actor Daemon {
     Control.nowSecs() > lastRequestAt ? Control.nowSecs() - lastRequestAt : 0
   }
 
-  private func liveIsEmpty() -> Bool {
-    live.isEmpty
+  func liveIsEmptyForIdleExit() -> Bool {
+    live.isEmpty && !restoring
   }
 }
 

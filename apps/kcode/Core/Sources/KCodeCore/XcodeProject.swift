@@ -161,11 +161,11 @@ public struct XcodeProject: Sendable {
       let file = relativePath.hasPrefix("/")
         ? URL(fileURLWithPath: relativePath)
         : projectRoot.appending(path: relativePath)
-      return try Self.xcconfigSettings(at: file)
+      return try Self.xcconfigSettings(at: file, projectRoot: projectRoot)
     }
 
-    func settings(for targetObject: Object) throws -> [String: String] {
-      guard let listIdentifier = targetObject["buildConfigurationList"] as? String,
+    func configurationSettings(inList listIdentifier: String?) throws -> [String: String] {
+      guard let listIdentifier,
             let list = objects[listIdentifier]
       else { return [:] }
       var merged: [String: String] = [:]
@@ -192,13 +192,27 @@ public struct XcodeProject: Sendable {
       return merged
     }
 
+    func settings(for targetObject: Object, inheriting projectSettings: [String: String]) throws -> [String: String] {
+      let targetSettings = try configurationSettings(inList: targetObject["buildConfigurationList"] as? String)
+      var merged = projectSettings
+      for (key, string) in targetSettings {
+        var targetValue = string
+        if let inherited = projectSettings[key] {
+          targetValue = targetValue.replacingOccurrences(of: "$(inherited)", with: inherited)
+          targetValue = targetValue.replacingOccurrences(of: "${inherited}", with: inherited)
+        }
+        merged[key] = targetValue
+      }
+      return merged
+    }
+
     // PBXProject's target list is the order Xcode presents and schemes use as
     // their project context. Object identifiers are opaque hashes, so sorting
     // them can invert sibling applications (Food Truck orders its simple target
     // ahead of Food Truck All while the identifiers sort in the opposite order).
-    let projectTargetOrder = objects.values
-      .first { $0["isa"] as? String == "PBXProject" }
-      .flatMap { Self.strings($0["targets"]) } ?? []
+    let projectObject = objects.values.first { $0["isa"] as? String == "PBXProject" }
+    let projectTargetOrder = projectObject.flatMap { Self.strings($0["targets"]) } ?? []
+    let projectSettings = try configurationSettings(inList: projectObject?["buildConfigurationList"] as? String)
     let targetIdentifiers = Self.uniqued(projectTargetOrder + objects.keys.sorted())
 
     var targets: [Target] = []
@@ -208,7 +222,7 @@ public struct XcodeProject: Sendable {
             object["productType"] as? String == "com.apple.product-type.application",
             let name = object["name"] as? String
       else { continue }
-      let settings = try settings(for: object)
+      let settings = try settings(for: object, inheriting: projectSettings)
       let phases = Self.strings(object["buildPhases"])
       let sources = phases.flatMap { phase -> [File] in
         guard objects[phase]?["isa"] as? String == "PBXSourcesBuildPhase" else { return [] }
@@ -487,10 +501,22 @@ public struct XcodeProject: Sendable {
     return filtered
   }
 
-  /// Reads one xcconfig file's unconditional variable assignments. Conditional
-  /// assignments are skipped rather than guessed: KCode's project reader merges
-  /// configurations before it knows every Xcode conditioning dimension.
-  private static func xcconfigSettings(at file: URL) throws -> [String: String] {
+  /// Reads one xcconfig file's unconditional variable assignments, following
+  /// `#include` in file order. Conditional assignments are skipped rather than
+  /// guessed: KCode's project reader merges configurations before it knows
+  /// every Xcode conditioning dimension.
+  private static func xcconfigSettings(
+    at file: URL,
+    projectRoot: URL? = nil,
+    resolving: Set<URL> = []
+  ) throws -> [String: String] {
+    let canonicalFile = file.standardizedFileURL
+    guard !resolving.contains(canonicalFile) else {
+      throw KCodeError.invalidArgument("Xcode base configuration \(file.path) includes itself recursively")
+    }
+    var resolving = resolving
+    resolving.insert(canonicalFile)
+
     let text: String
     do {
       text = try String(contentsOf: file, encoding: .utf8)
@@ -515,7 +541,46 @@ public struct XcodeProject: Sendable {
     var settings: [String: String] = [:]
     for logicalLine in logicalLines {
       let line = strippingXCconfigComment(from: logicalLine).trimmingCharacters(in: .whitespaces)
-      guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+      guard !line.isEmpty else { continue }
+      if line.hasPrefix("#include") {
+        var includeText = line.dropFirst("#include".count).trimmingCharacters(in: .whitespaces)
+        var includeIsOptional = false
+        if includeText.first == "?" {
+          includeIsOptional = true
+          includeText = includeText.dropFirst().trimmingCharacters(in: .whitespaces)
+        }
+        let includePath: String?
+        if includeText.count >= 2, includeText.first == "\"", includeText.last == "\"" {
+          includePath = String(includeText.dropFirst().dropLast())
+        } else if includeText.count >= 2, includeText.first == "<", includeText.last == ">" {
+          includePath = String(includeText.dropFirst().dropLast())
+        } else {
+          includePath = nil
+        }
+        guard let includePath else {
+          throw KCodeError.invalidArgument("Xcode base configuration \(file.path) has a malformed include: \(line)")
+        }
+        var variables: [String: String] = [:]
+        if let projectRoot {
+          variables["SRCROOT"] = projectRoot.path
+          variables["PROJECT_DIR"] = projectRoot.path
+        }
+        let expandedPath = expandingBuildVariables(includePath, variables: variables)
+        let includedFile = expandedPath.hasPrefix("/")
+          ? URL(fileURLWithPath: expandedPath)
+          : file.deletingLastPathComponent().appending(path: expandedPath)
+        guard FileManager.default.fileExists(atPath: includedFile.path) else {
+          if includeIsOptional { continue }
+          throw KCodeError.invalidArgument(
+            "Xcode base configuration \(file.path) includes missing file \(includedFile.path)")
+        }
+        for (key, value) in try xcconfigSettings(
+          at: includedFile, projectRoot: projectRoot, resolving: resolving) {
+          settings[key] = value
+        }
+        continue
+      }
+      guard !line.hasPrefix("#") else { continue }
       guard let equals = line.firstIndex(of: "=") else { continue }
       let key = line[..<equals].trimmingCharacters(in: .whitespaces)
       guard !key.isEmpty, !key.contains("[") else { continue }

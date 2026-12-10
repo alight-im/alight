@@ -77,4 +77,57 @@ struct DaemonStartTests {
     }
     #expect(ContinuousClock.now - started < .seconds(5))
   }
+
+  @Test func idleExitWaitsForRestoreBeforeTreatingLiveWorkspacesAsEmpty() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-start-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let daemon = Daemon(
+      store: LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true)),
+      api: HistoryApi([:]))
+
+    #expect(await daemon.liveIsEmptyForIdleExit() == false)
+    await daemon.restore()
+    #expect(await daemon.liveIsEmptyForIdleExit())
+  }
+
+  @Test func unmountingAGoneWorkspaceForgetsItsRecord() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-unmount-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let store = LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true))
+    let missing = scratch.appendingPathComponent("missing", isDirectory: true)
+    try store.saveWorkspace(WorkspaceState(
+      id: "w-gone", repo: "repo", root: missing.path(percentEncoded: false), base: 1,
+      populated: [""]))
+    let daemon = Daemon(store: store, api: HistoryApi([:]))
+
+    let result = try await daemon.handle(
+      "unmount", .object(["root": .string(missing.path(percentEncoded: false))]))
+
+    #expect(result["repo"]?.string == "repo")
+    #expect(store.loadWorkspaces().isEmpty)
+  }
+
+  @Test func unmountingAnExistingButDisconnectedFolderKeepsItsRecord() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cairn-unmount-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let store = LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true))
+    let root = scratch.appendingPathComponent("present", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try store.saveWorkspace(WorkspaceState(
+      id: "w-present", repo: "repo", root: root.path(percentEncoded: false), base: 1,
+      populated: [""]))
+    let daemon = Daemon(store: store, api: HistoryApi([:]))
+
+    await #expect(throws: (any Error).self) {
+      _ = try await daemon.handle(
+        "unmount", .object(["root": .string(root.path(percentEncoded: false))]))
+    }
+    #expect(store.loadWorkspaces().count == 1)
+  }
 }
