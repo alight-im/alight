@@ -2072,7 +2072,9 @@ public actor Workspace {
       let computed = try await hashFiles(chunk)
       for request in chunk {
         guard let blob = computed[request.key] else { continue }
-        fileHashes[request.key] = CachedFileHash(
+        // Keys repeat across every scan and every fleet workspace onto one
+        // repository layout; interning keeps the path bytes once per daemon.
+        fileHashes[StringInterner.intern(request.key)] = CachedFileHash(
           path: "", length: request.meta.size,
           seconds: request.meta.modifiedSeconds,
           nanoseconds: UInt32(request.meta.modifiedNanoseconds),
@@ -2208,7 +2210,7 @@ public actor Workspace {
       var row = row
       let key = row.path
       row.path = ""
-      fileHashes[key] = row
+      fileHashes[StringInterner.intern(key)] = row
       fileHashesChanged = true
     }
     return (out, scan.ignored, pending, scan.found, scan.phantoms)

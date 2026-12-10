@@ -592,7 +592,9 @@ public struct CachedFileHash: Codable, Sendable, Equatable {
     inode: UInt64 = 0, changedSeconds: Int64 = 0, changedNanoseconds: UInt32 = 0,
     mode: UInt32 = 0, blobId: String
   ) {
-    self.path = path
+    // One repository layout means every workspace scans the same relative
+    // paths; interning keeps the path and blob bytes once per daemon.
+    self.path = StringInterner.intern(path)
     self.length = length
     self.seconds = seconds
     self.nanoseconds = nanoseconds
@@ -600,7 +602,7 @@ public struct CachedFileHash: Codable, Sendable, Equatable {
     self.changedSeconds = changedSeconds
     self.changedNanoseconds = changedNanoseconds
     self.mode = mode
-    self.blobId = blobId
+    self.blobId = StringInterner.intern(blobId)
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -609,7 +611,7 @@ public struct CachedFileHash: Codable, Sendable, Equatable {
 
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    path = try container.decode(String.self, forKey: .path)
+    path = StringInterner.intern(try container.decode(String.self, forKey: .path))
     length = try container.decode(UInt64.self, forKey: .length)
     seconds = try container.decode(Int64.self, forKey: .seconds)
     nanoseconds = try container.decode(UInt32.self, forKey: .nanoseconds)
@@ -620,7 +622,7 @@ public struct CachedFileHash: Codable, Sendable, Equatable {
     changedSeconds = try container.decodeIfPresent(Int64.self, forKey: .changedSeconds) ?? 0
     changedNanoseconds = try container.decodeIfPresent(UInt32.self, forKey: .changedNanoseconds) ?? 0
     mode = try container.decodeIfPresent(UInt32.self, forKey: .mode) ?? 0
-    blobId = try container.decode(String.self, forKey: .blobId)
+    blobId = StringInterner.intern(try container.decode(String.self, forKey: .blobId))
   }
 }
 
@@ -761,7 +763,7 @@ private func decodeRootedFileHashCache(_ bytes: Data) -> (String, [String: Cache
       let changedNanoseconds = reader.read(UInt32.self),
       let mode = reader.read(UInt32.self)
     else { return nil }
-    rows[path] = CachedFileHash(
+    rows[StringInterner.intern(path)] = CachedFileHash(
       path: "", length: length, seconds: seconds, nanoseconds: nanoseconds,
       inode: inode, changedSeconds: changedSeconds,
       changedNanoseconds: changedNanoseconds, mode: mode,
@@ -828,7 +830,7 @@ private func decodeFileHashCache(_ bytes: Data) -> [String: CachedFileHash] {
       let mode = reader.read(UInt32.self)
     else { return [:] }
     guard !path.isEmpty, isBlobId(blobId) else { return [:] }
-    rows[path] = CachedFileHash(
+    rows[StringInterner.intern(path)] = CachedFileHash(
       path: path, length: length, seconds: seconds, nanoseconds: nanoseconds,
       inode: inode, changedSeconds: changedSeconds,
       changedNanoseconds: changedNanoseconds, mode: mode, blobId: blobId)
@@ -850,8 +852,8 @@ public struct SnapshotFile: Codable, Sendable, Equatable {
   public init(
     path: String, blob: String, executable: Bool, size: UInt64? = nil, link: Bool = false
   ) {
-    self.path = path
-    self.blob = blob
+    self.path = StringInterner.intern(path)
+    self.blob = StringInterner.intern(blob)
     self.executable = executable
     self.size = size
     self.link = link
@@ -861,8 +863,8 @@ public struct SnapshotFile: Codable, Sendable, Equatable {
 
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    path = try container.decode(String.self, forKey: .path)
-    blob = try container.decode(String.self, forKey: .blob)
+    path = StringInterner.intern(try container.decode(String.self, forKey: .path))
+    blob = StringInterner.intern(try container.decode(String.self, forKey: .blob))
     executable = try container.decode(Bool.self, forKey: .executable)
     size = try container.decodeIfPresent(UInt64.self, forKey: .size)
     // Snapshots kept before links existed have none.

@@ -23,9 +23,12 @@ public struct ViewEntry: Sendable, Equatable {
     name: String, kind: String, id: String,
     executable: Bool = false, size: UInt64? = nil
   ) {
-    self.name = name
+    // Names and blob ids repeat across every workspace viewing one
+    // repository; interning keeps the bytes once per daemon instead of
+    // once per workspace per decode.
+    self.name = StringInterner.intern(name)
     self.kind = kind
-    self.id = id
+    self.id = StringInterner.intern(id)
     self.executable = executable
     self.size = size
   }
@@ -48,9 +51,9 @@ extension ViewEntry: Codable {
 
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    name = try container.decode(String.self, forKey: .name)
+    name = StringInterner.intern(try container.decode(String.self, forKey: .name))
     kind = try container.decode(String.self, forKey: .kind)
-    id = try container.decode(String.self, forKey: .id)
+    id = StringInterner.intern(try container.decode(String.self, forKey: .id))
     // serde `#[serde(default)]`: absent means false.
     executable = try container.decodeIfPresent(Bool.self, forKey: .executable) ?? false
     size = try container.decodeIfPresent(UInt64.self, forKey: .size)
@@ -200,8 +203,44 @@ public actor View {
   public let prefix: String
   /// Where the per-sequence file lists are kept on disk.
   public let store: LocalStore
-  /// Listings are immutable per sequence, so they are cached for good.
+  /// The namespace the daemon-wide memory caches mirror: one daemon's
+  /// store home is one coherent cache universe, while separate scratch
+  /// stores (tests) must never share fake immutable answers.
+  private var cacheScope: String { store.home.path(percentEncoded: false) }
+  /// Listings are immutable per sequence. They are cached while the
+  /// workspace stays near that sequence and dropped once it has moved on:
+  /// "cached for good" multiplied by a monorepo scan per sync round is what
+  /// bloated fleet daemons to gigabytes before eviction existed.
   private var listings: [ListingKey: Listing] = [:]
+  /// Highest sequence any cached answer belongs to, the trigger for
+  /// dropping answers from sequences the workspace has moved past.
+  private var highestSequence: UInt64 = 0
+
+  /// Notes activity at `sequence` and, when it is a new high, drops cached
+  /// per-sequence answers outside the newest few distinct sequences. The
+  /// window counts distinct sequences rather than sequence distance: a
+  /// fleet lane's base advances by a few landings per sync while main may
+  /// race hundreds ahead, and a sync in progress still reads the sequence
+  /// it started at.
+  private func noteSequence(_ sequence: UInt64) {
+    guard sequence > highestSequence else { return }
+    highestSequence = sequence
+    var sequences = Set<UInt64>()
+    for key in listings.keys { sequences.insert(key.sequence) }
+    for key in snapshots.keys { sequences.insert(key) }
+    for key in partialSnapshots.keys { sequences.insert(key.sequence) }
+    guard sequences.count > 3 else { return }
+    let floor = sequences.sorted().suffix(3).first ?? 0
+    for key in Array(listings.keys) where key.sequence < floor {
+      listings.removeValue(forKey: key)
+    }
+    for key in Array(snapshots.keys) where key < floor {
+      snapshots.removeValue(forKey: key)
+    }
+    for key in Array(partialSnapshots.keys) where key.sequence < floor {
+      partialSnapshots.removeValue(forKey: key)
+    }
+  }
   /// Every folder at a sequence from one request (see `snapshot`).
   private var snapshots: [UInt64: Snapshot] = [:]
   /// Partial snapshots by the normalized repository roots they fetched.
@@ -295,6 +334,7 @@ public actor View {
     {
       if let entries = try await listing(api: api, treeId: treeId) {
         listings[key] = entries
+        noteSequence(sequence)
         return entries
       }
     }
@@ -313,14 +353,12 @@ public actor View {
       entries = []
     }
     listings[key] = entries
+    noteSequence(sequence)
     return entries
   }
 
   // -- folders by tree id --------------------------------------------------------
 
-  /// Folder listings by tree id. A tree id names content, so a listing is
-  /// good for every sequence that has that folder.
-  private var listingsById: [String: Listing] = [:]
   /// Off once the server refuses folders by id (an older server, or an
   /// account that may not read the whole repository): listings go by path.
   private var treesById = true
@@ -343,11 +381,14 @@ public actor View {
   /// The listing of tree `treeId` from memory, disk or the server; nil when
   /// the server will not answer by id, so the caller lists by path.
   private func listing(api: any WorkspaceApi, treeId: String) async throws -> Listing? {
-    if let known = listingsById[treeId] {
+    // Tree ids name immutable content, so one daemon-wide memory copy is
+    // correct for every workspace at every sequence; the disk copy already
+    // deduplicated the fetch, this deduplicates the decode.
+    if let known = SharedTreeListings.shared.listing(scope: cacheScope, treeId: treeId) {
       return known
     }
     if let stored = storedListing(treeId) {
-      listingsById[treeId] = stored
+      SharedTreeListings.shared.remember(stored, scope: cacheScope, treeId: treeId)
       return stored
     }
     do {
@@ -369,7 +410,7 @@ public actor View {
 
   /// Keeps `entries` as tree `treeId`'s listing, in memory and on disk.
   private func remember(_ entries: Listing, treeId: String) {
-    listingsById[treeId] = entries
+    SharedTreeListings.shared.remember(entries, scope: cacheScope, treeId: treeId)
     let file = treeFile(treeId)
     do {
       try FileManager.default.createDirectory(
@@ -429,6 +470,7 @@ public actor View {
     let items = try await snapshotItems(api: api, at: sequence, path: prefix)
     let folders = Self.makeSnapshot(items)
     snapshots[sequence] = folders
+    noteSequence(sequence)
     return folders
   }
 
@@ -494,6 +536,7 @@ public actor View {
     }
     let folders = Self.makeSnapshot(items)
     partialSnapshots[key] = folders
+    noteSequence(sequence)
     return folders
   }
 
@@ -535,9 +578,18 @@ public actor View {
   private func snapshotItems(
     api: any WorkspaceApi, at sequence: UInt64, path: String
   ) async throws -> [SnapshotFile] {
+    // Immutable rows are shared daemon-wide: the disk copy deduplicates
+    // the fetch, this deduplicates the decode across workspaces.
+    if let shared = SharedSnapshotItems.shared.items(
+      scope: cacheScope, repo: repo, sequence: sequence, path: path)
+    {
+      return shared
+    }
     if let cached = store.loadSnapshot(
       repo: repo, sequence: sequence, prefix: path)
     {
+      SharedSnapshotItems.shared.store(
+        cached.items, scope: cacheScope, repo: repo, sequence: sequence, path: path)
       return cached.items
     }
     let fetched: [SnapshotFile]
@@ -557,6 +609,8 @@ public actor View {
       // next daemon asks the server again — Rust ignores the same
       // write errors.
     }
+    SharedSnapshotItems.shared.store(
+      fetched, scope: cacheScope, repo: repo, sequence: sequence, path: path)
     return fetched
   }
 
