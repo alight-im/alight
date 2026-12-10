@@ -69,17 +69,22 @@ struct PortableImageBootstrapTests {
     guard let declarationFirst = source.range(of: "extern void \(first)(void);"),
           let entries = source.range(of: "static void (*volatile kiosPortableImageEntry0)(void) = \(first);"),
           let constructor = source.range(of: "kiosPortableImageBootstrap(void)"),
+          let beginCall = source.range(of: "  if (kiosPortableImageRegistrationBeginEntry != 0) { kiosPortableImageRegistrationBeginEntry(); }"),
           let callFirst = source.range(of: "  if (kiosPortableImageEntry0 != 0) { kiosPortableImageEntry0(); }"),
-          let callSecond = source.range(of: "  if (kiosPortableImageEntry1 != 0) { kiosPortableImageEntry1(); }") else {
-      Issue.record("generated constructor does not declare and dispatch both registrations")
+          let callSecond = source.range(of: "  if (kiosPortableImageEntry1 != 0) { kiosPortableImageEntry1(); }"),
+          let commitCall = source.range(of: "  if (kiosPortableImageRegistrationCommitEntry != 0) { kiosPortableImageRegistrationCommitEntry(); }") else {
+      Issue.record("generated constructor does not bracket and dispatch both registrations")
       return
     }
     #expect(declarationFirst.lowerBound < entries.lowerBound)
     #expect(entries.lowerBound < constructor.lowerBound)
-    #expect(constructor.lowerBound < callFirst.lowerBound)
+    #expect(constructor.lowerBound < beginCall.lowerBound)
+    #expect(beginCall.lowerBound < callFirst.lowerBound)
     #expect(callFirst.lowerBound < callSecond.lowerBound)
+    #expect(callSecond.lowerBound < commitCall.lowerBound)
     #expect(source.contains("static void (*volatile kiosPortableImageEntry1)(void) = \(second);"))
     #expect(source.contains("/alternatename:\(first)=kiosPortableImageFallback\(first)"))
+    #expect(source.contains("/alternatename:\(KiosPortableImageBootstrap.registrationBeginSymbol)=kiosPortableImageFallback\(KiosPortableImageBootstrap.registrationBeginSymbol)"))
     #expect(source.contains("__attribute__((constructor))"))
     #expect(source.contains(".CRT$XCU"))
     #expect(source.contains("__attribute__((section(\".CRT$XCU\"), used))"))
@@ -98,6 +103,8 @@ struct PortableImageBootstrapTests {
     #expect(firstDefinition.lowerBound < secondDefinition.lowerBound)
     #expect(source.contains("__attribute__((weak))"))
     #expect(source.contains("void kiosPortableImageFallback\(first)(void) {}"))
+    #expect(source.contains("void \(KiosPortableImageBootstrap.registrationBeginSymbol)(void) {}"))
+    #expect(source.contains("void \(KiosPortableImageBootstrap.registrationCommitSymbol)(void) {}"))
   }
 
   @Test func bootstrapReuseStampChangesWithDestinationRegistrationsAndGeneratedSource() {

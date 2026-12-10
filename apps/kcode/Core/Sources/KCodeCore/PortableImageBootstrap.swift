@@ -64,6 +64,10 @@ enum KiosPortableImageBootstrap {
   static let stampName = "KiosPortableImageBootstrap.stamp"
   /// The prefix of the framework entry-point contract.
   static let registrationPrefix = "_kiosPortableImageLoad"
+  /// The runtime entry point that begins the registration phase shared by all linked images.
+  static let registrationBeginSymbol = "_kiosPortableImageRegistrationBegin"
+  /// The runtime entry point that ends registration and invokes the batch's load callbacks.
+  static let registrationCommitSymbol = "_kiosPortableImageRegistrationCommit"
 
   /// Parses one symbol-table line into a registration entry-point symbol. Apple object symbols
   /// carry one additional leading underscore at the machine-symbol layer; the source-level entry
@@ -156,11 +160,25 @@ enum KiosPortableImageBootstrap {
 
   /// The constructor source for `symbols`. Calls preserve the input order after duplicate removal. KCode supplies
   /// dependency order when the package graph is known, so dependent framework images register after the images
-  /// they reference even though a static link has no dynamic-image load order of its own.
+  /// they reference even though a static link has no dynamic-image load order of its own. The runtime's begin and
+  /// commit entry points bracket the whole sequence: registration in every linked image finishes before any class
+  /// or category load callback in that batch executes.
   static func constructorCSource(registrationSymbols symbols: [String]) -> String {
     let orderedSymbols = uniqueRegistrationSymbolsPreservingOrder(symbols)
+    let boundarySymbols = [registrationBeginSymbol, registrationCommitSymbol]
     var declarations: [String] = []
     var entries: [String] = []
+    for symbol in boundarySymbols {
+      declarations.append("extern void \(symbol)(void);")
+      declarations.append("#if defined(_WIN32) && defined(_MSC_VER)")
+      declarations.append(
+        "#pragma comment(linker, \"/alternatename:\(symbol)=kiosPortableImageFallback\(symbol)\")")
+      declarations.append("#endif")
+    }
+    entries.append(
+      "static void (*volatile kiosPortableImageRegistrationBeginEntry)(void) = \(registrationBeginSymbol);")
+    entries.append(
+      "static void (*volatile kiosPortableImageRegistrationCommitEntry)(void) = \(registrationCommitSymbol);")
     for (index, symbol) in orderedSymbols.enumerated() {
       declarations.append("extern void \(symbol)(void);")
       declarations.append("#if defined(_WIN32) && defined(_MSC_VER)")
@@ -170,15 +188,15 @@ enum KiosPortableImageBootstrap {
       entries.append("static void (*volatile kiosPortableImageEntry\(index))(void) = \(symbol);")
     }
 
-    var calls: [String] = []
-    if orderedSymbols.isEmpty {
-      calls.append("  (void)0;")
-    } else {
-      for index in orderedSymbols.indices {
-        calls.append(
-          "  if (kiosPortableImageEntry\(index) != 0) { kiosPortableImageEntry\(index)(); }")
-      }
+    var calls: [String] = [
+      "  if (kiosPortableImageRegistrationBeginEntry != 0) { kiosPortableImageRegistrationBeginEntry(); }",
+    ]
+    for index in orderedSymbols.indices {
+      calls.append(
+        "  if (kiosPortableImageEntry\(index) != 0) { kiosPortableImageEntry\(index)(); }")
     }
+    calls.append(
+      "  if (kiosPortableImageRegistrationCommitEntry != 0) { kiosPortableImageRegistrationCommitEntry(); }")
     let body = calls.joined(separator: "\n")
 
     return """
@@ -208,7 +226,8 @@ enum KiosPortableImageBootstrap {
   /// object replaces them. Windows object files instead use a distinct fallback definition named by
   /// the constructor object's alternate-name linker directive.
   static func fallbackCSource(registrationSymbols symbols: [String]) -> String {
-    let orderedSymbols = uniqueRegistrationSymbolsPreservingOrder(symbols)
+    let orderedSymbols = uniqueRegistrationSymbolsPreservingOrder(
+      [registrationBeginSymbol, registrationCommitSymbol] + symbols)
     var definitions: [String] = []
     for symbol in orderedSymbols {
       definitions.append("#if defined(_WIN32) && defined(_MSC_VER)")
