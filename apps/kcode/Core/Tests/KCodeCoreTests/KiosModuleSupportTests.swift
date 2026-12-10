@@ -97,7 +97,7 @@ struct KiosModuleSupportTests {
     let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
 
-    func seedPackage(_ name: String, products: [String], dependencies: [String]? = nil) throws {
+    func seedPackage(_ name: String, products: [String], dependencies: [String] = []) throws {
       let package = root.appending(path: name, directoryHint: .isDirectory)
       try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
       let manifest = package.appending(path: "Package.swift")
@@ -107,10 +107,8 @@ struct KiosModuleSupportTests {
       let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
       try Data(([stamp] + products).joined(separator: "\n").utf8)
         .write(to: cache.appending(path: "\(name).products"))
-      if let dependencies {
-        try Data(([stamp] + dependencies).joined(separator: "\n").utf8)
-          .write(to: cache.appending(path: "\(name).local-dependencies"))
-      }
+      try Data(([stamp] + dependencies).joined(separator: "\n").utf8)
+        .write(to: cache.appending(path: "\(name).local-dependencies"))
     }
     try seedPackage("KAuthenticationServices", products: [
       "KAuthenticationServices", "_AuthenticationServices_SwiftUI",
@@ -220,6 +218,9 @@ struct KiosModuleSupportTests {
     let umbrella = try await tree.umbrellaPackage(
       using: SwiftPMDriver(console: .quiet), including: ["KApp"])
     #expect(Set(umbrella.packages) == ["KApp", "KMiddle", "KLeaf"])
+    #expect(umbrella.packageDependencies["KApp"] == ["KMiddle"])
+    #expect(umbrella.packageDependencies["KMiddle"] == ["KLeaf"])
+    #expect(umbrella.packageDependencies["KLeaf"] == [])
     #expect(umbrella.directory.lastPathComponent.hasPrefix("sdk-umbrella-"))
     let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
     #expect(manifest.contains(".package(path: \"../../KApp\"),"))

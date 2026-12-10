@@ -45,6 +45,32 @@ struct PortableImageBootstrapBenchmarks {
     }
   }
 
+  @Test func dependencyOrderingScalesWithRegistrationsAndEdges() {
+    let clock = ContinuousClock()
+    for registrationCount in [64, 512, 4_096] {
+      let symbols = (0..<registrationCount).map { "_kiosPortableImageLoadKBenchmark\($0)" }
+      var packageDependencies: [String: [String]] = [:]
+      for index in 1..<registrationCount {
+        var dependencies = ["KBenchmark\(index - 1)"]
+        if index >= 8 { dependencies.append("KBenchmark\(index - 8)") }
+        packageDependencies["KBenchmark\(index)"] = dependencies
+      }
+
+      var orderedCount = 0
+      let duration = clock.measure {
+        orderedCount = KiosPortableImageBootstrap.dependencyOrderedRegistrationSymbols(
+          symbols,
+          packageDependencies: packageDependencies).count
+      }
+
+      #expect(orderedCount == registrationCount)
+      report(
+        "portable-image-dependency-ordering",
+        count: registrationCount,
+        duration: duration)
+    }
+  }
+
   @Test func bootstrapSourceGenerationStaysLinearInRegistrationCount() {
     let clock = ContinuousClock()
     for registrationCount in [64, 512, 4_096] {

@@ -31,10 +31,40 @@ struct PortableImageBootstrapTests {
       ])
   }
 
+  @Test func dependencyOrderingRegistersReferencedImagesBeforeTheirDependents() {
+    func symbol(_ module: String) -> String { "_kiosPortableImageLoad\(module)" }
+    let ordered = KiosPortableImageBootstrap.dependencyOrderedRegistrationSymbols(
+      [
+        symbol("KAmbient"),
+        symbol("KBaseBoard"),
+        symbol("KQuartzCore"),
+        symbol("KUIKit"),
+        symbol("KUIKitCore"),
+      ],
+      packageDependencies: [
+        "KAmbient": ["KBaseBoard", "KFoundation", "KQuartzCore", "KUIKit"],
+        "KUIKit": ["KUIKitCore"],
+      ])
+
+    #expect(ordered == [
+      symbol("KBaseBoard"),
+      symbol("KQuartzCore"),
+      symbol("KUIKitCore"),
+      symbol("KUIKit"),
+      symbol("KAmbient"),
+    ])
+
+    let cyclic = KiosPortableImageBootstrap.dependencyOrderedRegistrationSymbols(
+      [symbol("KAmbient"), symbol("KZed")],
+      packageDependencies: ["KAmbient": ["KZed"], "KZed": ["KAmbient"]])
+    #expect(Set(cyclic) == Set([symbol("KAmbient"), symbol("KZed")]))
+    #expect(cyclic.count == 2)
+  }
+
   @Test func constructorSourceDispatchesLinkedRegistrationsBeforeProgramEntry() {
     let first = "_kiosPortableImageLoadKAmbient"
     let second = "_kiosPortableImageLoadKZed"
-    let source = KiosPortableImageBootstrap.constructorCSource(registrationSymbols: [second, first, second])
+    let source = KiosPortableImageBootstrap.constructorCSource(registrationSymbols: [first, second, second])
 
     guard let declarationFirst = source.range(of: "extern void \(first)(void);"),
           let entries = source.range(of: "static void (*volatile kiosPortableImageEntry0)(void) = \(first);"),
@@ -58,7 +88,7 @@ struct PortableImageBootstrapTests {
   @Test func fallbackSourceDefinesWeakEntryPointsThatAStrongImageObjectCanOverride() {
     let first = "_kiosPortableImageLoadKAmbient"
     let second = "_kiosPortableImageLoadKZed"
-    let source = KiosPortableImageBootstrap.fallbackCSource(registrationSymbols: [second, first, first])
+    let source = KiosPortableImageBootstrap.fallbackCSource(registrationSymbols: [first, second, second])
 
     guard let firstDefinition = source.range(of: "void \(first)(void) {}"),
           let secondDefinition = source.range(of: "void \(second)(void) {}") else {

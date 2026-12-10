@@ -1,12 +1,52 @@
 import Foundation
 
+private struct LexicographicMinHeap {
+  private var elements: [String] = []
+
+  var isEmpty: Bool { elements.isEmpty }
+
+  mutating func insert(_ element: String) {
+    elements.append(element)
+    var child = elements.count - 1
+    while child > 0 {
+      let parent = (child - 1) / 2
+      guard elements[child] < elements[parent] else { return }
+      elements.swapAt(child, parent)
+      child = parent
+    }
+  }
+
+  mutating func removeMin() -> String? {
+    guard let first = elements.first else { return nil }
+    if elements.count == 1 {
+      elements.removeAll(keepingCapacity: true)
+      return first
+    }
+    let last = elements.removeLast()
+    elements[0] = last
+    var parent = 0
+    while true {
+      let left = parent * 2 + 1
+      let right = left + 1
+      var smallest = parent
+      if left < elements.count, elements[left] < elements[smallest] { smallest = left }
+      if right < elements.count, elements[right] < elements[smallest] { smallest = right }
+      guard smallest != parent else { break }
+      elements.swapAt(parent, smallest)
+      parent = smallest
+    }
+    return first
+  }
+}
+
 /// Builds the objects that execute portable framework-image registration entry points.
 ///
 /// KiOS framework objects are ordinarily linked from static archives. A category-only object can
 /// therefore have no symbol reference from client code even though loading its image must attach
 /// the category before program code runs. Frameworks expose their image metadata through a C entry
 /// point named `_kiosPortableImageLoad<Module>`, where the suffix is the KiOS module name. After
-/// the framework archive is written KCode scans its defined symbols, emits one small constructor
+/// the framework archive is written KCode scans its defined symbols, orders them so local package
+/// dependencies register before their dependent framework images, emits one small constructor
 /// object calling those entry points and one companion object carrying weak no-op fallback
 /// definitions, then stages both beside the archives. The objects are direct linker inputs, so
 /// their constructors and definitions are not themselves subject to archive-member extraction.
@@ -52,10 +92,73 @@ enum KiosPortableImageBootstrap {
     return symbols.sorted()
   }
 
-  /// The constructor source for `symbols`. Calls are in sorted symbol order, making registration
-  /// deterministic for a static link whose inputs do not carry dynamic-image dependency order.
+  /// The symbols with duplicates removed while preserving their first-seen order.
+  static func uniqueRegistrationSymbolsPreservingOrder(_ symbols: [String]) -> [String] {
+    var seen = Set<String>()
+    var ordered: [String] = []
+    for symbol in symbols where seen.insert(symbol).inserted {
+      ordered.append(symbol)
+    }
+    return ordered
+  }
+
+  /// Orders registration symbols so a module's dependency registration executes before the dependent module.
+  ///
+  /// `packageDependencies` maps a KiOS package or module name to its direct local package dependencies. Only
+  /// edges whose endpoints both have registration entry points participate; system-library dependencies and
+  /// modules without object-model metadata therefore do not affect the order. Alphabetical order breaks ties,
+  /// preserving the deterministic fallback used when no dependency edge constrains two images. A cyclic or
+  /// otherwise incomplete graph appends the remaining registrations alphabetically rather than dropping them.
+  static func dependencyOrderedRegistrationSymbols(
+    _ symbols: [String],
+    packageDependencies: [String: [String]]
+  ) -> [String] {
+    let inputSymbols = uniqueRegistrationSymbolsPreservingOrder(symbols)
+    var moduleBySymbol: [String: String] = [:]
+    var symbolByModule: [String: String] = [:]
+    for symbol in inputSymbols {
+      let module = String(symbol.dropFirst(registrationPrefix.count))
+      moduleBySymbol[symbol] = module
+      symbolByModule[module] = symbol
+    }
+    let modules = inputSymbols.compactMap { moduleBySymbol[$0] }
+    let presentModules = Set(modules)
+    var dependents: [String: Set<String>] = [:]
+    var indegree = Dictionary(uniqueKeysWithValues: modules.map { ($0, 0) })
+    for module in modules {
+      for dependency in packageDependencies[module] ?? [] where dependency != module && presentModules.contains(dependency) {
+        if dependents[dependency, default: []].insert(module).inserted {
+          indegree[module, default: 0] += 1
+        }
+      }
+    }
+
+    var available = LexicographicMinHeap()
+    for module in modules where (indegree[module] ?? 0) == 0 {
+      available.insert(module)
+    }
+    var orderedModules: [String] = []
+    while let module = available.removeMin() {
+      orderedModules.append(module)
+      for dependent in dependents[module] ?? [] {
+        indegree[dependent, default: 0] -= 1
+        if (indegree[dependent] ?? 0) == 0 {
+          available.insert(dependent)
+        }
+      }
+    }
+    if orderedModules.count < modules.count {
+      let emitted = Set(orderedModules)
+      orderedModules.append(contentsOf: modules.filter { !emitted.contains($0) }.sorted())
+    }
+    return orderedModules.compactMap { symbolByModule[$0] }
+  }
+
+  /// The constructor source for `symbols`. Calls preserve the input order after duplicate removal. KCode supplies
+  /// dependency order when the package graph is known, so dependent framework images register after the images
+  /// they reference even though a static link has no dynamic-image load order of its own.
   static func constructorCSource(registrationSymbols symbols: [String]) -> String {
-    let orderedSymbols = Array(Set(symbols)).sorted()
+    let orderedSymbols = uniqueRegistrationSymbolsPreservingOrder(symbols)
     var declarations: [String] = []
     var entries: [String] = []
     for (index, symbol) in orderedSymbols.enumerated() {
@@ -105,7 +208,7 @@ enum KiosPortableImageBootstrap {
   /// object replaces them. Windows object files instead use a distinct fallback definition named by
   /// the constructor object's alternate-name linker directive.
   static func fallbackCSource(registrationSymbols symbols: [String]) -> String {
-    let orderedSymbols = Array(Set(symbols)).sorted()
+    let orderedSymbols = uniqueRegistrationSymbolsPreservingOrder(symbols)
     var definitions: [String] = []
     for symbol in orderedSymbols {
       definitions.append("#if defined(_WIN32) && defined(_MSC_VER)")
@@ -221,15 +324,16 @@ enum KiosPortableImageBootstrap {
     constructorSourceText: String,
     fallbackSourceText: String
   ) -> String {
-    let orderedSymbols = Array(Set(symbols)).sorted()
+    let orderedSymbols = uniqueRegistrationSymbolsPreservingOrder(symbols)
     var fields = [destination?.targetTriple ?? "host"] + orderedSymbols
     fields += ["", constructorSourceText, "", fallbackSourceText]
     return fields.joined(separator: "\n") + "\n"
   }
 
-  /// Installs or removes the bootstrap objects for one framework archive. When the registration
-  /// symbol set and destination are unchanged the existing objects are retained: they have no copy
-  /// of framework code, so implementation changes inside the archive do not invalidate them.
+  /// Installs or removes the bootstrap objects for one framework archive. `packageDependencies` is the
+  /// framework-set graph used to order registration calls. When the ordered registration set and destination
+  /// are unchanged the existing objects are retained: they have no copy of framework code, so implementation
+  /// changes inside the archive do not invalidate them.
   static func install(
     frameworkArchive: URL,
     productsDirectory: URL,
@@ -237,6 +341,7 @@ enum KiosPortableImageBootstrap {
     destination: Destination?,
     appleObjectFormat: Bool,
     swiftExecutable: String?,
+    packageDependencies: [String: [String]] = [:],
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) async throws {
     let object = moduleDirectory.appending(path: objectName)
@@ -254,11 +359,14 @@ enum KiosPortableImageBootstrap {
       return
     }
 
-    let symbols = try await discoverRegistrationSymbols(
+    let discoveredSymbols = try await discoverRegistrationSymbols(
       in: frameworkArchive,
       appleObjectFormat: appleObjectFormat,
       swiftExecutable: swiftExecutable,
       environment: environment)
+    let symbols = dependencyOrderedRegistrationSymbols(
+      discoveredSymbols,
+      packageDependencies: packageDependencies)
     guard !symbols.isEmpty else {
       try removeArtifacts()
       return

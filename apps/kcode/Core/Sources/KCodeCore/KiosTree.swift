@@ -342,6 +342,7 @@ public struct KiosTree: Sendable {
       coreFoundationAliasList: url.appending(
         path: "ThirdParty/swift-corelibs-foundation/Sources/CoreFoundation/CFLocaleKeyAliases.txt"),
       includesOpenSourceFoundation: built.contains("KFoundation"),
+      packageDependencies: umbrella.packageDependencies,
       swiftExecutable: try driver.swiftExecutable(for: request))
     let settings = sdk.appending(path: "SDKSettings.klist")
     if !FileManager.default.fileExists(atPath: settings.path) {
@@ -375,14 +376,14 @@ public struct KiosTree: Sendable {
   /// package whose umbrella target depends on every library product of every
   /// framework package, plus the open-source-Foundation bootstrap target and
   /// any missing SwiftUI integration re-export targets. Answers its
-  /// directory and the packages it covers.
+  /// directory, the packages it covers and their direct local dependency edges.
   func umbrellaPackage(
     using driver: SwiftPMDriver,
     excluding: Set<String> = [],
     including: Set<String>? = nil,
     toolchain: String? = nil
   ) async throws
-    -> (directory: URL, packages: [String])
+    -> (directory: URL, packages: [String], packageDependencies: [String: [String]])
   {
     let selection = try await selectedPackages(
       excluding: excluding, including: including, using: driver, toolchain: toolchain)
@@ -519,7 +520,12 @@ public struct KiosTree: Sendable {
         try FileManager.default.removeItem(at: integrationSources)
       }
     }
-    return (directory, names)
+    var packageDependencies: [String: [String]] = [:]
+    for package in selection.covered {
+      packageDependencies[package.lastPathComponent] = try await localKiosPackageNames(
+        of: package, using: driver, toolchain: toolchain)
+    }
+    return (directory, names, packageDependencies)
   }
 
   /// The regular files below a package's `Sources` directory, relative to

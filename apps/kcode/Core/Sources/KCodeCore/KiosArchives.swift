@@ -57,6 +57,7 @@ enum KiosArchives {
     destination: Destination?,
     coreFoundationAliasList: URL,
     includesOpenSourceFoundation: Bool,
+    packageDependencies: [String: [String]] = [:],
     swiftExecutable: String?,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) async throws {
@@ -105,6 +106,7 @@ enum KiosArchives {
       destination: destination,
       appleObjectFormat: appleObjects,
       swiftExecutable: swiftExecutable,
+      packageDependencies: packageDependencies,
       environment: environment)
   }
 
