@@ -172,9 +172,19 @@ public struct XcodeProject: Sendable {
       return merged
     }
 
+    // PBXProject's target list is the order Xcode presents and schemes use as
+    // their project context. Object identifiers are opaque hashes, so sorting
+    // them can invert sibling applications (Food Truck orders its simple target
+    // ahead of Food Truck All while the identifiers sort in the opposite order).
+    let projectTargetOrder = objects.values
+      .first { $0["isa"] as? String == "PBXProject" }
+      .flatMap { Self.strings($0["targets"]) } ?? []
+    let targetIdentifiers = Self.uniqued(projectTargetOrder + objects.keys.sorted())
+
     var targets: [Target] = []
-    for (_, object) in objects.sorted(by: { $0.key < $1.key }) {
-      guard object["isa"] as? String == "PBXNativeTarget",
+    for identifier in targetIdentifiers {
+      guard let object = objects[identifier],
+            object["isa"] as? String == "PBXNativeTarget",
             object["productType"] as? String == "com.apple.product-type.application",
             let name = object["name"] as? String
       else { continue }

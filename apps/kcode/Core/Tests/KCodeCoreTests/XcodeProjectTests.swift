@@ -103,4 +103,38 @@ struct XcodeProjectTests {
     #expect(!manifest.contains(".process(\"Resources\")"))
     #expect(!FileManager.default.fileExists(atPath: checkout.appending(path: "Package.swift").path))
   }
+
+  @Test func applicationTargetsKeepProjectOrderRatherThanObjectIdentifierOrder() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-xcodeproj-order-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let project = root.appending(path: "Sample.xcodeproj", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+
+    func applicationTarget(_ name: String) -> [String: Any] {
+      [
+        "isa": "PBXNativeTarget",
+        "name": name,
+        "productName": name,
+        "productType": "com.apple.product-type.application",
+        "buildPhases": [],
+        "packageProductDependencies": [],
+      ]
+    }
+    let objects: [String: Any] = [
+      "project": [
+        "isa": "PBXProject",
+        // Xcode orders the simple application first. The opaque identifiers sort
+        // in the opposite order, which is the regression this test pins down.
+        "targets": ["zSimpleApplication", "aExtendedApplication"],
+      ],
+      "zSimpleApplication": applicationTarget("Simple Application"),
+      "aExtendedApplication": applicationTarget("Extended Application"),
+    ]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: ["objects": objects], format: .xml, options: 0)
+    try data.write(to: project.appending(path: "project.pbxproj"))
+
+    let parsed = try XcodeProject(url: project)
+    #expect(parsed.targets.map(\.name) == ["Simple Application", "Extended Application"])
+  }
 }
