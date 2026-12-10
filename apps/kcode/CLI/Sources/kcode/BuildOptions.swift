@@ -8,6 +8,9 @@ struct BuildOptions: ParsableArguments {
   @Option(help: "Directory holding Package.swift (default: the current directory).")
   var package: String = "."
 
+  @Option(help: "Xcode project whose application targets KCode synthesizes into a SwiftPM package outside the checkout.")
+  var project: String?
+
   @Option(help: "Scheme to build: a product or target name, resolved against the manifest.")
   var scheme: String?
 
@@ -85,19 +88,51 @@ struct BuildOptions: ParsableArguments {
   /// Command-line options beat the config's.
   func resolvedRequest(driver: SwiftPMDriver) async throws -> BuildRequest {
     var request = try request()
+    var xcodeProject: XcodeProject?
+    if let project {
+      guard package == "." else {
+        throw KCodeError.invalidArgument("pass either --package or --project, not both")
+      }
+      let applicationProject = try XcodeProject(url: URL(fileURLWithPath: project))
+      xcodeProject = applicationProject
+      request.package = try applicationProject.synthesizePackage(
+        in: driver.derivedDataStore, platform: request.destination?.platform)
+      request.runAsApplication = true
+      if let target = request.target, let application = applicationProject.target(named: target) {
+        request.target = application.moduleName
+      }
+    }
     let config = driver.projectConfig(for: request)
     try config?.apply(to: &request)
     if configuration == nil, let configured = config?.configuration {
       request.configuration = try BuildConfiguration(argument: configured)
     }
-    guard let scheme = scheme ?? config?.scheme else { return request }
-    let manifest = try await driver.manifest(for: request.package, using: request)
-    guard let resolution = manifest.resolve(scheme: scheme) else {
-      throw KCodeError.schemeNotFound(scheme: scheme, available: manifest.schemeNames)
+    if let scheme = scheme ?? config?.scheme {
+      let manifest = try await driver.manifest(for: request.package, using: request)
+      guard let resolution = manifest.resolve(scheme: scheme) else {
+        throw KCodeError.schemeNotFound(scheme: scheme, available: manifest.schemeNames)
+      }
+      switch resolution {
+      case .product(let name): request.product = name
+      case .target(let name): request.target = name
+      }
     }
-    switch resolution {
-    case .product(let name): request.product = name
-    case .target(let name): request.target = name
+    if let xcodeProject {
+      let selection = request.target ?? request.product ??
+        (xcodeProject.targets.count == 1 ? xcodeProject.targets.first?.name : nil)
+      if let selection, let application = xcodeProject.target(named: selection) {
+        let info = request.package.appending(path: "ApplicationInfo/\(application.moduleName).plist")
+        if FileManager.default.fileExists(atPath: info.path) {
+          request.applicationInfoPlist = info
+        }
+        let resources = request.package.appending(path: "ApplicationResources/\(application.moduleName)", directoryHint: .isDirectory)
+        if FileManager.default.fileExists(atPath: resources.path) {
+          request.applicationResources = resources
+        }
+        request.applicationBundleIdentifier = application.bundleIdentifier
+        request.applicationVersion = application.version
+        request.applicationBuildNumber = application.buildNumber
+      }
     }
     return request
   }

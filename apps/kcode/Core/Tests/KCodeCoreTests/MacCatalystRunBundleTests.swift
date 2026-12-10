@@ -60,11 +60,15 @@ struct MacCatalystRunBundleTests {
     #expect(dryRunLines[0] == plan.buildCommand.display)
     #expect(dryRunLines[1] == "# stage Harmony as \(plan.bundle.path)")
     #expect(dryRunLines[2] == plan.runCommand.invocation)
-    #expect(SwiftPMDriver.usesMacCatalystRunBundle(for: request))
+    #expect(SwiftPMDriver.usesApplicationRunBundle(for: request))
 
     var host = request
     host.destination = Destination(platform: .macOS)
-    #expect(!SwiftPMDriver.usesMacCatalystRunBundle(for: host))
+    #expect(!SwiftPMDriver.usesApplicationRunBundle(for: host))
+    host.runAsApplication = true
+    #expect(SwiftPMDriver.usesApplicationRunBundle(for: host))
+    host.destination = Destination(platform: .iOSSimulator)
+    #expect(!SwiftPMDriver.usesApplicationRunBundle(for: host))
   }
 
   @Test func installCopiesTheExecutableAndWritesSceneApplicationMetadata() throws {
@@ -104,6 +108,47 @@ struct MacCatalystRunBundleTests {
     #expect(info["UIApplicationSupportsIndirectInputEvents"] != nil)
     let scenes = try #require(info["UIApplicationSceneManifest"] as? [String: Any])
     #expect(scenes["UIApplicationSupportsMultipleScenes"] != nil)
+  }
+
+  @Test func installMergesTheInputApplicationsMetadata() throws {
+    let root = scratchRoot("kcode-application-metadata")
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let builtExecutable = root.appending(path: "Food Truck")
+    try Data("mach-o placeholder".utf8).write(to: builtExecutable)
+    let template = root.appending(path: "Info.plist")
+    try Data(
+      """
+      <?xml version="1.0" encoding="UTF-8"?>
+      <plist version="1.0"><dict><key>NSSupportsLiveActivities</key><true/></dict></plist>
+      """.utf8
+    ).write(to: template)
+    let description = MacCatalystRunBundle(
+      executableName: "Food Truck",
+      destination: Destination(platform: .macOS, osVersion: "13.3"),
+      infoPlistTemplate: template,
+      bundleIdentifier: "com.example.apple-samplecode.Food-Truck",
+      version: "2.1",
+      buildNumber: "7")
+
+    let bundle = try description.install(
+      executable: builtExecutable,
+      in: root.appending(path: "Applications", directoryHint: .isDirectory))
+
+    let object = try PropertyListSerialization.propertyList(
+      from: Data(contentsOf: bundle.appending(path: "Contents/Info.plist")), options: [], format: nil)
+    let info = try #require(object as? [String: Any])
+    #expect(info["NSSupportsLiveActivities"] as? Bool == true)
+    #expect(info["CFBundleIdentifier"] as? String == "com.example.apple-samplecode.Food-Truck")
+    #expect(info["CFBundleShortVersionString"] as? String == "2.1")
+    #expect(info["CFBundleVersion"] as? String == "7")
+    #expect(info["UIApplicationSceneManifest"] != nil)
   }
 
   @Test func installReplacesAPreviousBundleInsteadOfReusingIt() throws {

@@ -1,0 +1,106 @@
+import Foundation
+import Testing
+@testable import KCodeCore
+
+@Suite("Xcode project ingestion")
+struct XcodeProjectTests {
+  @Test func readsTargetMembershipAndSynthesizesAPackageOutsideTheCheckout() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-xcodeproj-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let checkout = root.appending(path: "Checkout", directoryHint: .isDirectory)
+    let project = checkout.appending(path: "Sample.xcodeproj", directoryHint: .isDirectory)
+    let app = checkout.appending(path: "App", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    try Data("@main struct App {}\n".utf8).write(to: app.appending(path: "main.swift"))
+    try Data("struct IOSOnlyFeature {}\n".utf8).write(to: app.appending(path: "IOSOnlyFeature.swift"))
+    try FileManager.default.createDirectory(
+      at: app.appending(path: "Assets.xcassets", directoryHint: .isDirectory), withIntermediateDirectories: true)
+    try Data("{}\n".utf8).write(to: app.appending(path: "Assets.xcassets/Contents.json"))
+    try FileManager.default.createDirectory(
+      at: app.appending(path: "en.lproj", directoryHint: .isDirectory), withIntermediateDirectories: true)
+    try Data("\"title\" = \"Title\";\n".utf8).write(to: app.appending(path: "en.lproj/Localizable.strings"))
+    try Data(
+      """
+      <?xml version="1.0" encoding="UTF-8"?>
+      <plist version="1.0"><dict><key>NSSupportsLiveActivities</key><true/></dict></plist>
+      """.utf8
+    ).write(to: app.appending(path: "Info.plist"))
+
+    let objects: [String: Any] = [
+      "rootGroup": ["isa": "PBXGroup", "children": ["appGroup"], "sourceTree": "<group>"],
+      "appGroup": ["isa": "PBXGroup", "children": ["mainFile", "iosFile", "assetFile", "localizedGroup"], "path": "App", "sourceTree": "<group>"],
+      "mainFile": ["isa": "PBXFileReference", "path": "main.swift", "sourceTree": "<group>"],
+      "iosFile": ["isa": "PBXFileReference", "path": "IOSOnlyFeature.swift", "sourceTree": "<group>"],
+      "assetFile": ["isa": "PBXFileReference", "path": "Assets.xcassets", "sourceTree": "<group>"],
+      "localizedGroup": ["isa": "PBXVariantGroup", "children": ["englishStrings"], "name": "Localizable.strings", "sourceTree": "<group>"],
+      "englishStrings": ["isa": "PBXFileReference", "path": "en.lproj/Localizable.strings", "sourceTree": "<group>"],
+      "mainBuild": ["isa": "PBXBuildFile", "fileRef": "mainFile"],
+      "iosBuild": ["isa": "PBXBuildFile", "fileRef": "iosFile", "platformFilters": ["ios"]],
+      "assetBuild": ["isa": "PBXBuildFile", "fileRef": "assetFile"],
+      "stringsBuild": ["isa": "PBXBuildFile", "fileRef": "localizedGroup"],
+      "sources": ["isa": "PBXSourcesBuildPhase", "files": ["mainBuild", "iosBuild"]],
+      "resources": ["isa": "PBXResourcesBuildPhase", "files": ["assetBuild", "stringsBuild"]],
+      "debug": [
+        "isa": "XCBuildConfiguration",
+        "name": "Debug",
+        "buildSettings": [
+          "PRODUCT_NAME": "$(TARGET_NAME)",
+          "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG EXTRA_FEATURE",
+          "MACOSX_DEPLOYMENT_TARGET": "13.3",
+          "IPHONEOS_DEPLOYMENT_TARGET": "16.4",
+          "INFOPLIST_FILE": "App/Info.plist",
+          "PRODUCT_BUNDLE_IDENTIFIER": "com.example.${DISAMBIGUATOR}My-App",
+          "MARKETING_VERSION": "2.1",
+          "CURRENT_PROJECT_VERSION": "7",
+        ],
+      ],
+      "configurations": ["isa": "XCConfigurationList", "buildConfigurations": ["debug"]],
+      "target": [
+        "isa": "PBXNativeTarget",
+        "name": "My App",
+        "productName": "My App",
+        "productType": "com.apple.product-type.application",
+        "buildPhases": ["sources", "resources"],
+        "buildConfigurationList": "configurations",
+        "packageProductDependencies": [],
+      ],
+    ]
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: ["objects": objects], format: .xml, options: 0)
+    try data.write(to: project.appending(path: "project.pbxproj"))
+
+    let parsed = try XcodeProject(url: project)
+    let target = try #require(parsed.target(named: "My App"))
+    #expect(target.moduleName == "MyApp")
+    #expect(target.sources == ["App/main.swift", "App/IOSOnlyFeature.swift"])
+    #expect(target.sourceFiles.last?.platformFilters == ["ios"])
+    #expect(target.resources == ["App/Assets.xcassets", "App/en.lproj/Localizable.strings"])
+    #expect(target.compilationConditions == ["EXTRA_FEATURE"])
+    #expect(target.infoPlist == "App/Info.plist")
+    #expect(target.bundleIdentifier == "com.example.My-App")
+    #expect(target.version == "2.1")
+    #expect(target.buildNumber == "7")
+
+    let store = DerivedDataStore(root: root.appending(path: "Derived", directoryHint: .isDirectory))
+    let package = try parsed.synthesizePackage(in: store)
+    #expect(package.standardizedFileURL.path.hasPrefix(store.root.standardizedFileURL.path))
+    #expect(FileManager.default.fileExists(atPath: package.appending(path: "Sources/MyApp/App/main.swift").path))
+    #expect(!FileManager.default.fileExists(atPath: package.appending(path: "Sources/MyApp/App/IOSOnlyFeature.swift").path))
+    let iosPackage = try parsed.synthesizePackage(in: store, platform: .iOS)
+    #expect(iosPackage != package)
+    #expect(FileManager.default.fileExists(atPath: iosPackage.appending(path: "Sources/MyApp/App/IOSOnlyFeature.swift").path))
+    #expect(FileManager.default.fileExists(
+      atPath: package.appending(path: "ApplicationResources/MyApp/Assets.xcassets/Contents.json").path))
+    #expect(FileManager.default.fileExists(
+      atPath: package.appending(path: "ApplicationResources/MyApp/en.lproj/Localizable.strings").path))
+    #expect(!FileManager.default.fileExists(
+      atPath: package.appending(path: "Sources/MyApp/Resources/Assets.xcassets/Contents.json").path))
+    #expect(FileManager.default.fileExists(atPath: package.appending(path: "ApplicationInfo/MyApp.plist").path))
+    let manifest = try String(contentsOf: package.appending(path: "Package.swift"), encoding: .utf8)
+    #expect(manifest.contains(".executable(name: \"My App\", targets: [\"MyApp\"])"))
+    #expect(manifest.contains(".define(\"EXTRA_FEATURE\")"))
+    #expect(!manifest.contains(".process(\"Resources\")"))
+    #expect(!FileManager.default.fileExists(atPath: checkout.appending(path: "Package.swift").path))
+  }
+}

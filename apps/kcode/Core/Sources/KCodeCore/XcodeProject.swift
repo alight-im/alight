@@ -1,0 +1,510 @@
+import Foundation
+
+/// The application-target projection of an Xcode project KCode can build
+/// through SwiftPM without modifying the project checkout.
+///
+/// Xcode's project format is a graph of object identifiers. This reader keeps
+/// that graph private and exposes only the inputs SwiftPM needs: target source
+/// membership, resource membership, local package products and the Swift
+/// compilation conditions that change type checking.
+public struct XcodeProject: Sendable {
+  /// One source or resource membership record. Xcode build files can carry
+  /// platform filters (`platformFilters = (ios,)` in a modern project);
+  /// copying every membership record into a synthesized package would make a
+  /// native Mac application compile sources its own target excludes.
+  public struct File: Sendable, Equatable {
+    /// Project-root-relative file or directory path.
+    public var path: String
+    /// Xcode's lower-case platform filters, empty when the file is common to every platform.
+    public var platformFilters: [String]
+
+    /// Creates a file membership record.
+    public init(path: String, platformFilters: [String] = []) {
+      self.path = path
+      self.platformFilters = platformFilters
+    }
+
+    /// Whether this record belongs to a build for `platform`.
+    public func includes(on platform: Platform) -> Bool {
+      guard !platformFilters.isEmpty else { return true }
+      return platformFilters.contains(platform.xcodePlatformFilter)
+    }
+  }
+
+  /// One native application target.
+  public struct Target: Sendable, Equatable {
+    /// The Xcode target name.
+    public var name: String
+    /// The executable product name after `PRODUCT_NAME` expansion.
+    public var productName: String
+    /// The Swift module/target name used in the synthesized package.
+    public var moduleName: String
+    /// Swift source membership, including each build file's platform filter.
+    public var sourceFiles: [File]
+    /// Resource membership, including each build file's platform filter.
+    public var resourceFiles: [File]
+    /// Project-root-relative Swift source files exactly as target membership records them.
+    public var sources: [String] { sourceFiles.map(\.path) }
+    /// Project-root-relative resource files and directories exactly as target membership records them.
+    public var resources: [String] { resourceFiles.map(\.path) }
+    /// Swift package products linked by the target.
+    public var packageProducts: [String]
+    /// Non-configuration compilation conditions such as `EXTENDED_ALL`.
+    public var compilationConditions: [String]
+    /// The target's macOS deployment target, when recorded.
+    public var macOSDeploymentTarget: String?
+    /// The target's iOS deployment target, when recorded.
+    public var iOSDeploymentTarget: String?
+    /// The target's Mac Catalyst deployment target, when recorded.
+    public var macCatalystDeploymentTarget: String?
+    /// Project-root-relative `Info.plist` template, when the target uses one.
+    public var infoPlist: String?
+    /// Bundle identifier recorded in the target's build settings.
+    public var bundleIdentifier: String?
+    /// Marketing version recorded in the target's build settings.
+    public var version: String?
+    /// Build number recorded in the target's build settings.
+    public var buildNumber: String?
+  }
+
+  /// The `.xcodeproj` wrapper URL.
+  public var url: URL
+  /// Application targets in project order.
+  public var targets: [Target]
+  /// Shared scheme names plus target names. Scheme resolution is deliberately
+  /// name-based; the schemes of an application project normally name their
+  /// primary target, and parsing XML schemes would not add more source
+  /// membership information.
+  public var schemeNames: [String]
+
+  private typealias Object = [String: Any]
+
+  /// Reads `project.pbxproj` inside a `.xcodeproj` wrapper.
+  public init(url: URL) throws {
+    self.url = url
+    let projectFile = url.appending(path: "project.pbxproj")
+    let data = try Data(contentsOf: projectFile)
+    guard let propertyList = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let objects = propertyList["objects"] as? [String: Object]
+    else {
+      throw KCodeError.invalidArgument("\(projectFile.path) is not an Xcode project object graph")
+    }
+
+    var parent: [String: String] = [:]
+    for (identifier, object) in objects {
+      guard let type = object["isa"] as? String,
+            type == "PBXGroup" || type == "PBXVariantGroup"
+      else { continue }
+      for child in Self.strings(object["children"]) { parent[child] = identifier }
+    }
+
+    func pathComponentsLeading(to identifier: String) -> [String] {
+      var components: [String] = []
+      var current = parent[identifier]
+      var seen: Set<String> = []
+      while let group = current, seen.insert(group).inserted, let object = objects[group] {
+        if let path = object["path"] as? String, !path.isEmpty {
+          components.insert(path, at: 0)
+        }
+        current = parent[group]
+      }
+      return components
+    }
+
+    func referencePaths(_ identifier: String) -> [String] {
+      guard let object = objects[identifier], let type = object["isa"] as? String else { return [] }
+      if type == "PBXVariantGroup" {
+        return Self.strings(object["children"]).flatMap(referencePaths)
+      }
+      guard type == "PBXFileReference",
+            let sourceTree = object["sourceTree"] as? String,
+            sourceTree != "BUILT_PRODUCTS_DIR",
+            let path = (object["path"] as? String) ?? (object["name"] as? String),
+            !path.isEmpty
+      else { return [] }
+      if sourceTree == "<absolute>" || path.hasPrefix("/") { return [path] }
+      let components = pathComponentsLeading(to: identifier) + [path]
+      return [components.joined(separator: "/")]
+    }
+
+    func buildFiles(inPhase identifier: String) -> [String] {
+      guard let phase = objects[identifier] else { return [] }
+      return Self.strings(phase["files"])
+    }
+
+    func platformFilters(of object: Object) -> [String] {
+      var filters = Self.strings(object["platformFilters"])
+      if let singular = object["platformFilter"] as? String {
+        filters.append(singular)
+      }
+      return Self.uniqued(filters.map { $0.lowercased() })
+    }
+
+    func files(inPhase identifier: String) -> [File] {
+      buildFiles(inPhase: identifier).flatMap { buildFile -> [File] in
+        guard let object = objects[buildFile], let file = object["fileRef"] as? String else { return [] }
+        let filters = platformFilters(of: object)
+        return referencePaths(file).map { File(path: $0, platformFilters: filters) }
+      }
+    }
+
+    func uniqueFiles(_ files: [File]) -> [File] {
+      var seen: Set<String> = []
+      return files.filter { seen.insert($0.path).inserted }
+    }
+
+    func settings(for targetObject: Object) -> [String: String] {
+      guard let listIdentifier = targetObject["buildConfigurationList"] as? String,
+            let list = objects[listIdentifier]
+      else { return [:] }
+      var merged: [String: String] = [:]
+      for identifier in Self.strings(list["buildConfigurations"]) {
+        guard let configuration = objects[identifier],
+              let values = configuration["buildSettings"] as? [String: Any]
+        else { continue }
+        for (key, value) in values {
+          guard !key.contains("["), let string = value as? String else { continue }
+          if merged[key] == nil || (configuration["name"] as? String) == "Debug" {
+            merged[key] = string
+          }
+        }
+      }
+      return merged
+    }
+
+    var targets: [Target] = []
+    for (_, object) in objects.sorted(by: { $0.key < $1.key }) {
+      guard object["isa"] as? String == "PBXNativeTarget",
+            object["productType"] as? String == "com.apple.product-type.application",
+            let name = object["name"] as? String
+      else { continue }
+      let settings = settings(for: object)
+      let phases = Self.strings(object["buildPhases"])
+      let sources = phases.flatMap { phase -> [File] in
+        guard objects[phase]?["isa"] as? String == "PBXSourcesBuildPhase" else { return [] }
+        return files(inPhase: phase)
+      }
+      let resources = phases.flatMap { phase -> [File] in
+        guard objects[phase]?["isa"] as? String == "PBXResourcesBuildPhase" else { return [] }
+        return files(inPhase: phase)
+      }
+      let packageProducts = Self.strings(object["packageProductDependencies"]).compactMap { dependency in
+        objects[dependency]?["productName"] as? String
+      }
+      let conditions = ((settings["SWIFT_ACTIVE_COMPILATION_CONDITIONS"] ?? "")
+        .split(whereSeparator: \.isWhitespace).map(String.init))
+        .filter { !$0.hasPrefix("$(") && $0 != "DEBUG" && $0 != "RELEASE" }
+      let rawProductName = settings["PRODUCT_NAME"] ?? (object["productName"] as? String) ?? name
+      let productName = Self.expandingBuildVariables(rawProductName, targetName: name, productName: name)
+      func expanded(_ value: String?) -> String? {
+        value.map { Self.expandingBuildVariables($0, targetName: name, productName: productName) }
+      }
+      targets.append(Target(
+        name: name,
+        productName: productName,
+        moduleName: Self.moduleName(for: name),
+        sourceFiles: uniqueFiles(sources),
+        resourceFiles: uniqueFiles(resources),
+        packageProducts: Self.uniqued(packageProducts),
+        compilationConditions: Self.uniqued(conditions),
+        macOSDeploymentTarget: settings["MACOSX_DEPLOYMENT_TARGET"],
+        iOSDeploymentTarget: settings["IPHONEOS_DEPLOYMENT_TARGET"],
+        macCatalystDeploymentTarget: settings["MACCATALYST_DEPLOYMENT_TARGET"],
+        infoPlist: expanded(settings["INFOPLIST_FILE"]),
+        bundleIdentifier: expanded(settings["PRODUCT_BUNDLE_IDENTIFIER"]),
+        version: expanded(settings["MARKETING_VERSION"]),
+        buildNumber: expanded(settings["CURRENT_PROJECT_VERSION"])
+      ))
+    }
+    self.targets = targets
+
+    var schemes = targets.map(\.name)
+    let sharedSchemes = url.appending(path: "xcshareddata/xcschemes", directoryHint: .isDirectory)
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: sharedSchemes.path) {
+      schemes += names.filter { $0.hasSuffix(".xcscheme") }.map { String($0.dropLast(".xcscheme".count)) }
+    }
+    schemeNames = Self.uniqued(schemes).sorted()
+  }
+
+  /// Looks up an application target by its Xcode target or product name.
+  public func target(named name: String) -> Target? {
+    targets.first { $0.name == name || $0.productName == name || $0.moduleName == name }
+  }
+
+  /// Writes a fresh SwiftPM package representing the application targets.
+  ///
+  /// The checkout remains untouched. Sources and local package directories
+  /// are copied byte-for-byte into KCode-controlled derived data. Xcode
+  /// application resources are copied beside the synthesized package rather
+  /// than declared as SwiftPM target resources: they belong to the final
+  /// `.app`'s main bundle, while SwiftPM target resources would become a
+  /// `Bundle.module` bundle the unchanged application source never consults.
+  /// The generated manifest is the only synthesized source artifact.
+  public func synthesizePackage(in store: DerivedDataStore, platform requestedPlatform: Platform? = nil) throws -> URL {
+    guard !targets.isEmpty else {
+      throw KCodeError.unsupportedOption("\(url.lastPathComponent) declares no application targets KCode can build")
+    }
+    // KCode's default application build is its host macOS build, matching the
+    // unvarianted host destination used everywhere else in the driver. Passing
+    // an iOS-family destination selects that platform's membership instead.
+    let platform = requestedPlatform ?? .macOS
+    let packageIdentity = "\(url.standardizedFileURL.path)\u{0}\(platform.xcodePlatformFilter)"
+    let packageRoot = store.root
+      .appending(path: "XcodeProjects", directoryHint: .isDirectory)
+      .appending(path: "\(url.deletingPathExtension().lastPathComponent)-\(DerivedDataStore.fingerprint(packageIdentity))", directoryHint: .isDirectory)
+    let fileManager = FileManager.default
+    if fileManager.fileExists(atPath: packageRoot.path) {
+      try fileManager.removeItem(at: packageRoot)
+    }
+    try fileManager.createDirectory(at: packageRoot, withIntermediateDirectories: true)
+
+    let projectRoot = url.deletingLastPathComponent()
+    var localPackages: Set<String> = []
+    for product in Self.uniqued(targets.flatMap(\.packageProducts)) {
+      let source = projectRoot.appending(path: product, directoryHint: .isDirectory)
+      guard fileManager.fileExists(atPath: source.appending(path: "Package.swift").path) else {
+        throw KCodeError.unsupportedOption(
+          "Xcode package product \(product) is not a local package beside \(url.lastPathComponent); remote project package references are not supported yet"
+        )
+      }
+      try Self.copyDirectoryContents(from: source, to: packageRoot.appending(path: product, directoryHint: .isDirectory))
+      localPackages.insert(product)
+    }
+
+    for target in targets {
+      let targetDirectory = packageRoot.appending(path: "Sources/\(target.moduleName)", directoryHint: .isDirectory)
+      for source in target.sourceFiles where source.includes(on: platform) {
+        try copyProjectItem(named: source.path, from: projectRoot, to: targetDirectory)
+      }
+      let applicationResources = packageRoot
+        .appending(path: "ApplicationResources/\(target.moduleName)", directoryHint: .isDirectory)
+      for resource in target.resourceFiles where resource.includes(on: platform) {
+        try copyProjectResource(
+          named: resource.path,
+          from: projectRoot,
+          to: applicationResources
+        )
+      }
+      if let infoPlist = target.infoPlist {
+        let source = infoPlist.hasPrefix("/")
+          ? URL(fileURLWithPath: infoPlist)
+          : projectRoot.appending(path: infoPlist)
+        guard fileManager.fileExists(atPath: source.path) else {
+          throw KCodeError.invalidArgument("Xcode project Info.plist \(infoPlist) does not exist at \(source.path)")
+        }
+        let applicationInfo = packageRoot.appending(path: "ApplicationInfo", directoryHint: .isDirectory)
+        try fileManager.createDirectory(at: applicationInfo, withIntermediateDirectories: true)
+        try fileManager.copyItem(
+          at: source,
+          to: applicationInfo.appending(path: "\(target.moduleName).plist"))
+      }
+    }
+
+    try manifest(localPackages: localPackages).write(
+      to: packageRoot.appending(path: "Package.swift"), atomically: true, encoding: .utf8)
+    return packageRoot
+  }
+
+  private func copyProjectItem(named relativePath: String, from projectRoot: URL, to destinationRoot: URL) throws {
+    let source: URL
+    if relativePath.hasPrefix("/") {
+      source = URL(fileURLWithPath: relativePath)
+    } else {
+      source = projectRoot.appending(path: relativePath)
+    }
+    try copyProjectItem(from: source, named: relativePath, reporting: relativePath, to: destinationRoot)
+  }
+
+  /// Copies one resource with Xcode application-bundle layout rather than
+  /// the project navigator's group hierarchy. Ordinary file resources land
+  /// at the bundle root; localized resources keep only their `.lproj`
+  /// directory, and directory resources keep their own directory name.
+  private func copyProjectResource(named relativePath: String, from projectRoot: URL, to destinationRoot: URL) throws {
+    let source: URL
+    let destinationName: String
+    if relativePath.hasPrefix("/") {
+      source = URL(fileURLWithPath: relativePath)
+      let localization = source.deletingLastPathComponent().lastPathComponent
+      destinationName = localization.hasSuffix(".lproj")
+        ? "\(localization)/\(source.lastPathComponent)"
+        : source.lastPathComponent
+    } else {
+      source = projectRoot.appending(path: relativePath)
+      let components = relativePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+      if components.count >= 2,
+         components[components.count - 2].hasSuffix(".lproj"),
+         let fileName = components.last,
+         let localization = components.dropLast().last {
+        destinationName = "\(localization)/\(fileName)"
+      } else {
+        destinationName = components.last ?? relativePath
+      }
+    }
+    try copyProjectItem(from: source, named: destinationName, reporting: relativePath, to: destinationRoot)
+  }
+
+  private func copyProjectItem(from source: URL, named destinationName: String, reporting relativePath: String, to destinationRoot: URL) throws {
+    let destination = destinationRoot.appending(path: destinationName)
+    let fileManager = FileManager.default
+    guard fileManager.fileExists(atPath: source.path) else {
+      throw KCodeError.invalidArgument("Xcode project member \(relativePath) does not exist at \(source.path)")
+    }
+    try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if fileManager.fileExists(atPath: destination.path) {
+      try fileManager.removeItem(at: destination)
+    }
+    try fileManager.copyItem(at: source, to: destination)
+  }
+
+  private func manifest(localPackages: Set<String>) -> String {
+    func quoted(_ string: String) -> String {
+      var result = string.replacingOccurrences(of: "\\", with: "\\\\")
+      result = result.replacingOccurrences(of: "\"", with: "\\\"")
+      return "\"\(result)\""
+    }
+    let projectName = url.deletingPathExtension().lastPathComponent
+    let allMacOS = targets.compactMap(\.macOSDeploymentTarget).min()
+    let allIOS = targets.compactMap(\.iOSDeploymentTarget).min()
+    var platforms: [String] = []
+    if let allMacOS { platforms.append(".macOS(\(quoted(allMacOS)))") }
+    if let allIOS { platforms.append(".iOS(\(quoted(allIOS)))") }
+
+    var lines = [
+      "// swift-tools-version: 6.4",
+      "import PackageDescription",
+      "",
+      "// Generated by KCode from \(url.lastPathComponent). Do not edit; the Xcode project is the input.",
+      "let package = Package(",
+      "  name: \(quoted(projectName)),",
+      "  defaultLocalization: \"en\",",
+    ]
+    if !platforms.isEmpty {
+      lines.append("  platforms: [\(platforms.joined(separator: ", "))],")
+    }
+    var productNameCounts: [String: Int] = [:]
+    for target in targets {
+      productNameCounts[target.productName, default: 0] += 1
+    }
+    lines.append("  products: [")
+    for target in targets {
+      // Xcode allows sibling targets such as Food Truck and Food Truck All to share one
+      // PRODUCT_NAME. SwiftPM product names are keys in one package, so only the unambiguous
+      // case keeps PRODUCT_NAME; a collision falls back to the target name that its scheme uses.
+      let productName = productNameCounts[target.productName] == 1 ? target.productName : target.name
+      lines.append("    .executable(name: \(quoted(productName)), targets: [\(quoted(target.moduleName))]),")
+    }
+    lines.append("  ],")
+    if !localPackages.isEmpty {
+      lines.append("  dependencies: [")
+      for package in localPackages.sorted() {
+        lines.append("    .package(path: \(quoted(package))),")
+      }
+      lines.append("  ],")
+    }
+    lines.append("  targets: [")
+    for target in targets {
+      lines.append("    .executableTarget(")
+      lines.append("      name: \(quoted(target.moduleName)),")
+      if !target.packageProducts.isEmpty {
+        lines.append("      dependencies: [")
+        for product in target.packageProducts {
+          lines.append("        .product(name: \(quoted(product)), package: \(quoted(product))),")
+        }
+        lines.append("      ],")
+      }
+      lines.append("      path: \(quoted("Sources/\(target.moduleName)")),")
+      if !target.compilationConditions.isEmpty {
+        let defines = target.compilationConditions.map { ".define(\(quoted($0)))" }.joined(separator: ", ")
+        lines.append("      swiftSettings: [\(defines)]")
+      }
+      lines.append("    ),")
+    }
+    lines.append("  ],")
+    lines.append("  swiftLanguageModes: [.v5]")
+    lines.append(")")
+    lines.append("")
+    return lines.joined(separator: "\n")
+  }
+
+  private static func copyDirectoryContents(from source: URL, to destination: URL) throws {
+    let fileManager = FileManager.default
+    try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+    for child in try fileManager.contentsOfDirectory(atPath: source.path) {
+      guard child != ".build", child != ".git", child != ".swiftpm" else { continue }
+      let childSource = source.appending(path: child)
+      let childDestination = destination.appending(path: child)
+      let attributes = try fileManager.attributesOfItem(atPath: childSource.path)
+      if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+        throw KCodeError.unsupportedOption("local package member \(childSource.path) is a symbolic link")
+      }
+      var isDirectory: ObjCBool = false
+      if fileManager.fileExists(atPath: childSource.path, isDirectory: &isDirectory), isDirectory.boolValue {
+        try copyDirectoryContents(from: childSource, to: childDestination)
+      } else {
+        try fileManager.copyItem(at: childSource, to: childDestination)
+      }
+    }
+  }
+
+  private static func moduleName(for targetName: String) -> String {
+    let filtered = String(targetName.filter { $0.isLetter || $0.isNumber || $0 == "_" })
+    guard !filtered.isEmpty else { return "XcodeApplication" }
+    if filtered.first?.isNumber == true { return "_" + filtered }
+    return filtered
+  }
+
+  /// Expands Xcode's `$(VARIABLE)` and `${VARIABLE}` spellings in a target
+  /// build-setting value. Undefined project variables expand empty, as they
+  /// do in Xcode; target/product names are the values this reader can know.
+  private static func expandingBuildVariables(
+    _ value: String, targetName: String, productName: String
+  ) -> String {
+    var result = value
+    var searchStart = result.startIndex
+    while let dollar = result[searchStart...].firstIndex(of: "$") {
+      let open = result.index(after: dollar)
+      guard open < result.endIndex, result[open] == "(" || result[open] == "{" else {
+        searchStart = open
+        continue
+      }
+      let closeCharacter: Character = result[open] == "(" ? ")" : "}"
+      guard let close = result[open...].firstIndex(of: closeCharacter) else { break }
+      let variable = String(result[result.index(after: open)..<close])
+      let replacement: String
+      switch variable {
+      case "TARGET_NAME": replacement = targetName
+      case "PRODUCT_NAME": replacement = productName
+      default: replacement = ""
+      }
+      result.replaceSubrange(dollar...close, with: replacement)
+      searchStart = result.index(dollar, offsetBy: replacement.count)
+    }
+    return result
+  }
+
+  private static func strings(_ value: Any?) -> [String] {
+    (value as? [Any])?.compactMap { $0 as? String } ?? []
+  }
+
+  private static func uniqued(_ values: [String]) -> [String] {
+    var seen: Set<String> = []
+    return values.filter { seen.insert($0).inserted }
+  }
+}
+
+extension Platform {
+  /// Xcode's lower-case `platformFilter` spelling for this destination
+  /// platform. Device and simulator shares one OS filter, while Catalyst is
+  /// deliberately separate from iOS because Xcode uses that distinction for
+  /// iOS-only source files whose APIs Catalyst does not carry.
+  var xcodePlatformFilter: String {
+    switch self {
+    case .macOS: return "macos"
+    case .macCatalyst: return "maccatalyst"
+    case .iOS, .iOSSimulator: return "ios"
+    case .tvOS, .tvOSSimulator: return "tvos"
+    case .watchOS, .watchOSSimulator: return "watchos"
+    case .visionOS, .visionOSSimulator: return "xros"
+    }
+  }
+}

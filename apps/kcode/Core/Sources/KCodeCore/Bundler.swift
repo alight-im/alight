@@ -44,9 +44,11 @@ public struct Bundler: Sendable {
     let appName = name ?? product
     let own = request.package.appending(path: "Info.klist")
     let packageMetadata = try Self.infoKlistMetadata(in: request.package)
-    let bundleIdentifier = identifier ?? packageMetadata?.identifier ?? "kcode.\(appName)"
-    let bundleVersion = version ?? packageMetadata?.version ?? "1.0"
-    let bundleBuildNumber = packageMetadata?.buildNumber ?? "1"
+    let bundleIdentifier = identifier ?? request.applicationBundleIdentifier
+      ?? packageMetadata?.identifier ?? "kcode.\(appName)"
+    let bundleVersion = version ?? request.applicationVersion
+      ?? packageMetadata?.version ?? "1.0"
+    let bundleBuildNumber = request.applicationBuildNumber ?? packageMetadata?.buildNumber ?? "1"
     let app = output ?? request.package.appending(path: "\(appName).app")
     if FileManager.default.fileExists(atPath: app.path) {
       try FileManager.default.removeItem(at: app)
@@ -74,7 +76,7 @@ public struct Bundler: Sendable {
     // representation of the same bundle. A package's conventional plist is
     // a template: build variables in it are resolved, while bundle identity
     // and scene keys needed by the destination are filled in when absent.
-    let plistTemplate = Self.infoPlistTemplate(
+    let plistTemplate = request.applicationInfoPlist ?? Self.infoPlistTemplate(
       in: request.package, destination: request.destination)
     let plist = try Self.infoPlistData(
       name: appName,
@@ -87,20 +89,168 @@ public struct Bundler: Sendable {
       identifierOverride: identifier)
     try plist.write(to: contents.appending(path: "Info.plist"))
 
-    let resourceSource = resources
+    let resourceDestination = contents.appending(path: "Resources", directoryHint: .isDirectory)
+    let resourceSource = resources ?? request.applicationResources
       ?? request.package.appending(path: "Resources", directoryHint: .isDirectory)
     var isDirectory: ObjCBool = false
     if FileManager.default.fileExists(atPath: resourceSource.path, isDirectory: &isDirectory),
        isDirectory.boolValue {
-      let destination = contents.appending(path: "Resources", directoryHint: .isDirectory)
-      try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-      for entry in try FileManager.default.contentsOfDirectory(atPath: resourceSource.path) {
-        try FileManager.default.copyItem(
-          at: resourceSource.appending(path: entry),
-          to: destination.appending(path: entry))
+      try Self.copyResourceTreeContents(from: resourceSource, into: resourceDestination)
+    }
+    // SwiftPM resource bundles are products beside the executable. A real application bundle carries
+    // them in `Contents/Resources`, where SwiftPM's generated `Bundle.module` lookup expects them.
+    try Self.copySwiftPMResourceBundles(from: bin, into: resourceDestination)
+    try await compileAssetCatalogs(in: resourceDestination, for: request)
+    return app
+  }
+
+  /// Compiles every `.xcassets` tree in the assembled resources with Apple's asset compiler.
+  /// Catalogs inside a SwiftPM resource bundle are compiled into that bundle's root, because
+  /// `Bundle.module` looks there; catalogs outside one are compiled into the application's own
+  /// `Contents/Resources`. The source catalog directories are removed after successful compilation,
+  /// matching the application-layout contract instead of shipping the authoring inputs twice.
+  func compileAssetCatalogs(in resources: URL, for request: BuildRequest) async throws {
+    let catalogs = try Self.assetCatalogs(in: resources)
+    guard !catalogs.isEmpty else { return }
+    let actool = try assetCatalogCompiler(for: request)
+    var groups: [String: (output: URL, catalogs: [URL])] = [:]
+    for catalog in catalogs {
+      let output = Self.resourceCatalogOutputRoot(for: catalog, resourcesRoot: resources)
+      groups[output.path, default: (output: output, catalogs: [])].catalogs.append(catalog)
+    }
+
+    for key in groups.keys.sorted() {
+      guard let group = groups[key] else { continue }
+      let staging = FileManager.default.temporaryDirectory
+        .appending(path: "kcode-actool-\(UUID().uuidString)", directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+      var arguments = [
+        "--output-format", "human-readable-text",
+        "--notices", "--warnings", "--errors",
+        "--platform", Self.assetCatalogPlatform(for: request.destination),
+      ]
+      if let version = request.destination?.osVersion {
+        arguments += ["--minimum-deployment-target", version]
+      }
+      arguments += ["--compile", staging.path]
+      arguments += group.catalogs.map(\.path)
+      let command = Command(executable: actool.path, arguments: arguments)
+      driver.console(command.display)
+      let status = try await ProcessRunner.run(command) { driver.console($0) }
+      guard status == 0 else {
+        // The staging directory is deliberately left in place: its partial output is useful evidence
+        // beside the failed actool invocation reported below.
+        throw KCodeError.commandFailed(command: command.display, status: status)
+      }
+      for entry in try FileManager.default.contentsOfDirectory(atPath: staging.path) {
+        let destination = group.output.appending(path: entry)
+        if FileManager.default.fileExists(atPath: destination.path) {
+          try FileManager.default.removeItem(at: destination)
+        }
+        try FileManager.default.copyItem(at: staging.appending(path: entry), to: destination)
+      }
+      try FileManager.default.removeItem(at: staging)
+      for catalog in group.catalogs {
+        try FileManager.default.removeItem(at: catalog)
       }
     }
-    return app
+  }
+
+  /// Every asset-catalog authoring directory under `resources`, in stable order.
+  static func assetCatalogs(in resources: URL) throws -> [URL] {
+    guard FileManager.default.fileExists(atPath: resources.path),
+          let enumerator = FileManager.default.enumerator(at: resources, includingPropertiesForKeys: nil)
+    else { return [] }
+    var catalogs: [URL] = []
+    for case let url as URL in enumerator {
+      guard url.pathExtension == "xcassets" else { continue }
+      catalogs.append(url)
+      enumerator.skipDescendants()
+    }
+    return catalogs.sorted { $0.path < $1.path }
+  }
+
+  /// The resource directory whose `Assets.car` a catalog belongs to. A nested catalog in a SwiftPM
+  /// resource bundle compiles where the bundle's resource lookup sees it rather than beside its source directory.
+  static func resourceCatalogOutputRoot(for catalog: URL, resourcesRoot: URL) -> URL {
+    var directory = catalog.deletingLastPathComponent().standardizedFileURL
+    let root = resourcesRoot.standardizedFileURL
+    while directory.path != root.path, directory.path.hasPrefix(root.path + "/") {
+      if directory.pathExtension == "resources" { return directory }
+      if directory.pathExtension == "bundle" {
+        return directory.appending(path: "Contents/Resources", directoryHint: .isDirectory)
+      }
+      directory = directory.deletingLastPathComponent()
+    }
+    return root
+  }
+
+  /// The platform spelling `actool` expects for a KCode destination.
+  static func assetCatalogPlatform(for destination: Destination?) -> String {
+    switch destination?.platform {
+    case .none, .macOS: "macosx"
+    case .macCatalyst, .iOS: "iphoneos"
+    case .iOSSimulator: "iphonesimulator"
+    case .tvOS: "appletvos"
+    case .tvOSSimulator: "appletvsimulator"
+    case .watchOS: "watchos"
+    case .watchOSSimulator: "watchsimulator"
+    case .visionOS: "xros"
+    case .visionOSSimulator: "xrsimulator"
+    }
+  }
+
+  /// Apple's asset compiler beside the Developer installation that supplied the selected toolchain.
+  func assetCatalogCompiler(for request: BuildRequest) throws -> URL {
+    var candidates: [URL] = []
+    if let developerDirectory = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !developerDirectory.isEmpty {
+      candidates.append(URL(fileURLWithPath: developerDirectory).appending(path: "usr/bin/actool"))
+    }
+    if let toolchain = try driver.toolchain(for: request) {
+      let developer = toolchain.url.deletingLastPathComponent().deletingLastPathComponent()
+      candidates.append(developer.appending(path: "usr/bin/actool"))
+    }
+    candidates.append(URL(fileURLWithPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/actool"))
+    for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate.path) {
+      return candidate
+    }
+    throw KCodeError.artifactMissing(
+      "Apple's actool (looked in \(candidates.map(\.path).joined(separator: ", ")))")
+  }
+
+  /// Copies the immediate contents of a resource tree into `resources`,
+  /// replacing same-named build outputs. This is the bundle-layout copy used
+  /// both for a package's conventional `Resources` directory and for Xcode
+  /// application resources staged outside the synthesized SwiftPM target.
+  static func copyResourceTreeContents(from source: URL, into resources: URL) throws {
+    guard FileManager.default.fileExists(atPath: source.path) else { return }
+    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    for entry in try FileManager.default.contentsOfDirectory(atPath: source.path) {
+      let destination = resources.appending(path: entry)
+      if FileManager.default.fileExists(atPath: destination.path) {
+        try FileManager.default.removeItem(at: destination)
+      }
+      try FileManager.default.copyItem(at: source.appending(path: entry), to: destination)
+    }
+  }
+
+  /// Copies every SwiftPM `<package>_<target>` resource bundle in `products` into `resources`.
+  /// Missing products or resource directories mean the package simply had no resources to move.
+  static func copySwiftPMResourceBundles(from products: URL, into resources: URL) throws {
+    guard FileManager.default.fileExists(atPath: products.path) else { return }
+    let bundles = try FileManager.default.contentsOfDirectory(atPath: products.path)
+      .filter { $0.hasSuffix(".resources") || $0.hasSuffix(".bundle") }
+      .sorted()
+    guard !bundles.isEmpty else { return }
+    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    for name in bundles {
+      let source = products.appending(path: name, directoryHint: .isDirectory)
+      let destination = resources.appending(path: name, directoryHint: .isDirectory)
+      if FileManager.default.fileExists(atPath: destination.path) {
+        try FileManager.default.removeItem(at: destination)
+      }
+      try FileManager.default.copyItem(at: source, to: destination)
+    }
   }
 
   /// The product to bundle: `request`'s selection, or the package's only

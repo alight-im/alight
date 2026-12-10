@@ -814,12 +814,17 @@ public struct SwiftPMDriver: Sendable {
       for: request, kiosModules: kiosModules)
   }
 
-  /// Whether running `request` needs the Mac Catalyst application-bundle
-  /// arrangement. UIKit serves scenes only to a Catalyst process launched
-  /// from a bundle path, so `swift run`'s bare products-directory executable
-  /// is not sufficient there.
-  public static func usesMacCatalystRunBundle(for request: BuildRequest) -> Bool {
-    request.destination?.platform == .macCatalyst
+  /// Whether running `request` needs the application-bundle arrangement.
+  /// UIKit serves scenes only to a Catalyst process launched from a bundle
+  /// path, so `swift run`'s bare products-directory executable is never
+  /// sufficient there. Xcode application targets also run this way on the
+  /// native Mac destination: their asset catalogs, localizations and bundle
+  /// identity live in the assembled `.app` rather than beside SwiftPM's bare
+  /// executable.
+  public static func usesApplicationRunBundle(for request: BuildRequest) -> Bool {
+    if request.destination?.platform == .macCatalyst { return true }
+    guard request.runAsApplication else { return false }
+    return request.destination == nil || request.destination?.platform == .macOS
   }
 
   /// The executable a Mac Catalyst run builds and copies into its bundle.
@@ -1170,10 +1175,10 @@ public struct SwiftPMDriver: Sendable {
   }
 
   /// Builds and runs the package's executable, streaming output to
-  /// `console`. The program inherits the terminal. Mac Catalyst runs build
-  /// first and start the copied executable from an application bundle,
-  /// because UIKit's scene service does not recognize the bare
-  /// products-directory executable as an application.
+  /// `console`. The program inherits the terminal. Application runs build
+  /// first and start the copied executable from an application bundle: UIKit's
+  /// scene service requires it on Catalyst, and Xcode application targets need
+  /// the bundle's resource arrangement on the native Mac destination too.
   public func run(_ request: BuildRequest, arguments programArguments: [String] = []) async throws {
     try Self.requirePackage(at: request.package)
     let manifest = try await manifest(for: request.package, using: request)
@@ -1184,7 +1189,7 @@ public struct SwiftPMDriver: Sendable {
       productsBeforeBuild = try await binPath(for: runRequest)
     }
 
-    if Self.usesMacCatalystRunBundle(for: runRequest) {
+    if Self.usesApplicationRunBundle(for: runRequest) {
       let plan = try macCatalystRunPlan(
         for: runRequest, arguments: programArguments, kiosModules: kiosModules)
       if let productsBeforeBuild {
@@ -1211,13 +1216,28 @@ public struct SwiftPMDriver: Sendable {
         throw KCodeError.artifactMissing("the executable `\(plan.executableName)` at \(builtExecutable.path)")
       }
       let bundleDescription = MacCatalystRunBundle(
-        executableName: plan.executableName, destination: runRequest.destination)
+        executableName: plan.executableName,
+        destination: runRequest.destination,
+        infoPlistTemplate: runRequest.applicationInfoPlist ??
+          Bundler.infoPlistTemplate(in: runRequest.package, destination: runRequest.destination),
+        bundleIdentifier: runRequest.applicationBundleIdentifier,
+        version: runRequest.applicationVersion,
+        buildNumber: runRequest.applicationBuildNumber)
       let applications = derivedData(for: runRequest)
         .appending(path: "Applications", directoryHint: .isDirectory)
-      try bundleDescription.install(executable: builtExecutable, in: applications)
+      let installedBundle = try bundleDescription.install(executable: builtExecutable, in: applications)
+      let bundleResources = installedBundle.appending(path: "Contents/Resources", directoryHint: .isDirectory)
+      if let applicationResources = runRequest.applicationResources {
+        try Bundler.copyResourceTreeContents(from: applicationResources, into: bundleResources)
+      }
+      try Bundler.copySwiftPMResourceBundles(from: products, into: bundleResources)
+      try await Bundler(driver: self).compileAssetCatalogs(in: bundleResources, for: runRequest)
 
       var command = plan.runCommand
       try await addKiosRuntimeEnvironment(to: &command, for: runRequest, products: products)
+      if ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_PATH"]?.isEmpty != false {
+        command.environment["PACKAGE_RESOURCE_BUNDLE_PATH"] = bundleResources.path
+      }
       console(command.invocation)
       let status = try await ProcessRunner.run(command)
       guard status == 0 else {

@@ -13,7 +13,16 @@ public enum XcodebuildCompat {
   ) async -> Int32 {
     let console = driver.console
     do {
-      let request = try XcodebuildRequest(arguments: arguments)
+      var request = try XcodebuildRequest(arguments: arguments)
+      if let projectURL = request.project {
+        let project = try XcodeProject(url: projectURL)
+        request.package = try project.synthesizePackage(
+          in: driver.derivedDataStore,
+          platform: request.destination?.platform)
+        if let target = request.target, let application = project.target(named: target) {
+          request.target = application.moduleName
+        }
+      }
       switch request.action {
       case .version:
         stdout("KCode \(KCodeVersion.current)")

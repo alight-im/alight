@@ -66,6 +66,24 @@ public struct BuildRequest: Sendable {
   /// Build settings captured in compatibility mode (`SETTING=value`). KCode
   /// records them for `-showBuildSettings` but does not act on them.
   public var settings: [String: String]
+  /// Whether `kcode run` starts the executable from an application bundle.
+  /// Xcode application targets need their resources and bundle identity even
+  /// when the platform does not impose Catalyst's scene-service requirement.
+  public var runAsApplication: Bool
+  /// The application's `Info.plist` template, when the input project carries
+  /// one. Build variables in it are resolved when the run bundle is assembled.
+  public var applicationInfoPlist: URL?
+  /// Resources belonging directly to the input application's main bundle,
+  /// already arranged in bundle layout by the project reader. SwiftPM package
+  /// resources are separate; copying these into a target would change the
+  /// bundle unchanged source code looks up.
+  public var applicationResources: URL?
+  /// The bundle identifier recorded by an input application project.
+  public var applicationBundleIdentifier: String?
+  /// The marketing version recorded by an input application project.
+  public var applicationVersion: String?
+  /// The build number recorded by an input application project.
+  public var applicationBuildNumber: String?
 
   /// Creates a request to build `package`, a directory containing
   /// `Package.swift`.
@@ -90,5 +108,11 @@ public struct BuildRequest: Sendable {
     codeCoverage = false
     resultBundle = nil
     settings = [:]
+    runAsApplication = false
+    applicationInfoPlist = nil
+    applicationResources = nil
+    applicationBundleIdentifier = nil
+    applicationVersion = nil
+    applicationBuildNumber = nil
   }
 }

@@ -42,13 +42,30 @@ public struct MacCatalystRunPlan: Sendable, Equatable {
 struct MacCatalystRunBundle: Sendable, Equatable {
   /// The executable's file name and the bundle's base name.
   var executableName: String
-  /// The minimum system version written into the bundle.
-  var minimumSystemVersion: String
+  /// The destination the executable was built for.
+  var destination: Destination?
+  /// The input application's `Info.plist` template, when one exists.
+  var infoPlistTemplate: URL?
+  /// Bundle metadata recorded by the input application project.
+  var bundleIdentifierOverride: String?
+  var version: String?
+  var buildNumber: String?
 
   /// Creates the bundle description for an executable and destination.
-  init(executableName: String, destination: Destination?) {
+  init(
+    executableName: String,
+    destination: Destination?,
+    infoPlistTemplate: URL? = nil,
+    bundleIdentifier: String? = nil,
+    version: String? = nil,
+    buildNumber: String? = nil
+  ) {
     self.executableName = executableName
-    minimumSystemVersion = destination?.osVersion ?? Platform.macCatalyst.defaultOSVersion
+    self.destination = destination
+    self.infoPlistTemplate = infoPlistTemplate
+    bundleIdentifierOverride = bundleIdentifier
+    self.version = version
+    self.buildNumber = buildNumber
   }
 
   /// The bundle directory inside `applicationsDirectory`.
@@ -79,7 +96,7 @@ struct MacCatalystRunBundle: Sendable, Equatable {
     let macOS = contents.appending(path: "MacOS", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
     try FileManager.default.copyItem(at: executable, to: macOS.appending(path: executableName))
-    try Data(infoPlist.utf8).write(to: contents.appending(path: "Info.plist"))
+    try infoPlistData().write(to: contents.appending(path: "Info.plist"))
     return bundle
   }
 
@@ -128,48 +145,44 @@ struct MacCatalystRunBundle: Sendable, Equatable {
   }
 
   /// The property list UIKit reads when deciding whether the process is a
-  /// scene-capable Catalyst application. SwiftPM resource bundles do not
-  /// move into this directory: they remain in the products directory named
-  /// by `PACKAGE_RESOURCE_BUNDLE_PATH`.
-  var infoPlist: String {
-    """
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-        <key>CFBundleExecutable</key>
-        <string>\(Self.xmlEscaped(executableName))</string>
-        <key>CFBundleIdentifier</key>
-        <string>\(Self.xmlEscaped(bundleIdentifier))</string>
-        <key>CFBundleName</key>
-        <string>\(Self.xmlEscaped(executableName))</string>
-        <key>CFBundlePackageType</key>
-        <string>APPL</string>
-        <key>CFBundleShortVersionString</key>
-        <string>1.0</string>
-        <key>CFBundleVersion</key>
-        <string>1</string>
-        <key>CFBundleSupportedPlatforms</key>
-        <array>
-            <string>MacOSX</string>
-        </array>
-        <key>LSMinimumSystemVersion</key>
-        <string>\(Self.xmlEscaped(minimumSystemVersion))</string>
-        <key>UIDeviceFamily</key>
-        <array>
-            <integer>2</integer>
-            <integer>6</integer>
-        </array>
-        <key>UIApplicationSupportsIndirectInputEvents</key>
-        <true/>
-        <key>UIApplicationSceneManifest</key>
-        <dict>
-            <key>UIApplicationSupportsMultipleScenes</key>
-            <true/>
-        </dict>
-    </dict>
-    </plist>
-    """
+  /// scene-capable application. An input project's plist supplies its own
+  /// metadata; the executable and bundle keys are completed here, and the
+  /// scene keys stay present on the native Mac destination too because the
+  /// KiOS SwiftUI runtime uses the same scene model there.
+  func infoPlistData() throws -> Data {
+    let base = try Bundler.infoPlistData(
+      name: executableName,
+      identifier: bundleIdentifierOverride ?? bundleIdentifier,
+      version: version ?? "1.0",
+      buildNumber: buildNumber ?? "1",
+      executable: executableName,
+      destination: destination,
+      template: infoPlistTemplate,
+      identifierOverride: bundleIdentifierOverride)
+    var format = PropertyListSerialization.PropertyListFormat.xml
+    let object = try PropertyListSerialization.propertyList(from: base, options: [], format: &format)
+    guard var dictionary = object as? [String: Any] else {
+      throw KCodeError.invalidArgument("the assembled application Info.plist is not a dictionary")
+    }
+    if dictionary["CFBundleSupportedPlatforms"] == nil {
+      dictionary["CFBundleSupportedPlatforms"] = ["MacOSX"]
+    }
+    if dictionary["LSMinimumSystemVersion"] == nil {
+      dictionary["LSMinimumSystemVersion"] = destination?.osVersion ?? Platform.macCatalyst.defaultOSVersion
+    }
+    if dictionary["UIDeviceFamily"] == nil {
+      dictionary["UIDeviceFamily"] = [2, 6]
+    }
+    if dictionary["UIApplicationSupportsIndirectInputEvents"] == nil {
+      dictionary["UIApplicationSupportsIndirectInputEvents"] = true
+    }
+    var sceneManifest = dictionary["UIApplicationSceneManifest"] as? [String: Any] ?? [:]
+    if sceneManifest["UIApplicationSupportsMultipleScenes"] == nil {
+      sceneManifest["UIApplicationSupportsMultipleScenes"] = true
+    }
+    dictionary["UIApplicationSceneManifest"] = sceneManifest
+    return try PropertyListSerialization.data(
+      fromPropertyList: dictionary, format: .xml, options: 0)
   }
 
   /// A stable local-run bundle identifier. This is not a distribution
@@ -190,14 +203,4 @@ struct MacCatalystRunBundle: Sendable, Equatable {
     return "kcode.\(leaf)"
   }
 
-  /// Escapes the five XML property-list metacharacters. Ampersand is
-  /// replaced first so later replacements are not escaped again.
-  static func xmlEscaped(_ string: String) -> String {
-    string
-      .replacingOccurrences(of: "&", with: "&amp;")
-      .replacingOccurrences(of: "<", with: "&lt;")
-      .replacingOccurrences(of: ">", with: "&gt;")
-      .replacingOccurrences(of: "\"", with: "&quot;")
-      .replacingOccurrences(of: "'", with: "&apos;")
-  }
 }

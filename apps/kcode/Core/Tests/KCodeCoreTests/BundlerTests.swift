@@ -89,6 +89,53 @@ struct BundlerTests {
     #expect(explicitPlist["CFBundleIdentifier"] as? String == "com.example.commandline")
   }
 
+  @Test func swiftPMResourceBundlesMoveIntoApplicationResources() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-bundler-resources-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let products = root.appending(path: "products", directoryHint: .isDirectory)
+    let resourceBundle = products.appending(path: "FoodTruckKit_FoodTruckKit.resources", directoryHint: .isDirectory)
+    let darwinResourceBundle = products.appending(path: "FoodTruck_FoodTruck.bundle", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: resourceBundle, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: darwinResourceBundle, withIntermediateDirectories: true)
+    try Data("resource bytes".utf8).write(to: resourceBundle.appending(path: "payload.txt"))
+    try Data("darwin resource bytes".utf8).write(to: darwinResourceBundle.appending(path: "payload.txt"))
+    try Data("not a resource bundle".utf8).write(to: products.appending(path: "FoodTruck"))
+    let applicationResources = root.appending(path: "Contents/Resources", directoryHint: .isDirectory)
+
+    try Bundler.copySwiftPMResourceBundles(from: products, into: applicationResources)
+
+    let copied = applicationResources
+      .appending(path: "FoodTruckKit_FoodTruckKit.resources/payload.txt")
+    let copiedDarwin = applicationResources
+      .appending(path: "FoodTruck_FoodTruck.bundle/payload.txt")
+    #expect(try Data(contentsOf: copied) == Data("resource bytes".utf8))
+    #expect(try Data(contentsOf: copiedDarwin) == Data("darwin resource bytes".utf8))
+    #expect(!FileManager.default.fileExists(atPath: applicationResources.appending(path: "FoodTruck").path))
+  }
+
+  @Test func assetCatalogOutputBelongsToItsResourceBundleRoot() throws {
+    let resources = URL(filePath: "/tmp/App.app/Contents/Resources", directoryHint: .isDirectory)
+    let kitBundle = resources.appending(path: "FoodTruckKit_FoodTruckKit.resources", directoryHint: .isDirectory)
+    let darwinKitBundle = resources.appending(path: "FoodTruckKit_FoodTruckKit.bundle", directoryHint: .isDirectory)
+    let nestedCatalog = kitBundle.appending(path: "App/Assets.xcassets", directoryHint: .isDirectory)
+    let nestedDarwinCatalog = darwinKitBundle.appending(path: "App/Assets.xcassets", directoryHint: .isDirectory)
+    let rootCatalog = resources.appending(path: "Assets.xcassets", directoryHint: .isDirectory)
+
+    #expect(Bundler.resourceCatalogOutputRoot(for: nestedCatalog, resourcesRoot: resources) == kitBundle)
+    #expect(Bundler.resourceCatalogOutputRoot(for: nestedDarwinCatalog, resourcesRoot: resources) == darwinKitBundle.appending(path: "Contents/Resources", directoryHint: .isDirectory))
+    #expect(Bundler.resourceCatalogOutputRoot(for: rootCatalog, resourcesRoot: resources) == resources)
+    #expect(Bundler.assetCatalogPlatform(for: nil) == "macosx")
+    #expect(Bundler.assetCatalogPlatform(for: Destination(platform: .macOS)) == "macosx")
+    #expect(Bundler.assetCatalogPlatform(for: Destination(platform: .iOS)) == "iphoneos")
+  }
+
   @Test func packageInfoKlistSuppliesTheBundleIdentity() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-bundler-klist-\(UUID().uuidString)", directoryHint: .isDirectory)
