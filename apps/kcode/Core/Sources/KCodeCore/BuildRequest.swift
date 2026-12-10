@@ -84,6 +84,10 @@ public struct BuildRequest: Sendable {
   public var applicationVersion: String?
   /// The build number recorded by an input application project.
   public var applicationBuildNumber: String?
+  /// The app icon asset name recorded by an input application project.
+  public var assetCatalogAppIconName: String?
+  /// The global accent-color asset name recorded by an input application project.
+  public var assetCatalogAccentColorName: String?
 
   /// Creates a request to build `package`, a directory containing
   /// `Package.swift`.
@@ -114,5 +118,7 @@ public struct BuildRequest: Sendable {
     applicationBundleIdentifier = nil
     applicationVersion = nil
     applicationBuildNumber = nil
+    assetCatalogAppIconName = nil
+    assetCatalogAccentColorName = nil
   }
 }

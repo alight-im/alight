@@ -100,7 +100,9 @@ public struct Bundler: Sendable {
     // SwiftPM resource bundles are products beside the executable. A real application bundle carries
     // them in `Contents/Resources`, where SwiftPM's generated `Bundle.module` lookup expects them.
     try Self.copySwiftPMResourceBundles(from: bin, into: resourceDestination)
-    try await compileAssetCatalogs(in: resourceDestination, for: request)
+    try await compileAssetCatalogs(
+      in: resourceDestination, for: request,
+      applicationInfoPlist: contents.appending(path: "Info.plist"))
     return app
   }
 
@@ -109,7 +111,7 @@ public struct Bundler: Sendable {
   /// `Bundle.module` looks there; catalogs outside one are compiled into the application's own
   /// `Contents/Resources`. The source catalog directories are removed after successful compilation,
   /// matching the application-layout contract instead of shipping the authoring inputs twice.
-  func compileAssetCatalogs(in resources: URL, for request: BuildRequest) async throws {
+  func compileAssetCatalogs(in resources: URL, for request: BuildRequest, applicationInfoPlist: URL) async throws {
     let catalogs = try Self.assetCatalogs(in: resources)
     guard !catalogs.isEmpty else { return }
     let actool = try assetCatalogCompiler(for: request)
@@ -124,16 +126,13 @@ public struct Bundler: Sendable {
       let staging = FileManager.default.temporaryDirectory
         .appending(path: "kcode-actool-\(UUID().uuidString)", directoryHint: .isDirectory)
       try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-      var arguments = [
-        "--output-format", "human-readable-text",
-        "--notices", "--warnings", "--errors",
-        "--platform", Self.assetCatalogPlatform(for: request.destination),
-      ]
-      if let version = request.destination?.osVersion {
-        arguments += ["--minimum-deployment-target", version]
-      }
-      arguments += ["--compile", staging.path]
-      arguments += group.catalogs.map(\.path)
+      let includeApplicationAssets = group.output.standardizedFileURL == resources.standardizedFileURL
+      let partialInfoPlist = includeApplicationAssets
+        ? FileManager.default.temporaryDirectory.appending(path: "kcode-actool-partial-\(UUID().uuidString).plist")
+        : nil
+      let arguments = Self.assetCatalogArguments(
+        for: request, output: staging, catalogs: group.catalogs,
+        includeApplicationAssets: includeApplicationAssets, partialInfoPlist: partialInfoPlist)
       let command = Command(executable: actool.path, arguments: arguments)
       driver.console(command.display)
       let status = try await ProcessRunner.run(command) { driver.console($0) }
@@ -150,10 +149,64 @@ public struct Bundler: Sendable {
         try FileManager.default.copyItem(at: staging.appending(path: entry), to: destination)
       }
       try FileManager.default.removeItem(at: staging)
+      if let partialInfoPlist {
+        try Self.mergeAssetCatalogPartialPlist(at: partialInfoPlist, into: applicationInfoPlist)
+        try? FileManager.default.removeItem(at: partialInfoPlist)
+      }
       for catalog in group.catalogs {
         try FileManager.default.removeItem(at: catalog)
       }
     }
+  }
+
+  /// The actool invocation arguments for one catalog group. The icon and
+  /// accent-color names are build settings in an Xcode application target;
+  /// without forwarding them the same catalog compiles without the icon and
+  /// accent entries Xcode puts in the application bundle.
+  static func assetCatalogArguments(
+    for request: BuildRequest, output: URL, catalogs: [URL], includeApplicationAssets: Bool,
+    partialInfoPlist: URL?
+  ) -> [String] {
+    var arguments = [
+      "--output-format", "human-readable-text",
+      "--notices", "--warnings", "--errors",
+      "--platform", assetCatalogPlatform(for: request.destination),
+    ]
+    if let version = request.destination?.osVersion {
+      arguments += ["--minimum-deployment-target", version]
+    }
+    if includeApplicationAssets {
+      if let partialInfoPlist {
+        arguments += ["--output-partial-info-plist", partialInfoPlist.path]
+      }
+      if let appIcon = request.assetCatalogAppIconName, !appIcon.isEmpty {
+        arguments += ["--app-icon", appIcon]
+      }
+      if let accentColor = request.assetCatalogAccentColorName, !accentColor.isEmpty {
+        arguments += ["--accent-color", accentColor]
+      }
+    }
+    arguments += ["--compile", output.path]
+    arguments += catalogs.map(\.path)
+    return arguments
+  }
+
+  /// Merges the icon and accent-color keys actool writes for an application catalog into the bundle's Info.plist.
+  static func mergeAssetCatalogPartialPlist(at partial: URL, into infoPlist: URL) throws {
+    guard FileManager.default.fileExists(atPath: partial.path) else { return }
+    let partialObject = try PropertyListSerialization.propertyList(
+      from: Data(contentsOf: partial), options: [], format: nil)
+    guard let partialPlist = partialObject as? [String: Any], !partialPlist.isEmpty else { return }
+    let infoObject = try PropertyListSerialization.propertyList(
+      from: Data(contentsOf: infoPlist), options: [], format: nil)
+    guard var applicationPlist = infoObject as? [String: Any] else {
+      throw KCodeError.invalidArgument("\(infoPlist.path) is not a dictionary property list")
+    }
+    for (key, value) in partialPlist {
+      applicationPlist[key] = value
+    }
+    let data = try PropertyListSerialization.data(fromPropertyList: applicationPlist, format: .xml, options: 0)
+    try data.write(to: infoPlist)
   }
 
   /// Every asset-catalog authoring directory under `resources`, in stable order.

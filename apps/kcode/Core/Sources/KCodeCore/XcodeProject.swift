@@ -69,6 +69,10 @@ public struct XcodeProject: Sendable {
     public var generatesInfoPlist: Bool
     /// Expanded `INFOPLIST_KEY_*` build settings keyed by their build-setting names.
     public var infoPlistSettings: [String: String]
+    /// The app icon asset name Xcode passes to the asset compiler.
+    public var appIconName: String?
+    /// The global accent-color asset name Xcode passes to the asset compiler.
+    public var accentColorName: String?
   }
 
   /// The `.xcodeproj` wrapper URL.
@@ -271,7 +275,9 @@ public struct XcodeProject: Sendable {
         version: expanded(settings["MARKETING_VERSION"]),
         buildNumber: expanded(settings["CURRENT_PROJECT_VERSION"]),
         generatesInfoPlist: Self.truthyBuildSetting(expanded(settings["GENERATE_INFOPLIST_FILE"])),
-        infoPlistSettings: infoPlistSettings
+        infoPlistSettings: infoPlistSettings,
+        appIconName: expanded(settings["ASSETCATALOG_COMPILER_APPICON_NAME"]),
+        accentColorName: expanded(settings["ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME"])
       ))
     }
     self.targets = targets

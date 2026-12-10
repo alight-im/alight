@@ -136,6 +136,69 @@ struct BundlerTests {
     #expect(Bundler.assetCatalogPlatform(for: Destination(platform: .iOS)) == "iphoneos")
   }
 
+  @Test func assetCatalogArgumentsCarryXcodeIconAndAccentNames() throws {
+    var request = BuildRequest(package: URL(filePath: "/tmp/Package", directoryHint: .isDirectory))
+    request.destination = Destination(platform: .macCatalyst)
+    request.assetCatalogAppIconName = "AppIcon"
+    request.assetCatalogAccentColorName = "AccentColor"
+    let catalog = URL(filePath: "/tmp/Assets.xcassets", directoryHint: .isDirectory)
+    let output = URL(filePath: "/tmp/actool-output", directoryHint: .isDirectory)
+
+    let partial = URL(filePath: "/tmp/actool-partial.plist")
+    let arguments = Bundler.assetCatalogArguments(
+      for: request, output: output, catalogs: [catalog], includeApplicationAssets: true,
+      partialInfoPlist: partial)
+    let resourceBundleArguments = Bundler.assetCatalogArguments(
+      for: request, output: output, catalogs: [catalog], includeApplicationAssets: false,
+      partialInfoPlist: nil)
+
+    #expect(arguments.contains("--app-icon"))
+    #expect(arguments.contains("AppIcon"))
+    #expect(arguments.contains("--accent-color"))
+    #expect(arguments.contains("AccentColor"))
+    #expect(Array(arguments.suffix(3)) == ["--compile", output.path, catalog.path])
+    #expect(arguments.contains("--output-partial-info-plist"))
+    #expect(arguments.contains(partial.path))
+    #expect(!resourceBundleArguments.contains("--app-icon"))
+    #expect(!resourceBundleArguments.contains("--accent-color"))
+    #expect(!resourceBundleArguments.contains("--output-partial-info-plist"))
+  }
+
+  @Test func assetCatalogPartialPlistMergesIntoApplicationInfoPlist() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-bundler-partial-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let info = root.appending(path: "Info.plist")
+    let partial = root.appending(path: "partial.plist")
+    try PropertyListSerialization.data(
+      fromPropertyList: ["CFBundleIdentifier": "com.example.app"], format: .xml, options: 0
+    ).write(to: info)
+    try PropertyListSerialization.data(
+      fromPropertyList: [
+        "CFBundleIconFile": "AppIcon",
+        "CFBundleIconName": "AppIcon",
+        "NSAccentColorName": "AccentColor",
+      ], format: .xml, options: 0
+    ).write(to: partial)
+
+    try Bundler.mergeAssetCatalogPartialPlist(at: partial, into: info)
+
+    let object = try PropertyListSerialization.propertyList(
+      from: Data(contentsOf: info), options: [], format: nil)
+    let plist = try #require(object as? [String: Any])
+    #expect(plist["CFBundleIdentifier"] as? String == "com.example.app")
+    #expect(plist["CFBundleIconFile"] as? String == "AppIcon")
+    #expect(plist["CFBundleIconName"] as? String == "AppIcon")
+    #expect(plist["NSAccentColorName"] as? String == "AccentColor")
+  }
+
   @Test func packageInfoKlistSuppliesTheBundleIdentity() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-bundler-klist-\(UUID().uuidString)", directoryHint: .isDirectory)

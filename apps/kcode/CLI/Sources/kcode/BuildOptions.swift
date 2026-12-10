@@ -132,6 +132,8 @@ struct BuildOptions: ParsableArguments {
         request.applicationBundleIdentifier = application.bundleIdentifier
         request.applicationVersion = application.version
         request.applicationBuildNumber = application.buildNumber
+        request.assetCatalogAppIconName = application.appIconName
+        request.assetCatalogAccentColorName = application.accentColorName
       }
     }
     return request

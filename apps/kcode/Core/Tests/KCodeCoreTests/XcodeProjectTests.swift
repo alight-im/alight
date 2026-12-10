@@ -58,6 +58,8 @@ struct XcodeProjectTests {
           "INFOPLIST_KEY_UILaunchScreen_Generation": "YES",
           "INFOPLIST_KEY_UISupportedInterfaceOrientations": "UIInterfaceOrientationPortrait",
           "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad": "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
+          "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
+          "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor",
           "PRODUCT_BUNDLE_IDENTIFIER": "com.example.${DISAMBIGUATOR}My-App",
           "MARKETING_VERSION": "2.1",
           "CURRENT_PROJECT_VERSION": "7",
@@ -88,6 +90,8 @@ struct XcodeProjectTests {
     #expect(target.infoPlist == "App/Info.plist")
     #expect(target.generatesInfoPlist)
     #expect(target.infoPlistSettings["INFOPLIST_KEY_CFBundleDisplayName"] == "My App")
+    #expect(target.appIconName == "AppIcon")
+    #expect(target.accentColorName == "AccentColor")
     #expect(target.bundleIdentifier == "com.example.My-App")
     #expect(target.version == "2.1")
     #expect(target.buildNumber == "7")

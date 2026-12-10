@@ -1246,7 +1246,9 @@ public struct SwiftPMDriver: Sendable {
         try Bundler.copyResourceTreeContents(from: applicationResources, into: bundleResources)
       }
       try Bundler.copySwiftPMResourceBundles(from: products, into: bundleResources)
-      try await Bundler(driver: self).compileAssetCatalogs(in: bundleResources, for: runRequest)
+      try await Bundler(driver: self).compileAssetCatalogs(
+        in: bundleResources, for: runRequest,
+        applicationInfoPlist: installedBundle.appending(path: "Contents/Info.plist"))
 
       var command = plan.runCommand
       try await addKiosRuntimeEnvironment(to: &command, for: runRequest, products: products)
