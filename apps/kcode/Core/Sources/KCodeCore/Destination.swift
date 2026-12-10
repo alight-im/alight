@@ -112,15 +112,13 @@ public struct Destination: Sendable, Equatable {
     return ["--triple", triple]
   }
 
-  /// Compiler and linker flags every iOS-family build needs, independent of
-  /// how the destination was spelled: cross-import overlays are part of the
-  /// platform's module shape, and its products link the C++ runtime.
+  /// Linker flags every iOS-family build needs, independent of how the
+  /// destination was spelled. Cross-import overlay enablement is a KiOS
+  /// module-shape input rather than an iOS-family destination input, so it is
+  /// emitted with the KiOS support flags for native macOS destinations too.
   public var iOSFamilySwiftPMFlags: [String] {
     guard platform.isIOSFamily else { return [] }
-    return [
-      "-Xswiftc", "-Xfrontend", "-Xswiftc", "-enable-cross-import-overlays",
-      "-Xlinker", "-lc++",
-    ]
+    return ["-Xlinker", "-lc++"]
   }
 
   /// Compiler flags SwiftPM's native build engine needs for a versioned

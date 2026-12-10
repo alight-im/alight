@@ -147,7 +147,7 @@ struct KiosBuild: AsyncParsableCommand {
     let target = buildDestination?.targetTriple ?? "the host"
     let excludedNames = Set(excluded)
     let includedNames = included.isEmpty ? nil : Set(included)
-    let incompleteNames = try tree.incompletePackageDirectories().map(\.lastPathComponent)
+    let incompleteNames = try tree.incompletePackageDirectories(including: includedNames).map(\.lastPathComponent)
     let knownNames = Set(tree.packages.map(\.lastPathComponent) + incompleteNames)
     let unknown = (excluded + included).filter { name in !knownNames.contains(name) }
     guard unknown.isEmpty else {

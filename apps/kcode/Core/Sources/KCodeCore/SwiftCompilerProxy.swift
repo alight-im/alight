@@ -513,6 +513,10 @@ public enum SwiftCompilerProxy {
         index += 2
       } else if argument == "-DKIOS_OPEN_SOURCE_FOUNDATION" {
         index += 1
+      } else if argument == "-Xfrontend", next == "-disable-objc-attr-requires-foundation-module" {
+        index += 2
+      } else if argument == "-disable-objc-attr-requires-foundation-module" {
+        index += 1
       } else {
         output.append(argument)
         index += 1

@@ -67,6 +67,7 @@ struct SwiftCompilerProxyTests {
         "-L", modules.path,
         "-fmodule-map-file", "\(modules.path)/ClangModules/CK/include/module.modulemap",
         "-DKIOS_OPEN_SOURCE_FOUNDATION",
+        "-Xfrontend", "-disable-objc-attr-requires-foundation-module",
         "-Xfrontend", "-import-module", "-Xfrontend", "FoundationNetworking",
         "-import-module", "FoundationXML",
         "-Xfrontend", "-import-module", "-Xfrontend", "Darwin",
@@ -84,6 +85,7 @@ struct SwiftCompilerProxyTests {
     #expect(transformed.contains("arm64-apple-macosx26.0"))
     #expect(!transformed.contains(modules.path))
     #expect(!transformed.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
+    #expect(!transformed.contains("-disable-objc-attr-requires-foundation-module"))
     #expect(!transformed.contains("FoundationNetworking"))
     #expect(!transformed.contains("FoundationXML"))
     #expect(transformed.contains("Darwin"))

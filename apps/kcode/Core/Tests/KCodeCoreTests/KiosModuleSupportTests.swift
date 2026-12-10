@@ -81,6 +81,8 @@ struct KiosModuleSupportTests {
     let tree = try #require(KiosTree(at: root))
     #expect(
       try tree.incompletePackageDirectories().map(\.lastPathComponent) == ["KEmpty", "KZeroFilled", "KZeroed"])
+    #expect(try tree.incompletePackageDirectories(including: ["KComplete"]).isEmpty)
+    #expect(try tree.incompletePackageDirectories(including: ["KZeroed"]).map(\.lastPathComponent) == ["KZeroed"])
     #expect(throws: KCodeError.self) {
       try tree.requireCompletePackagesForBuild(excluding: [], including: nil)
     }
@@ -248,6 +250,29 @@ struct KiosModuleSupportTests {
     #expect(!unbuiltPackages.contains(framework))
   }
 
+  @Test func crossImportOverlaysInstallTheirAppleModuleSpellingAndReplaceStaleEntries() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-cross-import-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let package = root.appending(path: "KAppIntents", directoryHint: .isDirectory)
+    let declaration = package.appending(
+      path: "CrossImport/AppIntents.swiftcrossimport/SwiftUI.swiftoverlay")
+    let modules = root.appending(path: "modules", directoryHint: .isDirectory)
+    let stale = modules.appending(path: "Stale.swiftcrossimport", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(
+      at: declaration.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+    try Data("---\nversion: 1\nmodules:\n  - name: _AppIntents_SwiftUI\n".utf8)
+      .write(to: declaration)
+
+    try KiosCrossImportOverlays.install(packages: [package], into: modules)
+
+    let installed = modules.appending(
+      path: "AppIntents.swiftcrossimport/SwiftUI.swiftoverlay")
+    #expect(
+      try String(contentsOf: installed, encoding: .utf8).contains("_AppIntents_SwiftUI")
+        && !FileManager.default.fileExists(atPath: stale.path))
+  }
+
   @Test func macroToolsJoinTheCompileCommand() throws {
     let fixture = try Fixture()
     let tool = try fixture.addTool("KSwiftUICoreMacros-tool")
@@ -275,6 +300,7 @@ struct KiosModuleSupportTests {
       for: BuildRequest(package: URL(fileURLWithPath: "/tmp/p")), kiosModules: modules)
 
     #expect(command.arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
+    #expect(command.arguments.contains("-disable-objc-attr-requires-foundation-module"))
     #expect(command.arguments.contains("FoundationNetworking"))
     #expect(command.arguments.contains("FoundationXML"))
     #if canImport(Darwin)
@@ -394,12 +420,14 @@ struct KiosModuleSupportTests {
 
   @Test func aggregateArchivesLinkInDependencyOrder() throws {
     let fixture = try Fixture()
+    let bootstrap = fixture.addFile(KiosPortableImageBootstrap.objectName)
+    let fallbacks = fixture.addFile(KiosPortableImageBootstrap.fallbackObjectName)
     let foundation = fixture.addFile("libKiosOpenSourceFoundation.a")
     let frameworks = fixture.addFile("libKiosFrameworkSet.a")
     let driver = SwiftPMDriver(console: .quiet)
 
     let archives = driver.linkerArchives(in: [fixture.modules])
-    #expect(archives == [frameworks, foundation])
+    #expect(archives == [bootstrap, fallbacks, frameworks, foundation])
 
     let modules = KiosModuleSet(
       directories: [fixture.modules], modules: [], linkerArchives: archives)
@@ -407,10 +435,14 @@ struct KiosModuleSupportTests {
       for: BuildRequest(package: fixture.root), kiosModules: modules)
     let frameworkIndex = command.arguments.firstIndex(of: frameworks.path)
     let foundationIndex = command.arguments.firstIndex(of: foundation.path)
+    let bootstrapIndex = command.arguments.firstIndex(of: bootstrap.path)
+    #expect(bootstrapIndex != nil)
     #expect(frameworkIndex != nil)
     #expect(foundationIndex != nil)
-    if let frameworkIndex, let foundationIndex {
+    if let bootstrapIndex, let frameworkIndex, let foundationIndex {
+      #expect(bootstrapIndex < frameworkIndex)
       #expect(frameworkIndex < foundationIndex)
+      #expect(command.arguments[bootstrapIndex - 1] == "-Xlinker")
       #expect(command.arguments[frameworkIndex - 1] == "-Xlinker")
       #expect(command.arguments[foundationIndex - 1] == "-Xlinker")
     }

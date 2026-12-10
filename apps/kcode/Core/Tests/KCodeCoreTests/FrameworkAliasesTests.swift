@@ -13,10 +13,23 @@ struct FrameworkAliasesTests {
     #expect(FrameworkAliases.alias(for: "Speech")?.kiosModule == "KSpeech")
   }
 
-  @Test func foundationIsNotAliased() {
+  @Test func applicationServiceAliases() {
+    #expect(FrameworkAliases.alias(for: "ActivityKit")?.kiosModule == "KActivityKit")
+    #expect(FrameworkAliases.alias(for: "AppIntents")?.kiosModule == "KAppIntents")
+    #expect(FrameworkAliases.alias(for: "Charts")?.kiosModule == "KCharts")
+    #expect(FrameworkAliases.alias(for: "Combine")?.kiosModule == "KCombine")
+    #expect(FrameworkAliases.alias(for: "MapKit")?.kiosModule == "KMapKit")
+    #expect(FrameworkAliases.alias(for: "WeatherKit")?.kiosModule == "KWeatherKit")
+  }
+
+  @Test func foundationModulesAreNotAliased() {
     // KFoundation replaces the toolchain's Foundation outright; a module
-    // alias would point imports at a module that never exists.
+    // alias would point imports at a module that never exists. Replacement
+    // Foundation carries a Swift overlay named CoreFoundation, so that
+    // platform spelling resolves directly instead of aliasing to the Clang
+    // implementation target.
     #expect(FrameworkAliases.alias(for: "Foundation") == nil)
+    #expect(FrameworkAliases.alias(for: "CoreFoundation") == nil)
   }
 
   @Test func aliasesAreUnique() {

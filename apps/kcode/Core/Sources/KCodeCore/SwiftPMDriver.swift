@@ -267,11 +267,12 @@ public struct SwiftPMDriver: Sendable {
     manifest: PackageManifest
   ) async throws -> KiosModuleSet {
     let directories = try kiosModuleDirectories(for: request)
+    let modules = manifest.dependencyClosure(
+      product: request.product, target: request.target)
+      .union(modules(in: directories))
     return KiosModuleSet(
       directories: directories,
-      modules: manifest.dependencyClosure(
-        product: request.product, target: request.target)
-        .union(modules(in: directories)),
+      modules: modules,
       macroPlugins: macroPlugins(in: directories),
       linkerArchives: linkerArchives(in: directories)
     )
@@ -328,7 +329,13 @@ public struct SwiftPMDriver: Sendable {
   /// file because Apple's Foundation includes that API in one module.
   static func openSourceFoundationFlags(modules: Set<String>, destination: Destination?) -> [String] {
     guard modules.contains("Foundation") else { return [] }
-    var flags = ["-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION"]
+    var flags = [
+      "-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      // The replacement NSObject is Swift-rooted rather than inherited from the Objective-C
+      // runtime's NSObject. Swift's usual Foundation requirement would reject every @objc
+      // class rooted there; the replacement object model is the Foundation being compiled.
+      "-Xswiftc", "-Xfrontend", "-Xswiftc", "-disable-objc-attr-requires-foundation-module",
+    ]
     var implicitModules = ["FoundationNetworking", "FoundationXML"].filter { modules.contains($0) }
     // A host build is an Apple one when KCode itself runs on an Apple
     // platform; Linux, Windows, Android and web hosts do not have a Darwin
@@ -489,7 +496,15 @@ public struct SwiftPMDriver: Sendable {
     let frameworkModules = Set(FrameworkAliases.all.map(\.kiosModule))
     var flags = frameworkModules.isDisjoint(with: kiosModules.modules)
       ? []
-      : ["-Xswiftc", "-enable-library-evolution"]
+      : [
+        "-Xswiftc", "-enable-library-evolution",
+        // Apple's integration modules are cross-import overlays (for example
+        // `_AppIntents_SwiftUI` when AppIntents and SwiftUI are both loaded).
+        // That module-shape rule is not specific to iOS-family destinations:
+        // native macOS apps such as Food Truck resolve the same overlay when
+        // compiling against the KiOS replacement modules.
+        "-Xswiftc", "-Xfrontend", "-Xswiftc", "-enable-cross-import-overlays",
+      ]
     flags += macroPluginFlags(kiosModules.macroPlugins)
     flags += openSourceFoundationFlags(modules: kiosModules.modules, destination: destination)
     for archive in kiosModules.linkerArchives {

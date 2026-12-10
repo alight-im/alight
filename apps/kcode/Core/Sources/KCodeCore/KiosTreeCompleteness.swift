@@ -6,10 +6,14 @@ extension KiosTree {
   /// tree's directory entries before its package contents are fetched; those
   /// directories are not buildable packages, and treating the tree as only
   /// its hydrated subset would silently produce an incomplete SDK.
-  public func incompletePackageDirectories() throws -> [URL] {
+  public func incompletePackageDirectories(including: Set<String>? = nil) throws -> [URL] {
     let entries = try FileManager.default.contentsOfDirectory(atPath: url.path)
     var incomplete: [URL] = []
     for entry in entries where entry.hasPrefix("K") && !entry.hasPrefix(".") {
+      // A narrow framework-set build is responsible only for its requested roots. In a plain-folder
+      // Cairn workspace even reading another directory's placeholder manifest can materialize it, so
+      // filter by name before any file content is touched.
+      if let including, !including.contains(entry) { continue }
       let package = url.appending(path: entry, directoryHint: .isDirectory)
       var isDirectory = ObjCBool(false)
       guard FileManager.default.fileExists(atPath: package.path, isDirectory: &isDirectory),
@@ -36,7 +40,7 @@ extension KiosTree {
   /// for its requested roots, so unrelated unhydrated frameworks can stay
   /// unfetched during bring-up.
   public func requireCompletePackagesForBuild(excluding: Set<String>, including: Set<String>?) throws {
-    let incomplete = try incompletePackageDirectories()
+    let incomplete = try incompletePackageDirectories(including: including)
       .filter { package in
         let name = package.lastPathComponent
         guard !excluding.contains(name) else { return false }

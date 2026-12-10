@@ -172,11 +172,89 @@ public struct KiosTree: Sendable {
     }
   }
 
+  /// Swift compiler arguments forwarded through `-Xswiftc` in a raw SwiftPM
+  /// argument list. Build-level options are deliberately not included.
+  static func forwardedSwiftCompilerArguments(_ arguments: [String]) -> [String] {
+    var compilerArguments: [String] = []
+    var index = arguments.startIndex
+    while index < arguments.endIndex {
+      if arguments[index] == "-Xswiftc", arguments.index(after: index) < arguments.endIndex {
+        compilerArguments.append(arguments[arguments.index(after: index)])
+        index = arguments.index(index, offsetBy: 2)
+      } else {
+        index = arguments.index(after: index)
+      }
+    }
+    return compilerArguments
+  }
+
   /// SwiftPM arguments every framework-set build carries before caller-supplied flags.
   static func frameworkBuildSwiftFlags(_ callerFlags: [String]) -> [String] {
+    var flags: [String] = []
+
+    // SwiftPM's default swiftbuild planning can otherwise combine several primary files in one frontend and
+    // carry `-g` into it even when caller-supplied `-Xswiftc` flags ask otherwise. The integrated driver and
+    // SwiftPM's own debug-info setting are therefore build-plan inputs, not compiler-forwarded flags: they keep
+    // large framework targets memory-bounded without suppressing or weakening diagnostics. A caller that
+    // deliberately supplies a debug-info setting replaces the default.
+    if !callerFlags.contains("--use-integrated-swift-driver") {
+      flags.append("--use-integrated-swift-driver")
+    }
+    if !callerFlags.contains("-debug-info-format") {
+      flags += ["-debug-info-format", "none"]
+    }
+
     // KiOS framework modules are an ABI-carrying Apple-framework replacement, not package-private build products.
     // Library evolution is therefore part of the framework-set build itself rather than a caller-supplied option.
-    ["-Xswiftc", "-enable-library-evolution"] + callerFlags
+    flags += ["-Xswiftc", "-enable-library-evolution"]
+
+    // SwiftBuild appends its own `-enable-batch-mode` and `-j` after forwarded compiler flags, so forwarding
+    // `-disable-batch-mode` or `-j 1` does not survive build planning. A batch size limit of one does survive:
+    // batching remains enabled in name, but every frontend receives exactly one primary file while `--jobs`
+    // continues to control SwiftPM's independent operation concurrency. Explicit caller-supplied batching replaces this
+    // default.
+    let compilerFlags = forwardedSwiftCompilerArguments(callerFlags)
+    let batchControlFlags: Set<String> = [
+      "-enable-batch-mode", "-driver-batch-count", "-driver-batch-size-limit",
+    ]
+    if !compilerFlags.contains(where: batchControlFlags.contains) {
+      flags += ["-Xswiftc", "-driver-batch-size-limit", "-Xswiftc", "1"]
+    }
+    return flags + callerFlags
+  }
+
+  /// Compile inputs that make the umbrella's own Foundation replacement
+  /// visible to the framework-set build. The define selects the source
+  /// branches that cannot use the platform Foundation or CoreFoundation;
+  /// the C shim and ICU module inputs are the ones the replacement
+  /// Foundation's serialized module references. `icuModuleMap` is nil only
+  /// on the first bootstrap compile, before SwiftPM has generated it.
+  static func openSourceFoundationCompileFlags(
+    tree: URL,
+    scratchDirectory: URL,
+    sqliteModuleMap: URL?,
+    icuModuleMap: URL?,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> [String] {
+    let icuPackage = environment["KIOS_FOUNDATION_ICU_PATH"].flatMap { path in
+      path.isEmpty ? nil : URL(fileURLWithPath: path)
+    } ?? scratchDirectory.appending(path: "checkouts/swift-foundation-icu", directoryHint: .isDirectory)
+    let cshims = tree.appending(
+      path: "ThirdParty/swift-foundation/Sources/_FoundationCShims/include/module.modulemap")
+    var flags = [
+      "-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      "-Xswiftc", "-Xfrontend", "-Xswiftc", "-disable-objc-attr-requires-foundation-module",
+      "-Xcc", "-I\(icuPackage.appending(path: "icuSources/include", directoryHint: .isDirectory).path)",
+    ]
+    if let icuModuleMap {
+      flags += ["-Xcc", "-fmodule-map-file=\(icuModuleMap.path)"]
+    }
+    flags += SwiftPMDriver.curlIncludeFlags(environment: environment)
+    if let sqliteModuleMap {
+      flags += ["-Xcc", "-fmodule-map-file=\(sqliteModuleMap.path)"]
+    }
+    flags += ["-Xcc", "-fmodule-map-file=\(cshims.path)"]
+    return flags
   }
 
   /// Builds every framework package in the tree and collects its
@@ -236,19 +314,59 @@ public struct KiosTree: Sendable {
     request.buildSystem = buildSystem
     request.jobs = jobs
     let scratch = driver.derivedData(for: request)
-    var extraSwiftFlags = Self.frameworkBuildSwiftFlags(extraSwiftFlags)
-    if umbrella.packages.contains("KFoundation") {
-      extraSwiftFlags = SwiftPMDriver.curlIncludeFlags(
-        environment: ProcessInfo.processInfo.environment) + extraSwiftFlags
+    let baseSwiftFlags = Self.frameworkBuildSwiftFlags(extraSwiftFlags)
+    let sqliteMap: URL? = KiosClangModules.sqliteNeedsModuleShim(for: destination)
+      ? try KiosClangModules.prepareSQLiteShim(in: scratch)
+      : nil
+    let includesOpenSourceFoundation = umbrella.packages.contains("KFoundation")
+    let productsForLayout = try await driver.binPath(for: request)
+    let icuMap = KiosClangModules.foundationICUGeneratedModuleMap(
+      scratchDirectory: scratch,
+      productsDirectory: productsForLayout,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination)
+    let bootstrapHasICUMap = FileManager.default.fileExists(atPath: icuMap.path)
+
+    var seenPackageDirectories: Set<String> = []
+    let packageDirectories = (umbrella.packages.map { url.appending(path: $0, directoryHint: .isDirectory) }
+      + (includesOpenSourceFoundation ? try openSourceFoundationImplementationPackages() : []))
+      .filter { seenPackageDirectories.insert($0.standardizedFileURL.path).inserted }
+
+    func foundationFlags(includeICUMap: Bool) throws -> [String] {
+      let packageModules = try KiosClangModules.packageModules(
+        in: packageDirectories,
+        scratchDirectory: scratch,
+        productsDirectory: productsForLayout,
+        buildSystem: buildSystem,
+        configuration: configuration,
+        destination: destination,
+        excluding: ["_FoundationCShims", "_FoundationICU"])
+      return Self.openSourceFoundationCompileFlags(
+        tree: url,
+        scratchDirectory: scratch,
+        sqliteModuleMap: sqliteMap,
+        icuModuleMap: includeICUMap ? icuMap : nil)
+        + KiosClangModules.flags(for: packageModules)
+        + baseSwiftFlags
     }
-    if KiosClangModules.sqliteNeedsModuleShim(for: destination) {
-      let sqliteMap = try KiosClangModules.prepareSQLiteShim(in: scratch)
+
+    var extraSwiftFlags = baseSwiftFlags
+    if includesOpenSourceFoundation {
+      extraSwiftFlags = try foundationFlags(includeICUMap: bootstrapHasICUMap)
+    } else if let sqliteMap {
       extraSwiftFlags += ["-Xcc", "-fmodule-map-file=\(sqliteMap.path)"]
     }
     request.extraSwiftFlags = extraSwiftFlags
     if let bootstrap = Self.openSourceFoundationBootstrapRequest(for: request, packages: umbrella.packages) {
       driver.console("Building the open-source Foundation before the framework set")
       try await driver.build(bootstrap)
+      // The bootstrap creates generated Clang module maps as well as the ICU
+      // map on a first build. Recompute the framework-set inputs unconditionally
+      // so every transitive C module the replacement Foundation exposes is an
+      // explicit Clang input, not an accidental target-order dependency.
+      request.extraSwiftFlags = try foundationFlags(
+        includeICUMap: FileManager.default.fileExists(atPath: icuMap.path))
     }
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)
@@ -325,6 +443,7 @@ public struct KiosTree: Sendable {
       configuration: configuration,
       destination: destination,
       into: modules)
+    try KiosCrossImportOverlays.install(packages: clangPackages, into: modules)
     try KiosClangModules.installFoundationICU(
       scratchDirectory: scratch,
       productsDirectory: bin,
@@ -426,17 +545,23 @@ public struct KiosTree: Sendable {
       productsByPackage[identity] = libraries
     }
 
+    if names.contains("KFoundation") {
+      // The bootstrap stops at the replacement Foundation itself. Depending on
+      // KFoundation here would also build sibling frameworks, whose unordered
+      // Foundation imports defeat the bootstrap's purpose.
+      packageLines.append("    .package(path: \"../../ThirdParty/swift-corelibs-foundation\"),")
+    }
+
     let integrationModules = Self.missingAppleSwiftUIIntegrationModules(productsByPackage: productsByPackage)
     let targetDependencyLines = productLines + integrationModules.map { "        \"\($0.module)\"," }
     var targetBlocks: [String] = []
     if names.contains("KFoundation") {
-      let condition = conditionsByPackage["KFoundation"] ?? ""
       targetBlocks.append(
         """
             .target(
               name: "\(Self.openSourceFoundationBootstrapTarget)",
               dependencies: [
-                .product(name: "KFoundation", package: "KFoundation"\(condition))
+                .product(name: "Foundation", package: "swift-corelibs-foundation")
               ],
               path: "Sources/\(Self.openSourceFoundationBootstrapTarget)"
             )
@@ -467,8 +592,16 @@ public struct KiosTree: Sendable {
         """)
     }
 
+    var layoutPackages = selection.covered
+    if names.contains("KFoundation") {
+      layoutPackages.append(contentsOf: try openSourceFoundationImplementationPackages())
+    }
+    var seenLayoutPackages: Set<String> = []
+    layoutPackages = layoutPackages.filter {
+      seenLayoutPackages.insert($0.standardizedFileURL.path).inserted
+    }
     let layoutFingerprint = DerivedDataStore.fingerprint(
-      selection.covered.flatMap { sourceLayoutEntries(in: $0) }.sorted().joined(separator: "\u{0}"))
+      layoutPackages.flatMap { sourceLayoutEntries(in: $0) }.sorted().joined(separator: "\u{0}"))
     let manifest = """
       // swift-tools-version: 6.4
       // Generated by `kcode kios build`: builds the selected KiOS packages as one graph.
@@ -526,6 +659,18 @@ public struct KiosTree: Sendable {
         of: package, using: driver, toolchain: toolchain)
     }
     return (directory, names, packageDependencies)
+  }
+
+  /// The local implementation packages the open-source Foundation product
+  /// carries outside the K-framework dependency closure. They are part of the
+  /// bootstrap architecture rather than independent selected frameworks, so
+  /// their source layout and Clang modules must join the umbrella explicitly.
+  func openSourceFoundationImplementationPackages() throws -> [URL] {
+    try Self.vendoredPackages(in: url) + [
+      "KCoreGraphics",
+      "KIOSurface",
+    ].map { url.appending(path: $0, directoryHint: .isDirectory) }
+      .filter { FileManager.default.fileExists(atPath: $0.path) }
   }
 
   /// The regular files below a package's `Sources` directory, relative to

@@ -24,6 +24,8 @@ public struct XcodebuildRequest: Sendable, Equatable {
   /// The package directory, from `-package`, or the directory containing
   /// the `-project`/`-workspace` path. Nil means the current directory.
   public var package: URL?
+  /// The `.xcodeproj` wrapper named by `-project`, when one was given.
+  public var project: URL?
   /// `-scheme`.
   public var scheme: String?
   /// `-target`.
@@ -67,6 +69,7 @@ public struct XcodebuildRequest: Sendable, Equatable {
   public init(arguments: [String]) throws {
     action = .build
     package = nil
+    project = nil
     scheme = nil
     target = nil
     configuration = nil
@@ -130,9 +133,11 @@ public struct XcodebuildRequest: Sendable, Equatable {
         switch option {
         case "-package":
           package = URL(fileURLWithPath: value)
-        case "-project", "-workspace":
-          // KCode builds packages, so it builds the package that contains
-          // the .xcodeproj/.xcworkspace rather than the project itself.
+        case "-project":
+          let url = URL(fileURLWithPath: value)
+          project = url
+          package = url.deletingLastPathComponent()
+        case "-workspace":
           package = URL(fileURLWithPath: value).deletingLastPathComponent()
         case "-scheme": scheme = value
         case "-target": target = value

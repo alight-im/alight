@@ -25,7 +25,9 @@ public struct FrameworkAlias: Sendable, Equatable {
 /// on compile against Kios with no edits. `Foundation` is deliberately
 /// absent: `KFoundation` replaces the toolchain's Foundation rather than
 /// aliasing it, which is a workspace-level (`--kios-toolchain`) concern,
-/// not a module alias.
+/// not a module alias. `CoreFoundation` is likewise absent: replacement
+/// Foundation carries a Swift overlay module of that platform spelling,
+/// which re-exports the implementation Clang target.
 public enum FrameworkAliases {
   /// Every alias KCode injects, in a stable order.
   public static let all: [FrameworkAlias] = [
@@ -125,6 +127,14 @@ public enum FrameworkAliases {
     FrameworkAlias("PDFKit"),
     FrameworkAlias("WebKit"),
     FrameworkAlias("BackgroundTasks"),
+    // Application services used by SwiftUI apps outside the curated UIKit
+    // umbrella itself.
+    FrameworkAlias("ActivityKit"),
+    FrameworkAlias("AppIntents"),
+    FrameworkAlias("Charts"),
+    FrameworkAlias("Combine"),
+    FrameworkAlias("MapKit"),
+    FrameworkAlias("WeatherKit"),
   ]
 
   /// Aliases as `-Xswiftc` arguments for `swift build` and `swift test`:

@@ -256,14 +256,69 @@ enum KiosClangModules {
   /// importable: the exact `-fmodule-map-file` and include-search flags the
   /// script harness passes while compiling Harmony.
   static func flags(for moduleDirectories: [URL]) throws -> [String] {
+    try flags(for: modules(in: moduleDirectories))
+  }
+
+  /// SwiftPM arguments for an exact Clang-module set.
+  ///
+  /// Include directories stay after the SDK include path. Some replacement modules mirror system include
+  /// namespaces (Kos carries `os/*.h`); an ordinary `-I` would let those headers satisfy system headers such as
+  /// Darwin's `<os/base.h>` and make the SDK's Synchronization module unloadable. Explicit module-map lookup still
+  /// resolves each replacement module's own headers, while `-idirafter` remains available for umbrella includes.
+  static func flags(for modules: [KiosClangModule]) -> [String] {
     var flags: [String] = []
-    for module in try modules(in: moduleDirectories) {
+    for module in modules {
       flags += [
         "-Xcc", "-fmodule-map-file=\(module.moduleMap.path)",
-        "-Xcc", "-I\(module.includeDirectory.path)",
+        "-Xcc", "-idirafter", "-Xcc", module.includeDirectory.path,
       ]
     }
     return flags
+  }
+
+  /// The Clang modules carried by source packages in one umbrella graph.
+  ///
+  /// Framework targets import `Foundation` without a manifest edge because
+  /// that is the Apple module spelling. Once the replacement Foundation
+  /// re-exports KiOS implementation modules, their transitive C modules are
+  /// therefore outside SwiftPM's target dependency graph and must be explicit
+  /// Clang inputs. Both source module maps and SwiftPM's generated maps for
+  /// public C targets are included; `excluding` names the Foundation inputs
+  /// the open-source Foundation flags already supply.
+  static func packageModules(
+    in packages: [URL],
+    scratchDirectory: URL,
+    productsDirectory: URL,
+    buildSystem: BuildSystem?,
+    configuration: BuildConfiguration,
+    destination: Destination?,
+    excluding: Set<String> = []
+  ) throws -> [KiosClangModule] {
+    var modules: [KiosClangModule] = []
+    var names: Set<String> = []
+    for include in try includeTrees(in: packages) where !excluding.contains(include.name) {
+      modules.append(KiosClangModule(
+        name: include.name,
+        includeDirectory: include.directory,
+        moduleMap: include.directory.appending(path: "module.modulemap")))
+      names.insert(include.name)
+    }
+
+    let generated = try generatedModuleMaps(
+      scratchDirectory: scratchDirectory,
+      productsDirectory: productsDirectory,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination)
+    for map in generated.sorted(by: { $0.target < $1.target }) {
+      guard !names.contains(map.target), !excluding.contains(map.target),
+            let include = publicIncludeDirectory(for: map.target, in: packages)
+      else { continue }
+      modules.append(KiosClangModule(
+        name: map.target, includeDirectory: include, moduleMap: map.moduleMap))
+      names.insert(map.target)
+    }
+    return modules.sorted { $0.name < $1.name }
   }
 
   /// Whether `path` is an existing directory.
@@ -302,6 +357,39 @@ enum KiosClangModules {
     return spellings
   }
 
+  /// The module map SwiftPM generates for open-source Foundation's ICU
+  /// target in the selected build layout, whether or not the build has
+  /// already produced it. The umbrella build needs this path before the
+  /// first bootstrap compile so an existing map reaches that compile and the
+  /// framework-set compile with the same flag order.
+  static func foundationICUGeneratedModuleMap(
+    scratchDirectory: URL,
+    productsDirectory: URL,
+    buildSystem: BuildSystem?,
+    configuration: BuildConfiguration,
+    destination: Destination?
+  ) -> URL {
+    if buildSystem == .native {
+      return productsDirectory
+        .appending(path: "_FoundationICU.build", directoryHint: .isDirectory)
+        .appending(path: "module.modulemap")
+    }
+
+    // Swift Build suffixes intermediates with the same platform variant it
+    // adds to the products folder (`Debug-maccatalyst`, `Debug-iphonesimulator`).
+    let products = productsDirectory.lastPathComponent
+    var variant = ""
+    if products.hasPrefix(configuration.rawValue) {
+      variant = String(products.dropFirst(configuration.rawValue.count))
+    }
+    if variant.isEmpty, destination?.targetTriple?.hasSuffix("-macabi") == true {
+      variant = "-maccatalyst"
+    }
+    return scratchDirectory
+      .appending(path: "out/Intermediates.noindex/GeneratedModuleMaps\(variant)", directoryHint: .isDirectory)
+      .appending(path: "_FoundationICU.modulemap")
+  }
+
   /// The generated module maps of the build layout `buildSystem` produces.
   /// Native keeps them in `<target>.build` beside the products; Swift Build
   /// collects them in `out/Intermediates.noindex/GeneratedModuleMaps` (with
@@ -327,19 +415,12 @@ enum KiosClangModules {
         .filter { FileManager.default.fileExists(atPath: $0.moduleMap.path) }
     }
 
-    // Swift Build suffixes intermediates with the same platform variant it
-    // adds to the products folder (`Debug-maccatalyst`, `Debug-iphonesimulator`).
-    // Deriving it there keeps every cross platform covered, not only Mac Catalyst.
-    let products = productsDirectory.lastPathComponent
-    var variant = ""
-    if products.hasPrefix(configuration.rawValue) {
-      variant = String(products.dropFirst(configuration.rawValue.count))
-    }
-    if variant.isEmpty, destination?.targetTriple?.hasSuffix("-macabi") == true {
-      variant = "-maccatalyst"
-    }
-    let generatedRoot = scratchDirectory
-      .appending(path: "out/Intermediates.noindex/GeneratedModuleMaps\(variant)", directoryHint: .isDirectory)
+    let generatedRoot = foundationICUGeneratedModuleMap(
+      scratchDirectory: scratchDirectory,
+      productsDirectory: productsDirectory,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination).deletingLastPathComponent()
     guard FileManager.default.fileExists(atPath: generatedRoot.path) else { return [] }
     return try FileManager.default.contentsOfDirectory(atPath: generatedRoot.path)
       .filter { $0.hasSuffix(".modulemap") }
