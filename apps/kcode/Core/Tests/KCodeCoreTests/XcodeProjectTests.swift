@@ -50,6 +50,14 @@ struct XcodeProjectTests {
           "MACOSX_DEPLOYMENT_TARGET": "13.3",
           "IPHONEOS_DEPLOYMENT_TARGET": "16.4",
           "INFOPLIST_FILE": "App/Info.plist",
+          "GENERATE_INFOPLIST_FILE": "YES",
+          "INFOPLIST_KEY_CFBundleDisplayName": "My App",
+          "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.food-and-drink",
+          "INFOPLIST_KEY_UIApplicationSceneManifest_Generation": "YES",
+          "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents": "YES",
+          "INFOPLIST_KEY_UILaunchScreen_Generation": "YES",
+          "INFOPLIST_KEY_UISupportedInterfaceOrientations": "UIInterfaceOrientationPortrait",
+          "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad": "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
           "PRODUCT_BUNDLE_IDENTIFIER": "com.example.${DISAMBIGUATOR}My-App",
           "MARKETING_VERSION": "2.1",
           "CURRENT_PROJECT_VERSION": "7",
@@ -78,6 +86,8 @@ struct XcodeProjectTests {
     #expect(target.resources == ["App/Assets.xcassets", "App/en.lproj/Localizable.strings"])
     #expect(target.compilationConditions == ["EXTRA_FEATURE"])
     #expect(target.infoPlist == "App/Info.plist")
+    #expect(target.generatesInfoPlist)
+    #expect(target.infoPlistSettings["INFOPLIST_KEY_CFBundleDisplayName"] == "My App")
     #expect(target.bundleIdentifier == "com.example.My-App")
     #expect(target.version == "2.1")
     #expect(target.buildNumber == "7")
@@ -97,6 +107,22 @@ struct XcodeProjectTests {
     #expect(!FileManager.default.fileExists(
       atPath: package.appending(path: "Sources/MyApp/Resources/Assets.xcassets/Contents.json").path))
     #expect(FileManager.default.fileExists(atPath: package.appending(path: "ApplicationInfo/MyApp.plist").path))
+    let applicationInfoObject = try PropertyListSerialization.propertyList(
+      from: Data(contentsOf: package.appending(path: "ApplicationInfo/MyApp.plist")),
+      format: nil)
+    let applicationInfo = try #require(applicationInfoObject as? [String: Any])
+    #expect(applicationInfo["NSSupportsLiveActivities"] as? Bool == true)
+    #expect(applicationInfo["CFBundleDisplayName"] as? String == "My App")
+    #expect(applicationInfo["LSApplicationCategoryType"] as? String == "public.app-category.food-and-drink")
+    #expect(applicationInfo["UIApplicationSupportsIndirectInputEvents"] as? Bool == true)
+    #expect(applicationInfo["UILaunchScreen"] as? [String: Any] != nil)
+    #expect(applicationInfo["UISupportedInterfaceOrientations"] as? [String] == ["UIInterfaceOrientationPortrait"])
+    #expect(applicationInfo["UISupportedInterfaceOrientations~ipad"] as? [String] == [
+      "UIInterfaceOrientationLandscapeLeft",
+      "UIInterfaceOrientationLandscapeRight",
+    ])
+    let sceneManifest = try #require(applicationInfo["UIApplicationSceneManifest"] as? [String: Any])
+    #expect(sceneManifest["UIApplicationSupportsMultipleScenes"] as? Bool == true)
     let manifest = try String(contentsOf: package.appending(path: "Package.swift"), encoding: .utf8)
     #expect(manifest.contains(".executable(name: \"My App\", targets: [\"MyApp\"])"))
     #expect(manifest.contains(".define(\"EXTRA_FEATURE\")"))

@@ -65,6 +65,10 @@ public struct XcodeProject: Sendable {
     public var version: String?
     /// Build number recorded in the target's build settings.
     public var buildNumber: String?
+    /// Whether Xcode generates the application's Info.plist rather than using only a hand-written file.
+    public var generatesInfoPlist: Bool
+    /// Expanded `INFOPLIST_KEY_*` build settings keyed by their build-setting names.
+    public var infoPlistSettings: [String: String]
   }
 
   /// The `.xcodeproj` wrapper URL.
@@ -247,6 +251,10 @@ public struct XcodeProject: Sendable {
       func expanded(_ value: String?) -> String? {
         value.map { Self.expandingBuildVariables($0, variables: buildVariables) }
       }
+      let infoPlistSettings = settings.reduce(into: [String: String]()) { result, pair in
+        guard pair.key.hasPrefix("INFOPLIST_KEY_") else { return }
+        result[pair.key] = Self.expandingBuildVariables(pair.value, variables: buildVariables)
+      }
       targets.append(Target(
         name: name,
         productName: productName,
@@ -261,7 +269,9 @@ public struct XcodeProject: Sendable {
         infoPlist: expanded(settings["INFOPLIST_FILE"]),
         bundleIdentifier: expanded(settings["PRODUCT_BUNDLE_IDENTIFIER"]),
         version: expanded(settings["MARKETING_VERSION"]),
-        buildNumber: expanded(settings["CURRENT_PROJECT_VERSION"])
+        buildNumber: expanded(settings["CURRENT_PROJECT_VERSION"]),
+        generatesInfoPlist: Self.truthyBuildSetting(expanded(settings["GENERATE_INFOPLIST_FILE"])),
+        infoPlistSettings: infoPlistSettings
       ))
     }
     self.targets = targets
@@ -333,18 +343,28 @@ public struct XcodeProject: Sendable {
           to: applicationResources
         )
       }
-      if let infoPlist = target.infoPlist {
-        let source = infoPlist.hasPrefix("/")
-          ? URL(fileURLWithPath: infoPlist)
-          : projectRoot.appending(path: infoPlist)
-        guard fileManager.fileExists(atPath: source.path) else {
-          throw KCodeError.invalidArgument("Xcode project Info.plist \(infoPlist) does not exist at \(source.path)")
+      if target.infoPlist != nil || target.generatesInfoPlist || !target.infoPlistSettings.isEmpty {
+        var plist: [String: Any] = [:]
+        if let infoPlist = target.infoPlist {
+          let source = infoPlist.hasPrefix("/")
+            ? URL(fileURLWithPath: infoPlist)
+            : projectRoot.appending(path: infoPlist)
+          guard fileManager.fileExists(atPath: source.path) else {
+            throw KCodeError.invalidArgument("Xcode project Info.plist \(infoPlist) does not exist at \(source.path)")
+          }
+          var format = PropertyListSerialization.PropertyListFormat.xml
+          let object = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: source), options: [], format: &format)
+          guard let template = object as? [String: Any] else {
+            throw KCodeError.invalidArgument("Xcode project Info.plist \(source.path) does not contain a plist dictionary")
+          }
+          plist = template
         }
+        Self.mergeInfoPlistSettings(target.infoPlistSettings, into: &plist)
         let applicationInfo = packageRoot.appending(path: "ApplicationInfo", directoryHint: .isDirectory)
         try fileManager.createDirectory(at: applicationInfo, withIntermediateDirectories: true)
-        try fileManager.copyItem(
-          at: source,
-          to: applicationInfo.appending(path: "\(target.moduleName).plist"))
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: applicationInfo.appending(path: "\(target.moduleName).plist"))
       }
     }
 
@@ -472,6 +492,73 @@ public struct XcodeProject: Sendable {
     lines.append(")")
     lines.append("")
     return lines.joined(separator: "\n")
+  }
+
+  /// Merges Xcode's typed `INFOPLIST_KEY_*` settings into one application
+  /// plist. Xcode's build settings are strings, while the plist keys they
+  /// generate have Boolean or array types; the two small type tables here are
+  /// the keys Xcode's build system declares with those types. Unknown keys
+  /// remain strings, matching the plain-key default.
+  private static func mergeInfoPlistSettings(_ settings: [String: String], into plist: inout [String: Any]) {
+    let booleanKeys: Set<String> = [
+      "GCSupportsControllerUserInteraction",
+      "GCSupportsGameMode",
+      "ITSAppUsesNonExemptEncryption",
+      "LSBackgroundOnly",
+      "LSSupportsOpeningDocumentsInPlace",
+      "LSUIElement",
+      "MetalCaptureEnabled",
+      "NSSupportsLiveActivities",
+      "NSSupportsLiveActivitiesFrequentUpdates",
+      "UIApplicationSupportsIndirectInputEvents",
+      "UIRequiresFullScreen",
+      "UIStatusBarHidden",
+      "UISupportsDocumentBrowser",
+      "WKRunsIndependentlyOfCompanionApp",
+      "WKWatchOnly",
+    ]
+    let stringListKeys: Set<String> = [
+      "UIRequiredDeviceCapabilities",
+      "UISupportedInterfaceOrientations",
+      "UISupportedInterfaceOrientations~ipad",
+      "UISupportedInterfaceOrientations~iphone",
+      "WKSupportsLiveActivityLaunchAttributeTypes",
+    ]
+
+    for (setting, rawValue) in settings {
+      guard setting.hasPrefix("INFOPLIST_KEY_") else { continue }
+      var key = String(setting.dropFirst("INFOPLIST_KEY_".count))
+      if key.hasSuffix("_Generation") {
+        guard truthyBuildSetting(rawValue) else { continue }
+        let generatedKey = String(key.dropLast("_Generation".count))
+        if generatedKey == "UIApplicationSceneManifest" {
+          plist[generatedKey] = ["UIApplicationSupportsMultipleScenes": true]
+        } else {
+          plist[generatedKey] = [String: Any]()
+        }
+        continue
+      }
+      if key.hasSuffix("_iPad") {
+        key = key.dropLast("_iPad".count) + "~ipad"
+      } else if key.hasSuffix("_iPhone") {
+        key = key.dropLast("_iPhone".count) + "~iphone"
+      }
+      if booleanKeys.contains(key) {
+        plist[key] = truthyBuildSetting(rawValue)
+      } else if stringListKeys.contains(key) {
+        plist[key] = rawValue.split(whereSeparator: \.isWhitespace).map(String.init)
+      } else {
+        plist[key] = rawValue
+      }
+    }
+  }
+
+  /// Xcode's affirmative spellings in a Boolean build-setting value.
+  private static func truthyBuildSetting(_ value: String?) -> Bool {
+    switch value?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+    case "YES", "TRUE", "1": return true
+    default: return false
+    }
   }
 
   private static func copyDirectoryContents(from source: URL, to destination: URL) throws {
