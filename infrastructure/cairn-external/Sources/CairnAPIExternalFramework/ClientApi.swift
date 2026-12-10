@@ -34,6 +34,23 @@ public protocol ClientTransport: Sendable {
 /// server is still moving after two minutes, and cutting it off then
 /// failed whole fetches that were making progress. A transfer that keeps
 /// moving gets up to an hour.
+private final class HeaderPreservingRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    var redirected = request
+    for (name, value) in task.originalRequest?.allHTTPHeaderFields ?? [:]
+    where redirected.value(forHTTPHeaderField: name) == nil {
+      redirected.setValue(value, forHTTPHeaderField: name)
+    }
+    completionHandler(redirected)
+  }
+}
+
 public struct URLSessionTransport: ClientTransport {
   private let session: URLSession
 
@@ -48,7 +65,10 @@ public struct URLSessionTransport: ClientTransport {
     #if canImport(Darwin)
       configuration.waitsForConnectivity = false
     #endif
-    session = URLSession(configuration: configuration)
+    session = URLSession(
+      configuration: configuration,
+      delegate: HeaderPreservingRedirectDelegate(),
+      delegateQueue: nil)
   }
 
   public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
