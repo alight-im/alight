@@ -298,15 +298,23 @@ public struct SwiftPMDriver: Sendable {
     return plugins
   }
 
-  /// The aggregate KiOS archives in `directories`, in link order. The
-  /// framework-set archive comes first so references from framework objects
-  /// resolve against the Foundation archive after it.
+  /// The portable-image bootstrap objects and aggregate KiOS archives in `directories`, in link
+  /// order. The constructor object is a direct input first and the weak fallback object follows it
+  /// before the archives, so entry-point references are already satisfied and do not extract
+  /// framework archive members. The framework-set archive follows, and Foundation comes last so
+  /// framework references resolve against it.
   public func linkerArchives(in directories: [URL]) -> [URL] {
     var archives: [URL] = []
+    var seenPaths = Set<String>()
     for directory in directories {
-      for name in ["libKiosFrameworkSet.a", "libKiosOpenSourceFoundation.a"] {
+      for name in [
+        KiosPortableImageBootstrap.objectName,
+        KiosPortableImageBootstrap.fallbackObjectName,
+        "libKiosFrameworkSet.a",
+        "libKiosOpenSourceFoundation.a",
+      ] {
         let archive = directory.appending(path: name)
-        if FileManager.default.fileExists(atPath: archive.path) {
+        if FileManager.default.fileExists(atPath: archive.path), seenPaths.insert(archive.path).inserted {
           archives.append(archive)
         }
       }

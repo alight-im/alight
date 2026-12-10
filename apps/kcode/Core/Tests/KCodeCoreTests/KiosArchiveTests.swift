@@ -125,7 +125,13 @@ struct KiosArchiveTests {
 
   @Test func installRemovesStaleArchivesWhenTheirObjectSetsAreAbsent() async throws {
     let fixture = try Fixture()
-    for name in [KiosArchives.frameworkArchiveName, KiosArchives.foundationArchiveName] {
+    for name in [
+      KiosArchives.frameworkArchiveName,
+      KiosArchives.foundationArchiveName,
+      KiosPortableImageBootstrap.objectName,
+      KiosPortableImageBootstrap.fallbackObjectName,
+      KiosPortableImageBootstrap.stampName,
+    ] {
       try Data("stale\n".utf8).write(to: fixture.modules.appending(path: name))
     }
 
@@ -142,6 +148,12 @@ struct KiosArchiveTests {
       atPath: fixture.modules.appending(path: KiosArchives.frameworkArchiveName).path))
     #expect(!FileManager.default.fileExists(
       atPath: fixture.modules.appending(path: KiosArchives.foundationArchiveName).path))
+    #expect(!FileManager.default.fileExists(
+      atPath: fixture.modules.appending(path: KiosPortableImageBootstrap.objectName).path))
+    #expect(!FileManager.default.fileExists(
+      atPath: fixture.modules.appending(path: KiosPortableImageBootstrap.fallbackObjectName).path))
+    #expect(!FileManager.default.fileExists(
+      atPath: fixture.modules.appending(path: KiosPortableImageBootstrap.stampName).path))
   }
 
   @Test func installDoesNotReuseFoundationObjectsWhenTheGraphExcludesFoundation() async throws {

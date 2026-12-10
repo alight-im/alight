@@ -9,7 +9,9 @@ import Foundation
 /// slice and one for the KiOS frameworks. Keeping them separate preserves the
 /// link order the harness established: framework references resolve against
 /// Foundation, while Foundation's copy of KCoreGraphics and KIOSurface is not
-/// duplicated in the framework archive.
+/// duplicated in the framework archive. After the framework archive exists,
+/// archive installation also discovers portable-image registration entry points
+/// and stages the small direct-link objects used to execute them before program entry.
 enum KiosArchives {
   /// The archive of KiOS framework objects.
   static let frameworkArchiveName = "libKiosFrameworkSet.a"
@@ -96,6 +98,14 @@ enum KiosArchives {
     } else if FileManager.default.fileExists(atPath: frameworkArchive.path) {
       try FileManager.default.removeItem(at: frameworkArchive)
     }
+    try await KiosPortableImageBootstrap.install(
+      frameworkArchive: frameworkArchive,
+      productsDirectory: productsDirectory,
+      moduleDirectory: moduleDirectory,
+      destination: destination,
+      appleObjectFormat: appleObjects,
+      swiftExecutable: swiftExecutable,
+      environment: environment)
   }
 
   /// Whether the products use Mach-O objects. An explicit destination decides
@@ -244,6 +254,7 @@ enum KiosArchives {
   /// Swift toolchain's own `llvm-ar` (or one on `PATH`) and fall back to `ar`.
   /// `KCODE_LIBTOOL`, `KCODE_AR` and `KCODE_LD` are explicit
   /// overrides for unusual toolchains, not machine-specific configuration.
+  /// Image bootstrap generation likewise honors `KCODE_NM` and `KCODE_CC`.
   static func writeArchive(
     objects: [URL],
     to archive: URL,
