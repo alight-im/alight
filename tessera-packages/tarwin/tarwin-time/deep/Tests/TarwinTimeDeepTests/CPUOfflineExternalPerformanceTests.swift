@@ -90,9 +90,9 @@ final class DeepCPUOfflineExternalPerformanceTests: XCTestCase {
                         var threadDestinationKey = try XCTUnwrap(destinationLaneBox.lane.registerDeadlineSource(
                           token: 502, domain: .monotonic))
                         var systemSourceKey = try XCTUnwrap(sourceLaneBox.lane.registerDeadlineSource(
-                          token: 503, domain: .monotonic))
+                          token: 301, domain: .monotonic))
                         var systemDestinationKey = try XCTUnwrap(destinationLaneBox.lane.registerDeadlineSource(
-                          token: 504, domain: .monotonic))
+                          token: 302, domain: .monotonic))
                         let cpuEntries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(
                           capacity: 1_024)
                         defer { cpuEntries.deallocate() }
@@ -119,9 +119,14 @@ final class DeepCPUOfflineExternalPerformanceTests: XCTestCase {
                             }
                             XCTAssertEqual(threadBatch.moved, 1_024)
 
-                            let systemPlan = DeepSystemClockOfflineEvacuationPlan(
+                            guard let systemPlan = DeepSystemClockOfflineEvacuationPlan(
                               domain: .monotonic,
-                              sourceKey: systemSourceKey, destinationKey: systemDestinationKey)
+                              sourceKey: systemSourceKey, destinationKey: systemDestinationKey,
+                              sourceQueueIdentity: 301, destinationQueueIdentity: 302)
+                            else {
+                              XCTFail("forward system-clock plan construction failed")
+                              return
+                            }
                             let systemOutcome = unsafe systemPlan.evacuate(
                               sourceQueue: &systemSourceBox.queue,
                               destinationQueue: &systemDestinationBox.queue,
@@ -143,13 +148,12 @@ final class DeepCPUOfflineExternalPerformanceTests: XCTestCase {
                             threadSourceKey = nextThreadKey
                             registrationToken += 1
                             guard let nextSystemKey = sourceLaneBox.lane.registerDeadlineSource(
-                              token: registrationToken, domain: .monotonic)
+                              token: 301, domain: .monotonic)
                             else {
                               XCTFail("system source replacement registration failed")
                               return
                             }
                             systemSourceKey = nextSystemKey
-                            registrationToken += 1
                           } else {
                             let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
                               sourceKey: threadDestinationKey, destinationKey: threadSourceKey)
@@ -166,9 +170,14 @@ final class DeepCPUOfflineExternalPerformanceTests: XCTestCase {
                             }
                             XCTAssertEqual(threadBatch.moved, 1_024)
 
-                            let systemPlan = DeepSystemClockOfflineEvacuationPlan(
+                            guard let systemPlan = DeepSystemClockOfflineEvacuationPlan(
                               domain: .monotonic,
-                              sourceKey: systemDestinationKey, destinationKey: systemSourceKey)
+                              sourceKey: systemDestinationKey, destinationKey: systemSourceKey,
+                              sourceQueueIdentity: 302, destinationQueueIdentity: 301)
+                            else {
+                              XCTFail("backward system-clock plan construction failed")
+                              return
+                            }
                             let systemOutcome = unsafe systemPlan.evacuate(
                               sourceQueue: &systemDestinationBox.queue,
                               destinationQueue: &systemSourceBox.queue,
@@ -190,13 +199,12 @@ final class DeepCPUOfflineExternalPerformanceTests: XCTestCase {
                             threadDestinationKey = nextThreadKey
                             registrationToken += 1
                             guard let nextSystemKey = destinationLaneBox.lane.registerDeadlineSource(
-                              token: registrationToken, domain: .monotonic)
+                              token: 302, domain: .monotonic)
                             else {
                               XCTFail("system destination replacement registration failed")
                               return
                             }
                             systemDestinationKey = nextSystemKey
-                            registrationToken += 1
                           }
                           forward.toggle()
                         }

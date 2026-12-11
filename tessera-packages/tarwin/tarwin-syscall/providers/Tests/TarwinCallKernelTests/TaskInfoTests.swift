@@ -111,6 +111,18 @@ final class TaskInfoTests: XCTestCase {
     let launcher = host.process(handles: 16)
     let root = host.install(host.tasks.pointee.rootJob, in: launcher)
     var tasks = taskCalls(host, launcher)
+    var kernel = info(host, launcher)
+    let topic = UInt64(TarwinKind.job)
+    // The record's resident bytes are the footprint plus the kernel memory
+    // the tree charges for what a job owns (Tarwin §§9.1, 13.13): one member
+    // slot per process beneath it, and one job slot with its header per
+    // child job for as long as the child job's object exists. The root's
+    // baseline is the launcher's backing and member slot, which no call in
+    // this test resizes away.
+    let memberBytes = UInt64(MemoryLayout<JobMember>.stride)
+    let jobBytes = UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride)
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    let rootBaseline = word(host, 32)
     let outer = tasks.call(TarwinCall.jobCreate, [root, host.policy(footprint: 64 << 20)])
     XCTAssertEqual(outer.status, 0)
     let inner = tasks.call(TarwinCall.jobCreate, [outer.first, host.policy()])
@@ -121,8 +133,6 @@ final class TaskInfoTests: XCTestCase {
     let nested = host.process(handles: 4, in: innerObject)
     let nestedThread = host.thread(in: nested)
     let directThread = host.thread(in: direct)
-    var kernel = info(host, launcher)
-    let topic = UInt64(TarwinKind.job)
 
     XCTAssertTrue(host.tasks.pointee.setFootprint(of: direct, to: 10 << 20))
     XCTAssertTrue(host.tasks.pointee.setFootprint(of: nested, to: 30 << 20))
@@ -136,7 +146,7 @@ final class TaskInfoTests: XCTestCase {
     XCTAssertEqual(word(host, 8), host.tasks.pointee.rootJob.pointee.koid)
     XCTAssertEqual(half(host, 16), 1)
     XCTAssertEqual(half(host, 20), 1)
-    XCTAssertEqual(word(host, 32), 40 << 20)
+    XCTAssertEqual(word(host, 32), UInt64(40 << 20) + 2 * memberBytes + jobBytes)
     XCTAssertEqual(word(host, 40), 777)
     let active = half(host, 24)
 
@@ -145,16 +155,17 @@ final class TaskInfoTests: XCTestCase {
     XCTAssertEqual(word(host, 8), outerObject.pointee.koid)
     XCTAssertEqual(half(host, 16), 1)
     XCTAssertEqual(half(host, 20), 0)
-    XCTAssertEqual(word(host, 32), 30 << 20)
+    XCTAssertEqual(word(host, 32), UInt64(30 << 20) + memberBytes)
     XCTAssertEqual(word(host, 40), 0)
 
     // The root has no parent and holds everything.
     XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
     XCTAssertEqual(word(host, 8), 0)
-    XCTAssertEqual(word(host, 32), 40 << 20)
+    XCTAssertEqual(word(host, 32), rootBaseline + UInt64(40 << 20) + 2 * memberBytes + 2 * jobBytes)
 
     // A killed job is no longer active; once its processes have stopped it
-    // holds nothing and is in its last state.
+    // holds nothing but the child job object the launcher still names, and
+    // is in its last state.
     XCTAssertEqual(tasks.call(TarwinCall.jobKill, [outer.first]).status, 0)
     XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [outer.first, topic, 1, out, 256]).status, 0)
     let killing = half(host, 24)
@@ -162,13 +173,13 @@ final class TaskInfoTests: XCTestCase {
     XCTAssertTrue(
       host.tasks.pointee.threadStopped(nestedThread, of: nested, code: 0, machine: host.machine(0)))
     XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [outer.first, topic, 1, out, 256]).status, 0)
-    XCTAssertEqual(word(host, 32), 10 << 20)
+    XCTAssertEqual(word(host, 32), UInt64(10 << 20) + memberBytes + jobBytes)
     XCTAssertFalse(host.tasks.pointee.setFootprint(of: nested, to: 1 << 20))
     XCTAssertTrue(
       host.tasks.pointee.threadStopped(directThread, of: direct, code: 0, machine: host.machine(0)))
     XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [outer.first, topic, 1, out, 256]).status, 0)
     XCTAssertEqual(half(host, 16), 0)
-    XCTAssertEqual(word(host, 32), 0)
+    XCTAssertEqual(word(host, 32), jobBytes)
     XCTAssertNotEqual(half(host, 24), active)
     XCTAssertNotEqual(half(host, 24), killing)
   }

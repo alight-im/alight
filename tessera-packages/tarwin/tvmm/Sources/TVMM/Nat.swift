@@ -460,7 +460,7 @@ public final class TvmmNat {
       internet(frame[14...], segmented: sent.gsoType != 0)
     case 0x86dd:
       guestMac = Array(frame[6..<12])
-      internet6(frame[14...])
+      internet6(frame[14...], segmented: sent.gsoType != 0)
     default: break  // Other families: the link carries IPv4 and IPv6.
     }
   }

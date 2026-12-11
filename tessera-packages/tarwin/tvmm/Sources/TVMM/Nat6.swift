@@ -246,20 +246,24 @@ extension TvmmNat {
   // MARK: From the guest
 
   /// A frame of ethertype 86dd the guest sent. The payload-length
-  /// boundary is authoritative: bytes behind it are Ethernet padding.
-  func internet6(_ body: ArraySlice<UInt8>) {
+  /// boundary is authoritative for an ordinary datagram: bytes behind it
+  /// are Ethernet padding. A segmented packet is as long as its frame,
+  /// whatever its header says: the prototype header's own length field
+  /// cannot name the superframe, the segmentation metadata does.
+  func internet6(_ body: ArraySlice<UInt8>, segmented: Bool) {
     guard configuration.ipv6.enabled, configuration.ipv6.valid else { return }
     let base = body.startIndex
     guard body.count >= 40, body[base] >> 4 == 6 else { return }
     let stated = Int(natWord16(body, 4))
-    guard stated <= body.count - 40 else { return }
+    let payloadBytes = segmented ? body.count - 40 : stated
+    guard payloadBytes <= body.count - 40 else { return }
     guard let source = Nat6Address(body[(base + 8)..<(base + 24)]),
       let destination = Nat6Address(body[(base + 24)..<(base + 40)])
     else { return }
     arm6()
     var next = body[base + 6]
     var transport = base + 40
-    let end = base + 40 + stated
+    let end = base + 40 + payloadBytes
     // Length-encoded extension headers are walked; a fragmented packet's
     // pieces are not put together, so beyond a fragment header nothing of
     // the transport is known.

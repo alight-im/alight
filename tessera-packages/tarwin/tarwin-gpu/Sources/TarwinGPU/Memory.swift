@@ -91,7 +91,10 @@ public struct GpuProcessMappingFacts: Equatable {
 
   /// Facts of the older two-permission form. Execute means the same as read
   /// there because the form cannot separate them; the memory manager's
-  /// exact path uses the three-permission initializer below.
+  /// exact path uses the three-permission initializer below. The generic
+  /// value does not refuse a writable-executable fact: it records the CPU
+  /// permissions a trusted virtual-memory system reported, while TarwinMM's
+  /// protection set never produces that pair.
   public init?(
     process: ProcessKey, memory: UInt64, address: UInt64, offset: UInt64, bytes: UInt64,
     read: Bool, write: Bool
@@ -106,7 +109,7 @@ public struct GpuProcessMappingFacts: Equatable {
     read: Bool, write: Bool, execute: Bool
   ) {
     guard memory != 0, bytes != 0, bytes - 1 <= UInt64.max - address,
-      bytes - 1 <= UInt64.max - offset, read || write || execute, !(write && execute)
+      bytes - 1 <= UInt64.max - offset, read || write || execute
     else { return nil }
     self.process = process
     self.memory = memory

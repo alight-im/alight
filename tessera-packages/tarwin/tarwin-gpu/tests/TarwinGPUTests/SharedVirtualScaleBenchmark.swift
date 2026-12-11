@@ -8,7 +8,10 @@ import XCTest
 final class GpuSharedVirtualScaleBenchmarkTests: XCTestCase {
   private func cycleNanoseconds(populated: Int, rounds: Int) -> Double? {
     var result: Double?
-    accounting(footprint: UInt64(populated + 1) * 0x1000) { client, driver, tree, _, _, _ in
+    // The job ceiling also carries the fixed kernel memory of the job and
+    // member records themselves; one page keeps the benchmark measuring GPU
+    // bytes rather than object-registry occupancy.
+    accounting(footprint: UInt64(populated + 2) * 0x1000) { client, driver, tree, _, _, _ in
       let page = UInt64(0x1000), base = UInt64(0x1_0000_0000)
       let total = UInt64(populated + 1) * page
       guard case .installed(let name) = driver.install(client.header, rights: 0x200),

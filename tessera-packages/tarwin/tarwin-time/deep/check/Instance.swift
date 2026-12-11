@@ -1241,9 +1241,9 @@ public func checkCPUOfflineExternalAdapterInstance(
     let processSourceKey = sourceLane.registerDeadlineSource(token: 403, domain: .monotonic),
     let processDestinationKey = destinationLane.registerDeadlineSource(
       token: 404, domain: .monotonic),
-    let systemSourceKey = sourceLane.registerDeadlineSource(token: 405, domain: .monotonic),
+    let systemSourceKey = sourceLane.registerDeadlineSource(token: 305, domain: .monotonic),
     let systemDestinationKey = destinationLane.registerDeadlineSource(
-      token: 406, domain: .monotonic),
+      token: 306, domain: .monotonic),
     threadSource.arm(
       deadline: 100, consumedCPUTime: 0, at: now,
       tolerance: .strict, cookie: 901) != nil,
@@ -1256,6 +1256,16 @@ public func checkCPUOfflineExternalAdapterInstance(
   else { return 0 }
 
   var seen = UInt64(1)
+  guard let systemMigrationPlan = DeepSystemClockMigrationPlan(
+    domain: .monotonic, sourceKey: systemSourceKey, destinationKey: systemDestinationKey,
+    sourceQueueIdentity: 305, destinationQueueIdentity: 306)
+  else { return 0 }
+  if systemMigrationPlan.validate(
+    sourceQueue: systemSource, destinationQueue: systemDestination,
+    sourceLane: sourceLane, destinationLane: destinationLane)
+  {
+    seen &+= 256
+  }
   let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
     sourceKey: threadSourceKey, destinationKey: threadDestinationKey)
   if unsafe threadPlan.preflight(
@@ -1293,8 +1303,10 @@ public func checkCPUOfflineExternalAdapterInstance(
     seen &+= 16
   }
 
-  let systemPlan = DeepSystemClockOfflineEvacuationPlan(
-    domain: .monotonic, sourceKey: systemSourceKey, destinationKey: systemDestinationKey)
+  guard let systemPlan = DeepSystemClockOfflineEvacuationPlan(
+    domain: .monotonic, sourceKey: systemSourceKey, destinationKey: systemDestinationKey,
+    sourceQueueIdentity: 305, destinationQueueIdentity: 306)
+  else { return 0 }
   if unsafe systemPlan.preflight(
     sourceQueue: systemSource, destinationQueue: systemDestination,
     sourceLane: sourceLane, destinationLane: destinationLane,

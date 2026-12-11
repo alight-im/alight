@@ -106,16 +106,21 @@ final class GpuSharedVirtualTests: XCTestCase {
       XCTAssertNil(
         map(facts(), access(execute: true)),
         "the device could fetch through a CPU mapping with no execute permission")
-      XCTAssertNil(
+      XCTAssertNotNil(
         GpuProcessMappingFacts(
           process: client.member, memory: memory.pointee.koid, address: base, offset: 0,
           bytes: 4096, read: false, write: true, execute: true),
-        "a CPU mapping fact was writable and executable at once")
+        "the generic fact records the permissions a trusted memory system reported")
       XCTAssertEqual(
         GpuProcessMappingFacts(
           process: client.member, memory: memory.pointee.koid, address: base, offset: 0,
           bytes: 4096, read: true, write: false)?.execute,
         true, "the two-permission form kept its execute-means-read meaning")
+      XCTAssertNotNil(
+        GpuProcessMappingFacts(
+          process: client.member, memory: memory.pointee.koid, address: base, offset: 0,
+          bytes: 4096, read: true, write: true),
+        "the two-permission form still represents a readable-writable mapping")
       XCTAssertNil(map(facts(), offset: 4096, bytes: 8192), "a range left its allocation")
       XCTAssertEqual(space.count, 0)
 

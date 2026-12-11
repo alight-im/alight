@@ -851,15 +851,16 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
             storage: destinationStorage, identity: 402, domain: .monotonic))
           let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 85, domain: .monotonic))
+            token: 401, domain: .monotonic))
           let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 86, domain: .monotonic))
+            token: 402, domain: .monotonic))
           let clocks = try kernelClocks(from: clock)
           let now = try XCTUnwrap(clocks.read(counter: 0))
           let armed = try XCTUnwrap(sourceBox.queue.arm(
             deadline: 150, at: now, tolerance: .strict, cookie: 909))
-          let plan = DeepSystemClockOfflineEvacuationPlan(
-            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey)
+          let plan = try XCTUnwrap(DeepSystemClockOfflineEvacuationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 401, destinationQueueIdentity: 402))
           XCTAssertTrue(plan.publish(
             queue: sourceBox.queue, into: &source, key: sourceKey,
             clock: clocks, counter: 0))
@@ -923,7 +924,7 @@ final class DeepCPUOfflineTests: XCTestCase {
   }
 
   func testSystemClockOfflinePreflightRejectsQueueClockMeaningMismatch() throws {
-    try withOfflineMachine { _, source, destination, _, _, _ in
+    try withOfflineMachine { clock, source, destination, _, _, _ in
       var sourceSlots = Array(repeating: TimerSlot(), count: 1)
       var destinationSlots = Array(repeating: TimerSlot(), count: 1)
       try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
@@ -933,11 +934,12 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
             storage: destinationStorage, identity: 412, domain: .monotonic))
           let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 87, domain: .monotonic))
+            token: 411, domain: .monotonic))
           let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 88, domain: .monotonic))
-          let plan = DeepSystemClockOfflineEvacuationPlan(
-            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey)
+            token: 412, domain: .monotonic))
+          let plan = try XCTUnwrap(DeepSystemClockOfflineEvacuationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 411, destinationQueueIdentity: 412))
           allocateMigrationEntries(1) { entries in
             XCTAssertEqual(
               unsafe plan.preflight(
@@ -947,10 +949,95 @@ final class DeepCPUOfflineTests: XCTestCase {
                 output: entries),
               .sourceClockMismatch)
           }
+          let clocks = try kernelClocks(from: clock)
+          XCTAssertFalse(plan.publish(
+            queue: sourceBox.queue, into: &source, key: sourceKey,
+            clock: clocks, counter: 0))
           XCTAssertEqual(sourceBox.queue.count, 0)
           XCTAssertEqual(destinationBox.queue.count, 0)
           XCTAssertEqual(source.deadlineSourceDomain(sourceKey), .monotonic)
           XCTAssertEqual(destination.deadlineSourceDomain(destinationKey), .monotonic)
+        }
+      }
+    }
+  }
+
+  /// CPU-offline preflight distinguishes a wrong same-clock queue from a
+  /// live registration whose token merely has the right domain. Both are
+  /// pre-mutation ownership-evidence failures rather than migration data.
+  func testSystemClockOfflinePreflightRejectsQueueAndTokenIdentityMismatch() throws {
+    try withOfflineMachine { _, source, destination, _, _, _ in
+      var sourceSlots = Array(repeating: TimerSlot(), count: 1)
+      var destinationSlots = Array(repeating: TimerSlot(), count: 1)
+      try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+        try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+          let sourceBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: sourceStorage, identity: 421, domain: .monotonic))
+          let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: destinationStorage, identity: 422, domain: .monotonic))
+          let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
+            token: 999, domain: .monotonic))
+          let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
+            token: 422, domain: .monotonic))
+          let tokenMismatchPlan = try XCTUnwrap(DeepSystemClockOfflineEvacuationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 421, destinationQueueIdentity: 422))
+          let queueMismatchPlan = try XCTUnwrap(DeepSystemClockOfflineEvacuationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 998, destinationQueueIdentity: 422))
+          XCTAssertNil(DeepSystemClockOfflineEvacuationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 0, destinationQueueIdentity: 422))
+          allocateMigrationEntries(1) { entries in
+            XCTAssertEqual(
+              unsafe tokenMismatchPlan.preflight(
+                sourceQueue: sourceBox.queue,
+                destinationQueue: destinationBox.queue,
+                sourceLane: source, destinationLane: destination,
+                output: entries),
+              .sourceRegistrationTokenMismatch)
+            XCTAssertEqual(
+              unsafe queueMismatchPlan.preflight(
+                sourceQueue: sourceBox.queue,
+                destinationQueue: destinationBox.queue,
+                sourceLane: source, destinationLane: destination,
+                output: entries),
+              .sourceQueueIdentityMismatch)
+          }
+          XCTAssertEqual(sourceBox.queue.count, 0)
+          XCTAssertEqual(destinationBox.queue.count, 0)
+        }
+      }
+    }
+  }
+
+  /// Publication through a bound plan also fails closed when registration
+  /// token evidence does not name the exact queue; false is ownership
+  /// evidence, not merely a center write result.
+  func testSystemClockOfflinePublishRejectsRegistrationTokenMismatch() throws {
+    try withOfflineMachine { clock, source, destination, _, _, _ in
+      var sourceSlots = Array(repeating: TimerSlot(), count: 1)
+      var destinationSlots = Array(repeating: TimerSlot(), count: 1)
+      try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+        try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+          let sourceBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: sourceStorage, identity: 431, domain: .monotonic))
+          let destinationBox = try XCTUnwrap(CPUOfflineSystemQueueBox(
+            storage: destinationStorage, identity: 432, domain: .monotonic))
+          let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
+            token: 999, domain: .monotonic))
+          let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
+            token: 432, domain: .monotonic))
+          let plan = try XCTUnwrap(DeepSystemClockOfflineEvacuationPlan(
+            domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 431, destinationQueueIdentity: 432))
+          let clocks = try kernelClocks(from: clock)
+          XCTAssertFalse(plan.publish(
+            queue: sourceBox.queue, into: &source, key: sourceKey,
+            clock: clocks, counter: 0))
+          XCTAssertTrue(plan.publish(
+            queue: destinationBox.queue, into: &destination, key: destinationKey,
+            clock: clocks, counter: 0))
         }
       }
     }

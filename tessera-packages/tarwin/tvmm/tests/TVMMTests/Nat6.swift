@@ -684,3 +684,57 @@ private final class Guest6 {
     #expect(guest.sockets.streams[flow.socket]?.fromGuest == [UInt8(index)])
   }
 }
+
+/// One TCP/IPv6 large-send superframe from the guest: the prototype
+/// header's payload length names only the first segment, exactly as a
+/// GRO writeback leaves it, while the virtio segmentation metadata owns
+/// the train's sizing. The checksum field holds nothing honest because
+/// an offloading guest leaves it partial; the engine never looks at it.
+private func largeSend6(
+  _ guest: Guest6, _ payload: [UInt8], segmentSize: Int, statedPayload: Int, gsoType: UInt8
+) {
+  var frame = guest.configuration.gatewayMac + guest.mac + [0x86, 0xdd]
+  frame += [0x60, 0, 0, 0]
+  frame += [UInt8(statedPayload >> 8), UInt8(truncatingIfNeeded: statedPayload)]
+  frame += [6, 64]
+  frame += guest.put6(guest.address) + guest.put6(guest.remote)
+  let transportStart = frame.count
+  var message: [UInt8] = []
+  message += [UInt8(guest.port >> 8), UInt8(truncatingIfNeeded: guest.port)]
+  message += [UInt8(guest.remotePort >> 8), UInt8(truncatingIfNeeded: guest.remotePort)]
+  for value in [guest.sequence, guest.expected] {
+    message += (0..<4).map { UInt8(truncatingIfNeeded: value >> (24 - $0 * 8)) }
+  }
+  message += [0x50, 16 | 8, 0xff, 0xff, 0, 0, 0, 0]
+  frame += message + payload
+  guest.nat.transmit(
+    NetTxPacket(
+      frame: frame, checksumStart: UInt16(transportStart), checksumOffset: 16,
+      gsoType: gsoType, headerLength: UInt16(transportStart + 20),
+      segmentSize: UInt16(segmentSize)))
+}
+
+@Test func nat6CarriesTcpLargeSendWhole() throws {
+  let guest = Guest6()
+  let socket = try guest.open()
+  // Four segments of one thousand bytes and a rest, where the prototype
+  // header's payload length names the first segment alone: without the
+  // segmentation metadata the train would end after it.
+  let payload = (0..<4_300).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }
+  largeSend6(guest, payload, segmentSize: 1_000, statedPayload: 20 + 1_000, gsoType: 4)
+  guest.sequence += UInt32(payload.count)
+  guest.ready(writable: true)
+  #expect(socket.fromGuest == payload)
+}
+
+@Test func nat6UnsegmentedFrameKeepsItsStatedLength() throws {
+  let guest = Guest6()
+  let socket = try guest.open()
+  // The same frame without the offload metadata is one ordinary segment:
+  // bytes behind the payload-length boundary are Ethernet padding, not
+  // stream data.
+  let payload = (0..<4_300).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }
+  largeSend6(guest, payload, segmentSize: 1_000, statedPayload: 20 + 40, gsoType: 0)
+  guest.ready(writable: true)
+  #expect(socket.fromGuest == Array(payload.prefix(40)))
+}

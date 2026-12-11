@@ -1078,7 +1078,7 @@ enum HostMachine {
       var made: (any NetworkDeviceLink)?
       var mtu = UInt64(network.nat.mtu)
       var receivesOffloads = true
-      var hostTso6 = false
+      var hostEcn = false
       switch network.attachment {
       case .nat(let configuration):
         made = NatLink(
@@ -1091,10 +1091,10 @@ enum HostMachine {
         if let tap, tap.start() { made = tap }
         mtu = TapLink.mtu(interface: interface)
         receivesOffloads = false
-        // The TAP boundary is family-neutral Ethernet. tvmm divides a
-        // TCP/IPv6 large send into whole frames there, so the guest may
-        // use the offload exactly as it already may for TCP/IPv4.
-        hostTso6 = true
+        // The TAP path segments ECN-marked large sends byte-exactly; the
+        // NAT terminates its connections in host sockets and cannot
+        // prove ECN propagation through them.
+        hostEcn = true
       }
       guard let made else { return .failure(.network) }
       link = made
@@ -1102,14 +1102,17 @@ enum HostMachine {
         let device = VirtioNet(
           queueSize: queueSize, vectors: UInt16(pairs * 2 + 2),
           profile: VirtioNetProfile(
+            // TCP is a byte stream to both attachments: the NAT consumes
+            // a large send's whole superframe exactly as one segment's
+            // bytes, and the TAP boundary is family-neutral Ethernet
+            // where tvmm divides a large send into whole frames. The
+            // guest may use the offload for TCP/IPv6 exactly as for IPv4.
             mac: network.mac, mtu: mtu, pairs: pairs, checksum: true,
-            tso4: true, tso6: hostTso6, receiveChecksum: receivesOffloads,
+            tso4: true, tso6: true, receiveChecksum: receivesOffloads,
             receiveTso4: receivesOffloads, receiveTso6: receivesOffloads,
             receiveUso4: receivesOffloads, receiveUso6: receivesOffloads, mergeable: true,
             hostUso: true,
-            // The TAP path segments ECN-marked large sends byte-exactly;
-            // NAT cannot carry the IPv6 family or prove ECN propagation.
-            hostEcn: hostTso6,
+            hostEcn: hostEcn,
             // Configurable RSS and hash reporting are device-local steering
             // and packet-evidence state: every host link can carry packets
             // selected or annotated by them, so the reference machine offers

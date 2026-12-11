@@ -7,9 +7,10 @@ import TarwinTime
 /// migration capacity without exposing their object ownership to the lane.
 public enum DeepSystemClockOfflineEvacuationPreflight: Equatable, Sendable {
   /// Both lane registrations are live sources in the queue's clock domain,
-  /// both queues really are in that clock domain, the output can hold every
-  /// key remapping and the destination queue can accept the complete source
-  /// occupancy.
+  /// both registrations and queues agree on the exact nonzero queue
+  /// identities they name, both queues really are in that clock domain, the
+  /// output can hold every key remapping and the destination queue can
+  /// accept the complete source occupancy.
   case ready
   /// Source and destination are the same lane. CPU-offline migration is
   /// ownership transfer between lanes, not copying inside one lane.
@@ -26,6 +27,18 @@ public enum DeepSystemClockOfflineEvacuationPreflight: Equatable, Sendable {
   /// The destination queue's deadlines do not belong to the plan's
   /// Monotonic or Boot clock.
   case destinationClockMismatch
+  /// The presented source queue is not the construction identity the plan
+  /// binds. Migration would move another owner's timers.
+  case sourceQueueIdentityMismatch
+  /// The presented destination queue is not the construction identity the
+  /// plan binds.
+  case destinationQueueIdentityMismatch
+  /// The source lane registration is live but its token does not name the
+  /// bound source queue, so it is not positive key/queue agreement evidence.
+  case sourceRegistrationTokenMismatch
+  /// The destination lane registration is live but its token does not name
+  /// the bound destination queue.
+  case destinationRegistrationTokenMismatch
   /// Caller output cannot hold evidence for every timer currently owned by
   /// the source queue.
   case outputTooSmall(required: Int, available: Int)
@@ -125,14 +138,24 @@ public struct DeepSystemClockOfflineEvacuationPlan: Equatable, Sendable {
   public let sourceKey: DeepDeadlineKey
   /// Live registration of the destination lane's external queue projection.
   public let destinationKey: DeepDeadlineKey
+  /// Nonzero construction identity of the exact source queue. The source
+  /// registration token must carry the same value.
+  public let sourceQueueIdentity: UInt64
+  /// Nonzero construction identity of the exact destination queue. The
+  /// destination registration token must carry the same value.
+  public let destinationQueueIdentity: UInt64
 
   @_semantics("tarwin.context.any")
-  public init(
-    domain: DeepDeadlineDomain, sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey
+  public init?(
+    domain: DeepDeadlineDomain, sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey,
+    sourceQueueIdentity: UInt64, destinationQueueIdentity: UInt64
   ) {
+    guard sourceQueueIdentity != 0, destinationQueueIdentity != 0 else { return nil }
     self.domain = domain
     self.sourceKey = sourceKey
     self.destinationKey = destinationKey
+    self.sourceQueueIdentity = sourceQueueIdentity
+    self.destinationQueueIdentity = destinationQueueIdentity
   }
 
   private var timerDomain: TimerDomain {
@@ -162,6 +185,18 @@ public struct DeepSystemClockOfflineEvacuationPlan: Equatable, Sendable {
     }
     guard sourceQueue.timerDomain == timerDomain else { return .sourceClockMismatch }
     guard destinationQueue.timerDomain == timerDomain else { return .destinationClockMismatch }
+    guard sourceQueue.queueIdentity == sourceQueueIdentity else {
+      return .sourceQueueIdentityMismatch
+    }
+    guard destinationQueue.queueIdentity == destinationQueueIdentity else {
+      return .destinationQueueIdentityMismatch
+    }
+    guard sourceLane.deadlineSourceToken(sourceKey) == sourceQueueIdentity else {
+      return .sourceRegistrationTokenMismatch
+    }
+    guard destinationLane.deadlineSourceToken(destinationKey) == destinationQueueIdentity else {
+      return .destinationRegistrationTokenMismatch
+    }
     guard output.count >= sourceQueue.count else {
       return .outputTooSmall(required: sourceQueue.count, available: output.count)
     }
@@ -171,8 +206,13 @@ public struct DeepSystemClockOfflineEvacuationPlan: Equatable, Sendable {
     return .ready
   }
 
-  /// Publish one external queue's current projection through its already
-  /// validated live lane registration.
+  /// Publish one bound external queue's current projection through its
+  /// already validated live lane registration. A key outside the plan is
+  /// rejected without mutation. For a bound key, queue or registration-token
+  /// identity or clock-meaning mismatch publishes explicit unavailable
+  /// evidence when the key is live and reports false publication evidence:
+  /// the projection of one queue is never accepted as another queue's clock
+  /// evidence.
   @_semantics("tarwin.context.any")
   @discardableResult
   public func publish(
@@ -181,10 +221,23 @@ public struct DeepSystemClockOfflineEvacuationPlan: Equatable, Sendable {
     clock: SystemClocks, counter: UInt64
   ) -> Bool {
     guard lane.deadlineSourceDomain(key) == domain else { return false }
-    return lane.publishDeadlineSource(
-      key,
-      publication: deepSystemClockQueuePublication(
-        queue: queue, domain: domain, clock: clock, counter: counter))
+    let boundIdentity: UInt64
+    if key == sourceKey {
+      boundIdentity = sourceQueueIdentity
+    } else if key == destinationKey {
+      boundIdentity = destinationQueueIdentity
+    } else {
+      return false
+    }
+    let identityMatches = queue.timerDomain == timerDomain
+      && queue.queueIdentity == boundIdentity
+      && lane.deadlineSourceToken(key) == boundIdentity
+    let publication = identityMatches
+      ? deepSystemClockQueuePublication(
+        queue: queue, domain: domain, clock: clock, counter: counter)
+      : .unavailable
+    let published = lane.publishDeadlineSource(key, publication: publication)
+    return identityMatches && published
   }
 
   /// Move the complete queue ownership in the serialized CPU-offline
@@ -260,22 +313,33 @@ public struct DeepSystemClockMigrationPlan: Equatable, Sendable {
   public let sourceKey: DeepDeadlineKey
   /// Live registration of the destination lane's external queue projection.
   public let destinationKey: DeepDeadlineKey
+  /// Nonzero construction identity of the exact source queue. The source
+  /// registration token must carry the same value.
+  public let sourceQueueIdentity: UInt64
+  /// Nonzero construction identity of the exact destination queue. The
+  /// destination registration token must carry the same value.
+  public let destinationQueueIdentity: UInt64
 
   @_semantics("tarwin.context.any")
-  public init(
-    domain: DeepDeadlineDomain, sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey
+  public init?(
+    domain: DeepDeadlineDomain, sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey,
+    sourceQueueIdentity: UInt64, destinationQueueIdentity: UInt64
   ) {
+    guard sourceQueueIdentity != 0, destinationQueueIdentity != 0 else { return nil }
     self.domain = domain
     self.sourceKey = sourceKey
     self.destinationKey = destinationKey
+    self.sourceQueueIdentity = sourceQueueIdentity
+    self.destinationQueueIdentity = destinationQueueIdentity
   }
 
   private var timerDomain: TimerDomain {
     domain == .boot ? .boot : .monotonic
   }
 
-  /// Validate clock meaning and both live lane registrations without moving
-  /// any timer. Batch capacity is deliberately not part of this validation:
+  /// Validate clock meaning, exact queue identity, positive registration
+  /// token agreement and both live lane registrations without moving any
+  /// timer. Batch capacity is deliberately not part of this validation:
   /// ordinary scheduler migration is bounded rather than all-or-nothing.
   @_semantics("tarwin.context.any")
   public func validate(
@@ -289,13 +353,17 @@ public struct DeepSystemClockMigrationPlan: Equatable, Sendable {
       && destinationLane.deadlineSourceDomain(destinationKey) == domain
       && sourceQueue.timerDomain == timerDomain
       && destinationQueue.timerDomain == timerDomain
+      && sourceQueue.queueIdentity == sourceQueueIdentity
+      && destinationQueue.queueIdentity == destinationQueueIdentity
+      && sourceLane.deadlineSourceToken(sourceKey) == sourceQueueIdentity
+      && destinationLane.deadlineSourceToken(destinationKey) == destinationQueueIdentity
   }
 
   /// Move up to `output.count` exact timers from a CPU other than either
   /// lane owner, republish both projections and return independent comparator
   /// evidence for both owners. Validation happens before destructive export;
-  /// `refused` with zero movement is wrong registration or clock-meaning
-  /// evidence. No owner comparator is written here.
+  /// `refused` with zero movement is wrong registration, queue-identity or
+  /// clock-meaning evidence. No owner comparator is written here.
   // Invariant: writes at most `output.count` entries. The caller vouches the
   // output is writable and both queues/lanes are distinct, pinned and
   // serialized together.
