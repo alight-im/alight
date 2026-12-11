@@ -569,7 +569,9 @@ public struct SwiftPMDriver: Sendable {
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
-        availableModules: kiosModules.modules, extra: request.customAliases)
+        availableModules: kiosModules.modules,
+        extra: request.customAliases,
+        platform: request.destination?.platform)
       for directory in kiosModules.directories {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
@@ -662,7 +664,9 @@ public struct SwiftPMDriver: Sendable {
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
-        availableModules: kiosModules.modules, extra: request.customAliases)
+        availableModules: kiosModules.modules,
+        extra: request.customAliases,
+        platform: request.destination?.platform)
       for directory in kiosModules.directories {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
@@ -804,7 +808,9 @@ public struct SwiftPMDriver: Sendable {
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
-        availableModules: kiosModules.modules, extra: request.customAliases)
+        availableModules: kiosModules.modules,
+        extra: request.customAliases,
+        platform: request.destination?.platform)
       for directory in kiosModules.directories {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]

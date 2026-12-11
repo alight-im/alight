@@ -41,15 +41,31 @@ struct FrameworkAliasesTests {
   }
 
   @Test func swiftPMFlagsArePairs() {
+    let aliases = FrameworkAliases.all.filter { $0.isAvailable(on: .macOS) }
     let flags = FrameworkAliases.swiftPMFlags(
-      availableModules: Set(FrameworkAliases.all.map(\.kiosModule)))
-    #expect(flags.count == FrameworkAliases.all.count * 4)
+      availableModules: Set(FrameworkAliases.all.map(\.kiosModule)), platform: .macOS)
+    #expect(flags.count == aliases.count * 4)
     // Each alias contributes `-Xswiftc -module-alias -Xswiftc A=B`.
-    for (index, alias) in FrameworkAliases.all.enumerated() {
+    for (index, alias) in aliases.enumerated() {
       #expect(flags[index * 4] == "-Xswiftc")
       #expect(flags[index * 4 + 1] == "-module-alias")
       #expect(flags[index * 4 + 3] == "\(alias.appleModule)=\(alias.kiosModule)")
     }
+  }
+
+  @Test func aliasesFollowTheDestinationModuleSurface() {
+    let modules = Set(FrameworkAliases.all.map(\.kiosModule))
+    let mac = FrameworkAliases.swiftPMFlags(availableModules: modules, platform: .macOS)
+    #expect(!mac.contains("UIKit=KUIKit"))
+    #expect(mac.contains("AppKit=KAppKit"))
+
+    let ios = FrameworkAliases.swiftPMFlags(availableModules: modules, platform: .iOS)
+    #expect(ios.contains("UIKit=KUIKit"))
+    #expect(!ios.contains("AppKit=KAppKit"))
+
+    let catalyst = FrameworkAliases.swiftPMFlags(availableModules: modules, platform: .macCatalyst)
+    #expect(catalyst.contains("UIKit=KUIKit"))
+    #expect(!catalyst.contains("AppKit=KAppKit"))
   }
 
   @Test func flagsOnlyCoverAvailableModules() {
