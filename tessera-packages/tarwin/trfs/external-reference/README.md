@@ -77,19 +77,29 @@ marker state, truncate barriers and reserved extents, refuses cross-role
 reuse of a committed sector or authenticated reuse inside a reserved
 extent or a directory parent cycle (while allowing cloned pages and shared
 index nodes), and requires the index to answer exactly what the chain
-answers.
+answers. Retained snapshot heads can be validated in the same role-use
+universe, so copy-on-write branches may share chain records, cloned pages and
+index nodes while any sector that changes roles or enters a reserved extent is
+still reuse. `check --retained SECTOR:DIGEST` adds one pinned snapshot head to
+that validation; the option may repeat.
 
 `tools/xts_ref.py write-corpus` runs `tools/trfs_write.py`, the second write
-side. It emits two deterministic plaintext images and validates them with the
+side. It emits four deterministic plaintext images and validates them with the
 reader before printing their root digests: a namespace image with a symlink,
 sparse EOF, no-replace, replacing and exchanging file renames, a directory
-rename, clone, truncation, unlink and reserved extent, and a wide image whose
+rename, clone, truncation, unlink and reserved extent; a wide image whose
 live page entries require an internal index node after a history of 140 page
-publications and a range-removing truncation. `IndependentWriterTests` mounts
-both images through the Swift implementation at their pinned digests and checks
+publications and a range-removing truncation; a branch image whose retained
+heads cover two divergent namespace chains, independently reserved extents
+for one file in those branches and a disconnected chain begun from the empty
+root while the high-water mark never retreats; and a pre-index chain image
+carrying clone, truncation, rename, symlink and reservation state
+without any index sectors or index references. `IndependentWriterTests` mounts
+the images through the Swift implementation at their pinned digests and checks
 the namespace, the moved directory's parent, replaced and exchanged file bytes,
-shared clone pages, holes, EOF bytes, selected wide-file pages and deterministic
-regeneration. This is a second writer and corpus inside
+shared clone pages, holes, EOF bytes, selected wide-file pages, branch-visible
+and branch-hidden names, chain-volume contents and deterministic regeneration.
+This is a second writer and corpus inside
 the repository, not the third-party reference whose absence the first section
 records.
 

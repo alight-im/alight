@@ -1,0 +1,646 @@
+import Dispatch
+import Foundation
+import TarwinSync
+import TarwinSyncAdvanced
+import TarwinSyncHosted
+import XCTest
+
+/// Reference-held fixed storage mirrors the pinned layout a composition uses
+/// while allowing concurrent host threads to reach the noncopyable primitive.
+private final class MutexFixture: @unchecked Sendable {
+  let waiters: UnsafeMutableBufferPointer<MutexWaiter>
+  let state: UnsafeMutablePointer<MutexQueueState>
+  let mutex: KernelMutex
+
+  init?(capacity: Int = 4) {
+    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: capacity)
+    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
+    waiters.initialize(repeating: MutexWaiter())
+    state.initialize(to: MutexQueueState())
+    guard let mutex = KernelMutex(waiters: waiters, state: state) else {
+      waiters.deinitialize()
+      waiters.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      return nil
+    }
+    self.waiters = waiters
+    self.state = state
+    self.mutex = mutex
+  }
+
+  deinit {
+    waiters.deinitialize()
+    waiters.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+  }
+}
+
+private final class RwFixture: @unchecked Sendable {
+  let state: UnsafeMutablePointer<RwLockState>
+  let readers: UnsafeMutableBufferPointer<RwReader>
+  let waiters: UnsafeMutableBufferPointer<RwWaiter>
+  let lock: KernelRwLock
+
+  init?(capacity: Int = 4) {
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: capacity)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: capacity)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+      return nil
+    }
+    self.state = state
+    self.readers = readers
+    self.waiters = waiters
+    self.lock = lock
+  }
+
+  deinit {
+    state.deinitialize(count: 1)
+    state.deallocate()
+    readers.deinitialize()
+    readers.deallocate()
+    waiters.deinitialize()
+    waiters.deallocate()
+  }
+}
+
+private final class WaitFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let queue: KernelWaitQueue
+
+  init?(capacity: Int = 4) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.queue = queue
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+  }
+}
+
+private final class EdgeFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let queue: KernelEdgeWaitQueue
+
+  init?(capacity: Int = 4) {
+    let sleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: EdgeWaitSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    guard let queue = KernelEdgeWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.queue = queue
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+  }
+}
+
+private final class OnceFixture: @unchecked Sendable {
+  let waiters: UnsafeMutableBufferPointer<OnceWaiter>
+  let state: UnsafeMutablePointer<OnceQueueState>
+  let once: KernelOnce
+
+  init?(capacity: Int = 4) {
+    let waiters = UnsafeMutableBufferPointer<OnceWaiter>.allocate(capacity: capacity)
+    let state = UnsafeMutablePointer<OnceQueueState>.allocate(capacity: 1)
+    waiters.initialize(repeating: OnceWaiter())
+    state.initialize(to: OnceQueueState())
+    guard let once = KernelOnce(waiters: waiters, state: state) else {
+      waiters.deinitialize()
+      waiters.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      return nil
+    }
+    self.waiters = waiters
+    self.state = state
+    self.once = once
+  }
+
+  deinit {
+    waiters.deinitialize()
+    waiters.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+  }
+}
+
+private final class ResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    stored = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return stored
+  }
+}
+
+private final class AsyncResult<Value>: @unchecked Sendable {
+  let box = ResultBox<Value>()
+  let done = DispatchSemaphore(value: 0)
+}
+
+private func runAsync<Value: Sendable>(
+  _ body: @escaping @Sendable () -> Value
+) -> AsyncResult<Value> {
+  let result = AsyncResult<Value>()
+  DispatchQueue.global().async {
+    result.box.store(body())
+    result.done.signal()
+  }
+  return result
+}
+
+private func waitFor(_ condition: () -> Bool, nanoseconds: UInt64 = 1_000_000_000) -> Bool {
+  let end = HostedBlockingMachine.monotonicNow() + nanoseconds
+  while HostedBlockingMachine.monotonicNow() < end {
+    if condition() { return true }
+    Thread.sleep(forTimeInterval: 0.0001)
+  }
+  return condition()
+}
+
+private func finish<Value>(_ result: AsyncResult<Value>, file: StaticString = #filePath, line: UInt = #line) -> Value? {
+  guard result.done.wait(timeout: .now() + 2) == .success else {
+    XCTFail("host thread did not finish", file: file, line: line)
+    return nil
+  }
+  return result.box.load()
+}
+
+final class HostedBlockingMachineTests: XCTestCase {
+  /// Two independent mutexes can use the same hosted machine even though
+  /// their fixed waiter slot numbers coincide. Wake matching uses the kernel
+  /// thread in the handoff beside the exact ticket, so the first handoff
+  /// wakes only the waiter of that mutex.
+  func testIndependentMutexesShareMachineWithoutTicketConfusion() throws {
+    let first = try XCTUnwrap(MutexFixture(capacity: 2))
+    let second = try XCTUnwrap(MutexFixture(capacity: 2))
+    let machine = HostedBlockingMachine()
+
+    XCTAssertEqual(
+      first.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+    XCTAssertEqual(
+      second.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let firstWaiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let end = first.mutex.lockBlocking(
+        thread: 2, context: 21, precedence: 8, ownerRunning: false, machine: &machine)
+      if end == .acquired { _ = first.mutex.unlock(thread: 2) }
+      return end
+    }
+    let secondWaiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(3))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let end = second.mutex.lockBlocking(
+        thread: 3, context: 31, precedence: 7, ownerRunning: false, machine: &machine)
+      if end == .acquired { _ = second.mutex.unlock(thread: 3) }
+      return end
+    }
+
+    XCTAssertTrue(waitFor { machine.parkedThreadCount == 2 })
+    var mainMachine = machine
+    guard case .handedOff = first.mutex.unlockBlocking(thread: 1, machine: &mainMachine) else {
+      return XCTFail("first mutex did not hand ownership to its waiter")
+    }
+    XCTAssertEqual(finish(firstWaiter), .acquired)
+    XCTAssertTrue(machine.isParked(thread: 3))
+
+    guard case .handedOff = second.mutex.unlockBlocking(thread: 1, machine: &mainMachine) else {
+      return XCTFail("second mutex did not hand ownership to its waiter")
+    }
+    XCTAssertEqual(finish(secondWaiter), .acquired)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+
+    let events = machine.events()
+    XCTAssertEqual(
+      events.filter { event in
+        if case .mutexDonation = event { return true }
+        return false
+      }.count,
+      2)
+    XCTAssertEqual(
+      events.filter { event in
+        if case .mutexWake = event { return true }
+        return false
+      }.count,
+      2)
+  }
+
+  /// Primitive ownership transfer is allowed to win before the admitted
+  /// thread reaches its scheduler park. The machine retains that exact
+  /// handoff as early evidence, so the later park completes as woken rather
+  /// than waiting for a timeout that would invert the primitive race. A
+  /// cancellation published after that grant loses in publication order and
+  /// is consumed with the same park.
+  func testMutexHandoffBeforeParkIsExactEarlyEvidence() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let admission = fixture.mutex.lock(
+      thread: 2, context: 21, precedence: 8, ownerRunning: false)
+    guard case .queued(let ticket, donation: _) = admission else {
+      return XCTFail("contended admission did not queue: \(admission)")
+    }
+
+    var mainMachine = machine
+    guard case .handedOff = fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine) else {
+      return XCTFail("queued admission was not handed ownership")
+    }
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    machine.cancelPark(thread: 2)
+
+    XCTAssertTrue(machine.bindCurrentThread(2))
+    XCTAssertEqual(machine.parkMutex(ticket, deadline: .max), .woken)
+    XCTAssertTrue(machine.unbindCurrentThread())
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Cancellation that reaches the scheduler before handoff evidence wins
+  /// the machine race even if primitive publication still reaches the park
+  /// table first. The primitive nevertheless remains authoritative for
+  /// ownership: its cancellation loses because ownership was transferred.
+  func testCancellationBeforeHandoffWinsSchedulerRaceButNotPrimitiveGrant() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let admission = fixture.mutex.lock(
+      thread: 2, context: 21, precedence: 8, ownerRunning: false)
+    guard case .queued(let ticket, donation: _) = admission else {
+      return XCTFail("contended admission did not queue: \(admission)")
+    }
+    machine.cancelPark(thread: 2)
+
+    var mainMachine = machine
+    guard case .handedOff = fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine) else {
+      return XCTFail("queued admission was not handed ownership")
+    }
+    XCTAssertTrue(machine.bindCurrentThread(2))
+    XCTAssertEqual(machine.parkMutex(ticket, deadline: .max), .cancelled)
+    XCTAssertTrue(machine.unbindCurrentThread())
+    XCTAssertFalse(fixture.mutex.cancel(ticket))
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// A monotonic deadline resumes the host thread, after which the adapter
+  /// retracts the primitive ticket. The owner's later release therefore has
+  /// no handoff to publish.
+  func testMutexTimeoutRetractsPrimitiveTicket() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.mutex.lockBlocking(
+        thread: 2, context: 21, precedence: 6, ownerRunning: false,
+        deadline: HostedBlockingMachine.monotonicNow() + 3_000_000,
+        machine: &machine)
+    }
+
+    XCTAssertEqual(finish(waiter), .timeout)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    var mainMachine = machine
+    XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine), .unlocked)
+  }
+
+  /// Wake publication after an active park's absolute deadline loses the
+  /// machine race even if the parking host thread has not yet resumed. The
+  /// primitive still resolves the ownership transfer when cancellation is
+  /// attempted afterwards.
+  func testWakePublishedAfterDeadlineLosesActiveTimeoutRace() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let admission = fixture.mutex.lock(
+      thread: 2, context: 21, precedence: 8, ownerRunning: false)
+    guard case .queued(let ticket, donation: _) = admission else {
+      return XCTFail("contended admission did not queue: \(admission)")
+    }
+    let deadline = HostedBlockingMachine.monotonicNow() + 2_000_000
+    let parked = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return machine.parkMutex(ticket, deadline: deadline)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 2) })
+    while HostedBlockingMachine.monotonicNow() < deadline + 1_000_000 {
+      Thread.sleep(forTimeInterval: 0.0001)
+    }
+    var mainMachine = machine
+    guard case .handedOff = fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine) else {
+      return XCTFail("queued admission was not handed ownership")
+    }
+    XCTAssertEqual(finish(parked), .timeout)
+    XCTAssertFalse(fixture.mutex.cancel(ticket))
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Scheduler cancellation is only the machine edge. The blocking adapter
+  /// still serializes cancellation against primitive handoff; here the edge
+  /// wins before unlock, so the waiter is removed exactly.
+  func testMutexCancellationRetractsPrimitiveTicket() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.mutex.lockBlocking(
+        thread: 2, context: 21, precedence: 6, ownerRunning: false, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 2) })
+    machine.cancelPark(thread: 2)
+    XCTAssertEqual(finish(waiter), .cancelled)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    var mainMachine = machine
+    XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine), .unlocked)
+  }
+
+  /// Cancellation before the scheduler park is retained as the same edge,
+  /// rather than being lost in the admission-versus-park window.
+  func testCancellationBeforeParkIsConsumedByThatPark() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+    machine.cancelPark(thread: 4)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(4))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.mutex.lockBlocking(
+        thread: 4, context: 41, precedence: 6, ownerRunning: false, machine: &machine)
+    }
+
+    XCTAssertEqual(finish(waiter), .cancelled)
+    var mainMachine = machine
+    XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine), .unlocked)
+  }
+
+  /// Wait-queue publication is forwarded through the same exact-ticket host
+  /// parking machine, giving a real sleeping thread the queue's FIFO wake.
+  func testWaitQueueBlockingWakeUsesHostedParking() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(5))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.prepareBlocking(
+        thread: 5, context: 51, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 5) })
+    var mainMachine = machine
+    XCTAssertEqual(fixture.queue.wakeBlocking(count: 1, machine: &mainMachine), 1)
+    XCTAssertEqual(finish(waiter), .woken)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .waitWake(let wake) = event { return wake.thread == 5 }
+      return false
+    })
+  }
+
+  /// A handoff that loses to a timeout at the scheduler boundary belongs to
+  /// the primitive cancellation race. It must not remain behind as a grant
+  /// that suppresses cancellation of the thread's next independent admission.
+  func testWakeAfterTimeoutDoesNotSuppressCancellationOfSuccessorAdmission() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
+
+    let firstAdmission = fixture.mutex.lock(
+      thread: 2, context: 21, precedence: 8, ownerRunning: false)
+    guard case .queued(let firstTicket, donation: _) = firstAdmission else {
+      return XCTFail("contended admission did not queue: \(firstAdmission)")
+    }
+    XCTAssertTrue(machine.bindCurrentThread(2))
+    XCTAssertEqual(
+      machine.parkMutex(firstTicket, deadline: HostedBlockingMachine.monotonicNow()), .timeout)
+    XCTAssertTrue(machine.unbindCurrentThread())
+
+    var mainMachine = machine
+    guard case .handedOff = fixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine) else {
+      return XCTFail("timed-out admission was not handed ownership")
+    }
+    XCTAssertFalse(fixture.mutex.cancel(firstTicket))
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 12, precedence: 1, ownerRunning: false), .acquired)
+    let secondAdmission = fixture.mutex.lock(
+      thread: 2, context: 22, precedence: 8, ownerRunning: false)
+    guard case .queued(let secondTicket, donation: _) = secondAdmission else {
+      return XCTFail("second contended admission did not queue: \(secondAdmission)")
+    }
+    machine.cancelPark(thread: 2)
+    XCTAssertTrue(machine.bindCurrentThread(2))
+    XCTAssertEqual(machine.parkMutex(secondTicket, deadline: .max), .cancelled)
+    XCTAssertTrue(machine.unbindCurrentThread())
+    XCTAssertTrue(fixture.mutex.cancel(secondTicket))
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
+  }
+
+  /// Reader-writer handoff uses the same machine without confusion with the
+  /// mutex tables. Donation is exact evidence while the hosted machine leaves
+  /// actual host scheduling priority to the host.
+  func testReaderBlockingWakeAndDonationEvidence() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(fixture.lock.writeLock(thread: 1, context: 11, precedence: 1), .acquired)
+
+    let reader = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(6))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let end = fixture.lock.readLockBlocking(
+        thread: 6, context: 61, precedence: 9, machine: &machine)
+      if end == .acquired {
+        var machine = machine
+        _ = fixture.lock.unlockReadBlocking(thread: 6, machine: &machine)
+      }
+      return end
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 6) })
+    var mainMachine = machine
+    XCTAssertEqual(fixture.lock.unlockWriteBlocking(thread: 1, machine: &mainMachine), .handedOff)
+    XCTAssertEqual(finish(reader), .acquired)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .rwDonation(let donation) = event {
+        return donation.context == 61 && donation.precedence == 9
+      }
+      return false
+    })
+    XCTAssertTrue(machine.events().contains { event in
+      if case .rwWake(let wake) = event { return wake.thread == 6 && wake.kind == .read }
+      return false
+    })
+  }
+
+  /// Selector-matched edge publication reaches a real host-thread park and
+  /// owner-side consumption inside the adapter returns the frozen snapshot.
+  func testEdgeWaitBlockingWakeUsesHostedParking() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(8))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.prepareBlocking(
+        thread: 8, context: 81, selector: 1, machine: &machine
+      ) { nil }
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 8) })
+    var mainMachine = machine
+    XCTAssertEqual(
+      fixture.queue.wakeMatchingBlocking(
+        count: 1, bits: 1, snapshot: 0xA5, machine: &mainMachine),
+      1)
+    XCTAssertEqual(finish(waiter), .satisfied(0xA5))
+    XCTAssertTrue(machine.events().contains { event in
+      if case .edgeWake(let wake) = event {
+        return wake.thread == 8 && wake.snapshot == 0xA5
+      }
+      return false
+    })
+  }
+
+  /// Once completion wakes a real parked initializer waiter. The machine
+  /// carries the wake kind through the exact-ticket match so the primitive
+  /// consumes completion rather than mistaking it for execution handoff.
+  func testOnceCompletionWakesParkedWaiter() throws {
+    let fixture = try XCTUnwrap(OnceFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(fixture.once.begin(thread: 1, context: 11, precedence: 1), .execute)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(7))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.once.beginBlocking(
+        thread: 7, context: 71, precedence: 8, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 7) })
+    var mainMachine = machine
+    XCTAssertEqual(fixture.once.finishBlocking(thread: 1, machine: &mainMachine), .completed(woken: 1))
+    XCTAssertEqual(finish(waiter), .complete)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .onceWake(let wake) = event { return wake.thread == 7 && wake.kind == .complete }
+      return false
+    })
+  }
+
+  /// The fixed diagnostic ring is bounded and reports overwrite rather than
+  /// allocating or losing count silently at capacity.
+  func testDiagnosticEventRingIsBounded() {
+    let machine = HostedBlockingMachine(eventCapacity: 2)
+    machine.publishMutexInheritance(
+      MutexOwnerState(
+        thread: 1, context: 10, basePrecedence: 1, inheritedContext: 10, inheritedPrecedence: 2))
+    machine.publishMutexInheritance(
+      MutexOwnerState(
+        thread: 1, context: 11, basePrecedence: 1, inheritedContext: 11, inheritedPrecedence: 3))
+    machine.publishMutexInheritance(
+      MutexOwnerState(
+        thread: 1, context: 12, basePrecedence: 1, inheritedContext: 12, inheritedPrecedence: 4))
+
+    XCTAssertEqual(machine.events(), [
+      .mutexInheritance(
+        MutexOwnerState(
+          thread: 1, context: 11, basePrecedence: 1, inheritedContext: 11, inheritedPrecedence: 3)),
+      .mutexInheritance(
+        MutexOwnerState(
+          thread: 1, context: 12, basePrecedence: 1, inheritedContext: 12, inheritedPrecedence: 4)),
+    ])
+    XCTAssertEqual(machine.droppedEventCount, 1)
+  }
+}

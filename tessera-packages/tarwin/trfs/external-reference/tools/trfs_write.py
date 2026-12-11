@@ -282,15 +282,22 @@ def internal_sector(node):
 
 
 class Writer:
-    def __init__(self, sectors):
+    def __init__(self, sectors, indexed=True):
         if sectors < 16:
             raise WriteError("corpus volumes are at least 16 sectors")
         self.data = bytearray(sectors * SECTOR)
         self.sector_count = sectors
+        self.indexed = indexed
         self.state = State()
         self.generation = 1
         self.tail = 2
         self.head = None
+        # digest -> (head reference, live state at that head).  Branching is
+        # a rollback of the head, never of the append-only tail, so the states
+        # of abandoned alternatives remain pinned here exactly as a kernel
+        # client could pin their digest while the volume keeps allocating.
+        self.snapshots = {}
+        self.pinned = []
         self._anchor(self.generation, self.tail, self.head)
 
     def _write_sector(self, index, content):
@@ -330,7 +337,11 @@ class Writer:
         """Publish pre-records/raw sectors, a rebuilt index, then final.
 
         `skip` reserves unwritten sectors before the transaction's first written
-        object; reserved extents use it.  Every pre item is one sector.
+        object; reserved extents use it.  Every pre item is one sector.  A
+        chain-mode writer emits no index sectors and no index reference: as
+        TRFS requires of a volume written before the index, it remains a chain
+        volume for its whole history rather than changing read representations
+        underneath retained roots.
         """
         position = self.tail + skip
         if position >= self.sector_count:
@@ -346,7 +357,7 @@ class Writer:
                 previous = (position, sha256(content))
             position += 1
 
-        nodes = build_index(expected_entries(post))
+        nodes = build_index(expected_entries(post)) if self.indexed else []
         for offset, node in enumerate(nodes):
             node["position"] = position + offset
         for node in nodes:
@@ -366,6 +377,55 @@ class Writer:
         self.generation += 1
         self._anchor(self.generation, self.tail, self.head)
         self.state = post
+
+    def snapshot(self):
+        """Pin the current head and return its digest form.
+
+        Pinning is explicit, as it is for a kernel client: the writer retains
+        the live-state answer of exactly the roots its caller asked to keep,
+        rather than every head the history ever published.
+        """
+        if self.head is None:
+            raise WriteError("the empty root has no digest to pin")
+        self.snapshots[self.head[1]] = (self.head, self.state.copy())
+        digest = self.head[1].hex()
+        if all(row["root"] != digest for row in self.pinned):
+            self.pinned.append({"sector": self.head[0], "root": digest})
+        return digest
+
+    def branch(self, root_hex):
+        """Republish a retained snapshot head without moving the tail.
+
+        This is the writer-side form of the format's copy-on-write branch: the
+        next anchor selects the older chain and live-state answers, while its
+        unchanged high-water mark keeps sectors of every alternative history
+        out of later allocation.  No metadata record is needed because the
+        head itself is already authenticated and immutable.
+        """
+        try:
+            digest = bytes.fromhex(root_hex)
+        except ValueError:
+            raise WriteError("branch root is not hexadecimal") from None
+        found = self.snapshots.get(digest)
+        if found is None:
+            raise WriteError("branch root is not a retained snapshot of this volume")
+        head, state = found
+        self.head = head
+        self.state = state.copy()
+        self.generation += 1
+        self._anchor(self.generation, self.tail, self.head)
+
+    def branch_empty(self):
+        """Republish the empty root without moving the tail.
+
+        The empty root needs no retained digest or record.  A later commit
+        starts a new backward chain at the append-only frontier; it must not
+        rewrite or reinterpret sectors of the history it diverged from.
+        """
+        self.head = None
+        self.state = State()
+        self.generation += 1
+        self._anchor(self.generation, self.tail, self.head)
 
     def _require_file(self, state, obj):
         inode = state.inodes.get(obj)
@@ -634,10 +694,85 @@ def scenario_wide():
     return writer
 
 
+def branch_pattern(index, seed):
+    return (index * seed + index // 19 + seed * 31) & 0xff
+
+
+def scenario_branch():
+    """Write one branch whose chain skips an abandoned alternative.
+
+    The abandoned half writes both a new name and a newer page of the retained
+    file.  Rolling the head back must hide both, while allocation after the
+    branch still starts beyond the volume's high-water mark rather than at the
+    branch point.  Each half also reserves a different extent for the same
+    file, as independent snapshots of that file may.  The final chain
+    therefore shares its base page with the earlier snapshot and carries a
+    hole where the abandoned chain physically sits in the image.
+    """
+    writer = Writer(256)
+    directory = writer.create(1, b"branch", "directory")
+    base = writer.create(directory, b"base.bin", "file")
+    writer.write_page(base, 0, bytes(branch_pattern(i, 3) for i in range(4096)))
+    retained = writer.snapshot()
+
+    writer.reserve_extent(base, 1)
+    abandoned = writer.create(directory, b"abandoned.bin", "file")
+    writer.write_page(abandoned, 0, bytes(branch_pattern(i, 5) for i in range(4096)))
+    writer.write_page(base, 1, bytes(branch_pattern(i, 7) for i in range(4096)))
+    # Keep the alternative head as well: the checker validates every pinned
+    # branch in one role-use universe, not only the branch the last anchor
+    # selects.  Its sectors are not garbage to be overwritten; they are the
+    # immutable history of a snapshot a client may still hold.
+    writer.snapshot()
+
+    writer.branch(retained)
+    writer.reserve_extent(base, 1)
+    forked = writer.create(directory, b"fork.bin", "file")
+    writer.write_page(forked, 0, bytes(branch_pattern(i, 11) for i in range(4096)))
+    writer.write_page(base, 1, bytes(branch_pattern(i, 13) for i in range(4096)))
+    fork_head = writer.snapshot()
+
+    # A branch to the empty root starts a disconnected namespace chain at the
+    # same append-only frontier. Pin its written head as a fourth validated
+    # snapshot, then return to the forked namespace for the image's final head.
+    writer.branch_empty()
+    empty_file = writer.create(1, b"empty-branch.bin", "file")
+    writer.write_page(empty_file, 0, bytes(branch_pattern(i, 23) for i in range(4096)))
+    writer.snapshot()
+    writer.branch(fork_head)
+    return writer
+
+
+def scenario_chain():
+    """Write a valid pre-index chain volume.
+
+    Chain mode is not merely an indexed image with its tree sectors erased:
+    every final record carries an empty index reference and the read side
+    answers namespace, inode, page, truncation, link and reservation state by
+    replaying the record history.  Keeping this image small is intentional;
+    the format's indexed corpus covers scale.
+    """
+    writer = Writer(224, indexed=False)
+    directory = writer.create(1, b"chain", "directory")
+    original = writer.create(directory, b"original.bin", "file")
+    writer.write_page(original, 0, bytes(branch_pattern(i, 17) for i in range(4096)))
+    writer.write_page(original, 2, bytes(branch_pattern(i, 19) for i in range(900)))
+    copy_file = writer.create(directory, b"copy.bin", "file")
+    writer.clone_file(original, copy_file)
+    writer.truncate(copy_file, 4200)
+    writer.create(directory, b"link", "symlink", b"original.bin")
+    writer.reserve_extent(original, 1)
+    writer.move(directory, b"copy.bin", directory, b"truncated.bin")
+    return writer
+
+
 def write_corpus(directory):
     os.makedirs(directory, exist_ok=True)
     rows = []
-    for name, make in (("namespace.img", scenario_namespace), ("wide.img", scenario_wide)):
+    for name, make in (
+        ("namespace.img", scenario_namespace), ("wide.img", scenario_wide),
+        ("branch.img", scenario_branch), ("chain.img", scenario_chain),
+    ):
         writer = make()
         path = os.path.join(directory, name)
         with open(path, "wb") as output:
@@ -645,6 +780,6 @@ def write_corpus(directory):
         rows.append({
             "name": name, "path": path, "root": writer.root_digest().hex(),
             "generation": writer.generation, "tail": writer.tail,
-            "index_level": writer.root_index_level(),
+            "index_level": writer.root_index_level(), "pinned": writer.pinned,
         })
     return rows

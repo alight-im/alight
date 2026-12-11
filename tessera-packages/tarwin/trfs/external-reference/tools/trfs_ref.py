@@ -526,14 +526,22 @@ def read_index(image, root, tail):
 
 
 def check_reserved_extents(image, extents):
-    """Refuse authenticated sector uses inside reserved extents.
+    """Refuse overlapping or authenticated uses inside reserved extents.
 
+    `extents` is a sequence of `(object, first, count)` tuples.  It may span
+    several retained branches: branch rollback never lowers the volume's
+    allocation high-water mark, so independently reserved extents remain
+    disjoint even when two snapshots answer the same object differently.
     Reservation takes unused sectors and version 1 never recycles them, so a
     metadata, index, link or file-page reference into one is always reuse,
     however old the reference is.  File-page clones may share a reference;
     they may not share the file's rewriteable extent.
     """
-    ranges = sorted((first, first + count, obj) for obj, (first, count) in extents.items())
+    ranges = sorted((first, first + count, obj) for obj, first, count in extents)
+    for earlier, later in zip(ranges, ranges[1:]):
+        if later[0] < earlier[1]:
+            raise Damage(
+                f"reserved extents of objects {earlier[2]} and {later[2]} overlap")
     starts = [first for first, _, _ in ranges]
     for sector, use in image.uses.items():
         at = bisect_right(starts, sector) - 1
@@ -542,30 +550,18 @@ def check_reserved_extents(image, extents):
                 f"sector {sector} used as {use} lies inside object {ranges[at][2]}'s reserved extent")
 
 
-def check_image(data, root_digest_hex):
-    """Authenticate one plaintext image and return (generation, tail, records).
-
-    The selected head must have the externally supplied root digest.  If its
-    record carries an index, the tree is validated and must equal the chain's
-    live state exactly.  A chain volume must remain a chain volume throughout.
-    """
-    image = Image(data)
-    generation, tail, head = anchors(image)
-    if head[1].hex() != root_digest_hex:
-        raise Damage("head digest differs from the writer's root")
+def validate_head(image, head, tail):
+    """Validate one authenticated head and return its records and extents."""
     records = chain(image, head, tail)
+    extents = {}
     if records:
         expected, extents = replay(records)
         head_index = records[0]["index_ref"]
         if empty_ref(head_index):
             if any(not empty_ref(r["index_ref"]) for r in records):
                 raise Damage("a chain-volume history contains an index")
-            check_reserved_extents(image, extents)
         else:
             indexed = read_index(image, head_index, tail)
-            # Internal index nodes are not known until the tree walk; check
-            # them as well as the references the records themselves carry.
-            check_reserved_extents(image, extents)
             if indexed != expected:
                 only_index = sorted(set(indexed) - set(expected))[:4]
                 only_chain = sorted(set(expected) - set(indexed))[:4]
@@ -574,4 +570,46 @@ def check_image(data, root_digest_hex):
                     "index and chain answers differ: "
                     f"index-only={only_index} chain-only={only_chain} different={different}"
                 )
-    return generation, tail, records, image
+    return records, extents
+
+
+def check_image(data, root_digest_hex, retained_refs=()):
+    """Authenticate one plaintext image and return (generation, tail, records).
+
+    The selected head must have the externally supplied root digest.  If its
+    record carries an index, the tree is validated and must equal the chain's
+    live state exactly.  A chain volume must remain a chain volume throughout.
+
+    `retained_refs` are `(sector, digest hexadecimal)` pairs of older snapshot
+    heads a client pinned before a branch.  They are validated against the
+    same role-use universe: shared chain records, cloned pages and shared
+    index nodes are legal, while a sector changing roles in any retained
+    branch is reuse.  Reserved extents from every validated head are then
+    checked together, because a reservation is proof that its sectors were
+    unused wherever the reserving transaction was committed.
+    """
+    image = Image(data)
+    generation, tail, head = anchors(image)
+    if head[1].hex() != root_digest_hex:
+        raise Damage("head digest differs from the writer's root")
+
+    primary_records, extents = validate_head(image, head, tail)
+    all_extents = set((obj, first, count) for obj, (first, count) in extents.items())
+    seen = {head}
+    for sector, digest_hex in retained_refs:
+        try:
+            digest = bytes.fromhex(digest_hex)
+        except ValueError:
+            raise Damage("retained root is not hexadecimal") from None
+        if len(digest) != 32:
+            raise Damage("retained root digest is not 32 bytes")
+        ref = (sector, digest)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        if sector < 2 or sector >= tail:
+            raise Damage(f"retained root sector {sector} is outside the committed chain")
+        _, extents = validate_head(image, ref, tail)
+        all_extents.update((obj, first, count) for obj, (first, count) in extents.items())
+    check_reserved_extents(image, sorted(all_extents))
+    return generation, tail, primary_records, image

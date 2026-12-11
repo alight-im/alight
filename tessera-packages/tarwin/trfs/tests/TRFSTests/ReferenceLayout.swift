@@ -40,6 +40,16 @@ final class ReferenceLayoutTests: XCTestCase {
     bytes.map { String(format: "%02x", $0) }.joined()
   }
 
+  private func digestHex(_ snapshot: TrfsSnapshot) -> String {
+    var root = [UInt8](repeating: 0, count: 32)
+    _ = root.withUnsafeMutableBytes { snapshot.digest.encode(into: $0) }
+    return hex(root)
+  }
+
+  private func retainedArgument(_ snapshot: TrfsSnapshot) -> String {
+    "\(snapshot.block):\(digestHex(snapshot))"
+  }
+
   private func put64(_ value: UInt64, into sector: inout [UInt8], at offset: Int) {
     for byte in 0..<8 { sector[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8)) }
   }
@@ -180,11 +190,14 @@ final class ReferenceLayoutTests: XCTestCase {
   }
 
   private func runChecker(
-    python: String, script: String, image: URL, expect: URL, root: String
+    python: String, script: String, image: URL, expect: URL, root: String,
+    retained: [String] = []
   ) throws -> (Int32, String) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: python)
-    process.arguments = [script, "check", image.path, "--root", root, "--expect", expect.path]
+    var arguments = [script, "check", image.path, "--root", root, "--expect", expect.path]
+    for pinned in retained { arguments += ["--retained", pinned] }
+    process.arguments = arguments
     let output = Pipe(), error = Pipe()
     process.standardOutput = output
     process.standardError = error
@@ -273,6 +286,103 @@ final class ReferenceLayoutTests: XCTestCase {
     try corrupted.write(to: corruptedURL)
     let corrupt = try runChecker(python: python, script: script, image: corruptedURL, expect: expectURL, root: rootHex)
     XCTAssertNotEqual(corrupt.0, 0, "a corrupted chain sector must not authenticate")
+  }
+
+  /// The production writer's copy-on-write branches read back through the
+  /// independent implementation: divergent chains, independently reserved
+  /// extents in those branches, a chain restarted from the empty root and the
+  /// shared prefix are validated in one role-use universe.
+  func testPythonFormatReferenceValidatesSnapshotBranchesAndEmptyRootChain() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { scratch.deallocate() }
+    let disk = Disk(count: 256)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(volume.formatBlank())
+
+    func bytes(_ string: String) -> [UInt8] { Array(string.utf8) }
+    func page(multiply: Int, add: Int) -> Data {
+      Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 &* multiply &+ add) })
+    }
+    let directory = try XCTUnwrap(volume.create(1, name: bytes("branch"), kind: .directory))
+    let base = try XCTUnwrap(volume.create(directory, name: bytes("base.bin"), kind: .file))
+    let basePage0 = page(multiply: 3, add: 5)
+    XCTAssertTrue(basePage0.withUnsafeBytes { volume.writePage(base, index: 0, bytes: $0) })
+    let baseRoot = try XCTUnwrap(volume.snapshot)
+
+    XCTAssertNotNil(volume.reserveExtent(base, sectors: 1))
+    let abandoned = try XCTUnwrap(volume.create(directory, name: bytes("abandoned.bin"), kind: .file))
+    let abandonedPage = page(multiply: 5, add: 7)
+    XCTAssertTrue(abandonedPage.withUnsafeBytes { volume.writePage(abandoned, index: 0, bytes: $0) })
+    XCTAssertTrue(page(multiply: 7, add: 9).withUnsafeBytes { volume.writePage(base, index: 1, bytes: $0) })
+    let abandonedRoot = try XCTUnwrap(volume.snapshot)
+
+    XCTAssertTrue(volume.branch(from: baseRoot))
+    XCTAssertNotNil(volume.reserveExtent(base, sectors: 1))
+    let forked = try XCTUnwrap(volume.create(directory, name: bytes("fork.bin"), kind: .file))
+    let forkPage = page(multiply: 11, add: 13)
+    XCTAssertTrue(forkPage.withUnsafeBytes { volume.writePage(forked, index: 0, bytes: $0) })
+    let forkBasePage = page(multiply: 13, add: 15)
+    XCTAssertTrue(forkBasePage.withUnsafeBytes { volume.writePage(base, index: 1, bytes: $0) })
+    let forkRoot = try XCTUnwrap(volume.snapshot)
+
+    XCTAssertTrue(volume.branch(from: .empty))
+    let isolated = try XCTUnwrap(volume.create(1, name: bytes("isolated.bin"), kind: .file))
+    XCTAssertTrue(page(multiply: 17, add: 19).withUnsafeBytes { volume.writePage(isolated, index: 0, bytes: $0) })
+    let isolatedRoot = try XCTUnwrap(volume.snapshot)
+    XCTAssertTrue(volume.branch(from: forkRoot))
+    XCTAssertEqual(volume.snapshot, forkRoot)
+
+    let image = disk.sectors.reduce(into: Data()) { $0.append($1) }
+    let finalBase = basePage0 + forkBasePage
+    let expected: [[String: Any]] = [
+      ["path": "branch", "kind": "directory"],
+      [
+        "path": "branch/base.bin", "kind": "file",
+        "sha256": hex(TestSHA256.hash(Array(finalBase))),
+      ],
+      [
+        "path": "branch/fork.bin", "kind": "file",
+        "sha256": hex(TestSHA256.hash(Array(forkPage))),
+      ],
+    ]
+
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-branch-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let imageURL = temporary.appendingPathComponent("volume.img")
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try image.write(to: imageURL)
+    try JSONSerialization.data(withJSONObject: expected).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let retained = [baseRoot, abandonedRoot, isolatedRoot].map(retainedArgument)
+    let result = try runChecker(
+      python: python, script: script, image: imageURL, expect: expectURL,
+      root: digestHex(forkRoot), retained: retained)
+    XCTAssertEqual(result.0, 0, result.1)
+
+    // Damage in a page belonging only to the abandoned branch is outside the
+    // final head's chain, but it is not outside the retained snapshot's
+    // authentication. The retained arguments are therefore part of the boot
+    // evidence, not decorative metadata.
+    let abandonedSector = try XCTUnwrap(disk.sectors.firstIndex(of: abandonedPage))
+    var corrupted = image
+    corrupted[abandonedSector * 4096] ^= 1
+    let corruptedURL = temporary.appendingPathComponent("corrupted.img")
+    try corrupted.write(to: corruptedURL)
+    let unreachable = try runChecker(
+      python: python, script: script, image: corruptedURL, expect: expectURL,
+      root: digestHex(forkRoot))
+    XCTAssertEqual(unreachable.0, 0, unreachable.1)
+    let retainedResult = try runChecker(
+      python: python, script: script, image: corruptedURL, expect: expectURL,
+      root: digestHex(forkRoot), retained: retained)
+    XCTAssertNotEqual(
+      retainedResult.0, 0,
+      "a pinned branch must not authenticate after its unique file page is corrupted")
   }
 
   func testPythonFormatReferenceRejectsMetadataReuseAsFileData() throws {

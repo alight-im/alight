@@ -282,7 +282,9 @@ def cmd_write_corpus(a):
     for row in rows:
         try:
             data = open(row["path"], "rb").read()
-            generation, tail, records, image = trfs_ref.check_image(data, row["root"])
+            retained = [(pin["sector"], pin["root"]) for pin in row.get("pinned", [])]
+            generation, tail, records, image = trfs_ref.check_image(
+                data, row["root"], retained_refs=retained)
             del image
         except trfs_ref.Damage as damage:
             raise SystemExit(f"{row['name']}: {damage}")
@@ -294,9 +296,16 @@ def cmd_write_corpus(a):
 
 
 def cmd_check(a):
+    retained = []
+    for item in a.retained:
+        sector, separator, digest = item.partition(":")
+        if not separator or not sector.isdecimal():
+            raise SystemExit("retained roots use SECTOR:DIGEST")
+        retained.append((int(sector), digest))
     try:
         import trfs_ref
-        gen, tail, records, image = trfs_ref.check_image(open(a.image, "rb").read(), a.root)
+        gen, tail, records, image = trfs_ref.check_image(
+            open(a.image, "rb").read(), a.root, retained_refs=retained)
     except trfs_ref.Damage as damage:
         raise SystemExit(str(damage))
 
@@ -351,6 +360,7 @@ s.add_argument("--output", required=True)
 s = sub.add_parser("nist"); s.set_defaults(f=cmd_nist); s.add_argument("rsp")
 s = sub.add_parser("check"); s.set_defaults(f=cmd_check)
 s.add_argument("image"); s.add_argument("--root", required=True); s.add_argument("--expect", required=True)
+s.add_argument("--retained", action="append", default=[], metavar="SECTOR:DIGEST")
 s = sub.add_parser("write-corpus"); s.set_defaults(f=cmd_write_corpus)
 s.add_argument("--output", required=True)
 a = p.parse_args(); a.f(a)

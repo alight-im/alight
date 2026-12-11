@@ -16,7 +16,7 @@ final class IndependentWriterTests: XCTestCase {
 
   struct Image {
     let name, root: String
-    let generation, tail, records, indexLevel: Int
+    let generation, tail, records, indexLevel, pinnedCount: Int
   }
 
   func corpus(_ directory: URL) throws -> [String: Image] {
@@ -33,7 +33,8 @@ final class IndependentWriterTests: XCTestCase {
         generation: try XCTUnwrap(row["generation"] as? Int),
         tail: try XCTUnwrap(row["tail"] as? Int),
         records: try XCTUnwrap(row["records"] as? Int),
-        indexLevel: try XCTUnwrap(row["index_level"] as? Int))
+        indexLevel: try XCTUnwrap(row["index_level"] as? Int),
+        pinnedCount: try XCTUnwrap(row["pinned"] as? [Any]).count)
     }
     return result
   }
@@ -174,6 +175,72 @@ final class IndependentWriterTests: XCTestCase {
     }
   }
 
+  func branchPage(seed: Int, count: Int = 4096) -> [UInt8] {
+    (0..<count).map { UInt8(truncatingIfNeeded: $0 * seed + $0 / 19 + seed * 31) }
+  }
+
+  func testIndependentBranchImageMountsTheRolledBackHistoryInSwift() throws {
+    let directory = tmp.appendingPathComponent("corpus")
+    let images = try corpus(directory)
+    let information = try XCTUnwrap(images["branch.img"])
+    XCTAssertEqual(information.pinnedCount, 4, "the branch corpus validates every retained branch head")
+    let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
+
+    try withMountedVolume(image, root: information.root) { volume, root in
+      guard case .directory(let branch) = lookup(volume, 1, "branch", root),
+        case .file(let base) = lookup(volume, branch, "base.bin", root),
+        case .file(let forked) = lookup(volume, branch, "fork.bin", root)
+      else {
+        XCTFail("the branch corpus namespace does not have the rolled-back objects")
+        return
+      }
+      XCTAssertEqual(lookup(volume, branch, "abandoned.bin", root), .absent)
+      XCTAssertEqual(volume.length(base, in: root), 8192)
+      XCTAssertEqual(try readPage(volume, base, 0, root), branchPage(seed: 3))
+      XCTAssertEqual(try readPage(volume, base, 1, root), branchPage(seed: 13))
+      XCTAssertEqual(volume.length(forked, in: root), 4096)
+      XCTAssertEqual(try readPage(volume, forked, 0, root), branchPage(seed: 11))
+      guard case .extent(let extent) = volume.extent(of: base, in: root) else {
+        XCTFail("the forked branch's independent reserved extent is visible")
+        return
+      }
+      XCTAssertEqual(extent.sectors, 1)
+    }
+  }
+
+  func testIndependentChainImageMountsAndReadsWithoutAnIndexInSwift() throws {
+    let directory = tmp.appendingPathComponent("corpus")
+    let images = try corpus(directory)
+    let information = try XCTUnwrap(images["chain.img"])
+    XCTAssertEqual(information.indexLevel, -1, "the chain corpus carries no index root")
+    let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
+
+    try withMountedVolume(image, root: information.root) { volume, root in
+      guard case .directory(let chain) = lookup(volume, 1, "chain", root),
+        case .file(let original) = lookup(volume, chain, "original.bin", root),
+        case .file(let truncated) = lookup(volume, chain, "truncated.bin", root),
+        case .symlink(let link) = lookup(volume, chain, "link", root)
+      else {
+        XCTFail("the chain corpus namespace does not have the independently written objects")
+        return
+      }
+      XCTAssertEqual(lookup(volume, chain, "copy.bin", root), .absent)
+      XCTAssertEqual(volume.length(original, in: root), 9092)
+      XCTAssertEqual(try readPage(volume, original, 0, root), branchPage(seed: 17))
+      XCTAssertEqual(try readPage(volume, original, 1, root), [UInt8](repeating: 0, count: 4096))
+      XCTAssertEqual(try readPage(volume, original, 2, root), branchPage(seed: 19, count: 900))
+      XCTAssertEqual(volume.length(truncated, in: root), 4200)
+      XCTAssertEqual(try readPage(volume, truncated, 0, root), branchPage(seed: 17))
+      XCTAssertEqual(try readPage(volume, truncated, 1, root), [UInt8](repeating: 0, count: 104))
+      XCTAssertEqual(volume.readLink(link, in: root), Array("original.bin".utf8))
+      guard case .extent(let extent) = volume.extent(of: original, in: root) else {
+        XCTFail("the chain volume's reserved extent is visible")
+        return
+      }
+      XCTAssertEqual(extent.sectors, 1)
+    }
+  }
+
   func testIndependentCorpusIsDeterministic() throws {
     let firstDirectory = tmp.appendingPathComponent("first")
     let secondDirectory = tmp.appendingPathComponent("second")
@@ -185,6 +252,7 @@ final class IndependentWriterTests: XCTestCase {
       XCTAssertEqual(second[name]?.generation, information.generation)
       XCTAssertEqual(second[name]?.tail, information.tail)
       XCTAssertEqual(second[name]?.records, information.records)
+      XCTAssertEqual(second[name]?.pinnedCount, information.pinnedCount)
       let a = try Data(contentsOf: firstDirectory.appendingPathComponent(name))
       let b = try Data(contentsOf: secondDirectory.appendingPathComponent(name))
       XCTAssertEqual(a, b, "the independent writer emits byte-identical corpus images")
