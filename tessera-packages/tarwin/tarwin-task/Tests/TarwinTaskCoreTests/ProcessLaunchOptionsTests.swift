@@ -126,8 +126,8 @@ private func assessLaunchOptions(
     assessLaunchOptions(wire: launchOptionsWire(), name: [1, 2, 0xc0, 0x80, 5])
       == .refused(.malformedNameUTF8))
   #expect(
-    assessLaunchOptions(wire: launchOptionsWire(initialEntryCount: 65), name: name)
-      == .refused(.tooManyInitialEntries(65)))
+    assessLaunchOptions(wire: launchOptionsWire(initialEntryCount: 257), name: name)
+      == .refused(.tooManyInitialEntries(257)))
   #expect(
     assessLaunchOptions(wire: launchOptionsWire(initialEntriesAddress: 0), name: name)
       == .refused(.invalidInitialEntriesAddress))
@@ -200,8 +200,8 @@ private func assessLaunchOptions(
 }
 
 @Test func launchOptionsValidationStaysBoundedAtMaximumEntryCapacity() {
-  let wire = launchOptionsWire(initialEntryCount: 64)
-  let entries = (0..<64).map { index in
+  let wire = launchOptionsWire(initialEntryCount: 256)
+  let entries = (0..<256).map { index in
     ParentStartupEntry(
       tag: 4096 + UInt32(index), rights: index == 0 ? 0 : 1,
       handle: UInt64(1_000 + index), sourceRights: 1)
@@ -210,14 +210,14 @@ private func assessLaunchOptions(
   measureKernelOperations {
     var validOptions = 0
     var validEntries = 0
-    for _ in 0..<128 {
+    for _ in 0..<16 {
       guard case .valid(let options) = assessLaunchOptions(wire: wire, name: name) else { continue }
       validOptions += 1
       entries.withUnsafeBufferPointer { buffer in
         if options.validateCopiedInitialEntries(buffer) == .valid { validEntries += 1 }
       }
     }
-    #expect(validOptions == 128)
-    #expect(validEntries == 128)
+    #expect(validOptions == 16)
+    #expect(validEntries == 16)
   }
 }

@@ -244,6 +244,11 @@ public enum StartupMessageContract {
   public static let version: UInt32 = 1
   public static let headerByteCount = 48
   public static let maximumHandleCount = 64
+  /// EX-125's bound on the parent-supplied vector of one launch request.
+  /// This is deliberately separate from the 64-handle Startup-message channel
+  /// capacity: launch admission bounds its copied input before the Launcher
+  /// later assembles the smaller message that the child receives.
+  public static let maximumLaunchParentEntryCount = 256
   public static let isMainProcessFlag: UInt32 = 1 << 0
   public static let debugImageFlag: UInt32 = 1 << 1
   public static let certifiedDeviceFlag: UInt32 = 1 << 2
@@ -582,7 +587,7 @@ public enum StartupMessageContract {
   /// alignment of the caller's scratch storage.
   ///
   /// Validation is total before the first output write: the vector must be
-  /// a whole number of entries within the Startup message's fixed handle
+  /// a whole number of entries within EX-125's fixed launch-input
   /// capacity, every tag must be parent-suppliable, every handle nonzero and
   /// neither tags nor handles may repeat. Rights masks are not interpreted
   /// here because widening is meaningful only against source rights attached
@@ -597,16 +602,11 @@ public enum StartupMessageContract {
       return .refused(.inexactByteCount(actual: bytes.count))
     }
     let count = bytes.count / entryByteCount
-    guard count <= maximumHandleCount else { return .refused(.tooManyEntries(count)) }
+    guard count <= maximumLaunchParentEntryCount else { return .refused(.tooManyEntries(count)) }
     guard output.count >= count else {
       return .refused(.outputTooSmall(required: count, actual: output.count))
     }
 
-    // The Startup message's fixed handle capacity is 64. Fixed inline
-    // scratch keeps malformed-input validation write-nothing without making
-    // the bounded pass depend on heap allocation.
-    var decoded = InlineArray<64, ParentStartupEntryWireRecord>(
-      repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0))
     for entryIndex in 0..<count {
       let at = entryIndex * entryByteCount
       let record = ParentStartupEntryWireRecord(
@@ -618,7 +618,11 @@ public enum StartupMessageContract {
       }
       guard record.handle != 0 else { return .refused(.invalidHandle(entry: entryIndex)) }
       for priorIndex in 0..<entryIndex {
-        let prior = decoded[priorIndex]
+        let priorAt = priorIndex * entryByteCount
+        let prior = ParentStartupEntryWireRecord(
+          tag: loadUInt32(bytes, at: priorAt),
+          rights: loadUInt32(bytes, at: priorAt + 4),
+          handle: loadUInt64(bytes, at: priorAt + 8))
         if prior.tag == record.tag {
           return .refused(.duplicateTag(
             entry: entryIndex, firstEntry: priorIndex, tag: record.tag))
@@ -628,10 +632,13 @@ public enum StartupMessageContract {
             entry: entryIndex, firstEntry: priorIndex, handle: record.handle))
         }
       }
-      decoded[entryIndex] = record
     }
     for entryIndex in 0..<count {
-      output[entryIndex] = decoded[entryIndex]
+      let at = entryIndex * entryByteCount
+      output[entryIndex] = ParentStartupEntryWireRecord(
+        tag: loadUInt32(bytes, at: at),
+        rights: loadUInt32(bytes, at: at + 4),
+        handle: loadUInt64(bytes, at: at + 8))
     }
     return .written(count: count)
   }
@@ -647,7 +654,7 @@ public enum StartupMessageContract {
     _ entries: UnsafeBufferPointer<ParentStartupEntryWireRecord>,
     into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard entries.count <= maximumHandleCount else { return false }
+    guard entries.count <= maximumLaunchParentEntryCount else { return false }
     let requiredBytes = entries.count * 16
     guard output.count >= requiredBytes else { return false }
     for entryIndex in entries.indices {
@@ -678,7 +685,26 @@ public enum StartupMessageContract {
   public static func validateParentEntries(
     _ entries: UnsafeBufferPointer<ParentStartupEntry>
   ) -> ParentStartupEntriesAssessment {
-    guard entries.count <= maximumHandleCount else {
+    validateParentEntries(entries, maximumCount: maximumHandleCount)
+  }
+
+  /// Validate the raw parent-supplied vector carried by one launch request.
+  /// This is the same authority rule as the Startup-message portion with
+  /// EX-125's larger 256-entry input bound. The separate bound matters at
+  /// admission: the launch request has not yet become the child's smaller
+  /// Startup message, so applying the channel capacity here would reject
+  /// input the public launch contract explicitly accepts for the Launcher to
+  /// answer.
+  public static func validateLaunchParentEntries(
+    _ entries: UnsafeBufferPointer<ParentStartupEntry>
+  ) -> ParentStartupEntriesAssessment {
+    validateParentEntries(entries, maximumCount: maximumLaunchParentEntryCount)
+  }
+
+  private static func validateParentEntries(
+    _ entries: UnsafeBufferPointer<ParentStartupEntry>, maximumCount: Int
+  ) -> ParentStartupEntriesAssessment {
+    guard entries.count <= maximumCount else {
       return .refused(.tooManyEntries(entries.count))
     }
     for entryIndex in entries.indices {

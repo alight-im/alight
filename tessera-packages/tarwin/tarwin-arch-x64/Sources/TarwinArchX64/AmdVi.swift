@@ -1015,11 +1015,12 @@ public struct X64AmdViInterruptMessage: Equatable, Sendable {
 }
 
 /// Serialize one AMD-Vi interrupt-remapping entry into caller-owned memory.
-/// Production replacement of a live entry must use a single architectural
-/// sixteen-byte atomic store; this helper is for initially vacant table
-/// memory or for composition code whose memory primitive performs that exact
-/// store externally. `maximumEntries` is machine evidence, not allocation
-/// size: pass 2,048 only for intersected EFR2/control 2K geometry.
+/// Production replacement of a live entry must use `x64AtomicStore16`, the
+/// architecture's single sixteen-byte atomic store; this helper is for
+/// initially vacant table memory or for composition code whose memory
+/// primitive performs that exact store externally. `maximumEntries` is
+/// machine evidence, not allocation size: pass 2,048 only for intersected
+/// EFR2/control 2K geometry.
 // Invariant: Guards prove `index < capacity`, a non-nil base and sixteen
 // bytes at `index * 16`; both aligned little-endian words are stored inside
 // them. Ownership and atomicity of a live replacement remain the caller's

@@ -190,6 +190,35 @@ func checkCompare(
   return true
 }
 
+
+/// Exercise the architectural sixteen-byte publication primitive. Both
+/// aligned entries are replaced twice, including through all-zero and
+/// mixed nonzero pairs, while the neighbouring entry remains byte-exact.
+/// SMP ownership is not part of this harness; the atomicity evidence is the
+/// locked CMPXCHG16B instruction checked by run.sh and its exact single-store
+/// behavior here.
+func checkAtomic16(_ storage: UnsafeMutablePointer<UInt8>) -> Bool {
+  for index in 0..<32 { storage[index] = UInt8(0x40 + index) }
+  let words = UnsafeMutableRawPointer(storage).bindMemory(to: UInt64.self, capacity: 4)
+  let address = UInt64(UInt(bitPattern: storage))
+
+  atomicStore16(address, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)
+  if words[0] != 0x0123_4567_89AB_CDEF || words[1] != 0xFEDC_BA98_7654_3210 { return false }
+  for index in 16..<32 where storage[index] != UInt8(0x40 + index) { return false }
+
+  atomicStore16(address, 0, 0)
+  if words[0] != 0 || words[1] != 0 { return false }
+
+  atomicStore16(address + 16, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888)
+  if words[2] != 0x1111_2222_3333_4444 || words[3] != 0x5555_6666_7777_8888 { return false }
+  if words[0] != 0 || words[1] != 0 { return false }
+
+  atomicStore16(address, 0xDEAD_BEEF_CAFE_F00D, 1)
+  if words[0] != 0xDEAD_BEEF_CAFE_F00D || words[1] != 1 { return false }
+  if words[2] != 0x1111_2222_3333_4444 || words[3] != 0x5555_6666_7777_8888 { return false }
+  return true
+}
+
 /// A value large enough that the compiler copies and clears it through the
 /// routines rather than inline.
 struct Large {
@@ -223,6 +252,9 @@ func checkCompilerCopies(_ left: UnsafeMutablePointer<UInt8>) -> Bool {
   }
   return true
 }
+
+@_extern(c, "tarwin_x64_atomic_store16")
+func atomicStore16(_ address: UInt64, _ low: UInt64, _ high: UInt64)
 
 @_extern(c, "probe_instructions")
 func instructions() -> UInt64
@@ -316,7 +348,7 @@ func checkCost(_ large: UnsafeMutablePointer<UInt8>, line: UnsafeMutablePointer<
 @_cdecl("probe_main")
 public func probeMain(
   _ left: UnsafeMutablePointer<UInt8>, _ right: UnsafeMutablePointer<UInt8>,
-  _ large: UnsafeMutablePointer<UInt8>
+  _ large: UnsafeMutablePointer<UInt8>, _ atomic16: UnsafeMutablePointer<UInt8>
 ) -> UInt {
   if !checkCopy(left, right) { return 1 }
   if !checkMove(left) { return 2 }
@@ -325,5 +357,6 @@ public func probeMain(
   if !checkCompare(left, right, ordered: false) { return 5 }
   if !checkCompilerCopies(left) { return 6 }
   if !checkCost(large, line: right) { return 7 }
+  if !checkAtomic16(atomic16) { return 9 }
   return 0
 }

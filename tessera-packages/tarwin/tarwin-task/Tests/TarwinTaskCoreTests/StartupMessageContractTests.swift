@@ -636,7 +636,7 @@ private func parentEntryReferenceWire(
 }
 
 private func parseParentEntryRecords(
-  _ bytes: [UInt8], capacity: Int = 64
+  _ bytes: [UInt8], capacity: Int = 256
 ) -> (outcome: ParentStartupEntryWireParseOutcome, records: [ParentStartupEntryWireRecord]) {
   var records = [ParentStartupEntryWireRecord](
     repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0), count: capacity)
@@ -707,8 +707,8 @@ private func parseParentEntryRecords(
     #expect(parsed.outcome == .refused(.inexactByteCount(actual: byteCount)))
   }
 
-  let oversized = [UInt8](repeating: 0, count: 65 * 16)
-  #expect(parseParentEntryRecords(oversized).outcome == .refused(.tooManyEntries(65)))
+  let oversized = [UInt8](repeating: 0, count: 257 * 16)
+  #expect(parseParentEntryRecords(oversized).outcome == .refused(.tooManyEntries(257)))
 
   let twoEntries = parentEntryReferenceWire([
     (tag: 9, rights: 0, handle: 1),
@@ -812,16 +812,16 @@ private func parseParentEntryRecords(
 }
 
 @Test func parentStartupEntryWireDecodeStaysBoundedAtMaximumCapacity() {
-  let entries = (0..<64).map { index in
+  let entries = (0..<256).map { index in
     (tag: 4096 + UInt32(index), rights: UInt32(index), handle: UInt64(1_000 + index))
   }
   let wire = parentEntryReferenceWire(entries)
   var records = [ParentStartupEntryWireRecord](
-    repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0), count: 64)
+    repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0), count: 256)
   measureKernelOperations {
     var decodedEntries = 0
     var handleSum: UInt64 = 0
-    for _ in 0..<128 {
+    for _ in 0..<16 {
       let outcome = wire.withUnsafeBytes { raw in
         records.withUnsafeMutableBufferPointer { output in
           StartupMessageContract.parseParentEntryWire(bytes: raw, into: output)
@@ -829,10 +829,34 @@ private func parseParentEntryRecords(
       }
       if case .written(let count) = outcome {
         decodedEntries += count
-        handleSum &+= records[63].handle
+        handleSum &+= records[255].handle
       }
     }
-    #expect(decodedEntries == 128 * 64)
-    #expect(handleSum == UInt64(128) * 1_063)
+    #expect(decodedEntries == 16 * 256)
+    #expect(handleSum == UInt64(16) * 1_255)
   }
+}
+
+@Test func launchParentEntryValidationUsesTheLaunchInputCapacity() {
+  let sixtyFive = (0..<65).map { index in
+    ParentStartupEntry(
+      tag: 4096 + UInt32(index), rights: 0, handle: UInt64(100 + index), sourceRights: .max)
+  }
+  let launchOutcome = sixtyFive.withUnsafeBufferPointer { entries in
+    StartupMessageContract.validateLaunchParentEntries(entries)
+  }
+  let messageOutcome = sixtyFive.withUnsafeBufferPointer { entries in
+    StartupMessageContract.validateParentEntries(entries)
+  }
+  #expect(launchOutcome == .valid)
+  #expect(messageOutcome == .refused(.tooManyEntries(65)))
+
+  let twoHundredFiftySeven = (0..<257).map { index in
+    ParentStartupEntry(
+      tag: 4096 + UInt32(index), rights: 0, handle: UInt64(100 + index), sourceRights: .max)
+  }
+  let refused = twoHundredFiftySeven.withUnsafeBufferPointer { entries in
+    StartupMessageContract.validateLaunchParentEntries(entries)
+  }
+  #expect(refused == .refused(.tooManyEntries(257)))
 }

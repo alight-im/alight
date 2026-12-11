@@ -64,12 +64,13 @@ public enum RVExtendedRegisters {
 
   /// True when every word of `state` is one the kernel can load into a
   /// vCPU and enter. `physicalBits` is the machine's guest-physical width,
-  /// `sv57` whether the machine's feature set offers five-level translation,
+  /// `sv57` whether the machine's feature set offers five-level translation
+  /// (conservatively absent when the caller does not supply the fact),
   /// `stimecmp` whether the machine exposes Sstc, `pmm` whether it exposes
   /// pointer masking (Ssnpm) to the guest.
   public static func valid(
-    _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, sv57: Bool, stimecmp: Bool,
-    pmm: Bool
+    _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, sv57: Bool = false,
+    stimecmp: Bool, pmm: Bool
   ) -> Bool {
     guard state.count == wordCount, physicalBits >= 32, physicalBits <= 57 else { return false }
     // vsstatus: defined writable or constant fields only, XS clear (the

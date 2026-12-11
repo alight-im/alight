@@ -31,6 +31,8 @@ x64_swiftq_compile clang --target=x86_64-none-elf -c \
 x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
 x64_swiftq_compile clang --target=x86_64-none-elf -c \
+  "$root/Sources/TarwinArchX64Asm/Atomic16.S" -o "$out/Atomic16.o"
+x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/SecureNestedPaging.S" -o "$out/SecureNestedPaging.o"
 x64_swiftq_compile clang --target=x86_64-none-elf -c \
   "$root/Sources/TarwinArchX64Asm/IntelTDX.S" -o "$out/IntelTDX.o"
@@ -39,6 +41,7 @@ defined="$out/defined"
 "$llvm_nm" --defined-only "$out/Entry.o" >"$defined"
 "$llvm_nm" --defined-only "$out/Cache.o" >>"$defined"
 "$llvm_nm" --defined-only "$out/Memory.o" >>"$defined"
+"$llvm_nm" --defined-only "$out/Atomic16.o" >>"$defined"
 "$llvm_nm" --defined-only "$out/SecureNestedPaging.o" >>"$defined"
 "$llvm_nm" --defined-only "$out/IntelTDX.o" >>"$defined"
 for symbol in \
@@ -140,6 +143,7 @@ for symbol in \
   tarwin_x64_mmio_store32 \
   tarwin_x64_mmio_store64 \
   tarwin_x64_mmio_order \
+  tarwin_x64_atomic_store16 \
   tarwin_x64_monitor_wait \
   tarwin_x64_monitor_wait_taken \
   tarwin_x64_monitor_wait_resume \

@@ -395,7 +395,6 @@ final class HostedBlockingMachineTests: XCTestCase {
     }
     let deadline = HostedBlockingMachine.monotonicNow() + 2_000_000
     let parked = runAsync {
-      var machine = machine
       XCTAssertTrue(machine.bindCurrentThread(2))
       defer { XCTAssertTrue(machine.unbindCurrentThread()) }
       return machine.parkMutex(ticket, deadline: deadline)

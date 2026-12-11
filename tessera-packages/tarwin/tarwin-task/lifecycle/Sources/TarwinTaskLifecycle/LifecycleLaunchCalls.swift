@@ -3,6 +3,7 @@ import TarwinKernelCalls
 import TarwinLaunchKernel
 import TarwinObjectCalls
 import TarwinSyscall
+import TarwinTaskCore
 
 /// The complete launch-half of Tarwin §11's syscall surface: the public
 /// process/job/thread calls of `LifecycleCalls`, the asynchronous
@@ -79,6 +80,21 @@ public struct LifecycleLaunchCalls<
   // Invariant: `words` is the dispatcher's checked argument buffer, handed
   // unchanged only to the owner of `number`.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    if number == TarwinCall.launchComplete {
+      // The scalar completion shape is copied input, not table state. Prove
+      // it at the composition edge before the service provider can interpret
+      // any handle or claim any request. Type, rights, request existence and
+      // handle movement remain the provider's object-owner work.
+      guard words.count == LaunchCompletionContract.argumentCount else {
+        return CallResult(status: syscallStatus(1, 1))
+      }
+      switch LaunchCompletionContract.assess(
+        launch: words[0], id: words[1], status: words[2],
+        process: words[3], channel: words[4]) {
+      case .valid: break
+      case .refused: return CallResult(status: syscallStatus(1, 1))
+      }
+    }
     switch owner(of: number) {
     case 1: return unsafe lifecycle.invoke(number: number, words: words)
     case 2: return unsafe launchService.invoke(number: number, words: words)

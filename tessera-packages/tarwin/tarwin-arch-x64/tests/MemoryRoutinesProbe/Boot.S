@@ -54,6 +54,7 @@ long_entry:
     lea probe_left(%rip), %rdi
     lea probe_right(%rip), %rsi
     lea probe_large(%rip), %rdx
+    lea probe_atomic16(%rip), %rcx
     call probe_main
     test %rax, %rax
     jnz fail
@@ -133,6 +134,8 @@ failure_messages:
     .asciz "FAIL benchmark\n"
     .balign 32
     .asciz "FAIL direction flag left set\n"
+    .balign 32
+    .asciz "FAIL atomic16\n"
 pass_message: .asciz "X64-MEMORY-ROUTINES\n"
 
 .balign 8
@@ -178,6 +181,9 @@ boot_stack_top:
 probe_left: .zero 4096
 .globl probe_right
 probe_right: .zero 4096
+.balign 16
+.globl probe_atomic16
+probe_atomic16: .zero 32
 /* Two 1 MiB halves for the cost measurements. */
 .globl probe_large
 probe_large: .zero 2097152

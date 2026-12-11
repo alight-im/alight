@@ -101,7 +101,7 @@ public struct ProcessLaunchOptionsContract: Equatable, Sendable {
   ) {
     let resolvedStack = stackSize == 0 ? defaultStackSize : stackSize
     guard resolvedStack != 0,
-      initialEntryCount <= UInt32(StartupMessageContract.maximumHandleCount),
+      initialEntryCount <= UInt32(StartupMessageContract.maximumLaunchParentEntryCount),
       initialEntryCount == 0 || (initialEntriesAddress != 0 && initialEntriesAddress & 7 == 0),
       flags & ~Self.validFlagsMask == 0,
       reserved == 0
@@ -137,7 +137,7 @@ public struct ProcessLaunchOptionsContract: Equatable, Sendable {
     guard entries.count == Int(initialEntryCount) else {
       return .refused(.countMismatch(options: initialEntryCount, copied: entries.count))
     }
-    switch StartupMessageContract.validateParentEntries(entries) {
+    switch StartupMessageContract.validateLaunchParentEntries(entries) {
     case .valid:
       return .valid
     case .refused(let issue):
@@ -199,7 +199,7 @@ public enum ProcessLaunchOptionsWire {
     let stackSize = loadUInt64(bytes, at: 48)
     let reserved = loadUInt64(bytes, at: 56)
 
-    guard initialEntryCount <= UInt32(StartupMessageContract.maximumHandleCount) else {
+    guard initialEntryCount <= UInt32(StartupMessageContract.maximumLaunchParentEntryCount) else {
       return .refused(.tooManyInitialEntries(initialEntryCount))
     }
     guard initialEntryCount == 0 || (initialEntriesAddress != 0 && initialEntriesAddress & 7 == 0)
