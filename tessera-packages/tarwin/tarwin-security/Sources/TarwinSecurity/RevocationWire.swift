@@ -100,6 +100,12 @@ private func revocationWireCompareSerialEntries(
 /// train before installation; this view establishes only their exact shape
 /// and canonical order. Lookup never copies or allocates.
 public struct RevocationWireList {
+  /// Canonical format sizes shared by production readers that carry the
+  /// same member in non-byte-addressable protected storage.
+  public static let headerBytes = revocationWireHeaderBytes
+  public static let buildIdentifierBytes = revocationWireBuildBytes
+  public static let serialRecordBytes = revocationWireSerialBytes
+
   fileprivate let bytes: UnsafeRawBufferPointer
   public let train: TarwinTrainVersion
   public let buildIdentifierCount: Int
@@ -209,6 +215,31 @@ public struct RevocationWireList {
       }
     }
     return false
+  }
+
+  /// The immutable 32-byte canonical build identifier at `index`, or nil
+  /// outside the validated population. The bytes are a view of the member;
+  /// copying them would only add a second custody boundary.
+  public func buildIdentifierBytes(at index: Int) -> UnsafeRawBufferPointer? {
+    guard index >= 0, index < buildIdentifierCount, let base = bytes.baseAddress else {
+      return nil
+    }
+    return UnsafeRawBufferPointer(
+      start: base + buildEntryAt(index), count: revocationWireBuildBytes)
+  }
+
+  /// The immutable signer role and exact serial content bytes at `index`,
+  /// or nil outside the validated population. Padding never leaves the
+  /// member: the returned byte string is the certificate-length content the
+  /// canonical ordering compares.
+  public func serialBytes(at index: Int) -> (role: SigningRole, bytes: UnsafeRawBufferPointer)? {
+    guard index >= 0, index < serialCount, let base = bytes.baseAddress else { return nil }
+    let at = serialEntryAt(index)
+    guard let role = revocationWireSigningRole(bytes[at]) else { return nil }
+    return (
+      role,
+      UnsafeRawBufferPointer(start: base + at + 4, count: Int(bytes[at + 1]))
+    )
   }
 }
 

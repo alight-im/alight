@@ -21,6 +21,12 @@ public protocol ProtectedMemoryPort {
   /// not. Machine boot composition uses this to require, rather than merely
   /// permit, activation backing for the mechanism the port actually uses.
   var requiresProtectionKeyAdmission: Bool { get }
+  /// The protected run through its read-only mapping when the port can
+  /// prove that contiguous range, or nil when it cannot. Compositions use
+  /// the range only for memory-overlap proofs before copying externally
+  /// supplied bytes into protected storage; being unable to produce it is
+  /// valid for a port but fails closed for those compositions.
+  var protectedRunBytes: UnsafeRawBufferPointer? { get }
   /// The CPU the caller runs on, below `cpuCount`. Asked with interrupts
   /// masked, so the answer holds until they are restored. Nil when the
   /// caller runs on no CPU of the machine.
@@ -49,6 +55,11 @@ public protocol ProtectedMemoryPort {
 }
 
 extension ProtectedMemoryPort {
+  /// Ports whose memory representation cannot prove a contiguous read-only
+  /// range do not invent one. Copying compositions refuse rather than
+  /// guessing whether their input aliases protected storage.
+  public var protectedRunBytes: UnsafeRawBufferPointer? { nil }
+
   /// The architectural per-page alias needs no machine-wide register
   /// activation proof. Ports that implement a protection key or permission
   /// overlay must override this default; machine boot treats omitted

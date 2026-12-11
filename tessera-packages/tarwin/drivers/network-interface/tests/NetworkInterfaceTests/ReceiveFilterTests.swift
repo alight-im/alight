@@ -60,6 +60,24 @@ final class ReceiveFilterTests: XCTestCase {
     XCTAssertFalse(filter.accepts(frame: Array(frame.prefix(5)), station: station))
   }
 
+  func testLogicalFrameAdmissionReadsOnlyTheDestinationPrefix() {
+    let filter = NetworkReceiveFilter(multicast: [group])
+    let frame = group.bytes + station.bytes + [0x08, 0x00, 1, 2, 3]
+    var reads: [Int] = []
+    XCTAssertTrue(
+      filter.accepts(frameCount: frame.count, byteAt: { index in
+        reads.append(index)
+        return frame[index]
+      }, station: station))
+    XCTAssertEqual(reads, [0, 1, 2, 3, 4, 5])
+    XCTAssertFalse(
+      filter.accepts(frameCount: frame.count, byteAt: { index in
+        index == 2 ? nil : frame[index]
+      }, station: station))
+    XCTAssertFalse(
+      filter.accepts(frameCount: 5, byteAt: { frame[$0] }, station: station))
+  }
+
   func testLargeGroupListsStayExactWhenMutated() {
     let groups = (0..<4096).map {
       NetworkHardwareAddress(

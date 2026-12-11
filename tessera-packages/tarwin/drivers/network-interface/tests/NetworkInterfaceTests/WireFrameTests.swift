@@ -179,6 +179,115 @@ final class WireFrameTests: XCTestCase {
       scaling.queue(for: layout.flow))
   }
 
+  func testLogicalByteStreamClassificationExactlyMatchesTheContiguousParser() throws {
+    let frames = [
+      tcpIPv4Frame(),
+      tcpIPv4Frame(nestedTags: true, trailingPadding: 4),
+      udpIPv4Frame(),
+      udpIPv6Frame(extensions: true),
+      udpIPv6Frame(extensions: false),
+    ]
+    for (index, frame) in frames.enumerated() {
+      let contiguous = try XCTUnwrap(NetworkFrameLayout.parse(frame).success, "frame \(index)")
+      let logical = try XCTUnwrap(
+        NetworkFrameLayout.parse(
+          byteCount: frame.count, byteAt: scatteredAccess(frame)).success,
+        "frame \(index)")
+      XCTAssertEqual(logical, contiguous, "frame \(index)")
+    }
+  }
+
+  func testLogicalByteStreamRefusalsAndOffloadEvidenceMatchExactly() throws {
+    var frame = tcpIPv4Frame()
+    frame[34 + 16] ^= 1
+    let contiguousRefusal = refusal(of: frame)
+    guard case .failure(let logicalRefusal) = NetworkFrameLayout.parse(
+      byteCount: frame.count, byteAt: scatteredAccess(frame))
+    else { return XCTFail("the corrupted logical frame parsed") }
+    XCTAssertEqual(logicalRefusal, contiguousRefusal)
+
+    let contiguousOffloaded = NetworkFrameLayout.parse(frame, transportChecksumValidated: true)
+    let logicalOffloaded = NetworkFrameLayout.parse(
+      byteCount: frame.count, byteAt: scatteredAccess(frame), transportChecksumValidated: true)
+    XCTAssertEqual(try XCTUnwrap(logicalOffloaded.success), try XCTUnwrap(contiguousOffloaded.success))
+  }
+
+  func testLogicalByteStreamAgreesAcrossADeterministicMutationCampaign() throws {
+    let bases = [tcpIPv4Frame(), udpIPv4Frame(), udpIPv6Frame(extensions: true)]
+    for baseIndex in bases.indices {
+      for mutation in 0..<40 {
+        var frame = bases[baseIndex]
+        let position = (mutation &* 17 &+ baseIndex &* 11) % frame.count
+        frame[position] ^= UInt8(truncatingIfNeeded: 1 &+ mutation &* 13)
+        let contiguous = NetworkFrameLayout.parse(frame)
+        let logical = NetworkFrameLayout.parse(
+          byteCount: frame.count, byteAt: scatteredAccess(frame))
+        switch (contiguous, logical) {
+        case (.success(let expected), .success(let actual)):
+          XCTAssertEqual(actual, expected, "base \(baseIndex) mutation \(mutation)")
+        case (.failure(let expected), .failure(let actual)):
+          XCTAssertEqual(actual, expected, "base \(baseIndex) mutation \(mutation)")
+        default:
+          XCTFail("parser outcomes diverged for base \(baseIndex) mutation \(mutation)")
+        }
+      }
+    }
+  }
+
+  func testLogicalByteStreamSelectsTheSameRSSQueue() throws {
+    let keyBytes = (0..<40).map { UInt8($0) }
+    let scaling = try XCTUnwrap(
+      NetworkReceiveScaling(keyBytes: keyBytes, queueCount: 4, indirection: nil))
+    let frame = tcpIPv4Frame(nestedTags: true)
+    XCTAssertEqual(
+      scaling.queue(forFrame: frame.count, byteAt: scatteredAccess(frame)),
+      scaling.queue(forFrame: frame))
+  }
+
+  func testALogicalByteGapNeverRelaxesValidation() {
+    let frame = tcpIPv4Frame()
+    let missingLastPayloadByte: (Int) -> UInt8? = { index in
+      index == frame.count - 1 ? nil : frame[index]
+    }
+    guard case .failure = NetworkFrameLayout.parse(
+      byteCount: frame.count, byteAt: missingLastPayloadByte)
+    else { return XCTFail("a missing logical byte parsed as a complete frame") }
+  }
+
+  func testChecksumAndTransportHeaderPositionsArePartOfTheValidatedLayout() throws {
+    let tcp = try XCTUnwrap(NetworkFrameLayout.parse(tcpIPv4Frame()).success)
+    XCTAssertEqual(tcp.transportHeaderBytes, 20)
+    XCTAssertEqual(tcp.transportChecksumOffset, 16)
+    XCTAssertEqual(tcp.transportChecksumPosition, 34 + 16)
+
+    let udp = try XCTUnwrap(NetworkFrameLayout.parse(udpIPv4Frame()).success)
+    XCTAssertEqual(udp.transportHeaderBytes, 8)
+    XCTAssertEqual(udp.transportChecksumOffset, 6)
+    XCTAssertEqual(udp.transportChecksumPosition, 34 + 6)
+  }
+
+  /// Test-only scatter/gather byte access. The production parser sees no
+  /// contiguous array through this closure: every lookup walks the chunk
+  /// table, so equality with the contiguous parser proves the logical-byte
+  /// form rather than accidental use of the test frame's storage.
+  private func scatteredAccess(_ frame: [UInt8]) -> (Int) -> UInt8? {
+    var chunks: [[UInt8]] = []
+    var at = 0
+    while at < frame.count {
+      let end = min(at + 7, frame.count)
+      chunks.append(Array(frame[at..<end]))
+      at = end
+    }
+    return { index in
+      var base = 0
+      for chunk in chunks {
+        if index >= base && index < base + chunk.count { return chunk[index - base] }
+        base += chunk.count
+      }
+      return nil
+    }
+  }
+
   func testMaximumSizeFrameClassificationIsOneBoundedPass() throws {
     // A maximum non-jumbogram IPv4 packet: twenty bytes of IP header, eight
     // of UDP and 65,507 bytes of payload. Repeating parses proves there is

@@ -168,6 +168,9 @@ public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: Protec
   }
 
   public var cpuCount: Int { hardware.cpuCount }
+  public var protectedRunBytes: UnsafeRawBufferPointer? {
+    UnsafeRawBufferPointer(start: UnsafeRawPointer(words), count: wordCount * 8)
+  }
   public func currentCPU() -> Int? { hardware.currentCPU() }
   public func maskInterrupts() -> Hardware.InterruptState { hardware.maskInterrupts() }
   public func restoreInterrupts(_ state: Hardware.InterruptState) {
@@ -288,6 +291,9 @@ public struct KeyedProtectedMemoryPort<Hardware: ProtectionKeyHardware>: Protect
   }
 
   public var cpuCount: Int { hardware.cpuCount }
+  public var protectedRunBytes: UnsafeRawBufferPointer? {
+    UnsafeRawBufferPointer(start: UnsafeRawPointer(words), count: wordCount * 8)
+  }
   /// A key or overlay exists only after its machine-wide activation proof.
   public var requiresProtectionKeyAdmission: Bool { true }
   public func currentCPU() -> Int? { hardware.currentCPU() }

@@ -31,6 +31,10 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   private(set) var refusedStores = 0
   private let counterLock = NSLock()
 
+  var protectedRunBytes: UnsafeRawBufferPointer? {
+    UnsafeRawBufferPointer(start: UnsafeRawPointer(words), count: wordCount * 8)
+  }
+
   init(
     cpuCount: Int, pageWordCount: Int = 512, pageCount: Int,
     requiresProtectionKeyAdmission: Bool = false
@@ -140,12 +144,12 @@ final class Fixture: @unchecked Sendable {
 
   init?(
     cpus: Int = 1, images: Int = 4, processes: Int = 4, pageWordCount: Int = 512,
-    pageTablePages: Int = 0
+    pageTablePages: Int = 0, revocationPages: Int = 0
   ) {
     guard
       let layout = ProtectedDataLayout(
         imageCapacity: images, processCapacity: processes, pageWordCount: pageWordCount,
-        pageTablePageCount: pageTablePages)
+        pageTablePageCount: pageTablePages, revocationPageCount: revocationPages)
     else { return nil }
     port = ModelPort(
       cpuCount: cpus, pageWordCount: pageWordCount, pageCount: layout.wordCount / pageWordCount)
@@ -156,7 +160,8 @@ final class Fixture: @unchecked Sendable {
     guard
       let data = KernelProtectedData(
         port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
-        processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePages)
+        processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePages,
+        revocationPageCount: revocationPages)
     else {
       state.deallocate()
       imageLinks.deallocate()

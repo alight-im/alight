@@ -21,6 +21,9 @@ public struct HostedProtectedPort: ProtectedMemoryPort, Sendable {
   public var cpuCount: Int { machine.cpuCount }
   public var pageWordCount: Int { memory.pageBytes / wordBytes }
   public var wordCount: Int { memory.byteCount / wordBytes }
+  public var protectedRunBytes: UnsafeRawBufferPointer? {
+    UnsafeRawBufferPointer(start: memory.base, count: memory.byteCount)
+  }
 
   /// Nil on a thread that executes for no CPU of the machine, which has no
   /// alias.
@@ -70,19 +73,22 @@ public final class HostedProtectedData: @unchecked Sendable {
   private let writers: UnsafeMutableBufferPointer<GatedWriter>
 
   /// Protected data for `imageCapacity` loaded image instances,
-  /// `processCapacity` processes, the resource directory `resources` and
-  /// `pageTablePageCount` translation-table pages after the fixed records.
-  /// Nil when a capacity is zero, the directory does not fit in one host
-  /// page, or the host cannot provide the pages.
+  /// `processCapacity` processes, the resource directory `resources`,
+  /// `revocationPageCount` train-revocation pages and `pageTablePageCount`
+  /// translation-table pages after the fixed records. Nil when a capacity
+  /// is zero, the directory does not fit in one host page, or the host
+  /// cannot provide the pages.
   public init?(
     machine: HostedMachine, imageCapacity: Int, processCapacity: Int,
-    resources layout: ResourceRightsDirectoryLayout, pageTablePageCount: Int = 0
+    resources layout: ResourceRightsDirectoryLayout, pageTablePageCount: Int = 0,
+    revocationPageCount: Int = 0
   ) {
     let word = MemoryLayout<UInt64>.size
     guard let probe = HostedProtectedMemory(machine: machine, pageCount: 1),
       let tables = ProtectedDataLayout(
         imageCapacity: imageCapacity, processCapacity: processCapacity,
-        pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount),
+        pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount,
+        revocationPageCount: revocationPageCount),
       let memory = HostedProtectedMemory(
         machine: machine, pageCount: tables.wordCount / tables.pageWordCount)
     else { return nil }
@@ -96,7 +102,7 @@ public final class HostedProtectedData: @unchecked Sendable {
       let kernel = KernelProtectedData(
         port: HostedProtectedPort(machine: machine, memory: memory), resources: layout,
         state: state, imageLinks: imageLinks, processLinks: processLinks, writers: writers,
-        pageTablePageCount: pageTablePageCount)
+        pageTablePageCount: pageTablePageCount, revocationPageCount: revocationPageCount)
     else {
       state.deallocate()
       imageLinks.deallocate()
@@ -122,10 +128,11 @@ public final class HostedProtectedData: @unchecked Sendable {
     processLinks.deallocate()
   }
 
-  /// The four runs of protected words, for reading.
+  /// The five runs of protected words, for reading.
   public var codeSigningPages: HostedProtectedRecordPages { kernel.codeSigningPages }
   public var entitlementPages: HostedProtectedRecordPages { kernel.entitlementPages }
   public var resourcePages: HostedProtectedRecordPages { kernel.resourcePages }
+  public var revocationPages: HostedProtectedRecordPages { kernel.revocationPages }
   public var pageTablePages: HostedProtectedRecordPages { kernel.pageTablePages }
   public var resources: ProtectedResourceDirectory { kernel.resources }
 
@@ -240,5 +247,26 @@ public final class HostedProtectedData: @unchecked Sendable {
 
   public func destroyResource(kind: UInt32, object: UInt64) -> GatedWriteOutcome {
     kernel.destroyResource(kind: kind, object: object)
+  }
+
+  // MARK: Train revocations
+
+  public var revocationByteCapacity: Int { kernel.revocationByteCapacity }
+  public var installedRevocationTrain: TarwinTrainVersion? { kernel.installedRevocationTrain }
+
+  public func revocationBuildIdentifierRevoked(_ identifier: UnsafeRawBufferPointer) -> Bool {
+    kernel.revocationBuildIdentifierRevoked(identifier)
+  }
+
+  public func revocationSerialRevoked(role: SigningRole, serial: UnsafeRawBufferPointer) -> Bool {
+    kernel.revocationSerialRevoked(role: role, serial: serial)
+  }
+
+  /// Install or replace the protected train revocation member under the
+  /// same monotone no-forgetting rule as the kernel composition.
+  public func installRevocations(
+    _ bytes: UnsafeRawBufferPointer
+  ) -> ProtectedRevocationInstallation {
+    kernel.installRevocations(bytes)
   }
 }

@@ -178,6 +178,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// leave key custody initialized. `protectionKeyBitmap` and
   /// `protectionKeyControl` must either both be present, for a machine using
   /// a protection-key port, or both be absent, for an alias-port machine.
+  /// `revocationPageCount` reserves whole protected pages for the machine's
+  /// canonical train revocation member before translation-table pages.
   /// After every proof has passed, the failable subsystem constructors
   /// repeat their own admissions and then initialize their own memory. Boot
   /// execution is the single-threaded owner of this pinned memory, so no
@@ -202,6 +204,7 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     processLinks: UnsafeMutableBufferPointer<UInt32>,
     writers: UnsafeMutableBufferPointer<GatedWriter>,
     pageTablePageCount: Int = 0,
+    revocationPageCount: Int = 0,
     protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
     protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil
   ) {
@@ -248,7 +251,7 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
       KernelProtectedData<Port>.storageShapeValid(
         port: port, resources: directoryLayout, state: protectedState,
         imageLinks: imageLinks, processLinks: processLinks, writers: writers,
-        pageTablePageCount: pageTablePageCount),
+        pageTablePageCount: pageTablePageCount, revocationPageCount: revocationPageCount),
       machineBootPinnedMemoryDisjoint(
         keyringStorage: keyringStorage,
         keyObjectReferenceStorage: keyObjectReferenceStorage,
@@ -280,7 +283,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
         imageLinks: imageLinks,
         processLinks: processLinks,
         writers: writers,
-        pageTablePageCount: pageTablePageCount)
+        pageTablePageCount: pageTablePageCount,
+        revocationPageCount: revocationPageCount)
     else { return nil }
 
     var keyAdmission: ProtectionKeyAdmission? = nil

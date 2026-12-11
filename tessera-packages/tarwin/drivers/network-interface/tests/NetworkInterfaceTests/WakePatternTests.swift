@@ -20,6 +20,12 @@ final class WakePatternTests: XCTestCase {
     XCTAssertEqual(refusal(offset: 0, mask: [], pattern: []), .emptyPattern)
     XCTAssertEqual(
       refusal(offset: 0, mask: [0xff], pattern: [0, 0]), .maskLengthMismatch(mask: 1, pattern: 2))
+    XCTAssertEqual(
+      refusal(
+        offset: 0, mask: [UInt8](repeating: 0xff, count: 129),
+        pattern: [UInt8](repeating: 0, count: 129)),
+      .patternAboveMaximum(129))
+    XCTAssertEqual(refusal(offset: 0, mask: [0, 0], pattern: [0, 0]), .noSignificantMaskBits)
     XCTAssertEqual(refusal(offset: 0, mask: [0xf0], pattern: [0x01]), .bitsOutsideMask)
     XCTAssertNil(NetworkWakePattern(offset: 0, mask: [0xf0], pattern: [0x01]))
   }
@@ -53,7 +59,8 @@ final class WakePatternTests: XCTestCase {
     for seed in 0..<64 {
       let offset = seed % 5
       let length = 1 + seed % 6
-      let mask = (0..<length).map { UInt8((seed &* 37 &+ $0 &* 19) & 0xff) }
+      var mask = (0..<length).map { UInt8((seed &* 37 &+ $0 &* 19) & 0xff) }
+      mask[0] |= 1
       let pattern = (0..<length).map { UInt8((seed &* 11 &+ $0 &* 7) & 0xff) & mask[$0] }
       let frame = (0..<(offset + length + 3)).map {
         UInt8((seed &* 13 &+ $0 &* 29) & 0xff)
@@ -87,6 +94,34 @@ final class WakePatternTests: XCTestCase {
       pattern.matches(frameMemory: UnsafeRawBufferPointer(bytes))
     }
     XCTAssertTrue(matched)
+  }
+
+  func testLogicalMatchingReadsOnlySignificantMaskBytes() throws {
+    let pattern = try XCTUnwrap(
+      NetworkWakePattern(offset: 3, mask: [0, 0xff, 0, 0x80], pattern: [0, 0x12, 0, 0x80]))
+    let frame: [UInt8] = [9, 9, 9, 0xaa, 0x12, 0xcc, 0x80]
+    var reads: [Int] = []
+    XCTAssertTrue(pattern.matches(frameCount: frame.count) { index in
+      reads.append(index)
+      return frame[index]
+    })
+    XCTAssertEqual(reads, [4, 6])
+
+    var altered = frame
+    altered[3] ^= 0xff
+    XCTAssertTrue(pattern.matches(frameCount: altered.count) { altered[$0] })
+    altered[4] ^= 1
+    XCTAssertFalse(pattern.matches(frameCount: altered.count) { altered[$0] })
+    XCTAssertFalse(pattern.matches(frameCount: 6) { frame[$0] })
+  }
+
+  func testLogicalSetMatchReportsTheSameFirstSlot() throws {
+    let first = try XCTUnwrap(NetworkWakePattern(offset: 0, mask: [0xff], pattern: [1]))
+    let second = try XCTUnwrap(NetworkWakePattern(offset: 1, mask: [0x01], pattern: [1]))
+    let set = NetworkWakePatternSet(patterns: [first, second])
+    XCTAssertNil(set.firstMatch(frameCount: 2) { index in [0, 0][index] })
+    XCTAssertEqual(set.firstMatch(frameCount: 2) { index in [1, 1][index] }, 0)
+    XCTAssertEqual(set.firstMatch(frameCount: 2) { index in [0, 1][index] }, 1)
   }
 
   func testSetReportsTheFirstSlotSoWakeReasonIsExact() throws {

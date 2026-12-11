@@ -14,6 +14,10 @@ public enum NetworkWakePatternRefusal: Error, Equatable, Sendable {
   case emptyPattern
   /// Mask and pattern lengths differ, so the comparison is undefined.
   case maskLengthMismatch(mask: Int, pattern: Int)
+  /// More than the fixed 128-byte inline wake window was requested.
+  case patternAboveMaximum(Int)
+  /// Every mask byte is zero, so the pattern cannot discriminate any frame.
+  case noSignificantMaskBits
   /// Pattern bits a zero mask bit excludes still carried a value. They would
   /// be ignored by the match while pretending to be programmed evidence.
   case bitsOutsideMask
@@ -28,6 +32,11 @@ public enum NetworkWakePatternRefusal: Error, Equatable, Sendable {
 /// is simply not a match; matching never reads padding the frame did not
 /// contain.
 public struct NetworkWakePattern: Equatable, Sendable {
+  /// The fixed wake-match window of the power contract: enough for the
+  /// Ethernet, IP and transport prefix while keeping sleep-path matching
+  /// bounded independently of packet length or registration history.
+  public static let maximumBytes = 128
+
   /// Byte offset from the start of the frame.
   public let offset: Int
   /// Per-bit comparison mask. A zero bit makes the corresponding payload
@@ -45,6 +54,8 @@ public struct NetworkWakePattern: Equatable, Sendable {
     guard mask.count == pattern.count else {
       return .failure(.maskLengthMismatch(mask: mask.count, pattern: pattern.count))
     }
+    guard pattern.count <= maximumBytes else { return .failure(.patternAboveMaximum(pattern.count)) }
+    guard mask.contains(where: { $0 != 0 }) else { return .failure(.noSignificantMaskBits) }
     for index in pattern.indices where pattern[index] & ~mask[index] != 0 {
       return .failure(.bitsOutsideMask)
     }
@@ -84,7 +95,7 @@ public struct NetworkWakePattern: Equatable, Sendable {
   /// matches every non-wildcard bit.
   public func matches(frame: [UInt8]) -> Bool {
     guard offset <= frame.count, pattern.count <= frame.count - offset else { return false }
-    for index in pattern.indices {
+    for index in pattern.indices where mask[index] != 0 {
       let frameByte = frame[offset + index]
       if frameByte & mask[index] != pattern[index] { return false }
     }
@@ -97,9 +108,23 @@ public struct NetworkWakePattern: Equatable, Sendable {
   public func matches(frameMemory bytes: UnsafeRawBufferPointer) -> Bool {
     guard offset >= 0, offset <= bytes.count, pattern.count <= bytes.count - offset
     else { return false }
-    for index in pattern.indices {
+    for index in pattern.indices where mask[index] != 0 {
       let frameByte = bytes.load(fromByteOffset: offset + index, as: UInt8.self)
       if frameByte & mask[index] != pattern[index] { return false }
+    }
+    return true
+  }
+
+  /// Whether a frame of `frameCount` logical bytes matches. `byteAt` is
+  /// asked only for bytes whose mask has at least one significant bit, so a
+  /// frame split across ring records or buffer chains is matched in place
+  /// without assembling wildcard bytes. The whole masked extent must still
+  /// be present: a short frame is never a partial match.
+  public func matches(frameCount: Int, byteAt: (Int) -> UInt8) -> Bool {
+    guard frameCount >= 0, offset <= frameCount, pattern.count <= frameCount - offset
+    else { return false }
+    for index in pattern.indices where mask[index] != 0 {
+      if byteAt(offset + index) & mask[index] != pattern[index] { return false }
     }
     return true
   }
@@ -129,5 +154,11 @@ public struct NetworkWakePatternSet: Equatable, Sendable {
   /// Contiguous-memory form of `firstMatch(frame:)`.
   public func firstMatch(frameMemory bytes: UnsafeRawBufferPointer) -> Int? {
     patterns.firstIndex { $0.matches(frameMemory: bytes) }
+  }
+
+  /// Logical-byte form of `firstMatch(frame:)`, reading only significant
+  /// masked bytes through `byteAt`.
+  public func firstMatch(frameCount: Int, byteAt: (Int) -> UInt8) -> Int? {
+    patterns.firstIndex { $0.matches(frameCount: frameCount, byteAt: byteAt) }
   }
 }

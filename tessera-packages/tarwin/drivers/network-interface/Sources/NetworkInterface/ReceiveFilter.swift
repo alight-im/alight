@@ -85,9 +85,20 @@ public struct NetworkReceiveFilter: Equatable, Sendable {
   /// Whether the Ethernet frame beginning with `bytes` passes the filter.
   /// Fewer than six bytes cannot even name a destination and never pass.
   public func accepts(frame bytes: [UInt8], station: NetworkHardwareAddress) -> Bool {
-    guard bytes.count >= NetworkHardwareAddress.byteCount,
-      let destination = NetworkHardwareAddress(bytes: Array(bytes.prefix(6)))
+    accepts(frameCount: bytes.count, byteAt: { bytes[$0] }, station: station)
+  }
+
+  /// Logical-byte form for a frame split across ring records or buffers.
+  /// Only the six destination bytes are read; a gap or short frame cannot
+  /// name a destination and therefore fails closed.
+  public func accepts(
+    frameCount: Int, byteAt: (Int) -> UInt8?, station: NetworkHardwareAddress
+  ) -> Bool {
+    guard frameCount >= NetworkHardwareAddress.byteCount else { return false }
+    guard let octet0 = byteAt(0), let octet1 = byteAt(1), let octet2 = byteAt(2),
+      let octet3 = byteAt(3), let octet4 = byteAt(4), let octet5 = byteAt(5)
     else { return false }
+    let destination = NetworkHardwareAddress(octet0, octet1, octet2, octet3, octet4, octet5)
     return accepts(destination: destination, station: station)
   }
 }

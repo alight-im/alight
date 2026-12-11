@@ -74,6 +74,10 @@ public struct NetworkFrameLayout: Equatable, Sendable {
   public let transportOffset: Int
   /// Bytes from the first TCP/UDP byte through the end of the IP packet.
   public let transportBytes: Int
+  /// Bytes of the TCP or UDP header itself, after its variable-length
+  /// shape has been validated. UDP is always eight; TCP is its data-offset
+  /// length.
+  public let transportHeaderBytes: Int
   public let networkProtocol: NetworkIPVersion
   public let transportProtocol: NetworkTransportProtocol
   /// Source address, destination address and ports in wire order.
@@ -85,6 +89,21 @@ public struct NetworkFrameLayout: Equatable, Sendable {
 
   /// Bytes of the Ethernet frame this layout was parsed from.
   public let ethernetFrameBytes: Int
+
+  /// Offset of the checksum field inside the TCP or UDP header.
+  public var transportChecksumOffset: Int {
+    switch transportProtocol {
+    case .tcp: return 16
+    case .udp: return 6
+    }
+  }
+
+  /// Offset of the checksum field in the Ethernet frame bytes. Hardware
+  /// checksum completion interfaces commonly split this into the transport
+  /// start (`transportOffset`) and this relative position.
+  public var transportChecksumPosition: Int {
+    transportOffset + transportChecksumOffset
+  }
 
   /// Parse one complete Ethernet II frame.
   ///
@@ -233,6 +252,7 @@ public struct NetworkFrameLayout: Equatable, Sendable {
       return .failure(.unsupportedTransportProtocol(transportProtocolNumber))
     }
     let transportBytes = networkEnd - transportOffset
+    let transportHeaderBytes: Int
     switch transport {
     case .tcp:
       guard transportBytes >= 20 else { return .failure(.invalidTransportHeader) }
@@ -240,12 +260,14 @@ public struct NetworkFrameLayout: Equatable, Sendable {
       guard headerBytes >= 20, headerBytes <= transportBytes else {
         return .failure(.invalidTransportHeader)
       }
+      transportHeaderBytes = headerBytes
     case .udp:
       guard transportBytes >= 8 else { return .failure(.invalidTransportHeader) }
       let length = Int(word(bytes, transportOffset + 4))
       guard length >= 8, length == transportBytes else {
         return .failure(.invalidTransportHeader)
       }
+      transportHeaderBytes = 8
       if word(bytes, transportOffset + 6) == 0, networkProtocol == .ipv6 {
         return .failure(.invalidTransportChecksum)
       }
@@ -277,6 +299,7 @@ public struct NetworkFrameLayout: Equatable, Sendable {
         ethernetHeaderBytes: ethernetHeaderBytes, vlanTagCount: vlanTagCount,
         networkOffset: networkOffset, networkBytes: networkEnd - networkOffset,
         transportOffset: transportOffset, transportBytes: transportBytes,
+        transportHeaderBytes: transportHeaderBytes,
         networkProtocol: networkProtocol, transportProtocol: transport, flow: flow,
         ethernetFrameBytes: bytes.count))
   }
