@@ -5,6 +5,256 @@
 /// acknowledgement matching, the `actual` page count, and the point at which a
 /// page may be used again. PFNs are the virtio wire form: physical addresses
 /// divided by 4,096, independent of the guest CPU's runtime page size.
+
+/// virtio-balloon feature bits (virtio 1.3 section 5.5.3). The ledger implements
+/// the ownership discipline of every optional feature in this mask. `deviceBits`
+/// is therefore the mask a composition may offer to `isolatedSplitFeatures` when
+/// it can write poison through the ledger's explicit preparation callbacks; a
+/// composition that cannot write poison must clear PAGE_POISON as virtio requires.
+public enum VirtioBalloonFeature {
+  public static let mustTellHost: UInt64 = 1 << 0
+  public static let statisticsQueue: UInt64 = 1 << 1
+  public static let deflateOnOOM: UInt64 = 1 << 2
+  public static let freePageHinting: UInt64 = 1 << 3
+  public static let pagePoison: UInt64 = 1 << 4
+  public static let pageReporting: UInt64 = 1 << 5
+
+  public static let deviceBits: UInt64 = mustTellHost | statisticsQueue | deflateOnOOM
+    | freePageHinting | pagePoison | pageReporting
+
+  /// The device-feature mask for one composition. There are no architectural
+  /// dependencies between these bits; PAGE_POISON is instead a promise about
+  /// driver behavior. When `writesPoison` is false the bit is cleared rather
+  /// than negotiated as evidence the memory owner cannot provide.
+  public static func deviceBits(writesPoison: Bool) -> UInt64 {
+    writesPoison ? deviceBits : deviceBits & ~pagePoison
+  }
+}
+
+/// The traditional balloon queue numbers. Statistics, free-page hinting and
+/// reporting queues exist only when their feature bits were negotiated.
+public enum VirtioBalloonQueue: Int, Equatable, Sendable {
+  case inflate = 0
+  case deflate = 1
+  case statistics = 2
+  case freePageHinting = 3
+  case freePageReporting = 4
+
+  public func exists(features: UInt64) -> Bool {
+    switch self {
+    case .inflate, .deflate:
+      return true
+    case .statistics:
+      return features & VirtioBalloonFeature.statisticsQueue != 0
+    case .freePageHinting:
+      return features & VirtioBalloonFeature.freePageHinting != 0
+    case .freePageReporting:
+      return features & VirtioBalloonFeature.pageReporting != 0
+    }
+  }
+
+  /// The queues of one negotiated feature word in wire order.
+  public static func present(features: UInt64) -> [VirtioBalloonQueue] {
+    var queues: [VirtioBalloonQueue] = [.inflate, .deflate]
+    if VirtioBalloonQueue.statistics.exists(features: features) { queues.append(.statistics) }
+    if VirtioBalloonQueue.freePageHinting.exists(features: features) {
+      queues.append(.freePageHinting)
+    }
+    if VirtioBalloonQueue.freePageReporting.exists(features: features) {
+      queues.append(.freePageReporting)
+    }
+    return queues
+  }
+}
+
+/// One generation-consistent snapshot of the traditional balloon configuration.
+/// `num_pages` and `actual` are always present. `free_page_hint_cmd_id` and
+/// `poison_val` occupy their fixed little-endian fields only when their features
+/// were negotiated; absent feature fields are nil rather than invented zeroes.
+public struct VirtioBalloonConfiguration: Equatable, Sendable {
+  public let targetPageCount: UInt32
+  public let actualPageCount: UInt32
+  public let freePageHintCommandID: UInt32?
+  public let poisonValue: UInt32?
+
+  public init(
+    targetPageCount: UInt32, actualPageCount: UInt32,
+    freePageHintCommandID: UInt32? = nil, poisonValue: UInt32? = nil
+  ) {
+    self.targetPageCount = targetPageCount
+    self.actualPageCount = actualPageCount
+    self.freePageHintCommandID = freePageHintCommandID
+    self.poisonValue = poisonValue
+  }
+
+  /// Read one consistent configuration snapshot. The feature word is the
+  /// negotiated one, not the device's offer: feature-dependent fields have no
+  /// meaning before negotiation selects them. As with other virtio configuration
+  /// reads, a generation that changes during the read invalidates the attempt;
+  /// a bounded number of retries prevents a malicious device from looping the
+  /// driver forever.
+  public static func snapshot(
+    features: UInt64, configBytes: UInt64, generation: () -> UInt32, read: (Int) -> UInt8
+  ) -> Self? {
+    let hasHint = features & VirtioBalloonFeature.freePageHinting != 0
+    let hasPoison = features & VirtioBalloonFeature.pagePoison != 0
+    var requiredBytes: UInt64 = 8
+    if hasHint { requiredBytes = 12 }
+    if hasPoison { requiredBytes = 16 }
+    guard configBytes >= requiredBytes else { return nil }
+
+    func word(_ offset: Int) -> UInt32 {
+      UInt32(read(offset)) | UInt32(read(offset + 1)) << 8 | UInt32(read(offset + 2)) << 16
+        | UInt32(read(offset + 3)) << 24
+    }
+
+    for _ in 0..<8 {
+      let before = generation()
+      let target = word(0)
+      let actual = word(4)
+      let command = hasHint ? word(8) : nil
+      let poison = hasPoison ? word(12) : nil
+      guard before == generation() else { continue }
+      return Self(
+        targetPageCount: target, actualPageCount: actual,
+        freePageHintCommandID: command, poisonValue: poison)
+    }
+    return nil
+  }
+
+  /// Encode the driver-writable `actual` field at its exact configuration
+  /// offsets 4...7. The value is the ledger's acknowledged count; pending
+  /// operations are not evidence the device may read.
+  public static func encodeActualPageCount(_ actual: UInt32, writeByte: (Int, UInt8) -> Void) {
+    writeByte(4, UInt8(actual & 0xff))
+    writeByte(5, UInt8((actual >> 8) & 0xff))
+    writeByte(6, UInt8((actual >> 16) & 0xff))
+    writeByte(7, UInt8((actual >> 24) & 0xff))
+  }
+
+  /// Encode `poison_val` at its exact configuration offsets 12...15. Virtio
+  /// requires this write before DRIVER_OK and forbids changing it while the
+  /// device is live; enforcing that lifecycle belongs to the transport owner.
+  public static func encodePoisonValue(_ poison: UInt32, writeByte: (Int, UInt8) -> Void) {
+    writeByte(12, UInt8(poison & 0xff))
+    writeByte(13, UInt8((poison >> 8) & 0xff))
+    writeByte(14, UInt8((poison >> 16) & 0xff))
+    writeByte(15, UInt8((poison >> 24) & 0xff))
+  }
+}
+
+/// Memory-statistic tag values defined by virtio. Unknown tag values remain
+/// representable in `VirtioBalloonStatistic` because devices ignore tags they
+/// do not recognize and a driver may deliberately negotiate only a subset.
+public enum VirtioBalloonStatisticTag {
+  public static let swapIn: UInt16 = 0
+  public static let swapOut: UInt16 = 1
+  public static let majorFaults: UInt16 = 2
+  public static let minorFaults: UInt16 = 3
+  public static let freeMemory: UInt16 = 4
+  public static let totalMemory: UInt16 = 5
+  public static let availableMemory: UInt16 = 6
+  public static let caches: UInt16 = 7
+  public static let hugePageAllocations: UInt16 = 8
+  public static let hugePageAllocationFailures: UInt16 = 9
+}
+
+/// One memory-statistics entry exactly as carried in the statistics queue:
+/// a little-endian 16-bit tag followed by a little-endian 64-bit value, ten
+/// bytes without padding.
+public struct VirtioBalloonStatistic: Equatable, Sendable {
+  public let tag: UInt16
+  public let value: UInt64
+
+  public init(tag: UInt16, value: UInt64) {
+    self.tag = tag
+    self.value = value
+  }
+}
+
+/// The one-output-buffer statistics stream virtio requires. The statistic set
+/// and order are fixed for the life of the reporter, so every buffer carries
+/// the same subset. Publication is atomic from this object's point of view:
+/// bytes are encoded through `writeByte`, `submit` either publishes that whole
+/// buffer or leaves the stream without an outstanding buffer, and only a used
+/// completion may be turned into the mandatory replacement buffer.
+public struct VirtioBalloonStatisticsReporter {
+  public let statistics: [VirtioBalloonStatistic]
+  public private(set) var outputOutstanding = false
+  public var byteCount: Int { statistics.count * 10 }
+
+  /// Create a reporter for a non-empty set of distinct statistic tags. A driver
+  /// that supports no statistics has no reason to negotiate the queue, and a
+  /// duplicate tag is not a subset in virtio's sense.
+  public init?(_ statistics: [VirtioBalloonStatistic]) {
+    guard !statistics.isEmpty, statistics.count <= Int(UInt32.max / 10) else { return nil }
+    var tags = Set<UInt16>()
+    tags.reserveCapacity(statistics.count)
+    for statistic in statistics {
+      guard tags.insert(statistic.tag).inserted else { return nil }
+    }
+    self.statistics = statistics
+  }
+
+  /// Encode every statistic in declaration order. The callback receives offsets
+  /// within the output buffer, not a configuration or descriptor address.
+  public static func encode(
+    _ statistics: [VirtioBalloonStatistic], writeByte: (Int, UInt8) -> Void
+  ) {
+    for (index, statistic) in statistics.enumerated() {
+      let offset = index * 10
+      writeByte(offset, UInt8(statistic.tag & 0xff))
+      writeByte(offset + 1, UInt8(statistic.tag >> 8))
+      for byte in 0..<8 {
+        writeByte(offset + 2 + byte, UInt8(truncatingIfNeeded: statistic.value >> (byte * 8)))
+      }
+    }
+  }
+
+  /// Encode and atomically publish the initial output buffer. Returns false
+  /// without changing stream state when a buffer is already outstanding or the
+  /// queue refuses the whole publication.
+  @discardableResult
+  public mutating func publish(
+    writeByte: (Int, UInt8) -> Void, submit: (Int) -> Bool
+  ) -> Bool {
+    guard !outputOutstanding else { return false }
+    Self.encode(statistics, writeByte: writeByte)
+    guard submit(byteCount) else { return false }
+    outputOutstanding = true
+    return true
+  }
+
+  /// Consume the one used statistics buffer and atomically replace it, as the
+  /// device-operation rules require. If replacement publication fails the old
+  /// buffer is already consumed, so the stream is empty rather than pretending
+  /// the device still owns it; a later `publish` retries cleanly.
+  @discardableResult
+  public mutating func acknowledgeAndRepublish(
+    writeByte: (Int, UInt8) -> Void, submit: (Int) -> Bool
+  ) -> Bool {
+    guard outputOutstanding else { return false }
+    outputOutstanding = false
+    Self.encode(statistics, writeByte: writeByte)
+    guard submit(byteCount) else { return false }
+    outputOutstanding = true
+    return true
+  }
+
+  /// Forget queue ownership after device reset. No memory statistics change;
+  /// only the device-visible outstanding-buffer state ends.
+  public mutating func reset() {
+    outputOutstanding = false
+  }
+}
+
+/// The memory movement needed to move the balloon toward `num_pages`.
+public enum VirtioBalloonTargetAdjustment: Equatable, Sendable {
+  case none
+  case inflate(UInt32)
+  case deflate(UInt32)
+}
+
 public struct VirtioBalloonOperation: Equatable, Hashable {
   public let rawValue: UInt64
   init(rawValue: UInt64) { self.rawValue = rawValue }
@@ -68,6 +318,69 @@ public struct VirtioBalloonHintSubmission: Equatable {
   }
 }
 
+public extension VirtioBalloonSubmission {
+  /// The one device-readable descriptor segment carrying this encoded PFN
+  /// array. `iova` is the caller-pinned output buffer's address in the
+  /// device's isolated DMA domain; the ledger never treats a guest physical
+  /// page number array as DMA evidence by itself.
+  func outputSegment(iova: UInt64) -> Segment? {
+    guard validArea(iova, UInt64(byteCount), 1) else { return nil }
+    return Segment(iova: iova, length: byteCount, deviceWrites: false)
+  }
+}
+
+public extension VirtioBalloonPageReportSubmission {
+  /// The reporting queue's descriptor pages in submission order. Every page
+  /// remains a separate device-writable segment because the caller's DMA pins
+  /// are page-granular authority; physical adjacency alone is not proof that
+  /// the IOVA extent may be coalesced.
+  func pageSegments() -> [Segment] {
+    physicalAddresses.map { Segment(iova: $0, length: 4096, deviceWrites: true) }
+  }
+}
+
+public extension VirtioBalloonHintSubmission {
+  /// The hinted pages in submission order, each one device-writable segment.
+  func pageSegments() -> [Segment] {
+    physicalAddresses.map { Segment(iova: $0, length: 4096, deviceWrites: true) }
+  }
+
+  /// The exact descriptor order of one hint publication: every four-byte
+  /// command output first, then every hinted input page. `commandIOVAs` is
+  /// indexed exactly like `outputCommands`; each address names a pinned
+  /// four-byte output buffer the caller has filled with
+  /// `encodeCommand`. Command storage must not overlap another command or a
+  /// hinted page. Pages are already known aligned, distinct and non-overflowing
+  /// because only the ledger can construct this submission.
+  func segments(commandIOVAs: [UInt64]) -> [Segment]? {
+    guard commandIOVAs.count == outputCommands.count else { return nil }
+    var parts: [Segment] = []
+    parts.reserveCapacity(commandIOVAs.count + physicalAddresses.count)
+    for (index, iova) in commandIOVAs.enumerated() {
+      guard validArea(iova, 4, 1) else { return nil }
+      for earlier in commandIOVAs[..<index] {
+        guard distinctAreas(earlier, 4, iova, 4) else { return nil }
+      }
+      for page in physicalAddresses {
+        guard distinctAreas(iova, 4, page, 4096) else { return nil }
+      }
+      parts.append(Segment(iova: iova, length: 4, deviceWrites: false))
+    }
+    parts.append(contentsOf: pageSegments())
+    return parts
+  }
+}
+
+public extension VirtioBalloonStatisticsReporter {
+  /// The one device-readable descriptor segment carrying this reporter's
+  /// encoded statistics buffer. The stream still enforces at most one
+  /// outstanding buffer; this method only translates already pinned storage.
+  func outputSegment(iova: UInt64) -> Segment? {
+    guard validArea(iova, UInt64(byteCount), 1), byteCount <= Int(UInt32.max) else { return nil }
+    return Segment(iova: iova, length: UInt32(byteCount), deviceWrites: false)
+  }
+}
+
 /// The committed effect of observing `free_page_hint_cmd_id`.
 public enum VirtioBalloonHintCommandEffect: Equatable {
   /// No state changed (for example the same active command was re-read).
@@ -109,6 +422,7 @@ public struct VirtioBalloonLedger {
   public private(set) var actual: UInt32 = 0
   private var nextOperation: UInt64 = 0
   private var pendingInflateCount: UInt32 = 0
+  private var pendingDeflateCount: UInt32 = 0
   private var pages: [UInt64: BalloonPageState] = [:]
   private var operations: [VirtioBalloonOperation: (kind: BalloonOperationKind, pages: [UInt64])] =
     [:]
@@ -147,6 +461,29 @@ public struct VirtioBalloonLedger {
     self.pageReporting = pageReporting
     self.pagePoison = pagePoison
     self.freePageHinting = freePageHinting
+  }
+
+  /// The memory movement implied by one device-supplied `num_pages` target,
+  /// accounting for operations already published but not yet acknowledged.
+  /// Outstanding inflates count as memory the balloon is about to own and
+  /// outstanding deflates as memory it is about to release, so a repeated
+  /// configuration observation cannot overshoot the target. A deflate demand
+  /// is capped at pages whose inflate is acknowledged and which are not already
+  /// deflating; if in-flight operations temporarily make that count zero the
+  /// caller re-evaluates after their acknowledgements.
+  public func adjustmentTowardTarget(_ targetPageCount: UInt32) -> VirtioBalloonTargetAdjustment {
+    let projected = Int64(actual) + Int64(pendingInflateCount) - Int64(pendingDeflateCount)
+    let target = Int64(targetPageCount)
+    if target > projected {
+      return .inflate(UInt32(target - projected))
+    }
+    if target < projected {
+      let immediatelyDeflatable = UInt64(actual) - UInt64(pendingDeflateCount)
+      let wanted = UInt64(projected - target)
+      let amount = min(wanted, immediatelyDeflatable)
+      return amount == 0 ? .none : .deflate(UInt32(amount))
+    }
+    return .none
   }
 
   /// Validate physical addresses and encode their virtio PFN array as little
@@ -243,7 +580,7 @@ public struct VirtioBalloonLedger {
       record.pages.allSatisfy({
         pages[$0] == .deflating(operation) || pages[$0] == .deflatingPoisoned(operation)
       }),
-      actual >= UInt32(record.pages.count)
+      actual >= UInt32(record.pages.count), pendingDeflateCount >= UInt32(record.pages.count)
     else { return false }
     for pfn in record.pages {
       if pagePoison, pages[pfn] == .deflating(operation) {
@@ -253,6 +590,7 @@ public struct VirtioBalloonLedger {
       }
     }
     actual -= UInt32(record.pages.count)
+    pendingDeflateCount -= UInt32(record.pages.count)
     operations.removeValue(forKey: operation)
     return true
   }
@@ -567,7 +905,11 @@ public struct VirtioBalloonLedger {
       operations.removeValue(forKey: operation)
       return nil
     }
-    if kind == .inflate { pendingInflateCount += UInt32(pfns.count) }
+    if kind == .inflate {
+      pendingInflateCount += UInt32(pfns.count)
+    } else {
+      pendingDeflateCount += UInt32(pfns.count)
+    }
     return operation
   }
 }

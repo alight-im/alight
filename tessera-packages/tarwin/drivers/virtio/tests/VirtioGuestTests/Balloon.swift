@@ -633,6 +633,254 @@ final class BalloonTests: XCTestCase {
       "page-report validation cost grew toward a scan of unrelated balloon pages")
   }
 
+  func testBalloonFeatureMaskAndQueuePresenceFollowNegotiation() {
+    XCTAssertEqual(VirtioBalloonFeature.deviceBits, 0x3f)
+    XCTAssertEqual(VirtioBalloonFeature.deviceBits(writesPoison: true), 0x3f)
+    XCTAssertEqual(VirtioBalloonFeature.deviceBits(writesPoison: false), 0x2f)
+
+    XCTAssertEqual(VirtioBalloonQueue.present(features: 0), [.inflate, .deflate])
+    let features = VirtioBalloonFeature.statisticsQueue | VirtioBalloonFeature.freePageHinting
+      | VirtioBalloonFeature.pageReporting
+    XCTAssertEqual(
+      VirtioBalloonQueue.present(features: features),
+      [.inflate, .deflate, .statistics, .freePageHinting, .freePageReporting])
+    XCTAssertTrue(VirtioBalloonQueue.statistics.exists(features: features))
+    XCTAssertFalse(VirtioBalloonQueue.freePageHinting.exists(
+      features: VirtioBalloonFeature.statisticsQueue))
+    XCTAssertFalse(VirtioBalloonQueue.freePageReporting.exists(
+      features: VirtioBalloonFeature.pagePoison))
+  }
+
+  func testBalloonConfigurationSnapshotAndDriverWritableEncoding() throws {
+    var config = [UInt8](repeating: 0, count: 16)
+    config[0] = 99
+    config[4] = 71
+    config[8] = 7
+    config[12] = 0xce
+    config[13] = 0xfa
+    config[14] = 0xed
+    config[15] = 0xfe
+    let features = VirtioBalloonFeature.freePageHinting | VirtioBalloonFeature.pagePoison
+    var generationValue: UInt32 = 10
+    let snapshot = try XCTUnwrap(
+      VirtioBalloonConfiguration.snapshot(
+        features: features, configBytes: 16,
+        generation: { generationValue }, read: { config[$0] }))
+    XCTAssertEqual(
+      snapshot,
+      VirtioBalloonConfiguration(
+        targetPageCount: 99, actualPageCount: 71,
+        freePageHintCommandID: 7, poisonValue: 0xfeedface))
+
+    let plain = try XCTUnwrap(
+      VirtioBalloonConfiguration.snapshot(
+        features: 0, configBytes: 8,
+        generation: { generationValue }, read: { config[$0] }))
+    XCTAssertEqual(plain.targetPageCount, 99)
+    XCTAssertEqual(plain.actualPageCount, 71)
+    XCTAssertNil(plain.freePageHintCommandID)
+    XCTAssertNil(plain.poisonValue)
+
+    // poison_val remains at its fixed offset 12 even when free-page hinting
+    // was not negotiated; feature presence changes validity, not layout.
+    let poisonOnly = try XCTUnwrap(
+      VirtioBalloonConfiguration.snapshot(
+        features: VirtioBalloonFeature.pagePoison, configBytes: 16,
+        generation: { generationValue }, read: { config[$0] }))
+    XCTAssertNil(poisonOnly.freePageHintCommandID)
+    XCTAssertEqual(poisonOnly.poisonValue, 0xfeedface)
+
+    XCTAssertNil(
+      VirtioBalloonConfiguration.snapshot(
+        features: VirtioBalloonFeature.freePageHinting, configBytes: 11,
+        generation: { generationValue }, read: { config[$0] }))
+    XCTAssertNil(
+      VirtioBalloonConfiguration.snapshot(
+        features: VirtioBalloonFeature.pagePoison, configBytes: 15,
+        generation: { generationValue }, read: { config[$0] }))
+
+    generationValue = 0
+    XCTAssertNil(
+      VirtioBalloonConfiguration.snapshot(
+        features: 0, configBytes: 8,
+        generation: {
+          generationValue &+= 1
+          return generationValue
+        },
+        read: { config[$0] }),
+      "a generation that never repeats is not consistent configuration evidence")
+
+    var written = [UInt8](repeating: 0, count: 16)
+    VirtioBalloonConfiguration.encodeActualPageCount(0x12345678) { written[$0] = $1 }
+    VirtioBalloonConfiguration.encodePoisonValue(0xfeedface) { written[$0] = $1 }
+    XCTAssertEqual(Array(written[4...7]), [0x78, 0x56, 0x34, 0x12])
+    XCTAssertEqual(Array(written[12...15]), [0xce, 0xfa, 0xed, 0xfe])
+    XCTAssertEqual(Array(written[0...3]), [0, 0, 0, 0])
+    XCTAssertEqual(Array(written[8...11]), [0, 0, 0, 0])
+  }
+
+  func testStatisticsReporterPreservesWireOrderAndOneBufferDiscipline() throws {
+    let statistics = [
+      VirtioBalloonStatistic(tag: VirtioBalloonStatisticTag.freeMemory, value: 0x0102_0304_0506_0708),
+      VirtioBalloonStatistic(tag: 777, value: UInt64.max - 1),
+    ]
+    var reporter = try XCTUnwrap(VirtioBalloonStatisticsReporter(statistics))
+    XCTAssertEqual(reporter.byteCount, 20)
+    XCTAssertNil(VirtioBalloonStatisticsReporter([]))
+    XCTAssertNil(VirtioBalloonStatisticsReporter([statistics[0], statistics[0]]))
+
+    var bytes = [UInt8](repeating: 0, count: 20)
+    var submissions: [Int] = []
+    XCTAssertTrue(
+      reporter.publish(
+        writeByte: { bytes[$0] = $1 },
+        submit: {
+          submissions.append($0)
+          return true
+        }))
+    XCTAssertEqual(submissions, [20])
+    XCTAssertTrue(reporter.outputOutstanding)
+    var expected: [UInt8] = [4, 0, 8, 7, 6, 5, 4, 3, 2, 1]
+    expected += [0x09, 0x03] + [0xfe] + [UInt8](repeating: 0xff, count: 7)
+    XCTAssertEqual(bytes, expected)
+
+    XCTAssertFalse(
+      reporter.publish(
+        writeByte: { bytes[$0] = $1 },
+        submit: { _ in
+          XCTFail("a second statistics buffer reached publication")
+          return true
+        }))
+    XCTAssertEqual(submissions, [20])
+
+    XCTAssertTrue(
+      reporter.acknowledgeAndRepublish(
+        writeByte: { bytes[$0] = $1 },
+        submit: {
+          submissions.append($0)
+          return true
+        }))
+    XCTAssertEqual(submissions, [20, 20])
+    XCTAssertTrue(reporter.outputOutstanding)
+
+    XCTAssertFalse(
+      reporter.acknowledgeAndRepublish(
+        writeByte: { bytes[$0] = $1 },
+        submit: { _ in false }))
+    XCTAssertFalse(
+      reporter.outputOutstanding,
+      "a consumed buffer cannot remain outstanding when its replacement is refused")
+    XCTAssertTrue(
+      reporter.publish(
+        writeByte: { bytes[$0] = $1 },
+        submit: { _ in true }))
+    reporter.reset()
+    XCTAssertFalse(reporter.outputOutstanding)
+  }
+
+  func testNumPagesAdjustmentAccountsForInFlightInflateAndDeflate() throws {
+    var ledger = VirtioBalloonLedger(mustTellHost: true)
+    XCTAssertEqual(ledger.adjustmentTowardTarget(5), .inflate(5))
+
+    let firstInflate = try XCTUnwrap(
+      ledger.submitInflate(physicalAddresses: [0x10_0000, 0x11_0000, 0x12_0000], publish: { _ in true }))
+    XCTAssertEqual(
+      ledger.adjustmentTowardTarget(5), .inflate(2),
+      "the outstanding inflate is already memory on its way into the balloon")
+    XCTAssertTrue(ledger.acknowledgeInflate(firstInflate))
+    XCTAssertEqual(ledger.adjustmentTowardTarget(2), .deflate(1))
+
+    let moreInflate = try XCTUnwrap(
+      ledger.submitInflate(physicalAddresses: [0x13_0000, 0x14_0000, 0x15_0000], publish: { _ in true }))
+    XCTAssertEqual(
+      ledger.adjustmentTowardTarget(0), .deflate(3),
+      "only acknowledged balloon pages can deflate immediately; inflating pages wait")
+    XCTAssertTrue(ledger.acknowledgeInflate(moreInflate))
+    XCTAssertEqual(ledger.adjustmentTowardTarget(0), .deflate(6))
+
+    let deflate = try XCTUnwrap(
+      ledger.submitDeflate(physicalAddresses: [0x10_0000, 0x11_0000], publish: { _ in true }))
+    XCTAssertEqual(
+      ledger.adjustmentTowardTarget(4), .none,
+      "the outstanding deflate already brings the projected count down to the target")
+    XCTAssertTrue(ledger.acknowledgeDeflate(deflate))
+    XCTAssertEqual(ledger.adjustmentTowardTarget(4), .none)
+    XCTAssertEqual(ledger.adjustmentTowardTarget(3), .deflate(1))
+  }
+
+  func testDescriptorTranslationPreservesDirectionOrderAndPinnedOwnership() throws {
+    var ledger = VirtioBalloonLedger(
+      mustTellHost: true, pageReporting: true, freePageHinting: true)
+    let inflate = try XCTUnwrap(
+      ledger.submitInflate(physicalAddresses: [0x20_0000, 0x21_0000], publish: { _ in true }))
+    _ = inflate
+    var captured: VirtioBalloonSubmission?
+    let inflateOperation = try XCTUnwrap(
+      ledger.submitInflate(physicalAddresses: [0x22_0000], publish: { submission in
+        captured = submission
+        return true
+      }))
+    _ = inflateOperation
+    let pageArray = try XCTUnwrap(captured)
+    XCTAssertEqual(
+      pageArray.outputSegment(iova: 0x80_0000),
+      Segment(iova: 0x80_0000, length: 4, deviceWrites: false))
+    XCTAssertNil(pageArray.outputSegment(iova: UInt64.max - 1))
+
+    guard ledger.acknowledgeInflate(inflate), ledger.acknowledgeInflate(inflateOperation) else {
+      return XCTFail("descriptor translation setup inflation was rejected")
+    }
+    var reportSubmission: VirtioBalloonPageReportSubmission?
+    _ = ledger.submitPageReport(physicalAddresses: [0x30_0000, 0x31_0000], publish: { submission in
+      reportSubmission = submission
+      return true
+    })
+    XCTAssertEqual(
+      try XCTUnwrap(reportSubmission).pageSegments(),
+      [
+        Segment(iova: 0x30_0000, length: 4096, deviceWrites: true),
+        Segment(iova: 0x31_0000, length: 4096, deviceWrites: true),
+      ])
+
+    XCTAssertEqual(ledger.updateFreePageHintCommand(7), .start(7))
+    var hintSubmission: VirtioBalloonHintSubmission?
+    _ = ledger.submitFreePageHints(physicalAddresses: [0x40_0000, 0x41_0000], publish: { submission in
+      hintSubmission = submission
+      return true
+    })
+    let hint = try XCTUnwrap(hintSubmission)
+    XCTAssertEqual(hint.outputCommands, [7])
+    XCTAssertEqual(
+      hint.segments(commandIOVAs: [0x90_0000]),
+      [
+        Segment(iova: 0x90_0000, length: 4, deviceWrites: false),
+        Segment(iova: 0x40_0000, length: 4096, deviceWrites: true),
+        Segment(iova: 0x41_0000, length: 4096, deviceWrites: true),
+      ])
+    XCTAssertNil(hint.segments(commandIOVAs: []))
+    XCTAssertNil(hint.segments(commandIOVAs: [0x40_0001]), "command storage overlaps a hinted page")
+
+    var finishSubmission: VirtioBalloonHintSubmission?
+    _ = ledger.finishFreePageHinting(publish: { submission in
+      finishSubmission = submission
+      return true
+    })
+    let finish = try XCTUnwrap(finishSubmission)
+    XCTAssertEqual(finish.outputCommands, [VirtioBalloonHintSubmission.stopCommand])
+    XCTAssertEqual(
+      finish.segments(commandIOVAs: [0x90_0000]),
+      [Segment(iova: 0x90_0000, length: 4, deviceWrites: false)])
+
+    var reporter = try XCTUnwrap(
+      VirtioBalloonStatisticsReporter([
+        VirtioBalloonStatistic(tag: VirtioBalloonStatisticTag.freeMemory, value: 1)
+      ]))
+    XCTAssertEqual(
+      reporter.outputSegment(iova: 0xa0_0000),
+      Segment(iova: 0xa0_0000, length: 10, deviceWrites: false))
+    reporter.reset()
+  }
+
   private static func nanoseconds() -> UInt64 {
     var timespec = timespec()
     clock_gettime(CLOCK_MONOTONIC, &timespec)

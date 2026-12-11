@@ -222,7 +222,26 @@ insertion-ordered hinted-page index rather than scanning unrelated balloon
 ownership or already released history, both with benchmark evidence beside a
 4,096-page population.
 
-The split-ring publication and DMA pinning of report/hint pages, the poison
-memory writes themselves, configuration `num_pages` policy, statistics and
-the memory manager's page selection remain integration obligations; no QTest
-or reset-interaction evidence is claimed for this ledger yet.
+`Balloon.swift` also carries the driver-side control plane. The feature mask
+is exactly MUST_TELL_HOST, STATS_VQ, DEFLATE_ON_OOM, FREE_PAGE_HINT,
+PAGE_POISON and PAGE_REPORTING, with PAGE_POISON removable when the memory
+owner cannot write poison; queue numbers 0...4 are feature-gated as virtio
+defines them. `VirtioBalloonConfiguration` reads the fixed little-endian
+configuration fields generation-consistently, keeps feature-absent fields
+absent rather than zero, and encodes the driver-writable `actual` and
+pre-DRIVER_OK `poison_val` fields at their exact offsets.
+`VirtioBalloonLedger.adjustmentTowardTarget` turns `num_pages` into an
+inflate/deflate demand while counting outstanding operations, so repeated
+configuration observations cannot overshoot the target. The statistics
+reporter owns virtio's one-output-buffer discipline: one fixed non-empty
+subset in stable order, ten-byte little-endian tag/value entries, atomic
+publication rollback, and mandatory replacement after the used buffer.
+
+Submissions translate into exact split-ring descriptor shapes in the same
+file: one device-readable PFN-array segment for inflate/deflate and
+statistics, output-command segments strictly before device-writable page
+segments for hinting, and one device-writable segment per pinned report or
+hint page. DMA pinning and queue ownership, the poison memory writes
+themselves and the memory manager's page selection remain integration
+obligations; no QTest or reset-interaction evidence is claimed for this
+ledger yet.
