@@ -240,6 +240,38 @@ final class ServerFileMemoryTests: XCTestCase {
     mapper.unmap(new)
   }
 
+  /// The same memory-coherence invalidation runs when the composition's
+  /// watch pump services the completed subscription directly, without an
+  /// ordinary file operation passing through the mount.
+  func testPumpPollEndsTheVersionOfExactlyTheServerModifiedFile() throws {
+    let host = CallHost(userBytes: 1 << 17)
+    let oldBytes = pattern(31, 5000)
+    let (server, id) = served(host, "image", oldBytes)
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let root = c.serverRoot()
+    let handle = open(&c, root, "image")
+    armWatch(&c, root)
+    let old = mapper.map(c.header(of: handle))!
+    XCTAssertEqual(mapper.read(old, page: 0), Array(oldBytes[0..<4096]))
+
+    var newBytes = oldBytes
+    newBytes[2] ^= 0xff
+    server.nodes[id]!.bytes = newBytes
+    server.eventPayloads.append(event(mask: FsWatchEventMask.modified, object: id, node: id))
+    XCTAssertEqual(try XCTUnwrap(host.serverLink).wait(), true)
+    XCTAssertEqual(
+      host.context().pollServerWatch(volume: MemoryServer.volume, mount: MemoryServer.epoch),
+      .completed)
+
+    let new = mapper.map(c.header(of: handle))!
+    XCTAssertNotEqual(new.id, old.id)
+    XCTAssertEqual(mapper.read(new, page: 0), Array(newBytes[0..<4096]))
+    XCTAssertEqual(mapper.read(old, page: 0), Array(oldBytes[0..<4096]))
+    mapper.unmap(old)
+    mapper.unmap(new)
+  }
+
   /// A namespace-only server event does not discard byte coherence: there is
   /// no evidence that the file or its size changed.
   func testOutsideNamespaceEventKeepsTheUnchangedFileVersion() {

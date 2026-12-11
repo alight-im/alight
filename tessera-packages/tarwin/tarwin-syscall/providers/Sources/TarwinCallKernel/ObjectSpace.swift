@@ -27,9 +27,11 @@ public struct EventSlot: ~Copyable {
   public init() {}
 }
 
-/// One thread's synchronous `Object.wait`: the reference that keeps the
-/// object alive while the thread sleeps, and the handle name it came through
-/// so that closing that name cancels the wait (Tarwin §9.1).
+/// One thread's synchronous `Object.wait`: an exact owner/name reservation
+/// made before handle resolution, the reference that keeps the resolved
+/// object alive while the thread sleeps, and the current handle generation
+/// whose close cancels the wait (Tarwin §9.1). `bucket` is the occupied-pin
+/// discriminator because the first reservation has no object yet.
 @safe
 public struct WaitPin: ~Copyable {
   // Invariant: An empty pin; no pointer is formed or followed.
@@ -518,20 +520,20 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     return Int(truncatingIfNeeded: (mixed &* 0x9e37_79b9_7f4a_7c15) >> 32) & (pinIndex.count - 1)
   }
 
-  /// Record that thread `slot` is about to wait on `object` through `name`.
-  /// The pin takes its own reference. False when the slot is not a thread
-  /// slot, is already pinned, or the object is being destroyed.
-  // Invariant: The caller holds a reference to `object`, so it is alive while
-  // the pin's reference is taken; the address is then stored, not followed.
+  /// Reserve thread `slot`'s one wait pin before its handle is resolved.
+  /// The reservation is already in the exact `(process, name)` index, so a
+  /// close or replacement that wins the race against resolution cannot pass
+  /// before the operation becomes visible. False when the slot is not a
+  /// thread slot or is already pinned.
+  // Invariant: No object reference exists yet; `bucket` rather than the
+  // object pointer is the occupied-pin discriminator.
   @_semantics("tarwin.context.any")
-  func pin(slot: Int, object: UnsafePointer<ObjectHeader>, process: UInt64, name: UInt64) -> Bool {
+  func reservePin(slot: Int, process: UInt64, name: UInt64) -> Bool {
     guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return false }
     pinGate.lock()
     defer { pinGate.unlock() }
-    guard unsafe pins[slot].object == nil, unsafe object.pointee.retainIfLive() else {
-      return false
-    }
-    unsafe pins[slot].object = object
+    guard pins[slot].bucket == -1 else { return false }
+    unsafe pins[slot].object = nil
     pins[slot].process = process
     pins[slot].name = name
     pins[slot].ticket = nil
@@ -545,21 +547,40 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     return true
   }
 
+  /// Attach the resolved object to a reservation. The pin takes its own
+  /// reference. False when the slot holds no reservation, already holds an
+  /// object, or the object is being destroyed.
+  // Invariant: The caller holds a reference to `object`, so it is alive while
+  // the pin's reference is taken; the address is then stored, not followed.
+  @_semantics("tarwin.context.any")
+  func attachPin(slot: Int, object: UnsafePointer<ObjectHeader>) -> Bool {
+    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return false }
+    pinGate.lock()
+    defer { pinGate.unlock() }
+    guard pins[slot].bucket != -1, unsafe pins[slot].object == nil,
+      unsafe object.pointee.retainIfLive()
+    else { return false }
+    unsafe pins[slot].object = object
+    return true
+  }
+
   /// The wait of thread `slot` is over, or never began: hand back the pinned
   /// object, whose reference is now the caller's to release, or nil when the
-  /// slot holds no pin.
-  // Invariant: The address is the one `pin` stored with its own reference,
-  // which passes to the caller; it is not followed here.
+  /// pin was only reserved or the slot holds no pin. A reservation is
+  /// unlinked in either case.
+  // Invariant: The address is the one `attachPin` stored with its own
+  // reference, which passes to the caller; it is not followed here.
   @_semantics("tarwin.context.any")
   func unpin(slot: Int) -> UnsafePointer<ObjectHeader>? {
     guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return nil }
     pinGate.lock()
     defer { pinGate.unlock() }
-    guard let object = unsafe pins[slot].object else { return nil }
+    guard pins[slot].bucket != -1 else { return nil }
     let previous = pins[slot].previous
     let next = pins[slot].next
     if previous == -1 { pinIndex[pins[slot].bucket] = next } else { pins[previous].next = next }
     if next != -1 { pins[next].previous = previous }
+    let object = unsafe pins[slot].object
     unsafe pins[slot].object = nil
     pins[slot].bucket = -1
     return unsafe object
@@ -615,15 +636,47 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     return end(ticket, .cancelled, machine)
   }
 
-  /// Whether the name thread `slot` waits through was closed before its
-  /// wait was queued.
+  /// The exact owner name and cancellation mark of thread `slot`'s object
+  /// wait pin. Replacement may have advanced the name since the call's first
+  /// resolution; publication-time revalidation must use this current ownership
+  /// evidence rather than the userspace word copied before that edge.
   // Invariant: The pin's address is only tested for presence.
   @_semantics("tarwin.context.any")
-  func cancelledBeforeBlocking(slot: Int) -> Bool {
-    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return false }
+  func waitPinState(slot: Int) -> (name: UInt64, cancelled: Bool)? {
+    guard UInt(bitPattern: slot) < UInt(bitPattern: pins.count) else { return nil }
     pinGate.lock()
     defer { pinGate.unlock() }
-    return unsafe pins[slot].object != nil && pins[slot].cancelled
+    guard unsafe pins[slot].object != nil else { return nil }
+    return (pins[slot].name, pins[slot].cancelled)
+  }
+
+  /// Replacement advanced `oldName` to `replacementName`: move every wait
+  /// whose Wait authority survived to the replacement's index chain. The
+  /// walk visits the exact old owner/name chain only; unrelated objects and
+  /// unrelated handles are untouched.
+  // Invariant: The pin's object reference is unchanged. The caller has
+  // already established that the replacement is atomically published.
+  @_semantics("tarwin.context.any")
+  func migratePins(process: UInt64, from oldName: UInt64, to replacementName: UInt64) {
+    pinGate.lock()
+    defer { pinGate.unlock() }
+    var slot = pinIndex[pinBucket(process, oldName)]
+    while slot != -1 {
+      let next = pins[slot].next
+      if pins[slot].process == process, pins[slot].name == oldName {
+        let previous = pins[slot].previous
+        if previous == -1 { pinIndex[pins[slot].bucket] = next } else { pins[previous].next = next }
+        if next != -1 { pins[next].previous = previous }
+        pins[slot].name = replacementName
+        let bucket = pinBucket(process, replacementName)
+        pins[slot].bucket = bucket
+        pins[slot].previous = -1
+        pins[slot].next = pinIndex[bucket]
+        if pinIndex[bucket] != -1 { pins[pinIndex[bucket]].previous = slot }
+        pinIndex[bucket] = slot
+      }
+      slot = next
+    }
   }
 
   /// `name` of `process` was closed: mark every wait through it cancelled

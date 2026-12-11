@@ -232,6 +232,23 @@ public struct KernelRetirement<M: CallMachine>: HandleRetirement {
     machine.invalidated(process: process, name: name)
   }
 
+  /// Replacement is selective for the synchronous waits this space owns:
+  /// when Wait survives, their pins move to the replacement generation
+  /// before the ordinary invalidation edge runs, so it neither cancels them
+  /// nor can a later close of the dead generation find them. When Wait is
+  /// withdrawn the pins stay on the old generation and are cancelled exactly
+  /// as a close would cancel them.
+  // Invariant: called inside the publishing table writer edge, the same
+  // lock order as `invalidate`.
+  @_semantics("tarwin.context.any")
+  public mutating func replaced(_ publication: HandleReplacementPublication) {
+    if publication.revokedRights & TarwinRights.wait == 0 {
+      unsafe space.pointee.migratePins(
+        process: process, from: publication.oldName, to: publication.replacementName)
+    }
+    invalidate(publication.oldName)
+  }
+
   // Invariant: `space` is the kernel's pinned object space. The read epoch
   // entered here keeps the storage of an event found by koid mapped and
   // unrecycled while its peer is told.
@@ -429,6 +446,31 @@ extension KernelCallContext: ObjectWaitParkContext {
   // Invariant: `space` is the pinned object space; its wait tables outlive it.
   public var objectWaits: UnsafePointer<AddressQueue> { unsafe space.pointee.objectWaits }
 
+  /// Revalidate the exact generation that currently owns a wait and require
+  /// it still to name the same object with Wait. This is the publication-time
+  /// counterpart of the first resolution: close or rights-withdrawing
+  /// replacement can invalidate the generation while the synchronization
+  /// queue was being armed, and surviving replacement can have advanced the
+  /// pin to a newer generation.
+  // Invariant: `object` is alive through the wait pin's own reference.
+  @_semantics("tarwin.context.any")
+  private func waitHandleValid(_ name: UInt64, object: UnsafePointer<ObjectHeader>) -> Bool {
+    let space = unsafe self.space
+    let machine = self.machine
+    let found = unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) {
+      unsafe process.pointee.reader.pinWithinEpoch(name, kind: 0, need: TarwinRights.wait)
+    }
+    switch consume found {
+    case .invalidHandle: return false
+    case .wrongType: return false
+    case .accessDenied: return false
+    case .found(let grant):
+      let same = unsafe grant.header == object
+      unsafe grant.drop { unsafe destroyObject(space, machine, $0) }
+      return same
+    }
+  }
+
   // Invariant: `space` and `process` are the pinned storage the initializer
   // was promised. The object header comes from a grant that holds a reference
   // for the whole use.
@@ -438,22 +480,34 @@ extension KernelCallContext: ObjectWaitParkContext {
     let space = unsafe self.space
     let machine = self.machine
     let reader = unsafe process.pointee.reader
+    // Reserve the exact owner/name lane before resolution. A close or
+    // replacement can therefore never pass unseen between a successful
+    // resolution and the pin becoming attached to its object.
+    guard
+      unsafe space.pointee.reservePin(
+        slot: machine.threadSlot, process: process.pointee.koid, name: name)
+    else { return .completed(failure(23)) }
     let found = unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) {
       reader.pinWithinEpoch(name, kind: 0, need: TarwinRights.wait)
     }
     switch consume found {
-    case .invalidHandle: return .completed(failure(2))
-    case .wrongType: return .completed(failure(3))
-    case .accessDenied: return .completed(failure(4))
+    case .invalidHandle:
+      releasePin()
+      return .completed(failure(2))
+    case .wrongType:
+      releasePin()
+      return .completed(failure(3))
+    case .accessDenied:
+      releasePin()
+      return .completed(failure(4))
     case .found(let grant):
       let object = unsafe grant.header
       // The sleeping thread needs its own reference: the lookup's ends with
-      // this call. It is recorded before the wait can be queued, so a wake
+      // this call. It is attached before the wait can be queued, so a wake
       // or a close that arrives at once already finds it.
-      guard
-        unsafe space.pointee.pin(
-          slot: machine.threadSlot, object: object, process: process.pointee.koid, name: name)
+      guard unsafe space.pointee.attachPin(slot: machine.threadSlot, object: object)
       else {
+        releasePin()
         unsafe grant.drop { unsafe destroyObject(space, machine, $0) }
         return .completed(failure(23))
       }
@@ -462,7 +516,20 @@ extension KernelCallContext: ObjectWaitParkContext {
       case .completed:
         releasePin()
       case .blocked(let ticket):
-        if unsafe space.pointee.cancelledBeforeBlocking(slot: machine.threadSlot) {
+        // The pin has existed since before the queue was armed. Holding the
+        // table writer edge only for this revalidation therefore orders it
+        // after every close or replacement that began earlier; one that
+        // begins afterwards finds the pin and uses the ordinary exact lane.
+        unsafe process.pointee.lock.lock()
+        let state = unsafe space.pointee.waitPinState(slot: machine.threadSlot)
+        let admitted: Bool
+        if let state, !state.cancelled {
+          admitted = unsafe waitHandleValid(state.name, object: object)
+        } else {
+          admitted = false
+        }
+        unsafe process.pointee.lock.unlock()
+        if !admitted {
           _ = unsafe space.pointee.objectWaits.pointee.finish(
             ticket, reason: .cancelled, change: { machine.schedule($0, deadline: .max) })
         }

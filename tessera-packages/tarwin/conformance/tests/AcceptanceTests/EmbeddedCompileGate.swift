@@ -205,8 +205,9 @@ import Testing
 // The package-local probe gate is the same complete compile evidence, not a
 // stale partial shell duplicate. It builds the portable tool once in private
 // scratch storage, both that build and the embedded compiler invocations
-// inside the tool are admitted by the machine-wide queue, and independent
-// target evidence is not hidden by the first module failure.
+// inside the tool are admitted by the machine-wide queue, fake-compiler
+// execution exercises success and failure matrices before the real gate, and
+// independent target evidence is not hidden by the first module failure.
 @Test func probeEmbeddedCompileGateRunsCompleteQueuedTool() throws {
   let conformance = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()  // AcceptanceTests
@@ -220,9 +221,17 @@ import Testing
   #expect(script.contains("tarwin_conformance_swiftq swift build"))
   #expect(script.contains("--package-path \"$root/tarwin-probe/probe-kernel/embedded-check\""))
   #expect(script.contains("--scratch-path \"$out/build\""))
-  #expect(script.contains("$out/build/Products/Release/tarwin-probe-embedded-check"))
+  #expect(script.contains("--product tarwin-probe-embedded-check"))
+  #expect(script.contains("--show-bin-path"))
+  #expect(script.contains(")/tarwin-probe-embedded-check\""))
   #expect(script.contains("-j 1"))
   #expect(script.contains("TARWIN_SWIFTQ=${TARWIN_SWIFTQ:-swiftq}"))
+  #expect(script.contains("FAKE_PROBE_MODE=success"))
+  #expect(script.contains("FAKE_PROBE_MODE=matrix"))
+  #expect(script.contains("aarch64-none-none-elf:TarwinProbe"))
+  #expect(script.contains("x86_64-unknown-none-elf:TarwinProbeEntries"))
+  #expect(script.contains("riscv64-none-none-eabi:embedded-preflight"))
+  #expect(script.contains("stopped before $target:$module"))
   #expect(!script.contains("compile_module"))
 
   let tool = try String(

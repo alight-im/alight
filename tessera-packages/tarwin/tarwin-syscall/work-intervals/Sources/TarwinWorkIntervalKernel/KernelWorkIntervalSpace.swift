@@ -84,6 +84,8 @@ public enum WorkIntervalOutcome: Equatable, Sendable {
   case notFound
   /// No object, handle or member place is free.
   case limit
+  /// The owning job or its ancestry refused the object's fixed memory.
+  case outOfMemory
 }
 
 /// The kernel's storage for WorkInterval objects (Tarwin §9.2 type 30,
@@ -304,13 +306,15 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
 
   /// Make an empty interval and return its header, holding the creator's
   /// reference. Nil when the pool is empty, the owner refuses the fixed
-  /// memory or the koids ran out. The complete registration memory is
-  /// charged before the object identity is issued.
+  /// memory or the koids ran out; `memoryRefused` separates the owner's
+  /// accounting refusal from capacity and identity exhaustion. The complete
+  /// registration memory is charged before the object identity is issued.
   // Invariant: `koids` is the pinned source the initializer was promised;
   // the slot is the caller's alone until its header is published, and its
   // members are the `membersPerInterval` words the initializer's size check
   // gave it.
-  func create(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>? {
+  func create(ownerJob: UInt64, memoryRefused: inout Bool) -> UnsafePointer<ObjectHeader>? {
+    memoryRefused = false
     gate.lock()
     let slot = freeHead.load(ordering: .relaxed)
     if slot != -1 {
@@ -323,6 +327,7 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
     guard slot != -1 else { return nil }
     let bytes = memoryPerInterval
     guard unsafe objects.pointee.chargeObjectMemory(ownerJob: ownerJob, bytes: bytes) else {
+      memoryRefused = true
       returnCreationSlot(slot)
       return nil
     }

@@ -4,6 +4,18 @@ import TarwinFsWire
 import TarwinIPC
 import XCTest
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
+private func nanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
 /// A small file-system server used to drive the kernel mount's long-poll
 /// watch subscription. Ordinary requests are answered at once; a watch
 /// request is held until the test queues event bytes, or answered
@@ -199,6 +211,7 @@ private final class WatchServerLink: FsServerLink {
   var refuseAfter: Int?
   var events: [Event] = []
   var overflows = 0
+  var waits = 0
   var live = true
 
   init(
@@ -226,7 +239,8 @@ private final class WatchServerLink: FsServerLink {
   }
   func notify() {}
   func wait() -> Bool {
-    live && server.step(link: self)
+    waits += 1
+    return live && server.step(link: self)
   }
   func watchEvent(
     mask: UInt16, object: UInt64, node: UInt64, cookie: UInt16,
@@ -401,6 +415,99 @@ final class ServerWatchTests: XCTestCase {
       XCTAssertNil(volume.sync(volume.root))
       XCTAssertEqual(link.overflows, 1)
       XCTAssertTrue(link.events.isEmpty)
+    }
+  }
+
+  /// The composition can service a signalled long-poll completion without
+  /// manufacturing an ordinary operation. The poll itself never waits: the
+  /// server runs independently here, exactly as a pump that waited on its
+  /// copied link outside the mount lock would observe it.
+  func testServerWatchPollServicesCompletionWithoutAnOrdinaryOperation() throws {
+    try withServerVolume { volume, server, link in
+      XCTAssertEqual(volume.pollServerWatch(), .inactive)
+      XCTAssertTrue(volume.armServerWatch())
+      XCTAssertEqual(volume.pollServerWatch(), .waiting)
+      XCTAssertEqual(link.waits, 0, "the nonblocking pump must not sleep in the mount lock")
+      XCTAssertNil(server.pendingWatch, "the server has not even consumed the request")
+
+      XCTAssertTrue(server.step(link: link))
+      XCTAssertNotNil(server.pendingWatch)
+      XCTAssertEqual(volume.pollServerWatch(), .waiting)
+      server.payloads.append(
+        serverEvent(mask: FsWatchEventMask.modified, object: 1, node: 44, name: Array("polled".utf8)))
+      XCTAssertTrue(server.step(link: link))
+      XCTAssertEqual(volume.pollServerWatch(), .completed)
+      XCTAssertEqual(link.waits, 0)
+      XCTAssertEqual(link.events.count, 1)
+      XCTAssertEqual(link.events[0].mask, FsWatchEventMask.modified)
+      XCTAssertEqual(link.events[0].name, Array("polled".utf8))
+      XCTAssertNil(server.pendingWatch, "the completion was consumed")
+      XCTAssertEqual(volume.pollServerWatch(), .waiting, "the subscription re-armed")
+
+      XCTAssertTrue(server.step(link: link))
+      var overflow = [UInt8](repeating: 0, count: 24)
+      XCTAssertEqual(
+        overflow.withUnsafeMutableBufferPointer { FsWatchEvent.encodeOverflow(into: $0) }, 24)
+      server.payloads.append(overflow)
+      XCTAssertTrue(server.step(link: link))
+      XCTAssertEqual(volume.pollServerWatch(), .completed)
+      XCTAssertEqual(link.overflows, 1)
+      XCTAssertEqual(volume.memoryEpoch, 1)
+    }
+  }
+
+  /// A server that ends the optional service leaves nothing for the pump to
+  /// do, without faulting the volume.
+  func testServerWatchPollBecomesInactiveWhenTheServiceEnds() throws {
+    try withServerVolume(mode: .unsupported) { volume, server, link in
+      XCTAssertTrue(volume.armServerWatch())
+      XCTAssertTrue(server.step(link: link))
+      XCTAssertTrue(server.step(link: link))
+      XCTAssertEqual(volume.pollServerWatch(), .completed)
+      XCTAssertEqual(volume.pollServerWatch(), .inactive)
+      XCTAssertNil(volume.sync(volume.root), "unsupported watch service is not volume damage")
+    }
+  }
+
+  /// Malformed long-poll bytes are server damage through the pump too, not
+  /// only when an ordinary operation happens to pass.
+  func testServerWatchPollRejectsMalformedEventBytes() throws {
+    try withServerVolume { volume, server, link in
+      XCTAssertTrue(volume.armServerWatch())
+      XCTAssertTrue(server.step(link: link))
+      server.payloads.append([1, 2, 3])
+      XCTAssertTrue(server.step(link: link))
+      XCTAssertEqual(volume.pollServerWatch(), .unmounted)
+      XCTAssertTrue(volume.lost)
+    }
+  }
+
+  /// Polling a live but unanswered subscription is one ring attempt,
+  /// however many subscriptions and completions came before.
+  func testServerWatchPollDoesNotSlowWithSubscriptionHistory() throws {
+    try withServerVolume { volume, server, link in
+      XCTAssertTrue(volume.armServerWatch())
+      XCTAssertTrue(server.step(link: link))
+      func round(_ volume: inout ServerVolume<WatchServerLink>, _ count: Int) -> UInt64 {
+        var best = UInt64.max
+        for _ in 0..<5 {
+          let start = nanoseconds()
+          for _ in 0..<count { XCTAssertEqual(volume.pollServerWatch(), .waiting) }
+          best = min(best, (nanoseconds() - start) / UInt64(count))
+        }
+        return best
+      }
+      let early = round(&volume, 2_000)
+      for index in 0..<2_000 {
+        server.payloads.append(
+          serverEvent(mask: FsWatchEventMask.modified, object: 1, node: UInt64(index + 1)))
+        XCTAssertTrue(server.step(link: link))
+        XCTAssertEqual(volume.pollServerWatch(), .completed)
+        XCTAssertTrue(server.step(link: link))
+      }
+      let late = round(&volume, 2_000)
+      print("server watch poll: \(early) ns before and \(late) ns after 2000 completed subscriptions")
+      XCTAssertLessThan(late, early * 6 + 1_000)
     }
   }
 

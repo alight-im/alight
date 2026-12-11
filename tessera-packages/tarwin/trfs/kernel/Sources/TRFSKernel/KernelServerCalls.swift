@@ -66,6 +66,26 @@ extension KernelFileContext {
     unsafe files.pointee.overflow(volume: volume, mount: mount, notify: { unsafe notify($0) })
   }
 
+  /// Serve one already signalled completion of a server mount's
+  /// server-originated watch subscription, without an ordinary file
+  /// operation. This is the kernel integration a composition's watch pump
+  /// calls after waiting on its copied server link outside the mount lock:
+  /// the poll itself is nonblocking, so it cannot starve file operations by
+  /// sleeping under that lock. Nil means the incarnation is not mounted;
+  /// `.waiting` means the subscription is alive but its reply is not yet in
+  /// the ring. Events and overflows reach the same Watch objects and
+  /// file-memory invalidation as they do when an ordinary operation serves
+  /// them on its way.
+  // Invariant: `files` and `memory` are the pinned storage the initializer
+  // was promised; the mount is held exclusively by `withServer` for the poll.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func pollServerWatch(volume: UInt64, mount: UInt64) -> ServerWatchPoll? {
+    calls.machine.withServer(volume: volume, mount: mount) { server in
+      server.volume.pollServerWatch()
+    }
+  }
+
   /// A Node call on a server volume; nil when the handle names none.
   // Invariant: `words` holds the call's argument count, which the provider
   // checked; the mount's buffers are this operation's while it holds it.

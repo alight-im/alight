@@ -254,7 +254,7 @@ final class WorkIntervalTests: XCTestCase {
     narrow.footprint = residentWithoutInterval + intervalBytes - 1
     let refusedHost = Host(membersPerInterval: 8, rootLimits: narrow)
     var refusedClient = Client(refusedHost, handles: 16)
-    XCTAssertEqual(refusedClient.create().status, status(33))
+    XCTAssertEqual(refusedClient.create().status, status(30))
 
     var exact = Host.wide
     exact.footprint = residentWithoutInterval + intervalBytes

@@ -50,7 +50,10 @@ public enum EpochConditionalPublicationResult: Equatable, Sendable {
 /// occurs after the writer gate is released rather than inside it; the delay
 /// cannot make reclamation early, because the grace period starts only when
 /// retirement is queued. It also keeps the publication writer edge and the
-/// reclaimer chain edge independent for lock ordering.
+/// reclaimer chain edge independent for lock ordering. State-moving forms
+/// accept one caller-shaped relaxation hint and forward it to both independent
+/// gates; it shapes only lost short-gate retries, never epoch waiting, reader
+/// access, retirement-node lookup or reclaim handback.
 ///
 /// The same `EpochReclaimer` must be supplied to every operation on one cell.
 /// The primitive cannot own a noncopyable reclaimer reference; compositions
@@ -138,7 +141,8 @@ public struct KernelEpochPublication: ~Copyable, Sendable {
 
   /// Publish `value` unconditionally. If the replaced nonzero word has a
   /// retirement node, that node is queued with `reclaimer` after the release
-  /// publication and after the writer gate is released. Returning
+  /// publication and after the writer gate is released. `pause` shapes only
+  /// contention on the writer and reclamation gates. Returning
   /// `.retirementUnavailable` means the cell still contains its exact prior
   /// word: validation is performed before mutation, so failure is atomic.
   ///
@@ -148,16 +152,17 @@ public struct KernelEpochPublication: ~Copyable, Sendable {
   /// after a successful publication until `advance` hands it back.
   @_semantics("tarwin.context.any")
   public borrowing func publish(
+    pause: () -> Void = {},
     in reclaimer: borrowing EpochReclaimer,
     value: UInt64,
     retirementNode: (UInt64) -> UnsafeMutablePointer<EpochRetired>?
   ) -> EpochPublicationResult {
-    writerGate.lock()
+    writerGate.lock(pause: pause)
     let prepared = unsafe preparePublication(value: value, expect: nil, retirementNode: retirementNode)
     writerGate.unlock()
     switch prepared {
     case .publish(let previous, let retire):
-      if let node = unsafe retire { unsafe reclaimer.retire(node) }
+      if let node = unsafe retire { unsafe reclaimer.retire(node, pause: pause) }
       return .published(previous: previous)
     case .unchanged:
       return .unchanged
@@ -174,18 +179,19 @@ public struct KernelEpochPublication: ~Copyable, Sendable {
   /// writers serialize on the same gate.
   @_semantics("tarwin.context.any")
   public borrowing func publishIfCurrent(
+    pause: () -> Void = {},
     in reclaimer: borrowing EpochReclaimer,
     expected: UInt64,
     value: UInt64,
     retirementNode: (UInt64) -> UnsafeMutablePointer<EpochRetired>?
   ) -> EpochConditionalPublicationResult {
-    writerGate.lock()
+    writerGate.lock(pause: pause)
     let prepared = unsafe preparePublication(
       value: value, expect: expected, retirementNode: retirementNode)
     writerGate.unlock()
     switch prepared {
     case .publish(let previous, let retire):
-      if let node = unsafe retire { unsafe reclaimer.retire(node) }
+      if let node = unsafe retire { unsafe reclaimer.retire(node, pause: pause) }
       return .published(previous: previous)
     case .notCurrent(let current):
       return .notCurrent(current: current)
@@ -203,19 +209,20 @@ public struct KernelEpochPublication: ~Copyable, Sendable {
   /// reclamation critical sections without improving safety.
   @_semantics("tarwin.context.any")
   public borrowing func publishInterrupts(
+    pause: () -> Void = {},
     in reclaimer: borrowing EpochReclaimer,
     value: UInt64,
     mask: () -> UInt64,
     restore: (UInt64) -> Void,
     retirementNode: (UInt64) -> UnsafeMutablePointer<EpochRetired>?
   ) -> EpochPublicationResult {
-    let ticket = writerGate.lockInterrupts(mask: mask)
+    let ticket = writerGate.lockInterrupts(mask: mask, pause: pause)
     let prepared = unsafe preparePublication(value: value, expect: nil, retirementNode: retirementNode)
     writerGate.unlockInterrupts(ticket, restore: restore)
     switch prepared {
     case .publish(let previous, let retire):
       if let node = unsafe retire {
-        unsafe reclaimer.retireInterrupts(node, mask: mask, restore: restore)
+        unsafe reclaimer.retireInterrupts(node, pause: pause, mask: mask, restore: restore)
       }
       return .published(previous: previous)
     case .unchanged:
@@ -229,6 +236,7 @@ public struct KernelEpochPublication: ~Copyable, Sendable {
   /// expectation and atomic failure behavior as `publishIfCurrent`.
   @_semantics("tarwin.context.any")
   public borrowing func publishIfCurrentInterrupts(
+    pause: () -> Void = {},
     in reclaimer: borrowing EpochReclaimer,
     expected: UInt64,
     value: UInt64,
@@ -236,14 +244,14 @@ public struct KernelEpochPublication: ~Copyable, Sendable {
     restore: (UInt64) -> Void,
     retirementNode: (UInt64) -> UnsafeMutablePointer<EpochRetired>?
   ) -> EpochConditionalPublicationResult {
-    let ticket = writerGate.lockInterrupts(mask: mask)
+    let ticket = writerGate.lockInterrupts(mask: mask, pause: pause)
     let prepared = unsafe preparePublication(
       value: value, expect: expected, retirementNode: retirementNode)
     writerGate.unlockInterrupts(ticket, restore: restore)
     switch prepared {
     case .publish(let previous, let retire):
       if let node = unsafe retire {
-        unsafe reclaimer.retireInterrupts(node, mask: mask, restore: restore)
+        unsafe reclaimer.retireInterrupts(node, pause: pause, mask: mask, restore: restore)
       }
       return .published(previous: previous)
     case .notCurrent(let current):

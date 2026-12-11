@@ -34,14 +34,15 @@ final class HostFolderWatchTests: XCTestCase {
     for _ in 0..<times { _ = mount.link.wait() }
   }
 
-  /// Drive ordinary traffic until the overflow is delivered or the attempts
-  /// run out. Each round steps the server — completing a parked watch whose
-  /// batch is pending — and then passes one operation through the kernel
-  /// mount, whose receipt loop serves the watch completion.
+  /// Drive the composition's watch pump until the overflow is delivered or
+  /// the attempts run out. Each round steps the server outside the mount,
+  /// completing a parked watch whose batch is pending, and then services a
+  /// completion already in the reply ring without manufacturing an ordinary
+  /// file operation.
   private func deliverOverflow(_ volume: inout ServerVolume<FolderLink>, attempts: Int) -> Bool {
     for _ in 0..<attempts {
       pump(2)
-      _ = volume.statistics()
+      _ = volume.pollServerWatch()
       if mount.link.overflows != 0 { return true }
       usleep(50_000)
     }
@@ -75,7 +76,7 @@ final class HostFolderWatchTests: XCTestCase {
     var nestedRounds = 0
     while mount.link.overflows == first, nestedRounds < 120 {
       pump(2)
-      _ = volume.statistics()
+      _ = volume.pollServerWatch()
       usleep(50_000)
       nestedRounds += 1
     }
@@ -87,7 +88,7 @@ final class HostFolderWatchTests: XCTestCase {
     var rounds = 0
     while mount.link.overflows == second, rounds < 120 {
       pump(2)
-      _ = volume.statistics()
+      _ = volume.pollServerWatch()
       usleep(50_000)
       rounds += 1
     }

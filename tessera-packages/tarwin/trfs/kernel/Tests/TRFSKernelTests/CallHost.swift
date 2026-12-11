@@ -72,8 +72,10 @@ final class CallHost {
   var signalChanges = 0
   private var storage: [UnsafeMutableRawPointer] = []
   func keep(_ pointer: UnsafeMutableRawPointer) { storage.append(pointer) }
-  /// What the server's link saw, once `serve` mounted one.
+  /// What the server's link saw, once `serve` mounted one, and the copied
+  /// link a composition's watch pump can wait on outside the mount lock.
   var links: MemoryServerLink.State?
+  var serverLink: MemoryServerLink?
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)

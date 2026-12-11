@@ -448,6 +448,70 @@ final class EpochReclaimTests: XCTestCase {
     retired.deallocate()
   }
 
+  /// The relaxation hint is scoped to lost reclamation-gate retries. An
+  /// uncontended retire, batch append, report and advance fast path never
+  /// invokes it, while interrupt forms still pair the exact architecture token.
+  func testReclaimGatePauseIsSilentOnUncontendedFastPaths() {
+    let slots = EpochSlots()
+    let reclaimer = EpochReclaimer(slots: slots.buffer)!
+    var pauses = 0
+    let pause = { pauses += 1 }
+    let first = node()
+    let batch = [node(), node()]
+    reclaimer.retire(first, pause: pause)
+    batch.withUnsafeBufferPointer { reclaimer.retireBatch($0, pause: pause) }
+    XCTAssertEqual(reclaimer.report(pause: pause).pendingCount, 3)
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    for _ in 0..<8 where reclaimer.outstandingCount != 0 {
+      _ = reclaimer.advance(pause: pause, limit: 3) { returned.append($0) }
+    }
+    XCTAssertEqual(returned, [first, batch[0], batch[1]])
+    XCTAssertEqual(pauses, 0)
+
+    var events: [String] = []
+    let interruptNode = node()
+    reclaimer.retireInterrupts(
+      interruptNode,
+      pause: pause,
+      mask: {
+        events.append("mask")
+        return 93
+      },
+      restore: { events.append("restore:\($0)") })
+    _ = reclaimer.reportInterrupts(
+      pause: pause,
+      mask: {
+        events.append("mask")
+        return 94
+      },
+      restore: { events.append("restore:\($0)") })
+    var interruptReturned: [UnsafeMutablePointer<EpochRetired>] = []
+    _ = reclaimer.advanceInterrupts(
+      pause: pause,
+      limit: 1,
+      mask: {
+        events.append("mask")
+        return 95
+      },
+      restore: { events.append("restore:\($0)") }) {
+      interruptReturned.append($0)
+    }
+    XCTAssertEqual(events, [
+      "mask", "restore:93",
+      "mask", "restore:94",
+      "mask", "restore:95",
+    ])
+    for _ in 0..<8 where reclaimer.outstandingCount != 0 {
+      _ = reclaimer.advance(limit: 1) { interruptReturned.append($0) }
+    }
+    XCTAssertEqual(interruptReturned, [interruptNode])
+    XCTAssertEqual(pauses, 0)
+    interruptNode.deallocate()
+    first.deallocate()
+    batch[0].deallocate()
+    batch[1].deallocate()
+  }
+
   /// Chain accounting remains constant-time when the backlog is large. This
   /// benchmark measures report acquisition over a million retired nodes;
   /// correctness of the exact counts is pinned behaviorally above.

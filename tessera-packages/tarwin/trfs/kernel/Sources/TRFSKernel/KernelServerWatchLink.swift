@@ -24,7 +24,10 @@ import TarwinSync
 ///
 /// The link is a handle to kernel state, copied freely: the storage it names
 /// is the pinned storage the file context is built over, and the machine is
-/// the same value a call context carries.
+/// the same value a call context carries. A composition's watch pump may
+/// sleep in `wait` on a copy outside the mount lock; when the server signal
+/// wakes it, `KernelFileContext.pollServerWatch` services a completion
+/// already in the ring under that lock.
 @safe
 public struct KernelServerWatchLink<Base: FsServerLink, M: CallMachine>: FsServerLink {
   /// The link of the mount's ring pair, asked for everything but the two

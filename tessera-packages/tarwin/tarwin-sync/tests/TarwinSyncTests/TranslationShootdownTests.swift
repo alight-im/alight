@@ -926,6 +926,98 @@ final class TranslationShootdownTests: XCTestCase {
     XCTAssertEqual(events, ["mask", "invalidate\(ticket)", "restore91"])
   }
 
+  /// The caller-shaped relaxation hint belongs only to lost coordinator-gate
+  /// retries. Explicit and predicate starts, completion polling, abandonment
+  /// and their interrupt forms remain silent on uncontended fast paths while
+  /// preserving the exact mask token sequence.
+  func testShootdownGatePauseIsSilentOnUncontendedFastPaths() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var pauses = 0
+    let pause = { pauses += 1 }
+    let targets = [2]
+    let started = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.begin(
+        pause: pause,
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    guard case .pending(let ticket) = started else {
+      XCTFail("start \(started)")
+      return
+    }
+    XCTAssertEqual(shootdown.completion(pause: pause), .pending(ticket))
+    XCTAssertEqual(
+      shootdown.abandon(pause: pause),
+      .abandoned(ticket: ticket, unacknowledged: 1))
+
+    let completed = shootdown.begin(
+      pause: pause,
+      initiatingCpu: 0,
+      broadcastAvailable: true,
+      isTarget: { $0 == 0 || $0 == 2 },
+      broadcastInvalidate: { _ in true },
+      localInvalidate: { _ in true },
+      sendIpi: { _, _ in true })
+    guard case .complete = completed else {
+      XCTFail("broadcast completion \(completed)")
+      return
+    }
+
+    var nextToken: UInt64 = 0
+    var restored: [UInt64] = []
+    let interruptStarted = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.beginInterrupts(
+        pause: pause,
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true },
+        mask: {
+          nextToken += 1
+          return nextToken
+        },
+        restore: { restored.append($0) })
+    }
+    guard case .pending(let interruptTicket) = interruptStarted else {
+      XCTFail("interrupt start \(interruptStarted)")
+      return
+    }
+    XCTAssertEqual(
+      shootdown.completionInterrupts(
+        pause: pause,
+        mask: {
+          nextToken += 1
+          return nextToken
+        },
+        restore: { restored.append($0) }),
+      .pending(interruptTicket))
+    XCTAssertEqual(
+      shootdown.abandonInterrupts(
+        pause: pause,
+        mask: {
+          nextToken += 1
+          return nextToken
+        },
+        restore: { restored.append($0) }),
+      .abandoned(ticket: interruptTicket, unacknowledged: 1))
+    XCTAssertEqual(restored, [1, 2, 3, 4])
+    XCTAssertEqual(nextToken, 4)
+    XCTAssertEqual(pauses, 0)
+  }
+
   /// Reference-type owner for the noncopyable coordinator so the escaping
   /// benchmark closure captures only the owner. Destruction order is exact:
   /// the coordinator dies before the CPU mailboxes and pinned target scratch.

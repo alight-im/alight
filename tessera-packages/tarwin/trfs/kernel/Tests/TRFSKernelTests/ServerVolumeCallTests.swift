@@ -377,6 +377,45 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertNotNil(server.pendingWatch)
   }
 
+  /// The kernel integration for a composition's watch pump: after the pump
+  /// waits on its copied link outside the mount lock and the server has
+  /// completed the long poll, one nonblocking kernel poll delivers the event
+  /// without manufacturing an ordinary file operation.
+  func testServerOriginatedEventsReachWatchesThroughThePumpPoll() throws {
+    let host = CallHost()
+    let server = host.serve()
+    let docs = server.add(1, "docs", .directory)
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let folder = lookup(&c, root, "docs")
+    XCTAssertEqual(folder.error, 0)
+    let direct = c.call(TarwinCall.nodeWatch, [folder.result0, UInt64(TrfsWatchMask.created)])
+    XCTAssertEqual(direct.status, 0)
+    pump(&c, root)
+    XCTAssertNotNil(server.pendingWatch)
+
+    server.eventPayloads.append(
+      serverWatchEvent(mask: FsWatchEventMask.created, object: docs, node: 117, name: "pumped"))
+    XCTAssertEqual(try XCTUnwrap(host.serverLink).wait(), true, "the server completes the long poll")
+    let waitsBeforePoll = host.links?.waits
+    XCTAssertNil(host.context().pollServerWatch(volume: MemoryServer.volume, mount: 99))
+    XCTAssertEqual(
+      host.context().pollServerWatch(volume: MemoryServer.volume, mount: MemoryServer.epoch),
+      .completed)
+    XCTAssertEqual(host.links?.waits, waitsBeforePoll, "the pump poll never waits inside the mount lock")
+
+    let facts = watchFacts(&c, direct.first)
+    XCTAssertEqual(facts.count, 1)
+    XCTAssertEqual(facts.first?.mask, UInt16(TrfsWatchMask.created))
+    XCTAssertEqual(facts.first?.name, "pumped")
+    XCTAssertEqual(facts.first?.node, 117)
+    XCTAssertEqual(
+      host.context().pollServerWatch(volume: MemoryServer.volume, mount: MemoryServer.epoch),
+      .waiting, "the subscription was re-armed and has no second completion")
+    XCTAssertEqual(try XCTUnwrap(host.serverLink).wait(), true)
+    XCTAssertNotNil(server.pendingWatch, "the re-armed request reaches the server")
+  }
+
   func testAServerWatchOverflowMakesEveryWatchOfTheVolumeRescan() throws {
     let host = CallHost()
     let server = host.serve()

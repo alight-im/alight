@@ -196,17 +196,24 @@ server-originated half of watching (ST-078): minting a Watch lazily arms
 one volume-wide long-poll `watch` request over a dedicated stage when the
 composition supplies one, event batches are validated and reported to the
 mount's link, overflow is a rescan, an unsupported or empty answer ends
-the optional service, and malformed event bytes end the volume. The mount's
-link delivers those facts through `KernelFileContext.serverEvent` and
-`serverOverflow`: direct watches receive the event, recursive watches
-rescan, and a server overflow rescans every Watch of the mount.
-`KernelServerWatchLink` (`kernel/Sources/TRFSKernel/KernelServerWatchLink.swift`)
-is the production form of that delivery: an `FsServerLink` decorator bound
-once per mount to the volume number, epoch, pinned object space, file space
-and file-memory table, forwarding grant, revoke, notify, wait and the
-section 27.3 request events to the decorated link unchanged while exact
-content and attribute events end the file's current file-memory version
-before the fact is posted.
+the optional service, and malformed event bytes end the volume. Ordinary
+operations serve the subscription's completions while they wait, and a
+composition that receives the server's signal independently can service the
+same completions with `ServerVolume.pollServerWatch` or, at the kernel
+integration point, `KernelFileContext.pollServerWatch`. Those polls are
+nonblocking and never call `FsServerLink.wait`: a composition waits on its
+copied link outside the mount lock, then takes the lock only to consume a
+reply already in the ring, so the long poll cannot starve ordinary file
+operations. The mount's link delivers those facts through
+`KernelFileContext.serverEvent` and `serverOverflow`: direct watches receive
+the event, recursive watches rescan, and a server overflow rescans every
+Watch of the mount. `KernelServerWatchLink`
+(`kernel/Sources/TRFSKernel/KernelServerWatchLink.swift`) is the production
+form of that delivery: an `FsServerLink` decorator bound once per mount to
+the volume number, epoch, pinned object space, file space and file-memory
+table, forwarding grant, revoke, notify, wait and the section 27.3 request
+events to the decorated link unchanged while exact content and attribute
+events end the file's current file-memory version before the fact is posted.
 
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
 drives a real folder through the host-folder server, whose regular files,

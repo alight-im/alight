@@ -6,10 +6,15 @@ import TarwinSyscall
 
 private final class Lifecycle: HandleRetirement {
   var invalidated: [UInt64] = []
+  var replacements: [HandleReplacementPublication] = []
   var lastClosed: [UInt64] = []
   var lastClosedKinds: [UInt32] = []
   func retire(_: UnsafePointer<ObjectHeader>) {}
   func invalidate(_ name: UInt64) { invalidated.append(name) }
+  func replaced(_ publication: HandleReplacementPublication) {
+    replacements.append(publication)
+    invalidate(publication.oldName)
+  }
   func lastHandleClosed(koid: UInt64, kind: UInt32) {
     lastClosed.append(koid)
     lastClosedKinds.append(kind)
@@ -111,6 +116,11 @@ final class HandleCallsTests: XCTestCase {
     XCTAssertNotEqual(replaced.first, original)
     XCTAssertEqual(fixture.object.pointee.handleReferenceCount, 1)
     XCTAssertEqual(fixture.lifecycle.invalidated, [original])
+    XCTAssertEqual(fixture.lifecycle.replacements, [
+      HandleReplacementPublication(
+        oldName: original, replacementName: replaced.first,
+        sourceRights: TarwinRights.defaultCreated, replacementRights: reduced)
+    ])
     XCTAssertEqual(fixture.lifecycle.lastClosed, [], "the object never lost its last handle")
     // The old name is dead for every call.
     XCTAssertEqual(invoke(TarwinCall.handleClose, [original]).code, 2)

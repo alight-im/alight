@@ -40,6 +40,45 @@ private final class PublicationNodes: @unchecked Sendable {
   }
 }
 
+/// Sendable host-test storage for handing a started writer thread back to
+/// the test after a scripted in-gate publication edge starts it.
+private final class PublicationThreadBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var thread: Thread?
+
+  func store(_ value: Thread) {
+    lock.lock()
+    thread = value
+    lock.unlock()
+  }
+
+  func load() -> Thread? {
+    lock.lock()
+    let value = thread
+    lock.unlock()
+    return value
+  }
+}
+
+/// Sendable host-test storage for one contending writer result.
+private final class PublicationResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: EpochPublicationResult?
+
+  func store(_ value: EpochPublicationResult) {
+    lock.lock()
+    result = value
+    lock.unlock()
+  }
+
+  func load() -> EpochPublicationResult? {
+    lock.lock()
+    let value = result
+    lock.unlock()
+    return value
+  }
+}
+
 private final class EpochPublicationFixture: @unchecked Sendable {
   let slots = EpochSlots()
   let reclaimer: EpochReclaimer
@@ -281,6 +320,87 @@ final class EpochPublicationTests: XCTestCase {
     for value in fixture.drain() { actualRetired.append(value) }
     XCTAssertEqual(Set(actualRetired), Set(modelRetired))
     XCTAssertEqual(actualRetired.count, modelRetired.count)
+  }
+
+  /// The caller-shaped pause belongs to the short writer gate, not to the
+  /// epoch read or to retirement ownership. Starting the contender only after
+  /// predecessor lookup is already inside that gate makes the race exact: its
+  /// publication can make progress only through the shaped spinlock retry.
+  func testWriterGatePauseShapesContentionOnly() throws {
+    let fixture = EpochPublicationFixture(nodeCount: 4, initial: 1)
+    var fastPauses = 0
+    XCTAssertEqual(
+      fixture.publication.publish(
+        pause: { fastPauses += 1 },
+        in: fixture.reclaimer,
+        value: 1,
+        retirementNode: fixture.retirementNode),
+      .unchanged)
+    XCTAssertEqual(fastPauses, 0)
+
+    let pauses = Atomic<Int>(0)
+    let resultBox = PublicationResultBox()
+    let threadBox = PublicationThreadBox()
+    var observedPauseInsideGate = false
+    XCTAssertEqual(
+      fixture.publication.publish(
+        in: fixture.reclaimer,
+        value: 2,
+        retirementNode: { old in
+          let contender = Thread {
+            resultBox.store(
+              fixture.publication.publish(
+                pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+                in: fixture.reclaimer,
+                value: 3,
+                retirementNode: fixture.retirementNode))
+          }
+          threadBox.store(contender)
+          contender.start()
+          var spins = 0
+          while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+            spins += 1
+          }
+          observedPauseInsideGate = pauses.load(ordering: .relaxed) != 0
+          return fixture.retirementNode(old)
+        }),
+      .published(previous: 1))
+    let contender = try XCTUnwrap(threadBox.load())
+    while !contender.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(try XCTUnwrap(resultBox.load()), .published(previous: 2))
+    XCTAssertEqual(fixture.publication.diagnosticValue(), 3)
+    XCTAssertEqual(Set(fixture.drain()), Set([1, 2]))
+  }
+
+  /// Interrupt forms carry the same shaped hint inside both independent
+  /// masked writer and retirement edges while preserving exact token pairing.
+  func testInterruptPublicationAcceptsPauseWithoutChangingTokenEdges() {
+    let fixture = EpochPublicationFixture(nodeCount: 4, initial: 1)
+    var events: [String] = []
+    var token: UInt64 = 60
+    var pauses = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    XCTAssertEqual(
+      fixture.publication.publishInterrupts(
+        pause: { pauses += 1 },
+        in: fixture.reclaimer,
+        value: 2,
+        mask: mask,
+        restore: restore,
+        retirementNode: fixture.retirementNode),
+      .published(previous: 1))
+    XCTAssertEqual(events, ["mask:61", "restore:61", "mask:62", "restore:62"])
+    XCTAssertEqual(pauses, 0)
+    XCTAssertEqual(fixture.drain(), [1])
   }
 
   /// Writer replacement is one serialized gate edge plus constant-time

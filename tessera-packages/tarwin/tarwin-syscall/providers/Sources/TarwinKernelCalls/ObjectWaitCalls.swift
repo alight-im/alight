@@ -56,6 +56,9 @@ public struct ObjectWaitCalls<C: ObjectWaitContext> {
     }
     let deadline = unsafe words[2]
     return unsafe context.withWaitObject(name: words[0], mask: mask) { object in
+      guard TarwinObjectSignals.waitMaskValid(kind: unsafe object.pointee.kind, signals: mask) else {
+        return .completed(CallResult(status: syscallStatus(1, 1)))
+      }
       let signals = unsafe object.pointee.signals
       if signals & mask != 0 { return .completed(CallResult(first: UInt64(signals))) }
       let result = unsafe context.objectWaits.pointee.armObject(slot: context.threadSlot,

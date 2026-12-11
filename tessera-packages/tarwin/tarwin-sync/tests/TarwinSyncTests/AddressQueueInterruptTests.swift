@@ -1,6 +1,73 @@
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
+
+/// Reference-type owner for one noncopyable address queue, so a scripted
+/// contending host thread can share the exact fixed storage while the test
+/// remains joined inside the queue's lifetime.
+private final class AddressQueueRig: @unchecked Sendable {
+  let buckets: UnsafeMutableBufferPointer<AddressBucket>
+  let sleepers: UnsafeMutableBufferPointer<AddressSleeper>
+  let queue: UnsafeMutablePointer<AddressQueue>
+
+  init?() {
+    buckets = .allocate(capacity: 16)
+    sleepers = .allocate(capacity: 4)
+    for index in buckets.indices {
+      buckets.baseAddress!.advanced(by: index).initialize(to: AddressBucket())
+    }
+    for index in sleepers.indices {
+      sleepers.baseAddress!.advanced(by: index).initialize(to: AddressSleeper())
+    }
+    guard let value = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+      for index in buckets.indices {
+        buckets.baseAddress!.advanced(by: index).deinitialize(count: 1)
+      }
+      for index in sleepers.indices {
+        sleepers.baseAddress!.advanced(by: index).deinitialize(count: 1)
+      }
+      buckets.deallocate()
+      sleepers.deallocate()
+      return nil
+    }
+    queue = UnsafeMutablePointer<AddressQueue>.allocate(capacity: 1)
+    queue.initialize(to: value)
+  }
+
+  deinit {
+    queue.deinitialize(count: 1)
+    queue.deallocate()
+    for index in buckets.indices {
+      buckets.baseAddress!.advanced(by: index).deinitialize(count: 1)
+    }
+    for index in sleepers.indices {
+      sleepers.baseAddress!.advanced(by: index).deinitialize(count: 1)
+    }
+    buckets.deallocate()
+    sleepers.deallocate()
+  }
+}
+
+/// Sendable host-test storage for handing a started completion thread back
+/// after a scripted in-gate scheduler publication starts it.
+private final class AddressThreadBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var thread: Thread?
+
+  func store(_ value: Thread) {
+    lock.lock()
+    thread = value
+    lock.unlock()
+  }
+
+  func load() -> Thread? {
+    lock.lock()
+    let value = thread
+    lock.unlock()
+    return value
+  }
+}
 
 /// Interrupt-safe forms of the §15.2 address queue. The important behavior is
 /// the edge ordering: architecture masking surrounds the complete bucket-gate
@@ -170,5 +237,62 @@ final class AddressQueueInterruptTests: XCTestCase {
       XCTAssertEqual(woken, 1)
       XCTAssertEqual(events, ["mask", "ready", "restore:73"])
     }
+  }
+
+  /// Relaxation hints shape only bucket-gate contention retries. Uncontended
+  /// admission and completion are silent; a completion started while its
+  /// bucket gate is held by the final insertion publication invokes its exact
+  /// hint before winning the same FIFO gate after publication.
+  func testBucketGatePauseShapesContentionOnly() throws {
+    guard let rig = AddressQueueRig() else { return XCTFail("address queue setup") }
+    var fastPauses = 0
+    let fastPause = { fastPauses += 1 }
+    var fastEvents = 0
+    let fastArm = rig.queue.pointee.armSleep(
+      pause: fastPause,
+      slot: 0, deadline: .max, now: { 0 },
+      change: { _ in fastEvents += 1 })
+    guard case .blocked(let fastTicket) = fastArm else {
+      return XCTFail("uncontended sleep did not block")
+    }
+    XCTAssertTrue(
+      rig.queue.pointee.finish(
+        pause: fastPause,
+        fastTicket, reason: .timeout,
+        change: { _ in fastEvents += 1 }))
+    XCTAssertEqual(fastEvents, 2)
+    XCTAssertEqual(fastPauses, 0)
+
+    let pauses = Atomic<Int>(0)
+    let finishResult = Atomic<Int>(0)
+    let threadBox = AddressThreadBox()
+    var observedPauseInsideGate = false
+    let contendedArm = rig.queue.pointee.armSleep(
+      slot: 1, deadline: .max, now: { 0 },
+      change: { event in
+        guard case .block(let ticket, _, _) = event else { return }
+        let contender = Thread {
+          let completed = rig.queue.pointee.finish(
+            pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+            ticket, reason: .cancelled,
+            change: { _ in })
+          finishResult.store(completed ? 1 : 2, ordering: .releasing)
+        }
+        threadBox.store(contender)
+        contender.start()
+        var spins = 0
+        while pauses.load(ordering: .acquiring) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = pauses.load(ordering: .acquiring) != 0
+      })
+    guard case .blocked = contendedArm else {
+      return XCTFail("contended sleep did not block")
+    }
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(pauses.load(ordering: .acquiring), 0)
+    let thread = try XCTUnwrap(threadBox.load())
+    while !thread.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+    XCTAssertEqual(finishResult.load(ordering: .acquiring), 1)
   }
 }

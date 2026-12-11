@@ -117,10 +117,12 @@ public API.
   coalesced pending state is cleared only when the record is written.
   Ordinary requests are answered while the watch is parked. Each batch also
   writes one byte to a nonblocking pipe; `HostFolderVolume.watchWakeupFD`
-  is the read end, and the driving process polls it beside the ring's wait
-  and steps the server when it reads bytes, so a parked watch completes
-  promptly rather than waiting for unrelated traffic. The pipe is a latency
-  hint only; correctness never depends on it. On Linux the watcher is a
+  is the read end. The driving process polls it beside the ring's wait,
+  steps the server when it reads bytes and services the completed long poll
+  with the client mount's nonblocking `pollServerWatch`, so a parked watch
+  reaches the volume promptly rather than waiting for unrelated traffic.
+  The pipe is a latency hint only; correctness never depends on it. On
+  Linux the watcher is a
   recursive inotify tree: one open descriptor and one watch per reachable
   directory, installed before the directory is scanned; creations and moves
   are integrated before their overflow batch can be served, moves inside the

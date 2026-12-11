@@ -446,3 +446,164 @@ public struct GpuRiscvIommuSharedVirtualHardware<
     }
   }
 }
+
+/// The memory manager and architecture port as an AMD-Vi shared-virtual
+/// context sees them. `pin` pins the process's CPU page-table root and
+/// answers its exact AMD-Vi shape; the pin belongs to the adapter until the
+/// corresponding successful `release`. The table value also carries the
+/// port's proof that privileged requests cannot reach supervisor-only
+/// pages: AMD-Vi has no per-context privilege filter in the PASID table, so
+/// `AmdViSharedDomain` refuses a context without that proof. `release` runs
+/// only after the PASID context, process translations, device ATCs and
+/// device writes have all retired.
+public protocol GpuAmdViProcessTableProvider: ~Copyable {
+  mutating func pinAmdViProcessTables(of process: UInt64) -> AmdViProcessTables?
+  mutating func releaseAmdViProcessTables(of process: UInt64, tables: AmdViProcessTables)
+}
+
+/// One adapter slot, indexed directly by PASID minus one. The storage is
+/// caller-pinned because PASID retirement can sleep in composition-owned
+/// polling loops but can never allocate.
+public struct GpuAmdViSharedVirtualSlot {
+  fileprivate var process: UInt64 = 0
+  fileprivate var tables: AmdViProcessTables? = nil
+  public init() {}
+}
+
+/// An AMD-Vi implementation of ``GpuSharedVirtualHardware``.
+///
+/// The adapter joins the kernel-chosen PASID to an `AmdViSharedDomain`, the
+/// process table provider and the device lane. `devices` is the exact set
+/// of device identifiers bound to this domain. Process-context and guest
+/// translation invalidation are domain/PASID-scoped and therefore run once;
+/// device address-translation-cache invalidation is device/PASID-scoped and
+/// is repeated for every bound device. When the unit does not implement
+/// ATS, no device cache exists and that step completes vacuously. Retrying
+/// a step is idempotent: commands may complete for a subset of devices and
+/// are simply issued again.
+///
+/// The referenced domain, memory, registers, provider, lane and slot
+/// storage are pinned composition objects that outlive the adapter. Nothing
+/// here allocates or scans PASIDs; one PASID's work is bounded by the fixed
+/// device count of its group.
+@safe
+public struct GpuAmdViSharedVirtualHardware<
+  M: AmdViMemory & ~Copyable,
+  R: AmdViRegisters & ~Copyable,
+  T: GpuAmdViProcessTableProvider & ~Copyable,
+  L: GpuSharedVirtualDeviceLane & ~Copyable
+>: GpuSharedVirtualHardware, ~Copyable {
+  public let group: UInt64
+  private let domain: UnsafeMutablePointer<AmdViSharedDomain>
+  private let unit: AmdViUnit
+  private let memory: UnsafeMutablePointer<M>
+  private let registers: UnsafeMutablePointer<R>
+  private let tables: UnsafeMutablePointer<T>
+  private let lane: UnsafeMutablePointer<L>
+  private let devices: UnsafeBufferPointer<UInt16>
+  private let endpointCount: Int
+  private let slots: UnsafeMutableBufferPointer<GpuAmdViSharedVirtualSlot>
+  private let pasidCapacity: Int
+
+  /// `slots` has one slot for every PASID the domain may use, indexed by
+  /// PASID minus one. `devices` is pinned for the adapter's life and must
+  /// contain every device bound to the domain.
+  // Invariant: every pointer and buffer is the caller's pinned storage for
+  // the life of the adapter, and no other writer mutates the slots.
+  @_semantics("tarwin.context.any")
+  public init?(
+    group: UInt64, domain: UnsafeMutablePointer<AmdViSharedDomain>, unit: AmdViUnit,
+    memory: UnsafeMutablePointer<M>, registers: UnsafeMutablePointer<R>,
+    tables: UnsafeMutablePointer<T>, lane: UnsafeMutablePointer<L>,
+    devices: UnsafeBufferPointer<UInt16>,
+    slots storage: UnsafeMutableBufferPointer<GpuAmdViSharedVirtualSlot>
+  ) {
+    guard group != 0, !storage.isEmpty, storage.count <= SvaDomain.maximumCapacity,
+      !devices.isEmpty
+    else { return nil }
+    self.group = group
+    unsafe self.domain = domain
+    self.unit = unit
+    unsafe self.memory = memory
+    unsafe self.registers = registers
+    unsafe self.tables = tables
+    unsafe self.lane = lane
+    endpointCount = devices.count
+    unsafe self.devices = devices
+    unsafe self.slots = storage
+    pasidCapacity = storage.count
+    for at in storage.indices { unsafe storage[at] = GpuAmdViSharedVirtualSlot() }
+  }
+
+  @inline(never)
+  private mutating func abandon(_ at: Int, process: UInt64, tables processTables: AmdViProcessTables) {
+    unsafe slots[at] = GpuAmdViSharedVirtualSlot()
+    unsafe tables.pointee.releaseAmdViProcessTables(of: process, tables: processTables)
+  }
+
+  /// Pin `process`'s page tables and install exactly `pasid` for them.
+  /// Failure publishes neither the context nor the slot and cannot leave a
+  /// pin behind, including the AMD-Vi-specific refusal of process tables
+  /// that do not exclude privileged access to supervisor-only pages.
+  @_semantics("tarwin.context.any")
+  public mutating func attach(group: UInt64, pasid: UInt32, process: UInt64) -> Bool {
+    guard group == self.group, pasid != 0, pasid <= UInt32(pasidCapacity) else { return false }
+    let at = Int(pasid) - 1
+    guard unsafe slots[at].process == 0,
+      let processTables = unsafe tables.pointee.pinAmdViProcessTables(of: process)
+    else { return false }
+    let installed = unsafe domain.pointee.installContext(
+      pasid: pasid, tables: processTables, memory: &memory.pointee)
+    guard installed else {
+      unsafe tables.pointee.releaseAmdViProcessTables(of: process, tables: processTables)
+      return false
+    }
+    unsafe slots[at].process = process
+    unsafe slots[at].tables = processTables
+    return true
+  }
+
+  /// Run one mandatory retirement step for a live binding. IOMMU command
+  /// failure is uncertain rather than completion; missing adapter state is a
+  /// fault because the PASID can no longer be proved quarantined.
+  @_semantics("tarwin.context.any")
+  public mutating func retire(_ step: SvaStep, group: UInt64, pasid: UInt32) -> SvaCompletion {
+    guard group == self.group, pasid != 0, pasid <= UInt32(pasidCapacity) else { return .fault }
+    let at = Int(pasid) - 1
+    guard unsafe slots[at].process != 0, let processTables = unsafe slots[at].tables else {
+      return .fault
+    }
+    switch step {
+    case .stoppingRequests:
+      return unsafe lane.pointee.stopSharedVirtualPageRequests(group: group, pasid: pasid)
+    case .detaching:
+      return unsafe domain.pointee.detachContext(pasid: pasid, memory: &memory.pointee)
+        ? .complete : .uncertain
+    case .invalidatingIotlb:
+      return unsafe domain.pointee.invalidateContext(
+        pasid: pasid, unit: unit, memory: &memory.pointee, registers: &registers.pointee)
+        ? .complete : .uncertain
+    case .invalidatingAtc:
+      // Without ATS no device address-translation cache exists.
+      guard unit.ats else { return .complete }
+      var atDevice = 0
+      while atDevice < endpointCount {
+        let device = unsafe devices[atDevice]
+        guard unsafe unit.invalidateDeviceCache(
+          device: device, pasid: pasid, address: 0, span: 52,
+          registers: &registers.pointee, memory: &memory.pointee)
+        else { return .uncertain }
+        atDevice += 1
+      }
+      return .complete
+    case .drainingWrites:
+      return unsafe lane.pointee.drainSharedVirtualWrites(group: group, pasid: pasid)
+    case .releasingPageTables:
+      guard unsafe domain.pointee.releaseContext(pasid: pasid, memory: &memory.pointee)
+      else { return .uncertain }
+      let process = unsafe slots[at].process
+      abandon(at, process: process, tables: processTables)
+      return .complete
+    }
+  }
+}

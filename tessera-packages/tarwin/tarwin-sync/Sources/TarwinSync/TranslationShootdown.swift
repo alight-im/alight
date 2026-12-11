@@ -174,7 +174,11 @@ public enum TranslationShootdownTargetOutcome: Equatable, Sendable {
 /// caller-pinned target list, so later scheduling changes cannot retract a
 /// required acknowledgment. Where the memory manager already has the set
 /// materialized, the `targets` form is the scale form: starting and polling
-/// cost the target count rather than the machine's CPU count.
+/// cost the target count rather than the machine's CPU count. State-moving
+/// forms accept a caller-shaped non-sleeping relaxation hint for contention on
+/// the short coordinator scratch gate. It never represents target invalidation,
+/// IPI delivery, completion waiting or abandonment policy, and architecture
+/// operations remain outside the gate exactly as before.
 public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   // Bit zero: shootdown in flight. The odd value itself is its ticket. This
   // word is published only after every target mailbox and the target list are
@@ -415,10 +419,11 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// the coordinator gate or captured target list is owned.
   @_semantics("tarwin.context.any")
   private borrowing func withGateInterrupts<R>(
+    pause: () -> Void,
     mask: () -> UInt64, restore: (UInt64) -> Void, _ body: () -> R
   ) -> R {
     let token = mask()
-    gate.lock()
+    gate.lock(pause: pause)
     let result = body()
     gate.unlock()
     restore(token)
@@ -430,9 +435,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// is already a CPU set: validation, publication, signalling and polling
   /// are proportional to the target count, not to unrelated CPUs. The buffer
   /// is copied synchronously and need not outlive the call. Every index must
-  /// name a CPU of the coordinator table.
+  /// name a CPU of the coordinator table. `pause` shapes only a lost retry of
+  /// the coordinator scratch gate during target capture or the final evidence
+  /// scan; architecture invalidation and IPI delivery never invoke it.
   @_semantics("tarwin.context.any")
   @unsafe public borrowing func begin(
+    pause: () -> Void = {},
     initiatingCpu: Int,
     targets: UnsafeBufferPointer<Int>,
     broadcastAvailable: Bool,
@@ -449,7 +457,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     case .exhausted: return .failed
     }
 
-    gate.lock()
+    gate.lock(pause: pause)
     let targetCount = unsafe copyExplicitTargets(targets)
     gate.unlock()
     let prepared = beginPrepared(
@@ -458,7 +466,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
-    return finishPrepared(prepared) { completion() }
+    return finishPrepared(prepared) { completion(pause: pause) }
   }
 
   /// Interrupt-safe form of the explicit-target start. The mask covers every
@@ -467,6 +475,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// unmasked because they do not own the scratch gate.
   @_semantics("tarwin.context.any")
   @unsafe public borrowing func beginInterrupts(
+    pause: () -> Void = {},
     initiatingCpu: Int,
     targets: UnsafeBufferPointer<Int>,
     broadcastAvailable: Bool,
@@ -485,7 +494,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     case .exhausted: return .failed
     }
 
-    let targetCount = withGateInterrupts(mask: mask, restore: restore) {
+    let targetCount = withGateInterrupts(pause: pause, mask: mask, restore: restore) {
       unsafe copyExplicitTargets(targets)
     }
     let prepared = beginPrepared(
@@ -495,7 +504,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
     return finishPrepared(prepared) {
-      completionInterrupts(mask: mask, restore: restore)
+      completionInterrupts(pause: pause, mask: mask, restore: restore)
     }
   }
 
@@ -511,9 +520,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// - `sendIpi` arranges for the target CPU to serve the ticket through
   ///   `serveTarget`, whose local invalidation precedes acknowledgment; true
   ///   means delivery was accepted, not that invalidation has completed.
-  /// The initiating CPU is the caller's current CPU.
+  /// The initiating CPU is the caller's current CPU. `pause` shapes only a
+  /// lost retry of the coordinator scratch gate; the residency predicate and
+  /// architecture operations never invoke it.
   @_semantics("tarwin.context.any")
   public borrowing func begin(
+    pause: () -> Void = {},
     initiatingCpu: Int,
     broadcastAvailable: Bool,
     isTarget: (Int) -> Bool,
@@ -536,7 +548,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       // gate is held. Each capture write is still serialized against stale
       // completion scans, which may otherwise outlive their generation.
       guard isTarget(cpu) else { continue }
-      gate.lock()
+      gate.lock(pause: pause)
       targetScratch[targetCount] = cpu
       gate.unlock()
       targetCount += 1
@@ -547,7 +559,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       broadcastInvalidate: broadcastInvalidate,
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
-    return finishPrepared(prepared) { completion() }
+    return finishPrepared(prepared) { completion(pause: pause) }
   }
 
   /// Interrupt-safe form of predicate target capture. Each scratch write is
@@ -557,6 +569,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// the same reason; the final evidence scan is masked as one gate section.
   @_semantics("tarwin.context.any")
   public borrowing func beginInterrupts(
+    pause: () -> Void = {},
     initiatingCpu: Int,
     broadcastAvailable: Bool,
     isTarget: (Int) -> Bool,
@@ -581,7 +594,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       // gate is held. Each capture write is still serialized against stale
       // completion scans, which may otherwise outlive their generation.
       guard isTarget(cpu) else { continue }
-      withGateInterrupts(mask: mask, restore: restore) {
+      withGateInterrupts(pause: pause, mask: mask, restore: restore) {
         targetScratch[targetCount] = cpu
       }
       targetCount += 1
@@ -593,7 +606,7 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
       localInvalidate: localInvalidate,
       sendIpi: sendIpi)
     return finishPrepared(prepared) {
-      completionInterrupts(mask: mask, restore: restore)
+      completionInterrupts(pause: pause, mask: mask, restore: restore)
     }
   }
 
@@ -727,12 +740,15 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// withdrawn and its exact ticket is cancelled in every captured mailbox
   /// while the generation reservation is still held. The returned count is
   /// the exact pre-withdrawal snapshot; acknowledgments racing later cannot
-  /// turn the abandoned generation into completion evidence.
+  /// turn the abandoned generation into completion evidence. `pause` shapes
+  /// only contention on the scratch gate and cannot make withdrawal complete.
   @_semantics("tarwin.context.any")
-  public borrowing func abandon() -> TranslationShootdownAbandonment {
+  public borrowing func abandon(
+    pause: () -> Void = {}
+  ) -> TranslationShootdownAbandonment {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
-    gate.lock()
+    gate.lock(pause: pause)
     let outcome = abandonLocked()
     gate.unlock()
     return outcome
@@ -744,11 +760,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// architecture invalidation or IPI delivery runs inside this operation.
   @_semantics("tarwin.context.any")
   public borrowing func abandonInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> TranslationShootdownAbandonment {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
-    return withGateInterrupts(mask: mask, restore: restore) {
+    return withGateInterrupts(pause: pause, mask: mask, restore: restore) {
       abandonLocked()
     }
   }
@@ -758,12 +775,15 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// admits the next generation. Callers reusing backing must wait for
   /// `complete`, not merely for IPI delivery or for an idle state that an
   /// abandonment may have produced. The scan visits the captured target list,
-  /// never unrelated CPUs.
+  /// never unrelated CPUs. `pause` shapes only contention on the scratch gate;
+  /// it is not a completion wait or retry policy.
   @_semantics("tarwin.context.any")
-  public borrowing func completion() -> TranslationShootdownCompletion {
+  public borrowing func completion(
+    pause: () -> Void = {}
+  ) -> TranslationShootdownCompletion {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
-    gate.lock()
+    gate.lock(pause: pause)
     let outcome = completionLocked()
     gate.unlock()
     return outcome
@@ -776,11 +796,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   /// gate.
   @_semantics("tarwin.context.any")
   public borrowing func completionInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> TranslationShootdownCompletion {
     let ticket = state.load(ordering: .sequentiallyConsistent)
     guard ticket & 1 == 1 else { return .idle }
-    return withGateInterrupts(mask: mask, restore: restore) {
+    return withGateInterrupts(pause: pause, mask: mask, restore: restore) {
       completionLocked()
     }
   }

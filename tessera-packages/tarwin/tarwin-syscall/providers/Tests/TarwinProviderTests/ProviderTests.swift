@@ -454,6 +454,20 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(synchronous.code, 0)
     XCTAssertEqual(c.parked, 2)
   }
+  func testObjectWaitRejectsSignalsOutsideTheObjectKindVocabulary() {
+    let c = QueueContext()
+    let calls = ObjectWaitCalls(context: c)
+    let results = [UInt64(TarwinSignal.terminated), UInt64(1) << 16].map { mask in
+      [UInt64(7), mask, 100].withUnsafeBufferPointer {
+        calls.begin(number: TarwinCall.objectWait, words: $0)
+      }
+    }
+    let codes: [UInt32] = results.map {
+      guard case .completed(let result) = $0 else { return UInt32.max }
+      return result.code
+    }
+    XCTAssertEqual(codes, [1, 1])
+  }
   func testObjectWaitResultIsSnapshotFromSatisfyingPublication() {
     let c = QueueContext()
     let calls = ObjectWaitCalls(context: c)

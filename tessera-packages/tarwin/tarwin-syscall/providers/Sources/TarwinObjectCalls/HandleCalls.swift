@@ -9,6 +9,11 @@ public protocol HandleRetirement {
   /// Arrange cancellation for this removed name, even when duplicates exist.
   @_semantics("tarwin.context.any")
   mutating func invalidate(_ name: UInt64)
+  /// Propagate an atomic replacement: operations whose rights were withdrawn
+  /// are cancelled through the old generation, while surviving operations
+  /// remain owned by the replacement generation.
+  @_semantics("tarwin.context.any")
+  mutating func replaced(_ publication: HandleReplacementPublication)
   /// Called exactly once when the final closeable handle to an object leaves
   /// every table and in-transit transfer. The identity is a value copied before
   /// the close dropped its object reference, so implementations never have to
@@ -16,6 +21,16 @@ public protocol HandleRetirement {
   /// handle-owned lifecycle: job kill-on-close policy and object-specific peer
   /// closure such as EventPair's PEER_CLOSED publication.
   mutating func lastHandleClosed(koid: UInt64, kind: UInt32)
+}
+
+extension HandleRetirement {
+  /// A composition that has no selective operation evidence withdraws the
+  /// invalidated generation as one unit. Implementations that distinguish
+  /// rights-dependent operations override this edge with exact migration.
+  @_semantics("tarwin.context.any")
+  public mutating func replaced(_ publication: HandleReplacementPublication) {
+    invalidate(publication.oldName)
+  }
 }
 
 public protocol HandleCallContext {
@@ -112,12 +127,21 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
     case TarwinCall.handleDuplicate, TarwinCall.handleReplace:
       return context.withWriter { table, lifecycle in
         let duplicate = number == TarwinCall.handleDuplicate
-        switch unsafe table.derive(name, rights: words[1], duplicate: duplicate) {
+        var publication: HandleReplacementPublication?
+        switch unsafe table.derive(
+          name, rights: words[1], duplicate: duplicate,
+          replacementPublished: { publication = $0 })
+        {
         case .invalidHandle: return Self.error(2)
         case .accessDenied: return Self.error(4)
         case .limit: return Self.error(33)
         case .installed(let result):
-          if !duplicate { lifecycle.invalidate(name) }
+          if !duplicate {
+            guard let publication else {
+              preconditionFailure("successful replacement did not publish exact evidence")
+            }
+            lifecycle.replaced(publication)
+          }
           return CallResult(first: result)
         }
       }

@@ -4,8 +4,11 @@ import TarwinIPC
 /// What a mounted server volume needs from the kernel around its ring pair
 /// (Tarwin section 20.5, Appendix A.5): the server's access to the two
 /// stages, one request at a time, and the two events of the pair. It is a
-/// handle to kernel state, copied freely; the mount's lock serializes its
-/// use.
+/// handle to kernel state, copied freely. Grants, revocations, observations
+/// and server-originated watch delivery are serialized by the mount's lock;
+/// `wait` only sleeps for the server's signal and may be used on a copy
+/// outside that lock by a composition's watch pump, which then services the
+/// completed subscription with `ServerVolume.pollServerWatch` under the lock.
 public protocol FsServerLink {
   /// Give the server access to exactly `share` until `revoke`. False when
   /// the server's address space is gone.
@@ -18,7 +21,9 @@ public protocol FsServerLink {
   /// reply ring has room.
   func notify()
   /// Sleep until the server signalled the pair. False when the server has
-  /// gone: its process ended or the volume was taken from it.
+  /// gone: its process ended or the volume was taken from it. The wakeup is
+  /// a fact about the pair, not a consumable token: an ordinary operation's
+  /// waiter and a server-watch pump's waiter may both observe one signal.
   func wait() -> Bool
   /// The file events of section 27.3; empty without an observer.
   func observe(_ event: FsEvent)
@@ -53,6 +58,26 @@ public enum ServerVolumeError: Error, Equatable {
   case unmounted
   /// The operation cannot be put to a server: a name or size out of range.
   case invalid
+}
+
+/// The outcome of servicing the server-originated watch subscription
+/// without an ordinary operation.
+public enum ServerWatchPoll: Equatable {
+  /// No subscription is outstanding: none was wanted, the mount has no
+  /// dedicated stage, the server ended the optional service, or its arming
+  /// could not presently be published.
+  case inactive
+  /// A subscription is outstanding and no completion was present. The poll
+  /// is deliberately nonblocking: a composition that waits for the server's
+  /// signal does so on its copied link outside the mount lock, never inside
+  /// it, where a long poll would starve ordinary file operations.
+  case waiting
+  /// One subscription completion was consumed. Its events were delivered
+  /// before the return, and the subscription was re-armed unless the answer
+  /// ended the optional service.
+  case completed
+  /// The server is gone or broke the protocol.
+  case unmounted
 }
 
 /// One file-system server's volume as the kernel uses it (Tarwin section
@@ -233,6 +258,51 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     guard walked != nil else { return false }
     _ = serveWatchArming()
     return true
+  }
+
+  /// Serve one completion of the server-originated watch subscription if
+  /// the reply ring already holds it. This is the composition's pump after
+  /// the server signals the pair: it never calls `FsServerLink.wait`, so it
+  /// cannot sleep inside the mount lock and cannot be mistaken for the
+  /// answer of an ordinary operation. Ordinary operations are synchronous
+  /// under the same lock, so when this poll can run their receipts have
+  /// already been consumed; a completion naming anything but the outstanding
+  /// subscription is protocol damage. A completion whose grants are still
+  /// retiring is left in place and reported as waiting, exactly as an
+  /// ordinary receipt retries it after a later signal.
+  // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
+  @discardableResult public mutating func pollServerWatch() -> ServerWatchPoll {
+    guard !lost else { return .unmounted }
+    if watchWanted, watchRequest == 0 { _ = serveWatchArming() }
+    guard !lost else { return .unmounted }
+    guard watchRequest != 0 else { return .inactive }
+
+    let link = self.link
+    var done: FsReceipt?
+    var seen: FsEvent?
+    let step = session.pollRetired(
+      signalSpace: { link.notify() },
+      revoke: { link.revoke(input: $0.input, output: $0.output) }, events: { seen = $0 },
+      deliver: { done = $0 })
+    if let seen { link.observe(seen) }
+    switch step {
+    case .completed:
+      guard let done, done.request == watchRequest else {
+        disconnect()
+        return .unmounted
+      }
+      watchRequest = 0
+      guard serveWatchCompletion(done) else {
+        disconnect()
+        return .unmounted
+      }
+      return .completed
+    case .wait, .retiring:
+      return .waiting
+    case .disconnected, .invalidReply:
+      disconnect()
+      return .unmounted
+    }
   }
 
   /// Wait for the receipt of the one request outstanding. Completions of

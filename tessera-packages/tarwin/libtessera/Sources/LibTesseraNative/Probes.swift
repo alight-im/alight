@@ -54,6 +54,104 @@ public enum ProbeRingLayout {
   }
 }
 
+/// The fixed shape of one probe map and the exact Memory-object extent that
+/// shape needs. These are the same train-private facts the signed manifest
+/// declares and the kernel's `ProbeMapBackingPlan` accounts; keeping their
+/// arithmetic here means a service does not derive a second copy of the
+/// fixed-capacity layout when it creates the Memory objects `probeAttach`
+/// pins.
+public enum ProbeMapLayout {
+  /// The map families of section 27.2.
+  public enum Kind: UInt8, Sendable {
+    case arrayMap = 1
+    case hashTable = 2
+    case perCpu = 3
+    case ring = 4
+  }
+
+  /// One fixed-capacity map declaration. `capacity` is entries or ring
+  /// records; `elementSize` is the complete bytes of one entry, slot or
+  /// record.
+  public struct Shape: Equatable, Sendable {
+    public let kind: Kind
+    public let capacity: UInt64
+    public let elementSize: UInt64
+
+    public init(kind: Kind, capacity: UInt64, elementSize: UInt64) {
+      self.kind = kind
+      self.capacity = capacity
+      self.elementSize = elementSize
+    }
+  }
+
+  /// The most entries in one array, hash table, per-CPU-array copy or ring.
+  public static let maximumEntries: UInt64 = 16_777_216
+  /// The most processors a per-CPU map can copy its entries over.
+  public static let maximumCpus: UInt64 = 4_096
+  /// A hash-table entry is state:u8, seven zero bytes, key:u64 and value:u64.
+  public static let hashTableEntryBytes: UInt64 = 24
+
+  /// Whether the kernel admits a declaration of this shape, before its
+  /// attachment byte quota is applied.
+  public static func isValid(_ shape: Shape) -> Bool {
+    guard shape.capacity != 0, shape.capacity <= maximumEntries, shape.elementSize != 0
+    else { return false }
+    if shape.kind == .hashTable && shape.elementSize != hashTableEntryBytes { return false }
+    if shape.kind == .ring
+      && (shape.capacity < 64 || shape.capacity > 65_536
+        || (shape.capacity & (shape.capacity - 1)) != 0 || shape.elementSize > 256)
+    {
+      return false
+    }
+    return true
+  }
+
+  /// Bytes the kernel map owner occupies, without the shared ring counters.
+  /// `cpus` is the machine processor count and is used only by a per-CPU
+  /// array, but the kernel still requires it to be the valid nonzero count
+  /// for every family. Nil is a shape or arithmetic extent the kernel's
+  /// backing plan cannot represent.
+  public static func backingBytes(shape: Shape, cpus: UInt64) -> UInt64? {
+    guard isValid(shape), cpus != 0, cpus <= maximumCpus else { return nil }
+    let copies = shape.kind == .perCpu ? cpus : UInt64(1)
+    // Divide before multiplying, as the kernel plan does. A capacity is at
+    // most 2^24 and copies at most 2^12, so entries cannot wrap; the division
+    // then proves entries * elementSize representable before it is evaluated.
+    guard shape.elementSize <= UInt64.max / copies / shape.capacity else { return nil }
+    let entries = copies * shape.capacity
+    return entries * shape.elementSize
+  }
+
+  /// Byte offset of element `index` of an array map, or of element `index`
+  /// in processor `cpu`'s copy of a per-CPU array. Array storage begins at
+  /// byte 0 of the Memory object and per-CPU copies are tightly packed in
+  /// processor order, exactly as the kernel's probe element helper resolves
+  /// them. Nil for another family, an invalid shape or an out-of-range CPU or
+  /// index; hash tables and rings are reached through their own canonical
+  /// structures rather than probe element arithmetic.
+  public static func elementOffset(shape: Shape, cpus: UInt64, cpu: UInt64, index: UInt64)
+    -> UInt64?
+  {
+    guard shape.kind == .arrayMap || shape.kind == .perCpu,
+      backingBytes(shape: shape, cpus: cpus) != nil,
+      index < shape.capacity, cpu < cpus, shape.kind == .perCpu || cpu == 0
+    else { return nil }
+    return (cpu * shape.capacity + index) * shape.elementSize
+  }
+
+  /// Minimum bytes of the Memory object passed to `probeAttach` for `shape`.
+  /// Array, per-CPU-array and hash-table maps begin at byte 0. A ring first
+  /// holds its producer and consumer counters in the `ProbeRingLayout` header,
+  /// so its slots begin at byte 128. Nil when no Memory object size can hold
+  /// the exact backing extent.
+  public static func memoryBytes(shape: Shape, cpus: UInt64) -> Int? {
+    guard let backing = backingBytes(shape: shape, cpus: cpus) else { return nil }
+    let lead = shape.kind == .ring ? UInt64(ProbeRingLayout.slotsOffset) : UInt64(0)
+    guard backing <= UInt64(Int.max) - lead else { return nil }
+    return Int(lead + backing)
+  }
+}
+
 extension LibTessera {
   /// Attaches a signed probe to the hook point `point` of family `hook`.
   /// `probe` is the `Probe` resource, held with `Inspect`. `image` is the

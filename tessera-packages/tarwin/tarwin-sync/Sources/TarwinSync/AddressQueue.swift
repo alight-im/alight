@@ -12,7 +12,7 @@ public struct AddressBucket: ~Copyable {
   var ticketSnapshot: (owner: UInt64, next: UInt64) { gate.ticketSnapshot }
 
   @_semantics("tarwin.context.any")
-  borrowing func acquire(second: Bool = false) {
+  borrowing func acquire(second: Bool = false, pause: () -> Void = {}) {
     #if TARWIN_LOCK_ORDER
       // Two buckets nest only in `requeue`, lower index first, which orders
       // them inside the class; the class is validated against the others
@@ -23,7 +23,7 @@ public struct AddressBucket: ~Copyable {
         LockOrderDebug.acquire(LockClass.waitBucket.raw)
       }
     #endif
-    gate.lock()
+    gate.lock(pause: pause)
   }
   @_semantics("tarwin.context.any")
   borrowing func release() {
@@ -84,11 +84,15 @@ public enum AddressChange {
 /// prevent same-CPU interrupt re-entry; use the `Interrupts` forms where a
 /// timeout, cancellation, wake or object publication can enter from interrupt
 /// context. Those forms mask before taking bucket gates and restore the exact
-/// token after releasing them. Tickets are local to this table. Load only
-/// pinned memory; change callbacks take/drop backing pins and mark scheduler
-/// states (including donation) without sleeping, faulting or re-entering.
-/// Switch only after return and only if the ticket remains blocked: a
-/// concurrent wake may already win.
+/// token after releasing them. Tickets are local to this table. State-moving
+/// forms accept a caller-shaped non-sleeping relaxation hint. It shapes only a
+/// lost retry of a bucket gate, including both ordered gates of one requeue;
+/// it never represents the wait itself, deadline or cancellation policy, the
+/// pinned-word or object samples, or scheduler blocking. Load only pinned
+/// memory; change callbacks take/drop backing pins and mark scheduler states
+/// (including donation) without sleeping, faulting or re-entering. Switch only
+/// after return and only if the ticket remains blocked: a concurrent wake may
+/// already win.
 public struct AddressQueue: ~Copyable {
   private let buckets: PinnedSlab<AddressBucket>
   private let sleepers: PinnedSlab<AddressSleeper>
@@ -192,6 +196,7 @@ public struct AddressQueue: ~Copyable {
   /// Use `armInterrupts` where interrupt context can enter this table.
   @_semantics("tarwin.context.any")
   public func arm(
+    pause: () -> Void = {},
     slot: Int, key: WaitAddress, width: UInt32, expected: UInt64,
     deadline: UInt64, owner: UInt64 = 0, load: () -> UInt64?,
     now: () -> UInt64, change: (AddressChange) -> Void
@@ -199,7 +204,7 @@ public struct AddressQueue: ~Copyable {
     guard validArm(slot: slot, key: key, width: width, expected: expected, owner: owner)
     else { return .invalidArgument }
     let b = bucket(key)
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer { buckets[b].release() }
     return armLocked(
       slot: slot, key: key, width: width, expected: expected, deadline: deadline,
@@ -213,6 +218,7 @@ public struct AddressQueue: ~Copyable {
   /// edge. The closures must remain bounded, non-sleeping and non-locking.
   @_semantics("tarwin.context.any")
   public func armInterrupts(
+    pause: () -> Void = {},
     slot: Int, key: WaitAddress, width: UInt32, expected: UInt64,
     deadline: UInt64, owner: UInt64 = 0,
     mask: () -> UInt64, restore: (UInt64) -> Void,
@@ -222,7 +228,7 @@ public struct AddressQueue: ~Copyable {
     else { return .invalidArgument }
     let b = bucket(key)
     let token = mask()
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer {
       buckets[b].release()
       restore(token)
@@ -272,12 +278,13 @@ public struct AddressQueue: ~Copyable {
   /// `armSleepInterrupts` where interrupt context can enter this table.
   @_semantics("tarwin.context.any")
   public func armSleep(
+    pause: () -> Void = {},
     slot: Int, deadline: UInt64, now: () -> UInt64, change: (AddressChange) -> Void
   ) -> ArmResult {
     guard sleepers.indices.contains(slot) else { return .invalidArgument }
     let key = WaitAddress(frame: UInt64(slot), offset: 1)
     let b = bucket(key)
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer { buckets[b].release() }
     return armSleepLocked(
       slot: slot, key: key, deadline: deadline, b: b, now: now, change: change)
@@ -289,6 +296,7 @@ public struct AddressQueue: ~Copyable {
   /// completion form for a timer or cancellation running in interrupt context.
   @_semantics("tarwin.context.any")
   public func armSleepInterrupts(
+    pause: () -> Void = {},
     slot: Int, deadline: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     now: () -> UInt64, change: (AddressChange) -> Void
@@ -297,7 +305,7 @@ public struct AddressQueue: ~Copyable {
     let key = WaitAddress(frame: UInt64(slot), offset: 1)
     let b = bucket(key)
     let token = mask()
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer {
       buckets[b].release()
       restore(token)
@@ -363,6 +371,7 @@ public struct AddressQueue: ~Copyable {
   /// `armObjectInterrupts` where interrupt context can enter this table.
   @_semantics("tarwin.context.any")
   public func armObject(
+    pause: () -> Void = {},
     slot: Int, key: WaitAddress, objectMask: UInt32,
     deadline: UInt64, load: () -> UInt64?,
     now: () -> UInt64, change: (AddressChange) -> Void
@@ -370,7 +379,7 @@ public struct AddressQueue: ~Copyable {
     guard sleepers.indices.contains(slot), key.valid(pageBytes, 4), objectMask != 0
     else { return .invalidArgument }
     let b = bucket(key)
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer { buckets[b].release() }
     return armObjectLocked(
       slot: slot, key: key, objectMask: objectMask, deadline: deadline, b: b,
@@ -383,6 +392,7 @@ public struct AddressQueue: ~Copyable {
   /// publication race the two-phase edge exists to close.
   @_semantics("tarwin.context.any")
   public func armObjectInterrupts(
+    pause: () -> Void = {},
     slot: Int, key: WaitAddress, objectMask: UInt32,
     deadline: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void,
@@ -393,7 +403,7 @@ public struct AddressQueue: ~Copyable {
     else { return .invalidArgument }
     let b = bucket(key)
     let token = mask()
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer {
       buckets[b].release()
       restore(token)
@@ -452,14 +462,16 @@ public struct AddressQueue: ~Copyable {
   /// `finishInterrupts` for a timer or cancellation running in interrupt
   /// context.
   @_semantics("tarwin.context.any")
-  public func finish(_ ticket: SleepTicket, reason: WaitEnd, change: (AddressChange) -> Void)
-    -> Bool
+  public func finish(
+    pause: () -> Void = {},
+    _ ticket: SleepTicket, reason: WaitEnd, change: (AddressChange) -> Void
+  ) -> Bool
   {
     guard ticket.table == identity, sleepers.indices.contains(ticket.slot) else { return false }
     while true {
       let b = sleepers[ticket.slot].bucket.load(ordering: .acquiring)
       if b == -1 { return false }
-      buckets[b].acquire()
+      buckets[b].acquire(pause: pause)
       if sleepers[ticket.slot].bucket.load(ordering: .acquiring) != b {
         buckets[b].release()
         continue
@@ -477,6 +489,7 @@ public struct AddressQueue: ~Copyable {
   /// against a same-CPU interrupt wake.
   @_semantics("tarwin.context.any")
   public func finishInterrupts(
+    pause: () -> Void = {},
     _ ticket: SleepTicket, reason: WaitEnd,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     change: (AddressChange) -> Void
@@ -486,7 +499,7 @@ public struct AddressQueue: ~Copyable {
       let b = sleepers[ticket.slot].bucket.load(ordering: .acquiring)
       if b == -1 { return false }
       let token = mask()
-      buckets[b].acquire()
+      buckets[b].acquire(pause: pause)
       if sleepers[ticket.slot].bucket.load(ordering: .acquiring) != b {
         buckets[b].release()
         restore(token)
@@ -501,10 +514,13 @@ public struct AddressQueue: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public func wake(_ key: WaitAddress, count: UInt32, change: (AddressChange) -> Void) -> UInt32? {
+  public func wake(
+    pause: () -> Void = {},
+    _ key: WaitAddress, count: UInt32, change: (AddressChange) -> Void
+  ) -> UInt32? {
     guard key.valid(pageBytes, 4) else { return nil }
     let b = bucket(key)
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer { buckets[b].release() }
     return wakeLocked(key, b, count, change)
   }
@@ -515,6 +531,7 @@ public struct AddressQueue: ~Copyable {
   /// lower-priority waiter or completion path on the same CPU.
   @_semantics("tarwin.context.any")
   public func wakeInterrupts(
+    pause: () -> Void = {},
     _ key: WaitAddress, count: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     change: (AddressChange) -> Void
@@ -522,7 +539,7 @@ public struct AddressQueue: ~Copyable {
     guard key.valid(pageBytes, 4) else { return nil }
     let b = bucket(key)
     let token = mask()
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer {
       buckets[b].release()
       restore(token)
@@ -559,11 +576,12 @@ public struct AddressQueue: ~Copyable {
   /// context.
   @_semantics("tarwin.context.any")
   public func wakeObject(
+    pause: () -> Void = {},
     _ key: WaitAddress, signals: UInt32, change: (AddressChange) -> Void
   ) -> UInt32? {
     guard key.valid(pageBytes, 4) else { return nil }
     let b = bucket(key)
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer { buckets[b].release() }
     return wakeObjectLocked(key, b, signals: signals, change: change)
   }
@@ -574,6 +592,7 @@ public struct AddressQueue: ~Copyable {
   /// waiters queued exactly as in the unmasked form.
   @_semantics("tarwin.context.any")
   public func wakeObjectInterrupts(
+    pause: () -> Void = {},
     _ key: WaitAddress, signals: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     change: (AddressChange) -> Void
@@ -581,7 +600,7 @@ public struct AddressQueue: ~Copyable {
     guard key.valid(pageBytes, 4) else { return nil }
     let b = bucket(key)
     let token = mask()
-    buckets[b].acquire()
+    buckets[b].acquire(pause: pause)
     defer {
       buckets[b].release()
       restore(token)
@@ -681,6 +700,7 @@ public struct AddressQueue: ~Copyable {
   /// Use `requeueInterrupts` where interrupt context can enter either bucket.
   @_semantics("tarwin.context.any")
   public func requeue(
+    pause: () -> Void = {},
     from: WaitAddress, wake: UInt32, to: WaitAddress, move: UInt32,
     newOwner: () -> UInt64 = { 0 }, change: (AddressChange) -> Void
   ) -> (woken: UInt32, moved: UInt32)? {
@@ -689,8 +709,8 @@ public struct AddressQueue: ~Copyable {
     let b = bucket(to)
     let lo = min(a, b)
     let hi = max(a, b)
-    buckets[lo].acquire()
-    if hi != lo { buckets[hi].acquire(second: true) }
+    buckets[lo].acquire(pause: pause)
+    if hi != lo { buckets[hi].acquire(second: true, pause: pause) }
     defer {
       if hi != lo { buckets[hi].release() }
       buckets[lo].release()
@@ -708,6 +728,7 @@ public struct AddressQueue: ~Copyable {
   /// or source bucket while the opposing bucket remains held.
   @_semantics("tarwin.context.any")
   public func requeueInterrupts(
+    pause: () -> Void = {},
     from: WaitAddress, wake: UInt32, to: WaitAddress, move: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     newOwner: () -> UInt64 = { 0 }, change: (AddressChange) -> Void
@@ -718,8 +739,8 @@ public struct AddressQueue: ~Copyable {
     let lo = min(a, b)
     let hi = max(a, b)
     let token = mask()
-    buckets[lo].acquire()
-    if hi != lo { buckets[hi].acquire(second: true) }
+    buckets[lo].acquire(pause: pause)
+    if hi != lo { buckets[hi].acquire(second: true, pause: pause) }
     defer {
       if hi != lo { buckets[hi].release() }
       buckets[lo].release()

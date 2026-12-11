@@ -47,7 +47,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Random.swift` | `Random.fill` as `ThreadRandom.randomFill` (LT-060): per-thread generators with reseed on a generation change |
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; paired creation returns the sampling session and its ring Memory handle in the kernel's first/second result order (OB-140); start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place; and `PerformanceSampleRingReader`, the no-trap consuming end of a sampling session's canonical `TPSR` byte ring (OB-136) |
-| `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
+| `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; `ProbeMapLayout`, the kernel-parity fixed-capacity shape, array-element offsets and exact backing/Memory extents of those maps; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
 | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, counting events it cannot record in the shared header's dropped count where the service reads it; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
 | `Diagnostics.swift`, `Exceptions.swift`, `CrashReports.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, the train-private exception-lane control calls and strict borrowing `ExceptionReport` and `CrashReport` decoders (EX-223, EX-226), including the exact-width aarch64, x64 and rv64 register snapshot layouts of LibTessera section 20.2, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
 | `KernelLogText.swift` | `Log.kernelText` as the logger service's bounded no-trap composition over the canonical kernel log ring: newest complete lines in dmesg form, exact byte suffixes, malformed-ring refusal and no consumer-tail movement |
@@ -146,7 +146,13 @@ What stands in for a machine is in `ProbeKernel.swift`: the memory behind a
 Memory object, the sealing of image text, and a device-key check that
 accepts the images a test signed. `PerformanceSample` is compared
 with the kernel's sample writer and parser, and `ProbeRingReader` with the
-kernel's ring map and its own consumer.
+kernel's ring map and its own consumer. `ProbeMapLayoutTests` compares the
+service-facing map backing arithmetic with the kernel's `ProbeMapBackingPlan`
+across valid and invalid shapes: array, per-CPU, hash-table and ring extents,
+processor-count rules, canonical 24-byte hash entries, array and per-CPU
+element offsets against the kernel's `mapOffset`, ring power-of-two and
+256-byte record limits, division-first overflow refusal and the ring's
+128-byte shared-counter header in the complete Memory object size.
 `PerformanceSampleRingTests` drains the trace package's kernel-side
 performance-sample producer through `PerformanceSampleRingReader`: canonical
 header and geometry parity, record-for-record parity with the kernel service

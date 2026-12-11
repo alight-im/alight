@@ -110,6 +110,9 @@ final class CallKernelTests: XCTestCase {
     let name = created.first
     XCTAssertEqual(host.space.pointee.eventCount, 1)
 
+    // A refused resolution unlinks the thread's pre-resolution reservation:
+    // the same thread can immediately pin another wait.
+    XCTAssertEqual(kernel.call(TarwinCall.objectWait, [77, UInt64(TarwinSignal.signaled), 1]).code, 2)
     // Nothing is signalled yet: a wait whose deadline has passed times out.
     XCTAssertEqual(
       kernel.call(TarwinCall.objectWait, [name, UInt64(TarwinSignal.signaled), 1]).status, timedOut)
@@ -211,6 +214,56 @@ final class CallKernelTests: XCTestCase {
 
     XCTAssertEqual(kernel.call(TarwinCall.handleClose, [copy.first]).status, 0)
     XCTAssertEqual(bystander.result()?.status, cancelled)
+    while host.space.pointee.reclaimer.outstandingCount != 0 { host.space.pointee.reclaim(limit: 4) }
+    XCTAssertEqual(host.space.pointee.eventCount, 0)
+  }
+
+  /// Tarwin §3.3 and §3.5: replacement does not cancel a synchronous wait
+  /// whose Wait right survives. The survivor's cancellation ownership moves
+  /// to the replacement generation, while withdrawing Wait cancels it.
+  func testReplacementMigratesSurvivingWaitsAndWithdrawnWaitCancels() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 8)
+    var kernel = calls(host, process)
+    let name = kernel.call(TarwinCall.eventCreate, [0]).first
+
+    let satisfied = Running {
+      var kernel = calls(host, process, thread: 3)
+      return kernel.call(TarwinCall.objectWait, [name, UInt64(TarwinSignal.signaled), .max])
+    }
+    let inherited = Running {
+      var kernel = calls(host, process, thread: 4)
+      return kernel.call(TarwinCall.objectWait, [name, UInt64(TarwinSignal.user0), .max])
+    }
+    waitUntil { host.isBlocked(3) && host.isBlocked(4) }
+    let replacement = kernel.call(
+      TarwinCall.handleReplace, [name, UInt64(TarwinRights.defaultCreated)])
+    XCTAssertEqual(replacement.status, 0)
+    XCTAssertTrue(host.isBlocked(3))
+    XCTAssertTrue(host.isBlocked(4))
+
+    XCTAssertEqual(
+      kernel.call(TarwinCall.objectSignal, [replacement.first, UInt64(TarwinSignal.signaled), 0])
+        .status, 0)
+    XCTAssertEqual(satisfied.result()?.status, 0)
+    XCTAssertTrue(host.isBlocked(4))
+    XCTAssertEqual(kernel.call(TarwinCall.handleClose, [replacement.first]).status, 0)
+    XCTAssertEqual(inherited.result()?.status, cancelled)
+
+    let narrowedSource = kernel.call(TarwinCall.eventCreate, [0]).first
+    let withdrawn = Running {
+      var kernel = calls(host, process, thread: 5)
+      return kernel.call(
+        TarwinCall.objectWait, [narrowedSource, UInt64(TarwinSignal.user0), .max])
+    }
+    waitUntil { host.isBlocked(5) }
+    let narrowed = kernel.call(
+      TarwinCall.handleReplace,
+      [narrowedSource, UInt64(TarwinRights.defaultCreated & ~TarwinRights.wait)])
+    XCTAssertEqual(narrowed.status, 0)
+    XCTAssertEqual(withdrawn.result()?.status, cancelled)
+    XCTAssertEqual(kernel.call(TarwinCall.handleClose, [narrowed.first]).status, 0)
+
     while host.space.pointee.reclaimer.outstandingCount != 0 { host.space.pointee.reclaim(limit: 4) }
     XCTAssertEqual(host.space.pointee.eventCount, 0)
   }

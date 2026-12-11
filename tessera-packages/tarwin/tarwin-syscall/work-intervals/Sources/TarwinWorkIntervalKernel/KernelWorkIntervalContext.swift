@@ -79,7 +79,9 @@ public struct KernelWorkIntervalContext<M: WorkIntervalMachine> {
     unsafe space.pointee.settle(machine: machine)
     unsafe space.pointee.reclaim()
     let job = unsafe calls.process.pointee.job
-    guard let header = unsafe space.pointee.create(ownerJob: job) else { return .limit }
+    var memoryRefused = false
+    guard let header = unsafe space.pointee.create(ownerJob: job, memoryRefused: &memoryRefused)
+    else { return memoryRefused ? .outOfMemory : .limit }
     let name: UInt64? = calls.withWriter { table, lifecycle in
       var installed: UInt64? = nil
       if case .installed(let name) = unsafe table.install(
@@ -207,6 +209,7 @@ public struct WorkIntervalCalls<M: WorkIntervalMachine>: CallProvider {
     case .notFound: return error(20)
     case .badState: return error(23)
     case .limit: return error(33)
+    case .outOfMemory: return error(30)
     }
   }
 

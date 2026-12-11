@@ -201,6 +201,7 @@ struct MemoryServerLink: FsServerLink {
     var granted: [UInt64: FsShare] = [:]
     var refused = 0
     var events: [FsEvent] = []
+    var waits = 0
     /// The kernel delivery point the composition wired for server-originated
     /// watch facts. The link copies the borrowed wire name before calling it.
     var watchEvent: ((UInt16, UInt64, UInt64, UInt16, [UInt8]) -> Void)?
@@ -244,6 +245,7 @@ struct MemoryServerLink: FsServerLink {
   }
 
   func wait() -> Bool {
+    state.waits += 1
     guard !server.gone else { return false }
     if let pending = server.pendingWatch, !server.eventPayloads.isEmpty {
       let bytes = server.eventPayloads.removeFirst()
@@ -329,6 +331,7 @@ extension CallHost {
       scratch: bytes(KernelServerMount<ServerWatchLink>.scratchBytes(bounce: bounce)))!
     base.state.events = []
     links = base.state
+    serverLink = base
     return server
   }
 }
