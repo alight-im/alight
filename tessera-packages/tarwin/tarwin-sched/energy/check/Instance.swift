@@ -217,7 +217,7 @@ public func checkEnergyPlacementInstance(
     states: PerformanceStateRange(offset: key.stateOffset, count: key.stateCount),
     thermalCeilingHz: .max)
   var representativeBuffer = candidate
-  unsafe withUnsafeMutablePointer(to: &representativeBuffer) { pointer in
+  withUnsafeMutablePointer(to: &representativeBuffer) { pointer in
     let candidates = unsafe UnsafeBufferPointer(start: pointer, count: 1)
     if case .selected(_, let choice) = unsafe selectEnergyPlacementClass(
       representatives: candidates, states: stateBuffer, requiredFeatures: 0,

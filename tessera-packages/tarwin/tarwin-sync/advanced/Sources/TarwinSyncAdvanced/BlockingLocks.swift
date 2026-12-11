@@ -1570,7 +1570,8 @@ extension KernelLatch {
   private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
     _ result: LatchWaitResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingLatchEnd {
     switch result {
     case .open:
@@ -1586,9 +1587,9 @@ extension KernelLatch {
         // already removed this exact ticket before the scheduler resumed it.
         return .open
       case .timeout:
-        return cancel(ticket) ? .timeout : .open
+        return cancel(pause: pause, ticket) ? .timeout : .open
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .open
+        return cancel(pause: pause, ticket) ? .cancelled : .open
       }
     }
   }
@@ -1598,6 +1599,7 @@ extension KernelLatch {
     _ result: LatchWaitResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingLatchEnd {
@@ -1613,9 +1615,11 @@ extension KernelLatch {
       case .woken:
         return .open
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .open
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .timeout : .open
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .open
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .cancelled : .open
       }
     }
   }
@@ -1629,11 +1633,13 @@ extension KernelLatch {
   public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingLatchEnd {
-    let result = wait(thread: thread, context: context)
-    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+    let result = wait(pause: pause, thread: thread, context: context)
+    return finishBlockingAdmission(
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `waitBlocking`. Admission and cancellation are
@@ -1643,16 +1649,17 @@ extension KernelLatch {
   public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingLatchEnd {
     let result = waitInterrupts(
-      thread: thread, context: context,
+      pause: pause, thread: thread, context: context,
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -1660,20 +1667,22 @@ extension KernelLatch {
   /// the scheduler when this event opens the latch.
   @_semantics("tarwin.context.any")
   public borrowing func countDownBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M
   ) -> LatchCountDownResult {
-    return countDown { wake in machine.wakeWait(wake) }
+    return countDown(pause: pause) { wake in machine.wakeWait(wake) }
   }
 
   /// Interrupt-safe count-down publication and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func countDownBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> LatchCountDownResult {
     return countDownInterrupts(
-      mask: mask, restore: restore,
+      pause: pause, mask: mask, restore: restore,
       release: { wake in machine.wakeWait(wake) })
   }
 
@@ -1684,9 +1693,12 @@ extension KernelLatch {
   @_semantics("tarwin.context.any")
   public borrowing func countDownBatchBlocking<M: WaitQueueBlockingMachine>(
     count: UInt32,
+    pause: () -> Void = {},
     machine: inout M
   ) -> LatchCountDownBatchResult {
-    return countDownBatch(count: count) { wake in machine.wakeWait(wake) }
+    return countDownBatch(pause: pause, count: count) { wake in
+      machine.wakeWait(wake)
+    }
   }
 
   /// Interrupt-safe batch count-down publication and scheduler forwarding.
@@ -1695,12 +1707,13 @@ extension KernelLatch {
   @_semantics("tarwin.context.any")
   public borrowing func countDownBatchBlockingInterrupts<M: WaitQueueBlockingMachine>(
     count: UInt32,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> LatchCountDownBatchResult {
     return countDownBatchInterrupts(
-      count: count, mask: mask, restore: restore,
+      pause: pause, count: count, mask: mask, restore: restore,
       release: { wake in machine.wakeWait(wake) })
   }
 }

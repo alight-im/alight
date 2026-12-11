@@ -125,6 +125,14 @@ public struct KernelLatchSnapshot: Equatable, Sendable {
 /// exactly the outer latch gate; because the embedded wait queue is private,
 /// that one mask covers count mutation, admission, the open edge, release
 /// publication and cancellation as one serialized edge.
+///
+/// The caller's bounded architecture `pause` shapes only contention on that
+/// short state gate. It never represents waiting for the open edge, which is
+/// exact FIFO admission followed by scheduler parking, never runs on an
+/// uncontended gate fast path and cannot change FIFO release order because
+/// queue mutation still occurs only inside the gate. Interrupt forms run any
+/// lost gate retry inside the caller's mask, so the closure remains bounded,
+/// non-sleeping, non-faulting and non-allocating fixed work.
 public struct KernelLatch: ~Copyable {
   private let gate = KernelSpinLock(class: .latchState)
   private let state: AdvancedPinnedCell<KernelLatchState>
@@ -169,8 +177,11 @@ public struct KernelLatch: ~Copyable {
   /// `.open` means permanent opening was already visible in the same
   /// serialized state.
   @_semantics("tarwin.context.any")
-  public borrowing func wait(thread: UInt64, context: UInt64) -> LatchWaitResult {
-    gate.lock()
+  public borrowing func wait(
+    pause: () -> Void = {},
+    thread: UInt64, context: UInt64
+  ) -> LatchWaitResult {
+    gate.lock(pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlock()
     return result
@@ -180,12 +191,13 @@ public struct KernelLatch: ~Copyable {
   /// test and, when necessary, the complete FIFO insertion edge.
   @_semantics("tarwin.context.any")
   public borrowing func waitInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> LatchWaitResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -215,7 +227,18 @@ public struct KernelLatch: ~Copyable {
   public borrowing func countDown(
     release: (WaitWake) -> Void = { _ in }
   ) -> LatchCountDownResult {
-    gate.lock()
+    countDown(pause: {}, release: release)
+  }
+
+  /// Consume one count-down event with the caller's architecture relaxation
+  /// hint shaping contention on the short state gate. The hint never
+  /// represents waiting for the open edge and cannot change FIFO release order.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDown(
+    pause: () -> Void,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> LatchCountDownResult {
+    gate.lock(pause: pause)
     let result = countDownCritical(release: release)
     gate.unlock()
     return result
@@ -225,11 +248,12 @@ public struct KernelLatch: ~Copyable {
   /// and the complete FIFO release batch occur inside the architecture mask.
   @_semantics("tarwin.context.any")
   public borrowing func countDownInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64,
     restore: (UInt64) -> Void,
     release: (WaitWake) -> Void = { _ in }
   ) -> LatchCountDownResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = countDownCritical(release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -269,10 +293,11 @@ public struct KernelLatch: ~Copyable {
   /// single-event operation.
   @_semantics("tarwin.context.any")
   public borrowing func countDownBatch(
+    pause: () -> Void = {},
     count: UInt32,
     release: (WaitWake) -> Void = { _ in }
   ) -> LatchCountDownBatchResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = countDownBatchCritical(count: count, release: release)
     gate.unlock()
     return result
@@ -283,12 +308,13 @@ public struct KernelLatch: ~Copyable {
   /// outer-gate edge rather than one mask/count pair per event.
   @_semantics("tarwin.context.any")
   public borrowing func countDownBatchInterrupts(
+    pause: () -> Void = {},
     count: UInt32,
     mask: () -> UInt64,
     restore: (UInt64) -> Void,
     release: (WaitWake) -> Void = { _ in }
   ) -> LatchCountDownBatchResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = countDownBatchCritical(count: count, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -305,8 +331,10 @@ public struct KernelLatch: ~Copyable {
   /// open edge had already removed it; exactly-once resolution at the
   /// scheduler boundary treats the latter as `.open`.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: LatchTicket) -> Bool {
-    gate.lock()
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: LatchTicket
+  ) -> Bool {
+    gate.lock(pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlock()
     return removed
@@ -316,11 +344,12 @@ public struct KernelLatch: ~Copyable {
   /// list surgery occur in the same masked edge.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: LatchTicket,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> Bool {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return removed

@@ -276,7 +276,7 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
     hardware: inout Hardware,
     reschedule: (_ cpu: Int) -> Void
   ) -> ClusterFrequencyStep? {
-    _ = unsafe refreshThermalPressureEnforcement(
+    _ = refreshThermalPressureEnforcement(
       scheduler: scheduler, cluster: cluster, now: now, reschedule: reschedule)
     return unsafe runFrequencyPass(
       scheduler: scheduler, cluster: cluster, now: now,
@@ -305,7 +305,7 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
     hardware: inout Hardware,
     reschedule: (_ cpu: Int) -> Void
   ) -> ClusterFrequencyStep? {
-    _ = unsafe refreshThermalPressureEnforcement(
+    _ = refreshThermalPressureEnforcement(
       scheduler: scheduler, cluster: cluster, now: now, reschedule: reschedule)
     return unsafe runCapacityWeightedFrequencyPass(
       scheduler: scheduler, cpus: cpus, cluster: cluster, now: now,
@@ -320,7 +320,10 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   /// operating-point slice and the per-cluster control state. The pass then
   /// republishes frequency-enforcement evidence atomically with the reaction
   /// under the same composition lock, so placement headroom is never derived
-  /// from a merely attempted frequency request.
+  /// from a merely attempted frequency request. This lower-level entry point
+  /// deliberately does not reconsider an existing escalation; an ordinary
+  /// periodic composition uses `runFrequencyPassAfterThermalRefresh` so late
+  /// evidence can lift the temporary class restrictions before selection.
   // Invariant: The state buffer was validated at initialization. Its base
   // address is advanced only by a cluster index below its count, and the
   // domain's point range was checked against `points` before either buffer
@@ -369,7 +372,10 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   /// choose one of the two frequency-pass kinds for a cluster and use it
   /// consistently; both share the same hardware control and thermal ceiling,
   /// and this pass republishes enforcement evidence exactly as the other
-  /// does.
+  /// does. As with the unweighted lower-level pass, escalation recovery is
+  /// deliberately separate here; use
+  /// `runCapacityWeightedFrequencyPassAfterThermalRefresh` for the ordinary
+  /// periodic pass of a heterogeneous domain.
   // Invariant: Combines the validated state/point slicing of
   // `runFrequencyPass` with the chain and sample invariants of
   // `measureCapacityWeightedClusterUtilizationPpb`. The caller keeps every

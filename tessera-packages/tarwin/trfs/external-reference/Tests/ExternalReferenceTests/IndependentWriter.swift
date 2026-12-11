@@ -241,6 +241,62 @@ final class IndependentWriterTests: XCTestCase {
     }
   }
 
+  func allocatePage(seed: Int, count: Int = 4096) -> [UInt8] {
+    (0..<count).map { UInt8(truncatingIfNeeded: $0 * seed + $0 / 13 + seed * 7) }
+  }
+
+  func testIndependentAllocateImageMountsPreallocationAndZeroRangeInSwift() throws {
+    let directory = tmp.appendingPathComponent("corpus")
+    let images = try corpus(directory)
+    let information = try XCTUnwrap(images["allocate.img"])
+    let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
+
+    try withMountedVolume(image, root: information.root) { volume, root in
+      guard case .directory(let backing) = lookup(volume, 1, "backing", root),
+        case .file(let file) = lookup(volume, backing, "backing.bin", root),
+        case .file(let sparse) = lookup(volume, backing, "sparse.bin", root)
+      else {
+        XCTFail("the allocate corpus namespace does not have the independently written objects")
+        return
+      }
+      // Preallocation and zero-range never move the byte length: backing
+      // published beyond EOF stays invisible.
+      XCTAssertEqual(volume.length(file, in: root), 2 * 4096 + 700)
+      XCTAssertEqual(volume.length(sparse, in: root), 4 * 4096)
+
+      // Holes of the preallocated range are backed; the sparse file's
+      // never-allocated holes are not.  Reads of either answer canonical
+      // zeros, so the mapping itself is the distinguishing evidence.
+      XCTAssertEqual(volume.pageIsMapped(file, index: 1, in: root), true)
+      XCTAssertEqual(volume.pageIsMapped(file, index: 3, in: root), true)
+      XCTAssertEqual(volume.pageIsMapped(file, index: 4, in: root), true)
+      XCTAssertEqual(volume.pageIsMapped(file, index: 5, in: root), true)
+      XCTAssertEqual(volume.pageIsMapped(sparse, index: 0, in: root), true)
+      XCTAssertEqual(volume.pageIsMapped(sparse, index: 1, in: root), false)
+      XCTAssertEqual(volume.pageIsMapped(sparse, index: 2, in: root), false)
+      XCTAssertEqual(volume.pageIsMapped(sparse, index: 3, in: root), true)
+
+      // The zero range [100, 8400) zeroed page 0 from byte 100, all of page 1
+      // and page 2 up to byte 208, keeping the committed bytes outside it.
+      let leading = allocatePage(seed: 3)
+      var page0 = leading
+      for byte in 100..<4096 { page0[byte] = 0 }
+      XCTAssertEqual(try readPage(volume, file, 0, root), page0)
+      XCTAssertEqual(try readPage(volume, file, 1, root), [UInt8](repeating: 0, count: 4096))
+      let tail = allocatePage(seed: 5, count: 700)
+      var page2 = [UInt8](repeating: 0, count: 700)
+      for byte in 208..<700 { page2[byte] = tail[byte] }
+      XCTAssertEqual(try readPage(volume, file, 2, root), page2)
+
+      // Beyond-EOF preallocated backing is invisible to byte reads: the page
+      // is mapped, yet reading it answers no bytes because the length does
+      // not cover it.  An in-file sparse hole answers canonical zeros.
+      XCTAssertEqual(try readPage(volume, file, 3, root), [])
+      XCTAssertEqual(try readPage(volume, sparse, 1, root), [UInt8](repeating: 0, count: 4096))
+      XCTAssertEqual(try readPage(volume, sparse, 3, root), allocatePage(seed: 13))
+    }
+  }
+
   func testIndependentCorpusIsDeterministic() throws {
     let firstDirectory = tmp.appendingPathComponent("first")
     let secondDirectory = tmp.appendingPathComponent("second")

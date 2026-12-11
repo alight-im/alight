@@ -636,6 +636,90 @@ class Writer:
         final = record_spec(obj, first, count, 5)
         self.commit([], post, final, skip=count)
 
+    def allocate(self, obj, first, last):
+        """Preallocate zero pages in every unmapped page of [first, last].
+
+        This is the kernel preallocation operation's independent form: pages
+        that already have backing keep their contents, holes gain one ordinary
+        immutable zero page each, and the inode's byte length never moves, so
+        backing published beyond EOF stays invisible unless a later write or
+        resize covers it.  The terminal inode record repeats the length
+        unchanged because a transaction's index reference belongs on its last
+        record; it is not a size mutation.  A range without holes publishes no
+        transaction at all, as the kernel writer's early return does not.
+        """
+        self._require_file(self.state, obj)
+        if not 0 <= first <= last or last > MASK64 // SECTOR:
+            raise WriteError("invalid allocation page range")
+        post = self.state.copy()
+        pre = []
+        cursor = self.tail
+        wrote = False
+        for page in range(first, last + 1):
+            if (obj, page) in post.pages:
+                continue
+            sector = bytes(SECTOR)
+            blob = (cursor, sha256(sector))
+            pre.append(("raw", sector))
+            cursor += 1
+            pre.append(("record", record_spec(obj, page, 0, 3, blob=blob)))
+            cursor += 1
+            post.pages[(obj, page)] = blob
+            wrote = True
+        if not wrote:
+            return
+        length = post.inodes[obj]["value"]
+        final = record_spec(obj, 0, length, 2, subtype=1)
+        self.commit(pre, post, final)
+
+    def zero_range(self, obj, start, count):
+        """Publish canonical zeros over the existing bytes [start, start+count).
+
+        TRFS v1 has no interior extent deletion, so punch-hole and zero-range
+        are the one logical zeroing operation this writes.  Pages the range
+        covers whole become zero pages; partial leading and trailing pages
+        keep their committed bytes outside the range through the same
+        read-modify-write merge the kernel's range writer performs, keeping
+        the file's committed prefix of the page and the bytes written rather
+        than what an unbacked hole page held past both.  EOF never moves.
+        """
+        inode = self._require_file(self.state, obj)
+        size = inode["value"]
+        if count < 1 or start > MASK64 - count or start + count > size:
+            raise WriteError("zero range outside the file")
+        post = self.state.copy()
+        pre = []
+        cursor = self.tail
+        done = 0
+        while done < count:
+            position = start + done
+            page = position // SECTOR
+            interior = position % SECTOR
+            part = min(SECTOR - interior, count - done)
+            if part == SECTOR:
+                sector = bytes(SECTOR)
+            else:
+                old = post.pages.get((obj, page))
+                if old is not None:
+                    source = bytes(self.data[old[0] * SECTOR:(old[0] + 1) * SECTOR])
+                else:
+                    # An unbacked hole reads as canonical zeros.
+                    source = bytes(SECTOR)
+                merged = bytearray(source)
+                merged[interior:interior + part] = bytes(part)
+                live = max(0, min(SECTOR, size - page * SECTOR))
+                keep = max(interior + part, live)
+                sector = bytes(merged[:keep]) + bytes(SECTOR - keep)
+            blob = (cursor, sha256(sector))
+            pre.append(("raw", sector))
+            cursor += 1
+            pre.append(("record", record_spec(obj, page, 0, 3, blob=blob)))
+            cursor += 1
+            post.pages[(obj, page)] = blob
+            done += part
+        final = record_spec(obj, 0, size, 2, subtype=1)
+        self.commit(pre, post, final)
+
 
 def namespace_pattern(index):
     return (index * 7 + 3) & 0xff
@@ -766,12 +850,45 @@ def scenario_chain():
     return writer
 
 
+def allocate_pattern(index, seed):
+    return (index * seed + index // 13 + seed * 7) & 0xff
+
+
+def scenario_allocate():
+    """Write one preallocation and zero-range history.
+
+    The file grows sparsely to 8,892 bytes — a full first page, a hole and a
+    partial third page — before preallocation publishes backing for every
+    unmapped page of pages 0…5.  Pages 0 and 2 keep their committed contents,
+    hole page 1 and the beyond-EOF pages 3, 4 and 5 gain zero pages whose
+    backing stays invisible while the length is unchanged.  The zero range
+    [100, 8400) then crosses the first three pages with partial edges, so the
+    leading hundred bytes of page 0 and the tail of page 2's live prefix keep
+    their committed pattern while everything between reads as zeros.  A second
+    file keeps never-backed holes at pages 1 and 2, so the mounted volume can
+    distinguish preallocated backing from an ordinary sparse hole.  Neither
+    operation moves the byte length.
+    """
+    writer = Writer(192)
+    directory = writer.create(1, b"backing", "directory")
+    backing = writer.create(directory, b"backing.bin", "file")
+    writer.write_page(backing, 0, bytes(allocate_pattern(i, 3) for i in range(4096)))
+    writer.write_page(backing, 2, bytes(allocate_pattern(i, 5) for i in range(700)))
+    writer.allocate(backing, 0, 5)
+    writer.zero_range(backing, 100, 8300)
+    sparse = writer.create(directory, b"sparse.bin", "file")
+    writer.write_page(sparse, 0, bytes(allocate_pattern(i, 11) for i in range(4096)))
+    writer.write_page(sparse, 3, bytes(allocate_pattern(i, 13) for i in range(4096)))
+    return writer
+
+
 def write_corpus(directory):
     os.makedirs(directory, exist_ok=True)
     rows = []
     for name, make in (
         ("namespace.img", scenario_namespace), ("wide.img", scenario_wide),
         ("branch.img", scenario_branch), ("chain.img", scenario_chain),
+        ("allocate.img", scenario_allocate),
     ):
         writer = make()
         path = os.path.join(directory, name)

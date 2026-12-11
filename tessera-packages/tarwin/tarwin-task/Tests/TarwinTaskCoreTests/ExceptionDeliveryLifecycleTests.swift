@@ -982,3 +982,136 @@ private func withBackingFailureEvidence<T>(
     }
   }
 }
+
+@Test func laneTypedDeliveryCarriesExactLaneFactsThroughTheTrapBoundary() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
+      #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
+      #expect(jobs.setExceptionChannel(of: 1, to: 40) == true)
+
+      var delivered: [(UInt64, ExceptionOfferLane)] = []
+      let outcome = withExceptionMessage { message in
+        lifecycle.deliverExceptionLanes(
+          message,
+          faulting: lifecycle.mainThread,
+          jobs: &jobs,
+          systemCrashHandler: 50,
+          threadKoid: 0x1111,
+          processKoid: 0x2222,
+          resources: exceptionResources(),
+          deliver: { channel, lane, _ in
+            delivered.append((channel, lane))
+            return .unavailable
+          },
+          recordCrashReport: { _ in false })
+      }
+
+      guard case .processTerminated = outcome else {
+        Issue.record("expected process termination, got \(outcome)")
+        return
+      }
+      #expect(delivered.count == 5)
+      #expect(delivered[0] == (10, .thread(threadKoid: 0x1111)))
+      #expect(delivered[1] == (20, .process(processKoid: 0x2222)))
+      #expect(delivered[2] == (30, .job(jobKoid: 2)))
+      #expect(delivered[3] == (40, .job(jobKoid: 1)))
+      #expect(delivered[4] == (50, .systemCrashHandler))
+      #expect(lifecycle.isTerminated == true)
+    }
+  }
+}
+
+@Test func laneTypedTerminationAnswerEndsTheFaultingThreadAtTheSameBoundary() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+
+      var lanes: [ExceptionOfferLane] = []
+      let outcome = withExceptionMessage { message in
+        lifecycle.deliverExceptionLanes(
+          message,
+          faulting: lifecycle.mainThread,
+          jobs: &jobs,
+          systemCrashHandler: nil,
+          threadKoid: 0x1111,
+          processKoid: 0x2222,
+          resources: exceptionResources(),
+          deliver: { _, lane, _ in
+            lanes.append(lane)
+            return .terminateThread
+          },
+          recordCrashReport: { _ in false })
+      }
+
+      guard case .threadTerminated(let channel, let processTermination) = outcome else {
+        Issue.record("expected thread termination, got \(outcome)")
+        return
+      }
+      #expect(channel == 10)
+      #expect(lanes == [.thread(threadKoid: 0x1111)])
+      // The main thread is the process's only thread, so ending it is the
+      // ordinary last-thread-exited death, exactly as in channel-only delivery.
+      #expect(processTermination != nil)
+    }
+  }
+}
+
+@Test func offerPublicationInsideLaneTypedDeliveryProducesCanonicalBytesAtTheTrapBoundary() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
+
+      var offers: [(ExceptionOfferLane, [UInt8])] = []
+      let outcome = withExceptionMessage { message in
+        lifecycle.deliverExceptionLanes(
+          message,
+          faulting: lifecycle.mainThread,
+          jobs: &jobs,
+          systemCrashHandler: nil,
+          threadKoid: 0x1111,
+          processKoid: 0x2222,
+          resources: exceptionResources(),
+          deliver: { _, lane, laneMessage in
+            var bytes = [UInt8](repeating: 0, count: 1024)
+            let written = bytes.withUnsafeMutableBytes { output in
+              ExceptionOfferPublication.writeProjectingDiagnostic(
+                exchange: 0xAA55,
+                lane: lane,
+                message: laneMessage,
+                isa: .aarch64,
+                threadKoid: 0x1111,
+                processKoid: 0x2222,
+                into: output)
+            }
+            guard case .written(let count) = written else { return .unavailable }
+            offers.append((lane, Array(bytes[0..<count])))
+            return .unavailable
+          },
+          recordCrashReport: { _ in false })
+      }
+
+      guard case .processTerminated = outcome else {
+        Issue.record("expected process termination, got \(outcome)")
+        return
+      }
+      #expect(offers.count == 2)
+      for (lane, bytes) in offers {
+        let parsed = bytes.withUnsafeBytes { ExceptionOfferWire.parse($0) }
+        guard case .valid(let offer) = parsed else {
+          Issue.record("offer for \(lane) did not parse: \(parsed)")
+          return
+        }
+        #expect(offer.lane == lane)
+        #expect(offer.threadKoid == 0x1111)
+        #expect(offer.processKoid == 0x2222)
+        #expect(offer.registerCount == 34)
+      }
+    }
+  }
+}

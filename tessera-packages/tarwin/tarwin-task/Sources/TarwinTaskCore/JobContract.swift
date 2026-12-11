@@ -1166,6 +1166,19 @@ public struct JobTable: ~Copyable {
     }
   }
 
+  /// Visit nonzero job exception lanes nearest-first with the exact job koid
+  /// of each lane's subject beside its channel. A public `TarwinException/offer`
+  /// names the job it was offered through, so lane-typed routing cannot use
+  /// the channel-only walk: the channel is the handler object, never the job.
+  /// The visitor contract and result meaning are those of
+  /// `forEachExceptionChannel`.
+  public func forEachExceptionLane(of job: UInt64, body: (UInt64, UInt64) -> Bool) -> Bool {
+    ancestors(of: job) { i in
+      let channel = slots[i].exceptionChannel
+      return channel == 0 || body(slots[i].id, channel)
+    }
+  }
+
   /// Collect nonzero job exception channels nearest-first, starting with the
   /// process's owning job. `output` must have room for the whole chain; failure
   /// writes no partial prefix that routing could mistake for complete fallback.

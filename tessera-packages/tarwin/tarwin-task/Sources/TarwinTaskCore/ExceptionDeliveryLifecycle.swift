@@ -94,6 +94,45 @@ extension ProcessExecutionLifecycle {
     recordCrashReport: (ExceptionMessage) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExceptionDeliveryOutcome {
+    // The channel-only form is lane-typed delivery with the lane evidence
+    // dropped. Zero subject koids never leave this adapter: no lane value is
+    // published, so no canonical-offer validation depends on them.
+    deliverExceptionLanes(
+      message,
+      faulting: token,
+      jobs: &jobs,
+      systemCrashHandler: systemCrashHandler,
+      threadKoid: 0,
+      processKoid: 0,
+      resources: resources,
+      sendCrashReport: sendCrashReport,
+      deliver: { channel, _, laneMessage in deliver(channel, laneMessage) },
+      recordCrashReport: recordCrashReport,
+      alreadyAtSafePoint: alreadyAtSafePoint)
+  }
+
+  /// Route one captured synchronous fault exactly as `deliverException` does,
+  /// while telling the delivery closure which public lane each attempt is.
+  /// `threadKoid` and `processKoid` are the object owner's nonzero identities
+  /// of the faulting thread and this process; they become the exact lane
+  /// subjects a public `TarwinException/offer` must name, and job-lane
+  /// subjects are streamed from the job table rather than restated. The
+  /// routing order, ownership proofs, termination effects and crash-report
+  /// ordering are unchanged: this is the same trap boundary with the lane
+  /// facts a canonical-offer sender needs.
+  public mutating func deliverExceptionLanes(
+    _ message: ExceptionMessage,
+    faulting token: ThreadExecutionToken,
+    jobs: inout JobTable,
+    systemCrashHandler: UInt64?,
+    threadKoid: UInt64,
+    processKoid: UInt64,
+    resources: ProcessResourceSummary,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
+    deliver: (UInt64, ExceptionOfferLane, ExceptionMessage) -> ExceptionHandlerResult,
+    recordCrashReport: (ExceptionMessage) -> Bool,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+  ) -> ProcessExceptionDeliveryOutcome {
     guard !isTerminated else { return .processAlreadyTerminated }
     guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
     guard snapshot.phase == .running else { return .invalidFaultingState }
@@ -114,10 +153,12 @@ extension ProcessExecutionLifecycle {
     // delivery attempt to object identifier zero.
     let threadLane: UInt64? = threadChannel == 0 ? nil : threadChannel
     let processLane: UInt64? = processExceptionChannel == 0 ? nil : processExceptionChannel
-    let resolution = ExceptionRouter.routeThroughJobTable(
+    let resolution = ExceptionRouter.routeLanes(
       message,
       threadChannel: threadLane,
+      threadKoid: threadKoid,
       processChannel: processLane,
+      processKoid: processKoid,
       jobTable: jobs,
       owningJob: owningJob,
       systemCrashHandler: systemCrashHandler,
@@ -190,6 +231,41 @@ extension ProcessExecutionLifecycle {
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false },
     captureEvidence: (TaskISA, UInt64) -> ExceptionCaptureResult?
   ) -> ProcessExceptionCaptureDelivery {
+    // The channel-only form is lane-typed capture delivery with the lane
+    // evidence dropped; zero subject koids never leave this adapter.
+    captureAndDeliverExceptionLanes(
+      faulting: token,
+      jobs: &jobs,
+      systemCrashHandler: systemCrashHandler,
+      threadKoid: 0,
+      processKoid: 0,
+      resources: resources,
+      sendCrashReport: sendCrashReport,
+      deliver: { channel, _, laneMessage in deliver(channel, laneMessage) },
+      recordCrashReport: recordCrashReport,
+      alreadyAtSafePoint: alreadyAtSafePoint,
+      captureEvidence: captureEvidence)
+  }
+
+  /// Capture and route one synchronous fault through the lane-typed seam,
+  /// exactly as `captureAndDeliverException` but with the public lane facts
+  /// of `deliverExceptionLanes` reaching the delivery closure. The capture
+  /// contract is unchanged: machine evidence is produced only after execution
+  /// ownership has been validated, and the lane subjects use the object
+  /// owner's nonzero thread and process identities.
+  @unsafe public mutating func captureAndDeliverExceptionLanes(
+    faulting token: ThreadExecutionToken,
+    jobs: inout JobTable,
+    systemCrashHandler: UInt64?,
+    threadKoid: UInt64,
+    processKoid: UInt64,
+    resources: ProcessResourceSummary,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
+    deliver: (UInt64, ExceptionOfferLane, ExceptionMessage) -> ExceptionHandlerResult,
+    recordCrashReport: (ExceptionMessage) -> Bool,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false },
+    captureEvidence: (TaskISA, UInt64) -> ExceptionCaptureResult?
+  ) -> ProcessExceptionCaptureDelivery {
     // Process death is the wider ownership edge and therefore precedes even
     // trap-frame memory reads. A late route must not inspect memory or offer
     // lanes for a process whose first claimant has already won.
@@ -222,11 +298,13 @@ extension ProcessExecutionLifecycle {
         outcome: .invalidExceptionEvidence,
         backtraceCapture: captured.backtraceCapture)
     }
-    let outcome = deliverException(
+    let outcome = deliverExceptionLanes(
       message,
       faulting: token,
       jobs: &jobs,
       systemCrashHandler: systemCrashHandler,
+      threadKoid: threadKoid,
+      processKoid: processKoid,
       resources: resources,
       sendCrashReport: sendCrashReport,
       deliver: deliver,
@@ -263,10 +341,57 @@ extension ProcessExecutionLifecycle {
     recordCrashReport: (ExceptionMessage) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExceptionCaptureDelivery {
-    return captureAndDeliverException(
+    captureAndDeliverException(
       faulting: token,
       jobs: &jobs,
       systemCrashHandler: systemCrashHandler,
+      resources: resources,
+      sendCrashReport: sendCrashReport,
+      deliver: deliver,
+      recordCrashReport: recordCrashReport,
+      alreadyAtSafePoint: alreadyAtSafePoint,
+      captureEvidence: { isa, _ in
+        unsafe ExceptionCapture.capture(
+          isa: isa,
+          kind: kind,
+          faultingAddress: faultingAddress,
+          interruptedPC: interruptedPC,
+          framePointer: framePointer,
+          registers: registers,
+          backtraceStorage: backtraceStorage,
+          readWord: readWord)
+      })
+  }
+
+  /// Capture and route one synchronous fault in the owning process's exact
+  /// execution context with lane-typed delivery. The ISA is taken from the
+  /// admitted thread contract, never from the host architecture or caller
+  /// preference, and the capture contract is that of the channel-only form.
+  @unsafe public mutating func captureAndDeliverExceptionLanes(
+    faulting token: ThreadExecutionToken,
+    kind: SynchronousFaultKind,
+    faultingAddress: UInt64,
+    interruptedPC: UInt64,
+    framePointer: UInt64,
+    registers: UnsafeBufferPointer<UInt64>,
+    backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
+    jobs: inout JobTable,
+    systemCrashHandler: UInt64?,
+    threadKoid: UInt64,
+    processKoid: UInt64,
+    resources: ProcessResourceSummary,
+    readWord: (UInt64) -> UInt64?,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
+    deliver: (UInt64, ExceptionOfferLane, ExceptionMessage) -> ExceptionHandlerResult,
+    recordCrashReport: (ExceptionMessage) -> Bool,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+  ) -> ProcessExceptionCaptureDelivery {
+    captureAndDeliverExceptionLanes(
+      faulting: token,
+      jobs: &jobs,
+      systemCrashHandler: systemCrashHandler,
+      threadKoid: threadKoid,
+      processKoid: processKoid,
       resources: resources,
       sendCrashReport: sendCrashReport,
       deliver: deliver,
