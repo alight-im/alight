@@ -294,3 +294,181 @@ final class EndpointMetadataTableTests: XCTestCase {
   }
 }
 
+/// Scalar tuple and dual-stack shadow claim tables used by worker endpoint
+/// ownership. The tests pin wire-byte packing boundaries, exact replacement,
+/// capacity refusal and atomic take/remove behavior independently of the
+/// worker's hosted byte-array rendering.
+final class EndpointTupleClaimTableTests: XCTestCase {
+  private func withTable<R>(
+    capacity: Int, _ body: (EndpointTupleClaimTable) -> R
+  ) -> R {
+    var words = [UInt64](
+      repeating: 0, count: EndpointTupleClaimTable.storageWords(capacity: capacity)!)
+    return words.withUnsafeMutableBufferPointer { storage in
+      body(EndpointTupleClaimTable(formatting: storage, capacity: capacity)!)
+    }
+  }
+
+  private func claim(
+    _ high: UInt64, _ low: UInt64, width: UInt8, port: UInt16
+  ) -> EndpointTupleClaim {
+    guard let claim = EndpointTupleClaim(high: high, low: low, width: width, port: port)
+    else { fatalError("test tuple is not canonical") }
+    return claim
+  }
+
+  func testScalarTupleClaimsRoundTripAndReplaceExactly() {
+    withTable(capacity: 3) { table in
+      let v4 = claim(0xc000_0202_0000_0000, 0, width: 4, port: 80)
+      let v6 = claim(
+        0x2001_0db8_1234_5678, 0x9abc_def0_1122_3344, width: 16, port: 40_123)
+      XCTAssertTrue(table.set(v4, for: 10))
+      XCTAssertTrue(table.set(v6, for: 20))
+      XCTAssertEqual(table.claim(of: 10), v4)
+      XCTAssertEqual(table.claim(of: 20), v6)
+      XCTAssertNil(table.claim(of: 30))
+
+      let replacement = claim(0x0a00_0001_0000_0000, 0, width: 4, port: 443)
+      XCTAssertTrue(table.set(replacement, for: 10))
+      XCTAssertEqual(table.claim(of: 10), replacement)
+      XCTAssertEqual(table.count, 2)
+    }
+  }
+
+  func testCapacityRefusalAndTakeAreAtomic() {
+    withTable(capacity: 2) { table in
+      let first = claim(0x0a00_0001_0000_0000, 0, width: 4, port: 1)
+      let second = claim(0x0a00_0002_0000_0000, 0, width: 4, port: 1)
+      let third = claim(0x0a00_0003_0000_0000, 0, width: 4, port: 1)
+      XCTAssertTrue(table.set(first, for: 1))
+      XCTAssertTrue(table.set(second, for: 2))
+      XCTAssertFalse(table.set(third, for: 3))
+      XCTAssertNil(table.claim(of: 3))
+      XCTAssertEqual(table.take(1), first)
+      XCTAssertNil(table.claim(of: 1))
+      XCTAssertTrue(table.set(third, for: 3))
+      XCTAssertEqual(table.claim(of: 2), second)
+    }
+  }
+
+  func testIPv4RepresentationRefusesNonCanonicalPadding() {
+    XCTAssertNil(EndpointTupleClaim(high: 1, low: 0, width: 4, port: 80))
+    XCTAssertNil(EndpointTupleClaim(high: 0x0a00_0001_0000_0000, low: 1, width: 4, port: 80))
+    XCTAssertNil(EndpointTupleClaim(high: 0, low: 0, width: 5, port: 80))
+  }
+}
+
+/// Fixed shadow claims keyed by endpoint object.
+final class EndpointShadowPortClaimTableTests: XCTestCase {
+  func testClaimsReplaceTakeAndRespectCapacityExactly() {
+    var words = [UInt64](
+      repeating: 0, count: EndpointShadowPortClaimTable.storageWords(capacity: 2)!)
+    words.withUnsafeMutableBufferPointer { storage in
+      let table = EndpointShadowPortClaimTable(formatting: storage, capacity: 2)!
+      let first = EndpointShadowPortClaim(address: 0x0a00_0001, port: 5000)
+      let replacement = EndpointShadowPortClaim(address: 0x0a00_0002, port: 5001)
+      XCTAssertTrue(table.set(first, for: 7))
+      XCTAssertTrue(table.set(EndpointShadowPortClaim(address: 0xc000_0202, port: 80), for: 8))
+      XCTAssertFalse(table.set(replacement, for: 9))
+      XCTAssertNil(table.claim(of: 9))
+      XCTAssertTrue(table.set(replacement, for: 7))
+      XCTAssertEqual(table.claim(of: 7), replacement)
+      XCTAssertEqual(table.take(7), replacement)
+      XCTAssertNil(table.claim(of: 7))
+      XCTAssertFalse(table.remove(7))
+    }
+  }
+}
+
+/// Fixed port ownership indexes: exact and wildcard conflict behavior,
+/// ReuseAddress sharing, duplicate exact-tuple holders and explicit claim
+/// geometry. These are mechanism tests; worker integration is covered by
+/// the endpoint binding and dual-stack tests.
+final class EndpointPortOwnershipTests: XCTestCase {
+  private func withOwnership<R>(
+    endpointLimit: Int, _ body: (EndpointPortOwnership) -> R
+  ) -> R {
+    var words = [UInt64](
+      repeating: 0, count: EndpointPortOwnership.storageWords(endpointLimit: endpointLimit)!)
+    return words.withUnsafeMutableBufferPointer { storage in
+      body(EndpointPortOwnership(formatting: storage, endpointLimit: endpointLimit)!)
+    }
+  }
+
+  private func v4(_ address: UInt32, port: UInt16) -> EndpointTupleClaim {
+    guard let claim = EndpointTupleClaim(
+      high: UInt64(address) << 32, low: 0, width: 4, port: port)
+    else { fatalError("test IPv4 tuple is not canonical") }
+    return claim
+  }
+
+  private func v6(_ high: UInt64, _ low: UInt64, port: UInt16) -> EndpointTupleClaim {
+    guard let claim = EndpointTupleClaim(high: high, low: low, width: 16, port: port)
+    else { fatalError("test IPv6 tuple is not canonical") }
+    return claim
+  }
+
+  func testExactAndWildcardConflictsFollowSocketSharingRules() {
+    withOwnership(endpointLimit: 4) { ownership in
+      let specific = v4(0xc000_0202, port: 80)
+      let other = v4(0xc000_0203, port: 80)
+      let wildcard = v4(0, port: 80)
+      XCTAssertTrue(ownership.insert(endpoint: 1, claim: specific))
+      XCTAssertTrue(ownership.conflict(endpoint: 2, claim: specific, strict: false))
+      XCTAssertTrue(ownership.conflict(endpoint: 2, claim: wildcard, strict: false))
+      XCTAssertFalse(ownership.conflict(endpoint: 2, claim: other, strict: false))
+      XCTAssertFalse(ownership.conflict(endpoint: 1, claim: specific, strict: false))
+
+      XCTAssertTrue(ownership.insert(endpoint: 2, claim: wildcard))
+      XCTAssertTrue(ownership.conflict(endpoint: 3, claim: other, strict: false))
+      XCTAssertTrue(ownership.remove(endpoint: 2, claim: wildcard))
+      XCTAssertFalse(ownership.conflict(endpoint: 3, claim: other, strict: false))
+      XCTAssertTrue(ownership.remove(endpoint: 1, claim: specific))
+      XCTAssertFalse(ownership.conflict(endpoint: 3, claim: specific, strict: false))
+    }
+  }
+
+  func testReuseAddressRequiresBothEndpointsAndNeverWeakensStrictConflict() {
+    withOwnership(endpointLimit: 3) { ownership in
+      let tuple = v4(0xc000_0202, port: 80)
+      XCTAssertTrue(ownership.insert(endpoint: 1, claim: tuple))
+      XCTAssertTrue(ownership.conflict(endpoint: 2, claim: tuple, strict: false))
+      XCTAssertTrue(ownership.setReuse(1, true))
+      XCTAssertTrue(ownership.conflict(endpoint: 2, claim: tuple, strict: false))
+      XCTAssertTrue(ownership.setReuse(2, true))
+      XCTAssertFalse(ownership.conflict(endpoint: 2, claim: tuple, strict: false))
+      XCTAssertTrue(ownership.conflict(endpoint: 2, claim: tuple, strict: true))
+      XCTAssertTrue(ownership.setReuse(1, false))
+      XCTAssertTrue(ownership.conflict(endpoint: 2, claim: tuple, strict: false))
+    }
+  }
+
+  func testExactTupleHolderChainsAndClaimCapacityAreFixedGeometry() {
+    withOwnership(endpointLimit: 2) { ownership in
+      let shared = v4(0xc000_0202, port: 80)
+      let second = v4(0xc000_0203, port: 81)
+      let third = v6(0x2001_0db8_0000_0000, 1, port: 82)
+      let fourth = v4(0xc000_0204, port: 83)
+      let fifth = v4(0xc000_0205, port: 84)
+      XCTAssertTrue(ownership.setReuse(1, true))
+      XCTAssertTrue(ownership.setReuse(2, true))
+      XCTAssertTrue(ownership.insert(endpoint: 1, claim: shared))
+      XCTAssertTrue(ownership.insert(endpoint: 2, claim: shared))
+      XCTAssertEqual(ownership.exactHolderCount(shared), 2)
+      XCTAssertEqual(ownership.portHolderCount(width: 4, port: 80), 2)
+      XCTAssertTrue(ownership.insert(endpoint: 1, claim: second))
+      XCTAssertTrue(ownership.insert(endpoint: 2, claim: third))
+      XCTAssertEqual(ownership.claimCount, 4)
+      XCTAssertFalse(ownership.insert(endpoint: 1, claim: fourth))
+      XCTAssertFalse(ownership.insert(endpoint: 1, claim: shared),
+        "an already-owned exact tuple is not a second claim")
+      XCTAssertTrue(ownership.remove(endpoint: 1, claim: shared))
+      XCTAssertEqual(ownership.exactHolderCount(shared), 1)
+      XCTAssertTrue(ownership.insert(endpoint: 1, claim: fifth))
+      XCTAssertTrue(ownership.remove(endpoint: 2, claim: shared))
+      XCTAssertEqual(ownership.exactHolderCount(shared), 0)
+      XCTAssertEqual(ownership.portHolderCount(width: 4, port: 80), 0)
+    }
+  }
+}
+

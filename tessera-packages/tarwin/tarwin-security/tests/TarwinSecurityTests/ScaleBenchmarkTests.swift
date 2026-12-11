@@ -1121,4 +1121,82 @@ final class ScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 3 + 5_000_000)
   }
 
+  func testMeasuredSealedStorageServiceCostDoesNotGrowWithKeyringOccupancy() {
+    // The service plane adds fixed-shape validation and one indexed
+    // capability admission to the same canonical seal. It must not scan the
+    // unrelated keys of the ring or prior operation history.
+    func measure(occupiedKeys: Int) -> UInt64 {
+      let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(
+        capacity: occupiedKeys + 3)
+      defer { storage.deallocate() }
+      guard var keyring = KernelKeyring(storage: storage) else {
+        XCTFail("scale keyring rejected")
+        return UInt64.max
+      }
+      for index in 0..<(occupiedKeys - 1) {
+        var material = [UInt8](repeating: 0, count: 32)
+        material[0] = UInt8(truncatingIfNeeded: index)
+        material[1] = UInt8(truncatingIfNeeded: index >> 8)
+        XCTAssertNotNil(
+          material.withUnsafeMutableBytes {
+            keyring.install(material: $0, as: .authentication)
+          })
+      }
+      var sealingMaterial = [UInt8](repeating: 0x4d, count: 32)
+      guard let reference = sealingMaterial.withUnsafeMutableBytes({
+        keyring.install(material: $0, as: .sealing)
+      }) else {
+        XCTFail("scale sealing key rejected")
+        return UInt64.max
+      }
+      let capability = KernelKeyObjectCapability(
+        reference: reference, rights: KernelKeyRights.seal)
+      let measurements = BootMeasurements(
+        bootSet: Measurement256(w0: 1, w1: 2, w2: 3, w3: 4),
+        bootConfiguration: Measurement256(w0: 5, w1: 6, w2: 7, w3: 8),
+        earlyProcesses: Measurement256(w0: 9, w1: 10, w2: 11, w3: 12),
+        systemSnapshot: Measurement256(w0: 13, w1: 14, w2: 15, w3: 16),
+        softRebootBootSet: Measurement256(w0: 0, w1: 0, w2: 0, w3: 0))
+      let plaintext = [UInt8](repeating: 0x5a, count: 96)
+      guard let total = sealedStorageByteCount(
+        payloadBytes: plaintext.count, contextBytes: bootMeasurementSealingContextBytes)
+      else {
+        XCTFail("scale byte count rejected")
+        return UInt64.max
+      }
+      var output = [UInt8](repeating: 0, count: total)
+      var nextRandom: UInt8 = 0
+      let random: (UnsafeMutableRawBufferPointer) -> Bool = { bytes in
+        for index in 0..<bytes.count {
+          nextRandom &+= 1
+          bytes[index] = nextRandom
+        }
+        return true
+      }
+      return plaintext.withUnsafeBytes { plaintextBytes in
+        output.withUnsafeMutableBytes { outputBytes in
+          bestOf(2) {
+            for _ in 0..<5 {
+              XCTAssertNil(
+                performSecurityServiceMeasuredSealedStorageOperation(
+                  keyring: keyring,
+                  request: SecurityServiceMeasuredSealedStorageRequest(
+                    operation: .seal, key: capability,
+                    input: plaintextBytes, output: outputBytes),
+                  measurements: measurements,
+                  securityResourceAuthorized: true,
+                  caller: .securityService,
+                  random: random))
+            }
+          }
+        }
+      }
+    }
+
+    let small = measure(occupiedKeys: 16)
+    let large = measure(occupiedKeys: 1024)
+    print("measured sealed-service seal x5: \(small) ns at 16 keys, \(large) ns at 1024 keys")
+    XCTAssertLessThan(large, small * 3 + 5_000_000)
+  }
+
 }

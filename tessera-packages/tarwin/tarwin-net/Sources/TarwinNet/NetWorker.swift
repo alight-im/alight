@@ -84,14 +84,16 @@ public final class NetWorker {
   /// listener ids; resolving the owning endpoint directly keeps readiness
   /// rendering independent of unrelated endpoint count.
   private let listenerEndpointById: EndpointReverseTable
-  /// Dual-stack listener composition: primary v6 listener id → shadow v4
-  /// listener id, and shadow id → primary id. Both pump objects are one
-  /// endpoint; accept promotions canonicalize to the primary.
-  private var listenerAlternates: [UInt64: UInt64] = [:]
-  private var canonicalListeners: [UInt64: UInt64] = [:]
-  /// Wire-family port claims made only for a dual-stack shadow. Primary
-  /// surface tuple claims remain in boundTuples.
-  private var shadowPortClaims: [UInt64: (local: [UInt8], port: UInt16)] = [:]
+  /// Dual-stack listener composition in fixed owner memory (decision
+  /// NET-138): primary v6 listener id → shadow v4 listener id, and shadow
+  /// id → primary id. Both pump objects are one endpoint; accept promotions
+  /// canonicalize to the primary.
+  private let listenerAlternates: EndpointReverseTable
+  private let canonicalListeners: EndpointReverseTable
+  /// Owner of fixed wire-family port claims made only for dual-stack
+  /// shadows. Primary surface tuple claims remain in boundTuples.
+  private let shadowPortClaimStore: EndpointShadowPortClaimStore
+  private let shadowPortClaims: EndpointShadowPortClaimTable
   /// Outstanding operations in submission order. FIFO polling is fair
   /// across connections because every operation polls once per pass.
   private var operations: [Operation] = []
@@ -205,6 +207,20 @@ public final class NetWorker {
     streamEndpointByConnection = endpointReverseStore.connections
     streamEndpointBySession = endpointReverseStore.sessions
     listenerEndpointById = endpointReverseStore.listeners
+    listenerAlternates = endpointReverseStore.listenerAlternates
+    canonicalListeners = endpointReverseStore.canonicalListeners
+    guard let shadowPortClaimStore = EndpointShadowPortClaimStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint shadow-claim memory does not format") }
+    self.shadowPortClaimStore = shadowPortClaimStore
+    shadowPortClaims = shadowPortClaimStore.table
+    guard let endpointTupleClaimStore = EndpointTupleClaimStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint tuple-claim memory does not format") }
+    self.endpointTupleClaimStore = endpointTupleClaimStore
+    boundTuples = endpointTupleClaimStore.table
+    guard let endpointPortOwnershipStore = EndpointPortOwnershipStore(endpointLimit: endpointLimit)
+    else { preconditionFailure("endpoint port-ownership memory does not format") }
+    self.endpointPortOwnershipStore = endpointPortOwnershipStore
+    portOwnership = endpointPortOwnershipStore.ownership
     guard let endpointMetadataStore = EndpointMetadataStore(capacity: endpointLimit)
     else { preconditionFailure("endpoint metadata memory does not format") }
     self.endpointMetadataStore = endpointMetadataStore
@@ -515,15 +531,20 @@ public final class NetWorker {
   /// the small correct portion of source selection that belongs in the
   /// per-interface worker: exact loopback first, link-local for link-local
   /// traffic, then a preferred non-link-local unicast, with valid lifetime
-  /// and preferred lifetime enforced. Multi-interface policy and RFC 6724
-  /// destination ordering remain network-service composition.
+  /// and preferred lifetime enforced. IPv6 temporary addresses keep RFC
+  /// 8981 preference, while stable ordinary candidates use RFC 6724 rule
+  /// 8's longest matching prefix capped by the candidate's own prefix.
+  /// Multi-interface policy and RFC 6724 destination ordering remain
+  /// network-service composition.
   public func sourceAddress(forRemote remote: [UInt8], at now: UInt64) -> [UInt8]? {
     let family: IpFamily = remote.count == 4 ? .v4 : remote.count == 16 ? .v6 : .v4
     guard remote.count == 4 || remote.count == 16 else { return nil }
+    let remoteAddress = remote.withPacketBytes { NetAddress($0) }
     var first: InterfaceAddress?
     var firstLoopback: InterfaceAddress?
     var firstLinkLocal: InterfaceAddress?
-    var firstOrdinary: InterfaceAddress?
+    var bestOrdinary: InterfaceAddress?
+    var bestOrdinaryMatch = -1
     var firstTemporary: InterfaceAddress?
     var position = 0
     while position < interfaceAddresses.count {
@@ -538,7 +559,18 @@ public final class NetWorker {
       if loopback, firstLoopback == nil { firstLoopback = candidate }
       if linkLocal, firstLinkLocal == nil { firstLinkLocal = candidate }
       guard !loopback, !linkLocal else { continue }
-      if firstOrdinary == nil { firstOrdinary = candidate }
+      let match: Int
+      if family == .v6, let remoteAddress {
+        match = min(
+          candidate.address.commonV6PrefixLength(with: remoteAddress),
+          Int(candidate.prefixLength))
+      } else {
+        match = 0
+      }
+      if bestOrdinary == nil || match > bestOrdinaryMatch {
+        bestOrdinary = candidate
+        bestOrdinaryMatch = match
+      }
       if family == .v6, candidate.temporary, firstTemporary == nil {
         firstTemporary = candidate
       }
@@ -550,7 +582,7 @@ public final class NetWorker {
     // outgoing source before the stable address of the same scope. It does
     // not override exact loopback or link-local selection above.
     if let temporary = firstTemporary { return temporary.bytes }
-    return firstOrdinary?.bytes ?? first?.bytes
+    return bestOrdinary?.bytes ?? first?.bytes
   }
 
   /// RFC 4443 §2.2 source selection for ICMPv6 errors originated by this
@@ -635,6 +667,62 @@ public final class NetWorker {
     guard endpointDualStack(koid), local.count == 16 else { return nil }
     if Self.isUnspecifiedAddress(local) { return [UInt8](repeating: 0, count: 4) }
     return ipv4MappedBytes(local)
+  }
+
+  /// Scalar fixed-memory form of one IPv4 shadow claim. `local` comes only
+  /// from `dualStackShadowLocal`, whose result is exactly the wire width.
+  private static func shadowPortClaim(local: [UInt8], port: UInt16) -> EndpointShadowPortClaim {
+    precondition(local.count == 4)
+    let address = UInt32(local[0]) << 24 | UInt32(local[1]) << 16
+      | UInt32(local[2]) << 8 | UInt32(local[3])
+    return EndpointShadowPortClaim(address: address, port: port)
+  }
+
+  /// Wire bytes of a scalar shadow claim, rendered only where a hosted
+  /// boundary still consumes arrays.
+  private static func shadowClaimBytes(_ address: UInt32) -> [UInt8] {
+    [
+      UInt8(truncatingIfNeeded: address >> 24), UInt8(truncatingIfNeeded: address >> 16),
+      UInt8(truncatingIfNeeded: address >> 8), UInt8(truncatingIfNeeded: address),
+    ]
+  }
+
+  /// Scalar fixed-memory form of one IPv4 or IPv6 local tuple. Bytes are
+  /// network order packed most-significant byte first, with IPv4 occupying
+  /// the first four byte lanes exactly as `EndpointTupleClaim` requires.
+  private static func tupleClaim(local: [UInt8], port: UInt16) -> EndpointTupleClaim? {
+    guard local.count == 4 || local.count == 16 else { return nil }
+    var high: UInt64 = 0
+    var low: UInt64 = 0
+    for (index, byte) in local.enumerated() {
+      let shift = UInt64(56 - (index % 8) * 8)
+      if index < 8 {
+        high |= UInt64(byte) << shift
+      } else {
+        low |= UInt64(byte) << shift
+      }
+    }
+    return EndpointTupleClaim(
+      high: high, low: low, width: UInt8(local.count), port: port)
+  }
+
+  /// Network-order bytes of a scalar tuple claim. This rendering is for the
+  /// hosted endpoint and packet surfaces; ownership comparisons inside the
+  /// worker use the scalar claim itself.
+  private static func tupleClaimBytes(_ claim: EndpointTupleClaim) -> [UInt8] {
+    var bytes: [UInt8] = []
+    for index in 0..<Int(claim.width) {
+      let word = index < 8 ? claim.high : claim.low
+      let shift = UInt64(56 - (index % 8) * 8)
+      bytes.append(UInt8(truncatingIfNeeded: word >> shift))
+    }
+    return bytes
+  }
+
+  /// The hosted byte-array rendering of an endpoint's scalar primary tuple.
+  private func boundTupleFacts(_ koid: UInt64) -> (local: [UInt8], port: UInt16)? {
+    guard let claim = boundTuples.claim(of: koid) else { return nil }
+    return (Self.tupleClaimBytes(claim), claim.port)
   }
 
   /// Endpoint-surface spelling of a wire tuple. IPv4 tuples owned by a
@@ -897,9 +985,10 @@ public final class NetWorker {
     case .listener(let listener)?:
       abortUnaccepted(listener: listener)
       pump.removeListener(listener)
-      if let alternate = listenerAlternates.removeValue(forKey: listener) {
+      if let alternate = listenerAlternates[listener] {
+        listenerAlternates[listener] = nil
         pump.removeListener(alternate)
-        canonicalListeners.removeValue(forKey: alternate)
+        canonicalListeners[alternate] = nil
         listenerEndpointById[alternate] = nil
       }
     case .datagram?:
@@ -928,11 +1017,11 @@ public final class NetWorker {
     endpointMetadata[koid] = nil
     backgroundEndpoints.remove(koid)
     applicationPolicy.forget(koid)
-    if let tuple = boundTuples.removeValue(forKey: koid) {
-      unclaimPort(koid, local: tuple.local, port: tuple.port)
+    if let tuple = boundTuples.take(koid) {
+      unclaimPort(koid, claim: tuple)
     }
-    if let shadow = shadowPortClaims.removeValue(forKey: koid) {
-      unclaimPort(koid, local: shadow.local, port: shadow.port)
+    if let shadow = shadowPortClaims.take(koid) {
+      unclaimPort(koid, local: Self.shadowClaimBytes(shadow.address), port: shadow.port)
     }
     lastSignaled[koid] = nil
     readShutEndpoints.remove(koid)
@@ -950,7 +1039,7 @@ public final class NetWorker {
     lingerEndpoints[koid] = nil
     bindToInterfaces[koid] = nil
     broadcastEndpoints.remove(koid)
-    reuseEndpoints.remove(koid)
+    _ = portOwnership.setReuse(koid, false)
     cancelOperations(endpoint: koid)
   }
 
@@ -1022,9 +1111,10 @@ public final class NetWorker {
       }
       listenerBacklogs[listener] = nil
       pump.removeListener(listener)
-      if let alternate = listenerAlternates.removeValue(forKey: listener) {
+      if let alternate = listenerAlternates[listener] {
+        listenerAlternates[listener] = nil
         pump.removeListener(alternate)
-        canonicalListeners.removeValue(forKey: alternate)
+        canonicalListeners[alternate] = nil
         listenerEndpointById[alternate] = nil
       }
     case .datagram?:
@@ -1397,11 +1487,10 @@ public final class NetWorker {
     if let shadow, portConflict(koid, local: shadow, port: port) {
       return .addressInUse
     }
-    boundTuples[koid] = (local, port)
+    setBoundTuple(koid, local: local, port: port)
     claimPort(koid, local: local, port: port)
     if let shadow {
-      claimPort(koid, local: shadow, port: port)
-      shadowPortClaims[koid] = (shadow, port)
+      replaceShadowPortClaim(koid, local: shadow, port: port)
     }
     return nil
   }
@@ -1415,89 +1504,82 @@ public final class NetWorker {
   public static var networkVpn: UInt64 { 1 << 4 }
   public static var networkRaw: UInt64 { 1 << 9 }
 
-  /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
-  private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
+  /// Bound local tuple per endpoint koid, fixed by bindEndpoint, in scalar
+  /// exact-key memory bounded by endpoint admission (decision NET-139).
+  private let endpointTupleClaimStore: EndpointTupleClaimStore
+  private let boundTuples: EndpointTupleClaimTable
 
-  /// Port ownership for conflict detection: exact (family-width, address,
-  /// port) → every endpoint holding that tuple. Wildcard overlap is checked
-  /// through the wildcard key for the same width and port, so lookup cost
-  /// stays independent of the number of unrelated endpoints. §15.2
-  /// ReuseAddress permits sharing a port already bound with the same option
-  /// — the socket-standard SO_REUSEADDR contract for UDP; listeners use the
-  /// strict form and never share.
-  private var boundPorts: [[UInt8]: Set<UInt64>] = [:]
-  /// family-width+port → every holder of any address on that port. This is
-  /// the reverse fact a wildcard bind needs; without it correctness would
-  /// require scanning unrelated exact-address keys.
-  private var boundPortHolders: [[UInt8]: Set<UInt64>] = [:]
-  private var reuseEndpoints: Set<UInt64> = []
+  /// Port ownership for conflict detection in fixed owner memory (decision
+  /// NET-140): exact tuple chains, same-width port holder chains and
+  /// ReuseAddress membership. Wildcard overlap remains socket semantics —
+  /// a wildcard tuple overlaps every same-family tuple while two distinct
+  /// specific addresses do not conflict; strict sharing is listener-only.
+  private let endpointPortOwnershipStore: EndpointPortOwnershipStore
+  private let portOwnership: EndpointPortOwnership
 
   public func setReuseAddress(_ koid: UInt64, _ reuse: Bool) {
-    if reuse { reuseEndpoints.insert(koid) } else { reuseEndpoints.remove(koid) }
+    guard endpoints[koid] != nil else { return }
+    _ = portOwnership.setReuse(koid, reuse)
   }
 
-  /// Conflict key: width prefix + local address + port — distinct local
-  /// addresses never conflict even on the same port, matching socket
-  /// semantics (SO_REUSEADDR governs same-tuple sharing only).
-  private func portKey(_ local: [UInt8], _ port: UInt16) -> [UInt8] {
-    [UInt8(local.count)] + local + [UInt8(port & 0xff), UInt8(port >> 8)]
-  }
-
-  private func wildcardPortKey(width: Int, port: UInt16) -> [UInt8] {
-    portKey([UInt8](repeating: 0, count: width), port)
-  }
-
-  private func portOwnersKey(width: Int, port: UInt16) -> [UInt8] {
-    [UInt8(width), UInt8(port & 0xff), UInt8(port >> 8)]
-  }
-
-  /// Sharing requires the option on BOTH endpoints. A wildcard tuple
-  /// overlaps every same-family specific tuple; two specific distinct
-  /// addresses still do not conflict. Strict sharing is for listeners,
-  /// whose backlog semantics cannot be merged by ReuseAddress.
+  /// Sharing requires the option on BOTH endpoints. Strict sharing is for
+  /// listeners, whose backlog semantics cannot be merged by ReuseAddress.
   func portConflict(
     _ koid: UInt64, local: [UInt8], port: UInt16, strict: Bool = false
   ) -> Bool {
-    if Self.isUnspecifiedAddress(local) {
-      for holder in boundPortHolders[portOwnersKey(width: local.count, port: port)] ?? []
-      where holder != koid {
-        if strict || !(reuseEndpoints.contains(koid) && reuseEndpoints.contains(holder)) {
-          return true
-        }
-      }
-      return false
-    }
-    for key in [portKey(local, port), wildcardPortKey(width: local.count, port: port)] {
-      for holder in boundPorts[key] ?? [] where holder != koid {
-        if strict || !(reuseEndpoints.contains(koid) && reuseEndpoints.contains(holder)) {
-          return true
-        }
-      }
-    }
-    return false
+    guard let claim = Self.tupleClaim(local: local, port: port) else { return true }
+    return portOwnership.conflict(endpoint: koid, claim: claim, strict: strict)
   }
 
   func claimPort(_ koid: UInt64, local: [UInt8], port: UInt16) {
-    boundPorts[portKey(local, port), default: []].insert(koid)
-    boundPortHolders[portOwnersKey(width: local.count, port: port), default: []].insert(koid)
+    guard let claim = Self.tupleClaim(local: local, port: port)
+    else { preconditionFailure("validated endpoint tuple does not encode") }
+    claimPort(koid, claim: claim)
+  }
+
+  func claimPort(_ koid: UInt64, claim: EndpointTupleClaim) {
+    // Repeating the same claim is idempotent exactly as the hosted holder
+    // set was. One endpoint otherwise carries at most one primary and one
+    // dual-stack shadow claim, the geometry sized from endpoint admission.
+    guard !portOwnership.owns(koid, claim: claim) else { return }
+    precondition(portOwnership.insert(endpoint: koid, claim: claim))
   }
 
   func unclaimPort(_ koid: UInt64, local: [UInt8], port: UInt16) {
-    let key = portKey(local, port)
-    if var holders = boundPorts[key] {
-      holders.remove(koid)
-      if holders.isEmpty { boundPorts[key] = nil } else { boundPorts[key] = holders }
+    guard let claim = Self.tupleClaim(local: local, port: port) else { return }
+    unclaimPort(koid, claim: claim)
+  }
+
+  func unclaimPort(_ koid: UInt64, claim: EndpointTupleClaim) {
+    _ = portOwnership.remove(endpoint: koid, claim: claim)
+  }
+
+  /// Replace the shadow claim of one endpoint, releasing exactly the old
+  /// wire tuple before admitting the new one. The fixed scalar record is
+  /// the ownership evidence; byte arrays exist only at this hosted seam.
+  private func replaceShadowPortClaim(_ koid: UInt64, local: [UInt8], port: UInt16) {
+    if let prior = shadowPortClaims.take(koid) {
+      unclaimPort(koid, local: Self.shadowClaimBytes(prior.address), port: prior.port)
     }
-    let ownersKey = portOwnersKey(width: local.count, port: port)
-    if var owners = boundPortHolders[ownersKey] {
-      owners.remove(koid)
-      if owners.isEmpty { boundPortHolders[ownersKey] = nil } else { boundPortHolders[ownersKey] = owners }
+    claimPort(koid, local: local, port: port)
+    shadowPortClaims[koid] = Self.shadowPortClaim(local: local, port: port)
+  }
+
+  /// Write the primary tuple admission fact. Fixed memory is endpoint
+  /// geometry: every live endpoint may have one such record, so failure is
+  /// an owner invariant violation rather than transport backpressure.
+  private func setBoundTuple(_ koid: UInt64, local: [UInt8], port: UInt16) {
+    guard let claim = Self.tupleClaim(local: local, port: port)
+    else { preconditionFailure("validated endpoint tuple does not encode") }
+    if let prior = boundTuples.claim(of: koid), prior != claim {
+      unclaimPort(koid, claim: prior)
     }
+    boundTuples[koid] = claim
   }
 
   /// The bound tuple of one endpoint, for the listen composition.
   public func boundTuple(of koid: UInt64) -> (local: [UInt8], port: UInt16)? {
-    boundTuples[koid]
+    boundTupleFacts(koid)
   }
 
   /// endpointListen: register the endpoint as a pump listener. Requires
@@ -1520,7 +1602,7 @@ public final class NetWorker {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
     guard let width = endpointAddressWidth(koid), local.count == width else { return .invalidTuple }
-    if let bound = boundTuples[koid], bound.local != local || bound.port != port {
+    if let bound = boundTupleFacts(koid), bound.local != local || bound.port != port {
       return .invalidTuple
     }
     // two listeners on one tuple is a conflict even when neither bind
@@ -1531,11 +1613,10 @@ public final class NetWorker {
       return .addressInUse
     }
     if boundTuples[koid] == nil {
-      boundTuples[koid] = (local, port)
+      setBoundTuple(koid, local: local, port: port)
       claimPort(koid, local: local, port: port)
       if let shadowLocal {
-        claimPort(koid, local: shadowLocal, port: port)
-        shadowPortClaims[koid] = (shadowLocal, port)
+        replaceShadowPortClaim(koid, local: shadowLocal, port: port)
       }
     }
     let fastOpenAuthority: TcpFastOpenCookieAuthority?
@@ -1578,8 +1659,7 @@ public final class NetWorker {
       canonicalListeners[shadowId] = id
       listenerEndpointById[shadowId] = koid
       if shadowPortClaims[koid] == nil {
-        claimPort(koid, local: shadowLocal, port: port)
-        shadowPortClaims[koid] = (shadowLocal, port)
+        replaceShadowPortClaim(koid, local: shadowLocal, port: port)
       }
     }
     endpoints[koid] = .listener(id)
@@ -1642,11 +1722,12 @@ public final class NetWorker {
     guard let wireRemote = wireRemote(for: koid, surface: remote) else {
       return .failure(.invalidTuple)
     }
+    let bound = boundTupleFacts(koid)
     guard let local = endpointWireSource(
-      koid, bound: boundTuples[koid]?.local, wireRemote: wireRemote, at: now)
+      koid, bound: bound?.local, wireRemote: wireRemote, at: now)
     else { return .failure(.invalidTuple) }
     let remote = wireRemote
-    if let bound = boundTuples[koid], bound.port != 0, bound.port != localPort {
+    if let bound, bound.port != 0, bound.port != localPort {
       return .failure(.invalidTuple)
     }
     // the ephemeral tuple is a real claim: without one, concurrent
@@ -1700,15 +1781,17 @@ public final class NetWorker {
     // local tuple. Migrate ownership rather than claiming the resolved
     // tuple in addition to the wildcard; otherwise destroying the endpoint
     // would leave the specific ephemeral port claimed forever.
-    if let prior = boundTuples[koid], Self.isUnspecifiedAddress(prior.local) {
-      unclaimPort(koid, local: prior.local, port: prior.port)
-      if let shadow = shadowPortClaims.removeValue(forKey: koid) {
-        unclaimPort(koid, local: shadow.local, port: shadow.port)
+    if let prior = boundTuples[koid],
+      Self.isUnspecifiedAddress(Self.tupleClaimBytes(prior))
+    {
+      unclaimPort(koid, claim: prior)
+      if let shadow = shadowPortClaims.take(koid) {
+        unclaimPort(koid, local: Self.shadowClaimBytes(shadow.address), port: shadow.port)
       }
-      boundTuples[koid] = (local, localPort)
+      setBoundTuple(koid, local: local, port: localPort)
       claimPort(koid, local: local, port: localPort)
     } else if boundTuples[koid] == nil {
-      boundTuples[koid] = (local, localPort)
+      setBoundTuple(koid, local: local, port: localPort)
       claimPort(koid, local: local, port: localPort)
     }
     applyPendingOptions(koid, to: id)
@@ -1954,15 +2037,15 @@ public final class NetWorker {
     var sent: UInt64 = 0, received: UInt64 = 0
     switch binding {
     case .unbound:
-      if let tuple = boundTuples[koid] {
+      if let tuple = boundTupleFacts(koid) {
         state = 1
         local = (tuple.local, tuple.port)
       }
     case .listener:
       state = 2
-      if let tuple = boundTuples[koid] { local = (tuple.local, tuple.port) }
+      if let tuple = boundTupleFacts(koid) { local = (tuple.local, tuple.port) }
     case .datagram:
-      if let tuple = boundTuples[koid] {
+      if let tuple = boundTupleFacts(koid) {
         state = 1
         local = (tuple.local, tuple.port)
       }
@@ -1979,7 +2062,7 @@ public final class NetWorker {
       }
     case .raw:
       state = 1
-      if let tuple = boundTuples[koid] { local = (tuple.local, tuple.port) }
+      if let tuple = boundTupleFacts(koid) { local = (tuple.local, tuple.port) }
       if let mailbox = pump.rawMailbox(koid) {
         sent = mailbox.bytesSent
         received = mailbox.bytesReceived
@@ -2311,11 +2394,10 @@ public final class NetWorker {
     if datagramSendBuffers[koid] == nil { datagramSendBuffers[koid] = UInt32(bytes) }
     mailbox.receiveErrorQueue = receiveErrorQueueEndpoints.contains(koid)
     pump.addMailbox(mailbox)
-    boundTuples[koid] = (local, port)
+    setBoundTuple(koid, local: local, port: port)
     claimPort(koid, local: local, port: port)
     if let shadow {
-      claimPort(koid, local: shadow, port: port)
-      shadowPortClaims[koid] = (shadow, port)
+      replaceShadowPortClaim(koid, local: shadow, port: port)
     }
     endpoints[koid] = .datagram
     markSignalDirty(koid)
@@ -2606,7 +2688,7 @@ public final class NetWorker {
         packets: packets, bytes: mailboxBytes)
     else { return .invalidTuple }
     pump.addRawMailbox(mailbox)
-    boundTuples[koid] = (local, port)
+    setBoundTuple(koid, local: local, port: port)
     endpoints[koid] = .raw
     markSignalDirty(koid)
     return nil

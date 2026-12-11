@@ -118,3 +118,35 @@ public func openStorageBoundToBootMeasurements(
       sealed: sealed, into: output)
   }
 }
+
+/// Capability-checked measurement-bound sealing. The key handle must carry
+/// `KernelKeyRights.seal` on a sealing key; after admission the measurement
+/// context derivation, canonical envelope, nonce freshness requirement and
+/// write-nothing failure behavior are exactly the raw-reference composition.
+public func sealStorageBoundToBootMeasurements(
+  keyring: borrowing KernelKeyring, key: KernelKeyObjectCapability,
+  measurements: BootMeasurements, plaintext: UnsafeRawBufferPointer,
+  nonce: UnsafeRawBufferPointer, into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard kernelKeyUseAdmission(keyring: keyring, capability: key, use: .seal) == .admitted
+  else { return false }
+  return sealStorageBoundToBootMeasurements(
+    keyring: keyring, key: key.reference, measurements: measurements,
+    plaintext: plaintext, nonce: nonce, into: output)
+}
+
+/// Capability-checked measurement-bound opening. The key handle must carry
+/// `KernelKeyRights.open` on a sealing key; after admission the exact boot
+/// state's canonical context must match the stored context before the tag is
+/// opened, and every refusal writes nothing.
+public func openStorageBoundToBootMeasurements(
+  keyring: borrowing KernelKeyring, key: KernelKeyObjectCapability,
+  measurements: BootMeasurements, sealed: UnsafeRawBufferPointer,
+  into output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard kernelKeyUseAdmission(keyring: keyring, capability: key, use: .open) == .admitted
+  else { return false }
+  return openStorageBoundToBootMeasurements(
+    keyring: keyring, key: key.reference, measurements: measurements,
+    sealed: sealed, into: output)
+}
