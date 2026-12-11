@@ -377,4 +377,34 @@ final class SecondaryBootTests: XCTestCase {
     XCTAssertEqual(box.evidence, SecondaryArrivalEvidence(
       arrivalOrder: [], missing: [1], expired: true))
   }
+
+  /// The composition pins the machine wake-alarm multiplex in the same boot
+  /// operation that composes the scheduler: it targets this machine's
+  /// processors, no wake is registered before the first idle entry, and a
+  /// registration/withdrawal round trip through the vendored object keeps
+  /// the exact earliest-wake evidence without boot wiring anything else.
+  func testCompositionVendsTheMachineWakeAlarmMultiplex() throws {
+    typealias Composition = HostedKernelSchedulerComposition<HostedBootNoFirmwareOwner>
+    let fixture = HostedBootNoFirmwareOwner.fixture
+    let machine = fixture.machine
+
+    let clocks = UnsafePointer(fixture.clockStorage)
+    let composition = try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, features: [.max, .max],
+      efficiency: [false, false], clocks: clocks))
+
+    let alarm = composition.idleWakeAlarm
+    XCTAssertTrue(alarm.machine === machine)
+    XCTAssertEqual(alarm.cpuCount, machine.cpuCount)
+    XCTAssertNil(alarm.earliestWake(), "vending the alarm programs nothing")
+
+    let deadline = machine.counter() + 5_000
+    XCTAssertTrue(alarm.enteringIdle(on: 1, wakeAt: deadline))
+    let earliest = try XCTUnwrap(alarm.earliestWake())
+    XCTAssertEqual(earliest.cpu, 1)
+    XCTAssertEqual(earliest.deadline, deadline)
+
+    alarm.leftIdle(on: 1)
+    XCTAssertNil(alarm.earliestWake())
+  }
 }

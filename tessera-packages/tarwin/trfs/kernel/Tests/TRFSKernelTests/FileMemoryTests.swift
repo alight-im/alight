@@ -35,6 +35,7 @@ final class Mapper {
   private let leases: UnsafeMutableBufferPointer<FileLeaseRecord>
   var pager: TrfsFilePager<Store>
   var flushes = 0
+  var writebackWorks = true
 
   init(_ host: CallHost, pages count: Int = 16) {
     self.host = host
@@ -52,6 +53,7 @@ final class Mapper {
     pager = TrfsFilePager(state: state)
     host.flushMemory = { [unowned self] id in
       self.flushes += 1
+      guard self.writebackWorks else { return false }
       // The harness owns no translations, so a held writable lease is
       // already quiescent here exactly as a machine's lease is after it has
       // revoked write access and completed TLB invalidation.
@@ -219,6 +221,30 @@ final class FileMemoryTests: XCTestCase {
     XCTAssertEqual(volumeByte(host, &c, handle, at: 7), 0x71)
     XCTAssertTrue(host.context().releaseFileBacking(second, pager: &mapper.pager))
     mapper.unmap(direct)
+  }
+
+  func testAFileCallWhoseMappedWritebackFailsDoesNotRunStale() {
+    let host = CallHost()
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let handle = file(&c, "settled")
+    XCTAssertEqual(write(&c, handle, pattern(5, 8192), at: 0).error, 0)
+    let mapping = mapper.map(c.header(of: handle))!
+    XCTAssertTrue(mapper.write(mapping, page: 0, at: 12, [0x77]))
+
+    mapper.writebackWorks = false
+    let readList = c.put(words([c.address(4096), 1]), at: 2048)
+    let staleRead = c.submit(TarwinCall.fileRead, [handle, 12, readList, 1])
+    XCTAssertEqual(staleRead.error, 70)
+    XCTAssertEqual(staleRead.result0, 0)
+    XCTAssertEqual(write(&c, handle, [0x31], at: 4096).error, 70)
+    XCTAssertEqual(c.submit(TarwinCall.fileResize, [handle, 4096]).error, 70)
+
+    mapper.writebackWorks = true
+    XCTAssertEqual(read(&c, handle, 1, at: 12), [0x77])
+    XCTAssertEqual(write(&c, handle, [0x31], at: 4096).error, 0)
+    XCTAssertEqual(read(&c, handle, 1, at: 4096), [0x31])
+    mapper.unmap(mapping)
   }
 
   func testMappingsOfAnUnchangedFileShareOneVersionAndItsCachedPages() {

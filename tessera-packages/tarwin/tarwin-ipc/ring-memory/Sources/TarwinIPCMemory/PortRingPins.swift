@@ -109,6 +109,58 @@ public struct PortRingMapping {
   func settle() { unsafe settleOperation(context) }
 }
 
+/// Exact evidence of one bounded memory-worker drain batch.
+///
+/// `pins` is how many released ranges left the window and had their frames
+/// unpinned in the batch. `pages` is the sum of their object-page extents,
+/// the evidence a worker needs when its real cost is the unmapping and
+/// translation-settlement work rather than the number of ports. `remaining`
+/// means the released-pin list was nonempty after the batch; because releases
+/// are concurrent with the worker it is an exact observation at that point,
+/// never a stable promise that no later release can arrive.
+public struct PortRingDrainBatch: Equatable, Sendable {
+  public let pins: Int
+  public let pages: Int
+  public let remaining: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(pins: Int, pages: Int, remaining: Bool) {
+    self.pins = pins
+    self.pages = pages
+    self.remaining = remaining
+  }
+
+  /// The empty batch. `remaining` is answered separately by the caller when
+  /// it needs the list state without entering the memory serialization.
+  public static var empty: PortRingDrainBatch {
+    @_semantics("tarwin.context.any") get { PortRingDrainBatch(pins: 0, pages: 0, remaining: false) }
+  }
+}
+
+/// Exact evidence of one bounded memory-worker pass. A pass is one or more
+/// serialized drain batches up to its pin and page budgets. `pending` means the
+/// released-pin list was still nonempty after the pass. It is exact list
+/// evidence, not proof that no release is between its state compare-exchange
+/// and its list push: such a release has not yet performed its worker wake,
+/// so the worker's ordinary sleep/wake serialization orders that wake as the
+/// start of another pass rather than losing it.
+public struct PortRingDrainPass: Equatable, Sendable {
+  public let pins: Int
+  public let pages: Int
+  /// Serialized drain batches entered, including one that split off no pin
+  /// because a concurrent release was still completing its list push.
+  public let batches: Int
+  public let pending: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(pins: Int, pages: Int, batches: Int, pending: Bool) {
+    self.pins = pins
+    self.pages = pages
+    self.batches = batches
+    self.pending = pending
+  }
+}
+
 /// The ranges ring-backed ports share with their processes (Tarwin §10.5
 /// rule 1: the rings are "in a Memory object shared between the process and
 /// the kernel"), pinned in Memory objects of the memory manager and mapped
@@ -132,7 +184,10 @@ public struct PortRingMapping {
 /// marks the pin and pushes it on a lock-free list; `drain`, in the memory
 /// worker, takes the released ranges out of the window on every processor
 /// and only then unpins their frames, so no processor reaches a frame after
-/// the memory manager may give it to someone else.
+/// the memory manager may give it to someone else. A drain may be bounded in
+/// pins and object pages: entries outside the batch stay on the list, still
+/// mapped and pinned, so a memory worker can yield its serialization without
+/// weakening that translation lifetime.
 ///
 /// A pin and its drain cost the pages of the range; a release is constant.
 /// None depends on how many pins are live or how large the others are: a
@@ -476,28 +531,93 @@ public struct PortRingPins: @unchecked Sendable {
   @_semantics("tarwin.context.any")
   public var needsDrain: Bool { unsafe index.pointee.released.load(ordering: .relaxed) != 0 }
 
-  /// Take every range released since the last drain out of the window, wait
-  /// until no processor reaches one, then unpin their pages; answers how
-  /// many pins that was. Memory worker only. An object whose destruction
-  /// waited for its pin can be destroyed after this
+  /// Atomically split entries off the front of the released list within
+  /// `pinLimit` and `pageLimit`. The answer is the first entry, plus one as
+  /// the list stores it, the exact number of entries and their exact object
+  /// pages; zero entries means no batch. The first entry is always included
+  /// when the list is nonempty, even if it alone exceeds `pageLimit`:
+  /// otherwise a ring larger than the worker's budget could never drain.
+  /// Later entries are included only while the whole batch stays within both
+  /// limits.
+  ///
+  /// Only the memory worker removes entries, and a slot in state 2 cannot be
+  /// released again before this worker drains it, so the chain of an observed
+  /// head cannot be rewritten underneath the walk. A concurrent release can
+  /// only push a new head and lose the compare-exchange here; the retry then
+  /// walks the new list. That retry is the same lock-free discipline
+  /// `release` itself uses: no waiter is blocked behind this worker, and no
+  /// release is ever removed without being drained.
+  // Invariant: `slots` and `index` are the initializer's pinned storage. The
+  // successful compare-exchange detaches exactly the walked prefix; entries
+  // after it remain on the shared list. `pages` never exceeds `pageLimit`
+  // except by the one progress-preserving first entry documented above.
+  @_semantics("tarwin.context.any")
+  private func takeReleased(
+    pinLimit: Int, pageLimit: Int
+  ) -> (first: Int, count: Int, pages: Int) {
+    guard pinLimit > 0, pageLimit > 0 else { return (0, 0, 0) }
+    var head = unsafe index.pointee.released.load(ordering: .acquiring)
+    while head != 0 {
+      var next = head
+      var count = 0
+      var pages = 0
+      while next != 0, count < pinLimit {
+        let at = next - 1
+        let pinPages = unsafe slots[at].pages
+        if count != 0, pinPages > pageLimit - pages { break }
+        pages += pinPages
+        count += 1
+        next = unsafe slots[at].nextReleased.load(ordering: .acquiring)
+      }
+      let (exchanged, current) = unsafe index.pointee.released.compareExchange(
+        expected: head, desired: next, ordering: .acquiringAndReleasing)
+      if exchanged { return (head, count, pages) }
+      head = current
+    }
+    return (0, 0, 0)
+  }
+
+  /// Take released ranges within `pinLimit` and `pageLimit` out of the
+  /// window, wait until no processor reaches one, then unpin their pages.
+  /// Memory worker only. Entries beyond the budgets stay mapped, pinned and
+  /// on the released list; nothing in the batch is unpinned before every one
+  /// of its window translations has been settled, exactly as for an
+  /// unbounded drain. An object whose destruction waited for a pin drained
+  /// here can be destroyed after this
   /// (`MemoryComposition.reclaimRetiredBindings`).
-  // Invariant: a slot on the released list is in state 2 and was pinned by
-  // `pin` with the object, pages and block it still records; the list is
-  // this call's alone once exchanged out.
+  ///
+  /// The page budget is exact for every entry after the first. A first entry
+  /// larger than the budget is still drained so a large ring cannot become
+  /// undrainable; its overrun is explicit in the returned `pages`.
+  // Invariant: a slot of the detached prefix is in state 2 and was pinned by
+  // `pin` with the object, pages and block it still records; the prefix is
+  // this call's alone once split off. `count` is exact, so a processed
+  // entry's stale link to the first still-shared entry is never followed.
   @discardableResult
-  public func drain(memory: borrowing MemoryComposition) -> Int {
-    let taken = unsafe index.pointee.released.exchange(0, ordering: .acquiringAndReleasing)
-    guard taken != 0 else { return 0 }
+  public func drain(
+    memory: borrowing MemoryComposition, pinLimit: Int, pageLimit: Int
+  ) -> PortRingDrainBatch {
+    let (taken, batchCount, batchPages) = takeReleased(
+      pinLimit: pinLimit, pageLimit: pageLimit)
+    guard taken != 0 else {
+      return PortRingDrainBatch(pins: 0, pages: 0, remaining: needsDrain)
+    }
     var next = taken
-    while next != 0 {
+    var considered = 0
+    var pagesDrained = 0
+    while next != 0, considered < batchCount {
       let at = next - 1
       next = unsafe slots[at].nextReleased.load(ordering: .relaxed)
-      unsafe mapping.unmap(address: address(slots[at].block), length: slots[at].pages * pageSize)
+      let count = unsafe slots[at].pages
+      pagesDrained += count
+      unsafe mapping.unmap(address: address(slots[at].block), length: count * pageSize)
+      considered += 1
     }
+    precondition(pagesDrained == batchPages, "a detached released-pin prefix changed geometry")
     mapping.settle()
     next = taken
     var drained = 0
-    while next != 0 {
+    while next != 0, drained < batchCount {
       let at = next - 1
       next = unsafe slots[at].nextReleased.load(ordering: .relaxed)
       let first = unsafe slots[at].firstPage
@@ -518,6 +638,33 @@ public struct PortRingPins: @unchecked Sendable {
       unsafe index.pointee.live -= 1
       drained += 1
     }
-    return drained
+    precondition(drained == batchCount, "a detached released-pin prefix changed length")
+    return PortRingDrainBatch(
+      pins: drained, pages: pagesDrained, remaining: needsDrain)
+  }
+
+  /// Take every range released since the last drain out of the window, wait
+  /// until no processor reaches one, then unpin their pages; answers how
+  /// many pins that was. Memory worker only. An object whose destruction
+  /// waited for its pin can be destroyed after this
+  /// (`MemoryComposition.reclaimRetiredBindings`).
+  /// `drain(memory:pinLimit:pageLimit:)` with pages bounded only by the
+  /// pins themselves. The pin-only form is for workers whose budget is a
+  /// count of port destructions rather than translation work.
+  // Invariant: as the pin-and-page form with an unlimited page budget.
+  @discardableResult
+  public func drain(memory: borrowing MemoryComposition, limit: Int) -> PortRingDrainBatch {
+    drain(memory: memory, pinLimit: limit, pageLimit: .max)
+  }
+
+  /// Take every range released since the last drain out of the window, wait
+  /// until no processor reaches one, then unpin their pages; answers how
+  /// many pins that was. Memory worker only. An object whose destruction
+  /// waited for its pin can be destroyed after this
+  /// (`MemoryComposition.reclaimRetiredBindings`).
+  // Invariant: as `drain(memory:pinLimit:pageLimit:)` with unlimited budgets.
+  @discardableResult
+  public func drain(memory: borrowing MemoryComposition) -> Int {
+    drain(memory: memory, pinLimit: .max, pageLimit: .max).pins
   }
 }

@@ -103,8 +103,12 @@ extension KernelFileContext: FileIoContext {
         port: port, object: found.view.koid, name: file, key: key, kind: Self.completionIo)
     else { return portRefusal(port).map(outcome) ?? .quotaExceeded }
     let view = found.view
-    // What mappings changed is in the file before it is read or overwritten.
-    _ = settle(view)
+    // What mappings changed is in the file before it is read or overwritten;
+    // when it cannot be written back, the call does not run on stale bytes.
+    guard settle(view) else {
+      complete(reservation, .failed(FileCode.ioFailed))
+      return .submitted
+    }
     var context = self
     let range = calls.userRange
     let ran = calls.machine.withMount(volume: view.volume, mount: view.mount) {
@@ -242,43 +246,45 @@ extension KernelFileContext: FileIoContext {
       port: port, object: view.koid, name: file, key: key, kind: Self.completionIo)
     {
       let context = self
-      _ = settle(view)
-      let ran = machine.withMount(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
-        var done: UInt64 = 0
-        var failure: UInt32? = nil
-        if write {
-          guard length <= UInt64(Int.max) else { return .failed(FileCode.outOfRange) }
-          var inputFailed = false
-          let written = unsafe mount.namespace.writeFile(
-            in: &mount.volume, file: found.file, offset: offset, count: Int(length),
-            mergePage: mount.merge, limit: mount.fileSizeLimit
-          ) { at, piece in
-            guard
-              unsafe machine.copyMemory(
-                header, offset: memoryOffset + UInt64(at), bytes: piece, store: false)
-            else {
-              inputFailed = true
-              return false
+      var ran: FileAnswer? = .failed(FileCode.ioFailed)
+      if settle(view) {
+        ran = machine.withMount(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
+          var done: UInt64 = 0
+          var failure: UInt32? = nil
+          if write {
+            guard length <= UInt64(Int.max) else { return .failed(FileCode.outOfRange) }
+            var inputFailed = false
+            let written = unsafe mount.namespace.writeFile(
+              in: &mount.volume, file: found.file, offset: offset, count: Int(length),
+              mergePage: mount.merge, limit: mount.fileSizeLimit
+            ) { at, piece in
+              guard
+                unsafe machine.copyMemory(
+                  header, offset: memoryOffset + UInt64(at), bytes: piece, store: false)
+              else {
+                inputFailed = true
+                return false
+              }
+              return true
             }
-            return true
+            switch written {
+            case .success(let count): done = UInt64(count)
+            case .failure(let error):
+              failure = inputFailed ? FileCode.outOfRange : FileCode.of(error)
+            }
+          } else {
+            failure = unsafe context.transfer(
+              &mount, found.file, offset: offset, length: length, done: &done
+            ) { at, piece in
+              unsafe machine.copyMemory(header, offset: memoryOffset + at, bytes: piece, store: true)
+            }
           }
-          switch written {
-          case .success(let count): done = UInt64(count)
-          case .failure(let error):
-            failure = inputFailed ? FileCode.outOfRange : FileCode.of(error)
+          if write, done != 0 { context.modified(view) }
+          if done == 0, let failure {
+            return .failed(failure == FileCode.invalidArgument ? FileCode.outOfRange : failure)
           }
-        } else {
-          failure = unsafe context.transfer(
-            &mount, found.file, offset: offset, length: length, done: &done
-          ) { at, piece in
-            unsafe machine.copyMemory(header, offset: memoryOffset + at, bytes: piece, store: true)
-          }
+          return FileAnswer(result0: done)
         }
-        if write, done != 0 { context.modified(view) }
-        if done == 0, let failure {
-          return .failed(failure == FileCode.invalidArgument ? FileCode.outOfRange : failure)
-        }
-        return FileAnswer(result0: done)
       }
       let answer =
         unsafe ran
@@ -358,12 +364,14 @@ extension KernelFileContext: FileIoContext {
     // overwritten or copied; a clone copies its source as mappings have it.
     var settled = settle(view)
     if let source, !settle(source.view) { settled = false }
+    guard settled else {
+      if let reservation = reservation.take() { complete(reservation, .failed(FileCode.ioFailed)) }
+      return .submitted
+    }
     let ran = machine.withMount(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
       let error: TrfsNamespaceError?
       switch number {
       case TarwinCall.fileSync:
-        // A changed page that could not be written is not on the media.
-        guard settled else { return .failed(FileCode.ioFailed) }
         // TRFS publishes data and metadata together: both options are one
         // flush.
         error = mount.namespace.syncFile(in: mount.volume, file: found.file)

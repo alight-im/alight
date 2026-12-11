@@ -98,6 +98,17 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// The bounded hotplug evacuation pass budget this composition carries.
   public let evacuationThreadsPerPass: Int
 
+  /// The machine wake-alarm multiplex this composition pins for deep idle.
+  /// The machine has one alarm and boot decides which composition owns that
+  /// hardware resource; vending it here keeps the ownership choice in the
+  /// same boot operation that composes the idle states needing it. Merely
+  /// holding this object programs nothing: the hardware is claimed only
+  /// when the owner answers it from `idleWakeAlarm` and a processor
+  /// actually registers a timer-stopping idle wake. An owner that leaves
+  /// the platform default in place keeps the fail-closed architectural
+  /// wait exactly as before.
+  public let idleWakeAlarm: HostedKernelIdleWakeAlarm
+
   /// The pinned storage `scheduler` was composed in. It is never exposed:
   /// exposing it would let a caller invalidate the composition's lifetime
   /// rule while virtual CPUs are running.
@@ -198,6 +209,7 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     self.timerSlotsPerCPU = timerSlotsPerCPU
     self.waitEdges = waitEdges
     self.evacuationThreadsPerPass = evacuationThreadsPerPass
+    idleWakeAlarm = HostedKernelIdleWakeAlarm(machine: machine)
     self.storage = storage
     self.evacuationScanStorage = PinnedEvacuationScanStorage(count: evacuationThreadsPerPass)
     self.secondaryEntryAddress = entry

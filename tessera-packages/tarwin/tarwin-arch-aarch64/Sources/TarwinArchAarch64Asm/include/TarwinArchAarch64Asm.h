@@ -426,4 +426,12 @@ uint64_t tarwin_aarch64_read_amevcntr03(void);
 uint64_t tarwin_aarch64_guest_run(uint64_t state);
 void tarwin_aarch64_guest_vectors(void);
 
+/* Stopped-vCPU EL1 system-state transfer. state is the fixed twenty-three
+ * word ArmGuestSystemStateLayout image. CNTKCTL_EL1 and the two timer
+ * control/compare pairs are deliberately supplied by their exact primitives;
+ * these routines transfer the remaining core architectural words in that
+ * sparse layout. Validation and machine-shape admission are Swift-owned. */
+void tarwin_aarch64_guest_system_capture(uint64_t state);
+void tarwin_aarch64_guest_system_publish(uint64_t state);
+
 #endif

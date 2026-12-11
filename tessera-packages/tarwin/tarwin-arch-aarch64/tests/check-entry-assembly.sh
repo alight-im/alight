@@ -102,6 +102,8 @@ for symbol in \
   tarwin_aarch64_read_amevcntr03 \
   tarwin_aarch64_guest_run \
   tarwin_aarch64_guest_vectors \
+  tarwin_aarch64_guest_system_capture \
+  tarwin_aarch64_guest_system_publish \
   tarwin_aarch64_cache_clean_poc \
   tarwin_aarch64_read_ctr \
   tarwin_aarch64_cache_clean_poc_range \

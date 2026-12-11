@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TarwinIPCKernel
 import TarwinIPCMemory
 import TarwinMM
@@ -187,16 +188,16 @@ final class Harness {
 /// A kernel's memory serialization, as one thread.
 final class Gate: PortRingMemoryGate {
   let host: Harness
-  var entered = 0
-  var woken = 0
+  let entered = Atomic<Int>(0)
+  let woken = Atomic<Int>(0)
   init(host: Harness) { self.host = host }
   func withMemory(_ body: (borrowing MemoryComposition) -> PortRingPin) -> PortRingPin {
-    entered += 1
+    entered.wrappingAdd(1, ordering: .relaxed)
     return body(host.memory)
   }
   func withMemoryDrain(_ body: (borrowing MemoryComposition) -> Int) -> Int {
-    entered += 1
+    entered.wrappingAdd(1, ordering: .relaxed)
     return body(host.memory)
   }
-  func memoryNeedsDrain() { woken += 1 }
+  func memoryNeedsDrain() { woken.wrappingAdd(1, ordering: .relaxed) }
 }

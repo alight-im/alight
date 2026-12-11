@@ -122,6 +122,30 @@ final class ServerFileMemoryTests: XCTestCase {
     mapper.unmap(direct)
   }
 
+  func testAServerFileCallWhoseMappedWritebackFailsDoesNotRunStale() {
+    let host = CallHost(userBytes: 1 << 17)
+    let (server, id) = served(host, "settled", pattern(5, 8192))
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let handle = open(&c, c.serverRoot(), "settled")
+    let mapping = mapper.map(c.header(of: handle))!
+    XCTAssertTrue(mapper.write(mapping, page: 0, at: 12, [0x77]))
+
+    mapper.writebackWorks = false
+    let readList = c.put(words([c.address(4096), 1]), at: 2048)
+    let staleRead = c.submit(TarwinCall.fileRead, [handle, 12, readList, 1])
+    XCTAssertEqual(staleRead.error, 70)
+    XCTAssertEqual(staleRead.result0, 0)
+    XCTAssertEqual(write(&c, handle, [0x31], at: 4096).error, 70)
+
+    mapper.writebackWorks = true
+    XCTAssertEqual(read(&c, handle, 1, at: 12), [0x77])
+    XCTAssertEqual(server.nodes[id]!.bytes[12], 0x77)
+    XCTAssertEqual(write(&c, handle, [0x31], at: 4096).error, 0)
+    XCTAssertEqual(server.nodes[id]!.bytes[4096], 0x31)
+    mapper.unmap(mapping)
+  }
+
   func testMappingsOfAnUnchangedServerFileShareOneVersion() {
     let host = CallHost(userBytes: 1 << 17)
     let (server, _) = served(host, "image", pattern(9, 5000))

@@ -5413,4 +5413,110 @@ tarwin_aarch64_guest_exit:
     ret
 
 
+
+/* Guest EL1 system-register capture and publication (Tarwin section 23).
+ *
+ * void tarwin_aarch64_guest_system_capture(uint64_t *state)
+ * void tarwin_aarch64_guest_system_publish(const uint64_t *state)
+ *
+ * The sparse words are in ArmGuestSystemStateLayout order. These routines
+ * transfer every architectural word of that layout except CNTKCTL_EL1 and
+ * the physical/virtual timer control and compare registers, which already
+ * have exact validated primitives in GuestCounterControl.swift and
+ * GuestTimers.swift. CNTVOFF_EL2 is included here because it is per-vCPU
+ * translation of counter time rather than one of those timer frames.
+ *
+ * Capture is forward architectural order. Publication is reverse dependency
+ * order for the core registers: stack, PAR and counter-offset state first,
+ * identity/exception state next, translation tables before TCR, and SCTLR_EL1
+ * last. These are exact register transfers, not policy; machine-shape
+ * admission and serialization of the stopped vCPU are the validated Swift
+ * boundary. No host register is saved here: the composition owns switching
+ * host and guest ownership of these lower-level registers around the call.
+ */
+.balign 16
+.globl tarwin_aarch64_guest_system_capture
+tarwin_aarch64_guest_system_capture:
+    bti c
+    mrs x8, sctlr_el1
+    str x8, [x0, #0]
+    mrs x8, tcr_el1
+    str x8, [x0, #8]
+    mrs x8, ttbr0_el1
+    str x8, [x0, #16]
+    mrs x8, ttbr1_el1
+    str x8, [x0, #24]
+    mrs x8, mair_el1
+    str x8, [x0, #32]
+    mrs x8, amair_el1
+    str x8, [x0, #40]
+    mrs x8, esr_el1
+    str x8, [x0, #48]
+    mrs x8, far_el1
+    str x8, [x0, #56]
+    mrs x8, actlr_el1
+    str x8, [x0, #64]
+    mrs x8, cpacr_el1
+    str x8, [x0, #72]
+    mrs x8, tpidr_el0
+    str x8, [x0, #80]
+    mrs x8, tpidrro_el0
+    str x8, [x0, #88]
+    mrs x8, tpidr_el1
+    str x8, [x0, #96]
+    mrs x8, contextidr_el1
+    str x8, [x0, #104]
+    mrs x8, vbar_el1
+    str x8, [x0, #112]
+    mrs x8, cntvoff_el2
+    str x8, [x0, #160]
+    mrs x8, par_el1
+    str x8, [x0, #168]
+    mrs x8, sp_el0
+    str x8, [x0, #176]
+    ret
+
+.balign 16
+.globl tarwin_aarch64_guest_system_publish
+tarwin_aarch64_guest_system_publish:
+    bti c
+    ldr x8, [x0, #176]
+    msr sp_el0, x8
+    ldr x8, [x0, #168]
+    msr par_el1, x8
+    ldr x8, [x0, #160]
+    msr cntvoff_el2, x8
+    ldr x8, [x0, #112]
+    msr vbar_el1, x8
+    ldr x8, [x0, #104]
+    msr contextidr_el1, x8
+    ldr x8, [x0, #96]
+    msr tpidr_el1, x8
+    ldr x8, [x0, #88]
+    msr tpidrro_el0, x8
+    ldr x8, [x0, #80]
+    msr tpidr_el0, x8
+    ldr x8, [x0, #72]
+    msr cpacr_el1, x8
+    ldr x8, [x0, #64]
+    msr actlr_el1, x8
+    ldr x8, [x0, #56]
+    msr far_el1, x8
+    ldr x8, [x0, #48]
+    msr esr_el1, x8
+    ldr x8, [x0, #40]
+    msr amair_el1, x8
+    ldr x8, [x0, #32]
+    msr mair_el1, x8
+    ldr x8, [x0, #24]
+    msr ttbr1_el1, x8
+    ldr x8, [x0, #16]
+    msr ttbr0_el1, x8
+    ldr x8, [x0, #8]
+    msr tcr_el1, x8
+    ldr x8, [x0]
+    msr sctlr_el1, x8
+    isb
+    ret
+
 #endif /* __aarch64__ && __ELF__ */

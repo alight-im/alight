@@ -374,6 +374,254 @@ final class PortRingPinTests: XCTestCase {
     for handle in handles { XCTAssertTrue(host.memory.destroyObject(handle)) }
   }
 
+  /// A bounded drain splits exactly that many entries off the released list.
+  /// Entries outside the batch remain mapped and pinned, while the batch still
+  /// unmaps every one of its own translations before the one settlement and
+  /// before any frame is unpinned.
+  func testBoundedDrainLeavesTheRestPinnedAndSettlesBeforeUnpinning() {
+    let count = 4
+    let host = Harness(objects: count * 2, frames: 32, pins: count, windowPages: 16, objectPages: 2)
+    var tokens: [UInt64] = []
+    var handles: [MemoryObjectHandle] = []
+    for _ in 0..<count {
+      let (koid, handle) = host.object()
+      handles.append(handle)
+      guard let made = host.pin(koid, page: 0, pages: 2) else { return XCTFail("refused") }
+      tokens.append(made.pin)
+      XCTAssertFalse(host.memory.objects.decommit(handle, pageRange: 0..<2))
+    }
+    for token in tokens { XCTAssertTrue(host.pins.release(token)) }
+    host.events.removeAll()
+
+    let first = host.pins.drain(memory: host.memory, limit: 2)
+    XCTAssertEqual(first, PortRingDrainBatch(pins: 2, pages: 4, remaining: true))
+    XCTAssertEqual(host.pins.liveCount, 2)
+    XCTAssertEqual(host.pins.windowPagesInUse, 4)
+    XCTAssertTrue(host.pins.needsDrain)
+    // Releases stack newest first: the first batch is tokens 3 and 2, while
+    // tokens 1 and 0 are the entries left mapped and pinned outside it.
+    XCTAssertFalse(host.memory.objects.decommit(handles[0], pageRange: 0..<2))
+    XCTAssertFalse(host.memory.objects.decommit(handles[1], pageRange: 0..<2))
+    XCTAssertTrue(host.memory.objects.decommit(handles[2], pageRange: 0..<2))
+    XCTAssertTrue(host.memory.objects.decommit(handles[3], pageRange: 0..<2))
+    guard let settle = host.events.firstIndex(of: .settle) else { return XCTFail("no settlement") }
+    XCTAssertEqual(settle, 2)
+    XCTAssertEqual(host.events.prefix(settle).count, 2)
+    for event in host.events.prefix(settle) {
+      guard case .unmap = event else { return XCTFail("a batch unpin preceded settlement") }
+    }
+
+    let empty = host.pins.drain(memory: host.memory, limit: 0)
+    XCTAssertEqual(empty, PortRingDrainBatch(pins: 0, pages: 0, remaining: true))
+    XCTAssertEqual(host.pins.liveCount, 2)
+    let second = host.pins.drain(memory: host.memory, limit: 1)
+    XCTAssertEqual(second, PortRingDrainBatch(pins: 1, pages: 2, remaining: true))
+    XCTAssertEqual(host.pins.liveCount, 1)
+    let last = host.pins.drain(memory: host.memory, limit: 8)
+    XCTAssertEqual(last, PortRingDrainBatch(pins: 1, pages: 2, remaining: false))
+    XCTAssertFalse(host.pins.needsDrain)
+    XCTAssertTrue(host.memory.objects.decommit(handles[0], pageRange: 0..<2))
+    XCTAssertTrue(host.memory.objects.decommit(handles[1], pageRange: 0..<2))
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertEqual(host.pins.windowPagesInUse, 0)
+    XCTAssertTrue(host.mapped.isEmpty)
+    for handle in handles { XCTAssertTrue(host.memory.destroyObject(handle)) }
+
+    // Every drained slot can be used again, and the stale tokens still cannot
+    // release those new uses.
+    for token in tokens { XCTAssertFalse(host.pins.release(token)) }
+    for _ in 0..<count {
+      let fresh = host.object()
+      XCTAssertNotNil(host.pin(fresh.koid, page: 0, pages: 2))
+    }
+  }
+
+  /// Page budgets are enforced before admission rather than merely accounted
+  /// afterwards: a batch stops before the first entry that would exceed the
+  /// remaining page budget. The one exception is progress of the first entry
+  /// itself, so a ring larger than the budget is expensive but never
+  /// undrainable.
+  func testBoundedDrainAdmitsEntriesWithinThePageBudget() {
+    let host = Harness(objects: 3, frames: 32, pins: 3, windowPages: 16, objectPages: 4)
+    let oneObject = host.object()
+    let twoObject = host.object()
+    let fourObject = host.object()
+    guard let one = host.pin(oneObject.koid, page: 0, pages: 1),
+      let two = host.pin(twoObject.koid, page: 0, pages: 2),
+      let four = host.pin(fourObject.koid, page: 0, pages: 4)
+    else { return XCTFail("refused") }
+    // Newest first: four, then two, then one.
+    XCTAssertTrue(host.pins.release(one.pin))
+    XCTAssertTrue(host.pins.release(two.pin))
+    XCTAssertTrue(host.pins.release(four.pin))
+
+    let empty = host.pins.drain(memory: host.memory, pinLimit: 3, pageLimit: 0)
+    XCTAssertEqual(empty, PortRingDrainBatch(pins: 0, pages: 0, remaining: true))
+    let first = host.pins.drain(memory: host.memory, pinLimit: 3, pageLimit: 5)
+    XCTAssertEqual(first, PortRingDrainBatch(pins: 1, pages: 4, remaining: true))
+    XCTAssertFalse(host.memory.objects.decommit(oneObject.handle, pageRange: 0..<1))
+    XCTAssertFalse(host.memory.objects.decommit(twoObject.handle, pageRange: 0..<2))
+    XCTAssertTrue(host.memory.objects.decommit(fourObject.handle, pageRange: 0..<4))
+
+    let second = host.pins.drain(memory: host.memory, pinLimit: 3, pageLimit: 5)
+    XCTAssertEqual(second, PortRingDrainBatch(pins: 2, pages: 3, remaining: false))
+    XCTAssertTrue(host.memory.objects.decommit(oneObject.handle, pageRange: 0..<1))
+    XCTAssertTrue(host.memory.objects.decommit(twoObject.handle, pageRange: 0..<2))
+    XCTAssertFalse(host.pins.needsDrain)
+  }
+
+  func testAFirstRingLargerThanThePageBudgetStillDrainsOnce() {
+    let host = Harness(objects: 1, frames: 16, pins: 1, windowPages: 8, objectPages: 4)
+    let object = host.object()
+    guard let large = host.pin(object.koid, page: 0, pages: 4) else { return XCTFail("refused") }
+    XCTAssertTrue(host.pins.release(large.pin))
+    let batch = host.pins.drain(memory: host.memory, pinLimit: 1, pageLimit: 1)
+    XCTAssertEqual(batch, PortRingDrainBatch(pins: 1, pages: 4, remaining: false))
+    XCTAssertTrue(host.memory.objects.decommit(object.handle, pageRange: 0..<4))
+    XCTAssertFalse(host.pins.needsDrain)
+  }
+
+  /// `MemoryPortRings.drainPass` spends exactly its pin budget. It enters the
+  /// memory serialization once for one contiguous batch, reports exact page
+  /// work, and leaves the rest pending rather than letting a destruction
+  /// burst monopolize the memory worker.
+  func testDrainPassSpendsItsBudgetAndReportsExactWork() {
+    let count = 5
+    let host = Harness(objects: count, frames: 32, pins: count, windowPages: 16, objectPages: 2)
+    var tokens: [UInt64] = []
+    for _ in 0..<count {
+      let (koid, _) = host.object()
+      guard let made = host.pin(koid, page: 0, pages: 2) else { return XCTFail("refused") }
+      tokens.append(made.pin)
+    }
+    let gate = Gate(host: host)
+    let rings = MemoryPortRings(pins: host.pins, gate: gate)
+    for token in tokens { rings.unpin(token) }
+    XCTAssertEqual(gate.woken.load(ordering: .relaxed), count)
+    let enteredBefore = gate.entered.load(ordering: .relaxed)
+
+    let rest = rings.drainPass(pinBudget: 0)
+    XCTAssertEqual(rest, PortRingDrainPass(pins: 0, pages: 0, batches: 0, pending: true))
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), enteredBefore)
+    let noBudget = rings.drainBatch(pinLimit: 0, pageLimit: 8)
+    XCTAssertEqual(noBudget, PortRingDrainBatch(pins: 0, pages: 0, remaining: true))
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), enteredBefore)
+    let first = rings.drainPass(pinBudget: 2)
+    XCTAssertEqual(first, PortRingDrainPass(pins: 2, pages: 4, batches: 1, pending: true))
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), enteredBefore + 1)
+    XCTAssertEqual(host.pins.liveCount, 3)
+    let second = rings.drainPass(pinBudget: 3)
+    XCTAssertEqual(second, PortRingDrainPass(pins: 3, pages: 6, batches: 1, pending: false))
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), enteredBefore + 2)
+    XCTAssertFalse(rings.needsDrain)
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertTrue(host.mapped.isEmpty)
+  }
+
+  /// The pass's page budget is a real stop condition: once it is spent the
+  /// worker yields even when its pin budget and released backlog remain, and
+  /// the next pass resumes the still-mapped, still-pinned remainder.
+  func testDrainPassStopsWhenItsPageBudgetIsSpent() {
+    let count = 3
+    let host = Harness(objects: count, frames: 16, pins: count, windowPages: 8, objectPages: 2)
+    var tokens: [UInt64] = []
+    for _ in 0..<count {
+      let object = host.object()
+      guard let made = host.pin(object.koid, page: 0, pages: 2) else { return XCTFail("refused") }
+      tokens.append(made.pin)
+    }
+    let gate = Gate(host: host)
+    let rings = MemoryPortRings(pins: host.pins, gate: gate)
+    for token in tokens { rings.unpin(token) }
+
+    let first = rings.drainPass(pinBudget: 8, pageBudget: 4)
+    XCTAssertEqual(first, PortRingDrainPass(pins: 2, pages: 4, batches: 1, pending: true))
+    XCTAssertEqual(host.pins.liveCount, 1)
+    XCTAssertTrue(rings.needsDrain)
+    let second = rings.drainPass(pinBudget: 8, pageBudget: 4)
+    XCTAssertEqual(second, PortRingDrainPass(pins: 1, pages: 2, batches: 1, pending: false))
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertFalse(rings.needsDrain)
+  }
+
+  /// A release that completes while one batch is settling is not squeezed
+  /// into that batch after its translation ordering was fixed. The pass
+  /// observes it afterwards and drains it as a second serialized batch, so
+  /// each batch keeps the rule that every unmap precedes the settlement that
+  /// precedes its unpins.
+  func testDrainPassTakesAReleaseArrivingDuringSettleAsAnotherBatch() {
+    let host = Harness(objects: 2, frames: 16, pins: 2, windowPages: 8, objectPages: 2)
+    let firstObject = host.object()
+    let secondObject = host.object()
+    guard let first = host.pin(firstObject.koid, page: 0, pages: 2),
+      let second = host.pin(secondObject.koid, page: 0, pages: 2)
+    else { return XCTFail("refused") }
+    let gate = Gate(host: host)
+    let rings = MemoryPortRings(pins: host.pins, gate: gate)
+    rings.unpin(first.pin)
+    var releasedInSettle = false
+    host.onSettle = {
+      guard !releasedInSettle else { return }
+      releasedInSettle = true
+      rings.unpin(second.pin)
+    }
+
+    let pass = rings.drainPass(pinBudget: 4)
+    XCTAssertTrue(releasedInSettle)
+    XCTAssertEqual(pass, PortRingDrainPass(pins: 2, pages: 4, batches: 2, pending: false))
+    XCTAssertEqual(gate.woken.load(ordering: .relaxed), 2)
+    XCTAssertFalse(rings.needsDrain)
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertTrue(host.mapped.isEmpty)
+    host.onSettle = nil
+  }
+
+  /// Bounded passes preserve exactly-once draining under concurrent releases:
+  /// a batch is split off atomically, no winner's release is left behind by a
+  /// full pass budget, and stale second releases still change nothing.
+  func testBoundedPassesDrainConcurrentReleasesExactlyOnce() {
+    let count = 96
+    let host = Harness(
+      objects: count, frames: count * 2, pins: count, windowPages: count * 2, objectPages: 2)
+    host.recordsEvents = false
+    var tokens: [UInt64] = []
+    for _ in 0..<count {
+      let (koid, _) = host.object()
+      guard let made = host.pin(koid, page: 0, pages: 2) else { return XCTFail("refused") }
+      tokens.append(made.pin)
+    }
+    let gate = Gate(host: host)
+    let rings = MemoryPortRings(pins: host.pins, gate: gate)
+    let threads = 4
+    let finished = Atomic<Int>(0)
+    for thread in 0..<threads {
+      Thread.detachNewThread {
+        for at in stride(from: thread, to: tokens.count, by: threads) {
+          rings.unpin(tokens[at])
+          // A second release of the same token must be the losing edge.
+          rings.unpin(tokens[at])
+        }
+        finished.add(1, ordering: .relaxed)
+      }
+    }
+    var drained = 0
+    var pages = 0
+    var batches = 0
+    while finished.load(ordering: .relaxed) < threads || rings.needsDrain {
+      let pass = rings.drainPass(pinBudget: 3)
+      drained += pass.pins
+      pages += pass.pages
+      batches += pass.batches
+      if pass.pins == 0, finished.load(ordering: .relaxed) == threads, !rings.needsDrain { break }
+    }
+    XCTAssertEqual(drained, count)
+    XCTAssertEqual(pages, count * 2)
+    XCTAssertGreaterThanOrEqual(batches, (count + 2) / 3)
+    XCTAssertEqual(host.pins.liveCount, 0)
+    XCTAssertEqual(host.pins.windowPagesInUse, 0)
+    XCTAssertTrue(host.mapped.isEmpty)
+  }
+
   func testAMachinesTwoCallsReachThePinsThroughTheGate() {
     let host = Harness(objects: 4, frames: 32, pins: 4, windowPages: 16)
     // The Memory object as the object layer has it: a header with its koid.
@@ -390,7 +638,7 @@ final class PortRingPinTests: XCTestCase {
     let made = rings.pin(
       memory: UnsafePointer(header), offset: UInt64(pageBytes), length: UInt64(3 * pageBytes))
     guard case .pinned(let bytes, let pin) = made else { return XCTFail("refused") }
-    XCTAssertEqual(gate.entered, 1)
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), 1)
     bytes.storeBytes(of: 21, toByteOffset: 0, as: UInt64.self)
     XCTAssertEqual(host.read(handle, pageBytes), 21)
     // The worker is woken once for the release, and not for a stale token.
@@ -398,26 +646,26 @@ final class PortRingPinTests: XCTestCase {
     rings.unpin(pin)
     rings.unpin(pin)
     XCTAssertTrue(rings.needsDrain)
-    XCTAssertEqual(gate.woken, 1)
+    XCTAssertEqual(gate.woken.load(ordering: .relaxed), 1)
     XCTAssertEqual(rings.drain(), 1)
     XCTAssertFalse(rings.needsDrain)
-    XCTAssertEqual(gate.entered, 2)
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), 2)
 
     // A later pin of the same range is a new use of the table: its release
     // wakes the worker again and drains independently of the first use.
     let remade = rings.pin(
       memory: UnsafePointer(header), offset: UInt64(pageBytes), length: UInt64(3 * pageBytes))
     guard case .pinned(_, let secondPin) = remade else { return XCTFail("refused") }
-    XCTAssertEqual(gate.entered, 3)
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), 3)
     rings.unpin(pin)
     XCTAssertFalse(rings.needsDrain)
-    XCTAssertEqual(gate.woken, 1)
+    XCTAssertEqual(gate.woken.load(ordering: .relaxed), 1)
     rings.unpin(secondPin)
     XCTAssertTrue(rings.needsDrain)
-    XCTAssertEqual(gate.woken, 2)
+    XCTAssertEqual(gate.woken.load(ordering: .relaxed), 2)
     XCTAssertEqual(rings.drain(), 1)
     XCTAssertFalse(rings.needsDrain)
-    XCTAssertEqual(gate.entered, 4)
+    XCTAssertEqual(gate.entered.load(ordering: .relaxed), 4)
     XCTAssertTrue(host.memory.destroyObject(handle))
   }
 }
