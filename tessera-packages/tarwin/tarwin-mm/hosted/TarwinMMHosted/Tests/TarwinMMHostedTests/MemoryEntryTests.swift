@@ -27,7 +27,7 @@ import Darwin
   #expect(purgeable.entry.size == hostedPageSize)
 }
 
-@Test func anonymousRejectsEmptyAndUnroundableSizes() {
+@Test func anonymousRejectsEmptyUnroundableAndUnrepresentableSizes() {
   #expect(throws: HostedMemoryError.invalidRange) {
     try HostedMemoryEntry.anonymous(size: 0)
   }
@@ -36,6 +36,13 @@ import Darwin
   }
   #expect(throws: HostedMemoryError.invalidRange) {
     try HostedMemoryEntry.anonymous(size: UInt64.max - hostedPageSize + 2)
+  }
+  // This request does not overflow the rounding arithmetic itself, but the
+  // rounded page extent is one byte beyond the host's signed byte indexing.
+  // Both hosted backing implementations reject it before asking the host for
+  // an impossible object.
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try HostedMemoryEntry.anonymous(size: UInt64(Int.max) - hostedPageSize + 2)
   }
 }
 
@@ -51,6 +58,14 @@ import Darwin
   }
   #expect(throws: HostedMemoryError.invalidRange) {
     try entry.restricted(to: .read, offset: hostedPageSize / 2, size: hostedPageSize)
+  }
+}
+
+@Test func mapCommandsRejectEmptyProtection() throws {
+  let entry = try HostedMemoryEntry.anonymous(size: hostedPageSize)
+  #expect(throws: HostedMemoryError.invalidProtection) {
+    try HostedMapCommand(
+      address: 0, size: hostedPageSize, entry: entry, protection: [])
   }
 }
 

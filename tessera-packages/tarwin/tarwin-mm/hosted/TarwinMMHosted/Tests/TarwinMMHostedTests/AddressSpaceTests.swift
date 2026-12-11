@@ -85,6 +85,50 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(space.footprint == page)
 }
 
+@Test func writableFileWriteFirstFaultIsPrivateFromTheStart() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    buffer.initializeMemory(as: UInt8.self, repeating: 19)
+    return buffer.count
+  }
+  let rw: HostedProtection = [.read, .write]
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+
+  #expect(try space.fault(address: page, access: .write) == .mapped)
+  #expect(reads == 1)
+  let command = try #require(task.commands.first)
+  #expect(command.protection == rw)
+  #expect(space.footprint == page)
+
+  // A first write never passes through the shared cache page, so the private
+  // copy carries the pager bytes and a later read fault stays the same page.
+  let writable = try command.entry.mapLocally(protection: rw)
+  let pointer = try #require(UnsafeMutableRawPointer(bitPattern: UInt(writable.address)))
+  #expect(pointer.load(as: UInt8.self) == 19)
+  try [UInt8(55)].withUnsafeBytes { try writable.write($0) }
+  #expect(try space.fault(address: page, access: .read) == .notPresentOnHost)
+  #expect(task.commands.count == 1)
+  #expect(reads == 1)
+  #expect(pointer.load(as: UInt8.self) == 55)
+}
+
+@Test func readOnlyFileRegionNeverUpgradesForWrite() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  let backing = HostedFileBacking(size: page) { _, buffer in buffer.count }
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: .read)
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  #expect(try space.fault(address: page, access: .write) == .protection)
+  #expect(task.commands.count == 1)
+  #expect(task.commands.first?.protection == .read)
+  #expect(space.footprint == page)
+}
+
 @Test func writableFileReadFaultSharesCacheAndWriteUpgradesToPrivateCopy() throws {
   let page = hostedPageSize
   let task = TaskMappings()

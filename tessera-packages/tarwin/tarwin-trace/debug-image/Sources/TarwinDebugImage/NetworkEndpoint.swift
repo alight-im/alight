@@ -6,6 +6,11 @@
 // kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
+  /// The endpoint's only station identity. It must be a nonzero unicast MAC
+  /// and unicast IPv4 address and `port` must be nonzero; a composition that
+  /// cannot prove those facts has no usable debug socket. The endpoint then
+  /// fails closed by ignoring wire input rather than answering with a forged
+  /// or ambiguous identity.
   public let localMAC: DebugMacAddress
   public let localIPv4: UInt32
   public let port: UInt16
@@ -37,6 +42,34 @@ public enum DebugNetworkPhase: UInt8, Sendable, Equatable {
   case lastAck
 }
 
+private enum DebugTCPAcknowledgementState: UInt8 {
+  case duplicate
+  case complete
+  case invalid
+}
+
+/// TCP sequence ordering modulo 2^32. `left` is after `right` when their
+/// wrapping distance is positive and inside the half-range TCP can order.
+private func debugTCPSequenceAfter(_ left: UInt32, _ right: UInt32) -> Bool {
+  let distance = left &- right
+  return distance != 0 && distance < 0x8000_0000
+}
+
+/// A source Ethernet address is station evidence only when it is nonzero and
+/// not a group address. The integer spelling's first wire byte is bits 40–47.
+private func debugNetworkUnicastMAC(_ address: DebugMacAddress) -> Bool {
+  address != 0 && address & (UInt64(1) << 40) == 0
+}
+
+/// The endpoint has no DHCP, loopback or multicast semantics. Without a
+/// netmask it cannot know a subnet broadcast address, but the zero,
+/// loopback, multicast, broadcast and reserved ranges are never unicast peer
+/// evidence on this wire.
+private func debugNetworkUnicastIPv4(_ address: UInt32) -> Bool {
+  let first = address >> 24
+  return first != 0 && first != 127 && first < 224
+}
+
 /// The one-connection TCP endpoint. It is deliberately stop-and-wait: a
 /// debugger exchange is synchronous, and keeping exactly one sequence-consuming
 /// segment in fixed storage makes loss recovery exact without a reassembly or
@@ -59,6 +92,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
 
   private var inFlightFrame = InlineArray<1514, UInt8>(repeating: 0)
   private var inFlightFrameBytes: UInt64 = 0
+  private var inFlightStart: UInt32 = 0
   private var inFlightEnd: UInt32 = 0
   private var inFlightAt: UInt64 = 0
   private var inFlightRetries: UInt64 = 0
@@ -105,7 +139,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     receiveByte: (UInt8, inout DebugOutputBuffer) -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
-    guard length <= Self.maximumFrameBytes,
+    guard configurationUsable, length <= Self.maximumFrameBytes,
       let ethernet = parseDebugEthernetFrame(length: length, byte: byte)
     else { return }
     guard ethernet.destination == configuration.localMAC
@@ -179,6 +213,12 @@ public struct DebugNetworkEndpoint: ~Copyable {
     }
   }
 
+  private var configurationUsable: Bool {
+    debugNetworkUnicastMAC(configuration.localMAC)
+      && debugNetworkUnicastIPv4(configuration.localIPv4)
+      && configuration.port != 0
+  }
+
   private func isBroadcast(_ address: DebugMacAddress) -> Bool {
     address & 0xffff_ffff_ffff == 0xffff_ffff_ffff
   }
@@ -197,6 +237,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     disconnectReported = false
     hasInFlight = false
     inFlightFrameBytes = 0
+    inFlightStart = 0
     inFlightEnd = 0
     inFlightAt = 0
     inFlightRetries = 0
@@ -209,7 +250,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
   ) {
     guard let arp = parseDebugArpPacket(length: ethernet.payloadBytes, byte: {
       byte(ethernet.payloadOffset + $0)
-    }), arp.operation == .request, arp.targetIPv4 == configuration.localIPv4
+    }), arp.operation == .request, arp.targetIPv4 == configuration.localIPv4,
+      arp.senderMAC == ethernet.source,
+      arp.senderMAC != configuration.localMAC, arp.senderIPv4 != configuration.localIPv4,
+      debugNetworkUnicastMAC(arp.senderMAC), debugNetworkUnicastIPv4(arp.senderIPv4)
     else { return }
 
     var frame = InlineArray<60, UInt8>(repeating: 0)
@@ -239,13 +283,17 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard ethernet.destination == configuration.localMAC,
+      ethernet.source != configuration.localMAC,
+      debugNetworkUnicastMAC(ethernet.source),
       let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
         byte(ethernet.payloadOffset + $0)
       }), ipv4.proto == 6, ipv4.destination == configuration.localIPv4,
+      ipv4.source != configuration.localIPv4,
+      debugNetworkUnicastIPv4(ipv4.source),
       let tcp = parseDebugTCPSegment(
         length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
         byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }),
-      tcp.destinationPort == configuration.port
+      tcp.destinationPort == configuration.port, tcp.sourcePort != 0
     else { return }
 
     let tcpBase = ethernet.payloadOffset + ipv4.payloadOffset
@@ -357,18 +405,25 @@ public struct DebugNetworkEndpoint: ~Copyable {
       tcp.sourcePort == peerPort
     else { return }
 
-    // A repeated SYN is answered by retransmitting the same SYN+ACK. This is
-    // the normal loss recovery of the handshake, not a new connection.
-    if tcp.flags & DebugTCPFlag.syn != 0, tcp.sequence &+ 1 == peerNext {
-      if hasInFlight { emitStoredFrame(emitFrame: emitFrame) }
+    // A repeated plain SYN is answered by retransmitting the same SYN+ACK.
+    // Every other SYN-bearing segment is handshake damage: this narrow server
+    // does not implement simultaneous open or late SYN reuse.
+    if tcp.flags & DebugTCPFlag.syn != 0 {
+      if tcp.flags == DebugTCPFlag.syn, tcp.payloadBytes == 0,
+        tcp.sequence &+ 1 == peerNext, hasInFlight
+      {
+        emitStoredFrame(emitFrame: emitFrame)
+      }
       return
     }
     if tcp.flags & DebugTCPFlag.rst != 0 {
-      resetState()
+      if tcp.sequence == peerNext {
+        resetState()
+      }
       return
     }
     guard tcp.flags & DebugTCPFlag.ack != 0,
-      tcp.acknowledgement == inFlightEnd
+      tcp.sequence == peerNext, tcp.acknowledgement == inFlightEnd
     else { return }
 
     clearInFlight()
@@ -395,6 +450,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
   ) {
     guard tcp.sourcePort == peerPort else { return }
     if tcp.flags & DebugTCPFlag.rst != 0 {
+      // A reset is connection evidence only at the exact next input
+      // sequence. An in-window but out-of-order reset is wire damage or loss
+      // evidence, never proof that the peer has torn down this connection.
+      guard tcp.sequence == peerNext else { return }
       if connected { reportDisconnect(disconnect) }
       // TCP never answers a reset with another reset. Whatever output still
       // waited on this connection is undeliverable as a byte stream because
@@ -406,10 +465,12 @@ public struct DebugNetworkEndpoint: ~Copyable {
     // The debug stream never uses urgent data. Ignoring it is a canonical
     // refusal: the peer retransmits without changing what the byte pump sees.
     guard tcp.flags & DebugTCPFlag.urg == 0, tcp.urgent == 0,
-      tcp.flags & DebugTCPFlag.ack != 0
+      tcp.flags & DebugTCPFlag.syn == 0, tcp.flags & DebugTCPFlag.ack != 0
     else { return }
 
-    if hasInFlight, tcp.acknowledgement == inFlightEnd {
+    let acknowledgementState = tcpAcknowledgementState(tcp.acknowledgement)
+    guard acknowledgementState != .invalid else { return }
+    if acknowledgementState == .complete {
       clearInFlight()
       if phase == .lastAck {
         // The close completed. The transport was already disconnected when
@@ -460,9 +521,32 @@ public struct DebugNetworkEndpoint: ~Copyable {
     disconnect()
   }
 
+  /// Classify the peer's cumulative acknowledgement against the one
+  /// sequence-consuming segment this endpoint can have outstanding. An ACK
+  /// at or before the segment's first sequence number is ordinary duplicate
+  /// loss evidence. One inside the segment is impossible for the indivisible
+  /// frame that was sent, and one beyond its end acknowledges bytes the peer
+  /// was never sent; both are wire damage rather than stream input.
+  private func tcpAcknowledgementState(
+    _ acknowledgement: UInt32
+  ) -> DebugTCPAcknowledgementState {
+    if hasInFlight {
+      if acknowledgement == inFlightEnd { return .complete }
+      if debugTCPSequenceAfter(acknowledgement, inFlightEnd) { return .invalid }
+      if debugTCPSequenceAfter(acknowledgement, inFlightStart),
+        debugTCPSequenceAfter(inFlightEnd, acknowledgement)
+      {
+        return .invalid
+      }
+      return .duplicate
+    }
+    return debugTCPSequenceAfter(acknowledgement, localNext) ? .invalid : .duplicate
+  }
+
   private mutating func clearInFlight() {
     eraseInFlightFrame()
     hasInFlight = false
+    inFlightStart = 0
     inFlightEnd = 0
     inFlightRetries = 0
   }
@@ -556,6 +640,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     let total = max(Self.tcpHeaderAndIPv4AndEthernetBytes + amount, 60)
     inFlightFrame = frame
     inFlightFrameBytes = total
+    inFlightStart = localNext
     inFlightEnd = localNext &+ UInt32(truncatingIfNeeded: amount)
     localNext = inFlightEnd
     hasInFlight = true
@@ -577,6 +662,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     let total = max(Self.tcpHeaderAndIPv4AndEthernetBytes, 60)
     inFlightFrame = frame
     inFlightFrameBytes = total
+    inFlightStart = localNext
     inFlightEnd = localNext &+ sequenceBytes
     localNext = inFlightEnd
     hasInFlight = true

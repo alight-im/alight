@@ -204,11 +204,11 @@ final class WiredPressurePassTests: XCTestCase {
     XCTAssertEqual(client.read(object, offset: 0, count: 512), [UInt64](repeating: 0, count: 512))
   }
 
-  /// A scan refusal is not a memory-production outage. Once the pass clock is
-  /// between aging epochs, the same step can still purge volatile memory: no
-  /// aging occurs in that pass, so missing access evidence cannot make hot
-  /// memory cold by mistake.
-  func testAccessCollectionFailureDoesNotStopReclaimBetweenAgingEpochs() {
+  /// A pass between aging epochs does not scan access evidence at all: the
+  /// same step can still purge volatile memory because no aging occurs in it,
+  /// and even a machine whose scan would fail is never asked for evidence the
+  /// pass cannot use.
+  func testBetweenEpochReclaimDoesNotScanAccessEvidence() {
     guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
       return XCTFail("ownership fixture")
     }
@@ -222,6 +222,7 @@ final class WiredPressurePassTests: XCTestCase {
       agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
       productionEntry: true)
     XCTAssertEqual(pressure.step().measuredPass?.ranAgingEpoch, true)
+    XCTAssertEqual(host.memoryAccessCollections, 1)
 
     var client = Client(host)
     let object = client.create(pages: 1, options: MemoryCallConstants.optionDiscardable).first
@@ -232,6 +233,7 @@ final class WiredPressurePassTests: XCTestCase {
 
     guard let pass = step.measuredPass else { return XCTFail("between-epoch pass refused") }
     XCTAssertFalse(pass.ranAgingEpoch)
+    XCTAssertEqual(host.memoryAccessCollections, 1)
     XCTAssertEqual(pass.purged, 1)
     XCTAssertEqual(client.read(object, offset: 0, count: 512), [UInt64](repeating: 0, count: 512))
   }
@@ -259,11 +261,13 @@ final class WiredPressurePassTests: XCTestCase {
     let refused = pressure.step()
 
     XCTAssertNil(refused.measuredPass)
+    XCTAssertEqual(host.memoryAccessCollections, 1)
     XCTAssertEqual(ownership.statePointer.pointee.clock.epoch, 0)
     XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
 
     host.memoryAccessCollectionSucceeds = true
     let retried = pressure.step()
+    XCTAssertEqual(host.memoryAccessCollections, 2)
     XCTAssertEqual(retried.measuredPass?.ranAgingEpoch, true)
     XCTAssertEqual(retried.measuredPass?.purged, 1)
   }

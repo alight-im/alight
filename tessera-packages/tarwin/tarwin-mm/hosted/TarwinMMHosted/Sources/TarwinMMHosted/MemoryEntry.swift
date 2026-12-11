@@ -70,8 +70,9 @@ public final class HostedMemoryEntry {
 
   /// Anonymous zero-filled backing of at least `size` bytes. Positive
   /// partial-page requests round up to whole hosted pages; the entry's size is
-  /// that rounded page extent, whose bytes are all initially zero. Zero and
-  /// requests whose rounding overflows remain invalid.
+  /// that rounded page extent, whose bytes are all initially zero. Zero,
+  /// requests whose rounding overflows, and requests whose rounded extent
+  /// exceeds the host's signed byte indexing remain invalid.
   public static func anonymous(size: UInt64, purgeable: Bool = false) throws -> HostedMemoryEntry {
     guard let rounded = hostedAnonymousMemorySize(size) else { throw HostedMemoryError.invalidRange }
     let rw: HostedProtection = [.read, .write]

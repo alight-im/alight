@@ -171,13 +171,15 @@ extension KernelMemorySpace {
   /// evidence is the memory owner's own count rather than a stale reading
   /// taken outside the lock.
   ///
-  /// `agingEvidenceCollected` is the pressure thread's proof that
-  /// processor-walked access bits reached the memory owner before this pass.
-  /// When it is false and the pass clock would open an aging epoch, the pass
-  /// is refused before mutation rather than aging hot memory blind. When the
-  /// clock is between epochs no aging can occur, so reclamation and
-  /// maintenance still run: losing access evidence for that turn must not
-  /// make every means of memory production unavailable under pressure.
+  /// `collectAgingEvidence` brings processor-walked access bits into the
+  /// memory owner. It runs inside this same serialization and only when the
+  /// pass clock is about to open an aging epoch: between epochs the scan is
+  /// not needed at all, while at an epoch a false answer refuses the pass
+  /// before aging, reclamation or maintenance rather than aging hot memory
+  /// blind. Because the clock, free-page count, collection and aging share
+  /// one serialization, a memory
+  /// allocation cannot move the machine across a watermark between the scan
+  /// decision and the epoch it feeds.
   ///
   /// Nil means the composition owns no backing, the caller is not a thread
   /// that may sleep, or missing access evidence blocked an aging epoch;
@@ -191,16 +193,16 @@ extension KernelMemorySpace {
     watermarks: ReclaimWatermarks,
     swapEnabled: Bool,
     thresholds: ColdnessThresholds,
-    agingEvidenceCollected: Bool = true,
+    collectAgingEvidence: () -> Bool = { true },
     translations: T,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> VirtPressureMaintenanceReport? {
     let report: VirtPressureMaintenanceReport?? = serialized {
       guard let providers = unsafe composition.pointee.backingProviders else { return nil }
       let freePages = compositionFreeOrdinaryPages()
-      if !agingEvidenceCollected,
-        virtPressurePassOpensAgingEpoch(
-          clock: unsafe ownership.state.pointee.clock, freePages: freePages, watermarks: watermarks)
+      if virtPressurePassOpensAgingEpoch(
+        clock: unsafe ownership.state.pointee.clock, freePages: freePages, watermarks: watermarks),
+        !collectAgingEvidence()
       {
         return nil
       }

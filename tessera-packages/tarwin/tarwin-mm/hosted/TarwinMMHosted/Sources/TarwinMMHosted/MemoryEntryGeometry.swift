@@ -5,10 +5,14 @@
 // backing, not a byte-granular heap allocation.
 
 /// The whole-page allocation size of a positive anonymous memory-entry
-/// request, or nil when the request is empty or rounding would overflow the
-/// hosted byte count. The returned value is always a nonzero multiple of
-/// `hostedPageSize`.
+/// request, or nil when the request is empty, rounding would overflow the
+/// hosted byte count, or the rounded extent cannot be represented by the
+/// host's signed byte indexing. The last rule is part of the shared contract
+/// rather than a Linux implementation detail, so anonymous entries behave
+/// identically on both hosted backing implementations. The returned value is
+/// always a nonzero multiple of `hostedPageSize`.
 func hostedAnonymousMemorySize(_ size: UInt64) -> UInt64? {
   guard size != 0, size <= UInt64.max - (hostedPageSize - 1) else { return nil }
-  return (size + hostedPageSize - 1) / hostedPageSize * hostedPageSize
+  let rounded = (size + hostedPageSize - 1) / hostedPageSize * hostedPageSize
+  return rounded <= UInt64(Int.max) ? rounded : nil
 }

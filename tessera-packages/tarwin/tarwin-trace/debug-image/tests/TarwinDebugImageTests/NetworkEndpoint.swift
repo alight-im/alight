@@ -62,11 +62,13 @@ private func tcpChecksum(source: UInt32, destination: UInt32, segment: [UInt8]) 
 
 private func peerTCPFrame(
   sequence: UInt32, acknowledgement: UInt32, flags: UInt8, payload: [UInt8] = [],
-  options: [UInt8] = []
+  options: [UInt8] = [], sourcePort: UInt16 = endpointPeerPort,
+  sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
+  destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP
 ) -> [UInt8] {
   var tcp = [UInt8](repeating: 0, count: 20 + options.count + payload.count)
-  tcp[0] = UInt8(endpointPeerPort >> 8)
-  tcp[1] = UInt8(endpointPeerPort & 0xff)
+  tcp[0] = UInt8(sourcePort >> 8)
+  tcp[1] = UInt8(sourcePort & 0xff)
   tcp[2] = UInt8(endpointPort >> 8)
   tcp[3] = UInt8(endpointPort & 0xff)
   tcp[4] = UInt8(sequence >> 24)
@@ -83,18 +85,18 @@ private func peerTCPFrame(
   tcp[15] = 0
   for index in 0..<options.count { tcp[20 + index] = options[index] }
   for index in 0..<payload.count { tcp[20 + options.count + index] = payload[index] }
-  let sum = tcpChecksum(source: endpointPeerIP, destination: endpointLocalIP, segment: tcp)
+  let sum = tcpChecksum(source: sourceIP, destination: destinationIP, segment: tcp)
   tcp[16] = UInt8(sum >> 8)
   tcp[17] = UInt8(sum & 0xff)
 
   var frame = [UInt8](repeating: 0, count: 14 + 20 + tcp.count)
   writeDebugEthernetHeader(
-    destination: endpointLocalMAC, source: endpointPeerMAC, etherType: DebugEtherType.ipv4
+    destination: destinationMAC, source: sourceMAC, etherType: DebugEtherType.ipv4
   ) { frame[Int($0)] = $1 }
   for index in 0..<tcp.count { frame[34 + index] = tcp[index] }
   #expect(
     writeDebugIPv4Header(
-      source: endpointPeerIP, destination: endpointLocalIP, proto: 6,
+      source: sourceIP, destination: destinationIP, proto: 6,
       identification: 0x2000, timeToLive: 64, payloadBytes: UInt64(tcp.count)
     ) { frame[Int($0) + 14] = $1 })
   return frame
@@ -116,13 +118,15 @@ private func parseEndpointFrame(_ frame: [UInt8])
 }
 
 
-private func arpRequestFrame() -> [UInt8] {
+private func arpRequestFrame(
+  senderMAC: DebugMacAddress = endpointPeerMAC, senderIP: UInt32 = endpointPeerIP
+) -> [UInt8] {
   var frame = [UInt8](repeating: 0, count: 60)
   writeDebugEthernetHeader(
-    destination: 0xffff_ffff_ffff, source: endpointPeerMAC, etherType: DebugEtherType.arp
+    destination: 0xffff_ffff_ffff, source: senderMAC, etherType: DebugEtherType.arp
   ) { frame[Int($0)] = $1 }
   writeDebugArpPacket(
-    operation: .request, senderMAC: endpointPeerMAC, senderIPv4: endpointPeerIP,
+    operation: .request, senderMAC: senderMAC, senderIPv4: senderIP,
     targetMAC: 0, targetIPv4: endpointLocalIP
   ) { frame[Int($0) + 14] = $1 }
   return frame
@@ -176,10 +180,8 @@ private final class EndpointTransportBox {
 }
 
 private final class EndpointHarness {
-  var endpoint = DebugNetworkEndpoint(
-    configuration: DebugNetworkConfiguration(
-      localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
-      initialSequence: 5000, retransmitNanoseconds: 200))
+  var endpoint: DebugNetworkEndpoint
+  let initialSequence: UInt32
   var stream = DebugOutputBuffer()
   var emitted: [[UInt8]] = []
   var received: [UInt8] = []
@@ -188,6 +190,14 @@ private final class EndpointHarness {
   var connectAllowed = true
   var onConnect: (() -> Bool)?
   var reply: (UInt8) -> [UInt8] = { _ in [] }
+
+  init(initialSequence: UInt32 = 5000) {
+    self.initialSequence = initialSequence
+    endpoint = DebugNetworkEndpoint(
+      configuration: DebugNetworkConfiguration(
+        localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
+        initialSequence: initialSequence, retransmitNanoseconds: 200))
+  }
 
   func emit(_ length: UInt64, _ byte: (UInt64) -> UInt8) {
     var frame = [UInt8](repeating: 0, count: Int(length))
@@ -220,7 +230,9 @@ private final class EndpointHarness {
 
   func handshake() {
     receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
-    receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+    receive(
+      peerTCPFrame(
+        sequence: 1001, acknowledgement: initialSequence &+ 1, flags: DebugTCPFlag.ack))
   }
 }
 
@@ -1322,4 +1334,202 @@ func virtioNetDeviceTransmitFailureDiscardsTheDebugByteStream() {
   }
   #expect(afterFailure == .failed)
   #expect(state.resumes == 1)
+}
+
+@Test
+func networkEndpointRefusesPartialAndFutureAcknowledgements() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = { byte in byte == 97 ? [120, 121] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97]))
+  let outputStarted = harness.endpoint.outputInFlight
+  #expect(outputStarted)
+
+  let emittedBeforeDamage = harness.emitted.count
+  let receivedBeforeDamage = harness.received
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5002, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [98]))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5004, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [98]))
+  #expect(harness.received == receivedBeforeDamage)
+  #expect(harness.emitted.count == emittedBeforeDamage)
+
+  // An ACK at the in-flight segment's first sequence number is duplicate loss
+  // evidence, not damage; independent input on the peer sequence stream is
+  // still exact and is acknowledged while the output retransmission remains.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [98]))
+  #expect(harness.received == [97, 98])
+  #expect(harness.emitted.count == emittedBeforeDamage + 1)
+  let outputStillInFlight = harness.endpoint.outputInFlight
+  #expect(outputStillInFlight)
+
+  harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 5003, flags: DebugTCPFlag.ack))
+  let outputAcknowledged = !harness.endpoint.outputInFlight
+  #expect(outputAcknowledged)
+  #expect(harness.emitted.count == emittedBeforeDamage + 1)
+}
+
+@Test
+func networkEndpointAcknowledgementsCanCompleteAcrossSequenceWrap() {
+  let initial = UInt32.max - 1
+  let harness = EndpointHarness(initialSequence: initial)
+  harness.handshake()
+  harness.reply = { byte in byte == 97 ? [120, 121] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: initial &+ 1,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]))
+  let wrappedOutputStarted = harness.endpoint.outputInFlight
+  #expect(wrappedOutputStarted)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: initial &+ 3, flags: DebugTCPFlag.ack))
+  let wrappedOutputAcknowledged = !harness.endpoint.outputInFlight
+  #expect(wrappedOutputAcknowledged)
+}
+
+@Test
+func networkEndpointDoesNotCompleteHandshakeThroughSynAcknowledgementDamage() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  #expect(harness.emitted.count == 1)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 5001,
+      flags: DebugTCPFlag.syn | DebugTCPFlag.ack))
+  #expect(harness.emitted.count == 1)
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.connects == 0)
+}
+
+@Test
+func networkEndpointDoesNotCompleteHandshakeAtAWrongInputSequence() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.connects == 0)
+  #expect(harness.emitted.count == 1)
+}
+
+@Test
+func networkEndpointRefusesNonUnicastPeerEvidenceAndInvalidConfiguration() {
+  let zeroPort = EndpointHarness()
+  zeroPort.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn, sourcePort: 0))
+  let multicastMAC = EndpointHarness()
+  multicastMAC.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
+      sourceMAC: endpointMac(0x03, 0, 0, 0, 0, 2)))
+  let multicastIP = EndpointHarness()
+  multicastIP.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
+      sourceIP: endpointIP(224, 0, 0, 2)))
+  let localMAC = EndpointHarness()
+  localMAC.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
+      sourceMAC: endpointLocalMAC))
+  let localIP = EndpointHarness()
+  localIP.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
+      sourceIP: endpointLocalIP))
+  let peerEvidenceRejected = zeroPort.endpoint.phase == .listen && zeroPort.emitted.isEmpty
+    && multicastMAC.endpoint.phase == .listen && multicastMAC.emitted.isEmpty
+    && multicastIP.endpoint.phase == .listen && multicastIP.emitted.isEmpty
+    && localMAC.endpoint.phase == .listen && localMAC.emitted.isEmpty
+    && localIP.endpoint.phase == .listen && localIP.emitted.isEmpty
+  #expect(peerEvidenceRejected)
+
+  let invalidConfiguration = EndpointHarness()
+  invalidConfiguration.endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: 0,
+      initialSequence: 5000, retransmitNanoseconds: 200))
+  invalidConfiguration.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  let invalidMAC = EndpointHarness()
+  invalidMAC.endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointMac(0x03, 0, 0, 0, 0, 1), localIPv4: endpointLocalIP,
+      port: endpointPort, initialSequence: 5000, retransmitNanoseconds: 200))
+  invalidMAC.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
+      destinationMAC: endpointMac(0x03, 0, 0, 0, 0, 1)))
+  let invalidIP = EndpointHarness()
+  invalidIP.endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointLocalMAC, localIPv4: endpointIP(224, 0, 0, 1),
+      port: endpointPort, initialSequence: 5000, retransmitNanoseconds: 200))
+  invalidIP.receive(
+    peerTCPFrame(
+      sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
+      destinationIP: endpointIP(224, 0, 0, 1)))
+  let invalidConfigurationRejected = invalidConfiguration.endpoint.phase == .listen
+    && invalidConfiguration.emitted.isEmpty
+    && invalidMAC.endpoint.phase == .listen && invalidMAC.emitted.isEmpty
+    && invalidIP.endpoint.phase == .listen && invalidIP.emitted.isEmpty
+  #expect(invalidConfigurationRejected)
+}
+
+@Test
+func networkEndpointIgnoresResetUnlessItCarriesTheExactNextInputSequence() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001 &+ 4096, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+}
+
+@Test
+func networkEndpointDoesNotAnswerArpFromNonUnicastEvidence() {
+  let harness = EndpointHarness()
+  harness.receive(
+    arpRequestFrame(
+      senderMAC: endpointMac(0x03, 0, 0, 0, 0, 2), senderIP: endpointPeerIP))
+  harness.receive(
+    arpRequestFrame(
+      senderMAC: endpointPeerMAC, senderIP: endpointIP(224, 0, 0, 2)))
+  harness.receive(
+    arpRequestFrame(senderMAC: endpointLocalMAC, senderIP: endpointPeerIP))
+  harness.receive(
+    arpRequestFrame(senderMAC: endpointPeerMAC, senderIP: endpointLocalIP))
+  var mismatched = arpRequestFrame()
+  mismatched[11] = 3
+  harness.receive(mismatched)
+  #expect(harness.emitted.isEmpty)
 }

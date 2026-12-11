@@ -29,11 +29,16 @@ public protocol MemoryPressureHost: MemoryCallMachine {
   func reclamationWaitInterrupted() -> Bool
 
   /// Collect processor-walked access evidence into the memory object space
-  /// for the aging epoch about to run. Called with the memory lock held, in
-  /// the pressure thread; a composition with translation tables implements
-  /// it as `KernelMemorySpace.collectMemoryAccesses(translations:)`, and one
-  /// without processor-walked user tables answers true. False skips the
-  /// aging epoch rather than letting it age hot memory blind.
+  /// for the aging epoch about to run. Called with the memory lock held in
+  /// the pressure thread. In the wired measured composition the pass clock
+  /// asks for evidence only when it is opening an epoch, and false refuses
+  /// the whole pass before aging, reclamation or maintenance. A compatibility
+  /// composition that still owns aging outside that pass calls this before
+  /// each explicit or automatic aging epoch; false skips that epoch rather
+  /// than aging hot memory blind. A composition with translation tables
+  /// implements this as
+  /// `KernelMemorySpace.collectMemoryAccesses(translations:)`, and one
+  /// without processor-walked user tables answers true.
   @_semantics("tarwin.context.sleepable")
   func collectMemoryAccesses() -> Bool
 
@@ -925,18 +930,16 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     if wiredPass, let ownership = unsafe wiredOwnership, let watermarks = agingWatermarks,
       let thresholds = ColdnessThresholds(cold: compressionColdThreshold, coldest: swapColdThreshold)
     {
-      // Access evidence must be inside the memory owner before the pass's
-      // aging join reads it. The pass itself compares the collection result
-      // with its clock inside the memory serialization: an epoch that would
-      // age blind is refused before mutation, while a pass between epochs
-      // still reclaims because no aging can occur in it. A refused epoch is
-      // never reclamation exhaustion, so jetsam cannot escalate on a
-      // collection failure.
-      let collected = unsafe memory.pointee.serialized { host.collectMemoryAccesses() } ?? false
+      // Access evidence is collected by the pass itself inside the memory
+      // serialization, after its clock and live free-page count prove that
+      // an aging epoch is opening. Between epochs no scan runs; at an epoch
+      // a collection refusal blocks mutation, and that refusal is never
+      // reclamation exhaustion, so jetsam cannot escalate on a collection
+      // failure.
       if let pass = unsafe memory.pointee.virtPressureMaintenancePass(
         ownership: ownership.pointee, watermarks: watermarks,
         swapEnabled: swapAllowed(device), thresholds: thresholds,
-        agingEvidenceCollected: collected,
+        collectAgingEvidence: { host.collectMemoryAccesses() },
         translations: host.translations,
         invalidateDevice: { device, pasid, base, size in
           host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)

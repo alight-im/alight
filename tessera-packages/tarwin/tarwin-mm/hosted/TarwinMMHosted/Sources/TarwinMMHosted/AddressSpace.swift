@@ -16,7 +16,7 @@ public struct HostedMapCommand {
       address <= UInt64.max - size, entryOffset % hostedPageSize == 0,
       entryOffset <= entry.size, size <= entry.size - entryOffset
     else { throw HostedMemoryError.invalidRange }
-    guard protection.isValid, protection.isSubset(of: entry.protection) else {
+    guard protection.isValid, !protection.isEmpty, protection.isSubset(of: entry.protection) else {
       throw HostedMemoryError.invalidProtection
     }
     self.address = address
