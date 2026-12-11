@@ -70,6 +70,10 @@ public enum VirtioInputError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// How one host input service answers a complete status batch. Acceptance is
@@ -152,6 +156,38 @@ public struct VirtioInputDevice: Equatable, Sendable {
   }
 
   public mutating func selectFeatures(_ selection: UInt64) throws { try state.selectFeatures(selection) }
+
+  /// Reset the event queue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched. Buffered host input is not
+  /// queue state: events the device accepted but never placed into a driver
+  /// buffer survive the reset and are offered to the buffers posted after
+  /// re-enabling, exactly as they survive the queue simply having no posted
+  /// buffers. The status queue, the configuration select state and the
+  /// feature negotiation are untouched.
+  public mutating func resetEventQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioInputError.ringResetNotNegotiated
+    }
+    eventQueue.reset()
+    packedEventQueue.reset()
+  }
+
+  /// Reset the status queue under the same section 2.6.1 rules. A retained
+  /// status batch is dropped without completion exactly as device reset
+  /// cancels it: no event of a batch waiting on host acceptance was
+  /// consumed, so there is nothing to undo and no younger batch ever passed
+  /// it. The event queue and its buffered input are untouched.
+  public mutating func resetStatusQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioInputError.ringResetNotNegotiated
+    }
+    statusQueue.reset()
+    packedStatusQueue.reset()
+    retainedStatus = nil
+  }
 
   /// Driver configuration writes affect only `select` (offset 0) and
   /// `subsel` (offset 1). Touching any device-owned byte is a driver protocol

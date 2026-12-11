@@ -128,6 +128,10 @@ public enum VirtioGpuError: Error, Equatable, Sendable {
   /// The transport serviced a ring format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 @inline(__always) private func gpuWord32(_ bytes: [UInt8], _ at: Int) -> UInt32 {
@@ -555,6 +559,38 @@ public struct VirtioGpuDevice: Equatable, Sendable {
     controller.reset(backend: backend)
     events = 0
     retainedControl = nil
+    retainedCursor = nil
+  }
+
+  /// Reset the control queue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched. A command retained behind
+  /// display-service backpressure is dropped without completion exactly as
+  /// device reset cancels it — `.wait` means no image, backing pin,
+  /// scanout, cursor or accounting state changed — while the cursor queue,
+  /// controller state and display events are untouched.
+  public mutating func resetControlQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioGpuError.ringResetNotNegotiated
+    }
+    controlQueue.reset()
+    packedControlQueue.reset()
+    retainedControl = nil
+  }
+
+  /// Reset the cursor queue under the same section 2.6.1 rules. A retained
+  /// cursor command is cancelled without completion only because its
+  /// pre-commit `.wait` answer proves the display service consumed nothing;
+  /// the control queue and every committed resource, scanout and event fact
+  /// are untouched.
+  public mutating func resetCursorQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioGpuError.ringResetNotNegotiated
+    }
+    cursorQueue.reset()
+    packedCursorQueue.reset()
     retainedCursor = nil
   }
 

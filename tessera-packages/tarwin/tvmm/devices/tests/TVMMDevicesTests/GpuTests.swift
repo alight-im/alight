@@ -675,6 +675,53 @@ final class GpuTests: XCTestCase {
     XCTAssertEqual(try memory.readUInt32(at: 0x5000), 0x1100)
   }
 
+  func testControlQueueResetCancelsRetainedPreCommitCommand() throws {
+    guard var device = VirtioGpuDevice(
+      memoryLimit: 65_536, maxImages: 2,
+      scanouts: [VirtioGpuScanout(width: 64, height: 64, surface: 3)],
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringReset)
+    else { return XCTFail("valid GPU profile") }
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioFeature.ringReset)
+    let backend = RecordingGpuBackend()
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let command = gpuCreate()
+    try memory.writeBytes(at: 0x4000, bytes: command)
+    try descriptor(
+      memory, index: 0, address: 0x4000, length: UInt32(command.count), flags: 1, next: 1)
+    try descriptor(memory, index: 1, address: 0x5000, length: 256, flags: 2)
+    try publish(memory, layout: layout, head: 0)
+    backend.allocateAnswer = .wait
+
+    XCTAssertEqual(
+      try device.processControl(layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(device.controlQueue.nextAvailableIndex, 1)
+    XCTAssertEqual(backend.allocations.count, 1)
+    XCTAssertNil(device.controller.image(2))
+
+    try device.resetControlQueue()
+    XCTAssertEqual(device.controlQueue.nextAvailableIndex, 0)
+    XCTAssertEqual(device.packedControlQueue.nextAvailableIndex, 0)
+    XCTAssertEqual(backend.resetCalls, 0)
+    XCTAssertNil(device.controller.image(2))
+
+    backend.allocateAnswer = nil
+    XCTAssertEqual(
+      try device.processControl(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.allocations.count, 2)
+    XCTAssertEqual(device.controller.image(2)?.width, 8)
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000), 0x1100)
+
+    var unnegotiated = try initializedDevice()
+    XCTAssertThrowsError(try unnegotiated.resetControlQueue()) { error in
+      XCTAssertEqual(error as? VirtioGpuError, .ringResetNotNegotiated)
+    }
+  }
+
   func testGpuServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {
     let memory = ByteMemory(size: 0x8000)
     var splitOnly = try initializedDevice()

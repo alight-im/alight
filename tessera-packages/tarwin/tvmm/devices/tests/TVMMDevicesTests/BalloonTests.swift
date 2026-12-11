@@ -81,6 +81,28 @@ final class BalloonTests: XCTestCase {
     return device
   }
 
+  private func resettableDevice() throws -> VirtioBalloonDevice {
+    var device = VirtioBalloonDevice(
+      poisonValue: 0xaa,
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringReset)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioBalloonFeature.mustTellHost
+        | VirtioBalloonFeature.statisticsQueue | VirtioBalloonFeature.freePageHinting
+        | VirtioBalloonFeature.pagePoison | VirtioBalloonFeature.pageReporting
+        | VirtioFeature.ringReset)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
   private func publishReadable(
     _ memory: ByteMemory, layout: SplitVirtqueueLayout, bytes: [UInt8]
   ) throws {
@@ -193,6 +215,43 @@ final class BalloonTests: XCTestCase {
     XCTAssertTrue(backend.inflated.isEmpty)
     XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
     XCTAssertEqual(device.inflateQueue.nextAvailableIndex, 0)
+  }
+
+  func testInflateQueueResetCancelsOnlyThatRetainedMemoryTransfer() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = BalloonBackend()
+    var device = try resettableDevice()
+    device.setTargetPageCount(7)
+    try publishReadable(memory, layout: layout, bytes: bytesLE32(0x100))
+    backend.inflateAnswers = [.wait]
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(device.inflateQueue.nextAvailableIndex, 1)
+    try device.resetQueue(.inflate)
+
+    XCTAssertEqual(device.inflateQueue.nextAvailableIndex, 0)
+    XCTAssertEqual(device.packedInflateQueue.nextAvailableIndex, 0)
+    XCTAssertEqual(device.deflateQueue.nextAvailableIndex, 0)
+    XCTAssertEqual(device.targetPageCount, 7)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+    XCTAssertTrue(backend.inflated.isEmpty)
+
+    // Re-enable reuses the ring resources. Cancellation means the chain is
+    // parsed as new work rather than completed from the retained snapshot.
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(0x202))
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.inflateAttempts, [[0x100], [0x202]])
+    XCTAssertEqual(backend.inflated, [[0x202]])
+
+    var unnegotiated = try self.device()
+    XCTAssertThrowsError(try unnegotiated.resetQueue(.inflate)) { error in
+      XCTAssertEqual(error as? VirtioBalloonDeviceError, .ringResetNotNegotiated)
+    }
   }
 
   func testMalformedInflateBreaksQueueUntilReset() throws {

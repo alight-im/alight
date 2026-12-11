@@ -180,6 +180,10 @@ public enum VirtioSoundError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// A queue chain head retained inside the sound device behind definite host
@@ -209,6 +213,14 @@ public struct VirtioSoundDevice: Equatable, Sendable {
   public static let streamLimit = 64
   /// The device-wide pinned-I/O bound mirrored into payload validation.
   public static let ioByteLimit: UInt64 = 1 << 20
+
+  /// A virtqueue in the specification's wire order.
+  public enum Queue: Int, Equatable, Sendable {
+    case control = 0
+    case event = 1
+    case transmit = 2
+    case receive = 3
+  }
 
   public private(set) var state: VirtioDeviceState
   public private(set) var controlQueue: SplitVirtqueue
@@ -260,6 +272,43 @@ public struct VirtioSoundDevice: Equatable, Sendable {
     retainedTransmit = nil
     retainedReceive = nil
     retainedEvent = nil
+  }
+
+  /// Reset one virtqueue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched.
+  ///
+  /// What the reset drops is exactly ring state. Control commands complete
+  /// inside their service call. Transmit and receive frames retained behind
+  /// host backpressure are dropped without completion exactly as device
+  /// reset cancels them: `.wait` means the host consumed or produced no
+  /// frame bytes. The event queue's long-held buffer is also queue state;
+  /// resetting the queue cancels it without fabricating a notification.
+  /// Stream state committed through control commands, every other queue
+  /// and the feature negotiation are untouched.
+  public mutating func resetQueue(_ queue: Queue) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioSoundError.ringResetNotNegotiated
+    }
+    switch queue {
+    case .control:
+      controlQueue.reset()
+      packedControlQueue.reset()
+    case .event:
+      eventQueue.reset()
+      packedEventQueue.reset()
+      retainedEvent = nil
+    case .transmit:
+      transmitQueue.reset()
+      packedTransmitQueue.reset()
+      retainedTransmit = nil
+    case .receive:
+      receiveQueue.reset()
+      packedReceiveQueue.reset()
+      retainedReceive = nil
+    }
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {

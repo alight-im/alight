@@ -21,6 +21,10 @@ public enum VirtioPmemDeviceError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// Persistence backend behind virtio-pmem. The memory range itself is mapped
@@ -133,6 +137,31 @@ public struct VirtioPmemDevice: Equatable, Sendable {
   public mutating func reset(backend: any VirtioPmemBackend) -> Bool {
     guard backend.resetPersistentMemoryFlush() else { return false }
     state.reset()
+    requestQueue.reset()
+    packedRequestQueue.reset()
+    retainedRequest = nil
+    flushActive = false
+    return true
+  }
+
+  /// Reset the one request queue without touching the rest of the device,
+  /// the virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The queue's
+  /// available and used state returns to its default, including the broken
+  /// state a protocol violation latched: no further requests are executed
+  /// from it and nothing more is published or notified for it. Cancellation
+  /// of a retained chain and of the in-flight backing flush behind it is the
+  /// same ownership question device reset settles, so the backing service is
+  /// consulted exactly as there: false means the backing refused and the
+  /// queue, the retained chain, the flush generation and every other
+  /// device-visible fact remain exactly as they were. Feature negotiation,
+  /// device status and the region configuration are untouched either way.
+  @discardableResult
+  public mutating func resetQueue(backend: any VirtioPmemBackend) throws -> Bool {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioPmemDeviceError.ringResetNotNegotiated
+    }
+    guard backend.resetPersistentMemoryFlush() else { return false }
     requestQueue.reset()
     packedRequestQueue.reset()
     retainedRequest = nil

@@ -366,6 +366,10 @@ public enum VirtioFileSystemError: Error, Equatable, Sendable {
   /// The transport serviced a ring format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 public enum VirtioFileSystemQueueResult: Equatable, Sendable {
@@ -465,6 +469,35 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     initialized = false
     negotiatedDaxAlignment = nil
     sessionGeneration = 0
+  }
+
+  /// Reset one virtqueue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. Queue zero
+  /// is hiprio and one through `requestQueueCount` are normal request
+  /// queues, exactly as in service. The queue's available and used state
+  /// returns to its default, including the broken state a protocol
+  /// violation latched. A request retained behind folder-service
+  /// backpressure is dropped without completion exactly as device reset
+  /// cancels it — `.wait` means the service never started the operation,
+  /// so neither file-system state nor DAX authority can be lost — while
+  /// every other queue, the session generation, the negotiated byte order,
+  /// DAX window and initialization state are untouched.
+  public mutating func resetQueue(_ queueIndex: Int) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioFileSystemError.ringResetNotNegotiated
+    }
+    guard queueIndex >= 0 && queueIndex <= requestQueueCount else {
+      throw VirtioFileSystemError.invalidQueue
+    }
+    if queueIndex == 0 {
+      highPriorityQueue.reset()
+      packedHighPriorityQueue.reset()
+    } else {
+      requestQueues[queueIndex - 1].reset()
+      packedRequestQueues[queueIndex - 1].reset()
+    }
+    retainedChains[queueIndex] = nil
   }
 
   public mutating func writeStatus(_ value: UInt8, backend: any VirtioFileSystemBackend) throws {

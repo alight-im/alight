@@ -120,6 +120,10 @@ public enum VirtioBalloonDeviceError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// Traditional virtio memory balloon, device ID 5. The model owns the exact
@@ -213,6 +217,44 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     retainedInflate = nil
     retainedDeflate = nil
     retainedReporting = nil
+  }
+
+  /// Reset one virtqueue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched: no further requests are
+  /// executed from it and nothing more is published or notified for it. A
+  /// memory transfer retained behind definite pre-transfer backpressure is
+  /// dropped without completion exactly as device reset cancels it — no
+  /// page ownership moved while the answer was `.wait`, so cancellation
+  /// cannot lose memory — while every other queue, the target and actual
+  /// page counts, the hint command latch and the poison configuration are
+  /// untouched.
+  public mutating func resetQueue(_ queue: Queue) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioBalloonDeviceError.ringResetNotNegotiated
+    }
+    switch queue {
+    case .inflate:
+      inflateQueue.reset()
+      packedInflateQueue.reset()
+      retainedInflate = nil
+    case .deflate:
+      deflateQueue.reset()
+      packedDeflateQueue.reset()
+      retainedDeflate = nil
+    case .statistics:
+      statisticsQueue.reset()
+      packedStatisticsQueue.reset()
+    case .freePageHinting:
+      freePageQueue.reset()
+      packedFreePageQueue.reset()
+    case .freePageReporting:
+      reportingQueue.reset()
+      packedReportingQueue.reset()
+      retainedReporting = nil
+    }
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {

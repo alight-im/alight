@@ -112,6 +112,10 @@ public enum VirtioConsoleDeviceError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// virtio-console device ID 3, including port-zero data queues, multiport
@@ -224,6 +228,62 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     for index in pendingInput.indices { pendingInput[index] = [] }
     for index in retainedTransmit.indices { retainedTransmit[index] = nil }
     controlMessagesToDriver = []
+  }
+
+  /// Reset one port's receive or transmit data queue without touching the
+  /// rest of the device, the virtio 1.3 section 2.6.1 operation a transport
+  /// exposes through its queue-reset register when VIRTIO_F_RING_RESET is
+  /// negotiated. The queue's available and used state returns to its
+  /// default, including the broken state a protocol violation latched: no
+  /// further requests are executed from it and nothing more is published or
+  /// notified for it.
+  ///
+  /// What the reset drops is exactly ring state. A transmit retained behind
+  /// host backpressure is dropped without completion exactly as device reset
+  /// cancels it — false acceptance means no byte was consumed, so no
+  /// committed output is lost. Buffered host input is port state rather
+  /// than ring state: bytes the device accepted but never placed into a
+  /// driver buffer survive the reset and are offered to the buffers posted
+  /// after re-enabling, exactly as they survive the queue simply having no
+  /// posted buffers. The port table, the other queues, the control queues
+  /// and the geometry are untouched.
+  public mutating func resetPortQueue(port: UInt32, receive: Bool) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioConsoleDeviceError.ringResetNotNegotiated
+    }
+    guard validPort(port), ports[Int(port)].exists else {
+      throw VirtioConsoleDeviceError.portDoesNotExist
+    }
+    let index = Int(port)
+    if receive {
+      receiveQueues[index].reset()
+      packedReceiveQueues[index].reset()
+    } else {
+      transmitQueues[index].reset()
+      packedTransmitQueues[index].reset()
+      retainedTransmit[index] = nil
+    }
+  }
+
+  /// Reset one control queue under the same section 2.6.1 rules. Control
+  /// messages the device still owes the driver are device state, not ring
+  /// state: a port event already latched for the control receive queue is
+  /// not uncommitted by resetting that queue, exactly as it survives the
+  /// queue having no posted buffers; it is placed into the buffers posted
+  /// after re-enabling. A multiport device without the feature negotiated
+  /// still carries the queues; resetting them follows the same rules either
+  /// way.
+  public mutating func resetControlQueue(receive: Bool) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioConsoleDeviceError.ringResetNotNegotiated
+    }
+    if receive {
+      controlReceiveQueue.reset()
+      packedControlReceiveQueue.reset()
+    } else {
+      controlTransmitQueue.reset()
+      packedControlTransmitQueue.reset()
+    }
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {

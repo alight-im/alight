@@ -119,6 +119,10 @@ public enum VirtioIOMMUError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// One request or event buffer list in the ring format feature negotiation
@@ -328,6 +332,36 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     attachment = [:]
     pendingFaults = []
     // bypassConfiguration deliberately survives device reset (§5.13.4.2).
+  }
+
+  /// Reset the request queue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched. Requests execute atomically
+  /// inside their service call, so no request ownership is held across the
+  /// reset point; every domain, endpoint attachment, reserved-memory fact,
+  /// fault report and the event queue are untouched.
+  public mutating func resetRequestQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioIOMMUError.ringResetNotNegotiated
+    }
+    requestQueue.reset()
+    packedRequestQueue.reset()
+  }
+
+  /// Reset the event queue under the same section 2.6.1 rules. Event
+  /// buffers are consumed and completed inside one service call, so only
+  /// ring state and a broken latch return to the default. Fault reports are
+  /// device state rather than ring state: a pending fault survives exactly
+  /// as it survives the queue having no posted buffers and is published
+  /// into the buffers posted after re-enabling.
+  public mutating func resetEventQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioIOMMUError.ringResetNotNegotiated
+    }
+    eventQueue.reset()
+    packedEventQueue.reset()
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {

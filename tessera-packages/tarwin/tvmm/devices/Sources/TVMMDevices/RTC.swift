@@ -83,6 +83,10 @@ public enum VirtioRTCDeviceError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 private struct VirtioRTCAlarmState: Equatable, Sendable {
@@ -210,6 +214,43 @@ public struct VirtioRTCDevice: Equatable, Sendable {
 
   public mutating func selectFeatures(_ selection: UInt64) throws {
     try state.selectFeatures(selection)
+  }
+
+  /// Reset the request queue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched: no further requests are
+  /// executed from it and nothing more is published or notified for it. A
+  /// request chain retained behind clock-access backpressure is dropped
+  /// without completion exactly as device reset cancels it, while feature
+  /// negotiation, device status, every clock's alarm state and the alarm
+  /// queue are untouched.
+  public mutating func resetRequestQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioRTCDeviceError.ringResetNotNegotiated
+    }
+    requestQueue.reset()
+    packedRequestQueue.reset()
+    retainedRequest = nil
+  }
+
+  /// Reset the alarm queue without touching the rest of the device, under
+  /// the same section 2.6.1 rules as the request queue. The held buffer is
+  /// dropped without notification, but the expiration it waited on is alarm
+  /// state rather than queue state: a pending expiration stays pending and
+  /// is published into the next buffer the driver posts after re-enabling,
+  /// so the exactly-once notification cannot be lost by the reset itself.
+  /// Host timer generations are not invalidated either; the alarms they
+  /// belong to survive the queue exactly as they survive the queue having
+  /// no posted buffer.
+  public mutating func resetAlarmQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioRTCDeviceError.ringResetNotNegotiated
+    }
+    alarmQueue.reset()
+    packedAlarmQueue.reset()
+    heldAlarmChain = nil
   }
 
   private var alarmNegotiated: Bool {

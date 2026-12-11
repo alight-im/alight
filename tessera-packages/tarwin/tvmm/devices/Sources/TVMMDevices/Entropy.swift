@@ -26,6 +26,10 @@ public enum VirtioEntropyError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// What one request-queue service call did. `.waiting` means the chain head
@@ -74,6 +78,29 @@ public struct VirtioEntropyDevice: Equatable, Sendable {
     // Reset is the cancellation point of a retained request. `.wait` means
     // the entropy source produced nothing, so dropping the chain cannot lose
     // committed output.
+    retainedRequest = nil
+  }
+
+  /// Reset the one request queue without touching the rest of the device,
+  /// the virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The queue's
+  /// available and used state returns to its default, including the broken
+  /// state a protocol violation latched: no further requests are executed
+  /// from it and nothing more is published or notified for it. A chain
+  /// retained behind entropy-source backpressure is dropped without
+  /// completion exactly as device reset cancels it — `.wait` means the
+  /// source produced nothing, so no committed output is lost — while the
+  /// feature negotiation, the device status and every other device-visible
+  /// fact are untouched. Re-enabling the queue is the transport's ordinary
+  /// queue initialization, whose configuration this model observes on the
+  /// next service call. Servicing a queue whose reset was never negotiated
+  /// is composition misuse rather than guest input.
+  public mutating func resetQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioEntropyError.ringResetNotNegotiated
+    }
+    requestQueue.reset()
+    packedRequestQueue.reset()
     retainedRequest = nil
   }
 

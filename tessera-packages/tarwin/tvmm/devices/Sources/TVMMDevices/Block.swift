@@ -199,6 +199,10 @@ public enum VirtioBlockDeviceError: Error, Equatable, Sendable {
   case requestMissingStatusByte
   case invalidQueueIndex
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// What one request-queue service call did. `.waiting` means a validated
@@ -320,6 +324,30 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     // means the backend never started it, so forgetting the chain and its
     // snapshotted operation cannot drop committed storage work.
     for index in retainedRequests.indices { retainedRequests[index] = nil }
+  }
+
+  /// Reset one request queue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched: no further requests are
+  /// executed from it and nothing more is published or notified for it. A
+  /// request retained behind definite pre-operation backpressure is dropped
+  /// without completion exactly as device reset cancels it — `.wait` means
+  /// the backend never started the operation, so no committed storage work
+  /// is lost — while every other queue, the writeback state and the device
+  /// configuration are untouched. The index is the virtio queue index, so a
+  /// queue beyond the negotiated count is as invalid here as in service.
+  public mutating func resetQueue(queue index: Int) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioBlockDeviceError.ringResetNotNegotiated
+    }
+    guard index >= 0, index < queueCount else {
+      throw VirtioBlockDeviceError.invalidQueueIndex
+    }
+    queues[index].reset()
+    packedQueues[index].reset()
+    retainedRequests[index] = nil
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {

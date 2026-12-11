@@ -185,6 +185,25 @@ final class FileSystemTests: XCTestCase {
       backend: backend)
   }
 
+  private func initializedDeviceWithRingReset(_ device: inout VirtioFileSystemDevice) throws {
+    let backend = RecordingFileSystemBackend()
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue, backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue,
+      backend: backend)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioFeature.ringReset)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue,
+      backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue,
+      backend: backend)
+  }
+
   private func negotiate(
     _ device: inout VirtioFileSystemDevice, _ harness: QueueHarness,
     backend: RecordingFileSystemBackend, order: VirtioFuseByteOrder = .little,
@@ -716,6 +735,72 @@ final class FileSystemTests: XCTestCase {
       .completed(interrupt: true))
     XCTAssertEqual(backend.requests[2].unique, 22)
     XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(4) + 12), 0x62)
+  }
+
+  func testQueueResetCancelsOnlyThatQueuesRetainedRequest() throws {
+    var device = try XCTUnwrap(makeDevice(
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringReset))
+    try initializedDeviceWithRingReset(&device)
+    let backend = RecordingFileSystemBackend()
+    let negotiationHarness = QueueHarness()
+    let firstHarness = QueueHarness()
+    let secondHarness = QueueHarness()
+
+    XCTAssertEqual(
+      try negotiate(&device, negotiationHarness, backend: backend), .completed(interrupt: true))
+    XCTAssertTrue(device.sessionInitialized)
+
+    let firstInput = fuseInput(opcode: 1, unique: 21, payload: [1])
+    // FUSE_INIT consumes the first available entry of normal request queue 1
+    // even when the test harness uses a separate memory image for it.
+    try firstHarness.publish(input: firstInput, availableIndex: 2)
+    try secondHarness.publish(input: fuseInput(opcode: 1, unique: 22, payload: [2]))
+    backend.answers = [.wait, .wait]
+    XCTAssertEqual(
+      try device.process(
+        queue: 1, layout: firstHarness.layout, memory: firstHarness.memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(
+      try device.process(
+        queue: 2, layout: secondHarness.layout, memory: secondHarness.memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.requests.map(\.unique), [21, 22])
+    XCTAssertEqual(device.requestQueues[0].nextAvailableIndex, 2)
+    XCTAssertEqual(device.requestQueues[1].nextAvailableIndex, 1)
+
+    try device.resetQueue(1)
+    XCTAssertEqual(device.requestQueues[0].nextAvailableIndex, 0)
+    XCTAssertEqual(device.requestQueues[1].nextAvailableIndex, 1)
+    XCTAssertEqual(backend.deviceResetCalls, 0)
+    XCTAssertTrue(device.sessionInitialized)
+
+    backend.answers = [.reply([])]
+    XCTAssertEqual(
+      try device.process(
+        queue: 2, layout: secondHarness.layout, memory: secondHarness.memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.requests.map(\.unique), [21, 22, 22])
+
+    // Queue reset cancels the pre-transfer operation. When the driver
+    // re-enables the queue it reinitializes the ring and may offer the request
+    // again as new work; it is not retained inside the device across reset.
+    try firstHarness.publish(input: firstInput)
+    backend.answers = [.reply([])]
+    XCTAssertEqual(
+      try device.process(
+        queue: 1, layout: firstHarness.layout, memory: firstHarness.memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.requests.map(\.unique), [21, 22, 22, 21])
+
+    var unnegotiated = try XCTUnwrap(makeDevice())
+    try initializedDevice(&unnegotiated)
+    XCTAssertThrowsError(try unnegotiated.resetQueue(1)) { error in
+      XCTAssertEqual(error as? VirtioFileSystemError, .ringResetNotNegotiated)
+    }
+    XCTAssertThrowsError(try device.resetQueue(3)) { error in
+      XCTAssertEqual(error as? VirtioFileSystemError, .invalidQueue)
+    }
   }
 
   func testFileSystemServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {

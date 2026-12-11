@@ -140,6 +140,10 @@ public enum VirtioVsockError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// The transmit ownership answer of the connection backend. `.completed`
@@ -265,6 +269,53 @@ public struct VirtioVsockDevice: Equatable, Sendable {
     pendingReceiveBytes = 0
     pendingEvents = []
     retainedTransmit = nil
+  }
+
+  /// Reset the receive queue without touching the rest of the device, the
+  /// virtio 1.3 section 2.6.1 operation a transport exposes through its
+  /// queue-reset register when VIRTIO_F_RING_RESET is negotiated. The
+  /// queue's available and used state returns to its default, including the
+  /// broken state a protocol violation latched. Buffers are consumed and
+  /// completed inside one service call, even when a packet does not fit, so
+  /// no receive chain ownership crosses the reset point. Packets already
+  /// accepted into the device's additional rx resources are device state,
+  /// not ring state: they survive exactly as they survive the queue having
+  /// no posted buffers and are placed into the buffers posted after
+  /// re-enabling.
+  public mutating func resetReceiveQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioVsockError.ringResetNotNegotiated
+    }
+    receiveQueue.reset()
+    packedReceiveQueue.reset()
+  }
+
+  /// Reset the transmit queue under the same section 2.6.1 rules. A packet
+  /// retained behind backend or rx-resource backpressure is dropped without
+  /// completion exactly as device reset cancels it — `.wait` means neither
+  /// the packet nor its descriptor chain changed ownership — while receive
+  /// packets and events already accepted by the device, the guest CID and
+  /// the feature negotiation are untouched.
+  public mutating func resetTransmitQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioVsockError.ringResetNotNegotiated
+    }
+    transmitQueue.reset()
+    packedTransmitQueue.reset()
+    retainedTransmit = nil
+  }
+
+  /// Reset the event queue under the same section 2.6.1 rules. Event
+  /// buffers are consumed and completed inside one service call, so only
+  /// ring state and a broken latch return to the default. A pending
+  /// transport-reset event is device state rather than ring state and is
+  /// published into the buffers posted after re-enabling.
+  public mutating func resetEventQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioVsockError.ringResetNotNegotiated
+    }
+    eventQueue.reset()
+    packedEventQueue.reset()
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {

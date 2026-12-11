@@ -46,6 +46,10 @@ public enum VirtioNetworkError: Error, Equatable, Sendable {
   /// The transport serviced a queue format feature negotiation did not
   /// select. This is composition misuse rather than guest input.
   case ringModeNotNegotiated
+  /// The transport reset a queue although VIRTIO_F_RING_RESET was not
+  /// negotiated. This is composition misuse rather than guest input: the
+  /// transport must not expose its queue-reset register without the feature.
+  case ringResetNotNegotiated
 }
 
 /// One packet at the device/link boundary. A segmented packet is still the
@@ -395,6 +399,68 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     for i in pendingReceive.indices { pendingReceive[i] = [] }
     for i in retainedTransmit.indices { retainedTransmit[i] = nil }
     for i in pendingReceiveBuffers.indices { pendingReceiveBuffers[i] = [] }
+  }
+
+  /// Reset one receive or transmit data virtqueue without touching the rest
+  /// of the device, the virtio 1.3 section 2.6.1 operation a transport
+  /// exposes through its queue-reset register when VIRTIO_F_RING_RESET is
+  /// negotiated. The queue's available and used state returns to its
+  /// default, including the broken state a protocol violation latched: no
+  /// further requests are executed from it and nothing more is published or
+  /// notified for it.
+  ///
+  /// What the reset drops is exactly ring state. A transmit retained behind
+  /// link backpressure is dropped without completion exactly as device reset
+  /// cancels it — `.wait` means the link never consumed the packet — and
+  /// mergeable receive buffers popped but never published are dropped the
+  /// same way, while the packet they were gathered for stays in the
+  /// device: host packets are receive state of the device, not of the ring,
+  /// exactly as they are while the queue simply has no posted buffers, so
+  /// the packet is filled into the buffers posted after re-enabling. The
+  /// queue's coalescing state returns to the class parameters of its
+  /// direction, the state virtio gives a queue when it is enabled; whether
+  /// the reset momentarily holds that or the zero state is unobservable
+  /// because a per-queue coalescing query is defined only for an enabled
+  /// virtqueue. Every other queue, the pair-enable state, the filters, the
+  /// steering and RSS state and the class parameters are untouched. The
+  /// pair may be any pair the device was built with: resetting a pair the
+  /// multiqueue state does not currently enable is legal transport use and
+  /// resets only that pair's dormant ring state.
+  public mutating func resetQueue(receive: Bool, queuePair: Int) throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioNetworkError.ringResetNotNegotiated
+    }
+    guard queuePair >= 0, queuePair < maximumQueuePairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    if receive {
+      receiveQueues[queuePair].reset()
+      packedReceiveQueues[queuePair].reset()
+      pendingReceiveBuffers[queuePair] = []
+      receiveCoalescing[queuePair].reset()
+      receiveCoalescing[queuePair].setParameters(receiveCoalescingClass, nowMicroseconds: 0)
+    } else {
+      transmitQueues[queuePair].reset()
+      packedTransmitQueues[queuePair].reset()
+      retainedTransmit[queuePair] = nil
+      transmitCoalescing[queuePair].reset()
+      transmitCoalescing[queuePair].setParameters(transmitCoalescingClass, nowMicroseconds: 0)
+    }
+  }
+
+  /// Reset the control virtqueue under the same section 2.6.1 rules. The
+  /// controlq carries no backpressure state — every command completes inside
+  /// the service call that consumed it — so only its ring positions and a
+  /// broken latch return to the default. The configuration the command
+  /// stream committed, including class and per-queue coalescing parameters,
+  /// is device state and survives exactly as virtio's command semantics
+  /// define it.
+  public mutating func resetControlQueue() throws {
+    guard state.acceptedFeatures & VirtioFeature.ringReset != 0 else {
+      throw VirtioNetworkError.ringResetNotNegotiated
+    }
+    controlQueue.reset()
+    packedControlQueue.reset()
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {
