@@ -148,8 +148,18 @@ machine's actions in their contract order.
 group 19 (NIST P-256). Two password-element derivations exist and scan
 evidence chooses between them, because the wire never carries the
 choice: hash-to-element (`HashToElement.swift`) when the BSS membership
-selector requires it or the band is 6 GHz, hunting-and-pecking
-otherwise. H2E seeds the password under the SSID through HKDF, expands
+selector requires it, the band is 6 GHz or the network's extended RSN
+capabilities offer it in transition mode, hunting-and-pecking only
+without that evidence. Element 244 is exact singleton security evidence:
+bits 0...3 of its first octet encode the capability-field length minus
+one, bit 5 is the H2E capability, bytes after that encoded field are
+forward-extension space, and a length running beyond the element or a
+duplicate element refuses the announcement rather than letting a network
+make the derivation ambiguous. The station's SAE association request
+carries the one-octet element with its own H2E bit as exact security
+capability evidence after the scan-driven derivation choice; WPA2
+associations omit it because they carry no nonzero extended RSN
+capability. H2E seeds the password under the SSID through HKDF, expands
 two 48-octet candidates under the exact "SAE Hash to Element" labels,
 reduces them modulo the prime as whole strings and maps each through
 the simplified Shallue-van de Woestijne construction at Z = -10 with
@@ -210,9 +220,6 @@ exists, and 6 GHz enhanced open is admitted rather than excluded.
 
 ## What is not yet implemented
 
-- Transitioning to hash-to-element on legacy 2.4/5 GHz networks that
-  support but do not require it: the choice is evidence-driven, and no
-  wire evidence of optional support exists.
 - A specific radio: no hardware family binding exists yet. The contract
   is written so one binding (an ath9k-class or iwlwifi-class chipset, or
   the USB dongles the USB host driver already serves) supplies tuning,
@@ -229,8 +236,8 @@ exists, and 6 GHz enhanced open is admitted rather than excluded.
   management frames cannot use CCMP, so the adapter validates their BIP
   MMIE as the radio boundary requires and the decision core repeats the
   proof as defence in depth.
-- Roaming, Wi-Fi 6/6E/7 multi-link operation, OWE, enterprise
-  authentication and wake-on-wireless beyond the generic interface's wake
+- Roaming, Wi-Fi 6/6E/7 multi-link operation, enterprise authentication
+  and wake-on-wireless beyond the generic interface's wake
   pattern representation. Radio sleep scheduling is likewise absent until a
   hardware binding exists; the MLME and network path implement the legacy
   power-save wire protocol beneath it. Registration with DeviceKit is

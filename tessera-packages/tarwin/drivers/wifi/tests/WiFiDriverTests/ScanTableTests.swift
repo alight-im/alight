@@ -8,7 +8,8 @@ final class ScanTableTests: XCTestCase {
   private func announcement(
     ssid: String, channel: UInt8 = 6, secure: Bool = true, ratesBody: [UInt8]? = nil,
     managementProtectionCapable: Bool = false, managementProtectionRequired: Bool = false,
-    keyManagement: WiFiElements.KeyManagement = .psk, includeDSParameters: Bool = true
+    keyManagement: WiFiElements.KeyManagement = .psk, includeDSParameters: Bool = true,
+    saeH2ECapable: Bool = false
   ) -> WiFiFrames.NetworkAnnouncement?
   {
     var body: [UInt8] = [UInt8](repeating: 0, count: 8)
@@ -29,6 +30,7 @@ final class ScanTableTests: XCTestCase {
         managementProtectionRequired: managementProtectionRequired,
         keyManagement: keyManagement))
     }
+    if saeH2ECapable { body.append(contentsOf: WiFiElements.composeRSNX()) }
     return WiFiFrames.decodeAnnouncement(body)
   }
 
@@ -218,6 +220,33 @@ final class ScanTableTests: XCTestCase {
     XCTAssertTrue(htOnly.observe(
       bssid: bssid, announcement: htAnnouncement, signal: -20, observedChannel: 6, atNs: 0))
     XCTAssertNil(htOnly.candidate(ssid: name, atNs: 1, policy: .wpa2PSK))
+  }
+
+  func testRSNXEvidenceControlsOptionalHashToElementTransition() {
+    var table = WiFiScanTable(lifetimeNs: 1000)
+    let bssid: [UInt8] = [2, 0, 0, 0, 0, 12]
+    guard let unmarked = announcement(
+      ssid: "net", managementProtectionCapable: true, managementProtectionRequired: true,
+      keyManagement: .sae),
+      let capable = announcement(
+        ssid: "net", managementProtectionCapable: true, managementProtectionRequired: true,
+        keyManagement: .sae, saeH2ECapable: true)
+    else { return XCTFail("RSNX fixture") }
+    XCTAssertTrue(table.observe(
+      bssid: bssid, announcement: unmarked, signal: -30, observedChannel: 6, atNs: 0))
+    XCTAssertEqual(false, table.records[0].saeHashToElementCapable)
+    XCTAssertTrue(table.observe(
+      bssid: bssid, announcement: capable, signal: -30, observedChannel: 6, atNs: 1))
+    XCTAssertEqual(true, table.records[0].saeHashToElementCapable)
+
+    var duplicatedElements = capable.elements
+    duplicatedElements.append(WiFiElements.Element(id: WiFiElements.ID.rsnx, bytes: [0x20]))
+    let duplicated = WiFiFrames.NetworkAnnouncement(
+      timestamp: capable.timestamp, beaconInterval: capable.beaconInterval,
+      capability: capable.capability, elements: duplicatedElements)
+    XCTAssertFalse(table.observe(
+      bssid: [2, 0, 0, 0, 0, 13], announcement: duplicated, signal: -30,
+      observedChannel: 6, atNs: 2))
   }
 
   func testSixGHzSAEIsACandidateThroughHashToElement() {

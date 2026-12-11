@@ -501,13 +501,16 @@ public struct WiFiMLME {
       // on disagreement — so the choice must come from exact scan
       // evidence rather than negotiation. Hash-to-element is mandatory
       // when the BSS membership selector requires it and everywhere in
-      // 6 GHz; everywhere else hunting-and-pecking is the interoperable
-      // baseline every SAE network admits.
-      let requiresH2E = record.channel.band == .band6GHz
+      // 6 GHz. On legacy bands its offline-dictionary resistance is also
+      // used when the network's extended RSN capabilities offer it in
+      // transition mode; only without either evidence is
+      // hunting-and-pecking the interoperable baseline.
+      let useH2E = record.channel.band == .band6GHz
         || record.rates.membershipSelectors.contains(
           WiFiElements.WiFiBSSMembershipSelector.saeHashToElementOnly)
+        || record.saeHashToElementCapable
       let exchangeOrNil: WiFiSAE? =
-        requiresH2E
+        useH2E
         ? WiFiSAE(h2ePassword: password, ssid: ssid)
         : WiFiSAE(password: password, address1: station, address2: record.bssid)
       guard var exchange = exchangeOrNil,

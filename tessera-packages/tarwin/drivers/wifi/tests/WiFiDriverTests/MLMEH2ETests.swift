@@ -192,11 +192,59 @@ final class MLMEH2ETests: XCTestCase {
     XCTAssertFalse(server.acceptPeerConfirm(Array(decodedConfirm.body[6...])))
   }
 
+  func testTransitionModeNetworkUsesH2EWhenRSNXAdvertisesSupport() throws {
+    // A legacy-band WPA3 transition network need not carry the H2E-only
+    // membership selector. Its extended RSN capabilities bit is the exact
+    // wire evidence that hash-to-element is available, so the station
+    // uses it rather than remaining on hunting-and-pecking.
+    guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
+    _ = mlme.advance(.start(atNs: 0))
+    var body: [UInt8] = [UInt8](repeating: 1, count: 8)
+    body.append(contentsOf: [100, 0])
+    body.append(contentsOf: [0x01, 0x00])
+    let ssid = Array(network.utf8)
+    body.append(WiFiElements.ID.ssid)
+    body.append(UInt8(ssid.count))
+    body.append(contentsOf: ssid)
+    guard let rates = WiFiFrames.stationRatesBody() else { return XCTFail("rates") }
+    body.append(contentsOf: rates)
+    body.append(contentsOf: [WiFiElements.ID.dsParameters, 1, 6])
+    body.append(
+      contentsOf: WiFiElements.composeRSN(
+        managementProtectionCapable: true, managementProtectionRequired: true,
+        keyManagement: .sae))
+    body.append(contentsOf: WiFiElements.composeRSNX())
+    let beacon = managementFrame(
+      kind: .beacon, from: ap, to: WiFiFrames.broadcast, bssid: ap, body: body)
+    _ = mlme.advance(.frame(beacon, signal: -40, channel: 6, atNs: 1000))
+    var actions = mlme.advance(.tick(atNs: WiFiMLME.dwellNs + 1))
+    guard actions.count == 1, case .transmit(let authentication) = actions[0],
+      let decodedAuth = try? WiFiFrames.decode(authentication)
+    else { return XCTFail("no commit transmitted: \(actions)") }
+    let staCommitPayload = Array(decodedAuth.body[6...])
+    guard
+      var server = WiFiSAE(h2ePassword: Array(password.utf8), ssid: Array(network.utf8)),
+      let serverCommit = server.composeCommit(entropy: entropySource())
+    else { return XCTFail("server construction failed") }
+    XCTAssertEqual(.keysDerived, server.acceptPeerCommit(staCommitPayload))
+    let commitAnswer = managementFrame(
+      kind: .authentication, from: ap, to: sta, bssid: ap,
+      body: WiFiFrames.encodeAuthentication(algorithm: 3, sequence: 1, status: 0) + serverCommit)
+    actions = mlme.advance(.frame(commitAnswer, signal: -40, channel: 6, atNs: 2000))
+    guard actions.count == 1, case .transmit(let confirmFrame) = actions[0],
+      let decodedConfirm = try? WiFiFrames.decode(confirmFrame)
+    else { return XCTFail("no confirm emitted: \(actions)") }
+    // As with the required-selector test, proof verification is the exact
+    // evidence of which invisible password-element derivation was used.
+    XCTAssertTrue(server.acceptPeerConfirm(Array(decodedConfirm.body[6...])))
+  }
+
   func testUnmarkedNetworkKeepsHuntingAndPecking() throws {
-    // Without the selector and outside 6 GHz the interoperable baseline
-    // is hunting-and-pecking: an ordinary WPA3 network of legacy
-    // deployment must still connect, so the driver chooses exactly the
-    // derivation the evidence demands and no more.
+    // Without the selector or transition-mode RSNX capability, and
+    // outside 6 GHz, the interoperable baseline is hunting-and-pecking:
+    // an ordinary WPA3 network of legacy deployment must still connect,
+    // so the driver chooses exactly the derivation the evidence demands
+    // and no more.
     guard var mlme = makeMLME() else { return XCTFail("mlme construction failed") }
     _ = mlme.advance(.start(atNs: 0))
     var body: [UInt8] = [UInt8](repeating: 1, count: 8)

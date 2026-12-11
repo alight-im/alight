@@ -20,6 +20,9 @@ public enum WiFiElements {
     public static let extendedSupportedRates: UInt8 = 50
     public static let rsn: UInt8 = 48
     public static let vendorSpecific: UInt8 = 221
+    /// The extended RSN capabilities element, whose capability bitfield
+    /// carries whether SAE hash-to-element is available in transition mode.
+    public static let rsnx: UInt8 = 244
     /// The extension element wrapper: its first value byte is the real
     /// extension identifier and the remainder the extension's value.
     public static let extended: UInt8 = 255
@@ -159,6 +162,34 @@ public enum WiFiElements {
   /// invent power-save or admission-control state it does not implement.
   public static func composeWMMInformation() -> [UInt8] {
     [ID.vendorSpecific, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0]
+  }
+
+  /// Whether the network's one extended RSN capabilities element offers
+  /// SAE hash-to-element in transition mode. Returns nil when the element
+  /// is absent and `.some(nil)` when duplicate or structurally ambiguous
+  /// security evidence exists. In the wire bitfield bits 0...3 are the
+  /// field length minus one; bit 5 is SAE hash-to-element capability.
+  /// Bytes beyond the encoded capability-field length are forward-extension
+  /// space, while a length beyond the element itself is contradictory
+  /// evidence. Unknown capability bits do not weaken this exact evidence.
+  public static func rsnxSAEHashToElementCapable(_ elements: [Element]) -> Bool?? {
+    let matches = elements.filter { $0.id == ID.rsnx }
+    if matches.count > 1 { return .some(nil) }
+    guard let match = matches.first else { return nil }
+    let bytes = match.bytes
+    guard let first = bytes.first else { return .some(nil) }
+    let fieldLength = Int(first & 0x0f) + 1
+    guard fieldLength <= bytes.count else { return .some(nil) }
+    let h2eBit = 5
+    guard h2eBit / 8 < fieldLength else { return .some(false) }
+    return .some(bytes[h2eBit / 8] & (1 << UInt8(h2eBit % 8)) != 0)
+  }
+
+  /// The station's extended RSN capabilities element for an SAE
+  /// association. One octet suffices: bits 0...3 are the length encoding
+  /// zero (one octet minus one), and bit 5 advertises hash-to-element.
+  public static func composeRSNX() -> [UInt8] {
+    [ID.rsnx, 1, 1 << 5]
   }
 
   /// Rate units of 500 kbit/s the station implementation supports. The

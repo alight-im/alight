@@ -32,6 +32,11 @@ public struct WiFiScanTable {
     /// control or power-save behavior: the driver uses it only to choose
     /// the QoS data frame form with best-effort TID zero.
     public let hasWMM: Bool
+    /// True when the network's extended RSN capabilities offer SAE
+    /// hash-to-element in transition mode. This is optional-support
+    /// evidence; it is distinct from the H2E-only BSS membership selector
+    /// carried among the rates.
+    public let saeHashToElementCapable: Bool
     /// The table clock time of the latest observation.
     public let observedAtNs: UInt64
   }
@@ -93,6 +98,12 @@ public struct WiFiScanTable {
     case .some(.none): return false
     case .none: hasWMM = false
     }
+    let saeHashToElementCapable: Bool
+    switch WiFiElements.rsnxSAEHashToElementCapable(announcement.elements) {
+    case .some(.some(let value)): saeHashToElementCapable = value
+    case .some(.none): return false
+    case .none: saeHashToElementCapable = false
+    }
 
     // The channel comes from the hardware. A DS parameters element is
     // meaningful only in the 2.4 GHz band and must corroborate that exact
@@ -112,7 +123,8 @@ public struct WiFiScanTable {
     expire(atNs: atNs)
     let record = Record(
       bssid: bssid, ssid: ssid, channel: channel, signal: signal, security: security,
-      rates: rates, regulatory: regulatory, hasWMM: hasWMM, observedAtNs: atNs)
+      rates: rates, regulatory: regulatory, hasWMM: hasWMM,
+      saeHashToElementCapable: saeHashToElementCapable, observedAtNs: atNs)
     if let index = records.firstIndex(where: { $0.bssid == bssid }) {
       records[index] = record
       return true

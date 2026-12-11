@@ -103,6 +103,45 @@ final class FrameElementTests: XCTestCase {
       ], composed)
   }
 
+  func testRSNXElementExactness() {
+    let composed = WiFiElements.composeRSNX()
+    XCTAssertEqual([244, 1, 0x20], composed)
+    guard let elements = WiFiElements.walk(composed),
+      case .some(.some(true)) = WiFiElements.rsnxSAEHashToElementCapable(elements)
+    else { return XCTFail("RSNX H2E capability refused") }
+
+    // A wider capability field is extension space: the length nibble is
+    // the field length minus one and unknown later bits do not affect the
+    // exact H2E bit.
+    guard let wideElements = WiFiElements.walk([244, 2, 0x21, 0x80]),
+      case .some(.some(true)) = WiFiElements.rsnxSAEHashToElementCapable(wideElements)
+    else { return XCTFail("wide RSNX refused") }
+    // Bytes after the encoded capability field are forward-extension
+    // space. They are not part of the capability bitfield and cannot
+    // contradict the H2E bit that is inside it.
+    guard let trailingElements = WiFiElements.walk([244, 3, 0x20, 0, 0x80]),
+      case .some(.some(true)) = WiFiElements.rsnxSAEHashToElementCapable(trailingElements)
+    else { return XCTFail("forward-extended RSNX refused") }
+    guard let unmarkedElements = WiFiElements.walk([244, 1, 0]),
+      case .some(.some(false)) = WiFiElements.rsnxSAEHashToElementCapable(unmarkedElements)
+    else { return XCTFail("unmarked RSNX misread") }
+
+    // The length bits are structural security evidence, not padding: a
+    // length that runs beyond the element or a duplicate makes the
+    // capability ambiguous.
+    for malformed in [[244, 1, 0x21], [244, 0]] as [[UInt8]] {
+      guard let broken = WiFiElements.walk(malformed),
+        case .some(.none) = WiFiElements.rsnxSAEHashToElementCapable(broken)
+      else { return XCTFail("malformed RSNX accepted") }
+    }
+    guard let duplicate = WiFiElements.walk(composed + composed),
+      case .some(.none) = WiFiElements.rsnxSAEHashToElementCapable(duplicate)
+    else { return XCTFail("duplicate RSNX accepted") }
+    if WiFiElements.rsnxSAEHashToElementCapable([]) != nil {
+      XCTFail("absent RSNX became evidence")
+    }
+  }
+
   func testRSNManagementProtectionAdmission() {
     let pmf = WiFiElements.composeRSN(
       managementProtectionCapable: true, managementProtectionRequired: true)
@@ -201,6 +240,20 @@ final class FrameElementTests: XCTestCase {
     else { return XCTFail("association fixture") }
     XCTAssertFalse(plain.count == qos.count)
     XCTAssertEqual(WiFiElements.composeWMMInformation(), Array(qos.suffix(9)))
+  }
+
+  func testSAEAssociationAdvertisesHashToElementCapability() {
+    guard let psk = WiFiFrames.associationRequestBody(
+      ssid: Array("net".utf8), keyManagement: .psk),
+      let sae = WiFiFrames.associationRequestBody(
+        ssid: Array("net".utf8), keyManagement: .sae),
+      let pskElements = WiFiElements.walk(Array(psk[4...])),
+      let saeElements = WiFiElements.walk(Array(sae[4...]))
+    else { return XCTFail("association fixture") }
+    XCTAssertFalse(pskElements.contains { $0.id == WiFiElements.ID.rsnx })
+    let matches = saeElements.filter { $0.id == WiFiElements.ID.rsnx }
+    XCTAssertEqual(1, matches.count)
+    XCTAssertEqual([0x20], matches.first?.bytes)
   }
 
   func testEAPOLDemultiplexing() {

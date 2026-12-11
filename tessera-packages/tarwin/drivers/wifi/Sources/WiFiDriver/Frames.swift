@@ -365,6 +365,13 @@ public enum WiFiFrames {
     body.append(
       contentsOf: WiFiElements.composeRSN(
         managementProtectionCapable: true, keyManagement: keyManagement, pmkid: pmkid))
+    // An SAE association carries the station's extended RSN capabilities.
+    // They are not part of the authentication frame's derivation choice —
+    // scan evidence decided that before association — but they publish the
+    // implementation's exact hash-to-element capability in the security
+    // negotiation. WPA2 associations omit the element because they never
+    // use a nonzero extended RSN capability.
+    if keyManagement == .sae { body.append(contentsOf: WiFiElements.composeRSNX()) }
     // The OWE Diffie-Hellman share is one complete element composed by
     // the caller; its place after the RSN element is the order an access
     // point parses linearly, and element order is not semantic here.
