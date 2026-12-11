@@ -15,6 +15,21 @@ public protocol GpuSharedVirtualHardware: ~Copyable {
   /// One step of the retirement of `pasid`. A step is repeated until it
   /// answers `complete` and is not asked for again after that.
   mutating func retire(_ step: SvaStep, group: UInt64, pasid: UInt32) -> SvaCompletion
+
+  /// Drop every translation of the 4 KiB-granule range `[base, base + size)`
+  /// cached for the live binding of `pasid`, in the IOMMU and in every bound
+  /// device's address-translation cache. The process's own tables have
+  /// already withdrawn or narrowed the range, as they have for a processor
+  /// shootdown (Tarwin §13.12); true means a later device access must raise
+  /// a new translation request exactly as a processor access raises a new
+  /// fault. False means completion is uncertain: pages already invalidated
+  /// stay invalidated, the memory owner keeps the backing quarantined, and
+  /// the same idempotent operation may be retried. A missing binding, a
+  /// foreign group, a zero or unaligned size or base, and overflow are
+  /// refusals, never partial successes. Units without device translation
+  /// caches have no device-cache half to complete. The work is the range's
+  /// granules and the fixed endpoint count of the group.
+  mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool
 }
 
 /// Why a shared-virtual GPU address space was not made. In every case the

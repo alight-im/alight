@@ -36,6 +36,34 @@ final class ThreadTests: XCTestCase {
     host.object(name, of: process).pointee.koid
   }
 
+  /// LibTessera's Thread.spawn grant is the exact type-specific rights
+  /// vocabulary, not the generic object default. The production creation
+  /// path uses that mask both as the object ceiling and as the installed
+  /// handle's rights, so no thread capability can carry Transfer, Read,
+  /// Write or Signal even before duplication is considered.
+  func testCreatedThreadUsesTheExactThreadRightsVocabulary() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 16)
+    var kernel = threadCalls(host, process)
+
+    let made = kernel.call(TarwinCall.threadCreate, launchWords())
+    XCTAssertEqual(made.status, 0)
+    let object = host.object(made.first, of: process)
+    XCTAssertEqual(object.pointee.maximumRights, TarwinObjectRights.threadCreated)
+
+    var context = host.context(process, thread: 0)
+    guard case .value = context.checkObject(
+      named: made.first, need: TarwinObjectRights.threadCreated)
+    else {
+      return XCTFail("the created handle does not carry the complete thread grant")
+    }
+    for right in [TarwinRights.transfer, TarwinRights.read, TarwinRights.write, TarwinRights.signal] {
+      guard case .accessDenied = context.checkObject(named: made.first, need: right) else {
+        return XCTFail("the created thread handle carried a right outside its vocabulary")
+      }
+    }
+  }
+
   /// Tarwin §11.3: Thread.create makes a suspended thread with a shadow
   /// stack of an eighth of its stack and never less than the minimum;
   /// Thread.start runs it, once.

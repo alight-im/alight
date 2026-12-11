@@ -495,7 +495,29 @@ final class GpuAmdViSharedVirtualHardwareTests: XCTestCase {
                     XCTAssertNotNil(
                       machine.deviceGuestCache[[UInt64(device), 1, 0x6000_0000 >> 12]],
                       "device \(device) did not cache its PASID translation")
+                    machine.deviceGuestCache[[UInt64(device), 1, 0x6000_1000 >> 12]] =
+                      0x4000_1000 | 1 | 2 | 4
                   }
+
+                  machine.order.removeAll()
+                  XCTAssertFalse(hardware.invalidateRange(group: 8, pasid: 1, base: 0x6000_1000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 2, base: 0x6000_1000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 1, base: 0x6000_1001, size: 4096))
+                  XCTAssertTrue(machine.order.isEmpty)
+                  XCTAssertTrue(hardware.invalidateRange(group: 9, pasid: 1, base: 0x6000_1000, size: 4096))
+                  XCTAssertEqual(
+                    machine.order.filter { $0.hasPrefix("c") },
+                    ["c3", "c1", "c4", "c1", "c4", "c1"],
+                    "the live range invalidation did not cover both device ATCs")
+                  for device in devices {
+                    XCTAssertNil(
+                      machine.deviceGuestCache[[UInt64(device), 1, 0x6000_1000 >> 12]],
+                      "device \(device) retained the revoked range")
+                    XCTAssertNotNil(
+                      machine.deviceGuestCache[[UInt64(device), 1, 0x6000_0000 >> 12]],
+                      "device \(device) lost a translation outside the range")
+                  }
+
                   XCTAssertEqual(hardware.retire(.stoppingRequests, group: 9, pasid: 1), .complete)
                   XCTAssertEqual(hardware.retire(.detaching, group: 9, pasid: 1), .complete)
                   XCTAssertEqual(hardware.retire(.invalidatingIotlb, group: 9, pasid: 1), .complete)

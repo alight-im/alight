@@ -270,7 +270,7 @@ final class Host: @unchecked Sendable {
     header.initialize(
       to: ObjectHeader(
         source: koids.pointee, ownerJob: process.pointee.job, kind: TarwinKind.thread,
-        maximumRights: TarwinRights.defaultCreated)!)
+        maximumRights: TarwinObjectRights.threadCreated)!)
     let record = UnsafeMutablePointer<ThreadExecution>.allocate(capacity: 1)
     record.initialize(
       to: ThreadExecution(

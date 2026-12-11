@@ -158,6 +158,113 @@ public func kernelTrfsSwapBatchWorkRemains(
   return report.attempted == effective && !report.exhaustedCandidates
 }
 
+/// Result of the owner-migration half of a TRFS swap batch. Completed
+/// publications remain live for their new object owners; every publication
+/// after a refusal is abandoned because no owner ever named it.
+public enum KernelTrfsSwapMigrationOutcome: Equatable, Sendable {
+  /// Every publication was retargeted. The value is their count.
+  case complete(publications: Int)
+  /// The object owner's all-or-nothing migration operation refused one
+  /// publication after completing earlier independent publications.
+  case migrationRefused(publication: Int, completed: Int)
+  /// A clone-shared publication could not receive the reference cardinality
+  /// its exact compressed owner set requires.
+  case referenceRetentionFailed(publication: Int, completed: Int)
+  /// The ledger no longer matches the batch's exact nonce and metadata
+  /// evidence. This is composition corruption, never memory pressure.
+  case ledgerInconsistent(publication: Int, completed: Int)
+}
+
+/// Retire one publication no object owner consumed. `extraReferences` are
+/// clone-sharing retains added by migration preparation; the original ledger
+/// reference is the one `abandonSwapPublication` authenticates and drops.
+private func abandonUnconsumedKernelTrfsPublication(
+  ledger: inout SwapLedger, publication: SwapPublication, extraReferences: Int
+) -> Bool {
+  var clean = true
+  var remaining = extraReferences
+  while remaining > 0 {
+    if !ledger.retire(publication.slot) { clean = false }
+    remaining -= 1
+  }
+  if !abandonSwapPublication(ledger: &ledger, publication: publication) { clean = false }
+  return clean
+}
+
+/// Abandon every publication from `index` onward. Publications before it are
+/// already object-owned and are deliberately untouched: each compressed page
+/// is an independent migration unit, so a later refusal neither rolls back
+/// nor strands an earlier completed page.
+private func abandonUnmigratedKernelTrfsPublications(
+  report: borrowing KernelTrfsSwapBatchReport,
+  from index: Int,
+  firstExtraReferences: Int,
+  ledger: inout SwapLedger
+) -> Bool {
+  var clean = true
+  var current = index
+  while current < report.publicationCount {
+    guard let evidence = report.publication(current) else { return false }
+    let extras = current == index ? firstExtraReferences : 0
+    if !abandonUnconsumedKernelTrfsPublication(
+      ledger: &ledger, publication: evidence.publication, extraReferences: extras)
+    { clean = false }
+    current += 1
+  }
+  return clean
+}
+
+/// Complete the owner-migration transaction of a non-destructive TRFS write-
+/// out batch. Publications are handled in commit order. Before a clone-shared
+/// publication is exposed to its owners, the ledger is retained to exactly the
+/// compressed block's validated reference cardinality; `retarget` then moves
+/// every owner and drops the compressed references as one all-or-nothing
+/// object-memory operation. A false return is therefore meaningful only when
+/// the operation consumed no owner of that publication, the same precondition
+/// the memory owner's validation-before-mutation algorithm establishes.
+///
+/// A refusal is not a batch-wide rollback: earlier pages already have owners
+/// and remain correct, the refused page remains compressed, and every later
+/// unconsumed publication is retired with exact nonce/metadata evidence so
+/// its slot can be reused. Inconsistent evidence is reported separately
+/// because continuing to retire by slot alone could destroy a newer frame.
+public func completeKernelTrfsSwapBatchMigration(
+  report: borrowing KernelTrfsSwapBatchReport,
+  ledger: inout SwapLedger,
+  retarget: (SwapBatchPublication) -> Bool
+) -> KernelTrfsSwapMigrationOutcome {
+  var completed = 0
+  var index = 0
+  while index < report.publicationCount {
+    guard let evidence = report.publication(index) else {
+      return .ledgerInconsistent(publication: index, completed: completed)
+    }
+    var extraReferences = 0
+    while UInt32(extraReferences + 1) < evidence.sourceReferences {
+      guard ledger.retainSlot(evidence.publication.slot) else {
+        let clean = abandonUnmigratedKernelTrfsPublications(
+          report: report, from: index, firstExtraReferences: extraReferences, ledger: &ledger)
+        return clean
+          ? .referenceRetentionFailed(publication: index, completed: completed)
+          : .ledgerInconsistent(publication: index, completed: completed)
+      }
+      extraReferences += 1
+    }
+
+    if retarget(evidence) {
+      completed += 1
+      index += 1
+      continue
+    }
+    let clean = abandonUnmigratedKernelTrfsPublications(
+      report: report, from: index, firstExtraReferences: extraReferences, ledger: &ledger)
+    return clean
+      ? .migrationRefused(publication: index, completed: completed)
+      : .ledgerInconsistent(publication: index, completed: completed)
+  }
+  return .complete(publications: completed)
+}
+
 /// The opened backing of the kernel swap file. `discardAccepted` records the
 /// media's answer to the once-a-boot advisory discard; false does not make
 /// the backing unusable because the discard never changes correctness.
@@ -230,6 +337,34 @@ public func kernelTrfsSwapBackingCovers(
   return true
 }
 
+/// Load one slot's exact ciphertext prefix from its reserved TRFS sectors.
+/// The returned buffer is a prefix of the caller's pinned scratch and remains
+/// valid for that scratch's serialized fault operation. This is the TRFS form
+/// of the memory owner's `SwapFrameSource`: object memory can authenticate,
+/// decrypt, decompress, install and retire through its own invariant while
+/// TRFS supplies only the exact bytes the ledger says belong to the slot.
+/// Nil means absent ledger metadata, insufficient scratch or a media failure;
+/// the caller must treat all three as an unrestorable fault input and must
+/// never invent plaintext.
+// Invariant: scratch is pinned and exclusive for this fault operation; the
+// exact compressed count is checked before its prefix is formed.
+public func loadKernelTrfsSwapCiphertext<M: TrfsMedia>(
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  ledger: borrowing SwapLedger,
+  slot: Int,
+  ciphertextScratch: UnsafeMutableBufferPointer<UInt8>
+) -> UnsafeRawBufferPointer? {
+  guard let metadata = ledger.metadata(slot), metadata.compressedBytes > 0,
+    metadata.compressedBytes <= ciphertextScratch.count,
+    let ciphertextBase = ciphertextScratch.baseAddress
+  else { return nil }
+  let ciphertext = unsafe UnsafeMutableRawBufferPointer(
+    start: ciphertextBase, count: metadata.compressedBytes)
+  guard unsafe store.load(slot, into: ciphertext, from: volume) else { return nil }
+  return UnsafeRawBufferPointer(ciphertext)
+}
+
 /// Load one slot's exact ciphertext from TRFS and restore it through the
 /// memory owner's authenticated decompressor. `ciphertextScratch` is the
 /// fixed pinned frame-read scratch; only the publication's compressed prefix
@@ -251,19 +386,16 @@ public func restoreKernelTrfsSwapFrame<M: TrfsMedia, Output: ByteBuffer>(
   nonceScratch: UnsafeMutableBufferPointer<UInt8>
 ) -> SwapRestoreOutcome {
   guard let metadata = ledger.metadata(slot), metadata.compressedBytes > 0,
-    metadata.compressedBytes <= ciphertextScratch.count,
     metadata.compressedBytes <= compressedScratch.count,
-    logicalOutput.byteCount() == UInt64(metadata.logicalBytes),
-    let ciphertextBase = ciphertextScratch.baseAddress
+    logicalOutput.byteCount() == UInt64(metadata.logicalBytes)
   else { return .invalidGeometry }
-  let ciphertext = unsafe UnsafeMutableRawBufferPointer(
-    start: ciphertextBase, count: metadata.compressedBytes)
-  guard unsafe store.load(slot, into: ciphertext, from: volume) else {
-    return .unreadableOrTampered
-  }
+  guard let ciphertext = unsafe loadKernelTrfsSwapCiphertext(
+    volume: volume, store: store, ledger: ledger, slot: slot,
+    ciphertextScratch: ciphertextScratch)
+  else { return .unreadableOrTampered }
   return unsafe restoreSwappedFrame(
     ledger: ledger, key: key, slot: slot,
-    swapInput: UnsafeRawBufferPointer(ciphertext),
+    swapInput: ciphertext,
     compressedScratch: compressedScratch, logicalOutput: &logicalOutput,
     nonceScratch: nonceScratch)
 }

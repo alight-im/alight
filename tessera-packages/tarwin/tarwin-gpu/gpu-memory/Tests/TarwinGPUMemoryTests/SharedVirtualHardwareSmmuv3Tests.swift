@@ -185,7 +185,7 @@ final class GpuSmmuv3SharedVirtualHardwareTests: XCTestCase {
     XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &registers, memory: &memory))
     var domain = Smmuv3Domain(asid: 1, substreamBits: 8, unit: unit, memory: &memory)!
     var tables = Tables(), lane = Lane()
-    let streams: [UInt32] = [9]
+    let streams: [UInt32] = [9, 10]
     var storage = [GpuSmmuv3SharedVirtualSlot](repeating: GpuSmmuv3SharedVirtualSlot(), count: 16)
     streams.withUnsafeBufferPointer { streamBuffer in
       storage.withUnsafeMutableBufferPointer { slots in
@@ -201,6 +201,19 @@ final class GpuSmmuv3SharedVirtualHardwareTests: XCTestCase {
                   else { return XCTFail("adapter construction refused fixed storage") }
                   XCTAssertFalse(hardware.attach(group: 8, pasid: 3, process: 77))
                   XCTAssertTrue(hardware.attach(group: 9, pasid: 3, process: 77))
+
+                  machine.executed.removeAll()
+                  XCTAssertFalse(hardware.invalidateRange(group: 8, pasid: 3, base: 0x6000_0000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 4, base: 0x6000_0000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0000, size: 2048))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 3, base: UInt64.max - 4095, size: 8192))
+                  XCTAssertTrue(machine.executed.isEmpty)
+                  XCTAssertTrue(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0000, size: 8192))
+                  XCTAssertEqual(
+                    machine.executed,
+                    [0x12, 0x46, 0x40, 0x46, 0x40, 0x46, 0x12, 0x46, 0x40, 0x46, 0x40, 0x46],
+                    "each granule completes its ASID translation and stream ATC invalidation")
+
                   lanePointer.pointee.stop = .uncertain
                   XCTAssertEqual(hardware.retire(.stoppingRequests, group: 9, pasid: 3), .uncertain)
                   XCTAssertEqual(tablesPointer.pointee.releases, 0, "an uncertain step released the pin")

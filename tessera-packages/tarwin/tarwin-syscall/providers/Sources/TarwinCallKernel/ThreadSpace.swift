@@ -156,7 +156,7 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
     guard
       let header = unsafe tasks.pointee.createAccountedObjectHeader(
         for: process.pointee.member, ownerJob: process.pointee.job, kind: TarwinKind.thread,
-        maximumRights: TarwinRights.defaultCreated,
+        maximumRights: TarwinObjectRights.threadCreated,
         additionalBytes: Self.accountedThreadObjectBytes, ownerTerminated: &ownerTerminated)
     else {
       free(slot)
@@ -298,9 +298,7 @@ extension KernelTaskContext: ThreadCreationContext {
     }
     let koid = unsafe header.pointee.koid
     let creator = thread
-    let rights =
-      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage | TarwinRights.setProperty
-      | TarwinRights.duplicate
+    let rights = TarwinObjectRights.threadCreated
     let outcome: ThreadCreateOutcome = withCallerLocked { execution, tree in
       var qos = asked ?? execution.threadQos(creator) ?? 2
       // An inherited class is never realtime. A class that was asked for was

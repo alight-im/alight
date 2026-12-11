@@ -91,7 +91,15 @@ public struct ThreadExecution: ~Copyable {
   // atomic.
   @_semantics("tarwin.context.any")
   public init?(header: UnsafePointer<ObjectHeader>, process: ProcessKey, job: JobKey) {
-    guard unsafe header.pointee.kind == TarwinKind.thread, unsafe header.pointee.ownerJob == job.id else {
+    // The execution object cannot admit capabilities outside the thread
+    // rights vocabulary: Transfer can never exist because threads do not
+    // cross processes, and Read/Write/Signal have no thread operation. A
+    // narrower ceiling is valid for a kernel-internal thread object; a
+    // caller-created one uses `TarwinObjectRights.threadCreated` exactly.
+    guard unsafe header.pointee.kind == TarwinKind.thread,
+      unsafe header.pointee.ownerJob == job.id,
+      unsafe header.pointee.maximumRights & ~TarwinObjectRights.threadCreated == 0
+    else {
       return nil
     }
     unsafe self.header = header

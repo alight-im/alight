@@ -266,7 +266,7 @@ final class GpuVtdSharedVirtualHardwareTests: XCTestCase {
     XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &registers, memory: &memory))
     var domain = VtdScalableDomain(id: 1, pasidBits: 4, unit: unit, memory: &memory)!
     var tables = Tables(), lane = Lane()
-    let requesters: [UInt16] = [0x0100]
+    let requesters: [UInt16] = [0x0100, 0x0200]
     var storage = [GpuVtdSharedVirtualSlot](repeating: GpuVtdSharedVirtualSlot(), count: 16)
     requesters.withUnsafeBufferPointer { devices in
       storage.withUnsafeMutableBufferPointer { slots in
@@ -285,6 +285,21 @@ final class GpuVtdSharedVirtualHardwareTests: XCTestCase {
                   XCTAssertTrue(hardware.attach(group: 9, pasid: 3, process: 77))
                   XCTAssertFalse(hardware.attach(group: 9, pasid: 3, process: 77), "occupied PASID")
                   XCTAssertEqual(tablesPointer.pointee.pins, 1)
+
+                  machine.invalidationDescriptors.removeAll()
+                  XCTAssertFalse(hardware.invalidateRange(group: 8, pasid: 3, base: 0x6000_0000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 4, base: 0x6000_0000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0001, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0000, size: 0))
+                  XCTAssertTrue(machine.invalidationDescriptors.isEmpty)
+                  XCTAssertTrue(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0000, size: 8192))
+                  XCTAssertEqual(
+                    machine.invalidationDescriptors.map { $0.low & 15 },
+                    [6, 5, 8, 5, 8, 5, 6, 5, 8, 5, 8, 5],
+                    "each granule completes its PASID translation and requester ATC invalidation")
+                  XCTAssertEqual(machine.invalidationDescriptors[0].high, 0x6000_0000)
+                  XCTAssertEqual(machine.invalidationDescriptors[6].high, 0x6000_1000)
+
                   lanePointer.pointee.stop = .uncertain
                   XCTAssertEqual(hardware.retire(.stoppingRequests, group: 9, pasid: 3), .uncertain)
                   XCTAssertEqual(tablesPointer.pointee.releases, 0, "an uncertain step released the pin")

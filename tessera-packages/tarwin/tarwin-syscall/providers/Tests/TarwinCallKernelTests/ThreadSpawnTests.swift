@@ -55,6 +55,7 @@ final class ThreadSpawnTests: XCTestCase {
     XCTAssertEqual(made.status, 0)
     let object = host.object(made.first, of: process)
     let thread = object.pointee.koid
+    XCTAssertEqual(object.pointee.maximumRights, TarwinObjectRights.threadCreated)
     XCTAssertEqual(host.threadEvents().started, [thread])
     XCTAssertEqual(host.tasks.pointee.gate(thread: thread, of: process), .dispatch)
     // Started once: there is nothing left to start.

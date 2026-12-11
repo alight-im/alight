@@ -209,11 +209,26 @@ public struct HIDReportDescriptor: Equatable, Sendable {
     var reportCount: Int?
     var reportID: UInt8 = 0
   }
+  /// One usage-carrying local item in declaration order: a single usage or
+  /// one Usage Minimum/Maximum pair. HID 1.11 section 6.2.2.8 assigns
+  /// usages to controls in declaration order, so singles and a range must
+  /// keep their relative positions rather than sorting every single before
+  /// the range.
+  private enum UsageEntry: Equatable {
+    case usage(HIDUsage)
+    case range(first: HIDUsage, last: HIDUsage)
+
+    var firstUsage: HIDUsage {
+      switch self {
+      case .usage(let usage): return usage
+      case .range(let first, _): return first
+      }
+    }
+  }
   private struct Locals {
-    var usages: [HIDUsage] = []
+    var entries: [UsageEntry] = []
     var minimum: HIDUsage?
     var maximum: HIDUsage?
-    var range: (HIDUsage, HIDUsage)?
     var delimiterDepth = 0
     var sawDelimiter = false
     var inFirstAlternative = false
@@ -303,18 +318,28 @@ public struct HIDReportDescriptor: Equatable, Sendable {
             let usages: HIDUsageSet
             if flags.contains(.constant) {
               usages = .list([])
-            } else if let (first, last) = locals.range, locals.usages.isEmpty {
+            } else if locals.entries.count == 1, case .range(let first, let last) = locals.entries[0] {
+              // A lone range stays unexpanded: a keyboard's key array names
+              // hundreds of usages.
               usages = .range(first: first, last: last)
-            } else if let (first, last) = locals.range {
-              // Explicit usages followed by a range: expand, within bounds.
-              let extra = Int(last.rawValue - first.rawValue) + 1
-              guard locals.usages.count + extra <= HIDLimits.usagesPerItem else {
-                throw .tooManyUsages
-              }
-              usages = .list(
-                locals.usages + (0..<extra).map { HIDUsage(rawValue: first.rawValue + UInt32($0)) })
             } else {
-              usages = .list(locals.usages)
+              // Singles and a range expand in declaration order, bounded.
+              var list: [HIDUsage] = []
+              for entry in locals.entries {
+                switch entry {
+                case .usage(let usage):
+                  list.append(usage)
+                case .range(let first, let last):
+                  let extra = Int(last.rawValue - first.rawValue) + 1
+                  guard list.count + extra <= HIDLimits.usagesPerItem else {
+                    throw .tooManyUsages
+                  }
+                  for offset in 0..<extra {
+                    list.append(HIDUsage(rawValue: first.rawValue + UInt32(offset)))
+                  }
+                }
+              }
+              usages = .list(list)
             }
             guard fields.count < HIDLimits.fields else { throw .tooManyFields }
             fields.append(
@@ -340,7 +365,7 @@ public struct HIDReportDescriptor: Equatable, Sendable {
           collections.append(
             HIDCollection(
               rawKind: rawKind,
-              usage: locals.usages.first ?? locals.range?.0 ?? HIDUsage(rawValue: 0),
+              usage: locals.entries.first?.firstUsage ?? HIDUsage(rawValue: 0),
               parent: open.last))
           open.append(collections.count - 1)
         case 0xc:
@@ -398,8 +423,8 @@ public struct HIDReportDescriptor: Equatable, Sendable {
         switch tag {
         case 0x0:
           if ignored { break }
-          guard locals.usages.count < HIDLimits.usagesPerItem else { throw .tooManyUsages }
-          locals.usages.append(usage)
+          guard locals.entries.count < HIDLimits.usagesPerItem else { throw .tooManyUsages }
+          locals.entries.append(.usage(usage))
           if locals.delimiterDepth != 0 { locals.inFirstAlternative = false }
         case 0x1:
           if !ignored { locals.minimum = usage }
@@ -409,8 +434,16 @@ public struct HIDReportDescriptor: Equatable, Sendable {
             first.rawValue <= usage.rawValue
           else { throw .invalidUsageRange }
           // One range per item; a later one replaces an earlier one only
-          // when nothing consumed it, which is how hosts read it too.
-          locals.range = (first, usage)
+          // when nothing consumed it, which is how hosts read it too. The
+          // replacement keeps the later pair's declaration position.
+          if let earlier = locals.entries.firstIndex(where: {
+            if case .range = $0 { return true }
+            return false
+          }) {
+            locals.entries.remove(at: earlier)
+          }
+          guard locals.entries.count < HIDLimits.usagesPerItem else { throw .tooManyUsages }
+          locals.entries.append(.range(first: first, last: usage))
           locals.minimum = nil
           if locals.delimiterDepth != 0 { locals.inFirstAlternative = false }
         case 0xa:

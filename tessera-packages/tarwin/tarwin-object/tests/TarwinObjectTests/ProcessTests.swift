@@ -80,6 +80,41 @@ final class ProcessTests: XCTestCase {
     }
   }
 
+  /// A real thread execution object cannot be paired with a header whose
+  /// ceiling contains rights outside the thread vocabulary. A narrower
+  /// ceiling remains valid for kernel-internal objects, while the exact
+  /// caller-created grant is `threadCreated`.
+  func testThreadExecutionAdmitsOnlyTheThreadRightsVocabulary() {
+    fixture { process, tree, _, _ in
+      let ids = KoidSource()
+      let ownerJob = tree.root.id
+      let member = process.member
+      let job = process.job
+      let storage = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+      defer { storage.deallocate() }
+      func admits(_ rights: UInt64) -> Bool {
+        guard
+          let object = ObjectHeader(
+            source: ids, ownerJob: ownerJob, kind: TarwinKind.thread, maximumRights: rights)
+        else { return false }
+        storage.initialize(to: object)
+        defer { storage.deinitialize(count: 1) }
+        if ThreadExecution(header: UnsafePointer(storage), process: member, job: job) != nil {
+          return true
+        }
+        return false
+      }
+
+      XCTAssertTrue(admits(TarwinObjectRights.threadCreated))
+      XCTAssertTrue(admits(0))
+      XCTAssertFalse(admits(TarwinObjectRights.threadCreated | TarwinRights.transfer))
+      XCTAssertFalse(admits(TarwinObjectRights.threadCreated | TarwinRights.read))
+      XCTAssertFalse(admits(TarwinObjectRights.threadCreated | TarwinRights.write))
+      XCTAssertFalse(admits(TarwinObjectRights.threadCreated | TarwinRights.signal))
+      XCTAssertFalse(admits(TarwinObjectRights.threadCreated | (UInt64(1) << 16)))
+    }
+  }
+
   func testCurrentHandleIsBorrowedAndNamesOnlyThisProcess() {
     fixture { process, tree, _, _ in
       guard case .installed(let name) = process.currentHandle(tree: tree),

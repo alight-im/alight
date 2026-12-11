@@ -1,5 +1,13 @@
 import TarwinDevice
 
+/// The aligned end of a range `invalidateRange` may spend granules on, or
+/// nil when its shape cannot be a memory-revocation range.
+@inline(__always)
+private func sharedVirtualRangeEnd(base: UInt64, size: UInt64) -> UInt64? {
+  guard size != 0, base & 4095 == 0, size & 4095 == 0, base <= UInt64.max - size else { return nil }
+  return base + size
+}
+
 /// The device-lane evidence an IOMMU shared-virtual adapter cannot produce
 /// itself (Tarwin §13.12, §19.4 item 5).
 ///
@@ -174,6 +182,39 @@ public struct GpuVtdSharedVirtualHardware<
       return .complete
     }
   }
+
+  /// Invalidate every cached translation of each 4 KiB granule in the live
+  /// range. The IOMMU and the requester's device cache are both completed
+  /// for one granule before the next; a timeout leaves later granules
+  /// untouched and the whole range quarantined for the memory owner's retry.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    guard group == self.group, pasid != 0, pasid <= UInt32(pasidCapacity),
+      let end = sharedVirtualRangeEnd(base: base, size: size)
+    else { return false }
+    let at = Int(pasid) - 1
+    guard unsafe slots[at].process != 0 else { return false }
+    var address = base
+    while address < end {
+      guard unsafe domain.pointee.invalidateContextPage(
+        pasid: pasid, address: address, unit: unit, memory: &memory.pointee,
+        registers: &registers.pointee)
+      else { return false }
+      if unit.deviceTlb {
+        var atRequester = 0
+        while atRequester < endpointCount {
+          let requester = unsafe requesters[atRequester]
+          guard unsafe unit.invalidateDeviceCache(
+            requester: requester, pasid: pasid, address: address, span: 0,
+            registers: &registers.pointee, memory: &memory.pointee)
+          else { return false }
+          atRequester += 1
+        }
+      }
+      address += 4096
+    }
+    return true
+  }
 }
 
 /// The memory manager and architecture port as an SMMUv3 shared-virtual
@@ -310,6 +351,41 @@ public struct GpuSmmuv3SharedVirtualHardware<
       return .complete
     }
   }
+
+  /// Invalidate every cached translation of each 4 KiB granule in the live
+  /// range. The ASID invalidation is unit-wide; the ATC invalidation remains
+  /// stream-scoped and is completed for every bound stream before the
+  /// operation advances to the next granule.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    guard group == self.group, pasid != 0, pasid <= UInt32(pasidCapacity),
+      let end = sharedVirtualRangeEnd(base: base, size: size)
+    else { return false }
+    let at = Int(pasid) - 1
+    guard unsafe slots[at].process != 0, let processTables = unsafe slots[at].tables else {
+      return false
+    }
+    var address = base
+    while address < end {
+      guard unsafe domain.pointee.invalidateContextPage(
+        substream: pasid, asid: processTables.asid, address: address, unit: unit,
+        memory: &memory.pointee, registers: &registers.pointee)
+      else { return false }
+      if unit.ats {
+        var atStream = 0
+        while atStream < endpointCount {
+          let stream = unsafe streams[atStream]
+          guard unsafe unit.invalidateDeviceCache(
+            stream: stream, substream: pasid, address: address, span: 0,
+            registers: &registers.pointee, memory: &memory.pointee)
+          else { return false }
+          atStream += 1
+        }
+      }
+      address += 4096
+    }
+    return true
+  }
 }
 
 /// The memory manager and architecture port as a RISC-V IOMMU shared-
@@ -444,6 +520,42 @@ public struct GpuRiscvIommuSharedVirtualHardware<
       abandon(at, process: process, tables: processTables)
       return .complete
     }
+  }
+
+  /// Invalidate every cached translation of each 4 KiB granule in the live
+  /// range. The address-space invalidation uses the exact identifier of the
+  /// pinned process tables and is unit-wide; the ATC invalidation remains
+  /// device-scoped and is completed for every bound device before the
+  /// operation advances to the next granule.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    guard group == self.group, pasid != 0, pasid <= UInt32(pasidCapacity),
+      let end = sharedVirtualRangeEnd(base: base, size: size)
+    else { return false }
+    let at = Int(pasid) - 1
+    guard unsafe slots[at].process != 0, let processTables = unsafe slots[at].tables else {
+      return false
+    }
+    var address = base
+    while address < end {
+      guard unsafe domain.pointee.invalidateContextPage(
+        process: pasid, space: processTables.space, address: address, unit: unit,
+        memory: &memory.pointee, registers: &registers.pointee)
+      else { return false }
+      if unit.ats {
+        var atDevice = 0
+        while atDevice < endpointCount {
+          let device = unsafe devices[atDevice]
+          guard unsafe unit.invalidateDeviceCache(
+            device: device, process: pasid, address: address, span: 0,
+            registers: &registers.pointee, memory: &memory.pointee)
+          else { return false }
+          atDevice += 1
+        }
+      }
+      address += 4096
+    }
+    return true
   }
 }
 
@@ -605,5 +717,39 @@ public struct GpuAmdViSharedVirtualHardware<
       abandon(at, process: process, tables: processTables)
       return .complete
     }
+  }
+
+  /// Invalidate every cached translation of each 4 KiB granule in the live
+  /// range. AMD-Vi's translation invalidation covers upper walk levels as
+  /// well as the leaf, matching the process-table revocation that reaches
+  /// this edge, and every bound device's ATC answer is completed for the
+  /// same granule before the operation advances.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    guard group == self.group, pasid != 0, pasid <= UInt32(pasidCapacity),
+      let end = sharedVirtualRangeEnd(base: base, size: size)
+    else { return false }
+    let at = Int(pasid) - 1
+    guard unsafe slots[at].process != 0 else { return false }
+    var address = base
+    while address < end {
+      guard unsafe domain.pointee.invalidateContextPage(
+        pasid: pasid, address: address, unit: unit, memory: &memory.pointee,
+        registers: &registers.pointee)
+      else { return false }
+      if unit.ats {
+        var atDevice = 0
+        while atDevice < endpointCount {
+          let device = unsafe devices[atDevice]
+          guard unsafe unit.invalidateDeviceCache(
+            device: device, pasid: pasid, address: address, span: 0,
+            registers: &registers.pointee, memory: &memory.pointee)
+          else { return false }
+          atDevice += 1
+        }
+      }
+      address += 4096
+    }
+    return true
   }
 }

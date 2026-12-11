@@ -203,7 +203,7 @@ final class GpuRiscvIommuSharedVirtualHardwareTests: XCTestCase {
     XCTAssertTrue(unit.start(allDevicesBlocked: true, registers: &registers, memory: &memory))
     var domain = RiscvIommuDomain(space: 3, processBits: 8, unit: unit, memory: &memory)!
     var tables = Tables(), lane = Lane()
-    let devices: [UInt32] = [0x500]
+    let devices: [UInt32] = [0x500, 0x501]
     var storage = [GpuRiscvIommuSharedVirtualSlot](repeating: GpuRiscvIommuSharedVirtualSlot(), count: 16)
     devices.withUnsafeBufferPointer { deviceBuffer in
       storage.withUnsafeMutableBufferPointer { slots in
@@ -219,6 +219,19 @@ final class GpuRiscvIommuSharedVirtualHardwareTests: XCTestCase {
                   else { return XCTFail("adapter construction refused fixed storage") }
                   XCTAssertFalse(hardware.attach(group: 8, pasid: 3, process: 77))
                   XCTAssertTrue(hardware.attach(group: 9, pasid: 3, process: 77))
+
+                  machine.order.removeAll()
+                  XCTAssertFalse(hardware.invalidateRange(group: 8, pasid: 3, base: 0x6000_0000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 4, base: 0x6000_0000, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0800, size: 4096))
+                  XCTAssertFalse(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0000, size: 0))
+                  XCTAssertEqual(machine.order, [])
+                  XCTAssertTrue(hardware.invalidateRange(group: 9, pasid: 3, base: 0x6000_0000, size: 8192))
+                  XCTAssertEqual(
+                    machine.order.filter { $0.hasPrefix("c") },
+                    ["c1", "c2", "c4", "c2", "c4", "c2", "c1", "c2", "c4", "c2", "c4", "c2"],
+                    "each granule completes its address-space translation and device ATC invalidation")
+
                   lanePointer.pointee.stop = .uncertain
                   XCTAssertEqual(hardware.retire(.stoppingRequests, group: 9, pasid: 3), .uncertain)
                   XCTAssertEqual(tablesPointer.pointee.releases, 0, "an uncertain step released the pin")

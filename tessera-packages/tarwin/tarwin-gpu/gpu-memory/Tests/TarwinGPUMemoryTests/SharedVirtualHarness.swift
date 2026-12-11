@@ -12,6 +12,7 @@ let sharedBase = UInt64(1) << 42
 struct TestIommu: GpuSharedVirtualHardware {
   var attached: [UInt32: UInt64] = [:]
   var steps: [SvaStep] = []
+  var invalidated: [(base: UInt64, size: UInt64)] = []
   var refuseAttach = false
   var stall: SvaStep? = nil
 
@@ -26,6 +27,12 @@ struct TestIommu: GpuSharedVirtualHardware {
     if stall == step { return .uncertain }
     if step == .detaching { attached[pasid] = nil }
     return .complete
+  }
+
+  mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    guard group == sharedGroup, attached[pasid] != nil, size != 0 else { return false }
+    invalidated.append((base: base, size: size))
+    return true
   }
 }
 

@@ -5,8 +5,12 @@ section 13.2). Every input device is presented as HID, so this package is the
 bus-independent half of every input driver:
 
 - `HIDReportDescriptor` parses a report descriptor (HID 1.11 section 6.2.2)
-  into fields, collections and report shapes. Parsing is bounded
-  (`HIDLimits`) and fail-closed: a malformed descriptor is refused whole.
+  into fields, collections and report shapes. Usages are assigned to
+  controls in declaration order (section 6.2.2.8): single usages and one
+  Usage Minimum/Maximum pair keep their relative positions, a lone range
+  stays unexpanded, and a later pair replaces an earlier unconsumed one.
+  Parsing is bounded (`HIDLimits`) and fail-closed: a malformed descriptor
+  is refused whole.
 - `HIDReport` and `HIDReportBuilder` read and build reports against a
   descriptor. Values outside a field's logical range are the null state.
 - `InputReportWriter` puts reports on an A.4 ring unchanged, stamped with the

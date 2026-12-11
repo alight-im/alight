@@ -28,6 +28,8 @@ private func swapTestKey(_ seed: UInt8) -> [UInt8] {
   return key
 }
 
+private struct SwapTestSetupFailure: Error {}
+
 /// Kernel composition of the section 13.7 swap file over a TRFS reserved
 /// extent. These tests use memory media and count its sector writes; they do
 /// not use a memory image of the whole swap file.
@@ -319,6 +321,26 @@ final class KernelSwapFileTests: XCTestCase {
         }
         guard let slot else { return XCTFail("publication failed") }
 
+        var exactScratch = [UInt8](repeating: 0, count: 4096)
+        var tinyScratch = [UInt8](repeating: 0, count: 1)
+        let readsBeforeTiny = disk.reads
+        let tinyFits = tinyScratch.withUnsafeMutableBufferPointer { scratch in
+          loadKernelTrfsSwapCiphertext(
+            volume: volume, store: backing.store, ledger: ledger, slot: slot,
+            ciphertextScratch: scratch) != nil
+        }
+        XCTAssertFalse(tinyFits)
+        XCTAssertEqual(disk.reads, readsBeforeTiny)
+        let exactCount = exactScratch.withUnsafeMutableBufferPointer { scratch -> Int? in
+          guard let ciphertext = loadKernelTrfsSwapCiphertext(
+            volume: volume, store: backing.store, ledger: ledger, slot: slot,
+            ciphertextScratch: scratch)
+          else { return nil }
+          return ciphertext.count
+        }
+        XCTAssertEqual(exactCount, ledger.metadata(slot)?.compressedBytes)
+        XCTAssertGreaterThan(disk.reads, readsBeforeTiny)
+
         var shortOutput = SwapTestFrame(data: [UInt8](repeating: 0, count: 4095))
         var output = SwapTestFrame(data: [UInt8](repeating: 0, count: 4096))
         var ciphertextScratch = [UInt8](repeating: 0, count: 4096)
@@ -362,6 +384,98 @@ final class KernelSwapFileTests: XCTestCase {
         XCTAssertTrue(ledger.retire(slot))
       }
     }
+  }
+
+  /// The migration half is commit ordered and cardinality exact. A completed
+  /// clone-shared publication keeps one ledger reference for every owner,
+  /// while a later all-or-nothing refusal abandons only its own unconsumed
+  /// publication: the retained clone references and the original publication
+  /// reference all leave the ledger before the slot can recur.
+  func testMigrationRetainsSharedSlotsAndAbandonsUnconsumedTail() throws {
+    struct Outcome {
+      var report: KernelTrfsSwapBatchReport
+      var migration: KernelTrfsSwapMigrationOutcome
+      var firstSlot: Int
+      var secondSlot: Int
+      var firstActive: Bool
+      var secondActive: Bool
+      var firstReleaseCount: Int
+      var migrationCalls: Int
+      var firstCallReferences: UInt32
+    }
+
+    let disk = MemoryDisk(blocks: 128)
+    let volumeScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer {
+      volumeScratch.deallocate()
+      staging.deallocate()
+    }
+    var volume = TrfsVolume(media: disk, scratch: volumeScratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let geometry = try XCTUnwrap(SwapFileGeometry(stride: 4096, slots: 4, ceiling: 4))
+    let governor = try XCTUnwrap(SwapFileGovernor(device: .laptop, geometry: geometry))
+    let backing = try XCTUnwrap(openBacking(volume: &volume, governor: governor, staging: staging))
+
+    let outcome = try withCompressedSegment(
+      identity: 9103, frames: [swapTestFrame(0x81), swapTestFrame(0x82)]
+    ) { segment, references in
+      guard references.count == 2, segment.retain(references[0]), segment.retain(references[1])
+      else { throw SwapTestSetupFailure() }
+      var ledgerStorage = [SwapSlot](repeating: SwapSlot(), count: 4)
+      return try ledgerStorage.withUnsafeMutableBufferPointer { ledgerSlots -> Outcome in
+        var ledger = SwapLedger(slots: ledgerSlots, publishedSlots: 4)
+        var keyBytes = swapTestKey(17)
+        return try keyBytes.withUnsafeMutableBufferPointer { keyBuffer -> Outcome in
+          guard let key = BootSwapKey(key: keyBuffer) else { preconditionFailure("key") }
+          var compressedScratch = [UInt8](repeating: 0, count: 4096)
+          var nonceBytes = [UInt8](repeating: 0, count: 24)
+          let report = compressedScratch.withUnsafeMutableBufferPointer { scratch in
+            nonceBytes.withUnsafeMutableBufferPointer { nonce in
+              executeKernelTrfsSwapBatch(
+                volume: volume, store: backing.store, segment: segment,
+                coldThreshold: machineColdnessThresholds().coldest,
+                blocks: 2,
+                metadata: { _ in SwapFrameMetadata(logicalBytes: 4096, tagged: false) },
+                ledger: &ledger, key: key, scratch: scratch, nonceScratch: nonce)
+            }
+          }
+          guard report.publicationCount == 2,
+            let first = report.publication(0), let second = report.publication(1)
+          else { throw SwapTestSetupFailure() }
+          var migrationCalls = 0
+          var firstCallReferences: UInt32 = 0
+          let migration = completeKernelTrfsSwapBatchMigration(
+            report: report, ledger: &ledger
+          ) { evidence in
+            if migrationCalls == 0 { firstCallReferences = evidence.sourceReferences }
+            migrationCalls += 1
+            return migrationCalls == 1
+          }
+          let firstSlot = first.publication.slot
+          let secondSlot = second.publication.slot
+          let firstActive = ledger.metadata(firstSlot) != nil
+          let secondActive = ledger.metadata(secondSlot) != nil
+          var firstReleaseCount = 0
+          while firstReleaseCount < 4, ledger.retire(firstSlot) { firstReleaseCount += 1 }
+          return Outcome(
+            report: report, migration: migration, firstSlot: firstSlot, secondSlot: secondSlot,
+            firstActive: firstActive, secondActive: secondActive,
+            firstReleaseCount: firstReleaseCount, migrationCalls: migrationCalls,
+            firstCallReferences: firstCallReferences)
+        }
+      }
+    }
+
+    let result = try XCTUnwrap(outcome)
+    XCTAssertEqual(result.report.published, 2)
+    XCTAssertEqual(result.migration, .migrationRefused(publication: 1, completed: 1))
+    XCTAssertEqual(result.migrationCalls, 2)
+    XCTAssertEqual(result.firstCallReferences, 2)
+    XCTAssertTrue(result.firstActive)
+    XCTAssertFalse(result.secondActive)
+    XCTAssertEqual(result.firstReleaseCount, 2)
+    XCTAssertNotEqual(result.firstSlot, result.secondSlot)
   }
 
 }

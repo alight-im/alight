@@ -187,6 +187,48 @@ final class ReportDescriptorTests: XCTestCase {
     XCTAssertEqual(descriptor.fields[0].usages, .list([HIDUsage(page: 1, id: 0x30)]))
   }
 
+  /// HID 1.11 section 6.2.2.8: usages are assigned to controls in
+  /// declaration order, whether a Usage Minimum/Maximum pair precedes the
+  /// single usages, follows them or is declared between two of them.
+  func testUsageRangesKeepTheirDeclarationOrderAmongSingleUsages() throws {
+    func field(_ bytes: [UInt8], _ reportCount: UInt8) throws -> HIDField {
+      let descriptor = try HIDReportDescriptor(
+        bytes: [0x05, 0x09, 0x09, 0x05, 0xa1, 0x01]  // button-page application
+          + bytes
+          + [0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, reportCount, 0x81, 0x02, 0xc0])
+      return try XCTUnwrap(descriptor.fields.first)
+    }
+    // Range first, then a single: buttons 1 to 3 then button 9.
+    XCTAssertEqual(
+      try field([0x19, 0x01, 0x29, 0x03, 0x09, 0x09], 4).usages,
+      .list([1, 2, 3, 9].map { HIDUsage(page: 0x09, id: UInt16($0)) }))
+    // A single first, then the range.
+    XCTAssertEqual(
+      try field([0x09, 0x0c, 0x19, 0x04, 0x29, 0x06], 4).usages,
+      .list([12, 4, 5, 6].map { HIDUsage(page: 0x09, id: UInt16($0)) }))
+    // The range between two singles.
+    XCTAssertEqual(
+      try field([0x09, 0x0c, 0x19, 0x04, 0x29, 0x05, 0x09, 0x09], 4).usages,
+      .list([12, 4, 5, 9].map { HIDUsage(page: 0x09, id: UInt16($0)) }))
+    // A lone range still keeps its unexpanded form.
+    XCTAssertEqual(
+      try field([0x19, 0x01, 0x29, 0x04], 4).usages,
+      .range(first: HIDUsage(page: 0x09, id: 1), last: HIDUsage(page: 0x09, id: 4)))
+  }
+
+  /// A collection is named by the first usage declared for it, whichever
+  /// kind of usage item that was.
+  func testCollectionUsageFollowsDeclarationOrder() throws {
+    let rangeFirst = try HIDReportDescriptor(
+      bytes: [0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x09, 0x09, 0xa1, 0x01]
+        + [0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0xc0])
+    XCTAssertEqual(rangeFirst.collections[0].usage, HIDUsage(page: 0x09, id: 1))
+    let singleFirst = try HIDReportDescriptor(
+      bytes: [0x05, 0x09, 0x09, 0x09, 0x19, 0x01, 0x29, 0x03, 0xa1, 0x01]
+        + [0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0xc0])
+    XCTAssertEqual(singleFirst.collections[0].usage, HIDUsage(page: 0x09, id: 9))
+  }
+
   /// Any byte string either parses or is refused; whatever parses reads any
   /// report of the right size without touching memory outside it.
   func testArbitraryDescriptorsNeverEscapeTheirBounds() throws {
