@@ -2,6 +2,12 @@ import XCTest
 
 @testable import TarwinNet
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 final class ClosingStreamTableTests: XCTestCase {
   private struct Record: Equatable {
     var deadline: UInt64
@@ -131,5 +137,44 @@ final class ClosingStreamTableTests: XCTestCase {
       visited += 1
     }
     XCTAssertEqual(visited, oracle.count)
+  }
+}
+
+final class ClosingStreamTableBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+  }
+
+  func testTrackingCostDoesNotGrowWithTheOrphansHeld() {
+    func measure(orphans: Int) -> UInt64 {
+      var words = [UInt64](repeating: 0, count: ClosingStreamTable.storageWords(capacity: orphans)!)
+      return words.withUnsafeMutableBufferPointer { storage in
+        let table = ClosingStreamTable(formatting: storage, capacity: orphans)!
+        for n in 0..<UInt64(orphans) {
+          XCTAssertTrue(table.track(connection: n, deadline: n, application: n % 5))
+        }
+        var best = UInt64.max
+        var held: UInt64 = 0
+        for _ in 0..<5 {
+          let start = Self.nanoseconds()
+          for round in 0..<100_000 {
+            let key = UInt64(round % orphans)
+            XCTAssertTrue(table.setDeadline(key, to: UInt64(round)))
+            if table.deadline(of: key) != nil { held &+= 1 }
+          }
+          best = min(best, Self.nanoseconds() - start)
+        }
+        XCTAssertEqual(held, 500_000)
+        XCTAssertEqual(table.count, orphans)
+        return best
+      }
+    }
+    let sparse = measure(orphans: 64)
+    let dense = measure(orphans: 131_072)
+    print("closing-stream sparse=\(sparse)ns dense=\(dense)ns")
+    XCTAssertLessThanOrEqual(
+      dense, sparse * 12, "closing tracking grew from \(sparse) to \(dense) ns with orphans held")
   }
 }

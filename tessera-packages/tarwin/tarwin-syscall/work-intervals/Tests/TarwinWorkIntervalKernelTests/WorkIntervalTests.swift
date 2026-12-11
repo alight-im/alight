@@ -1,5 +1,6 @@
 import Foundation
 import TarwinABI
+import TarwinCallKernel
 import TarwinObject
 import TarwinSyscall
 import TarwinWorkIntervalKernel
@@ -231,5 +232,44 @@ final class WorkIntervalTests: XCTestCase {
     XCTAssertNil(client.intervals.argumentCount(for: TarwinCall.handleClose))
     XCTAssertEqual(client.intervals.call(TarwinCall.handleClose, [interval]).status, status(10))
     _ = thread
+  }
+
+  /// Work-interval registration consumes the recursive job memory ceiling
+  /// before the object identity exists, and epoch reclamation reverses exactly
+  /// that charge: one byte short refuses creation, the exact byte admits it,
+  /// and after the interval dies another exact-size creation can reuse both
+  /// the pool slot and its memory budget.
+  func testWorkIntervalObjectMemoryConsumesTheJobMemoryCeilingExactly() {
+    let registrationBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+        + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    let processFootprint = registrationBytes + UInt64(
+      4 * MemoryLayout<ThreadSlot>.stride + 16 * MemoryLayout<HandleCell>.stride)
+    let residentWithoutInterval = processFootprint + UInt64(MemoryLayout<JobMember>.stride)
+    let intervalBytes = UInt64(
+      MemoryLayout<WorkIntervalRecord>.stride + MemoryLayout<ObjectHeader>.stride
+        + 8 * MemoryLayout<UInt64>.stride)
+
+    var narrow = Host.wide
+    narrow.footprint = residentWithoutInterval + intervalBytes - 1
+    let refusedHost = Host(membersPerInterval: 8, rootLimits: narrow)
+    var refusedClient = Client(refusedHost, handles: 16)
+    XCTAssertEqual(refusedClient.create().status, status(33))
+
+    var exact = Host.wide
+    exact.footprint = residentWithoutInterval + intervalBytes
+    let exactHost = Host(membersPerInterval: 8, rootLimits: exact)
+    var exactClient = Client(exactHost, handles: 16)
+    let created = exactClient.create()
+    XCTAssertEqual(created.status, 0)
+    exactClient.close(created.first)
+
+    var again = exactClient.create()
+    for _ in 0..<4 where again.status != 0 {
+      exactHost.settle()
+      again = exactClient.create()
+    }
+    XCTAssertEqual(again.status, 0)
+    XCTAssertEqual(exactHost.destroyedElsewhere, 0)
   }
 }

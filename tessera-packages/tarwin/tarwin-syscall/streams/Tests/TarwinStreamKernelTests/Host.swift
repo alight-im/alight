@@ -47,7 +47,10 @@ final class Host {
     cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0, entitlements: .max, denials: 0,
     killOnClose: false)
 
-  init(streams count: Int = 4, handles: Int = 256, userBytes: Int = 1 << 16, portSlots: Int = 64) {
+  init(
+    streams count: Int = 4, handles: Int = 256, userBytes: Int = 1 << 16, portSlots: Int = 64,
+    rootLimits: JobLimits = Host.wide
+  ) {
     user = .allocate(byteCount: userBytes, alignment: 8)
     user.initializeMemory(as: UInt8.self, repeating: 0)
     koids = .allocate(capacity: 1)
@@ -92,7 +95,7 @@ final class Host {
     members.initialize(repeating: JobMember())
     tasks.initialize(
       to: KernelTaskSpace(
-        space: UnsafePointer(space), rootLimits: Host.wide, jobNodes: nodes,
+        space: UnsafePointer(space), rootLimits: rootLimits, jobNodes: nodes,
         jobMembers: members, jobSlots: slab(JobSlot.self, 4),
         jobHeaders: slab(ObjectHeader.self, 4), jobOfNode: slab(Int.self, 2),
         processSlots: slab(ProcessSlot.self, 4), processHeaders: slab(ObjectHeader.self, 4),
@@ -111,9 +114,10 @@ final class Host {
   }
 
   func context() -> KernelStreamContext<Machine> {
-    KernelStreamContext(
-      calls: KernelCallContext(
-        space: UnsafePointer(space), process: process, machine: Machine(host: self)),
+    var machine = Machine(host: self)
+    machine.caller = process
+    return KernelStreamContext(
+      calls: KernelCallContext(space: UnsafePointer(space), process: process, machine: machine),
       streams: UnsafePointer(streams))
   }
 
@@ -175,6 +179,9 @@ final class Host {
 
   struct Machine: StreamCallMachine {
     let host: Host
+    /// The process the calling thread runs in, which a kernel's machine
+    /// reads from its CPU's current thread.
+    var caller: UnsafeMutablePointer<ProcessCallState>? = nil
     var copy: Copy { Copy(host: host) }
     var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
     var cpuSlot: Int { 0 }
@@ -193,7 +200,14 @@ final class Host {
       _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
       bytesAvailable: UInt64
     ) -> ObjectInfoOutcome {
-      host.streams.pointee.info(
+      if let caller,
+        let outcome = host.tasks.pointee.objectInfo(
+          object, version: version, address: address, bytesAvailable: bytesAvailable,
+          caller: caller, machine: self)
+      {
+        return outcome
+      }
+      return host.streams.pointee.info(
         object, version: version, address: address, bytesAvailable: bytesAvailable, machine: self)
         ?? .unsupported
     }
@@ -432,4 +446,14 @@ struct Caller {
   mutating func close(_ name: UInt64) -> Bool {
     call(TarwinCall.handleClose, [name]).status == 0
   }
+}
+
+extension Host.Machine: TaskUsageMachine {
+  func usage(ofProcess process: UnsafeMutablePointer<ProcessCallState>) -> ProcessUsage {
+    ProcessUsage(startTime: 0, cpuTime: 0, residentBytes: 0, mappedBytes: 0)
+  }
+  func cpuTime(
+    ofThread thread: UnsafePointer<ObjectHeader>, of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> UInt64 { 0 }
+  func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { 0 }
 }

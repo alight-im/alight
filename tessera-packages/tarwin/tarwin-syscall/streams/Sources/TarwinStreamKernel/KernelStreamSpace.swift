@@ -168,6 +168,11 @@ public struct StreamRecord: ~Copyable {
   fileprivate var underruns: UInt64 = 0
   // Which ends' signals changed since they were last published.
   fileprivate var dirty: UInt32 = 0
+  // The owner and exact fixed bytes admitted while this record is occupied.
+  // They are write-once for a creation and are consumed only by reclamation,
+  // so neither end's early destruction can release shared storage memory.
+  fileprivate var chargedOwnerJob: UInt64 = 0
+  fileprivate var chargedMemory: UInt64 = 0
   fileprivate var next = -1
 
   fileprivate static var stateEvent: UInt32 { @_semantics("tarwin.context.any") get { 1 } }
@@ -263,6 +268,18 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
   }
   /// The ring slots a stream may have (LibTessera §16.2).
   public static var slotsPerStream: Int { @_semantics("tarwin.context.any") get { 32 } }
+
+  /// The fixed memory one occupied stream registration charges its owner job:
+  /// its record, both object headers and the full per-record ring-slot slice.
+  /// Slots are dedicated storage rather than shared capacity, so the number is
+  /// independent of how many buffers the stream's shape uses.
+  public static var memoryPerStream: UInt64 {
+    @_semantics("tarwin.context.any") get {
+      UInt64(
+        MemoryLayout<StreamRecord>.stride + MemoryLayout<ObjectHeader>.stride * 2
+          + MemoryLayout<StreamSlot>.stride * slotsPerStream)
+    }
+  }
 
   public let objects: UnsafePointer<KernelObjectSpace>
   private let koids: UnsafePointer<KoidSource>
@@ -556,8 +573,10 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
 
   /// Make a stream of `shape` over `buffers`, whose references become the
   /// stream's. Both ends carry the creator's reference until it installs
-  /// their handles. Nil when no stream is free or the koids ran out; the
-  /// references are then still the caller's.
+  /// their handles. Nil when no stream is free, the owner refuses the fixed
+  /// memory or the koids ran out; the references are then still the caller's.
+  /// The stream's complete fixed registration is charged once, before either
+  /// object identity is issued, and remains charged until record reclamation.
   // Invariant: The record is off the free chain and nothing else names it
   // until the caller publishes its headers.
   @_semantics("tarwin.context.any")
@@ -567,18 +586,32 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
     if stream != -1 { unsafe freeHead.store(records[stream].next, ordering: .relaxed) }
     gate.unlock()
     guard stream != -1 else { return nil }
+    let bytes = KernelStreamSpace.memoryPerStream
+    guard unsafe objects.pointee.chargeObjectMemory(ownerJob: job, bytes: bytes) else {
+      returnCreationSlot(stream)
+      return nil
+    }
+    unsafe records[stream].chargedOwnerJob = job
+    unsafe records[stream].chargedMemory = bytes
     guard
       let client = unsafe ObjectHeader(
         source: koids.pointee, ownerJob: job, kind: TarwinKind.stream,
-        maximumRights: KernelStreamSpace.streamRights),
+        maximumRights: KernelStreamSpace.streamRights)
+    else {
+      unchargeMemory(of: stream)
+      returnCreationSlot(stream)
+      return nil
+    }
+    guard
       let device = unsafe ObjectHeader(
         source: koids.pointee, ownerJob: job, kind: TarwinKind.stream,
         maximumRights: KernelStreamSpace.streamRights)
     else {
-      gate.lock()
-      unsafe records[stream].next = freeHead.load(ordering: .relaxed)
-      freeHead.store(stream, ordering: .relaxed)
-      gate.unlock()
+      // The client header never reached fixed storage, a registry or a
+      // capability; its creator reference is provably the only reference.
+      precondition(client.release() == .destroy)
+      unchargeMemory(of: stream)
+      returnCreationSlot(stream)
       return nil
     }
     unsafe (headers + stream * 2).initialize(to: client)
@@ -597,6 +630,31 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
     unsafe records[stream].lock.unlock()
     used.wrappingAdd(1, ordering: .relaxed)
     return stream
+  }
+
+  // Return a record whose creation never published to the pool. The caller
+  // has already reversed every other creation edge.
+  // Invariant: `stream` is off the free chain and unreachable except here.
+  @_semantics("tarwin.context.any")
+  private func returnCreationSlot(_ stream: Int) {
+    gate.lock()
+    unsafe records[stream].next = freeHead.load(ordering: .relaxed)
+    freeHead.store(stream, ordering: .relaxed)
+    gate.unlock()
+  }
+
+  // Reverse a live or rolled-back stream registration's exact memory charge.
+  // Nil evidence means this storage predate accounting or was already reset.
+  // Invariant: called only while the record is unreachable except by the
+  // creation or reclamation edge; failure is corruption, not a retry outcome.
+  @_semantics("tarwin.context.any")
+  private func unchargeMemory(of stream: Int) {
+    let bytes = unsafe records[stream].chargedMemory
+    guard bytes != 0 else { return }
+    let owner = unsafe records[stream].chargedOwnerJob
+    precondition(unsafe objects.pointee.unchargeObjectMemory(ownerJob: owner, bytes: bytes))
+    unsafe records[stream].chargedOwnerJob = 0
+    unsafe records[stream].chargedMemory = 0
   }
 
   // MARK: The client end
@@ -1123,6 +1181,7 @@ public struct KernelStreamSpace: ~Copyable, @unchecked Sendable {
         unsafe (slots + i).pointee = StreamSlot()
         slot += 1
       }
+      unchargeMemory(of: batch)
       unsafe records[batch].lock.lock()
       let generation = unsafe records[batch].generation
       unsafe records[batch].lock.unlock()

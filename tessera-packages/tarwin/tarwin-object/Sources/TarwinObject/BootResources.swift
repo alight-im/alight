@@ -6,6 +6,9 @@ public enum BootResourceCreation: Equatable, Sendable {
   case insufficientStorage
   /// Object identity was exhausted before this kind could be created.
   case identityExhausted(TarwinResourceKind)
+  /// The owning job or its ancestry refused the fixed object-plus-registry
+  /// memory charge before this kind could be created.
+  case memoryRefused(TarwinResourceKind)
   /// A pre-existing or sealed directory rejected this kind. Any resources the
   /// creation edge had already made were removed and destroyed before return.
   case registrationRejected(TarwinResourceKind, ResourceRegistration)
@@ -108,7 +111,8 @@ public enum BootResources {
   @_semantics("tarwin.context.any")
   private static func rollback(
     _ storage: UnsafeMutableBufferPointer<ObjectHeader>, count: Int,
-    directory: inout ResourceDirectory
+    directory: inout ResourceDirectory,
+    reclaimMemory: (borrowing ObjectHeader) -> Void
   ) {
     var slot = count
     while slot > 0 {
@@ -117,14 +121,57 @@ public enum BootResources {
       _ = unsafe directory.remove(object.pointee, kind: kind(at: slot))
       let action = unsafe object.pointee.release()
       precondition(action == .destroy)
+      unsafe reclaimMemory(object.pointee)
       unsafe object.deinitialize(count: 1)
     }
   }
 
-  /// Create, register and seal the complete fixed resource population.
-  /// `ownerJob` is supplied by the kernel composition (normally the root or
-  /// tessera.init job); object ownership is accounting identity and does not
-  /// change which singleton kind authorizes a privileged call.
+  /// The shared fixed-population creation edge. `makeHeader` reports memory
+  /// admission separately through its inout evidence; `reclaimMemory` is the
+  /// exact rollback half of whatever admission scheme made that header.
+  // Invariant: `storage` is pinned, uninitialized in its first ten elements
+  // and remains alive for the kernel lifetime after success. `source` is the
+  // kernel's one monotonic identity source.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  @unsafe private static func create(
+    into storage: UnsafeMutableBufferPointer<ObjectHeader>,
+    source: borrowing KoidSource,
+    ownerJob: UInt64,
+    directory: inout ResourceDirectory,
+    makeHeader: (TarwinResourceKind, inout Bool) -> ObjectHeader?,
+    reclaimMemory: (borrowing ObjectHeader) -> Void
+  ) -> BootResourceCreation {
+    guard storage.count >= TarwinResourceKind.kindCount else { return .insufficientStorage }
+    let base = storage.baseAddress!
+    var initialized = 0
+    for index in 0..<TarwinResourceKind.kindCount {
+      let resourceKind = kind(at: index)
+      var memoryAdmissionRefused = false
+      guard let header = makeHeader(resourceKind, &memoryAdmissionRefused) else {
+        unsafe rollback(
+          storage, count: initialized, directory: &directory, reclaimMemory: reclaimMemory)
+        return memoryAdmissionRefused
+          ? .memoryRefused(resourceKind) : .identityExhausted(resourceKind)
+      }
+      let object = unsafe base.advanced(by: index)
+      unsafe object.initialize(to: header)
+      initialized += 1
+      let registration = unsafe directory.register(object.pointee, kind: resourceKind)
+      guard registration == .created else {
+        unsafe rollback(
+          storage, count: initialized, directory: &directory, reclaimMemory: reclaimMemory)
+        return .registrationRejected(resourceKind, registration)
+      }
+    }
+    directory.seal()
+    return .created
+  }
+
+  /// Create, register and seal the complete fixed resource population without
+  /// job-memory accounting. `ownerJob` is supplied by the kernel composition;
+  /// object ownership is accounting identity and does not change which
+  /// singleton kind authorizes a privileged call.
   ///
   /// Registration order is the kind numbering itself. That makes rollback an
   /// exact reverse-order destruction edge and keeps the operation independent
@@ -141,30 +188,47 @@ public enum BootResources {
     ownerJob: UInt64,
     directory: inout ResourceDirectory
   ) -> BootResourceCreation {
-    guard storage.count >= TarwinResourceKind.kindCount else { return .insufficientStorage }
-    let base = storage.baseAddress!
-    var initialized = 0
-    for index in 0..<TarwinResourceKind.kindCount {
-      let resourceKind = kind(at: index)
-      guard
-        let header = ObjectHeader(
+    unsafe create(
+      into: storage, source: source, ownerJob: ownerJob, directory: &directory,
+      makeHeader: { _, _ in
+        ObjectHeader(
           source: source, ownerJob: ownerJob, kind: TarwinKind.resource,
           maximumRights: ResourceDirectory.maximumRights)
-      else {
-        unsafe rollback(storage, count: initialized, directory: &directory)
-        return .identityExhausted(resourceKind)
-      }
-      let object = unsafe base.advanced(by: index)
-      unsafe object.initialize(to: header)
-      initialized += 1
-      let registration = unsafe directory.register(object.pointee, kind: resourceKind)
-      guard registration == .created else {
-        unsafe rollback(storage, count: initialized, directory: &directory)
-        return .registrationRejected(resourceKind, registration)
-      }
-    }
-    directory.seal()
-    return .created
+      },
+      reclaimMemory: { _ in })
+  }
+
+  /// The production job-accounted creation edge. The caller holds the tree's
+  /// mutation serialization for the whole fixed population. Every Resource is
+  /// charged for its header plus its occupied `ResourceSlot`; rollback
+  /// reverses those exact charges before return. Omitting this overload is
+  /// the unaccounted host/test form, not the production composition.
+  // Invariant: as the unaccounted `create`, with `tree` serialized by the
+  // caller for creation and rollback.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  @unsafe public static func create(
+    into storage: UnsafeMutableBufferPointer<ObjectHeader>,
+    source: borrowing KoidSource,
+    ownerJob: UInt64,
+    directory: inout ResourceDirectory,
+    memoryTree tree: borrowing JobTree
+  ) -> BootResourceCreation {
+    let registrationBytes = UInt64(MemoryLayout<ResourceSlot>.stride)
+    return unsafe create(
+      into: storage, source: source, ownerJob: ownerJob, directory: &directory,
+      makeHeader: { _, memoryAdmissionRefused in
+        ObjectLifetime.createAccountedHeader(
+          source: source, tree: tree, ownerJob: ownerJob,
+          kind: TarwinKind.resource, maximumRights: ResourceDirectory.maximumRights,
+          additionalBytes: registrationBytes, memoryAdmissionRefused: &memoryAdmissionRefused)
+      },
+      reclaimMemory: { object in
+        let reclamation = ObjectLifetime.reclaimMemory(of: object, in: tree)
+        if case .released = reclamation {} else {
+          preconditionFailure("accounted boot resource rollback could not reverse its charge")
+        }
+      })
   }
 
   /// Give the complete registered boot-resource population to tessera.init.

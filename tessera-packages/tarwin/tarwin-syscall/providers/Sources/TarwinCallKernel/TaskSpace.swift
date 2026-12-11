@@ -289,6 +289,25 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       maximumRights: maximumRights, additionalBytes: additionalBytes)
   }
 
+  /// Create an accounted object header whose owner is already known by koid
+  /// rather than through a process lifecycle gate. Boot Resource objects use
+  /// this edge: they are kernel-made before any call can run, so there is no
+  /// calling process whose return gate could be the distinguishing evidence,
+  /// while the owner job's killed-subtree and memory-ceiling rules are the
+  /// same as for every other object (Tarwin §§9.1, 9.4, 13.13).
+  // Invariant: as `createAccountedObjectHeader(for:)`, with `additionalBytes`
+  // naming the fixed registration storage beside the header.
+  @_semantics("tarwin.context.any")
+  func createAccountedObjectHeader(
+    ownerJob: UInt64, kind: UInt32, maximumRights: UInt64, additionalBytes: UInt64
+  ) -> ObjectHeader? {
+    treeLock.lock()
+    defer { treeLock.unlock() }
+    return unsafe ObjectLifetime.createAccountedHeader(
+      source: space.pointee.koids.pointee, tree: tree, ownerJob: ownerJob, kind: kind,
+      maximumRights: maximumRights, additionalBytes: additionalBytes)
+  }
+
   /// Reverse the exact memory charge carried by a released object header.
   /// Job removal is refused while the charge stands, so the owner key still
   /// resolves here in every non-corrupt kernel. The result is evidence for

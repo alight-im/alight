@@ -1,6 +1,7 @@
 import XCTest
 @testable import TarwinCallKernel
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSyscall
 
 final class ResourceSpaceTests: XCTestCase {
@@ -12,11 +13,12 @@ final class ResourceSpaceTests: XCTestCase {
     let space = UnsafeMutablePointer<KernelResourceSpace>.allocate(capacity: 1)
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
 
-    init() {
+    init(tasks: UnsafeMutablePointer<KernelTaskSpace>? = nil) {
       koids.initialize(to: KoidSource())
       slots.initialize(repeating: ResourceSlot())
       directory.initialize(to: ResourceDirectory(slots: slots)!)
       space.initialize(to: KernelResourceSpace(koids: koids, headers: headers, directory: directory)!)
+      if let tasks { space.pointee.bind(tasks: tasks) }
     }
 
     deinit {
@@ -233,5 +235,177 @@ final class ResourceSpaceTests: XCTestCase {
     XCTAssertFalse(fixture.space.pointee.retire(foreignPointer))
     XCTAssertEqual(foreignPointer.pointee.release(), .destroy)
     foreignStorage.baseAddress!.deinitialize(count: 1)
+  }
+
+  private let out = Host.userBase + 1024
+
+  private func word(_ host: Host, _ offset: Int) -> UInt64 {
+    UnsafeRawPointer(host.words).loadUnaligned(
+      fromByteOffset: Int(out - Host.userBase) + offset, as: UInt64.self)
+  }
+
+  private func rootResidentBytes(
+    _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, root: UInt64
+  ) -> UInt64 {
+    var kernel = ObjectPropertyCalls(context: host.context(process, thread: 0))
+    XCTAssertEqual(
+      kernel.call(TarwinCall.objectInfo, [root, UInt64(TarwinKind.job), 1, out, 256]).status, 0)
+    return word(host, 32)
+  }
+
+  /// A boot Resource's fixed registration memory is job-owned object memory:
+  /// its header and occupied singleton-directory slot appear in the owner's
+  /// resident bytes while the object lives and disappear at the exact final-
+  /// reference retirement edge (Tarwin §§9.1, 9.4, 13.13).
+  func testResourceObjectMemoryIsChargedAndReclaimedExactly() {
+    let host = Host(events: 1)
+    let process = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: process)
+    let fixture = Fixture(tasks: host.tasks)
+    let resourceBytes = UInt64(MemoryLayout<ObjectHeader>.stride + MemoryLayout<ResourceSlot>.stride)
+    let baseline = rootResidentBytes(host, process, root: root)
+
+    guard
+      case .created(let power) = fixture.space.pointee.create(
+        kind: .power, ownerJob: host.tasks.pointee.rootJob.pointee.koid)
+    else { return XCTFail("resource creation failed") }
+    XCTAssertEqual(power.pointee.chargedKernelMemory, resourceBytes)
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline + resourceBytes)
+
+    XCTAssertEqual(power.pointee.release(), .destroy)
+    XCTAssertTrue(fixture.space.pointee.retire(power))
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline)
+  }
+
+  /// Resource registration consumes the same recursive job memory ceiling as
+  /// process footprint. One missing byte refuses construction before the
+  /// fixed singleton slot is initialized, while the exact byte admits the
+  /// object with its complete header and registry-slot charge.
+  func testResourceObjectMemoryConsumesTheJobMemoryCeilingExactly() {
+    let registrationBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+        + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    let processFootprint = registrationBytes + UInt64(
+      4 * MemoryLayout<ThreadSlot>.stride + 16 * MemoryLayout<HandleCell>.stride)
+    let memberBytes = UInt64(MemoryLayout<JobMember>.stride)
+    let resourceBytes = UInt64(MemoryLayout<ObjectHeader>.stride + MemoryLayout<ResourceSlot>.stride)
+    let residentWithoutResource = processFootprint + memberBytes
+
+    var narrow = Host.wide
+    narrow.footprint = residentWithoutResource + resourceBytes - 1
+    let refusedHost = Host(events: 1, rootLimits: narrow)
+    _ = refusedHost.process(handles: 16)
+    let refusedFixture = Fixture(tasks: refusedHost.tasks)
+    if case .exhausted = refusedFixture.space.pointee.create(
+      kind: .clock, ownerJob: refusedHost.tasks.pointee.rootJob.pointee.koid)
+    {} else { XCTFail("a resource one byte over the job ceiling was admitted") }
+
+    var exact = Host.wide
+    exact.footprint = residentWithoutResource + resourceBytes
+    let exactHost = Host(events: 1, rootLimits: exact)
+    _ = exactHost.process(handles: 16)
+    let exactFixture = Fixture(tasks: exactHost.tasks)
+    guard
+      case .created(let clock) = exactFixture.space.pointee.create(
+        kind: .clock, ownerJob: exactHost.tasks.pointee.rootJob.pointee.koid)
+    else { return XCTFail("an exactly accounted resource was refused") }
+    XCTAssertEqual(clock.pointee.chargedKernelMemory, resourceBytes)
+  }
+
+  /// A duplicate inside boot-set publication rolls back the exact partial
+  /// memory charges of the singletons that edge made, while a pre-existing
+  /// Resource keeps its own charge untouched.
+  func testBootSetRollbackReclaimsPartialResourceMemoryExactly() {
+    let host = Host(events: 1)
+    let process = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: process)
+    let fixture = Fixture(tasks: host.tasks)
+    let resourceBytes = UInt64(MemoryLayout<ObjectHeader>.stride + MemoryLayout<ResourceSlot>.stride)
+    let baseline = rootResidentBytes(host, process, root: root)
+    let owner = host.tasks.pointee.rootJob.pointee.koid
+    guard case .created(let clock) = fixture.space.pointee.create(kind: .clock, ownerJob: owner)
+    else { return XCTFail("precreated clock resource missing") }
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline + resourceBytes)
+
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 12)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: TarwinResourceKind.kindCount)
+    output.initialize(repeating: 0)
+    defer {
+      output.deinitialize()
+      output.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var table = HandleTable(storage: storage, salt: 0x44)!
+    XCTAssertEqual(
+      fixture.space.pointee.createAndInstallBootSet(ownerJob: owner, into: &table, handles: output),
+      .duplicate)
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline + resourceBytes)
+
+    XCTAssertEqual(clock.pointee.release(), .destroy)
+    XCTAssertTrue(fixture.space.pointee.retire(clock))
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline)
+  }
+
+  /// The complete fixed boot population is charged while installed and each
+  /// final close reverses exactly one object header plus registry slot.
+  func testBootSetMemoryIsChargedForTheWholePopulationAndReclaimedExactly() {
+    let host = Host(events: 1)
+    let process = host.process(handles: 4)
+    let root = host.install(host.tasks.pointee.rootJob, in: process)
+    let fixture = Fixture(tasks: host.tasks)
+    let resourceBytes = UInt64(MemoryLayout<ObjectHeader>.stride + MemoryLayout<ResourceSlot>.stride)
+    let populationBytes = UInt64(TarwinResourceKind.kindCount) * resourceBytes
+    let baseline = rootResidentBytes(host, process, root: root)
+    let owner = host.tasks.pointee.rootJob.pointee.koid
+
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 12)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: TarwinResourceKind.kindCount)
+    output.initialize(repeating: 0)
+    defer {
+      output.deinitialize()
+      output.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var table = HandleTable(storage: storage, salt: 0x5a)!
+    XCTAssertEqual(
+      fixture.space.pointee.createAndInstallBootSet(ownerJob: owner, into: &table, handles: output),
+      .installed)
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline + populationBytes)
+
+    for index in 0..<TarwinResourceKind.kindCount {
+      XCTAssertTrue(table.close(output[index]) { header in
+        _ = fixture.space.pointee.retire(header)
+      })
+    }
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline)
+  }
+
+  /// The production last-close path, not a direct test call into the
+  /// Resource space, performs the same exact memory-reclamation edge.
+  func testResourceObjectMemoryIsReclaimedThroughTheObjectSpaceRetirementPath() {
+    let host = Host(events: 1)
+    let process = host.process(handles: 4)
+    let root = host.install(host.tasks.pointee.rootJob, in: process)
+    let fixture = Fixture(tasks: host.tasks)
+    host.space.pointee.bind(resources: UnsafePointer(fixture.space))
+    let resourceBytes = UInt64(MemoryLayout<ObjectHeader>.stride + MemoryLayout<ResourceSlot>.stride)
+    let baseline = rootResidentBytes(host, process, root: root)
+
+    guard
+      case .created(let power) = fixture.space.pointee.create(
+        kind: .power, ownerJob: host.tasks.pointee.rootJob.pointee.koid)
+    else { return XCTFail("resource creation failed") }
+    let name = host.install(
+      power, rights: TarwinRights.transfer | TarwinRights.inspect, in: process)
+    XCTAssertNotEqual(name, 0)
+    XCTAssertEqual(power.pointee.release(), .stillLive)
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline + resourceBytes)
+
+    var kernel = calls(host, process)
+    XCTAssertEqual(kernel.call(TarwinCall.handleClose, [name]).status, 0)
+    XCTAssertFalse(fixture.directory.pointee.registers(koid: power.pointee.koid, kind: .power))
+    XCTAssertEqual(rootResidentBytes(host, process, root: root), baseline)
   }
 }

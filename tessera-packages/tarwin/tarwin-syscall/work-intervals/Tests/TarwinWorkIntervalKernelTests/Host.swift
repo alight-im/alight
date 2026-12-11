@@ -63,7 +63,10 @@ final class Host: @unchecked Sendable {
     cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0, entitlements: .max, denials: 0,
     killOnClose: false)
 
-  init(intervals pool: Int = 8, membersPerInterval: Int = 8, threads: Int = 8, processes: Int = 4) {
+  init(
+    intervals pool: Int = 8, membersPerInterval: Int = 8, threads: Int = 8, processes: Int = 4,
+    rootLimits: JobLimits = Host.wide
+  ) {
     self.membersPerInterval = membersPerInterval
     koids = .allocate(capacity: 1)
     koids.initialize(to: KoidSource())
@@ -94,7 +97,7 @@ final class Host: @unchecked Sendable {
     members.initialize(repeating: JobMember())
     tasks.initialize(
       to: KernelTaskSpace(
-        space: UnsafePointer(space), rootLimits: Host.wide, jobNodes: nodes, jobMembers: members,
+        space: UnsafePointer(space), rootLimits: rootLimits, jobNodes: nodes, jobMembers: members,
         jobSlots: slab(JobSlot.self, jobs * 2), jobHeaders: slab(ObjectHeader.self, jobs * 2),
         jobOfNode: slab(Int.self, jobs), processSlots: slab(ProcessSlot.self, processes * 2),
         processHeaders: slab(ObjectHeader.self, processes * 2),

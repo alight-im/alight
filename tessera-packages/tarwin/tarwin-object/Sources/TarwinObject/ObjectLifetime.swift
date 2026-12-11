@@ -130,10 +130,37 @@ public enum ObjectLifetime {
     maximumRights: UInt64,
     additionalBytes: UInt64
   ) -> ObjectHeader? {
-    guard let bytes = accountedObjectBytes(additionalBytes: additionalBytes),
-      let owner = tree.key(ofKoid: ownerJob),
+    var admissionRefused = false
+    return createAccountedHeader(
+      source: source, tree: tree, ownerJob: ownerJob, kind: kind,
+      maximumRights: maximumRights, additionalBytes: additionalBytes,
+      memoryAdmissionRefused: &admissionRefused)
+  }
+
+  /// Accounted creation with the admission failure distinguished from fixed
+  /// input or identity refusal. Object-layer constructors whose public result
+  /// has separate memory and identity evidence use this form; callers of the
+  /// public shorthand deliberately keep the two refusal classes collapsed.
+  // Invariant: as the public creation edge above. The outgoing boolean is
+  // meaningful only when the result is nil.
+  @_semantics("tarwin.context.any")
+  static func createAccountedHeader(
+    source: borrowing KoidSource,
+    tree: borrowing JobTree,
+    ownerJob: UInt64,
+    kind: UInt32,
+    maximumRights: UInt64,
+    additionalBytes: UInt64,
+    memoryAdmissionRefused: inout Bool
+  ) -> ObjectHeader? {
+    memoryAdmissionRefused = false
+    guard let bytes = accountedObjectBytes(additionalBytes: additionalBytes) else { return nil }
+    guard let owner = tree.key(ofKoid: ownerJob),
       tree.chargeKernelMemory(owner, bytes: bytes)
-    else { return nil }
+    else {
+      memoryAdmissionRefused = true
+      return nil
+    }
     if let header = ObjectHeader(
       source: source, ownerJob: ownerJob, kind: kind,
       maximumRights: maximumRights, chargedKernelMemory: bytes)

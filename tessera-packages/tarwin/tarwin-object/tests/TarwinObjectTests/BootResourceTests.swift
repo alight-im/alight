@@ -22,6 +22,38 @@ private func destroyDirectoryStorage(_ storage: UnsafeMutableBufferPointer<Resou
   storage.deallocate()
 }
 
+private func bootJobLimits(footprint: UInt64 = .max) -> JobLimits {
+  JobLimits(
+    processes: 4, threadsPerProcess: 4, handlesPerProcess: 32,
+    footprint: footprint, cpuShare: 80, maxQos: 4, jetsamBand: 4, ioRank: 3,
+    entitlements: 0, denials: 0, killOnClose: false)
+}
+
+private final class BootJobTreeFixture {
+  let ids = KoidSource()
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 2)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)
+  let tree = UnsafeMutablePointer<JobTree>.allocate(capacity: 1)
+
+  init(limits: JobLimits) {
+    jobs.initialize(repeating: JobNode())
+    members.initialize(repeating: JobMember())
+    let root = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+    tree.initialize(to: JobTree(jobs: jobs, members: members, root: root, limits: limits)!)
+  }
+
+  var rootKoid: UInt64 { tree.pointee.root.id }
+
+  deinit {
+    tree.deinitialize(count: 1)
+    tree.deallocate()
+    jobs.deinitialize()
+    jobs.deallocate()
+    members.deinitialize()
+    members.deallocate()
+  }
+}
+
 final class BootResourceTests: XCTestCase {
   func testBootCreationPublishesEverySingletonAndSealsAtomically() {
     let ids = KoidSource()
@@ -120,6 +152,74 @@ final class BootResourceTests: XCTestCase {
     let freshIds = KoidSource()
     XCTAssertEqual(
       BootResources.create(into: objects, source: freshIds, ownerJob: 1, directory: &directory),
+      .created)
+    for index in 0..<TarwinResourceKind.kindCount {
+      let object = objects.baseAddress!.advanced(by: index)
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      object.deinitialize(count: 1)
+    }
+  }
+
+  /// Accounted boot creation charges every Resource header together with the
+  /// singleton registry slot it occupies, and terminal reclamation reverses
+  /// exactly that per-object charge once (Tarwin §§9.1, 9.4, 13.13).
+  func testAccountedBootCreationChargesAndReclaimsEveryResourceExactly() {
+    let fixture = BootJobTreeFixture(limits: bootJobLimits())
+    let objects = bootObjectStorage()
+    let directoryStorage = resourceDirectoryStorage()
+    defer { destroyDirectoryStorage(directoryStorage) }
+    guard var directory = ResourceDirectory(slots: directoryStorage) else { return XCTFail() }
+    let resourceBytes = ObjectLifetime.accountedObjectBytes(
+      additionalBytes: UInt64(MemoryLayout<ResourceSlot>.stride))!
+    let baseline = fixture.tree.pointee.usage(fixture.tree.pointee.root)!.kernelMemory
+
+    XCTAssertEqual(
+      BootResources.create(
+        into: objects, source: fixture.ids, ownerJob: fixture.rootKoid,
+        directory: &directory, memoryTree: fixture.tree.pointee),
+      .created)
+    XCTAssertEqual(
+      fixture.tree.pointee.usage(fixture.tree.pointee.root)?.kernelMemory,
+      baseline + UInt64(TarwinResourceKind.kindCount) * resourceBytes)
+
+    for index in 0..<TarwinResourceKind.kindCount {
+      let object = objects.baseAddress!.advanced(by: index)
+      XCTAssertEqual(object.pointee.chargedKernelMemory, resourceBytes)
+      XCTAssertEqual(object.pointee.release(), .destroy)
+      XCTAssertEqual(
+        ObjectLifetime.reclaimMemory(of: object.pointee, in: fixture.tree.pointee),
+        .released(resourceBytes))
+      object.deinitialize(count: 1)
+    }
+    XCTAssertEqual(
+      fixture.tree.pointee.usage(fixture.tree.pointee.root)?.kernelMemory, baseline)
+    objects.deallocate()
+  }
+
+  /// A memory refusal in the middle of fixed-population creation rolls back
+  /// every charge and registration already made by the same atomic edge.
+  func testAccountedBootCreationMemoryRefusalRollsBackThePartialPopulation() {
+    let resourceBytes = ObjectLifetime.accountedObjectBytes(
+      additionalBytes: UInt64(MemoryLayout<ResourceSlot>.stride))!
+    let fixture = BootJobTreeFixture(limits: bootJobLimits(footprint: 2 * resourceBytes))
+    let objects = bootObjectStorage()
+    defer { objects.deallocate() }
+    let directoryStorage = resourceDirectoryStorage()
+    defer { destroyDirectoryStorage(directoryStorage) }
+    guard var directory = ResourceDirectory(slots: directoryStorage) else { return XCTFail() }
+
+    XCTAssertEqual(
+      BootResources.create(
+        into: objects, source: fixture.ids, ownerJob: fixture.rootKoid,
+        directory: &directory, memoryTree: fixture.tree.pointee),
+      .memoryRefused(.namespace))
+    XCTAssertFalse(directory.isSealed)
+    XCTAssertEqual(fixture.tree.pointee.usage(fixture.tree.pointee.root)?.kernelMemory, 0)
+
+    // rollback deinitialized and unregistered the partial population: the
+    // same caller storage can admit the complete unaccounted host/test form.
+    XCTAssertEqual(
+      BootResources.create(into: objects, source: fixture.ids, ownerJob: 1, directory: &directory),
       .created)
     for index in 0..<TarwinResourceKind.kindCount {
       let object = objects.baseAddress!.advanced(by: index)

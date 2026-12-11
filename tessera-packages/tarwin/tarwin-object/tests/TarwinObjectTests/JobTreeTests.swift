@@ -1,4 +1,4 @@
-import TarwinObject
+@testable import TarwinObject
 import XCTest
 
 private let ceiling = JobLimits(
@@ -859,6 +859,19 @@ final class JobTreeTests: XCTestCase {
         XCTAssertEqual(rejected.release(), .destroy)
         _ = ObjectLifetime.reclaimMemory(of: rejected, in: tree)
       }
+      XCTAssertEqual(tree.usage(constrained)?.kernelMemory, 0)
+
+      var overflowWasMemoryRefusal = true
+      if let rejected = ObjectLifetime.createAccountedHeader(
+        source: ids, tree: tree, ownerJob: constrained.id, kind: TarwinKind.event,
+        maximumRights: TarwinRights.validMask, additionalBytes: .max,
+        memoryAdmissionRefused: &overflowWasMemoryRefusal)
+      {
+        XCTFail("object construction accepted an unrepresentable fixed-memory size")
+        XCTAssertEqual(rejected.release(), .destroy)
+        _ = ObjectLifetime.reclaimMemory(of: rejected, in: tree)
+      }
+      XCTAssertFalse(overflowWasMemoryRefusal)
       XCTAssertEqual(tree.usage(constrained)?.kernelMemory, 0)
 
       let open = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!

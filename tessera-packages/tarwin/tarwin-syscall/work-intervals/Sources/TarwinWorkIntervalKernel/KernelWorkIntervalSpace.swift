@@ -52,6 +52,11 @@ public struct WorkIntervalRecord: ~Copyable {
   fileprivate var next = -1
   fileprivate var workNext = -1
   fileprivate var dead = false
+  // The owner and exact fixed bytes admitted while this slot is occupied.
+  // They survive object destruction until epoch storage reclamation because
+  // the record and its dedicated member slice are the shared registration.
+  fileprivate var chargedOwnerJob: UInt64 = 0
+  fileprivate var chargedMemory: UInt64 = 0
 
   @_semantics("tarwin.context.any")
   public init() {}
@@ -122,6 +127,17 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
   private let indexShift: UInt64
   /// The most threads one interval groups.
   public let membersPerInterval: Int
+  /// The fixed memory one occupied interval registration charges its owner
+  /// job: its record, object header and dedicated member-word slice. The
+  /// thread-index arrays are shared pinned capacity, as the event index is,
+  /// and are not per-object occupied memory.
+  public var memoryPerInterval: UInt64 {
+    @_semantics("tarwin.context.any") get {
+      UInt64(
+        MemoryLayout<WorkIntervalRecord>.stride + MemoryLayout<ObjectHeader>.stride
+          + membersPerInterval * MemoryLayout<UInt64>.stride)
+    }
+  }
   /// The capacity work is measured against, in `CpuOffer.capacity` units.
   public let referenceCapacity: UInt32
   private let gate = KernelSpinLock(class: .workIntervalPool)
@@ -287,28 +303,40 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
   // MARK: Objects
 
   /// Make an empty interval and return its header, holding the creator's
-  /// reference. Nil when the pool is empty.
+  /// reference. Nil when the pool is empty, the owner refuses the fixed
+  /// memory or the koids ran out. The complete registration memory is
+  /// charged before the object identity is issued.
   // Invariant: `koids` is the pinned source the initializer was promised;
   // the slot is the caller's alone until its header is published, and its
   // members are the `membersPerInterval` words the initializer's size check
   // gave it.
   func create(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>? {
+    gate.lock()
+    let slot = freeHead.load(ordering: .relaxed)
+    if slot != -1 {
+      freeHead.store(records[slot].next, ordering: .relaxed)
+      records[slot].next = -1
+      records[slot].workNext = -1
+      records[slot].dead = false
+    }
+    gate.unlock()
+    guard slot != -1 else { return nil }
+    let bytes = memoryPerInterval
+    guard unsafe objects.pointee.chargeObjectMemory(ownerJob: ownerJob, bytes: bytes) else {
+      returnCreationSlot(slot)
+      return nil
+    }
+    records[slot].chargedOwnerJob = ownerJob
+    records[slot].chargedMemory = bytes
     guard
       let header = unsafe ObjectHeader(
         source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.workInterval,
         maximumRights: Self.intervalRights)
-    else { return nil }
-    gate.lock()
-    let slot = freeHead.load(ordering: .relaxed)
-    guard slot != -1 else {
-      gate.unlock()
+    else {
+      unchargeMemory(of: slot)
+      returnCreationSlot(slot)
       return nil
     }
-    freeHead.store(records[slot].next, ordering: .relaxed)
-    records[slot].next = -1
-    records[slot].workNext = -1
-    records[slot].dead = false
-    gate.unlock()
     let first = slot * membersPerInterval
     let storage = unsafe UnsafeMutableBufferPointer(
       rebasing: members[first..<first + membersPerInterval])
@@ -322,6 +350,31 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
     headers.initialize(slot, to: header)
     live.wrappingAdd(1, ordering: .relaxed)
     return unsafe UnsafePointer(headers.address(slot))
+  }
+
+  // Return a slot whose creation never published to the pool. The caller has
+  // already reversed every other creation edge.
+  // Invariant: `slot` is off the free chain and unreachable except here.
+  @_semantics("tarwin.context.any")
+  private func returnCreationSlot(_ slot: Int) {
+    gate.lock()
+    records[slot].next = freeHead.load(ordering: .relaxed)
+    freeHead.store(slot, ordering: .relaxed)
+    gate.unlock()
+  }
+
+  // Reverse a live or rolled-back interval registration's exact memory
+  // charge. Zero evidence means the slot is unoccupied or already reversed.
+  // Invariant: called only while the slot is unreachable except by the
+  // creation or reclamation edge; failure is corruption, not a retry outcome.
+  @_semantics("tarwin.context.any")
+  private func unchargeMemory(of slot: Int) {
+    let bytes = records[slot].chargedMemory
+    guard bytes != 0 else { return }
+    let owner = records[slot].chargedOwnerJob
+    precondition(unsafe objects.pointee.unchargeObjectMemory(ownerJob: owner, bytes: bytes))
+    records[slot].chargedOwnerJob = 0
+    records[slot].chargedMemory = 0
   }
 
   /// The last reference to `header` has gone (the `CallMachine.destroy`
@@ -381,18 +434,11 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
   @discardableResult
   public func reclaim() -> Int {
     guard retired.load(ordering: .acquiring) != 0 else { return 0 }
-    var freed = 0
+    var batch = -1
     gate.lock()
     let ticket = graceTicket.load(ordering: .relaxed)
     if ticket != 0, unsafe objects.pointee.reclaimer.domain.finishGracePeriod(ticket) {
-      var slot = graceHead.load(ordering: .relaxed)
-      while slot != -1 {
-        let next = records[slot].next
-        records[slot].next = freeHead.load(ordering: .relaxed)
-        freeHead.store(slot, ordering: .relaxed)
-        freed += 1
-        slot = next
-      }
+      batch = graceHead.load(ordering: .relaxed)
       graceHead.store(-1, ordering: .relaxed)
       graceTicket.store(0, ordering: .relaxed)
     }
@@ -404,6 +450,17 @@ public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
       graceTicket.store(next, ordering: .relaxed)
     }
     gate.unlock()
+    var freed = 0
+    while batch != -1 {
+      let next = records[batch].next
+      unchargeMemory(of: batch)
+      gate.lock()
+      records[batch].next = freeHead.load(ordering: .relaxed)
+      freeHead.store(batch, ordering: .relaxed)
+      gate.unlock()
+      freed += 1
+      batch = next
+    }
     if freed != 0 { retired.wrappingSubtract(freed, ordering: .relaxed) }
     return freed
   }

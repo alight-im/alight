@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinObject
 
 /// The outcome of creating one §9.4 Resource object at boot.
@@ -37,6 +38,8 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
   private let headers: PinnedSlab<ObjectHeader>
   private let directory: UnsafeMutablePointer<ResourceDirectory>
   private let koids: UnsafePointer<KoidSource>
+  // The address of the kernel's task space once `bind` has stored it, else 0.
+  private let taskSpace = Atomic<UInt>(0)
   private var attempted: UInt32 = 0
 
   /// `headers` may be uninitialized and must have exactly one slot for every
@@ -59,6 +62,37 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
     unsafe self.directory = directory
   }
 
+  /// Name the kernel's task space, once, before the first Resource object is
+  /// made. A bound space charges each object's header plus its occupied
+  /// fixed directory slot to the owner job before construction and reverses
+  /// that carried charge at the final-reference retirement edge (Tarwin
+  /// §§9.1, 9.4, 13.13). An unbound space is the host/test form that has no
+  /// job tree and therefore cannot account object memory.
+  // Invariant: The caller's promise: `tasks` is pinned and outlives the
+  // space. Its address is stored, not followed.
+  @_semantics("tarwin.context.any")
+  public func bind(tasks: UnsafeMutablePointer<KernelTaskSpace>) {
+    taskSpace.store(UInt(bitPattern: tasks), ordering: .releasing)
+  }
+
+  var tasks: UnsafeMutablePointer<KernelTaskSpace>? {
+    // Invariant: The word is zero or the address `bind` was promised stays
+    // pinned for the life of the space.
+    @_semantics("tarwin.context.any")
+    get { unsafe UnsafeMutablePointer(bitPattern: taskSpace.load(ordering: .acquiring)) }
+  }
+
+  /// Reverse the memory charge of one final-released Resource header when
+  /// this space is bound to accounting. Unbound host spaces carry zero in
+  /// `chargedKernelMemory`, so the object layer's exact reclamation boundary
+  /// is deliberately not invoked for evidence it never admitted.
+  // Invariant: `header`'s final reference transition has already happened.
+  @_semantics("tarwin.context.any")
+  private func reclaimMemory(of header: UnsafePointer<ObjectHeader>) {
+    guard let tasks = unsafe self.tasks else { return }
+    unsafe tasks.pointee.reclaimObjectMemory(of: header.pointee)
+  }
+
   /// Make the singleton object of `kind`, before the directory is sealed.
   /// The successful result carries one kernel reference belonging to the
   /// caller; publication in a handle table retains the object separately.
@@ -71,10 +105,18 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
     let kindBit = UInt32(1) << kind.rawValue
     if attempted & kindBit != 0 { return unsafe .duplicate }
     attempted |= kindBit
-    guard let header = unsafe ObjectHeader(
-      source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.resource,
-      maximumRights: ResourceDirectory.maximumRights)
-    else { return unsafe .exhausted }
+    let registrationBytes = UInt64(MemoryLayout<ResourceSlot>.stride)
+    let header: ObjectHeader?
+    if let tasks = unsafe self.tasks {
+      header = unsafe tasks.pointee.createAccountedObjectHeader(
+        ownerJob: ownerJob, kind: TarwinKind.resource,
+        maximumRights: ResourceDirectory.maximumRights, additionalBytes: registrationBytes)
+    } else {
+      header = unsafe ObjectHeader(
+        source: koids.pointee, ownerJob: ownerJob, kind: TarwinKind.resource,
+        maximumRights: ResourceDirectory.maximumRights)
+    }
+    guard let header else { return unsafe .exhausted }
     let slot = Int(kind.rawValue)
     headers.initialize(slot, to: header)
     let pointer = unsafe UnsafePointer(headers.address(slot))
@@ -104,7 +146,7 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
   @_semantics("tarwin.context.any")
   private func destroyUnpublished(_ slot: Int) {
     let header = unsafe UnsafePointer(headers.address(slot))
-    _ = unsafe header.pointee.release()
+    if unsafe header.pointee.release() == .destroy { unsafe reclaimMemory(of: header) }
   }
 
   /// Create all ten Resource objects, give the first process closeable
@@ -236,6 +278,8 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
     guard attempted & (UInt32(1) << UInt32(slot)) != 0,
       unsafe directory.pointee.registers(koid: header.pointee.koid, kind: kind)
     else { return false }
-    return unsafe directory.pointee.remove(header.pointee, kind: kind)
+    guard unsafe directory.pointee.remove(header.pointee, kind: kind) else { return false }
+    unsafe reclaimMemory(of: header)
+    return true
   }
 }

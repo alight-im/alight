@@ -1,4 +1,5 @@
 import TarwinABI
+import TarwinCallKernel
 import TarwinObject
 import TarwinStreamKernel
 import TarwinSyscall
@@ -671,5 +672,79 @@ final class StreamTests: XCTestCase {
       TarwinCall.objectInfo, [stream.client, UInt64(TarwinKind.stream), 1, caller.address(2048), 8])
     XCTAssertEqual(UInt32(truncatingIfNeeded: short.status), 7)
     XCTAssertEqual(short.detail, 64)
+  }
+
+  /// The root job's resident bytes as `Object.info` reports them. Installing
+  /// and closing this handle uses capacity the process already owns; it does
+  /// not change the measured memory.
+  private func rootResidentBytes(_ caller: inout Caller) -> UInt64 {
+    let root = caller.install(
+      UnsafePointer(caller.host.tasks.pointee.rootJob), rights: TarwinRights.inspect)
+    XCTAssertNotEqual(root, 0)
+    XCTAssertEqual(
+      caller.code(
+        TarwinCall.objectInfo, [root, UInt64(TarwinKind.job), 1, caller.address(4096), 256]), 0)
+    let resident = caller.words(at: 4096, 5)[4]
+    XCTAssertTrue(caller.close(root))
+    return resident
+  }
+
+  /// A stream's fixed object memory is one record-lifetime charge: both end
+  /// headers, the shared record and the whole dedicated ring-slot slice stay
+  /// in the owner job while either end or a read epoch can still name them,
+  /// and disappear exactly when `reclaim` returns the record.
+  func testStreamObjectMemoryIsChargedAndReclaimedExactly() {
+    let host = Host()
+    var caller = Caller(host)
+    let streamBytes = KernelStreamSpace.memoryPerStream
+    let baseline = rootResidentBytes(&caller)
+
+    let stream = caller.stream(count: 2)
+    XCTAssertEqual(rootResidentBytes(&caller), baseline + streamBytes)
+    for name in stream.ring { XCTAssertTrue(caller.close(name)) }
+    XCTAssertEqual(rootResidentBytes(&caller), baseline + streamBytes)
+
+    XCTAssertTrue(caller.close(stream.device))
+    XCTAssertEqual(rootResidentBytes(&caller), baseline + streamBytes)
+    XCTAssertTrue(caller.close(stream.client))
+    XCTAssertEqual(rootResidentBytes(&caller), baseline + streamBytes)
+
+    var reclaimed = 0
+    for _ in 0..<4 where reclaimed == 0 { reclaimed += host.reclaim() }
+    XCTAssertEqual(reclaimed, 1)
+    XCTAssertEqual(rootResidentBytes(&caller), baseline)
+  }
+
+  /// Stream creation consumes the recursive job memory ceiling before either
+  /// end's koid is issued. One missing byte refuses the stream and leaves the
+  /// resident bytes unchanged; the exact byte admits the complete charge.
+  func testStreamObjectMemoryConsumesTheJobMemoryCeilingExactly() {
+    let registrationBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+        + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    let processFootprint = registrationBytes + UInt64(
+      2 * MemoryLayout<ThreadSlot>.stride + 16 * MemoryLayout<HandleCell>.stride)
+    let residentWithoutStream = processFootprint + UInt64(MemoryLayout<JobMember>.stride)
+    let streamBytes = KernelStreamSpace.memoryPerStream
+
+    var narrow = Host.wide
+    narrow.footprint = residentWithoutStream + streamBytes - 1
+    let refusedHost = Host(handles: 16, rootLimits: narrow)
+    var refusedCaller = Caller(refusedHost)
+    XCTAssertEqual(rootResidentBytes(&refusedCaller), residentWithoutStream)
+    let ring = refusedCaller.ring(count: 2, bytes: 4096)
+    XCTAssertEqual(
+      refusedCaller.code(
+        TarwinCall.streamCreate,
+        [refusedCaller.descriptor(class: Device.audioInput, count: 2, size: 4096), ring.address]),
+      Code.outOfMemory)
+    XCTAssertEqual(rootResidentBytes(&refusedCaller), residentWithoutStream)
+
+    var exact = Host.wide
+    exact.footprint = residentWithoutStream + streamBytes
+    let exactHost = Host(handles: 16, rootLimits: exact)
+    var exactCaller = Caller(exactHost)
+    _ = exactCaller.stream(count: 2)
+    XCTAssertEqual(rootResidentBytes(&exactCaller), residentWithoutStream + streamBytes)
   }
 }

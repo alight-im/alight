@@ -171,6 +171,30 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     get { unsafe UnsafePointer(bitPattern: resources.load(ordering: .acquiring)) }
   }
 
+  /// Charge fixed kernel memory owned by a job for an object registration
+  /// whose storage lifetime is shared rather than exactly one object header.
+  /// This is the object-space composition edge for kernel packages whose
+  /// objects live outside this module; it uses the same bound task space and
+  /// tree serialization as the event registration edge. False means either
+  /// the job/ancestry refused the bytes or the kernel has no bound task space.
+  // Invariant: as `KernelTaskSpace.chargeObjectMemory`; the object space only
+  // forwards the fixed byte evidence and does not interpret it.
+  @_semantics("tarwin.context.any")
+  public func chargeObjectMemory(ownerJob: UInt64, bytes: UInt64) -> Bool {
+    guard let tasks = unsafe self.tasks else { return false }
+    return unsafe tasks.pointee.chargeObjectMemory(ownerJob: ownerJob, bytes: bytes)
+  }
+
+  /// Reverse one successful shared-registration charge at its exact storage
+  /// reclamation edge. False is corruption evidence, never a retry outcome.
+  // Invariant: as `KernelTaskSpace.unchargeObjectMemory`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func unchargeObjectMemory(ownerJob: UInt64, bytes: UInt64) -> Bool {
+    guard let tasks = unsafe self.tasks else { return false }
+    return unsafe tasks.pointee.unchargeObjectMemory(ownerJob: ownerJob, bytes: bytes)
+  }
+
   /// Events and pairs that exist: created and not yet handed back to the pool.
   public var eventCount: Int {
     @_semantics("tarwin.context.any") get { liveEvents.load(ordering: .acquiring) }
@@ -263,6 +287,16 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     slots[slot].chargedMemory = 0
   }
 
+  /// Release one object header initialized by this creation edge before any
+  /// registry or record address of it escaped. The release is necessarily the
+  /// final one; ordinary machine destruction does not apply because no
+  /// operation, observer or userspace capability can exist yet.
+  // Invariant: `end` is one of this slot's initialized unpublished ends.
+  @_semantics("tarwin.context.any")
+  private func releaseUnpublishedEventEnd(_ end: Int) {
+    precondition(headers[end].release() == .destroy)
+  }
+
   /// Take a slot and build its headers and record, or nil when the pool,
   /// identity or memory accounting of the owning job is exhausted. The
   /// creator owns one reference to each header, released with
@@ -319,6 +353,7 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
         let second = unsafe ObjectHeader(
           source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)
       else {
+        releaseUnpublishedEventEnd(slot * 2)
         unchargeEvent(slot)
         free(slot)
         return nil
@@ -328,6 +363,8 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     let a = unsafe UnsafePointer(headers.address(slot * 2))
     let b = unsafe pair ? UnsafePointer(headers.address(slot * 2 + 1)) : nil
     guard let record = unsafe EventEndpoints(first: a, second: b) else {
+      releaseUnpublishedEventEnd(slot * 2)
+      if pair { releaseUnpublishedEventEnd(slot * 2 + 1) }
       unchargeEvent(slot)
       free(slot)
       return nil

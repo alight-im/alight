@@ -2,6 +2,12 @@ import XCTest
 
 @testable import TarwinNet
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 final class PumpSignalTableTests: XCTestCase {
   private func withTable<R>(capacity: Int, _ body: (PumpSignalTable) -> R) -> R {
     var words = [UInt64](repeating: 0, count: PumpSignalTable.storageWords(capacity: capacity)!)
@@ -141,5 +147,42 @@ final class PumpSignalTableTests: XCTestCase {
     XCTAssertEqual(owner.drain(), oracle)
     XCTAssertTrue(owner.isEmpty)
     XCTAssertEqual(owner.drain(), [], "a drained owner holds no fact")
+  }
+}
+
+final class PumpSignalTableBenchmarkTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+  }
+
+  func testMarkingCostDoesNotGrowWithTheObjectsMarked() {
+    func measure(objects: Int) -> UInt64 {
+      var words = [UInt64](repeating: 0, count: PumpSignalTable.storageWords(capacity: objects)!)
+      return words.withUnsafeMutableBufferPointer { storage in
+        let table = PumpSignalTable(formatting: storage, capacity: objects)!
+        var best = UInt64.max
+        var held: UInt64 = 0
+        for _ in 0..<5 {
+          table.removeAll()
+          let start = Self.nanoseconds()
+          for round in 0..<100_000 {
+            let id = UInt64(round % objects)
+            XCTAssertTrue(table.mark(id, mask: PumpSignalTable.connectionMask))
+            if table.mask(of: id) != 0 { held &+= 1 }
+          }
+          best = min(best, Self.nanoseconds() - start)
+        }
+        XCTAssertEqual(held, 500_000)
+        XCTAssertEqual(table.count, objects)
+        return best
+      }
+    }
+    let sparse = measure(objects: 64)
+    let dense = measure(objects: 131_072)
+    print("pump-signal sparse=\(sparse)ns dense=\(dense)ns")
+    XCTAssertLessThanOrEqual(
+      dense, sparse * 12, "readiness marks grew from \(sparse) to \(dense) ns with objects marked")
   }
 }
