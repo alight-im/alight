@@ -485,6 +485,27 @@ import Testing
     #expect(!neutral(zcr: 0, smcr: ezt0, sme2: 0))
   }
 
+  /// The ordinary vector lane is neutral only when the exact OR reduction
+  /// of every q register and both floating-point control/status words are
+  /// zero; no one word cancels residue in another.
+  @Test func aarch64OrdinaryVectorStateNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
+        vectorOrLow: 0, vectorOrHigh: 0, fpcr: 0, fpsr: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
+        vectorOrLow: 1, vectorOrHigh: 0, fpcr: 0, fpsr: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
+        vectorOrLow: 0, vectorOrHigh: 1 << 63, fpcr: 0, fpsr: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
+        vectorOrLow: 0, vectorOrHigh: 0, fpcr: 1 << 22, fpsr: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
+        vectorOrLow: 0, vectorOrHigh: 0, fpcr: 0, fpsr: 0x1f))
+  }
+
   /// Every aarch64 hypervisor translation or auxiliary trap control word is
   /// independently observable: exact zero is the only neutral dormant-machine
   /// handoff once HCR_EL2's master enable has been closed.

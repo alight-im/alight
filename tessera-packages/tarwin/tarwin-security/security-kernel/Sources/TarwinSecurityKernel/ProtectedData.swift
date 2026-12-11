@@ -81,6 +81,8 @@ public struct ProtectedBootResource: Equatable, Sendable {
 public enum ProtectedBootResourceAdmission: Equatable, Sendable {
   case admitted(count: Int)
   case tooManyResources
+  case protectedRunUnprovable
+  case inputOverlapsProtectedRun
   case invalidInput(index: Int)
   case duplicateInput(index: Int)
   case creationFailed(index: Int, ProtectedResourceCreation)
@@ -630,13 +632,15 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// lock that then performs every write: each kind is defined by the train,
   /// each object identifier is nonzero, each rights word is within the
   /// directory maximum, the input has no duplicate kind or object and cannot
-  /// exceed the number of kinds. Because validation, creation and sealing
-  /// all run under the one protected-data store lock, no other CPU can create
-  /// or seal between the policy proof and the final write. A policy failure
-  /// before creation writes nothing. A creation or gate failure after writes
-  /// is fatal boot evidence and is reported with its exact index; it is not
-  /// rolled back into a seemingly clean machine. `.admitted` exists only
-  /// after the seal itself lands.
+  /// exceed the number of kinds, and the input bytes are disjoint from the
+  /// protected run because the creation loop rereads them after writes have
+  /// begun. Because validation, creation and sealing all run under the one
+  /// protected-data store lock, no other CPU can create or seal between the
+  /// policy proof and the final write. A policy failure before creation
+  /// writes nothing. A creation or gate failure after writes is fatal boot
+  /// evidence and is reported with its exact index; it is not rolled back
+  /// into a seemingly clean machine. `.admitted` exists only after the seal
+  /// itself lands.
   public func admitBootResources(
     _ bootResources: UnsafeBufferPointer<ProtectedBootResource>
   ) -> ProtectedBootResourceAdmission {
@@ -644,6 +648,21 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       guard bootResources.count <= Int(resources.layout.kindCount) else {
         return .tooManyResources
       }
+      // The input is read again inside the creation loop after writes have
+      // begun, so it must be memory the gate cannot mutate: input
+      // overlapping the protected run would be overwritten by the records
+      // already created, and the copies would no longer be the validated
+      // triples. This is a write-nothing refusal exactly like the policy
+      // failures below, proved while no protected byte has been written.
+      // The count proof above bounds the multiplication before it runs.
+      guard let protectedRun = port.protectedRunBytes else {
+        return .protectedRunUnprovable
+      }
+      guard memoryRegionsDisjoint(
+        protectedRun.baseAddress, protectedRun.count,
+        UnsafeRawPointer(bootResources.baseAddress),
+        bootResources.count * MemoryLayout<ProtectedBootResource>.stride)
+      else { return .inputOverlapsProtectedRun }
       var index = 0
       while index < bootResources.count {
         let resource = bootResources[index]

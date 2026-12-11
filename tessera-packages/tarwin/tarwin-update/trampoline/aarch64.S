@@ -1005,6 +1005,21 @@ tarwin_soft_reboot_trampoline:
 71: bic x5, x5, #(1 << 30)        /* no admitted ZT0 composition */
 72: msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
 73: isb
+    /* The ordinary floating-point/vector lane is live thread-state residue
+     * of the same ownership class as the integer registers erased below.
+     * q0...q31 can still carry the stopped user thread's data across the
+     * jump even though vector access control itself is restored exactly;
+     * FPCR is its rounding/exception policy and FPSR its sticky exception
+     * evidence.  Access is open on this quiesced lane for the scalable-vector
+     * control writes above.  Zero both control words and all thirty-two
+     * architectural 128-bit registers before republishing the ordinary
+     * baseline; zero is the reset meaning of the controls and no thread of
+     * the replaced machine survives to own the lane. */
+    msr fpcr, xzr
+    msr fpsr, xzr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    movi v\n\().16b, #0
+.endr
     mov x4, #(3 << 20)            /* FPEN: ordinary FP/vector only */
     msr cptr_el2, x4
     msr cpacr_el1, x4

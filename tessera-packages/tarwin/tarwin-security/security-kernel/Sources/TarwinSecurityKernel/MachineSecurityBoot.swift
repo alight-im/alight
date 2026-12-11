@@ -34,6 +34,15 @@ private func machineBootStateDisjoint<Element: ~Copyable>(
 }
 
 @inline(__always)
+private func machineBootInputDisjoint<Element: ~Copyable>(
+  _ backing: UnsafeMutableBufferPointer<Element>, from input: UnsafeRawBufferPointer
+) -> Bool {
+  let raw = UnsafeMutableRawBufferPointer(backing)
+  return memoryRegionsDisjoint(
+    UnsafeRawPointer(raw.baseAddress), raw.count, input.baseAddress, input.count)
+}
+
+@inline(__always)
 private func machineBootControlWordDisjoint<Element: ~Copyable>(
   _ control: UnsafeMutablePointer<KernelAtomicUInt64>,
   _ buffer: UnsafeMutableBufferPointer<Element>
@@ -167,9 +176,17 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// protected-data port. Nil for a machine whose port is the per-CPU alias
   /// mechanism and therefore has no key activation to admit.
   public let protectionKeyAdmission: ProtectionKeyAdmission?
+  /// The train of the canonical revocation member installed into protected
+  /// storage by this boot boundary, or nil when the boot carried no member.
+  public let bootRevocationTrain: TarwinTrainVersion?
 
-  /// Admit the machine and construct its protected data as one boundary, or
-  /// return nil with none of the supplied pinned backing initialized.
+  /// Admit the machine and construct its protected data as one boundary.
+  /// Every refusal returns nil with none of the supplied pinned backing
+  /// initialized; the single exception is a protected-gate failure while
+  /// copying boot-carried revocations after construction, which is fatal
+  /// machine evidence rather than a refusal — custody memory is already
+  /// initialized, the revocation validity word is already cleared, and nil
+  /// there means the boot must halt rather than retry or degrade.
   ///
   /// Evidence evaluation itself remains `KernelSecurityBoot`'s exact order:
   /// security byte, randomization, hardening and speculation. The pure
@@ -185,6 +202,26 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// execution is the single-threaded owner of this pinned memory, so no
   /// other writer can invalidate those proofs between validation and
   /// construction.
+  ///
+  /// `bootRevocations` is the running train's complete authenticated
+  /// canonical TRV1 member when the boot carries one. Section 25.3 rule 4
+  /// never forgets a revocation, so the member's installation is part of
+  /// this boundary rather than a separate later operation: its canonical
+  /// shape, exact protected capacity, disjointness from the protected run
+  /// and disjointness from every pinned mutable backing array are all pure
+  /// proofs completed before the first initialization write. The backing
+  /// proofs are what make installation inside the boundary exact — input
+  /// overlapping key custody, protected control memory or activation
+  /// evidence would be overwritten by those constructors between validation
+  /// and the protected copy, installing bytes the proof never saw. A member
+  /// supplied without revocation storage, a malformed or oversized member,
+  /// or overlapping input is one boot refusal with every backing byte still
+  /// the caller's. After construction the member is copied exactly once
+  /// through `installRevocations`; at that point every validation refusal is
+  /// already excluded, so the only remaining failure is a gate failure,
+  /// which is fatal machine evidence rather than a degraded machine without
+  /// revocation state. Construction runs on the boot processor whose gated
+  /// writer opens the protected pages.
   public init?(
     securityByte: UInt8,
     architecture: CpuArchitecture,
@@ -206,7 +243,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     pageTablePageCount: Int = 0,
     revocationPageCount: Int = 0,
     protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
-    protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil
+    protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
+    bootRevocations: UnsafeRawBufferPointer? = nil
   ) {
     // The evidence arrays, protected writer array and activation proof must
     // all describe the same processor population. Admitting hardening or
@@ -263,6 +301,50 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
         writers: writers)
     else { return nil }
 
+    // Boot-carried revocation evidence is proved completely before the
+    // first initialization write, exactly like the storage shapes above.
+    // The input must additionally be disjoint from every pinned mutable
+    // backing array: those constructors overwrite their backing, so input
+    // overlapping one of them would be replaced between this proof and the
+    // protected copy performed after construction, installing bytes the
+    // canonical validation never saw. The capacity subtraction cannot
+    // underflow: the layout proof above admits only a positive page word
+    // count, so a positive revocation page count is at least one word and
+    // the first word is the validity word rather than member bytes.
+    if let revocations = bootRevocations {
+      let revocationWords = revocationPageCount.multipliedReportingOverflow(
+        by: port.pageWordCount)
+      let revocationBytes = revocationWords.partialValue.multipliedReportingOverflow(by: 8)
+      guard revocationPageCount > 0,
+        !revocationWords.overflow, !revocationBytes.overflow,
+        revocations.count <= revocationBytes.partialValue - 8,
+        RevocationWireList(revocations) != nil
+      else { return nil }
+      guard let protectedRun = port.protectedRunBytes,
+        memoryRegionsDisjoint(
+          protectedRun.baseAddress, protectedRun.count,
+          revocations.baseAddress, revocations.count)
+      else { return nil }
+      guard machineBootInputDisjoint(keyringStorage, from: revocations),
+        machineBootInputDisjoint(keyObjectReferenceStorage, from: revocations),
+        machineBootInputDisjoint(keyObjectStorage, from: revocations),
+        machineBootInputDisjoint(keyObjectBackendOwnerStorage, from: revocations),
+        machineBootInputDisjoint(imageLinks, from: revocations),
+        machineBootInputDisjoint(processLinks, from: revocations),
+        machineBootInputDisjoint(writers, from: revocations),
+        memoryRegionsDisjoint(
+          revocations.baseAddress, revocations.count,
+          UnsafeRawPointer(protectedState), MemoryLayout<ProtectedDataState>.stride)
+      else { return nil }
+      if let bitmap = activationBitmap, let control = activationControl {
+        guard machineBootInputDisjoint(bitmap, from: revocations),
+          memoryRegionsDisjoint(
+            revocations.baseAddress, revocations.count,
+            UnsafeRawPointer(control), MemoryLayout<KernelAtomicUInt64>.stride)
+        else { return nil }
+      }
+    }
+
     guard
       let admission = KernelSecurityBoot(
         securityByte: securityByte,
@@ -296,8 +378,22 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
       keyAdmission = activation
     }
 
+    var installedTrain: TarwinTrainVersion? = nil
+    if let revocations = bootRevocations {
+      // Every validation refusal is excluded by the pre-construction proofs
+      // and a fresh revocation region is empty, so the only outcome still
+      // possible here is a gate failure. That is fatal machine evidence with
+      // the validity word already cleared and lookups failing closed, never
+      // a degraded machine that runs user code without its revocation state;
+      // the composition therefore admits nothing rather than returning one.
+      guard case .installed(let train) = protectedData.installRevocations(revocations)
+      else { return nil }
+      installedTrain = train
+    }
+
     self.admission = admission
     self.protectedData = protectedData
     protectionKeyAdmission = keyAdmission
+    bootRevocationTrain = installedTrain
   }
 }

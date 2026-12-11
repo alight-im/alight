@@ -521,6 +521,28 @@ public enum SoftRebootTrampolineEntryControl {
     return (smcrEL2 & ezt0 != 0) == (sme2Evidence != 0)
   }
 
+  /// aarch64: whether inherited ordinary floating-point/vector lane state is
+  /// neutral.
+  ///
+  /// `vectorOrLow` and `vectorOrHigh` are the low and high words of the
+  /// entered kernel's OR reduction of q0 through q31 at its first
+  /// instruction, while `fpcr` and `fpsr` are the floating-point control and
+  /// sticky status registers at the same boundary. All four words must be
+  /// exactly zero. The OR reduction is exact because bitwise OR cannot
+  /// cancel a surviving bit: any nonzero byte in any architectural 128-bit
+  /// vector register leaves a nonzero bit in one reduction word. FPCR is
+  /// rounding, flush-to-zero and exception-trap policy of the stopped lane;
+  /// FPSR is cumulative exception evidence. Neither is covered by restoring
+  /// CPTR/CPACR access control, and no thread of the replaced machine
+  /// survives whose data or policy the lane could still belong to. Zero is
+  /// both the architectural reset meaning of the control/status pair and
+  /// the data-erasure boundary a new kernel composes its first thread from.
+  public static func aarch64OrdinaryVectorStateNeutral(
+    vectorOrLow: UInt64, vectorOrHigh: UInt64, fpcr: UInt64, fpsr: UInt64
+  ) -> Bool {
+    vectorOrLow == 0 && vectorOrHigh == 0 && fpcr == 0 && fpsr == 0
+  }
+
   /// aarch64: whether inherited hypervisor translation and auxiliary trap
   /// control is neutral.
   ///

@@ -161,7 +161,9 @@ private func admitMachineSecurityBoot(
   writers: UnsafeMutableBufferPointer<GatedWriter>? = nil,
   protectionKeyBacking: MachineProtectionKeyBacking? = nil,
   protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
-  protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil
+  protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
+  revocationPages: Int = 0,
+  bootRevocations: UnsafeRawBufferPointer? = nil
 ) -> KernelSecurityMachineBoot<ModelPort>? {
   let keyring = keyringStorage ?? backing.keyringStorage
   let references = referenceStorage ?? backing.referenceStorage
@@ -195,8 +197,10 @@ private func admitMachineSecurityBoot(
         imageLinks: images,
         processLinks: processes,
         writers: writerStorage,
+        revocationPageCount: revocationPages,
         protectionKeyBitmap: activationBitmap,
-        protectionKeyControl: activationControl)
+        protectionKeyControl: activationControl,
+        bootRevocations: bootRevocations)
     }
   }
   return result
@@ -214,13 +218,61 @@ private func machineBootWasRefused(
 }
 
 private func machineBootPort(
-  images: Int = 4, processes: Int = 4, cpus: Int = 1, keyed: Bool = false
+  images: Int = 4, processes: Int = 4, cpus: Int = 1, keyed: Bool = false,
+  revocationPages: Int = 0
 ) -> ModelPort {
   let layout = ProtectedDataLayout(
-    imageCapacity: images, processCapacity: processes, pageWordCount: 512)!
+    imageCapacity: images, processCapacity: processes, pageWordCount: 512,
+    revocationPageCount: revocationPages)!
   return ModelPort(
     cpuCount: cpus, pageWordCount: 512, pageCount: layout.wordCount / 512,
     requiresProtectionKeyAdmission: keyed)
+}
+
+/// Canonical TRV1 members for machine-boot tests, in the same shape the
+/// protected-revocation tests use: strictly increasing canonical inputs the
+/// wire writer admits, so a refusal is never the input writer's own.
+private func machineBootRevocationWire(
+  week: UInt8, buildCount: Int, serialValues: [UInt8]
+) -> [UInt8]? {
+  guard let train = TarwinTrainVersion(year: 26, month: 1, week: week),
+    let byteCount = revocationWireListByteCount(
+      buildIdentifierCount: buildCount, serialCount: serialValues.count)
+  else { return nil }
+  var builds = [UInt8](repeating: 0, count: buildCount * RevocationWireList.buildIdentifierBytes)
+  for index in 0..<buildCount {
+    for lane in 0..<8 {
+      builds[index * RevocationWireList.buildIdentifierBytes + lane] =
+        UInt8(truncatingIfNeeded: UInt64(index + 1) >> UInt64(lane * 8))
+    }
+  }
+  var serials = [UInt8](
+    repeating: 0, count: serialValues.count * RevocationWireList.serialRecordBytes)
+  for (index, value) in serialValues.enumerated() {
+    let at = index * RevocationWireList.serialRecordBytes
+    serials[at] = 0
+    serials[at + 1] = 4
+    serials[at + 4] = value
+  }
+  var output = [UInt8](repeating: 0, count: byteCount)
+  let written = builds.withUnsafeBytes { buildBytes in
+    serials.withUnsafeBytes { serialBytes in
+      output.withUnsafeMutableBytes { outputBytes in
+        writeRevocationWireList(
+          train: train, buildIdentifiers: buildBytes, serialRecords: serialBytes,
+          into: outputBytes)
+      }
+    }
+  }
+  return written ? output : nil
+}
+
+private func machineBootBuildIdentifier(_ number: UInt64) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: RevocationWireList.buildIdentifierBytes)
+  for lane in 0..<8 {
+    bytes[lane] = UInt8(truncatingIfNeeded: number >> UInt64(lane * 8))
+  }
+  return bytes
 }
 
 final class MachineSecurityBootTests: XCTestCase {
@@ -424,6 +476,160 @@ final class MachineSecurityBootTests: XCTestCase {
       XCTAssertTrue(refused, "overlapping pair \(pair) was admitted")
       XCTAssertTrue(overlapping.allSatisfy { $0 == 0 }, "pair \(pair) wrote overlap memory")
       XCTAssertTrue(backing.untouched, "pair \(pair) wrote disjoint backing memory")
+    }
+  }
+
+  /// A boot carrying the train's canonical revocation member installs it in
+  /// protected storage inside the same boundary that admits the machine:
+  /// the composition answers the member's train and lock-free readers
+  /// binary-search the protected bytes immediately after construction.
+  func testBootRevocationsInstallInsideTheMachineBoundary() throws {
+    let backing = MachineSecurityBootBacking()
+    let port = machineBootPort(revocationPages: 1)
+    let wire = try XCTUnwrap(machineBootRevocationWire(week: 1, buildCount: 3, serialValues: [3, 9]))
+    // Move-only construction inside the gated write context assigns through
+    // a capture rather than returning the composition through the closure.
+    var boot: KernelSecurityMachineBoot<ModelPort>? = nil
+    wire.withUnsafeBytes { bytes in
+      port.run(cpu: 0) {
+        boot = admitMachineSecurityBoot(
+          backing: backing, port: port, revocationPages: 1, bootRevocations: bytes)
+      }
+    }
+    guard let boot else { return XCTFail("machine carrying revocation evidence was refused") }
+
+    XCTAssertEqual(
+      boot.bootRevocationTrain, TarwinTrainVersion(year: 26, month: 1, week: 1))
+    XCTAssertEqual(
+      boot.protectedData.installedRevocationTrain, TarwinTrainVersion(year: 26, month: 1, week: 1))
+    machineBootBuildIdentifier(2).withUnsafeBytes { identifier in
+      XCTAssertTrue(boot.protectedData.revocationBuildIdentifierRevoked(identifier))
+    }
+    machineBootBuildIdentifier(4).withUnsafeBytes { identifier in
+      XCTAssertFalse(boot.protectedData.revocationBuildIdentifierRevoked(identifier))
+    }
+    XCTAssertEqual(port.refusedStores, 0)
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
+    backing.deinitializeControlMemory()
+  }
+
+  /// A boot without revocation evidence behaves exactly as before: no train
+  /// is installed, and the member region remains empty protected storage.
+  func testBootWithoutRevocationsInstallsNoMember() throws {
+    let backing = MachineSecurityBootBacking()
+    let port = machineBootPort(revocationPages: 1)
+    guard
+      let boot = admitMachineSecurityBoot(backing: backing, port: port, revocationPages: 1)
+    else { return XCTFail("machine without revocation evidence was refused") }
+
+    XCTAssertNil(boot.bootRevocationTrain)
+    XCTAssertNil(boot.protectedData.installedRevocationTrain)
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
+    backing.deinitializeControlMemory()
+  }
+
+  /// Revocation input whose shape, capacity or storage is invalid is a boot
+  /// refusal before any subsystem initializes pinned memory.
+  func testInvalidBootRevocationsRefuseBeforeWriting() throws {
+    // A member without revocation storage reserved for it.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      let wire = try XCTUnwrap(machineBootRevocationWire(week: 1, buildCount: 1, serialValues: []))
+      let refused = wire.withUnsafeBytes { bytes in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(backing: backing, port: port, bootRevocations: bytes))
+      }
+      XCTAssertTrue(refused)
+      XCTAssertTrue(backing.untouched)
+    }
+
+    // A malformed member, however large the reserved storage.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(revocationPages: 1)
+      var wire = try XCTUnwrap(machineBootRevocationWire(week: 1, buildCount: 1, serialValues: []))
+      wire[0] = 0xFF
+      let refused = wire.withUnsafeBytes { bytes in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, revocationPages: 1, bootRevocations: bytes))
+      }
+      XCTAssertTrue(refused)
+      XCTAssertTrue(backing.untouched)
+    }
+
+    // A canonical member larger than the reserved protected capacity:
+    // one 512-word page holds 4,088 member bytes after the validity word.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(revocationPages: 1)
+      let wire = try XCTUnwrap(machineBootRevocationWire(week: 1, buildCount: 128, serialValues: []))
+      XCTAssertGreaterThan(wire.count, 512 * 8 - 8)
+      let refused = wire.withUnsafeBytes { bytes in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, revocationPages: 1, bootRevocations: bytes))
+      }
+      XCTAssertTrue(refused)
+      XCTAssertTrue(backing.untouched)
+    }
+  }
+
+  /// Revocation input overlapping the protected run or any pinned mutable
+  /// backing is refused before the first initialization write: the copy
+  /// must install exactly the bytes canonical validation read.
+  func testOverlappingBootRevocationsRefuseBeforeWriting() throws {
+    // Input inside the protected run itself.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(revocationPages: 1)
+      let wire = try XCTUnwrap(machineBootRevocationWire(week: 1, buildCount: 1, serialValues: []))
+      let protectedRun = try XCTUnwrap(port.protectedRunBytes)
+      XCTAssertLessThan(wire.count, protectedRun.count)
+      let overlapping = UnsafeRawBufferPointer(
+        start: protectedRun.baseAddress, count: wire.count)
+      // The bytes are not a canonical member either; copy one in so the
+      // overlap proof, not the shape proof, is what can refuse.
+      wire.withUnsafeBytes { bytes in
+        let mutable = UnsafeMutableRawBufferPointer(
+          start: UnsafeMutableRawPointer(mutating: protectedRun.baseAddress), count: wire.count)
+        mutable.copyMemory(from: bytes)
+      }
+      let refused = machineBootWasRefused(
+        admitMachineSecurityBoot(
+          backing: backing, port: port, revocationPages: 1, bootRevocations: overlapping))
+      XCTAssertTrue(refused)
+      XCTAssertTrue(backing.untouched)
+      // Zero the run copy back out of the protected pages for the port's
+      // own deinitialization symmetry.
+      let mutable = UnsafeMutableRawBufferPointer(
+        start: UnsafeMutableRawPointer(mutating: protectedRun.baseAddress), count: wire.count)
+      for index in mutable.indices { mutable[index] = 0 }
+    }
+
+    // Input overlapping key-custody backing: construction would overwrite
+    // the bytes between validation and the protected copy.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(revocationPages: 1)
+      let wire = try XCTUnwrap(machineBootRevocationWire(week: 1, buildCount: 1, serialValues: []))
+      let keyringBytes = UnsafeMutableRawBufferPointer(backing.keyringStorage)
+      XCTAssertLessThan(wire.count, keyringBytes.count)
+      wire.withUnsafeBytes { bytes in
+        keyringBytes.copyMemory(from: bytes)
+      }
+      let overlapping = UnsafeRawBufferPointer(start: keyringBytes.baseAddress, count: wire.count)
+      let refused = machineBootWasRefused(
+        admitMachineSecurityBoot(
+          backing: backing, port: port, revocationPages: 1, bootRevocations: overlapping))
+      XCTAssertTrue(refused)
+      // No constructor ran, so the only bytes in the keyring backing are
+      // the test's own copy; clearing them restores the untouched proof.
+      for index in keyringBytes.indices { keyringBytes[index] = 0 }
+      XCTAssertTrue(backing.untouched)
     }
   }
 }

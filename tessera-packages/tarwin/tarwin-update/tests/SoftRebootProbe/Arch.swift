@@ -208,6 +208,13 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
         svcr: probe_evidence(131), zcrEL2: probe_evidence(132), smcrEL2: probe_evidence(133),
         sme2Evidence: probe_evidence(134))
+      // q0...q31, FPCR and FPSR are live lane state rather than access
+      // control. The old kernel poisons all thirty-two vector registers and
+      // both control/status words while access is open; entry records their
+      // exact OR reduction and the two control words before changing them.
+      && SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
+        vectorOrLow: probe_evidence(240), vectorOrHigh: probe_evidence(241),
+        fpcr: probe_evidence(242), fpsr: probe_evidence(243))
       // Stage-two translation control and the baseline hypervisor trap
       // registers are dormant machine composition, not erased merely because
       // HCR_EL2.VM is clear in the exact host baseline.

@@ -278,8 +278,9 @@ public final class NetPump {
     /// supplies, while this hosted graph remains responsible for allocation
     /// lifetime.
     let memoryOwner: MpPipeMemoryOwner
-    /// (subflowId, connectionId) pairs in attach order.
-    var subflows: [(subflow: UInt64, connection: UInt64)] = []
+    /// (subflowId, connectionId) pairs in attach order, inline at the
+    /// pipe's fixed subflow geometry (decision NET-163).
+    var subflows = MpSubflowBindings()
     /// EndpointInfo application-payload counters at the session surface.
     /// Subflow TCP counters measure pipe movement, not endpoint traffic.
     var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
@@ -289,43 +290,50 @@ public final class NetPump {
     }
   }
 
-  /// Shared MP_JOIN resolution state handed to listeners. This object is
-  /// deliberately independent of NetPump: a listener owned by the pump may
-  /// retain its lookup closure without forming a pump retain cycle, while
-  /// the closure still observes live SessionBox state. The worker's
-  /// serialized pass is the only mutation context, so no locking belongs
-  /// here.
+  /// Shared MP_JOIN resolution state handed to listeners. Token correlation
+  /// itself is fixed owner memory (decision NET-162): a lookup walks exactly
+  /// the live session ids of the token in registration order, never unrelated
+  /// session population. Session objects remain the hosted pump's ownership
+  /// seam; the lookup closure reaches them weakly so a listener retaining this
+  /// directory cannot retain the pump through it. The worker's serialized pass
+  /// is the only mutation context, so no locking belongs here.
   private final class JoinDirectory {
-    /// Live session objects by receiver token. SessionBox identity is the
-    /// lookup value: token collisions retain every candidate so resolution
-    /// can fail closed instead of choosing one arbitrarily.
-    private var sessionsByToken: [UInt32: [SessionBox]] = [:]
+    private let tokenStore: PumpJoinTokenStore
+    private let tokens: PumpJoinTokens
+    private var boxLookup: ((UInt64) -> SessionBox?)?
 
-    func add(_ box: SessionBox) {
-      sessionsByToken[box.pipe.session.receiverToken, default: []].append(box)
+    init(tokenStore: PumpJoinTokenStore) {
+      self.tokenStore = tokenStore
+      tokens = tokenStore.chains
     }
 
-    func remove(_ box: SessionBox) {
-      let token = box.pipe.session.receiverToken
-      guard var boxes = sessionsByToken[token],
-        let index = boxes.firstIndex(where: { $0 === box })
-      else { return }
-      boxes.remove(at: index)
-      if boxes.isEmpty {
-        sessionsByToken.removeValue(forKey: token)
-      } else {
-        sessionsByToken[token] = boxes
-      }
+    func setBoxLookup(_ lookup: @escaping (UInt64) -> SessionBox?) {
+      boxLookup = lookup
+    }
+
+    @discardableResult
+    func add(_ id: UInt64, token: UInt32) -> Bool {
+      tokens.insert(id, token: token)
+    }
+
+    func remove(_ id: UInt64) {
+      _ = tokens.remove(id)
     }
 
     private func uniqueLiveBox(forToken token: UInt32) -> SessionBox? {
       var match: SessionBox?
-      for box in sessionsByToken[token] ?? [] {
-        guard !box.pipe.fastClosed && !box.subflows.isEmpty else { continue }
-        guard match == nil else { return nil }
-        match = box
+      var ambiguous = false
+      tokens.forEach(token: token) { id in
+        guard let lookup = boxLookup, let box = lookup(id),
+          !box.pipe.fastClosed && !box.subflows.isEmpty
+        else { return }
+        if match != nil {
+          ambiguous = true
+        } else {
+          match = box
+        }
       }
-      return match
+      return ambiguous ? nil : match
     }
 
     func sessionKeys(forToken token: UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
@@ -339,7 +347,8 @@ public final class NetPump {
       uniqueLiveBox(forToken: token)?.pipe.joinParameters(localAddress: localAddress)
     }
   }
-  private let joinDirectory = JoinDirectory()
+  private let joinTokenStore: PumpJoinTokenStore
+  private let joinDirectory: JoinDirectory
   /// The fixed simultaneous multipath-session geometry of this pump
   /// (decision NET-157). It is independent of connection capacity because
   /// an endpoint-owned session can outlive every subflow and later accept a
@@ -423,9 +432,10 @@ public final class NetPump {
   /// composition passes endpoint admission plus connection capacity:
   /// endpoint-owned sessions can outlive every subflow while the connection
   /// table additionally holds unaccepted or joined sessions. The same
-  /// geometry measures the MP_JOIN key-pair correlation chains (decision
-  /// NET-161): one session carries exactly one immutable key pair, so the
-  /// index never needs a node or chain beyond it.
+  /// geometry measures the MP_JOIN key-pair and receiver-token correlation
+  /// chains (decisions NET-161 and NET-162): one session carries exactly one
+  /// immutable key pair and receiver token, so neither index needs a node or
+  /// chain beyond it.
   ///
   /// `membershipInterfaceCapacity`, `membershipGroupCapacity` and
   /// `membershipSourceCapacity` are the fixed wire-side multicast-control
@@ -517,6 +527,9 @@ public final class NetPump {
     else { preconditionFailure("pump session-key memory does not format") }
     self.sessionKeyStore = sessionKeyStore
     sessionKeyChains = sessionKeyStore.chains
+    guard let joinTokenStore = PumpJoinTokenStore(capacity: sessionCapacity)
+    else { preconditionFailure("pump join-token memory does not format") }
+    self.joinTokenStore = joinTokenStore
     let (withDatagrams, datagramSumOverflow) = objectCapacity.addingReportingOverflow(datagramCapacity)
     let (withRaw, rawSumOverflow) = withDatagrams.addingReportingOverflow(rawCapacity)
     let (signalCapacity, sessionSumOverflow) = withRaw.addingReportingOverflow(sessionCapacity)
@@ -524,6 +537,9 @@ public final class NetPump {
       let signalObjects = FixedPumpSignalMarks(capacity: signalCapacity)
     else { preconditionFailure("pump signal memory does not format") }
     self.signalObjects = signalObjects
+    let joinDirectory = JoinDirectory(tokenStore: joinTokenStore)
+    self.joinDirectory = joinDirectory
+    joinDirectory.setBoxLookup { [weak self] id in self?.sessions[id] }
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
@@ -1082,8 +1098,8 @@ public final class NetPump {
       words: owner.words, bytes: owner.bytes, paths: owner.paths)
     else { preconditionFailure() }
     let box = SessionBox(pipe, memoryOwner: owner)
+    guard joinDirectory.add(nextSessionOrdinal, token: token) else { return nil }
     sessions[nextSessionOrdinal] = box
-    joinDirectory.add(box)
     // The admission guard above proves the session geometry, so the exact
     // key-pair index always accepts one more registration.
     if !sessionKeyChains.insert(
@@ -1106,18 +1122,21 @@ public final class NetPump {
   public func removeSession(_ session: UInt64) {
     guard let box = sessions[session] else { return }
     let token = box.pipe.session.receiverToken
-    joinDirectory.remove(box)
+    joinDirectory.remove(session)
     _ = sessionKeyChains.remove(session)
     multipathTokens.release(token)
     sessions.removeValue(forKey: session)
-    for entry in box.subflows { connectionTables.subflows[entry.connection] = nil }
+    box.subflows.forEach { _, connection in connectionTables.subflows[connection] = nil }
     signalObjects.remove(.session(session))
   }
 
   /// Connection ids currently attached to a session. Endpoint close uses
   /// this for deadline enforcement without owning scheduler internals.
   public func sessionConnections(_ session: UInt64) -> [UInt64] {
-    sessions[session]?.subflows.map { $0.connection } ?? []
+    guard let box = sessions[session] else { return [] }
+    var connections: [UInt64] = []
+    box.subflows.forEach { _, connection in connections.append(connection) }
+    return connections
   }
   /// Address identities and tuples of the session's attached subflows.
   public func sessionSubflows(_ session: UInt64) -> [MpSession.Subflow] {
@@ -1140,7 +1159,7 @@ public final class NetPump {
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
       !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionTables.subflows[id] == nil,
-      !box.subflows.contains(where: { $0.subflow == subflow })
+      !box.subflows.contains(subflow: subflow)
     else { return false }
     guard let identity = table.withConnection(id, { conn in
       let ids = conn.multipathJoinAddressIds
@@ -1167,7 +1186,10 @@ public final class NetPump {
     // the join here, before anything binds: the peer's handshake simply
     // never completes, exactly as a full connection table refuses.
     guard box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1) else { return false }
-    box.subflows.append((subflow: subflow, connection: id))
+    guard box.subflows.insert(subflow: subflow, connection: id) else {
+      box.pipe.removeSubflow(subflow)
+      return false
+    }
     connectionTables.subflows[id] = (session: session, subflow: subflow)
     // A listener may have accepted MP_CAPABLE and first data together,
     // before the session existed. Transfer that pending mapping now.
@@ -1203,7 +1225,7 @@ public final class NetPump {
     else { return false }
     _ = table.withConnection(id) { box.pipe.detachSessionSubflow(path: $0.path) }
     box.pipe.removeSubflow(binding.subflow)
-    box.subflows.removeAll { $0.connection == id }
+    _ = box.subflows.remove(connection: id)
     connectionTables.subflows[id] = nil
     return true
   }
@@ -1242,11 +1264,11 @@ public final class NetPump {
     let out = box.pipe.read(upTo: limit)
     box.bytesReceived += UInt64(out.count)
     if !out.isEmpty {
-      for entry in box.subflows {
-        _ = table.withConnection(entry.connection) { connection in
-          box.pipe.input(subflow: entry.subflow, connection: &connection)
+      box.subflows.forEach { subflow, connectionId in
+        _ = table.withConnection(connectionId) { connection in
+          box.pipe.input(subflow: subflow, connection: &connection)
         }
-        rearm(entry.connection)
+        rearm(connectionId)
       }
       signalObjects.insert(.session(session))
     }
@@ -1301,21 +1323,21 @@ public final class NetPump {
   public func serviceSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
     guard let box = sessions[session] else { return 0 }
     var moved = 0
-    for entry in box.subflows {
-      guard let ctx = egressContext(entry.connection) else { continue }
+    box.subflows.forEach { subflow, connectionId in
+      guard let ctx = egressContext(connectionId) else { return }
       // Drain per subflow until the pipe stalls: one service call moves
       // one chunk (cork semantics), so a multi-chunk backlog needs the
       // loop. Zero means corked or finished — never spin.
       while true {
-        let n = table.withConnection(entry.connection) { conn in
-          box.pipe.service(subflow: entry.subflow, connection: &conn, at: now, limit: 1 << 20) { (segment: TcpEmission) in
-            self.emitPacket(entry.connection, now, ctx.flow, ctx.background, segment, publish)
+        let n = table.withConnection(connectionId) { conn in
+          box.pipe.service(subflow: subflow, connection: &conn, at: now, limit: 1 << 20) { (segment: TcpEmission) in
+            self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
           }
         } ?? 0
         if n == 0 { break }
         moved += n
       }
-      rearm(entry.connection)
+      rearm(connectionId)
     }
     return moved
   }
@@ -1425,17 +1447,17 @@ public final class NetPump {
   ) -> Bool {
     guard let box = sessions[session] else { return false }
     var any = false
-    for entry in box.subflows {
-      guard let ctx = egressContext(entry.connection) else { continue }
-      let sent = table.withConnection(entry.connection) { conn in
+    box.subflows.forEach { _, connectionId in
+      guard let ctx = egressContext(connectionId) else { return }
+      let sent = table.withConnection(connectionId) { conn in
         body.withPacketBytes { held in
           conn.sendMultipathControl(body: held, at: now) { (segment: TcpEmission) in
-            self.emitPacket(entry.connection, now, ctx.flow, ctx.background, segment, publish)
+            self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
           }
         }
       } ?? false
       if sent { any = true }
-      rearm(entry.connection)
+      rearm(connectionId)
     }
     return any
   }
@@ -1470,18 +1492,18 @@ public final class NetPump {
     publish: (NetEgress) -> Bool
   ) -> Bool {
     guard let box = sessions[session],
-      let entry = box.subflows.first(where: { $0.subflow == subflow }),
-      let ctx = egressContext(entry.connection)
+      let connectionId = box.subflows.connection(forSubflow: subflow),
+      let ctx = egressContext(connectionId)
     else { return false }
     let body = MpPrio(backup: backup).encode()
-    let sent = table.withConnection(entry.connection) { conn in
+    let sent = table.withConnection(connectionId) { conn in
       body.withPacketBytes { held in
         conn.sendMultipathControl(body: held, at: now) { (segment: TcpEmission) in
-          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, segment, publish)
+          self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
         }
       }
     } ?? false
-    rearm(entry.connection)
+    rearm(connectionId)
     return sent
   }
 
@@ -1553,7 +1575,7 @@ public final class NetPump {
           return arm && conn.installScheduler()
         } ?? false
         guard armed else { return }
-        let nextSubflow = (box.subflows.map { $0.subflow }.max() ?? 0) + 1
+        let nextSubflow = (box.subflows.maximumSubflow ?? 0) + 1
         if attachSubflow(
           session: sessionId, connection: connectionId, subflow: nextSubflow,
           mss: UInt64(max(1, info.mss)))

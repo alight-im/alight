@@ -1071,7 +1071,11 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertNil(pump.sessionKeys(forToken: token))
     XCTAssertTrue(pump.detachSubflow(session: two, connection: c2))
     XCTAssertEqual(pump.sessionKeys(forToken: token)?.peerKey, clientKey)
+    XCTAssertTrue(pump.attachSubflow(session: two, connection: c2, subflow: 1, mss: 1000))
+    XCTAssertNil(pump.sessionKeys(forToken: token))
     pump.removeSession(one)
+    XCTAssertEqual(pump.sessionKeys(forToken: token)?.peerKey, clientKey &+ 1)
+    pump.removeSession(two)
     XCTAssertNil(pump.sessionKeys(forToken: token))
   }
 

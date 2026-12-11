@@ -49,6 +49,31 @@ _start:
     mov x10, sp
     str x10, [x16, #160]
     mov x9, x16
+    /* The ordinary vector lane cannot be sampled with vector instructions
+     * unless the entered baseline's FPEN field is open.  Publish all-one
+     * failure evidence first: if the field is wrong, skip the lane rather
+     * than trapping before either that positive residue or the scalar
+     * host-control failure can be reported.  OR reduction is exact: one
+     * surviving nonzero bit in any of q0...q31 leaves a nonzero bit in the
+     * accumulated low/high words. */
+    mov x10, #-1
+    str x10, [x9, #1920]
+    str x10, [x9, #1928]
+    str x10, [x9, #1936]
+    str x10, [x9, #1944]
+    mrs x10, cptr_el2
+    ubfx x10, x10, #20, #2          /* FPEN */
+    cmp x10, #3
+    b.ne .Lprobe_vector_entry_done
+    mrs x10, fpcr
+    str x10, [x9, #1936]
+    mrs x10, fpsr
+    str x10, [x9, #1944]
+.irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    orr v0.16b, v0.16b, v\n\().16b
+.endr
+    str q0, [x9, #1920]
+.Lprobe_vector_entry_done:
     mrs x10, CurrentEL
     str x10, [x9]
     mrs x10, sctlr_el2
@@ -1697,14 +1722,37 @@ function probe_enter_trampoline
      * this quiesced lane long enough to install it: streaming mode and ZA are
      * both active, both vector lengths are nonzero, FA64 is open, and an SME2
      * machine is also missing the EZT0 control Tarwin's documented profile
-     * requires.  The few remaining instructions are scalar control transfers;
-     * no streaming vector memory access is made.  The copied trampoline must
+     * requires.  The ordinary-vector poison below uses no memory and is
+     * installed while the lane is deliberately open; the instructions after
+     * it are scalar control transfers except for the mode-control writes.
+     * The copied trampoline must
      * leave streaming mode, restore the minimum lengths and republish the
      * exact FA64/EZT0 polarity before entry. */
     mrs x15, cptr_el2
     orr x15, x15, #(3 << 16)        /* ZEN */
+    orr x15, x15, #(3 << 20)        /* FPEN */
     orr x15, x15, #(3 << 24)        /* SMEN */
     msr cptr_el2, x15
+    isb
+    /* Positive ordinary-vector residue while access is open on this
+     * quiesced lane: every q register carries all-one data, FPCR carries a
+     * nonzero rounding mode and FPSR nonzero sticky exception evidence.
+     * The lane is not used for control flow or memory here, so the poison
+     * cannot change where the wrapper goes; the copied trampoline must erase
+     * it before entry.  Leave any inherited streaming mode before using the
+     * ordinary lane, then poison the streaming controls below as before. */
+    mrs x15, id_aa64pfr1_el1
+    ubfx x15, x15, #24, #4          /* SME */
+    cbz x15, .Lprobe_ordinary_vector_mode_ready
+    msr svcr, xzr
+.Lprobe_ordinary_vector_mode_ready:
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    movi v\n\().16b, #0xff
+.endr
+    mov x14, #(1 << 22)             /* nonzero rounding-control residue */
+    msr fpcr, x14
+    mov x14, #0x1f                  /* sticky cumulative exception evidence */
+    msr fpsr, x14
     isb
     mrs x15, id_aa64pfr0_el1
     ubfx x15, x15, #32, #4          /* SVE */

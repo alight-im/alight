@@ -215,6 +215,24 @@ final class KernelProtectedDataTests: XCTestCase {
     }
   }
 
+  /// Boot-resource input overlapping the protected run is a write-nothing
+  /// refusal: the creation loop rereads input after writes have begun, so
+  /// overlapping bytes could be overwritten between validation and copy.
+  func testBootResourceInputOverlappingTheProtectedRunIsRefused() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let data = fixture.data
+    try fixture.port.run(cpu: 0) {
+      let protectedRun = try XCTUnwrap(fixture.port.protectedRunBytes)
+      let input = UnsafeBufferPointer<ProtectedBootResource>(
+        start: protectedRun.baseAddress!.assumingMemoryBound(to: ProtectedBootResource.self),
+        count: 2)
+      XCTAssertEqual(data.admitBootResources(input), .inputOverlapsProtectedRun)
+      XCTAssertFalse(data.resourcesSealed)
+      XCTAssertEqual(data.resourceObject(kind: 1), 0)
+    }
+    XCTAssertEqual(fixture.port.refusedStores, 0)
+  }
+
   /// A thread that runs on no CPU has no alias: it reads, and stores
   /// nothing.
   func testAThreadOnNoCPUStoresNothing() throws {

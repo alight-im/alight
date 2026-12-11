@@ -418,6 +418,30 @@ final class PumpSessionKeyStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one pump's MP_JOIN receiver-token correlation chains
+/// (decision NET-162). Kernel composition measures `PumpJoinTokens` beside
+/// the session geometry whose passive joins it correlates; this owner
+/// retains exactly those measured words rather than one dictionary of
+/// growing object arrays per receiver token.
+final class PumpJoinTokenStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let chains: PumpJoinTokens
+
+  init?(capacity: Int) {
+    guard let needed = PumpJoinTokens.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let chains = PumpJoinTokens(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.chains = chains
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's raw/ICMP tap demultiplexing chains
 /// (decision NET-152). Kernel composition measures `PumpRawChains` inside
 /// its fixed pump image; this owner lets the hosted pump use exact fixed
