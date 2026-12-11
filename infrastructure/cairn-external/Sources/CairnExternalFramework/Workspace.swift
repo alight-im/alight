@@ -744,7 +744,7 @@ public actor Workspace {
   private var scanObservation: ScanObservation?
   private var mainProbe: MainProbe?
   private var mainProbeInFlight = false
-  #if os(Linux)
+  #if os(Linux) || os(macOS)
     private var directoryWatch: WorkspaceDirectoryWatch?
     private var directoryWatchFailed = false
   #endif
@@ -909,6 +909,28 @@ public actor Workspace {
     let open = try await openBlob(id)
     defer { open.close() }
     try writeBlob(destination, blob: cache.path(of: id), executable: executable)
+  }
+
+  /// Seed the scan hash cache for a file sync just wrote with a known blob,
+  /// so the next scan validates it by metadata instead of rehashing what the
+  /// daemon itself wrote. The strict validation contract is unchanged: any
+  /// later edit still invalidates the row through length, timestamps, inode
+  /// and mode. A write that lands between sync's write and this stat is a
+  /// lost race every sync engine accepts (git's checkout has the same
+  /// window); the row is wrong then exactly when the edit happens inside
+  /// those microseconds and never again afterwards.
+  private func seedFileHash(path: String, full: URL, blob: String) {
+    guard let meta = try? FileStat.lookup(full), meta.isFile else { return }
+    fileHashes[StringInterner.intern(path)] = CachedFileHash(
+      path: "", length: meta.size,
+      seconds: meta.modifiedSeconds,
+      nanoseconds: UInt32(meta.modifiedNanoseconds),
+      inode: meta.inode,
+      changedSeconds: meta.changedSeconds,
+      changedNanoseconds: UInt32(meta.changedNanoseconds),
+      mode: meta.mode,
+      blobId: blob)
+    fileHashesChanged = true
   }
 
   /// Downloads into the machine's blob store the contents of the files
@@ -1295,7 +1317,7 @@ public actor Workspace {
   /// workspace's path. `only` limits both the answer and, when no usable
   /// invalidation journal exists, the scan itself.
   func changes(_ st: WorkspaceState, only: [String] = []) async throws -> ([String: Change], [String]) {
-    #if os(Linux)
+    #if os(Linux) || os(macOS)
       var found = try await watchedChanges(st, only: only)
     #else
       var found = try await scanFilesystem(st, only: only)
@@ -1445,7 +1467,7 @@ public actor Workspace {
     return (changes, ignored)
   }
 
-  #if os(Linux)
+  #if os(Linux) || os(macOS)
     /// The workspace's recursive directory watch, installed lazily on the
     /// first scan. Failure is permanent for this Workspace actor: the scanner
     /// then keeps its old always-stat behavior rather than trusting a hint
@@ -3011,6 +3033,7 @@ public actor Workspace {
               try writeLink(full, target: try await self.blob(after))
             } else {
               try writeThrough(full, try await self.blob(after))
+              seedFileHash(path: path, full: full, blob: after)
             }
           } else {
             let full = diskPath(st.filesRootURL, path)
@@ -3510,6 +3533,7 @@ public actor Workspace {
             try writeLink(full, target: target)
           } else if st.full || materialize {
             try await self.writeBlobFromCache(entry.id, to: full, executable: entry.executable)
+            seedFileHash(path: path, full: full, blob: entry.id)
           } else {
             let id = entry.id
             try await platform.updateFile(at: full, path: path, entry: entry) {
@@ -3537,8 +3561,10 @@ public actor Workspace {
         try writeLink(full, target: target)
       } else if st.full {
         try await self.writeBlobFromCache(entry.id, to: full, executable: entry.executable)
+        seedFileHash(path: here, full: full, blob: entry.id)
       } else if materialize && last && !entry.isDirectory && !entry.isLink {
         try await self.writeBlobFromCache(entry.id, to: full, executable: entry.executable)
+        seedFileHash(path: here, full: full, blob: entry.id)
       } else {
         try await platform.createPlaceholders(
           in: diskPath(st.filesRootURL, dir), entries: [entry])

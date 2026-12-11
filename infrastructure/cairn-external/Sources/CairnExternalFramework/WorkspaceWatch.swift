@@ -11,18 +11,18 @@
 import CairnAPIExternalFramework
 import Foundation
 
+/// One drained invalidation snapshot. `generation` is the newest event
+/// the watcher had consumed when the scan began.
+struct WorkspaceWatchInvalidation: Sendable {
+  var generation: UInt64
+  var paths: Set<String>
+  var overflowed: Bool
+  var scanEverything: Bool
+  var failed: Bool
+}
+
 #if os(Linux)
   import Glibc
-
-  /// One drained invalidation snapshot. `generation` is the newest event
-  /// the watcher had consumed when the scan began.
-  struct WorkspaceWatchInvalidation: Sendable {
-    var generation: UInt64
-    var paths: Set<String>
-    var overflowed: Bool
-    var scanEverything: Bool
-    var failed: Bool
-  }
 
   /// One directory entry, with the filesystem type `readdir` already knows.
   private struct WatchDirectoryEntry {
@@ -347,5 +347,230 @@ import Foundation
     var mask: UInt32
     var cookie: UInt32
     var name: String
+  }
+#elseif os(macOS)
+  import CoreServices
+
+  /// The callback's event sink. FSEvents delivers on a dispatch queue rather
+  /// than inside the actor, so the box is lock-protected shared state the
+  /// actor drains; a scan never trusts events still inside the delivery
+  /// pipeline because `drain` flushes the stream synchronously first.
+  private final class WorkspaceWatchEventBox: @unchecked Sendable {
+    struct Event {
+      var path: String
+      var generation: UInt64
+      var mustScanSubdirectories: Bool
+      var overflowed: Bool
+      var rootChanged: Bool
+    }
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var pending: [Event] = []
+
+    func note(path: String, flags: FSEventStreamEventFlags) {
+      lock.lock()
+      generation += 1
+      pending.append(
+        Event(
+          path: path,
+          generation: generation,
+          mustScanSubdirectories: flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0,
+          overflowed: flags
+            & FSEventStreamEventFlags(
+              kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
+                | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagHistoryDone) != 0,
+          rootChanged: flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0))
+      lock.unlock()
+    }
+
+    func drain() -> [Event] {
+      lock.lock()
+      defer { lock.unlock() }
+      let events = pending
+      pending = []
+      return events
+    }
+  }
+
+  /// The shared delivery queue: every workspace's stream delivers here.
+  /// Appending to a box is cheap, so serialization across streams costs
+  /// nothing against the scanner work the events schedule.
+  private let workspaceWatchQueue = DispatchQueue(label: "cairn.workspace-watch")
+
+  private func workspaceWatchCallback(
+    _ stream: ConstFSEventStreamRef,
+    _ clientInfo: UnsafeMutableRawPointer?,
+    _ eventCount: Int,
+    _ eventPaths: UnsafeMutableRawPointer,
+    _ eventFlags: UnsafePointer<FSEventStreamEventFlags>,
+    _ eventIds: UnsafePointer<FSEventStreamEventId>
+  ) {
+    guard let clientInfo else { return }
+    let box = Unmanaged<WorkspaceWatchEventBox>.fromOpaque(clientInfo)
+      .takeUnretainedValue()
+    let array = unsafeBitCast(eventPaths, to: CFArray.self)
+    guard let paths = array as? [String] else { return }
+    for index in 0..<min(eventCount, paths.count) {
+      box.note(path: paths[index], flags: eventFlags[index])
+    }
+  }
+
+  /// A recursive FSEvents watch over one workspace backing root. Where
+  /// inotify needs one watch per directory, FSEvents is recursive by nature;
+  /// the journal protocol the scanner consumes is otherwise identical. The
+  /// stream is a hint, never proof: drops, id wraps, a root change, or a
+  /// subdirectory-scan demand all force the scanner back toward its full
+  /// metadata walk.
+  actor WorkspaceDirectoryWatch {
+    private let rootPath: String
+    // `nonisolated` only so the deinit can tear the stream down; every other
+    // access is actor-isolated. Stop/invalidate/release is thread-safe.
+    nonisolated(unsafe) private var stream: FSEventStreamRef?
+    private let box = WorkspaceWatchEventBox()
+    private var generation: UInt64 = 0
+    private var dirty: [String: UInt64] = [:]
+    private var overflowGeneration: UInt64?
+    private var fullScanGeneration: UInt64?
+    private var failed = false
+
+    /// Watches `rootPath` recursively. Symlinked directories are irrelevant
+    /// here: events report real writes wherever they happen, and the scanner
+    /// itself decides what the tree is through `lstat` as before.
+    init?(rootPath: String) {
+      var rootPath = rootPath
+      while rootPath.count > 1 && rootPath.hasSuffix("/") { rootPath.removeLast() }
+      self.rootPath = rootPath
+    }
+
+    /// The retained box reference balancing `passRetained` at install time.
+    /// Held until the deinit has proof no callback can still be running.
+    private var retainedBox: Unmanaged<WorkspaceWatchEventBox>?
+
+    /// Create and start the stream. Failure means the caller must use the
+    /// scanner's ordinary full metadata walk instead.
+    func install() throws {
+      var context = FSEventStreamContext()
+      let retained = Unmanaged.passRetained(box)
+      context.info = retained.toOpaque()
+      let flags = FSEventStreamCreateFlags(
+        kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents
+          | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot)
+      guard
+        let stream = FSEventStreamCreate(
+          nil, workspaceWatchCallback, &context, [rootPath] as CFArray,
+          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.2, flags)
+      else {
+        retained.release()
+        throw ClientError("watch \(rootPath): the event stream cannot be created")
+      }
+      FSEventStreamSetDispatchQueue(stream, workspaceWatchQueue)
+      guard FSEventStreamStart(stream) else {
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        retained.release()
+        throw ClientError("watch \(rootPath): the event stream cannot start")
+      }
+      retainedBox = retained
+      self.stream = stream
+    }
+
+    deinit {
+      if let stream {
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+      }
+      // A callback already delivered to the queue can outlive the stream;
+      // the barrier runs after anything the queue had accepted, after which
+      // no running callback can still touch the box and the install-time
+      // retain can be balanced safely. Callbacks only take the box lock, so
+      // the barrier cannot deadlock against one.
+      if let retainedBox {
+        workspaceWatchQueue.sync {}
+        retainedBox.release()
+      }
+    }
+
+    /// Writes inside a build folder (`.build`, `DerivedData` and the other
+    /// fixed names) are never status's business, matching the Linux watch
+    /// that simply never installs watches there: compile output churn raises
+    /// no invalidations either way.
+    private func buildOutputPath(_ relative: String) -> Bool {
+      for component in relative.split(separator: "/") {
+        if [".build", ".swiftpm", "DerivedData", "node_modules", ".gradle", "__pycache__"]
+          .contains(String(component)) || component.hasPrefix(".build-")
+        {
+          return true
+        }
+      }
+      return false
+    }
+
+    private func note(_ path: String, eventGeneration: UInt64) {
+      generation = max(generation, eventGeneration)
+      dirty[path] = eventGeneration
+      if path == ".gitignore" || path == ".cairnignore" {
+        fullScanGeneration = eventGeneration
+      }
+      if path.hasSuffix("/CACHEDIR.TAG") || path == "CACHEDIR.TAG" {
+        let directory = path.split(separator: "/").dropLast().joined(separator: "/")
+        dirty[directory] = eventGeneration
+      }
+    }
+
+    /// Events currently consumed. The stream is flushed synchronously first,
+    /// so a write whose syscall completed before the scan began cannot still
+    /// be sitting in the delivery pipeline when the generation is read.
+    /// The journal itself remains in place until a successful scan calls
+    /// `clearScanned`.
+    func drain() -> WorkspaceWatchInvalidation {
+      if failed { return invalidation() }
+      if let stream { FSEventStreamFlushSync(stream) }
+      for event in box.drain() {
+        if event.rootChanged {
+          failed = true
+          continue
+        }
+        generation = max(generation, event.generation)
+        if event.overflowed { overflowGeneration = event.generation }
+        if event.mustScanSubdirectories { fullScanGeneration = event.generation }
+        var path = event.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        guard path.hasPrefix(rootPath) else { continue }
+        var relative = String(path.dropFirst(rootPath.count))
+        if relative.hasPrefix("/") { relative.removeFirst() }
+        // A change to the watched root itself can mean anything below it;
+        // only a full scan settles that honestly.
+        if relative.isEmpty {
+          fullScanGeneration = event.generation
+          continue
+        }
+        if buildOutputPath(relative) { continue }
+        note(relative, eventGeneration: event.generation)
+      }
+      return invalidation()
+    }
+
+    private func invalidation() -> WorkspaceWatchInvalidation {
+      WorkspaceWatchInvalidation(
+        generation: generation,
+        paths: Set(dirty.keys),
+        overflowed: overflowGeneration != nil,
+        scanEverything: fullScanGeneration != nil,
+        failed: failed)
+    }
+
+    /// Clear only invalidations at or before `scanGeneration`. Anything
+    /// newer raced the scan and must be inspected by the next one.
+    func clearScanned(scanGeneration: UInt64) {
+      dirty = dirty.filter { _, eventGeneration in eventGeneration > scanGeneration }
+      if let generation = overflowGeneration, generation <= scanGeneration {
+        overflowGeneration = nil
+      }
+      if let generation = fullScanGeneration, generation <= scanGeneration {
+        fullScanGeneration = nil
+      }
+    }
   }
 #endif
