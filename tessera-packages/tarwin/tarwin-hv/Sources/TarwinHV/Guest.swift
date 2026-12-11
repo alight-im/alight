@@ -71,6 +71,12 @@ public struct GuestCapabilities {
   public let nestedConfidential: Bool
   public let addressBits: UInt64
   public let cpuFeatures: UInt64
+  /// rv64 vector-unit machine evidence uniform across every processor, or
+  /// nil on other architectures and on absent or heterogeneous evidence. A
+  /// machine composition uses this exact value when constructing rv64 vCPUs;
+  /// migration may not invent one because register set seven's size and its
+  /// validation both depend on it.
+  public let rv64VectorUnit: RVVectorUnitConfiguration?
   /// The one nested-virtualization control architecture every processor
   /// implements. It is nil when nesting is absent, unclassified, or not
   /// uniform machine-wide; a machine admitted as nested through the composed
@@ -80,7 +86,8 @@ public struct GuestCapabilities {
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool, nested: Bool,
     confidential: Bool, attestation: Bool, nestedConfidential: Bool, addressBits: UInt64,
-    cpuFeatures: UInt64, nestedArchitecture: NestedArchitecture? = nil
+    cpuFeatures: UInt64, nestedArchitecture: NestedArchitecture? = nil,
+    rv64VectorUnit: RVVectorUnitConfiguration? = nil
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -91,6 +98,7 @@ public struct GuestCapabilities {
     self.nestedConfidential = nestedConfidential
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
+    self.rv64VectorUnit = rv64VectorUnit
     self.nestedArchitecture = nestedArchitecture
   }
 }
@@ -125,7 +133,14 @@ public func admitGuest(
   let admission = admitGuest(
     host, configuration.addressBits, configuration.cpuFeatures, configuration.nested,
     configuration.confidential, hasEntitlement, hasResource, liveMachines)
-  guard admission == .ok, configuration.nested else { return admission }
+  guard admission == .ok else { return admission }
+  // rv64.base includes RVV and register set seven is sized by machine-fixed
+  // vector evidence. Without one uniform decoded configuration no rv64 vCPU
+  // can even have a well-defined stopped-state layout.
+  if configuration.architecture == .rv64, host.rv64VectorUnit == nil {
+    return .featureUnavailable
+  }
+  guard configuration.nested else { return .ok }
   guard let nestedArchitecture = host.nestedArchitecture else { return .featureUnavailable }
   switch (configuration.architecture, nestedArchitecture) {
   case (.aarch64, .aarch64), (.x64, .x64VMX), (.x64, .x64SVM), (.rv64, .rv64):

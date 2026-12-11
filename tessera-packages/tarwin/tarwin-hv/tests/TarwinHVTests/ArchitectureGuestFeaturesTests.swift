@@ -45,16 +45,37 @@ import Testing
   let wellFormed = try #require(VirtualMachineConfiguration(
     architecture: .rv64, interruptController: .aiaImsic, addressBits: 48,
     cpuFeatures: RVGuestFeatures.vectorCrypto.rawValue, nested: false, confidential: false))
+  let vectorUnit = try #require(RVVectorUnitConfiguration(vlenb: 16, elen: 64))
   let rvHostWithoutVectorCrypto = GuestCapabilities(
     stageTwo: true, interruptController: true, architecturalTimer: true,
     nested: false, confidential: false, attestation: false, nestedConfidential: false,
     addressBits: 48, cpuFeatures: RVGuestFeatures.sv57.rawValue,
-    nestedArchitecture: .rv64)
+    nestedArchitecture: .rv64, rv64VectorUnit: vectorUnit)
   #expect(admitGuest(rvHostWithoutVectorCrypto, wellFormed, true, true, 0) == .featureUnavailable)
   let rvHostWithVectorCrypto = GuestCapabilities(
     stageTwo: true, interruptController: true, architecturalTimer: true,
     nested: false, confidential: false, attestation: false, nestedConfidential: false,
     addressBits: 48, cpuFeatures: RVGuestFeatures.vectorCrypto.rawValue,
-    nestedArchitecture: .rv64)
+    nestedArchitecture: .rv64, rv64VectorUnit: vectorUnit)
   #expect(admitGuest(rvHostWithVectorCrypto, wellFormed, true, true, 0) == .ok)
+
+  // The optional crypto closure is not the mandatory vector unit's machine
+  // evidence. Without one uniform VLEN/ELEN fact the rv64 stopped-state
+  // layout itself is undefined, so admission is unavailable evidence even
+  // though the requested feature bits are present.
+  let rvHostWithoutVectorUnitEvidence = GuestCapabilities(
+    stageTwo: true, interruptController: true, architecturalTimer: true,
+    nested: false, confidential: false, attestation: false, nestedConfidential: false,
+    addressBits: 48, cpuFeatures: RVGuestFeatures.vectorCrypto.rawValue,
+    nestedArchitecture: .rv64)
+  #expect(
+    admitGuest(rvHostWithoutVectorUnitEvidence, wellFormed, true, true, 0) == .featureUnavailable)
+
+  // Conversely the mandatory vector unit needs no optional feature-group
+  // bit at all: with uniform machine evidence, an empty rv64 create word is
+  // a complete rv64.base guest.
+  let baseOnly = try #require(VirtualMachineConfiguration(
+    architecture: .rv64, interruptController: .aiaImsic, addressBits: 48,
+    cpuFeatures: 0, nested: false, confidential: false))
+  #expect(admitGuest(rvHostWithVectorCrypto, baseOnly, true, true, 0) == .ok)
 }

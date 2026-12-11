@@ -40,12 +40,21 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
   /// conjunction because every group is a closed unit: the conjunction of
   /// consistent words never exposes a feature its required state lacks.
   public let cpuFeatures: UInt64
+  /// rv64 vector-unit machine evidence decoded by the architecture port:
+  /// the implementation's VLEN/8 and maximum element width. It is nil on
+  /// other architectures and where a processor's evidence is absent or
+  /// malformed. Unlike the independent boolean groups in `cpuFeatures`,
+  /// these facts cannot be intersected: vector-register width is architectural
+  /// state width, not an optional operation a narrower machine-wide claim can
+  /// emulate.
+  public let rv64VectorUnit: RVVectorUnitConfiguration?
 
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool,
     nested: Bool, confidential: Bool, nestedConfidentialIsolation: Bool,
     addressBits: UInt64, cpuFeatures: UInt64,
-    nestedArchitecture: NestedArchitecture? = nil
+    nestedArchitecture: NestedArchitecture? = nil,
+    rv64VectorUnit: RVVectorUnitConfiguration? = nil
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -56,6 +65,7 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
     self.nestedConfidentialIsolation = nestedConfidentialIsolation
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
+    self.rv64VectorUnit = rv64VectorUnit
   }
 }
 
@@ -72,6 +82,10 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
 /// - `addressBits` is the minimum over all processors: the widest guest
 ///   address every processor's stage two translates.
 /// - `cpuFeatures` is the bitwise conjunction over all processors.
+/// - `rv64VectorUnit` survives only as one identical non-nil configuration
+///   on every processor. Its width is the width of architectural state that
+///   migrates with the vCPU, so heterogeneous evidence has no weaker safe
+///   machine-wide value to expose.
 /// - `nestedConfidential` is the combination's isolation evidence, itself
 ///   conjuncted, and only when both modes survive their own intersections;
 ///   independent support for an unusable combination is not a capability.
@@ -100,6 +114,8 @@ public func composeGuestCapabilities(
   var isolation = first.nestedConfidentialIsolation
   var addressBits = first.addressBits
   var cpuFeatures = first.cpuFeatures
+  let vectorUnit = first.rv64VectorUnit
+  var vectorUnitUniform = true
   var index = 1
   while index < processors.count {
     let processor = processors[index]
@@ -115,6 +131,7 @@ public func composeGuestCapabilities(
     isolation = isolation && processor.nestedConfidentialIsolation
     addressBits = processor.addressBits < addressBits ? processor.addressBits : addressBits
     cpuFeatures &= processor.cpuFeatures
+    vectorUnitUniform = vectorUnitUniform && processor.rv64VectorUnit == vectorUnit
     index += 1
   }
   let machineNestedArchitecture = nested && nestedArchitectureConsistent
@@ -126,5 +143,6 @@ public func composeGuestCapabilities(
     attestation: platformAttestation,
     nestedConfidential: isolation && nested && confidential,
     addressBits: addressBits, cpuFeatures: cpuFeatures,
-    nestedArchitecture: machineNestedArchitecture)
+    nestedArchitecture: machineNestedArchitecture,
+    rv64VectorUnit: vectorUnitUniform ? vectorUnit : nil)
 }

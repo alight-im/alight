@@ -140,17 +140,20 @@ public enum RVVectorUnitState {
   }
 
   /// VLMAX of one valid-form vtype on a machine of `vlenb` bytes per
-  /// register: LMUL × VLEN/SEW in elements. Both factors are powers of
-  /// two, so the division is exact; a zero result is a combination whose
+  /// register: LMUL × VLEN/SEW in elements. The multiplication is part of
+  /// the architecture's ratio, not an operation performed only after an
+  /// element count has been formed from one register: an eight-register
+  /// group of a 32-bit machine does hold four 64-bit elements even though
+  /// one register alone cannot. Every factor is a power of two and the
+  /// bounded values cannot overflow, so the exact whole-group capacity is
+  /// one integer division. A zero result is a combination whose
   /// architectural capacity is below one element, which hardware answers
   /// with vill rather than a valid vtype.
   static func vlmax(vlenb: Int, vsew: UInt64, lmulBits: UInt64) -> UInt64 {
     guard let factor = lmul(lmulBits) else { return 0 }
     let sew = UInt64(8) << vsew
-    let bits = UInt64(vlenb) * 8
-    guard bits >= sew else { return 0 }
-    let elementsPerRegister = bits / sew
-    return elementsPerRegister * factor.num / factor.den
+    let groupBits = UInt64(vlenb) * 8 * factor.num
+    return groupBits / (sew * factor.den)
   }
 
   /// True when `state` is one restorable image of a machine of `vlenb`

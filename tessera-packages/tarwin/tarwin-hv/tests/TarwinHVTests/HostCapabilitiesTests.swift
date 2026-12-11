@@ -7,13 +7,15 @@ private func evidence(
   stageTwo: Bool = true, interruptController: Bool = true, architecturalTimer: Bool = true,
   nested: Bool = false, confidential: Bool = false, isolation: Bool = false,
   addressBits: UInt64 = 48, cpuFeatures: UInt64 = .max,
-  nestedArchitecture: NestedArchitecture? = nil
+  nestedArchitecture: NestedArchitecture? = nil,
+  rv64VectorUnit: RVVectorUnitConfiguration? = nil
 ) -> ProcessorVirtualizationEvidence {
   ProcessorVirtualizationEvidence(
     stageTwo: stageTwo, interruptController: interruptController,
     architecturalTimer: architecturalTimer, nested: nested, confidential: confidential,
     nestedConfidentialIsolation: isolation, addressBits: addressBits, cpuFeatures: cpuFeatures,
-    nestedArchitecture: nestedArchitecture ?? (nested ? .x64VMX : nil))
+    nestedArchitecture: nestedArchitecture ?? (nested ? .x64VMX : nil),
+    rv64VectorUnit: rv64VectorUnit)
 }
 
 private func compose(
@@ -43,6 +45,33 @@ func uniformProcessorsComposeTheirExactFacts() {
     && capabilities.attestation && capabilities.nestedConfidential
     && capabilities.addressBits == 48 && capabilities.cpuFeatures == 0x1f)
   #expect(capabilities.nestedArchitecture == .x64VMX)
+}
+
+@Test
+func rv64VectorUnitEvidenceSurvivesOnlyAsOneUniformMachineFact() {
+  let unit = RVVectorUnitConfiguration(vlenb: 16, elen: 64)!
+  let uniform = compose([
+    evidence(rv64VectorUnit: unit), evidence(rv64VectorUnit: unit),
+  ])
+  #expect(uniform.rv64VectorUnit == unit)
+
+  // A processor without decoded evidence removes the machine-wide fact even
+  // when every other processor agrees.
+  #expect(compose([evidence(rv64VectorUnit: unit), evidence()]).rv64VectorUnit == nil)
+
+  // Neither width nor element evidence can be conjuncted: the value is the
+  // size and meaning of migratable architectural state, not independent
+  // feature bits. Mixed evidence therefore composes no vector unit at all.
+  let wider = RVVectorUnitConfiguration(vlenb: 32, elen: 64)!
+  #expect(
+    compose([
+      evidence(rv64VectorUnit: unit), evidence(rv64VectorUnit: wider),
+    ]).rv64VectorUnit == nil)
+  let narrowerElements = RVVectorUnitConfiguration(vlenb: 16, elen: 32)!
+  #expect(
+    compose([
+      evidence(rv64VectorUnit: unit), evidence(rv64VectorUnit: narrowerElements),
+    ]).rv64VectorUnit == nil)
 }
 
 @Test

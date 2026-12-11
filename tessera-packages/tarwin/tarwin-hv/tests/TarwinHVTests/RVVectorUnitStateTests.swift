@@ -75,6 +75,46 @@ private func validUnitState(
   #expect(!validUnitState(words, vlenb: vlenb))
 }
 
+@Test func rvVectorUnitVlmaxUsesTheWholeRegisterGroupBeforeDivision() {
+  // VLEN 32 with ELEN 32: one register cannot hold a 64-bit element, but an
+  // eight-register group is 256 bits wide and architecturally holds four.
+  // Dividing VLEN by SEW before applying LMUL would wrongly answer vill.
+  let vlenb = 4
+  var words = unitStateWords(vlenb)
+  let control = vlenb * 4
+  words[control] = (3 << 3) | 3  // SEW 64, LMUL 8: VLMAX is four.
+  words[control + 1] = 4
+  words[control + 2] = 3
+  #expect(validUnitState(words, vlenb: vlenb, elen: 32))
+
+  words[control + 1] = 5
+  #expect(!validUnitState(words, vlenb: vlenb, elen: 32))
+
+  words[control + 1] = 4
+  words[control + 2] = 4
+  #expect(!validUnitState(words, vlenb: vlenb, elen: 32))
+}
+
+@Test func rvVectorUnitVlmaxMatchesPowerOfTwoCapacityAcrossTheMatrix() {
+  // Independent exponent arithmetic for LMUL × VLEN/SEW. This deliberately
+  // does not mirror the implementation's integer division order: it proves
+  // that multiplication by the register-group count happens before division
+  // by the element width for every encodable power-of-two combination.
+  var vlenb = 1
+  while vlenb <= 8192 {
+    let vlenLog2 = vlenb.trailingZeroBitCount + 3  // VLEN in bits, not bytes.
+    for vsew in UInt64(0)...3 {
+      for lmulBits in [UInt64(0), 1, 2, 3, 5, 6, 7] {
+        let exponent = RVVectorUnitState.lmulExponent(lmulBits)!
+        let capacityExponent = vlenLog2 + exponent - (3 + Int(vsew))
+        let expected = capacityExponent >= 0 ? UInt64(1) << capacityExponent : 0
+        #expect(RVVectorUnitState.vlmax(vlenb: vlenb, vsew: vsew, lmulBits: lmulBits) == expected)
+      }
+    }
+    vlenb *= 2
+  }
+}
+
 @Test func rvVectorUnitRejectsEncodingsHardwareAnswersWithVill() {
   let vlenb = 16
   var words = unitStateWords(vlenb)
