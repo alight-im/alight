@@ -417,11 +417,28 @@ func hostScriptRequiresArgument(_ text: String) -> Bool {
 
 /// Whether a script that exited zero said that positive execution evidence is
 /// absent. The rv64 probes (decision AR-059) report an emulator without the
-/// extension under test as NOT RUN and exit zero; some x64 probes instead run
-/// a bounded feature-detection path and explicitly decline positive execution
-/// evidence when the processor model lacks the measured extension.
+/// extension under test as `<probe>: NOT RUN` and exit zero; some x64 probes
+/// instead run a bounded feature-detection path and explicitly decline
+/// positive execution evidence when the processor model lacks the measured
+/// extension. The label form is deliberately exact: probes with partial
+/// optional-boundary coverage print positive evidence first and only then
+/// name the unrun optional form later in the line, and that missing optional
+/// equipment must not erase the positive evidence the probe produced.
 func hostScriptReportedNoPositiveExecution(_ output: String) -> Bool {
-  output.contains("NOT RUN") || output.contains("positive execution not claimed")
+  if output.contains("positive execution not claimed") { return true }
+  for line in output.split(separator: "\n", omittingEmptySubsequences: false) {
+    let indented = line.drop(while: { $0 == " " || $0 == "\t" })
+    guard let colon = indented.firstIndex(of: ":") else { continue }
+    let label = indented[..<colon]
+    guard !label.isEmpty, label.count <= 160 else { continue }
+    let evidence = indented[colon...].dropFirst()
+    guard evidence.hasPrefix(" NOT RUN") else { continue }
+    let boundary = evidence.dropFirst(" NOT RUN".count).first
+    if boundary == nil || boundary == "," || boundary == "(" || boundary == ")" || boundary == " " {
+      return true
+    }
+  }
+  return false
 }
 
 /// What a finished script is evidence of.

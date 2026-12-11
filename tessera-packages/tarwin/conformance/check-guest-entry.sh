@@ -11,8 +11,8 @@ if [ -z "$nicecmd" ]; then
     exit 2
 fi
 for target in arm x64 rv64; do
-    tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$hv/tests/StageTwoHarness/run.sh" "$target"
-    tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$hv/tests/StageTwoHarness/run.sh" "$target" kernel
-    if [ "$target" != x64 ]; then tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$hv/tests/StageTwoHarness/run.sh" "$target" irq; fi
+    tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$here/../tarwin-hv/tests/StageTwoHarness/run.sh" "$target"
+    tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$here/../tarwin-hv/tests/StageTwoHarness/run.sh" "$target" kernel
+    if [ "$target" != x64 ]; then tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$here/../tarwin-hv/tests/StageTwoHarness/run.sh" "$target" irq; fi
 done
 tarwin_conformance_swiftq "$nicecmd" -n 10 sh "$hv/tests/VMXStageTwoProbe/bochs.sh"

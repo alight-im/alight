@@ -913,6 +913,29 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     output: "x64 vector context: AVX-512 XSAVE evidence absent on this processor model; positive execution not claimed\n")
   #expect(absent.status == .notVerified)
   #expect(absent.reason == notRun.reason)
+  // Partial optional-boundary lines are not whole-probe absence: the x64
+  // idle probes use exactly this form after executing their required waits
+  // on a processor without the optional MONITOR boundary.
+  let partialMonitor = hostScriptOutcome(
+    expired: false, termination: .exit(0),
+    output: "x64 MONITOR/MWAIT idle: refusals, early wake and waits taking the interrupt passed; waits holding the interrupt pending NOT RUN (no host CPU with MONITOR)\n")
+  #expect(partialMonitor.status == .pass)
+  let partialIdle = hostScriptOutcome(
+    expired: false, termination: .exit(0),
+    output: "x64 idle waits: ports, halt waits, the trap on HLT and the port wait's contract passed; the trap on MWAIT NOT RUN (no MONITOR on this CPU); no processor idle port stopped the CPU (QEMU has none)\n")
+  #expect(partialIdle.status == .pass)
+  // The root-gate spelling remains missing evidence even with leading
+  // harness output whitespace and for every punctuation form the probes use.
+  #expect(
+    hostScriptOutcome(
+      expired: false, termination: .exit(0),
+      output: "  x64 system reset: NOT RUN, firmware reset-register evidence absent\n"
+    ).status == .notVerified)
+  #expect(
+    hostScriptOutcome(
+      expired: false, termination: .exit(0),
+      output: "rv64 probe: NOT RUN(no clang assembles rv64 baremetal objects)\n"
+    ).status == .notVerified)
   #expect(hostScriptOutcome(expired: false, termination: .exit(0), output: " \n").status == .notVerified)
   #expect(hostScriptOutcome(expired: false, termination: .exit(77), output: "x").status == .notVerified)
   #expect(hostScriptOutcome(expired: false, termination: .exit(2), output: "x").status == .notVerified)
