@@ -110,6 +110,29 @@ public enum SoftRebootTrampolineEntryControl {
     contextidrEL2 == 0 && contextidrEL12 == 0
   }
 
+  /// aarch64: whether inherited software context-number state is neutral.
+  ///
+  /// `scxtnumEL2` is the live host software context number in Tarwin's VHE
+  /// regime, `scxtnumEL12` the dormant non-host kernel-half register and
+  /// `scxtnumEL0` the stopped user thread's register at the entered kernel's
+  /// first instruction where FEAT_CSV2_2 or later is implemented; each is
+  /// zero padding where the feature is absent. All three implemented words
+  /// must be exactly zero. These registers are not process identifiers in
+  /// CONTEXTIDR or ASIDs in the TTBR pair: they are explicit context numbers
+  /// supplied to the architecture's speculation-control mechanism. A
+  /// surviving nonzero number would let prediction-isolation evidence of the
+  /// replaced machine answer for the entered kernel before that kernel has
+  /// published its own process composition. In the EL2&0 host regime the
+  /// plain EL1 encoding redirects to the live host EL2 register, so the
+  /// dormant lower-machine half is reached through its EL12 alias. Zero is
+  /// the inert handoff: no context is distinguished until the entered kernel
+  /// deliberately publishes one.
+  public static func aarch64SoftwareContextNumberNeutral(
+    scxtnumEL2: UInt64, scxtnumEL12: UInt64, scxtnumEL0: UInt64
+  ) -> Bool {
+    scxtnumEL2 == 0 && scxtnumEL12 == 0 && scxtnumEL0 == 0
+  }
+
   /// aarch64: whether inherited speculative-store-bypass control is fail
   /// closed.
   ///
@@ -293,17 +316,21 @@ public enum SoftRebootTrampolineEntryControl {
   /// aarch64: whether inherited memory-tag fault status is neutral.
   ///
   /// `tfsrEL2` is the live host sticky asynchronous tag-fault status in
-  /// Tarwin's VHE regime and `tfsrEL12` the dormant non-host half at the
-  /// entered kernel's first instruction. Both are zero padding where
-  /// ID_AA64PFR1_EL1.MTE says memory tagging is absent; where present both
-  /// must be exactly zero. Closing the TCF control fields does not retract a
-  /// sticky fault already recorded in the old machine, so the trampoline
-  /// synchronizes indirect fault writes after closing host checking and then
-  /// writes both architectural words zero.
+  /// Tarwin's VHE regime, `tfsrEL12` the dormant non-host half and
+  /// `tfsre0EL1` the stopped user thread's sticky asynchronous fault status
+  /// at the entered kernel's first instruction. All three are zero padding
+  /// where ID_AA64PFR1_EL1.MTE is absent or reports only the EL0 instruction
+  /// subset; with full memory tagging (FEAT_MTE2 or later) they must be
+  /// exactly zero. Closing the TCF control fields does not retract a sticky
+  /// fault already recorded in the old machine, so the trampoline
+  /// synchronizes indirect fault writes after closing host checking and
+  /// then writes all three architectural words zero. TFSRE0_EL1 has no EL2
+  /// or EL12 counterpart: it is the direct user-exception-level
+  /// file rather than a VHE-redirected register.
   public static func aarch64TagFaultStatusNeutral(
-    tfsrEL2: UInt64, tfsrEL12: UInt64
+    tfsrEL2: UInt64, tfsrEL12: UInt64, tfsre0EL1: UInt64
   ) -> Bool {
-    tfsrEL2 == 0 && tfsrEL12 == 0
+    tfsrEL2 == 0 && tfsrEL12 == 0 && tfsre0EL1 == 0
   }
 
   /// aarch64: whether inherited optional extended translation composition is

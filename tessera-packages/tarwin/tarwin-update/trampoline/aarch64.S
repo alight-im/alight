@@ -386,6 +386,23 @@ tarwin_soft_reboot_trampoline:
      * architectural. */
     msr contextidr_el2, xzr
     msr s3_5_c13_c0_1, xzr          /* CONTEXTIDR_EL12 */
+    /* SCXTNUM is explicit speculation-context identity rather than process
+     * identity in CONTEXTIDR or an ASID in the erased TTBR pair.  Where
+     * ID_AA64PFR0_EL1.CSV2 enumerates FEAT_CSV2_2 or later, erase the live
+     * host word, the dormant non-host word through its EL12 alias and the
+     * stopped user thread's word.  The plain EL1 encoding redirects to the
+     * live host EL2 register in Tarwin's EL2&0 regime, so those three words
+     * are the complete writable EL0-through-EL2 file.  Machines with only
+     * FEAT_CSV2 leave architectural zero padding because the encodings do
+     * not exist. */
+    mrs x4, id_aa64pfr0_el1
+    ubfx x4, x4, #56, #4            /* CSV2 */
+    cmp x4, #2                      /* FEAT_CSV2_2 and later */
+    b.lo .Ltarwin_scxtnum_absent
+    msr s3_4_c13_c0_7, xzr          /* SCXTNUM_EL2 */
+    msr s3_5_c13_c0_7, xzr          /* SCXTNUM_EL12 */
+    msr s3_3_c13_c0_7, xzr          /* SCXTNUM_EL0 */
+.Ltarwin_scxtnum_absent:
     isb
     /* PAN is the same class of inherited security control: section 6.7 has
      * the entered kernel enable it in its own order, before any other kernel
@@ -545,15 +562,20 @@ tarwin_soft_reboot_trampoline:
     /* TFSR is sticky asynchronous tag-fault evidence, not a control whose
      * effect is erased by clearing TCF.  Now that the host checking modes are
      * closed, synchronize any indirect fault write in the replaced kernel's
-     * machine before clearing the live host register and dormant non-host
-     * half.  The encodings exist only where ID_AA64PFR1_EL1.MTE enumerates
-     * memory tagging. */
+     * machine before clearing the live host register, dormant non-host half
+     * and stopped user thread's TFSRE0 file.  TFSRE0_EL1 has no EL2 or EL12
+     * counterpart and is not a VHE-redirected encoding.  The encodings exist
+     * only where ID_AA64PFR1_EL1.MTE enumerates the full memory-tagging
+     * architecture (FEAT_MTE2 or later): the EL0-instructions-only value 1
+     * leaves these registers architecturally undefined. */
     mrs x4, id_aa64pfr1_el1
     ubfx x4, x4, #8, #4           /* MTE */
-    cbz x4, .Lmte_tfsr_done
+    cmp x4, #2                    /* full MTE: FEAT_MTE2 and later */
+    b.lo .Lmte_tfsr_done
     dsb ish
     msr s3_4_c5_c6_0, xzr         /* TFSR_EL2 */
     msr s3_5_c5_c6_0, xzr         /* TFSR_EL12 */
+    msr s3_0_c5_c6_1, xzr         /* TFSRE0_EL1 */
 .Lmte_tfsr_done:
     /* Hypervisor and vector trap controls are likewise the replaced kernel's
      * composition state.  Tarwin's architectural mode is not neutral zero:

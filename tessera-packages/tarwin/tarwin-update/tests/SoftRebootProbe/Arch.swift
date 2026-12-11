@@ -122,11 +122,21 @@ func busyWait(nanoseconds wait: UInt64) {
       // the EL12 word is the dormant non-host half of the same residue.
       && SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(
         contextidrEL2: probe_evidence(223), contextidrEL12: probe_evidence(224))
-      // TFSR_EL2 is live host sticky asynchronous tag-fault evidence and
-      // TFSR_EL12 the dormant non-host half. The probe poisons both where
-      // memory tagging exists; absence supplies architectural zero padding.
+      // SCXTNUM_EL2, SCXTNUM_EL12 and SCXTNUM_EL0 are explicit
+      // speculation-context identity rather than process identifiers. The
+      // old kernel poisons all three where FEAT_CSV2_2 exists; absence
+      // supplies architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+        scxtnumEL2: probe_evidence(232), scxtnumEL12: probe_evidence(233),
+        scxtnumEL0: probe_evidence(234))
+      // TFSR_EL2 is live host sticky asynchronous tag-fault evidence,
+      // TFSR_EL12 the dormant non-host half and TFSRE0_EL1 the stopped-user
+      // file. The probe poisons all three where full memory tagging exists;
+      // absence or the EL0-instructions-only subset supplies architectural
+      // zero padding.
       && SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
-        tfsrEL2: probe_evidence(230), tfsrEL12: probe_evidence(231))
+        tfsrEL2: probe_evidence(230), tfsrEL12: probe_evidence(231),
+        tfsre0EL1: probe_evidence(235))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
       // Speculative-store-bypass control is fail-closed residue of the
       // opposite polarity from the ordinary enables: current SSBS and the

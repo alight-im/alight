@@ -161,16 +161,34 @@ _start:
     str x10, [x9, #1784]
     mrs x10, s3_5_c13_c0_1          /* CONTEXTIDR_EL12 */
     str x10, [x9, #1792]
+    /* Software context numbers are explicit speculation-context identity,
+     * separate from CONTEXTIDR.  Record the live host, dormant non-host and
+     * stopped-user words where FEAT_CSV2_2 or later exists; absence leaves
+     * architectural zero padding because the encodings do not exist. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #56, #4          /* CSV2 */
+    cmp x10, #2                     /* FEAT_CSV2_2 and later */
+    b.lo .Lprobe_scxtnum_entry_done
+    mrs x11, s3_4_c13_c0_7          /* SCXTNUM_EL2 */
+    str x11, [x9, #1856]
+    mrs x11, s3_5_c13_c0_7          /* SCXTNUM_EL12 */
+    str x11, [x9, #1864]
+    mrs x11, s3_3_c13_c0_7          /* SCXTNUM_EL0 */
+    str x11, [x9, #1872]
+.Lprobe_scxtnum_entry_done:
     /* Sticky asynchronous tag-fault evidence at the same first instruction.
-     * Absent memory tagging leaves architectural zero padding because the
-     * encodings do not exist. */
+     * Absent or EL0-instructions-only memory tagging leaves architectural
+     * zero padding because these encodings exist only with full MTE. */
     mrs x10, id_aa64pfr1_el1
     ubfx x10, x10, #8, #4           /* MTE */
-    cbz x10, .Lprobe_tfsr_entry_done
+    cmp x10, #2                     /* full MTE: FEAT_MTE2 and later */
+    b.lo .Lprobe_tfsr_entry_done
     mrs x11, s3_4_c5_c6_0           /* TFSR_EL2 */
     str x11, [x9, #1840]
     mrs x11, s3_5_c5_c6_0           /* TFSR_EL12 */
     str x11, [x9, #1848]
+    mrs x11, s3_0_c5_c6_1           /* TFSRE0_EL1 */
+    str x11, [x9, #1880]
 .Lprobe_tfsr_entry_done:
     /* Hypervisor translation and auxiliary trap control at the same first
      * instruction.  HCR_EL2 is sampled above; these are the dormant machine
@@ -1332,15 +1350,30 @@ function probe_enter_trampoline
 5:  mov x15, #0x5351
     msr contextidr_el2, x15
     msr s3_5_c13_c0_1, x15          /* CONTEXTIDR_EL12 */
-    /* Positive sticky asynchronous tag-fault evidence where memory tagging
-     * exists: both host sticky bits in the live word and the same direct
-     * residue in the dormant non-host half. */
+    /* Positive software-context-number residue where FEAT_CSV2_2 or later
+     * exists.  The scalar wrapper does not rely on prediction isolation in
+     * the few instructions before the trampoline; the exact nonzero entry
+     * samples prove the copied page erased all three halves of the file. */
+    mrs x15, id_aa64pfr0_el1
+    ubfx x15, x15, #56, #4          /* CSV2 */
+    cmp x15, #2                     /* FEAT_CSV2_2 and later */
+    b.lo .Lprobe_scxtnum_poison_done
+    mov x14, #0x5352
+    msr s3_4_c13_c0_7, x14          /* SCXTNUM_EL2 */
+    msr s3_5_c13_c0_7, x14          /* SCXTNUM_EL12 */
+    msr s3_3_c13_c0_7, x14          /* SCXTNUM_EL0 */
+.Lprobe_scxtnum_poison_done:
+    /* Positive sticky asynchronous tag-fault evidence where full memory
+     * tagging exists: both sticky bits in the live host, dormant non-host
+     * and stopped-user files. */
     mrs x15, id_aa64pfr1_el1
     ubfx x15, x15, #8, #4           /* MTE */
-    cbz x15, .Lprobe_tfsr_poison_done
+    cmp x15, #2                     /* full MTE: FEAT_MTE2 and later */
+    b.lo .Lprobe_tfsr_poison_done
     mov x14, #3
     msr s3_4_c5_c6_0, x14           /* TFSR_EL2 */
     msr s3_5_c5_c6_0, x14           /* TFSR_EL12 */
+    msr s3_0_c5_c6_1, x14           /* TFSRE0_EL1 */
 .Lprobe_tfsr_poison_done:
     isb
     /* Positive hypervisor-control residue: a nonzero stage-two input/control

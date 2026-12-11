@@ -77,6 +77,27 @@ import Testing
     #expect(!SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0x5351, contextidrEL12: 0x5351))
   }
 
+  /// Software context-number neutrality is exact across the live host,
+  /// dormant non-host and stopped-user halves: one surviving speculation
+  /// context identity is not neutral.
+  @Test func aarch64SoftwareContextNumberNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+        scxtnumEL2: 0, scxtnumEL12: 0, scxtnumEL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+        scxtnumEL2: 1, scxtnumEL12: 0, scxtnumEL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+        scxtnumEL2: 0, scxtnumEL12: 1, scxtnumEL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+        scxtnumEL2: 0, scxtnumEL12: 0, scxtnumEL0: 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+        scxtnumEL2: 0x5352, scxtnumEL12: 0x5352, scxtnumEL0: 0x5352))
+  }
+
   /// aarch64 speculative-store-bypass neutrality has fail-closed polarity:
   /// both the live PSTATE control and the exception-entry default must be set.
   @Test func aarch64SpeculationControlNeutralStateIsExact() {
@@ -271,14 +292,25 @@ import Testing
     #expect(!neutral(amair: UInt64.max))
   }
 
-  /// Memory-tag fault neutrality is exact in the live host and dormant
-  /// non-host halves: one surviving sticky asynchronous fault bit is not
-  /// neutral.
+  /// Memory-tag fault neutrality is exact in the live host, dormant non-host
+  /// and stopped-user halves: one surviving sticky asynchronous fault bit is
+  /// not neutral.
   @Test func aarch64TagFaultStatusNeutralStateIsExact() {
-    #expect(SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 0, tfsrEL12: 0))
-    #expect(!SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 1, tfsrEL12: 0))
-    #expect(!SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 0, tfsrEL12: 1))
-    #expect(!SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 3, tfsrEL12: 3))
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: 0, tfsrEL12: 0, tfsre0EL1: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: 1, tfsrEL12: 0, tfsre0EL1: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: 0, tfsrEL12: 1, tfsre0EL1: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: 0, tfsrEL12: 0, tfsre0EL1: 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: 3, tfsrEL12: 3, tfsre0EL1: 3))
   }
 
   /// Optional permission-indirection and overlay policy is nonzero in normal

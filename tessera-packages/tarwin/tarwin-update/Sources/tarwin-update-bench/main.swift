@@ -193,19 +193,22 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// aarch64 thread/context-identity neutrality is a fixed seven-word
+// aarch64 thread/context-identity neutrality is a fixed ten-word
 // first-instruction sample. The proof is independent of which per-CPU,
-// thread-local or process memory the replaced kernel's identity words named.
+// thread-local, process or speculation context the replaced kernel's identity
+// words named.
 for samples in [1_024, 16_384] {
   measure(
     "aarch64 trampoline thread/context-identity residue, \(samples) samples",
-    units: samples * 7, unit: "control word"
+    units: samples * 10, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
         tpidrEL2: 0, tpidrEL1: 0, tpidrEL0: 0, tpidrroEL0: 0, tpidr2EL0: 0),
-        SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0, contextidrEL12: 0)
+        SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0, contextidrEL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64SoftwareContextNumberNeutral(
+          scxtnumEL2: 0, scxtnumEL12: 0, scxtnumEL0: 0)
       {
         total &+= 1
       }
@@ -214,16 +217,19 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// aarch64 sticky memory-tag fault neutrality is a fixed two-register
-// first-instruction sample across the live host and dormant non-host halves.
+// aarch64 sticky memory-tag fault neutrality is a fixed three-register
+// first-instruction sample across the live host, dormant non-host and
+// stopped-user halves.
 for samples in [1_024, 16_384] {
   measure(
     "aarch64 trampoline tag-fault residue, \(samples) samples",
-    units: samples * 2, unit: "control word"
+    units: samples * 3, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
-      if SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 0, tfsrEL12: 0) {
+      if SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: 0, tfsrEL12: 0, tfsre0EL1: 0)
+      {
         total &+= 1
       }
     }
