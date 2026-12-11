@@ -151,7 +151,8 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   }
 
   #expect(backend.waitForQueued64(4, timeout: 2))
-  #expect(box.completion.complete())
+  let completed = box.completion.complete()
+  #expect(completed)
   #expect(finished.wait(timeout: .now() + .seconds(4)) == .success)
   #expect(backend.timeoutCount() == 0)
   outcomesLock.lock()
@@ -185,7 +186,8 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   #expect(state.published)
   #expect(outcome == .signalled)
   #expect(backend.timeoutCount() == 0)
-  #expect(box.completion.isComplete())
+  let complete = box.completion.isComplete()
+  #expect(complete)
 }
 
 /// A generation advance between the waiter's sample and its queueing must be
@@ -211,7 +213,8 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   let outcome = box.queue.wait(expectedGeneration: sample)
   #expect(state.advanced)
   #expect(outcome == .signalled)
-  #expect(box.queue.generation() == sample + 1)
+  let generation = box.queue.generation()
+  #expect(generation == sample + 1)
   #expect(backend.timeoutCount() == 0)
 }
 
@@ -227,9 +230,9 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   final class CompletionCount: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
-    func add() {
+    func add(_ count: Int = 1) {
       lock.lock()
-      value += 1
+      value += count
       lock.unlock()
     }
     func read() -> Int {
@@ -242,9 +245,8 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   let waitsPerWaiter = 50
   let waiterCount = 3
   let completions = CompletionCount()
+  let observedWaits = CompletionCount()
   let finished = DispatchGroup()
-  var observedWaits = 0
-  let countLock = NSLock()
 
   for _ in 0..<waiterCount {
     finished.enter()
@@ -256,14 +258,15 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
         _ = box.queue.wait(expectedGeneration: sample)
         local += 1
       }
-      countLock.lock()
-      observedWaits += local
-      countLock.unlock()
+      observedWaits.add(local)
       completions.add()
     }.start()
   }
 
+  let signallerFinished = DispatchGroup()
+  signallerFinished.enter()
   let signaller = Thread {
+    defer { signallerFinished.leave() }
     while completions.read() < waiterCount {
       _ = box.queue.wakeAll()
       Thread.sleep(forTimeInterval: 0.0002)
@@ -272,10 +275,7 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   signaller.start()
 
   #expect(finished.wait(timeout: .now() + .seconds(6)) == .success)
-  signaller.join()
-  countLock.lock()
-  let total = observedWaits
-  countLock.unlock()
-  #expect(total == waiterCount * waitsPerWaiter)
+  #expect(signallerFinished.wait(timeout: .now() + .seconds(2)) == .success)
+  #expect(observedWaits.read() == waiterCount * waitsPerWaiter)
   #expect(backend.timeoutCount() == 0)
 }

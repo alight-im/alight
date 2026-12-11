@@ -30,3 +30,35 @@ public struct KernelEntryAdmission: Equatable, Sendable {
     self.bootHardwareID = bootHardwareID
   }
 }
+
+/// Composition evidence naming the exact supervisor IMSIC interrupt-file
+/// width of the rv64 boot hart.
+///
+/// The artifact is immutable firmware-topology evidence, not permission to
+/// enable interrupt delivery. Its width is the last implemented interrupt
+/// identity attested by the same immutable device-tree or ACPI root whose
+/// ownership the composition bound. Identity zero is reserved and the
+/// architecture requires widths ending at 63 modulo 64, so the value is also
+/// the exact indirect EIP/EIE bank span a later soft-reboot boundary may
+/// erase. The artifact carries no machine-mapped register authority and no
+/// hart startup state.
+public struct RV64BootInterruptFile: Equatable, Sendable {
+  /// Hardware identity of the boot hart whose routed interrupt file was
+  /// proven. This is bound to the validated rv64 kernel-entry artifact, not
+  /// to a caller-selected inventory index.
+  public let bootHardwareID: UInt64
+  /// Last implemented supervisor interrupt identity, in the architectural
+  /// inclusive range 63...2047 with the low six bits all set.
+  public let interruptLastIdentity: UInt16
+
+  /// Construct the artifact only from validated firmware evidence. The
+  /// architectural width check is repeated here so no later composition path
+  /// can widen a malformed count by mistake.
+  init?(bootHardwareID: UInt64, interruptLastIdentity: UInt16) {
+    guard interruptLastIdentity >= 63, interruptLastIdentity <= 2047,
+      interruptLastIdentity & 63 == 63
+    else { return nil }
+    self.bootHardwareID = bootHardwareID
+    self.interruptLastIdentity = interruptLastIdentity
+  }
+}

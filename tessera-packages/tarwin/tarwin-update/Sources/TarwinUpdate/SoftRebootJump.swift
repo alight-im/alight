@@ -28,8 +28,12 @@ public struct SoftRebootJump: Equatable, Sendable {
   /// Describe the jump into a kernel placed at `kernel` whose entry point is
   /// `entryOffset` bytes into the image. `processor` is the boot hart on
   /// rv64 and ignored elsewhere. `rv64InterruptLastIdentity` is required on
-  /// rv64 and ignored elsewhere; it is the `interruptLastIdentity` fact of
-  /// the boot hart's rv64 interrupt evidence. Nil when the entry is outside
+  /// rv64 and ignored elsewhere; on a production machine it is the
+  /// `interruptLastIdentity` fact of the boot hart's composition-admitted
+  /// `RV64BootInterruptFile`, never a number supplied independently by the
+  /// kernel being replaced. Machine probes may pass their emulator's
+  /// attested width directly because they are the firmware composition.
+  /// Nil when the entry is outside
   /// the image or misaligned for the ISA, when x64 has no translation tables
   /// reserved, or when rv64 has no architecturally valid firmware-attested
   /// IMSIC width.

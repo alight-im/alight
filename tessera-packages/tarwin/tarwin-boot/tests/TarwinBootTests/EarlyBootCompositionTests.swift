@@ -7102,3 +7102,295 @@ private func admitCompositionCRBInterface(
   #expect(completed == 4)
   print("large memory-map CRB control admission, 4 passes: \(elapsed)")
 }
+
+// MARK: - RV64 boot interrupt-file composition
+
+private func compositionRV64CPU(_ id: UInt32) -> BootInventoryTreeNode {
+  var node = bootInventoryCPU(id)
+  var local = BootInventoryTreeNode(name: "interrupt-controller")
+  local.properties = [
+    ("compatible", bootInventoryTreeText("riscv,cpu-intc")),
+    ("#interrupt-cells", bootInventoryTreeWord(1)),
+    ("phandle", bootInventoryTreeWord(100 + id)),
+  ]
+  node.children.append(local)
+  return node
+}
+
+private func compositionRV64InterruptTree(
+  numIdentities: UInt32? = 255, wiredDomain: Bool = true
+) -> [UInt8] {
+  var cpus = BootInventoryTreeNode(name: "cpus")
+  cpus.properties = [
+    ("#address-cells", bootInventoryTreeWord(1)),
+    ("#size-cells", bootInventoryTreeWord(0)),
+    ("timebase-frequency", bootInventoryTreeWord(10_000_000)),
+  ]
+  cpus.children = [compositionRV64CPU(0), compositionRV64CPU(1)]
+
+  var file = BootInventoryTreeNode(name: "interrupt-controller@28000000")
+  var fileProperties: [(String, [UInt8])] = [
+    ("compatible", bootInventoryTreeList(["qemu,imsics", "riscv,imsics"])),
+    (
+      "interrupts-extended",
+      bootInventoryTreeWord(100) + bootInventoryTreeWord(9)
+        + bootInventoryTreeWord(101) + bootInventoryTreeWord(9)
+    ),
+    ("phandle", bootInventoryTreeWord(41)),
+  ]
+  if let numIdentities {
+    fileProperties.append(("riscv,num-ids", bootInventoryTreeWord(numIdentities)))
+  }
+  file.properties = fileProperties
+
+  var soc = BootInventoryTreeNode(name: "soc")
+  soc.children = [file]
+  if wiredDomain {
+    var domain = BootInventoryTreeNode(name: "interrupt-controller@c000000")
+    domain.properties = [
+      ("compatible", bootInventoryTreeList(["qemu,aplic", "riscv,aplic"])),
+      ("phandle", bootInventoryTreeWord(60)),
+      ("msi-parent", bootInventoryTreeWord(41)),
+    ]
+    soc.children.append(domain)
+  }
+
+  var root = BootInventoryTreeNode(name: "")
+  root.children = [cpus, soc]
+  return bootInventoryFlatten(root)
+}
+
+private func admitCompositionRV64KernelEntry(
+  _ fixture: CompositionFixture, into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  if case .failure(let failure) = composition.admitRV64KernelEntry(
+    evidence: RV64KernelEntryEvidence(
+      privilege: .supervisor, satp: 0, sstatus: 0, a0: 0, a1: fixture.blockAddress,
+      bootHartID: 0, tbibPhysical: fixture.blockAddress))
+  { return failure }
+  return nil
+}
+
+private func admitCompositionRV64InterruptFile(
+  fixture: CompositionFixture, memory: HostBytes,
+  into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  return fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitRV64BootInterruptFile(
+      memory, map: map, at: fixture.mapAddress)
+    { return failure }
+    return nil
+  }
+}
+
+private func compositionRV64ACPIOnlyFixture() -> CompositionFixture {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.deviceTree = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  return fixture
+}
+
+private func compositionRV64LE(_ value: UInt64, _ count: Int) -> [UInt8] {
+  (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) }
+}
+
+private func compositionRV64RINTC(_ hart: UInt64) -> [UInt8] {
+  [0x18, 36, 1, 0] + compositionRV64LE(1, 4) + compositionRV64LE(hart, 8)
+    + compositionRV64LE(hart, 4) + compositionRV64LE(0, 4)
+    + compositionRV64LE(0x2800_0000, 8) + compositionRV64LE(0x1000, 4)
+}
+
+private func compositionRV64IMSICEntry(identities: UInt16 = 255) -> [UInt8] {
+  [0x19, 16, 1, 0] + compositionRV64LE(0, 4) + compositionRV64LE(UInt64(identities), 2)
+    + compositionRV64LE(255, 2) + [0, 2, 0, 24]
+}
+
+private func compositionRV64APLICEntry(sources: UInt16 = 96) -> [UInt8] {
+  [0x1a, 36, 1, 0] + compositionRV64LE(0, 4) + compositionRV64LE(0, 8)
+    + compositionRV64LE(0, 2) + compositionRV64LE(UInt64(sources), 2)
+    + compositionRV64LE(0, 4) + compositionRV64LE(0xd00_0000, 8)
+    + compositionRV64LE(0x8000, 4)
+}
+
+@Test func rv64BootInterruptFileAdmissionBindsTheExactTreeWidthExactlyOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionRV64InterruptFile(
+      fixture: fixture,
+      memory: compositionDeviceTreeMemory(tree: compositionRV64InterruptTree()),
+      into: &composition)
+      == .rv64BootInterruptFileKernelEntryNotAdmitted)
+  try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+  let memory = compositionDeviceTreeMemory(tree: compositionRV64InterruptTree())
+
+  try #require(admitCompositionRV64InterruptFile(fixture: fixture, memory: memory, into: &composition) == nil)
+  #expect(composition.rv64BootInterruptFile?.bootHardwareID == 0)
+  #expect(composition.rv64BootInterruptFile?.interruptLastIdentity == 255)
+  #expect(
+    admitCompositionRV64InterruptFile(fixture: fixture, memory: memory, into: &composition)
+      == .rv64BootInterruptFileAlreadyAdmitted)
+}
+
+@Test func rv64BootInterruptFileAdmissionUsesACPIWhenTheTreeIsAbsent() throws {
+  let fixture = compositionRV64ACPIOnlyFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+  let records = compositionRV64RINTC(0) + compositionRV64IMSICEntry(identities: 2047)
+    + compositionRV64APLICEntry()
+  let memory = compositionACPIMemory(records: records)
+
+  try #require(admitCompositionRV64InterruptFile(fixture: fixture, memory: memory, into: &composition) == nil)
+  #expect(composition.rv64BootInterruptFile?.interruptLastIdentity == 2047)
+}
+
+@Test func rv64BootInterruptFileRefusesMissingWidthAndMissingWiredDomain() throws {
+  for tree in [
+    compositionRV64InterruptTree(numIdentities: nil),
+    compositionRV64InterruptTree(numIdentities: 64),
+  ] {
+    let fixture = compositionFixture(usableRegions: twoUsableRegions())
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+    #expect(
+      admitCompositionRV64InterruptFile(
+        fixture: fixture, memory: compositionDeviceTreeMemory(tree: tree), into: &composition)
+        == .rv64BootInterruptFileAbsent(bootHardwareID: 0))
+    #expect(composition.rv64BootInterruptFile == nil)
+  }
+
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+  #expect(
+    admitCompositionRV64InterruptFile(
+      fixture: fixture,
+      memory: compositionDeviceTreeMemory(tree: compositionRV64InterruptTree(wiredDomain: false)),
+      into: &composition)
+      == .rv64BootInterruptWiredDomainAbsent(bootHardwareID: 0))
+  #expect(composition.rv64BootInterruptFile == nil)
+}
+
+/// Drive an rv64 device-tree machine through every heap prerequisite. The
+/// caller keeps `scratch` alive because processor publication deliberately
+/// remains bound to the pinned inventory artifact rather than copying it.
+private func prepareRV64CompositionForHeap(
+  _ fixture: CompositionFixture, scratch: CompositionDeviceTreeInventoryScratch,
+  into composition: inout EarlyBootComposition, admitInterruptFile: Bool
+) throws {
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+  try #require(admitCompositionMeasuredBoot(fixture, into: &composition) == nil)
+  var digestScratch = BootSetBlake3Scratch()
+  var bootSetAdmitted = false
+  withKernelBootInventoryDriver { drivers in
+    if case .success = composition.admitKernelBootSetInventory(
+      driverNames: drivers, digestScratch: &digestScratch)
+    { bootSetAdmitted = true }
+  }
+  try #require(bootSetAdmitted)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let memory = compositionDeviceTreeMemory(tree: compositionRV64InterruptTree())
+  try #require(
+    admitCompositionRV64TreeInventory(
+      fixture: fixture, into: &composition, scratch: scratch, memory: memory) == nil)
+  try #require(admitCompositionHSM(into: &composition) == nil)
+  try #require(
+    publishRV64CompositionPopulation(
+      inventory: compositionDeviceTreeInventory(), composition: &composition) == nil)
+
+  var capabilityStates = [UInt8](repeating: 0, count: 2)
+  var activated = false
+  capabilityStates.withUnsafeMutableBufferPointer { state in
+    guard var reduction = compositionCapabilityReduction(
+      &composition, population: 2, states: state)
+    else { return }
+    var features = MachineFeatureWords()
+    features.insert(bit: 3)
+    for index in 0..<2 {
+      guard case .success = reduction.publish(
+        inventoryIndex: index,
+        evidence: BitsetCapabilityEvidence(
+          features: features, physicalAddressBits: 46, virtualAddressBits: 48))
+      else { return }
+    }
+    if case .success = composition.activateMachineSecurity(reduction: reduction) { activated = true }
+  }
+  try #require(activated)
+  var entropyAdmitted = false
+  if case .success = composition.admitBootEntropy() { entropyAdmitted = true }
+  try #require(entropyAdmitted)
+  var seedTaken = false
+  if case .success = composition.takeBootEntropySeed() { seedTaken = true }
+  try #require(seedTaken)
+  if admitInterruptFile {
+    try #require(
+      admitCompositionRV64InterruptFile(fixture: fixture, memory: memory, into: &composition) == nil)
+  }
+}
+
+@Test func rv64HeapCannotCompleteWithoutTheBootInterruptFileWidth() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  var composition = EarlyBootComposition()
+  try prepareRV64CompositionForHeap(
+    fixture, scratch: scratch, into: &composition, admitInterruptFile: false)
+
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  { failure = exact }
+  #expect(
+    failure == .rv64BootInterruptFileNotAdmitted && composition.heapLayout == nil
+      && !composition.heapEstablished)
+}
+
+@Test func rv64HeapCompletesWithTheOwnedBootInterruptFileWidth() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  var composition = EarlyBootComposition()
+  try prepareRV64CompositionForHeap(
+    fixture, scratch: scratch, into: &composition, admitInterruptFile: true)
+
+  guard case .success(let layout) = composition.establishHeap(
+    allocatorRangeBase: 0xffff_9000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
+  else { Issue.record("rv64 heap establishment refused"); return }
+  #expect(composition.heapEstablished && layout.heapExtent.length == 4 << 20)
+  #expect(composition.rv64BootInterruptFile?.interruptLastIdentity == 255)
+}
+
+@Test func rv64BootInterruptFileRequiresCompleteFirmwareRootOwnership() throws {
+  for usableTail in [false, true] {
+    let fixture = partialDeviceTreeOwnershipFixture(usableTail: usableTail)
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+    let expected: DeviceTreeOwnershipFailure = usableTail ? .deviceTreeInUsableMemory : .uncoveredDeviceTree
+    #expect(
+      admitCompositionRV64InterruptFile(
+        fixture: fixture,
+        memory: compositionDeviceTreeMemory(tree: compositionRV64InterruptTree()),
+        into: &composition)
+        == .rv64BootInterruptDeviceTreeOwnership(expected))
+    #expect(composition.rv64BootInterruptFile == nil)
+  }
+
+  for usableTail in [false, true] {
+    let fixture = partialACPIChainOwnershipFixture(usableTail: usableTail)
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    try #require(admitCompositionRV64KernelEntry(fixture, into: &composition) == nil)
+    let records = compositionRV64RINTC(0) + compositionRV64IMSICEntry()
+      + compositionRV64APLICEntry()
+    let expected: ACPIInventoryOwnershipFailure = usableTail ? .xsdtInUsableMemory : .uncoveredXSDT
+    #expect(
+      admitCompositionRV64InterruptFile(
+        fixture: fixture, memory: compositionACPIMemory(records: records), into: &composition)
+        == .rv64BootInterruptACPIOwnership(expected))
+    #expect(composition.rv64BootInterruptFile == nil)
+  }
+}

@@ -579,6 +579,48 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// used. AArch64 and x64 carry no architectural boot-processor identity in
   /// their entry registers, so this evidence is rv64-specific.
   case kernelEntryBootProcessorMismatch(entryBootHardwareID: UInt64, publishedBootHardwareID: UInt64)
+  /// RV64 interrupt-file admission requires the validated rv64 kernel-entry
+  /// artifact because only that handoff-instant evidence names which hart is
+  /// the boot hart. A firmware inventory alone cannot choose it.
+  case rv64BootInterruptFileKernelEntryNotAdmitted
+  /// The boot hart's exact interrupt-file width artifact already exists.
+  /// Firmware topology evidence is immutable for this boot, so a later root
+  /// or reading cannot replace the first owned answer.
+  case rv64BootInterruptFileAlreadyAdmitted
+  /// Heap establishment on rv64 requires the exact interrupt-file width
+  /// artifact. The soft-reboot ownership boundary erases indirect IMSIC
+  /// banks by that width; without it the kernel cannot both make the machine
+  /// usable and preserve an exact later handoff boundary.
+  case rv64BootInterruptFileNotAdmitted
+  /// The handoff contains neither a device-tree root nor an ACPI root from
+  /// which rv64 interrupt topology can be proven.
+  case rv64BootInterruptEvidenceAbsentInHandoff
+  /// The unchanged failure evidence of locating the checksum-covered ACPI
+  /// root chain and MADT for interrupt-topology admission.
+  case rv64BootInterruptACPILocation(ACPIFirmwareDiscoveryFailure)
+  /// The complete ACPI root chain whose interrupt topology was read is not
+  /// owned as immutable non-allocator firmware evidence by the handoff map.
+  case rv64BootInterruptACPIOwnership(ACPIInventoryOwnershipFailure)
+  /// The complete device tree whose interrupt topology was read is not owned
+  /// as immutable non-allocator firmware evidence by the handoff map.
+  case rv64BootInterruptDeviceTreeOwnership(DeviceTreeOwnershipFailure)
+  /// Firmware does not prove one enabled supervisor IMSIC interrupt file
+  /// with an architecturally valid implemented-width count routed to the
+  /// boot hart. Missing, malformed, ambiguous and impossible evidence are
+  /// all inert negative evidence here because none names banks the kernel
+  /// may later erase.
+  case rv64BootInterruptFileAbsent(bootHardwareID: UInt64)
+  /// Firmware proves the boot hart's interrupt file but no enabled wired
+  /// APLIC domain whose messages reach that file. Tarwin's rv64 interrupt
+  /// admission requires the complete file-plus-wired-domain pair.
+  case rv64BootInterruptWiredDomainAbsent(bootHardwareID: UInt64)
+  /// The admitted interrupt-file artifact names a different hart than the
+  /// published boot processor. This should already be impossible through the
+  /// kernel-entry binding; retaining the exact comparison at the terminal
+  /// heap transition prevents a substituted artifact from becoming machine
+  /// evidence.
+  case rv64BootInterruptFileBootProcessorMismatch(
+    artifactBootHardwareID: UInt64, publishedBootHardwareID: UInt64)
   /// The unchanged exact failure evidence of the aarch64 entry-state
   /// validator.
   case aarch64KernelEntryState(AArch64KernelEntryStateFailure)
@@ -1013,9 +1055,10 @@ where IssueFailure: Error & Equatable {
 /// device-tree root on arm64 and rv64 (falling back to RSDP when the handoff
 /// has no device tree), the x64 multiprocessor-wakeup mailbox binding of an
 /// x64 mailbox-transport boot, the all-or-nothing CPU publication of that
-/// inventory, the completed machine-wide capability
-/// reduction and finally the heap layout whose sizing derives from the
-/// admitted inventory rather than from any caller assertion.
+/// inventory, the rv64 boot hart's exact firmware-attested IMSIC width,
+/// the completed machine-wide capability reduction and finally the heap
+/// layout whose sizing derives from the admitted inventory rather than
+/// from any caller assertion.
 ///
 /// Phase preconditions are gated on the composition's own artifact evidence
 /// before any work, so a refused transition changes no state; the ordering
@@ -1036,6 +1079,11 @@ public struct EarlyBootComposition {
   /// admitted handoff block. Heap establishment requires it so the terminal
   /// boot transition cannot complete over an evidenceless entry.
   public private(set) var kernelEntryAdmission: KernelEntryAdmission?
+  /// The rv64 boot hart's exact firmware-attested supervisor IMSIC width.
+  /// The artifact is present only after immutable root ownership has been
+  /// bound, and heap establishment requires it on rv64 so the later
+  /// soft-reboot boundary never has to accept an unauthenticated width.
+  public private(set) var rv64BootInterruptFile: RV64BootInterruptFile?
   /// Whether the machine's panic-record handoff answer has been admitted.
   /// The bit is separate from `panicRecordExtent` because a boot with no
   /// previous record produces the exact negative answer nil; that answer is
@@ -1434,6 +1482,112 @@ public struct EarlyBootComposition {
       return recordKernelEntryAdmission(
         family: .rv64, tbibPhysical: evidence.tbibPhysical,
         bootHardwareID: evidence.bootHartID)
+    }
+  }
+
+  /// Admit the exact supervisor IMSIC interrupt-file width of the rv64 boot
+  /// hart through immutable firmware topology.
+  ///
+  /// `source` is stable caller-pinned memory indexed by physical address.
+  /// The device-tree root is authoritative when the handoff carries one;
+  /// otherwise the checksum-covered ACPI root chain is used. In either case
+  /// the scanner is re-based only at the address the admitted boot
+  /// information block published. Positive evidence must name one enabled
+  /// supervisor interrupt file routed to the boot hart, an architecturally
+  /// valid implemented-width count and an enabled wired APLIC domain whose
+  /// messages reach that same file. The complete tree or ACPI root chain is
+  /// then rebound against the exact immutable memory-map fingerprint before
+  /// the artifact exists. Failure consumes nothing and records no partial
+  /// answer.
+  ///
+  /// The boot-hart identity is never an argument: it comes from the already
+  /// admitted rv64 kernel-entry artifact, so a caller cannot select whichever
+  /// inventory row has convenient topology. The returned artifact is the
+  /// only composition-owned input whose width may later be passed to the
+  /// soft-reboot jump boundary.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitRV64BootInterruptFile<S: ByteSource>(
+    _ source: S, map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<RV64BootInterruptFile, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard rv64BootInterruptFile == nil else {
+      return .failure(.rv64BootInterruptFileAlreadyAdmitted)
+    }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
+    guard let entry = kernelEntryAdmission, entry.family == .rv64,
+      let bootHardwareID = entry.bootHardwareID
+    else { return .failure(.rv64BootInterruptFileKernelEntryNotAdmitted) }
+
+    let evidence: RV64InterruptEvidence
+    if info.deviceTree != 0 {
+      let tree = WindowedSource(source: source, base: info.deviceTree)
+      // Positive evidence is never enough to know the owned extent. Consume
+      // the flattened token stream exactly once here so malformed structure
+      // cannot become either a width artifact or a smaller ownership claim.
+      var cursor = openTree(tree)
+      guard !cursor.failed else {
+        return .failure(.rv64BootInterruptFileAbsent(bootHardwareID: bootHardwareID))
+      }
+      while !cursor.ended {
+        _ = nextItem(tree, c: &cursor)
+        if cursor.failed {
+          return .failure(.rv64BootInterruptFileAbsent(bootHardwareID: bootHardwareID))
+        }
+      }
+      evidence = treeRV64InterruptEvidence(tree, hardwareID: bootHardwareID)
+      guard evidence.interruptFile, let lastIdentity = evidence.interruptLastIdentity else {
+        return .failure(.rv64BootInterruptFileAbsent(bootHardwareID: bootHardwareID))
+      }
+      guard evidence.wiredDomain else {
+        return .failure(.rv64BootInterruptWiredDomainAbsent(bootHardwareID: bootHardwareID))
+      }
+      switch bindDeviceTreeOwnership(
+        base: info.deviceTree, bytes: cursor.total, map: map, mapCount: info.mapCount)
+      {
+      case .failure(let failure):
+        return .failure(.rv64BootInterruptDeviceTreeOwnership(failure))
+      case .success:
+        guard let artifact = RV64BootInterruptFile(
+          bootHardwareID: bootHardwareID, interruptLastIdentity: lastIdentity)
+        else {
+          return .failure(.rv64BootInterruptFileAbsent(bootHardwareID: bootHardwareID))
+        }
+        rv64BootInterruptFile = artifact
+        return .success(artifact)
+      }
+    }
+
+    guard info.rsdp != 0 else { return .failure(.rv64BootInterruptEvidenceAbsentInHandoff) }
+    let location: ACPIMADTLocation
+    switch locateACPIMADT(source, rsdp: info.rsdp) {
+    case .failure(let failure): return .failure(.rv64BootInterruptACPILocation(failure))
+    case .success(let located): location = located
+    }
+    let table = WindowedSource(source: source, base: location.physicalAddress)
+    evidence = madtRV64InterruptEvidence(table, hardwareID: bootHardwareID)
+    guard evidence.interruptFile, let lastIdentity = evidence.interruptLastIdentity else {
+      return .failure(.rv64BootInterruptFileAbsent(bootHardwareID: bootHardwareID))
+    }
+    guard evidence.wiredDomain else {
+      return .failure(.rv64BootInterruptWiredDomainAbsent(bootHardwareID: bootHardwareID))
+    }
+    switch bindACPIInventoryOwnership(location: location, map: map, mapCount: info.mapCount) {
+    case .failure(let failure):
+      return .failure(.rv64BootInterruptACPIOwnership(failure))
+    case .success:
+      guard let artifact = RV64BootInterruptFile(
+        bootHardwareID: bootHardwareID, interruptLastIdentity: lastIdentity)
+      else {
+        return .failure(.rv64BootInterruptFileAbsent(bootHardwareID: bootHardwareID))
+      }
+      rv64BootInterruptFile = artifact
+      return .success(artifact)
     }
   }
 
@@ -4368,6 +4522,21 @@ public struct EarlyBootComposition {
         .kernelEntryBootProcessorMismatch(
           entryBootHardwareID: entryBootHardwareID,
           publishedBootHardwareID: publishedBootHardwareID))
+    }
+    if publishedFamily == .rv64 {
+      // A machine can pass tarboot's AIA admission yet still leave the
+      // runtime composition without the exact width the soft-reboot
+      // trampoline must erase. Make that width terminal heap evidence rather
+      // than an optional fact a later update path might forget to preserve.
+      guard let interruptFile = rv64BootInterruptFile else {
+        return .failure(.rv64BootInterruptFileNotAdmitted)
+      }
+      guard interruptFile.bootHardwareID == publishedBootHardwareID else {
+        return .failure(
+          .rv64BootInterruptFileBootProcessorMismatch(
+            artifactBootHardwareID: interruptFile.bootHardwareID,
+            publishedBootHardwareID: publishedBootHardwareID))
+      }
     }
     switch KernelHeapLayout.plan(
       usableMemoryBytes: usable,
