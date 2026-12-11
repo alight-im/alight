@@ -1,4 +1,4 @@
-public struct WaitAddress {
+public struct WaitAddress: Equatable, Sendable {
   public internal(set) var frame: UInt64
   public internal(set) var offset: UInt32
 

@@ -128,7 +128,7 @@ public struct SwiftPMDriver: Sendable {
     }
     guard request.kiosAliasing else { return nil }
     return sdkStore.all(in: toolchain).first { sdk in
-      sdk.name == "kios" && sdk.isModuleOverlay
+      sdk.name.caseInsensitiveCompare("kios") == .orderedSame && sdk.isModuleOverlay
     }
   }
 
@@ -492,11 +492,16 @@ public struct SwiftPMDriver: Sendable {
     kiosModules: KiosModuleSet, destination: Destination?,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) -> [String] {
+    // `KIOS` is the source-level compilation condition for code running on the replacement
+    // platform stack. It is separate from the open-source-Foundation condition because a target
+    // can compile against KiOS frameworks whether or not this particular module set carries the
+    // Foundation replacement.
+    var flags = ["-Xswiftc", "-DKIOS"]
     // A package build that carries a KiOS framework compiles that framework in the same SwiftPM
     // graph. It must therefore carry the framework ABI mode even when the framework-set SDK build
     // is not the entry point.
     let frameworkModules = Set(FrameworkAliases.all.map(\.kiosModule))
-    var flags = frameworkModules.isDisjoint(with: kiosModules.modules)
+    flags += frameworkModules.isDisjoint(with: kiosModules.modules)
       ? []
       : [
         "-Xswiftc", "-enable-library-evolution",

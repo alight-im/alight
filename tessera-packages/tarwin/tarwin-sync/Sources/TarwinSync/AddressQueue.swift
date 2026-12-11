@@ -62,7 +62,7 @@ public struct SleepTicket: Equatable, Sendable {
   fileprivate let table: UInt
 }
 
-public enum WaitEnd { case woken, timeout, cancelled }
+public enum WaitEnd: Equatable, Sendable { case woken, timeout, cancelled }
 public enum ArmResult {
   case blocked(SleepTicket)
   case invalidArgument, badState, timeout, fault
@@ -72,7 +72,7 @@ public enum ObjectArmResult: Equatable {
   case ready(UInt32)
   case invalidArgument, badState, timeout, fault
 }
-public enum AddressChange {
+public enum AddressChange: Equatable, Sendable {
   case block(SleepTicket, key: WaitAddress, owner: UInt64)
   case move(SleepTicket, from: WaitAddress, to: WaitAddress, oldOwner: UInt64, newOwner: UInt64)
   case ready(SleepTicket, from: WaitAddress, owner: UInt64, reason: WaitEnd)

@@ -494,11 +494,6 @@ public struct KiosTree: Sendable {
       }
     }
     let bin = try await driver.binPath(for: request)
-    // A compile that fails before this point must not leave an empty module
-    // directory behind: downstream builds would otherwise see an overlay-shaped
-    // SDK that cannot satisfy any Apple-framework replacement and silently
-    // compile against the platform modules instead.
-    try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
 
     func artifactNeedsCopy(source: URL, destination: URL, overwrite: Bool) throws -> Bool {
       if overwrite || !FileManager.default.fileExists(atPath: destination.path) { return true }
@@ -511,6 +506,12 @@ public struct KiosTree: Sendable {
     }
 
     func stageBuildProducts(overwrite: Bool) throws {
+      // A compile that fails before its first successful target must not leave an empty module
+      // directory behind: downstream builds would otherwise see an overlay-shaped SDK that cannot
+      // satisfy any Apple-framework replacement and silently compile against the platform modules
+      // instead. The first staged artifact creates the directory; before that point a failed build
+      // leaves no module-set shape at all.
+      try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
       for pattern in ["Modules", "."] {
         let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
         guard FileManager.default.fileExists(atPath: source.path) else { continue }

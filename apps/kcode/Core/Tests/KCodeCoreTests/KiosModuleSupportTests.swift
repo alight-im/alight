@@ -347,6 +347,7 @@ struct KiosModuleSupportTests {
     let command = try driver.buildCommand(
       for: BuildRequest(package: URL(fileURLWithPath: "/tmp/p")), kiosModules: modules)
 
+    #expect(command.arguments.contains("-DKIOS"))
     #expect(command.arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
     #expect(command.arguments.contains("-disable-objc-attr-requires-foundation-module"))
     #expect(command.arguments.contains("FoundationNetworking"))

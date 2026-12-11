@@ -490,6 +490,43 @@ private final class BoundedWordQueueFixture: @unchecked Sendable {
   }
 }
 
+
+private final class AddressQueueFixture: @unchecked Sendable {
+  let buckets: UnsafeMutableBufferPointer<AddressBucket>
+  let sleepers: UnsafeMutableBufferPointer<AddressSleeper>
+  let queue: UnsafeMutablePointer<AddressQueue>
+
+  init?(bucketCount: Int = 4, sleeperCount: Int = 4) {
+    buckets = .allocate(capacity: bucketCount)
+    sleepers = .allocate(capacity: sleeperCount)
+    for index in buckets.indices {
+      buckets.baseAddress!.advanced(by: index).initialize(to: AddressBucket())
+    }
+    for index in sleepers.indices {
+      sleepers.baseAddress!.advanced(by: index).initialize(to: AddressSleeper())
+    }
+    queue = .allocate(capacity: 1)
+    guard let value = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+      for index in buckets.indices { buckets.baseAddress!.advanced(by: index).deinitialize(count: 1) }
+      for index in sleepers.indices { sleepers.baseAddress!.advanced(by: index).deinitialize(count: 1) }
+      buckets.deallocate()
+      sleepers.deallocate()
+      queue.deallocate()
+      return nil
+    }
+    queue.initialize(to: value)
+  }
+
+  deinit {
+    queue.deinitialize(count: 1)
+    queue.deallocate()
+    for index in buckets.indices { buckets.baseAddress!.advanced(by: index).deinitialize(count: 1) }
+    for index in sleepers.indices { sleepers.baseAddress!.advanced(by: index).deinitialize(count: 1) }
+    buckets.deallocate()
+    sleepers.deallocate()
+  }
+}
+
 private final class ResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -1172,5 +1209,196 @@ final class HostedBlockingMachineTests: XCTestCase {
     XCTAssertEqual(fixture.parker.queuedCount(), 0)
     XCTAssertFalse(fixture.parker.hasToken())
   }
+
+
+  /// A physical-address wait uses the complete hosted scheduler boundary:
+  /// admission publishes its exact ticket, the wake is matched to that ticket,
+  /// and the parked thread observes `.woken` rather than timing out in the
+  /// admission-versus-park window.
+  func testAddressWaitBlockingWakeUsesExactSleepTicket() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let machine = HostedBlockingMachine()
+    let key = WaitAddress(frame: 41, offset: 0)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(31))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.waitBlocking(
+        slot: 0, key: key, width: 4, expected: 0x20, machine: &machine,
+        load: { 0x20 }, now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 31) })
+    var publisher = machine
+    XCTAssertEqual(fixture.queue.pointee.wakeBlocking(key, count: 1, machine: &publisher), 1)
+    XCTAssertEqual(finish(waiter), .woken)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .addressChange(.ready(_, from: let changedKey, owner: 0, reason: .woken)) = event {
+        return changedKey == key
+      }
+      return false
+    })
+  }
+
+  /// A hosted timeout removes the exact primitive ticket after the scheduler
+  /// edge wins; no stale sleeper remains to consume a later unrelated wake.
+  func testAddressWaitBlockingTimeoutRetractsTicket() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let machine = HostedBlockingMachine()
+    let key = WaitAddress(frame: 42, offset: 0)
+    let waiter = runAsync {
+      var machine = machine
+      let deadline = HostedBlockingMachine.monotonicNow() + 20_000_000
+      XCTAssertTrue(machine.bindCurrentThread(32))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.waitBlocking(
+        slot: 0, key: key, width: 4, expected: 7, deadline: deadline,
+        machine: &machine, load: { 7 }, now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 32) })
+    XCTAssertEqual(finish(waiter), .timeout)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    var publisher = machine
+    XCTAssertEqual(fixture.queue.pointee.wakeBlocking(key, count: 1, machine: &publisher), 0)
+  }
+
+  /// Scheduler cancellation is resolved by the queue after the machine
+  /// resumes the thread, preserving exactly-once removal of the live ticket.
+  func testAddressWaitBlockingCancellationRetractsTicket() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let machine = HostedBlockingMachine()
+    let key = WaitAddress(frame: 43, offset: 0)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(33))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.waitBlocking(
+        slot: 0, key: key, width: 4, expected: 9, machine: &machine,
+        load: { 9 }, now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 33) })
+    machine.cancelPark(thread: 33)
+    XCTAssertEqual(finish(waiter), .cancelled)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    var publisher = machine
+    XCTAssertEqual(fixture.queue.pointee.wakeBlocking(key, count: 1, machine: &publisher), 0)
+  }
+
+  /// An object wait returns the complete signal word frozen by the exact
+  /// publication, including bits outside the waiter mask and without sampling
+  /// a later object state.
+  func testObjectWaitBlockingReturnsFrozenPublicationSignals() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let machine = HostedBlockingMachine()
+    let key = WaitAddress(frame: 44, offset: 0)
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(34))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.objectWaitBlocking(
+        slot: 0, key: key, objectMask: 0x4, machine: &machine,
+        load: { 0 }, now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 34) })
+    var publisher = machine
+    XCTAssertEqual(
+      fixture.queue.pointee.wakeObjectBlocking(key, signals: 0x1c, machine: &publisher), 1)
+    XCTAssertEqual(finish(waiter), .signaled(0x1c))
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Level-triggered object admission completes immediately when the masked
+  /// bit is already present and never commits a scheduler block edge.
+  func testObjectWaitBlockingImmediateLevelDoesNotPark() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    var machine = HostedBlockingMachine()
+    let key = WaitAddress(frame: 45, offset: 0)
+
+    XCTAssertEqual(
+      fixture.queue.pointee.objectWaitBlocking(
+        slot: 0, key: key, objectMask: 0x4, machine: &machine,
+        load: { 0xc }, now: { HostedBlockingMachine.monotonicNow() }),
+      .signaled(0xc))
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    XCTAssertFalse(machine.events().contains { event in
+      if case .addressChange(.block(_, key: _, owner: _)) = event { return true }
+      return false
+    })
+  }
+
+  /// Private sleeps use the same exact admission machinery but have no
+  /// address wake; cancellation removes the ticket and ends the sleep.
+  func testSleepBlockingCancellationRetractsPrivateTicket() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let machine = HostedBlockingMachine()
+
+    let sleeper = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(35))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.sleepBlocking(
+        slot: 0, deadline: .max, machine: &machine,
+        now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 35) })
+    machine.cancelPark(thread: 35)
+    XCTAssertEqual(finish(sleeper), .cancelled)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Requeue keeps the moved admission on its exact ticket while the woken
+  /// leading admission completes. A target wake then releases the moved
+  /// waiter without manufacturing a new ticket or losing FIFO order.
+  func testAddressRequeueBlockingMovesExactTicketToTarget() throws {
+    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let machine = HostedBlockingMachine()
+    let source = WaitAddress(frame: 46, offset: 0)
+    let target = WaitAddress(frame: 47, offset: 0)
+
+    let first = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(36))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.waitBlocking(
+        slot: 0, key: source, width: 4, expected: 1, machine: &machine,
+        load: { 1 }, now: { HostedBlockingMachine.monotonicNow() })
+    }
+    XCTAssertTrue(waitFor { machine.isParked(thread: 36) })
+    let second = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(37))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.queue.pointee.waitBlocking(
+        slot: 1, key: source, width: 4, expected: 1, machine: &machine,
+        load: { 1 }, now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.parkedThreadCount == 2 })
+    var publisher = machine
+    let requeueCounts = fixture.queue.pointee.requeueBlocking(
+      from: source, wake: 1, to: target, move: 1, machine: &publisher)
+    XCTAssertEqual(requeueCounts?.woken, 1)
+    XCTAssertEqual(requeueCounts?.moved, 1)
+    XCTAssertEqual(finish(first), .woken)
+    XCTAssertTrue(machine.isParked(thread: 37))
+    XCTAssertEqual(fixture.queue.pointee.wakeBlocking(target, count: 1, machine: &publisher), 1)
+    XCTAssertEqual(finish(second), .woken)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .addressChange(.move(_, from: let movedFrom, to: let movedTo, oldOwner: 0, newOwner: 0)) = event {
+        return movedFrom == source && movedTo == target
+      }
+      return false
+    })
+  }
+
 
 }

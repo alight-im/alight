@@ -108,7 +108,14 @@ public struct SDKStore: Sendable {
       return sdk(at: URL(fileURLWithPath: idOrPath), origin: .installed)
     }
     return all(in: toolchain).first {
-      $0.name == idOrPath
+      if idOrPath.lowercased() == "kios" {
+        // A framework-set build interrupted before it writes SDKSettings still has the
+        // directory spelling `KiOS.sdk`; the completed settings canonicalize that same SDK as
+        // `kios`, so the canonical lookup must not depend on which side of that write it is on.
+        return $0.name.caseInsensitiveCompare(idOrPath) == .orderedSame
+          || $0.url.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(idOrPath) == .orderedSame
+      }
+      return $0.name == idOrPath
         || $0.url.deletingPathExtension().lastPathComponent == idOrPath
     }
   }

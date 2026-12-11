@@ -88,6 +88,7 @@ public enum HostedBlockingEvent: Equatable, Sendable {
   case onceInheritance(OnceOwnerState)
   case onceWake(OnceWake)
   case parkWake(ParkWake)
+  case addressChange(AddressChange)
 }
 
 private enum HostedMachineParkOutcome<Wake: Sendable>: Sendable {
@@ -118,6 +119,42 @@ private struct HostedCancellation: Sendable {
 /// methods are called only with that monitor held. Keys are kernel thread
 /// identifiers rather than fixed slots, so equal slot numbers of independent
 /// locks cannot consume each other's wake evidence.
+private enum HostedAddressAdmissionState: Sendable {
+  case admitted
+  case parked
+  case completed
+}
+
+private struct HostedAddressAdmission: Sendable {
+  let ticket: SleepTicket
+  let thread: UInt64
+  var state: HostedAddressAdmissionState
+  var wake: HostedWakeEvidence<AddressChange>?
+}
+
+/// Exact admissions for wait-on-address tickets. Unlike the lock-oriented
+/// tables, wake evidence does not independently name a thread; the `.block`
+/// edge published by the parking thread is what binds ticket to thread.
+private final class HostedAddressTable: @unchecked Sendable {
+  var admissions: [HostedAddressAdmission] = []
+
+  func index(of ticket: SleepTicket) -> Int? {
+    admissions.firstIndex { $0.ticket == ticket }
+  }
+
+  func hasLivePark(thread: UInt64) -> Bool {
+    admissions.contains { $0.thread == thread && $0.state != .completed }
+  }
+
+  var liveParkCount: Int {
+    var threads = Set<UInt64>()
+    for admission in admissions where admission.state != .completed {
+      threads.insert(admission.thread)
+    }
+    return threads.count
+  }
+}
+
 private final class HostedParkTable<Ticket: Equatable & Sendable, Wake: Sendable>: @unchecked Sendable {
   struct Record {
     let ticket: Ticket
@@ -168,7 +205,7 @@ private final class HostedParkTable<Ticket: Equatable & Sendable, Wake: Sendable
 public final class HostedBlockingMachine:
   MutexBlockingMachine, RwLockBlockingMachine, WaitQueueBlockingMachine,
   EdgeWaitBlockingMachine, OnceBlockingMachine, ConditionBlockingMachine,
-  ThreadParkerBlockingMachine, @unchecked Sendable
+  ThreadParkerBlockingMachine, AddressBlockingMachine, @unchecked Sendable
 {
   private let monitor = HostedBlockingMonitor()
   private var bindings: [UInt64: UInt64] = [:]
@@ -182,6 +219,7 @@ public final class HostedBlockingMachine:
   private let edgeTable = HostedParkTable<EdgeWaitTicket, EdgeWake>()
   private let onceTable = HostedParkTable<OnceTicket, OnceWake>()
   private let parkTable = HostedParkTable<ParkTicket, ParkWake>()
+  private let addressTable = HostedAddressTable()
 
   private var eventStorage: [HostedBlockingEvent?]
   private var eventHead = 0
@@ -301,6 +339,7 @@ public final class HostedBlockingMachine:
     mutexTable.waiters[thread] != nil || rwTable.waiters[thread] != nil
       || waitTable.waiters[thread] != nil || edgeTable.waiters[thread] != nil
       || onceTable.waiters[thread] != nil || parkTable.waiters[thread] != nil
+      || addressTable.hasLivePark(thread: thread)
   }
 
   /// True while the kernel thread has an unparked primitive ticket in any of
@@ -319,6 +358,7 @@ public final class HostedBlockingMachine:
     defer { monitor.unlock() }
     return mutexTable.waiters.count + rwTable.waiters.count + waitTable.waiters.count
       + edgeTable.waiters.count + onceTable.waiters.count + parkTable.waiters.count
+      + addressTable.liveParkCount
   }
 
   /// Publish one cancellation edge for a kernel thread. The edge wakes a live
@@ -570,6 +610,110 @@ public final class HostedBlockingMachine:
 
   public func publishOnceInheritance(_ state: OnceOwnerState) {
     record(.onceInheritance(state))
+  }
+
+  /// Publish one exact address-queue edge. `.block` binds the ticket to the
+  /// currently bound kernel thread while the queue still serializes admission,
+  /// so a wake after bucket release can never precede the machine's admission
+  /// record. `.ready(.woken)` stores evidence on that exact admission; timeout
+  /// ordering remains governed by the machine's serialized publication stamp.
+  public func publishAddressChange(_ change: AddressChange) {
+    monitor.lock()
+    recordLocked(.addressChange(change))
+    switch change {
+    case .block(let ticket, key: _, owner: _):
+      let host = Self.currentHostThreadKey()
+      guard let thread = bindings[host] else {
+        monitor.unlock()
+        preconditionFailure("hosted blocking machine: address waiter host thread is not bound")
+      }
+      precondition(addressTable.index(of: ticket) == nil, "hosted blocking machine: duplicate address admission")
+      addressTable.admissions.append(
+        HostedAddressAdmission(ticket: ticket, thread: thread, state: .admitted, wake: nil))
+    case .ready(let ticket, from: _, owner: _, reason: let reason):
+      if reason == .woken, let index = addressTable.index(of: ticket) {
+        if addressTable.admissions[index].state != .completed {
+          addressTable.admissions[index].wake = HostedWakeEvidence(
+            wake: change, stamp: nextEdgeStampLocked())
+        }
+      }
+      monitor.broadcast()
+    case .move:
+      break
+    }
+    monitor.unlock()
+  }
+
+  /// Park the exact address ticket admitted by `publishAddressChange`. The
+  /// first edge scan treats already pending wake/cancellation evidence as
+  /// belonging to the admission-versus-park window; once actively parked,
+  /// absolute deadline ordering participates exactly as in the lock tables.
+  public func parkAddress(_ ticket: SleepTicket, deadline: UInt64) -> BlockingParkEnd {
+    let host = Self.currentHostThreadKey()
+    monitor.lock()
+    guard let thread = bindings[host] else {
+      monitor.unlock()
+      preconditionFailure("hosted blocking machine: parking host thread is not bound")
+    }
+    guard let index = addressTable.index(of: ticket) else {
+      monitor.unlock()
+      preconditionFailure("hosted blocking machine: parking an unadmitted address ticket")
+    }
+    precondition(addressTable.admissions[index].thread == thread, "hosted blocking machine: address ticket thread mismatch")
+    precondition(addressTable.admissions[index].state == .admitted, "hosted blocking machine: recursive address park")
+    addressTable.admissions[index].state = .parked
+
+    var firstScan = true
+    while true {
+      guard let currentIndex = addressTable.index(of: ticket) else {
+        monitor.unlock()
+        preconditionFailure("hosted blocking machine: address admission removed while parked")
+      }
+      if let outcome = edgeOutcome(
+        wake: addressTable.admissions[currentIndex].wake,
+        cancellation: cancelledThreads[thread],
+        deadline: deadline,
+        now: hostedBlockingMonotonicNow(),
+        timeoutCanPreemptPendingEdges: !firstScan
+      ) {
+        firstScan = false
+        switch outcome {
+        case .woken:
+          addressTable.admissions.remove(at: currentIndex)
+        case .timeout, .cancelled:
+          // The primitive ticket may still be live. Keep the admission until
+          // the blocking adapter finishes it so a racing queue publication
+          // remains associated with the correct thread and exact ticket.
+          addressTable.admissions[currentIndex].state = .completed
+          addressTable.admissions[currentIndex].wake = nil
+        }
+        cancelledThreads[thread] = nil
+        monitor.unlock()
+        switch outcome {
+        case .woken: return .woken
+        case .timeout: return .timeout
+        case .cancelled: return .cancelled
+        }
+      }
+      firstScan = false
+      if deadline != .max {
+        monitor.wait(untilHostNanos: deadline)
+      } else {
+        monitor.wait()
+      }
+    }
+  }
+
+  /// Consume scheduler-side evidence after the adapter has resolved primitive
+  /// timeout/cancellation. This is intentionally not primitive cancellation:
+  /// `AddressQueue.finish` is the only operation that can remove the ticket.
+  public func finishAddressPark(_ ticket: SleepTicket) {
+    monitor.lock()
+    if let index = addressTable.index(of: ticket) {
+      addressTable.admissions.remove(at: index)
+    }
+    monitor.broadcast()
+    monitor.unlock()
   }
 
   public func parkThreadParker(_ ticket: ParkTicket, deadline: UInt64) -> BlockingParkEnd {

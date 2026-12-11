@@ -126,6 +126,31 @@ struct SDKStoreTests {
     #expect(settings.contains { $0.0 == "PLATFORM_NAME" && $0.1 == "Mac Catalyst" })
   }
 
+  @Test func unfinishedKiosModuleTreeIsAnOverlayRatherThanASysroot() throws {
+    let fixture = try Fixture()
+    let url = fixture.root.appending(path: "KiOS.sdk", directoryHint: .isDirectory)
+    let modules = url.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+    FileManager.default.createFile(
+      atPath: modules.appending(path: "KIOKit.swiftmodule").path, contents: nil)
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.sdk = url.path
+
+    #expect(try driver.sdk(for: request)?.isModuleOverlay == true)
+    #expect(try driver.kiosModuleDirectories(for: request).map(\.path).contains(modules.path))
+    var canonical = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    canonical.sdk = "kios"
+    #expect(try driver.sdk(for: canonical)?.url == url)
+    let automatic = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    #expect(try driver.sdk(for: automatic, environment: [:])?.url == url)
+    let command = try driver.buildCommand(for: request, kiosModules: .none)
+    #expect(!command.arguments.contains("-sdk"))
+    #expect(!command.arguments.contains("-isysroot"))
+    #expect(!command.arguments.contains(url.path))
+  }
+
   @Test func installedKiosOverlayAppliesAutomatically() throws {
     let fixture = try Fixture()
     let url = try fixture.addSDK(

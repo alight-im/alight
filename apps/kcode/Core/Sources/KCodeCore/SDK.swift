@@ -108,9 +108,17 @@ public struct SDK: Sendable, Equatable {
     // `kcode kios build` marks new overlays explicitly. Overlay SDKs
     // written before that key existed declare the `kios` platform and do
     // not carry a platform `System` tree; treat exactly that shape as an
-    // overlay too.
+    // overlay too. An interrupted framework-set build can predate even its
+    // settings file, but its `usr/lib/kios` tree is still overlay-shaped:
+    // treating that incomplete SDK as a sysroot would hide the platform
+    // SDK from downstream compiles instead of merely using the modules
+    // already present.
+    let hasSystemTree = FileManager.default.fileExists(
+      atPath: url.appending(path: "System", directoryHint: .isDirectory).path)
+    let hasKiosModuleTree = FileManager.default.fileExists(
+      atPath: url.appending(path: "usr/lib/kios", directoryHint: .isDirectory).path)
     isModuleOverlay = (declared["KiosModuleOverlay"] as? Bool)
-      ?? (declaredPlatformName == "kios" && !FileManager.default.fileExists(
-        atPath: url.appending(path: "System", directoryHint: .isDirectory).path))
+      ?? ((declaredPlatformName == "kios" && !hasSystemTree)
+        || (declaredPlatformName == nil && hasKiosModuleTree && !hasSystemTree))
   }
 }

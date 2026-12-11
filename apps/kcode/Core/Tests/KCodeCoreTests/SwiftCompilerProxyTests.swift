@@ -40,6 +40,7 @@ struct SwiftCompilerProxyTests {
         "-module-name", "HarmonyApp",
         "-target", "arm64-apple-ios12.0-macabi",
         "-I", modules.path,
+        "-DKIOS",
         "-DKIOS_OPEN_SOURCE_FOUNDATION",
         "-module-alias", "SwiftUI=KwiftUI",
         "-typecheck",
@@ -51,6 +52,7 @@ struct SwiftCompilerProxyTests {
     #expect(transformed.contains("-typecheck"))
     #expect(!transformed.contains("arm64-apple-ios12.0-macabi"))
     #expect(transformed.contains(modules.path))
+    #expect(transformed.contains("-DKIOS"))
     #expect(transformed.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
     #expect(transformed.contains("SwiftUI=KwiftUI"))
   }
@@ -68,7 +70,8 @@ struct SwiftCompilerProxyTests {
         "-I\(modules.path)/ClangModules/CK/include",
         "-L", modules.path,
         "-fmodule-map-file", "\(modules.path)/ClangModules/CK/include/module.modulemap",
-        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+        "-D", "KIOS",
+        "-D", "KIOS_OPEN_SOURCE_FOUNDATION",
         "-Xfrontend", "-disable-objc-attr-requires-foundation-module",
         "-Xfrontend", "-import-module", "-Xfrontend", "FoundationNetworking",
         "-import-module", "FoundationXML",
@@ -88,6 +91,7 @@ struct SwiftCompilerProxyTests {
 
     #expect(transformed.contains("arm64-apple-macosx26.0"))
     #expect(!transformed.contains(modules.path))
+    #expect(!transformed.contains("-DKIOS"))
     #expect(!transformed.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
     #expect(!transformed.contains("-disable-objc-attr-requires-foundation-module"))
     #expect(!transformed.contains("FoundationNetworking"))

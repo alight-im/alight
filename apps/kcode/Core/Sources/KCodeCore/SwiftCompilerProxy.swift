@@ -516,7 +516,10 @@ public enum SwiftCompilerProxy {
         // the pair together: removing only the value would leave a dangling `-Xcc`, which the
         // frontend then misreads as another compiler argument.
         index += 2
-      } else if argument == "-DKIOS_OPEN_SOURCE_FOUNDATION" {
+      } else if argument == "-D",
+                next == "KIOS_OPEN_SOURCE_FOUNDATION" || next == "KIOS" {
+        index += 2
+      } else if argument == "-DKIOS_OPEN_SOURCE_FOUNDATION" || argument == "-DKIOS" {
         index += 1
       } else if argument == "-typecheck" {
         // A destination typecheck-only pass describes how target modules are emitted, not how the

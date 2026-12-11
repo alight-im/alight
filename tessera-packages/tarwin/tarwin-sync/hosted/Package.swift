@@ -5,7 +5,8 @@ import PackageDescription
 // evidence bound to the hosted translation hardware, and the hosted
 // scheduler-boundary machine that runs advanced blocking synchronization with
 // real host-thread parking, exact tickets, monotonic timeouts and cancellation,
-// including the opaque ticket protocol of scheduler-composed thread parking.
+// including the opaque ticket protocols of scheduler-composed thread parking
+// and wait-on-address admission.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],
