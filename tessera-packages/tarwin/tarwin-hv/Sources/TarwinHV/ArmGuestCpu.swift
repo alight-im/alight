@@ -679,7 +679,15 @@ public struct ArmGuestCpu {
           reason: .exception, address: address, width: 0, write: false,
           data: esr, registerIndex: 0), length: 0)
     }
-    if ec == 0x3c { return .exit(plain(.debug, ec, data: esr), length: 0) }
+    // Architectural debug exceptions routed to the hypervisor are debug
+    // exits on every implementation: hardware breakpoints and watchpoints,
+    // software step, AArch32 BKPT/vector catch and AArch64 BRK. Their ESR is
+    // syndrome evidence; the stopped register bank carries the exact program
+    // state. They are not guest exceptions merely because aarch64 reports
+    // them synchronously.
+    if (0x30...0x35).contains(ec) || ec == 0x38 || ec == 0x3a || ec == 0x3c {
+      return .exit(plain(.debug, ec, data: esr), length: 0)
+    }
 
     let counter = p.physicalCounter()
     let pending = controller.highestInterrupt(for: configuration.index) != nil

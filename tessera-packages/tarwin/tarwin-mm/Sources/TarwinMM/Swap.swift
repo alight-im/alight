@@ -604,6 +604,15 @@ public struct SwapLedger: ~Copyable {
     return true
   }
 
+  /// Exact memory-owner reference cardinality of one active slot. This is
+  /// publication-transaction evidence: a not-yet-adopted write has exactly
+  /// the one reference publication created, while object adoption turns that
+  /// reference into the first owner and adds the others.
+  public borrowing func referenceCount(_ slot: Int) -> UInt32? {
+    guard slots.indices.contains(slot), slots[slot].active else { return nil }
+    return slots[slot].references
+  }
+
   public borrowing func nonce(_ slot: Int) -> UInt64? {
     guard slots.indices.contains(slot), slots[slot].active else { return nil }
     return slots[slot].nonce

@@ -108,6 +108,7 @@ private func executeVirtPressurePassCore<H: MatchTable>(
   consumeAgingEpoch: (PoolCompressedAgingReport) -> Void,
   swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
   extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
+  swapPublisher: SwapSlotPublisher? = nil,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   var revocationCursor = VirtTranslationRevocationCursor()
@@ -159,8 +160,47 @@ private func executeVirtPressurePassCore<H: MatchTable>(
             return RungStepResult(produced: rungReport.compressed)
           case .swapCompressed:
             if let swapFileGovernor = unsafe swapFileGovernor, let extendSwapFile {
-              let governed = unsafe executeGovernedVirtSwapVictimRung(
-                governor: &swapFileGovernor.pointee,
+              let governed: GovernedSwapVictimRungReport
+              if let swapPublisher = unsafe swapPublisher {
+                governed = unsafe executeGovernedVirtSwapVictimRungWithPublisher(
+                  governor: &swapFileGovernor.pointee,
+                  space: space, directory: &directory,
+                  thresholds: thresholds, pages: pages,
+                  ledger: &ledger, key: key,
+                  compressedScratch: compressedScratch,
+                  nonceScratch: nonceScratch,
+                  publisher: swapPublisher,
+                  withPoolSegment: withPoolSegment,
+                  director: director, revocationCursor: &revocationCursor,
+                  invalidate: invalidate, extendFile: extendSwapFile)
+              } else {
+                governed = unsafe executeGovernedVirtSwapVictimRung(
+                  governor: &swapFileGovernor.pointee,
+                  space: space, directory: &directory,
+                  thresholds: thresholds, pages: pages,
+                  ledger: &ledger, key: key,
+                  compressedScratch: compressedScratch,
+                  swapOutput: swapOutput, nonceScratch: nonceScratch,
+                  withPoolSegment: withPoolSegment,
+                  director: director, revocationCursor: &revocationCursor,
+                  invalidate: invalidate, extendFile: extendSwapFile)
+              }
+              return RungStepResult(produced: governed.rung.swapped)
+            }
+            let rungReport: SwapVictimRungReport
+            if let swapPublisher = unsafe swapPublisher {
+              rungReport = unsafe executeVirtSwapVictimRungWithPublisher(
+                space: space, directory: &directory,
+                thresholds: thresholds, pages: pages,
+                ledger: &ledger, key: key,
+                compressedScratch: compressedScratch,
+                nonceScratch: nonceScratch,
+                publisher: swapPublisher,
+                withPoolSegment: withPoolSegment,
+                director: director, revocationCursor: &revocationCursor,
+                invalidate: invalidate)
+            } else {
+              rungReport = unsafe executeVirtSwapVictimRung(
                 space: space, directory: &directory,
                 thresholds: thresholds, pages: pages,
                 ledger: &ledger, key: key,
@@ -168,18 +208,8 @@ private func executeVirtPressurePassCore<H: MatchTable>(
                 swapOutput: swapOutput, nonceScratch: nonceScratch,
                 withPoolSegment: withPoolSegment,
                 director: director, revocationCursor: &revocationCursor,
-                invalidate: invalidate, extendFile: extendSwapFile)
-              return RungStepResult(produced: governed.rung.swapped)
+                invalidate: invalidate)
             }
-            let rungReport = unsafe executeVirtSwapVictimRung(
-              space: space, directory: &directory,
-              thresholds: thresholds, pages: pages,
-              ledger: &ledger, key: key,
-              compressedScratch: compressedScratch,
-              swapOutput: swapOutput, nonceScratch: nonceScratch,
-              withPoolSegment: withPoolSegment,
-              director: director, revocationCursor: &revocationCursor,
-              invalidate: invalidate)
             return RungStepResult(produced: rungReport.swapped)
           case .exhausted:
             return RungStepResult(produced: 0)
@@ -201,6 +231,12 @@ private func executeVirtPressurePassCore<H: MatchTable>(
 /// transfer edges. Supplying neither preserves the ungoverned form for
 /// compositions whose swap backing is fixed at initialization; supplying only
 /// one is incomplete configuration and is ignored rather than half-applied.
+///
+/// `swapPublisher` is the optional backing-specific per-frame commit edge.
+/// Nil preserves pinned-memory write-out through `swapOutput`; non-nil
+/// replaces only that publication edge and must durably commit the frame
+/// before answering its slot. Revocation, clone-owner adoption, victim order
+/// and governed growth stay in this composition either way.
 public func executeVirtPressurePass<H: MatchTable>(
   clock: inout AgingClock,
   freePages: UInt64,
@@ -225,6 +261,7 @@ public func executeVirtPressurePass<H: MatchTable>(
   invalidate: (VirtShareEntry) -> Bool,
   swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
   extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
+  swapPublisher: SwapSlotPublisher? = nil,
   measureFreePages: () -> UInt64
 ) -> ReclaimPassReport {
   unsafe executeVirtPressurePassCore(
@@ -239,6 +276,7 @@ public func executeVirtPressurePass<H: MatchTable>(
     invalidate: invalidate,
     consumeAgingEpoch: { _ in },
     swapFileGovernor: swapFileGovernor, extendSwapFile: extendSwapFile,
+    swapPublisher: swapPublisher,
     measureFreePages: measureFreePages)
 }
 
@@ -356,6 +394,7 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
   recompressionBlocks: UInt32 = compactorPassBudget(),
   swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
   extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
+  swapPublisher: SwapSlotPublisher? = nil,
   measureFreePages: () -> UInt64
 ) -> VirtPressureMaintenanceReport {
   // Work on local copies of the state's two halves while their non-escaping
@@ -382,6 +421,7 @@ public func executeVirtPressureMaintenancePass<H: MatchTable>(
       sharedAging = aging
     },
     swapFileGovernor: swapFileGovernor, extendSwapFile: extendSwapFile,
+    swapPublisher: swapPublisher,
     measureFreePages: measureFreePages)
 
   let recompression = unsafe executeVirtRecompressionMaintenanceWithAging(

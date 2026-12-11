@@ -69,14 +69,24 @@ public enum ArmExtendedRegisters {
   }
 
   /// True when a translation-table root is inside the machine's physical
-  /// width: bits above `physicalBits` clear in the base address. The TTBR
-  /// carries the ASID in bits 63:48 and CnP in bit 0; those are the
-  /// guest's and are stored exactly.
-  static func validTableBase(_ ttbr: UInt64, physicalBits: UInt8) -> Bool {
+  /// width. In the legacy TTBR form bits 47:1 are the low base-address bits.
+  /// When the output width is 52 bits or TCR.DS selects the LPA2 descriptor
+  /// regime, bits 5:2 instead carry physical-address bits 51:48 and the low
+  /// six base bits are alignment zero. This scattered encoding is part of the
+  /// architectural meaning of the register, not something restore may treat
+  /// as contiguous low address bits. The ASID in bits 63:48 and CnP in bit
+  /// zero remain the guest's own state and are stored exactly.
+  static func validTableBase(
+    _ ttbr: UInt64, physicalBits: UInt8, outputWidth: UInt64, descriptor52: Bool
+  ) -> Bool {
     guard physicalBits < 64 else { return true }
     let implemented = (UInt64(1) << physicalBits) - 1
-    // Base-address bits only: the ASID and CnP are the guest's own state.
-    return ttbr & UInt64(0x0000_ffff_ffff_fffe) & ~implemented == 0
+    var base = ttbr & ((UInt64(1) << 48) - 1)
+    if outputWidth > 48 || descriptor52 {
+      base &= ~UInt64(0x3f)
+      base |= (ttbr >> 2 & 0xf) << 48
+    }
+    return base & ~implemented == 0
   }
 
   /// True when every word of `state` is one the kernel can restore onto a
@@ -86,9 +96,6 @@ public enum ArmExtendedRegisters {
     _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, features: ArmGuestFeatures
   ) -> Bool {
     guard state.count == wordCount, physicalBits >= 32, physicalBits <= 52 else { return false }
-    guard validTableBase(state[ttbr0], physicalBits: physicalBits),
-      validTableBase(state[ttbr1], physicalBits: physicalBits)
-    else { return false }
     // TCR: both granule encodings allocated, both input sizes inside the
     // architectural window and the intermediate physical size no wider
     // than the machine. TG0 0/1/2 are 4/64/16 KiB, TG1 2/0/1 the same
@@ -125,6 +132,11 @@ public enum ArmExtendedRegisters {
     } else {
       guard !ds else { return false }
     }
+    guard validTableBase(
+      state[ttbr0], physicalBits: physicalBits, outputWidth: ipsWidth, descriptor52: ds),
+      validTableBase(
+        state[ttbr1], physicalBits: physicalBits, outputWidth: ipsWidth, descriptor52: ds)
+    else { return false }
     // CPACR: FPEN in bits 21:20, ZEN in 17:16 only with SVE evidence and
     // SMEN in 25:24 only with SME evidence. TTA (bit 28) requires memory
     // tagging. Nothing else is defined for a guest to control.

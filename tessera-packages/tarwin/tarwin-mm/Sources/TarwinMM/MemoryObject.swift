@@ -84,6 +84,32 @@ public struct ResidentPage: Equatable, Sendable {
 /// the page, while for resident frames and file leases the tag state is a
 /// property of the mapping's heap policy rather than of backing storage, so
 /// it is reported false here and supplied by the integrator.
+/// Result of attaching object ownership to a swap frame that was published
+/// non-destructively. The transaction's failure cases are distinct because
+/// they decide whether abandoning the publication is still safe: invalid
+/// compressed backing and reference-capacity failure leave the publication's
+/// initial transaction reference untouched, while an already consumed
+/// publication may belong to live objects and must never be abandoned.
+public enum CompressedSwapAdoption: Equatable, Sendable {
+  /// Every validated compressed owner now names the swap slot. The count is
+  /// object backing references, including clone-shared references.
+  case adopted(owners: Int)
+  /// The compressed block, its owner chain, its frame metadata or its exact
+  /// reference cardinality is not the publication's source. The publication
+  /// remains a complete unpublished transaction and may be abandoned.
+  case invalidCompressedBacking
+  /// The slot is absent or the ledger metadata/nonce is not exactly the
+  /// publication being adopted. Nothing was changed.
+  case invalidPublication
+  /// The exact publication is active but no longer carries only the initial
+  /// transaction reference. Some owner has already consumed it, so aborting
+  /// it would destroy memory; this is composition-invariant evidence.
+  case publicationAlreadyConsumed
+  /// Retaining one ledger reference per compressed owner would overflow or
+  /// otherwise be refused. The publication remains exactly as published.
+  case referenceCapacity
+}
+
 public struct MemoryBackingIdentity: Equatable, Sendable {
   public enum Storage: UInt8, Equatable, Sendable {
     /// An anonymous hole the fault fills with zeroed memory.
@@ -924,6 +950,25 @@ public struct MemoryObjectSpace: ~Copyable {
       entry = next
     }
     return nil
+  }
+
+  /// One live object entry owning `compressed`, generation-qualified for
+  /// backing coordination. Clone-shared blocks have several equivalent owners;
+  /// any one is a valid representative because backing identity and reverse
+  /// translation indexing are keyed by the compressed storage itself. Nil means
+  /// the block has no live owner in this object space. The scan visits only
+  /// the block's exact owner hash chain, never unrelated compressed history.
+  public borrowing func compressedOwnerReference(
+    _ compressed: CompressedPage
+  ) -> (handle: MemoryObjectHandle, page: Int)? {
+    var probes = 0
+    guard let owner = unsafe compressedOwner(compressed, probes: &probes),
+      objects.indices.contains(owner.object)
+    else { return nil }
+    return (
+      MemoryObjectHandle(
+        slot: owner.object, generation: objects[owner.object].generation),
+      owner.page)
   }
 
   private func fileLeaseBucket(_ physical: UInt64) -> Int {
@@ -3354,6 +3399,149 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Validate the exact live owner set of one compressed block for swap
+  /// migration. Reference cardinality is part of the object/pool invariant:
+  /// every explicit pool reference must be linked from its live backing
+  /// entry, every linked reference must be live, and every reference must
+  /// carry the same logical tag state because the compressed bytes contain
+  /// that one representation.
+  private func validatedCompressedSwapOwners(
+    _ compressed: CompressedPage, tagged: Bool, referenceCount: UInt32
+  ) -> Int? {
+    index.pointee.lastSwapOutCompressedOwners = 0
+    index.pointee.lastSwapOutCompressedOwnerVisits = 0
+    var owners = 0
+    var scan = entries[compressedBucket(compressed)].compressedBucketHead
+    while scan >= 0 {
+      index.pointee.lastSwapOutCompressedOwnerVisits += 1
+      let next = entries[scan].compressedNext
+      if entries[scan].compressed == compressed {
+        let ownerObject = scan / pageCapacity
+        let ownerPage = scan % pageCapacity
+        guard objects.indices.contains(ownerObject), objects[ownerObject].kind != .empty,
+          ownerPage >= 0, ownerPage < objects[ownerObject].pages,
+          entries[scan].compressedTagged == tagged, entries[scan].swapSlot < 0
+        else { return nil }
+        owners += 1
+      }
+      scan = next
+    }
+    guard owners == Int(referenceCount) else { return nil }
+    return owners
+  }
+
+  /// Retain `slot` for every compressed owner after the first. Publication
+  /// starts with the transaction's one reference; adoption converts that
+  /// reference into the first object owner rather than adding a spurious one.
+  /// Failure rolls every partial retain back and leaves the publication's
+  /// initial reference exactly intact.
+  private func retainSwapReferencesForAdoption(
+    _ slot: Int, owners: Int, ledger: inout SwapLedger
+  ) -> Bool {
+    var extraOwners = 1
+    while extraOwners < owners {
+      guard ledger.retainSlot(slot) else {
+        while extraOwners > 1 {
+          _ = ledger.retire(slot)
+          extraOwners -= 1
+        }
+        return false
+      }
+      extraOwners += 1
+    }
+    return true
+  }
+
+  /// Move every previously validated owner of `compressed` to `slot` and
+  /// release its compressed reference. The scan saves each successor before
+  /// unlinking so colliding chain nodes are not lost. Correct serialized use
+  /// after `validatedCompressedSwapOwners` makes the operation infallible;
+  /// the returned count is retained as invariant evidence.
+  private func migrateCompressedOwnersToSwap(
+    _ compressed: CompressedPage, slot: Int, nonce: UInt64,
+    pool: inout CompressedSegment
+  ) -> Int {
+    var migrated = 0
+    var cursor = entries[compressedBucket(compressed)].compressedBucketHead
+    while cursor >= 0 {
+      index.pointee.lastSwapOutCompressedOwnerVisits += 1
+      let next = entries[cursor].compressedNext
+      if entries[cursor].compressed == compressed {
+        unlinkCompressedEntry(cursor)
+        entries[cursor].compressed = nil
+        entries[cursor].compressedTagged = false
+        entries[cursor].swapSlot = slot
+        entries[cursor].swapNonce = nonce
+        noteFootprint(cursor)
+        let discarded = pool.discard(compressed)
+        precondition(discarded, "validated compressed owner reference must discard")
+        migrated += 1
+      }
+      cursor = next
+    }
+    return migrated
+  }
+
+  /// Attach every owner of one live compressed block to a swap publication
+  /// already written non-destructively by the composition. This is the
+  /// second half of the section 13.7 publication transaction: ciphertext and
+  /// authenticated ledger metadata exist before the first compressed
+  /// reference is dropped, and either every exact owner moves in this
+  /// serialized operation or no owner does.
+  ///
+  /// The publication must still carry only the initial reference created by
+  /// `SwapLedger.publish`. Adoption converts that reference into the first
+  /// object owner and explicitly retains the slot for every other clone
+  /// owner, so shared compressed storage becomes shared swap storage without
+  /// duplicating ciphertext. A metadata mismatch, a wrong owner chain or a
+  /// publication already carrying object references is refused before
+  /// mutation. `.invalidCompressedBacking` and `.referenceCapacity` leave a
+  /// valid unconsumed publication safe for the caller's
+  /// `abandonSwapPublication` transaction abort; invalid publication evidence
+  /// and an already consumed publication are not safe abort operations.
+  // Invariant: pool and ledger are the memory owner's serialized storage for
+  // this call. No buffer is formed here; migration touches only fixed object,
+  // compressed-pool and ledger records.
+  public borrowing func adoptCompressedSwapPublication(
+    _ compressed: CompressedPage,
+    slot: Int,
+    nonce: UInt64,
+    compressedBytes: Int,
+    logicalBytes: Int,
+    tagged: Bool,
+    codec: CompressedCodec,
+    pool: inout CompressedSegment,
+    ledger: inout SwapLedger
+  ) -> CompressedSwapAdoption {
+    guard let metadata = ledger.metadata(slot),
+      ledger.nonce(slot) == nonce,
+      metadata.compressedBytes == compressedBytes,
+      metadata.logicalBytes == logicalBytes,
+      metadata.tagged == tagged,
+      metadata.codec == codec
+    else { return .invalidPublication }
+    guard let publicationReferences = ledger.referenceCount(slot)
+    else { return .invalidPublication }
+    guard publicationReferences == 1 else { return .publicationAlreadyConsumed }
+
+    guard compressedBytes > 0,
+      compressed.storedBytes == UInt64(compressedBytes),
+      logicalBytes == Int(frameBytes(UInt64(pageSize), tagged: tagged)),
+      let referenceCount = pool.references(compressed), referenceCount != 0,
+      pool.codec(compressed) == codec,
+      let owners = validatedCompressedSwapOwners(
+        compressed, tagged: tagged, referenceCount: referenceCount)
+    else { return .invalidCompressedBacking }
+
+    guard retainSwapReferencesForAdoption(slot, owners: owners, ledger: &ledger)
+    else { return .referenceCapacity }
+    let migrated = migrateCompressedOwnersToSwap(
+      compressed, slot: slot, nonce: nonce, pool: &pool)
+    precondition(migrated == owners, "compressed owner chain changed during serialized swap-out")
+    index.pointee.lastSwapOutCompressedOwners = owners
+    return .adopted(owners: owners)
+  }
+
   /// §13.7: migrate one compressed page's immutable block into the encrypted
   /// swap file. Clone-shared blocks migrate as shared swap publications: the
   /// exact compressed-owner reverse index retargets every reference in the
@@ -3388,28 +3576,9 @@ public struct MemoryObjectSpace: ~Copyable {
     let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
 
     // Validate the exact owner set before publishing or mutating anything.
-    // Matching reference cardinality is part of the object/pool invariant:
-    // every explicit pool reference must be linked from its live backing
-    // entry, and every linked reference must still be live.
-    index.pointee.lastSwapOutCompressedOwners = 0
-    index.pointee.lastSwapOutCompressedOwnerVisits = 0
-    var owners = 0
-    var scan = entries[compressedBucket(compressed)].compressedBucketHead
-    while scan >= 0 {
-      index.pointee.lastSwapOutCompressedOwnerVisits += 1
-      let next = entries[scan].compressedNext
-      if entries[scan].compressed == compressed {
-        let ownerObject = scan / pageCapacity
-        let ownerPage = scan % pageCapacity
-        guard objects.indices.contains(ownerObject), objects[ownerObject].kind != .empty,
-          ownerPage >= 0, ownerPage < objects[ownerObject].pages,
-          entries[scan].compressedTagged == tagged, entries[scan].swapSlot < 0
-        else { return false }
-        owners += 1
-      }
-      scan = next
-    }
-    guard owners == Int(referenceCount) else { return false }
+    guard let owners = validatedCompressedSwapOwners(
+      compressed, tagged: tagged, referenceCount: referenceCount)
+    else { return false }
 
     guard compressedScratch.count >= stored else { return false }
     let source = unsafe UnsafeMutableBufferPointer(start: compressedScratch.baseAddress, count: stored)
@@ -3421,45 +3590,19 @@ public struct MemoryObjectSpace: ~Copyable {
       let nonce = ledger.nonce(slot)
     else { return false }
 
-    // `publish` starts with the one reference this operation already owns.
-    // The remaining owners were counted exactly above; because compressed
-    // references are UInt32 and the counts match, these retains cannot
-    // overflow. They are explicit because clone-shared swap slots use the
-    // same reference discipline as clone-shared compressed blocks.
-    var extraOwners = 1
-    while extraOwners < owners {
-      guard ledger.retainSlot(slot) else {
-        while extraOwners > 1 {
-          _ = ledger.retire(slot)
-          extraOwners -= 1
-        }
-        _ = ledger.retire(slot)
-        return false
-      }
-      extraOwners += 1
+    // Publication starts with the transaction's one reference. Failure of
+    // the theoretically impossible retain path retires that reference too:
+    // this synchronous caller is the publication writer and therefore owns
+    // its abort, unlike the split adoption entry point above.
+    guard retainSwapReferencesForAdoption(slot, owners: owners, ledger: &ledger)
+    else {
+      _ = ledger.retire(slot)
+      return false
     }
 
-    // Retargeting is infallible after the validation above. Save each chain
-    // successor before unlinking; collisions are skipped without losing the
-    // remainder of the bucket chain.
-    var migrated = 0
-    var cursor = entries[compressedBucket(compressed)].compressedBucketHead
-    while cursor >= 0 {
-      index.pointee.lastSwapOutCompressedOwnerVisits += 1
-      let next = entries[cursor].compressedNext
-      if entries[cursor].compressed == compressed {
-        unlinkCompressedEntry(cursor)
-        entries[cursor].compressed = nil
-        entries[cursor].compressedTagged = false
-        entries[cursor].swapSlot = slot
-        entries[cursor].swapNonce = nonce
-        noteFootprint(cursor)
-        let discarded = pool.discard(compressed)
-        precondition(discarded, "validated compressed owner reference must discard")
-        migrated += 1
-      }
-      cursor = next
-    }
+    // Retargeting is infallible after the validation above.
+    let migrated = migrateCompressedOwnersToSwap(
+      compressed, slot: slot, nonce: nonce, pool: &pool)
     precondition(migrated == owners, "compressed owner chain changed during serialized swap-out")
     index.pointee.lastSwapOutCompressedOwners = owners
     return true

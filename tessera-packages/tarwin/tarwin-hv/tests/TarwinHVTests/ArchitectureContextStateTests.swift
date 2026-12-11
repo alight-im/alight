@@ -103,6 +103,36 @@ private func validX64(_ storage: [UInt64]) -> Bool {
   #expect(validArm(storage, physicalBits: 44))
 }
 
+@Test func armExtendedDecodesScatteredLPA2TableBaseBitsExactly() {
+  var storage = words(ArmExtendedRegisters.wordCount)
+  storage.withUnsafeMutableBufferPointer { ArmExtendedRegisters.reset(into: $0) }
+  storage[ArmExtendedRegisters.tcr] |= UInt64(1) << 59  // TCR.DS
+
+  // In the LPA2 TTBR form bits 5:2 are physical-address bits 51:48, not
+  // contiguous low base bits. Bit two is PA48: valid on a 49-bit machine,
+  // while bit three is PA49 and is outside it.
+  storage[ArmExtendedRegisters.ttbr0] = 1 << 2
+  #expect(validArm(storage, physicalBits: 49, features: .lpa2))
+  storage[ArmExtendedRegisters.ttbr0] = 1 << 3
+  #expect(!validArm(storage, physicalBits: 49, features: .lpa2))
+  #expect(validArm(storage, physicalBits: 50, features: .lpa2))
+  storage[ArmExtendedRegisters.ttbr0] = 1 << 5
+  #expect(validArm(storage, physicalBits: 52, features: .lpa2))
+  #expect(!validArm(storage, physicalBits: 51, features: .lpa2))
+
+  // Both roots use the same encoding. CnP and the ASID still do not count
+  // as physical-address evidence.
+  storage[ArmExtendedRegisters.ttbr0] = 0
+  storage[ArmExtendedRegisters.ttbr1] = 1 << 5 | 1 | 0xffff << 48
+  #expect(validArm(storage, physicalBits: 52, features: .lpa2))
+
+  // Without DS the same low bits are legacy contiguous base bits below the
+  // machine width, so they cannot silently become high physical bits.
+  storage.withUnsafeMutableBufferPointer { ArmExtendedRegisters.reset(into: $0) }
+  storage[ArmExtendedRegisters.ttbr0] = 0xf << 2
+  #expect(validArm(storage, physicalBits: 49, features: .lpa2))
+}
+
 @Test func armExtendedRejectsUnallocatedGranulesAndExcessiveInputWidths() {
   var storage = words(ArmExtendedRegisters.wordCount)
   storage[ArmExtendedRegisters.tcr] = 3 << 14  // TG0 unallocated

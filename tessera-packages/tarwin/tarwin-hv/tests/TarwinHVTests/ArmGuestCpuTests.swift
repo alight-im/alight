@@ -251,6 +251,26 @@ private func armMachine(
   }
 }
 
+@Test func armArchitecturalDebugTrapsAreDebugExitsWithSyndromeEvidence() {
+  // Hardware breakpoint, watchpoint, software step, AArch32 BKPT/vector
+  // catch and AArch64 BRK all report through the one debug reason; unlike a
+  // WFI or system register they do not complete automatically on re-entry.
+  for ec: UInt64 in [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x38, 0x3a, 0x3c] {
+    let syndrome = ec << 26 | 1 << 25 | 0x1234
+    armMachine(traps: [ArmTrap(esr: syndrome)]) { fixture in
+      let outcome = fixture.cpu.run(&fixture.processor, controller: &fixture.gic, slice: 100) { _ in }
+      guard case .exit(let record) = outcome else {
+        Issue.record("expected a debug exit")
+        return
+      }
+      #expect(record.reason == .debug)
+      #expect(record.address == ec && record.data == syndrome)
+      #expect(record.width == 0 && !record.write && record.registerIndex == 0)
+      #expect(fixture.cpu.pc == 0 && !fixture.cpu.completion.owed)
+    }
+  }
+}
+
 @Test func armTimerSystemRegistersAreConsumedInTheKernel() {
   let writeCompare = ArmTrap(
     esr: systemESR(

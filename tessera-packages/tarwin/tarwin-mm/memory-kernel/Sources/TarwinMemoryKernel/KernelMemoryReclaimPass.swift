@@ -44,7 +44,10 @@ import TarwinMMVirtReclaim
 /// swap-file ownership of decision RC-009: when both are present the swap
 /// rung measures occupancy and grows the file before victim conversion;
 /// supplying only one is incomplete composition and the pass ignores the
-/// pair exactly as the virt contract states.
+/// pair exactly as the virt contract states. `swapPublisher` is the matching
+/// optional backing edge for those governed or fixed files: when present it
+/// commits each encrypted frame to durable slot backing before object-owner
+/// adoption, replacing only the pinned memory-image write mechanism.
 @safe
 public struct KernelMemoryReclaimOwnership {
   public let directory: UnsafeMutablePointer<CompressedPoolDirectory>
@@ -55,6 +58,12 @@ public struct KernelMemoryReclaimOwnership {
   public let director: UnsafePointer<VirtFaultDirector>
   public let swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>?
   public let extendSwapFile: ((UInt64, UInt64) -> Bool)?
+  /// Optional backing-specific publication edge. Nil uses the pinned
+  /// memory-image swap frame writer; non-nil must encrypt, authenticate and
+  /// durably commit the input frame to its answered slot before returning,
+  /// which is the form sector-backed swap files such as TRFS require because
+  /// their staging storage is reused by the next frame.
+  public let swapPublisher: SwapSlotPublisher?
 
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while the
@@ -67,7 +76,8 @@ public struct KernelMemoryReclaimOwnership {
     state: UnsafeMutablePointer<VirtPressureMaintenanceState>,
     director: UnsafePointer<VirtFaultDirector>,
     swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
-    extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil
+    extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
+    swapPublisher: SwapSlotPublisher? = nil
   ) {
     unsafe self.directory = directory
     self.poolSegment = poolSegment
@@ -77,6 +87,7 @@ public struct KernelMemoryReclaimOwnership {
     unsafe self.director = director
     unsafe self.swapFileGovernor = swapFileGovernor
     self.extendSwapFile = extendSwapFile
+    unsafe self.swapPublisher = swapPublisher
   }
 }
 
@@ -268,6 +279,7 @@ extension KernelMemorySpace {
         recompressionWorkspace: &providers.zstdWorkspace.pointee,
         swapFileGovernor: ownership.swapFileGovernor,
         extendSwapFile: ownership.extendSwapFile,
+        swapPublisher: ownership.swapPublisher,
         measureFreePages: { compositionFreeOrdinaryPages() })
       // The pass executor mutates the pool and object space directly. Its
       // compression, purge and swap mechanisms cannot use the composition

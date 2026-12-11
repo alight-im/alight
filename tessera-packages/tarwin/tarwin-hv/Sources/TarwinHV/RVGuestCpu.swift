@@ -710,6 +710,12 @@ public struct RVGuestCpu {
 
     let pending = file.lineAsserted || timerLine
     let htinst = p.read(RVHypervisorField.htinst)
+    // Cause three is the architectural breakpoint/debug trap. It covers
+    // EBREAK and trigger-module matches alike; both are monitor-visible debug
+    // events, not ordinary guest exceptions. `htinst` remains the hardware's
+    // trap instruction evidence and is zero where the implementation supplies
+    // none.
+    if cause == 3 { return .exit(plain(.debug, cause, data: htinst), length: 0) }
     let trappedInstruction = cause == 22 ? trapInstruction(&p, htinst: htinst) : nil
     if let record = rvSystemExit(
       cause: cause, hstatus: p.read(RVHypervisorField.hstatus), pc: pc,

@@ -166,6 +166,120 @@ public func finishVirtSwapTransfer(
   return .cancelled
 }
 
+/// Evidence of one complete virt-joined compressed-to-swap conversion
+/// attempt. Unlike the memory-image convenience path, the publication edge is
+/// supplied by the caller, so sector-backed implementations can commit each
+/// frame before answering a slot while translation revocation and object-owner
+/// migration keep exactly the same ordering.
+public struct VirtSwapConversionReport {
+  /// The bounded revocation step. Only its `.readyForMutation` truth allowed
+  /// publication to begin.
+  public var revocation = VirtSwapRevocationReport()
+  /// Non-nil once publication was attempted. Scratch, compressed-reference or
+  /// backing write failure is publication failure, never object mutation.
+  public var publicationOutcome: SwapPublicationOutcome? = nil
+  /// Non-nil when ciphertext was published and owner adoption was attempted.
+  public var adoption: CompressedSwapAdoption? = nil
+  /// Exact abort evidence for a failed adoption that still owned an
+  /// unconsumed publication. Nil after successful adoption or when publication
+  /// itself never produced a frame.
+  public var abort: SwapPublicationAbortReport? = nil
+  /// Exact backing-transfer completion/cancellation edge.
+  public var transferOutcome: VirtSwapTransferOutcome? = nil
+  /// True only when every compressed owner was retargeted and the transfer
+  /// completion was accepted. Publication or cancellation evidence may still
+  /// be useful when this is false.
+  public var converted = false
+
+  public init() {}
+}
+
+/// Execute one revocation-first compressed-to-swap conversion whose swap
+/// publication is committed through `publisher`. This is the reusable exact
+/// join for backing that cannot expose a whole memory-image frame window: the
+/// compressed bytes are copied into fixed scratch, the backing implementation
+/// publishes and durably commits them before returning a slot, object owners
+/// adopt that unconsumed publication with clone-shared reference cardinality,
+/// and any failed adoption applies the publication abort discipline. The old
+/// compressed backing epoch is completed only after owner adoption succeeds.
+///
+/// Ordering is strict:
+///
+/// 1. one bounded `.swapOut` revocation quantum must leave the director's
+///    handoff ledger `readyForMutation`;
+/// 2. publication may then write ciphertext but still moves no object owner;
+/// 3. adoption either retargets every exact compressed owner or none;
+/// 4. completion/cancellation finishes the pre-mutation transfer snapshot.
+///
+/// An incomplete fan-out is cancelled inside the revocation step before this
+/// function returns, so the pressure pass is free never to resume this victim.
+/// A publication whose adoption fails does not strand memory: compressed
+/// backing remains intact, and abortable failure retires the ciphertext slot
+/// before the transfer cancellation edge runs.
+// Invariant: compressedScratch is pinned for this conversion and publisher is
+// a non-escaping backing commitment edge. It must not retain the input bytes;
+// the next conversion may reuse that scratch only after this conversion's
+// ledger/object transaction and transfer edge are complete.
+public func executeVirtSwapConversion(
+  object: MemoryObjectHandle,
+  page: Int,
+  backing: MemoryBackingIdentity,
+  space: borrowing MemoryObjectSpace,
+  pool: inout CompressedSegment,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  publisher: SwapSlotPublisher,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> VirtSwapConversionReport {
+  var report = VirtSwapConversionReport()
+  report.revocation = executeVirtSwapRevocation(
+    object: object, page: page, backing: backing,
+    director: director, cursor: &revocationCursor, invalidate: invalidate)
+  guard report.revocation.readyForMutation else {
+    if report.revocation.incompleteTransferCancelled {
+      report.transferOutcome = .cancelled
+    }
+    return report
+  }
+
+  guard let compressed = backing.compressed else {
+    report.transferOutcome = finishVirtSwapTransfer(
+      object: object, page: page, backing: backing, swapped: false, director: director)
+    return report
+  }
+  let logicalBytes = Int(frameBytes(UInt64(space.pageSize), tagged: backing.tagged))
+  let publicationOutcome = unsafe publishCompressedPageToSwap(
+    segment: pool, page: compressed, logicalBytes: logicalBytes,
+    tagged: backing.tagged, ledger: &ledger, key: key,
+    nonceScratch: nonceScratch, publisher: publisher,
+    scratch: compressedScratch)
+  report.publicationOutcome = publicationOutcome
+  var swapped = false
+  if case .published(let publication) = publicationOutcome {
+    let adoption = adoptSwapPublicationOwners(
+      space: space, source: compressed, publication: publication,
+      pool: &pool, ledger: &ledger)
+    report.adoption = adoption
+    if case .adopted = adoption {
+      swapped = true
+    } else {
+      report.abort = abortUnconsumedSwapPublication(
+        ledger: &ledger, publication: publication, adoption: adoption)
+    }
+  }
+  report.transferOutcome = finishVirtSwapTransfer(
+    object: object, page: page, backing: backing, swapped: swapped,
+    director: director)
+  if swapped, case .completed = report.transferOutcome {
+    report.converted = true
+  }
+  return report
+}
+
 /// What one bounded virt-joined swap batch did. `base` is the owner-aware
 /// batch outcome exactly as the unjoined mechanism counts it; the handoff
 /// fields are the coordination evidence the base report cannot carry.
@@ -211,10 +325,12 @@ public struct VirtSwapBatchReport: Equatable, Sendable {
 ///    conversion and stops, and the incomplete transfer is cancelled before
 ///    the quantum returns so backing admission is never stranded behind
 ///    write-out the pressure thread may not resume;
-/// 3. only after the ledger itself is `readyForMutation` does tarwin-mm's
-///    owner-aware conversion run — ciphertext published before owners move,
-///    clone-shared reference cardinality preserved, compressed references
-///    dropped only after their owners name the swap slot;
+/// 3. only after the ledger itself is `readyForMutation` is ciphertext
+///    published non-destructively, then tarwin-mm's owner-aware adoption
+///    retargets every owner — clone-shared reference cardinality preserved,
+///    compressed references dropped only after their owners name the swap
+///    slot. This batch uses the memory-image publisher edge, while the public
+///    conversion entry point admits sector-backed publishers;
 /// 4. the transfer is then completed or cancelled on the exact pre-mutation
 ///    snapshot, so the compressed ownership epoch closes only when backing
 ///    genuinely moved.
@@ -228,6 +344,11 @@ public struct VirtSwapBatchReport: Equatable, Sendable {
 // storage for this batch. Each conversion bounds and slices them for the
 // frame it handles before use; reuse begins only after that conversion's
 // durable ledger and object state are complete.
+/// Execute the bounded virt-joined swap batch through the fixed memory-image
+/// publication edge. This convenience preserves the composition used when the
+/// whole swap file is pinned memory; staged backing uses
+/// `executeVirtSwapBatchWithPublisher` so each frame is durably committed
+/// before owner adoption.
 public func executeVirtSwapBatch(
   space: borrowing MemoryObjectSpace,
   pool: inout CompressedSegment,
@@ -253,10 +374,6 @@ public func executeVirtSwapBatch(
     report.base.attempted += 1
     guard let backingBefore = space.backingIdentity(of: candidate.handle, page: candidate.page)
     else {
-      // A candidate handle is minted by the object space itself, so a missing
-      // backing snapshot is an owner-index invariant failure. It is charged
-      // as a failure rather than a blocked revocation: no transfer was ever
-      // opened, and repetition would reselect the same broken evidence.
       report.base.failed += 1
       break
     }
@@ -269,15 +386,108 @@ public func executeVirtSwapBatch(
       report.blocked += 1
       break
     }
-    let swapped = unsafe space.swapOutCompressedPage(
-      candidate.handle, page: candidate.page, ledger: &ledger, key: key, pool: &pool,
-      compressedScratch: compressedScratch, swapOutput: swapOutput,
-      nonceScratch: nonceScratch)
+    // The memory-image edge uses the same publication/adoption transaction as
+    // staged backing. Publication writes ciphertext first; adoption either
+    // moves every exact compressed owner or none, and a failed adoption
+    // abandons only a publication still carrying its transaction reference.
+    var swapped = false
+    if let compressed = backingBefore.compressed {
+      let logicalBytes = Int(frameBytes(UInt64(space.pageSize), tagged: backingBefore.tagged))
+      let outcome = unsafe publishCompressedPageToSwap(
+        segment: pool, page: compressed, logicalBytes: logicalBytes,
+        tagged: backingBefore.tagged, ledger: &ledger, key: key,
+        scratch: compressedScratch, swapOutput: swapOutput,
+        nonceScratch: nonceScratch)
+      if case .published(let publication) = outcome {
+        let adoption = adoptSwapPublicationOwners(
+          space: space, source: compressed, publication: publication,
+          pool: &pool, ledger: &ledger)
+        if case .adopted = adoption {
+          swapped = true
+        } else {
+          _ = abortUnconsumedSwapPublication(
+            ledger: &ledger, publication: publication, adoption: adoption)
+        }
+      }
+    }
     switch finishVirtSwapTransfer(
       object: candidate.handle, page: candidate.page, backing: backingBefore,
       swapped: swapped, director: director)
     {
     case .completed, .cancelled:
+      break
+    case .refused, .invalidBacking:
+      report.transferFinishRefusals += 1
+    }
+    if swapped {
+      report.base.swapped += 1
+    } else {
+      report.base.failed += 1
+    }
+    if !swapped || report.transferFinishRefusals != 0 { break }
+  }
+  return report
+}
+
+/// Execute the bounded virt-joined swap batch through a backing-specific
+/// publication edge. The publisher runs only after revocation has proven the
+/// compressed backing mutable and receives bytes already copied into fixed
+/// scratch; its non-nil slot answer must mean ciphertext is complete in the
+/// backing it owns. Owner adoption, abort discipline and transfer completion
+/// are identical for every backing implementation. This is the entry point
+/// sector-backed swap files use when one staging buffer must be committed
+/// before the next frame may be encrypted.
+public func executeVirtSwapBatchWithPublisher(
+  space: borrowing MemoryObjectSpace,
+  pool: inout CompressedSegment,
+  coldThreshold: UInt8,
+  blocks: UInt32,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  publisher: SwapSlotPublisher,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> VirtSwapBatchReport {
+  var report = VirtSwapBatchReport()
+  let limit = blocks < swapBatchExecutionLimit() ? blocks : swapBatchExecutionLimit()
+  while report.base.attempted < limit {
+    guard let candidate = space.swapCandidate(pool: pool, coldThreshold: coldThreshold)
+    else {
+      report.base.exhaustedCandidates = true
+      break
+    }
+    report.base.attempted += 1
+    guard let backingBefore = space.backingIdentity(of: candidate.handle, page: candidate.page)
+    else {
+      // A candidate handle is minted by the object space itself, so a missing
+      // backing snapshot is an owner-index invariant failure. It is charged
+      // as a failure rather than a blocked revocation: no transfer was ever
+      // opened, and repetition would reselect the same broken evidence.
+      report.base.failed += 1
+      break
+    }
+    let conversion = unsafe executeVirtSwapConversion(
+      object: candidate.handle, page: candidate.page, backing: backingBefore,
+      space: space, pool: &pool, ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+      publisher: publisher,
+      director: director, revocationCursor: &revocationCursor,
+      invalidate: invalidate)
+    if conversion.revocation.incompleteTransferCancelled {
+      report.incompleteTransferCancellations += 1
+    }
+    if conversion.revocation.cancellationRefused { report.cancellationRefusals += 1 }
+    guard conversion.revocation.readyForMutation else {
+      report.blocked += 1
+      break
+    }
+    var swapped = false
+    if case .adopted = conversion.adoption { swapped = true }
+    switch conversion.transferOutcome {
+    case .completed, .cancelled, nil:
       break
     case .refused, .invalidBacking:
       report.transferFinishRefusals += 1
@@ -303,6 +513,11 @@ public func executeVirtSwapBatch(
 /// publish. Growth refusal caps only unwritten future capacity; already
 /// published free slots remain usable exactly as the governed unjoined rung
 /// requires.
+/// Execute governed victim write-out through the fixed memory-image
+/// publication edge. Staged backing uses
+/// `executeGovernedVirtSwapVictimRungWithPublisher` so file growth policy and
+/// per-frame durable commitment compose without pretending sector backing is
+/// a pinned memory image.
 public func executeGovernedVirtSwapVictimRung(
   governor: inout SwapFileGovernor,
   space: borrowing MemoryObjectSpace,
@@ -334,9 +549,6 @@ public func executeGovernedVirtSwapVictimRung(
       geometryBlocked: plan.geometryBlocked, rung: empty)
   }
 
-  // As in `executeVirtSwapVictimRung`, these ports are non-escaping in fact:
-  // they are handed through the victim-step composition only for the duration
-  // of this serialized call and are never stored.
   return withoutActuallyEscaping(invalidate) { invalidate in
     unsafe withoutActuallyEscaping(swapOutput) { swapOutput in
       var rung = executeSwapVictimRung(
@@ -348,6 +560,82 @@ public func executeGovernedVirtSwapVictimRung(
             space: space, pool: &segment, coldThreshold: coldThreshold, blocks: budget,
             ledger: &ledger, key: key, compressedScratch: compressedScratch,
             swapOutput: swapOutput, nonceScratch: nonceScratch,
+            director: director, revocationCursor: &revocationCursor,
+            invalidate: invalidate)
+          let used = segment.usedBytes
+          let coldest = compressedSegmentColdestAge(segment)
+          evidence = SwapVictimBatchEvidence(
+            report: batch.base,
+            liveBytes: used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max))),
+            pageCount: compressedSegmentPageCount(segment),
+            coldestAge: coldest,
+            blocked: batch.blocked,
+            transferFinishRefusals: batch.transferFinishRefusals,
+            incompleteTransferCancellations: batch.incompleteTransferCancellations,
+            cancellationRefusals: batch.cancellationRefusals)
+        }
+        guard accessed else { return nil }
+        return evidence
+      }
+      rung.assigned = pages
+      return GovernedSwapVictimRungReport(
+        preparation: plan.preparation, freeSlots: plan.freeSlots,
+        geometryBlocked: false, rung: rung)
+    }
+  }
+}
+
+/// Execute governed victim write-out through a backing-specific publication
+/// edge. File growth is still planned before victim execution, while every
+/// accepted frame is encrypted and committed by `publisher` inside its own
+/// conversion before object owners move. The publisher is never a substitute
+/// for the governor: it answers slot ciphertext writes, and the governor's
+/// geometry decides which slots are writable file space.
+public func executeGovernedVirtSwapVictimRungWithPublisher(
+  governor: inout SwapFileGovernor,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  publisher: SwapSlotPublisher,
+  withPoolSegment: PoolSegmentAccess,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool,
+  extendFile: (UInt64, UInt64) -> Bool
+) -> GovernedSwapVictimRungReport {
+  // Prepare first and close the ledger access before victim execution. The
+  // batch step below needs the same ledger for conversion, so routing through
+  // a runner that itself holds `ledger` inout for its whole call would be
+  // overlapping access rather than merely awkward layering.
+  let plan = planGovernedSwapVictimWrite(
+    governor: &governor, ledger: &ledger, pages: pages, extendFile: extendFile)
+  var empty = SwapVictimRungReport()
+  empty.assigned = pages
+  guard !plan.geometryBlocked, plan.fileLimitedPages != 0 else {
+    return GovernedSwapVictimRungReport(
+      preparation: plan.preparation, freeSlots: plan.freeSlots,
+      geometryBlocked: plan.geometryBlocked, rung: empty)
+  }
+
+  // As in `executeVirtSwapVictimRung`, these ports are non-escaping in fact:
+  // they are handed through the victim-step composition only for the duration
+  // of this serialized call and are never stored.
+  return unsafe withoutActuallyEscaping(publisher) { publisher in
+    withoutActuallyEscaping(invalidate) { invalidate in
+      var rung = executeSwapVictimRung(
+        directory: &directory, thresholds: thresholds, pages: plan.fileLimitedPages
+      ) { victim, coldThreshold, budget in
+        var evidence: SwapVictimBatchEvidence? = nil
+        let accessed = withPoolSegment(victim) { segment in
+          let batch = unsafe executeVirtSwapBatchWithPublisher(
+            space: space, pool: &segment, coldThreshold: coldThreshold, blocks: budget,
+            ledger: &ledger, key: key, compressedScratch: compressedScratch,
+            nonceScratch: nonceScratch, publisher: publisher,
             director: director, revocationCursor: &revocationCursor,
             invalidate: invalidate)
           let used = segment.usedBytes
@@ -388,6 +676,10 @@ public func executeGovernedVirtSwapVictimRung(
 /// reselection cannot cure the coordination state. The candidate's incomplete
 /// transfer has already been cancelled, so users are not locked out while the
 /// ladder chooses whether another pressure pass ever returns to swap.
+/// Execute the victim-ordered virt-joined swap rung through the fixed
+/// memory-image publication edge. Staged backing uses
+/// `executeVirtSwapVictimRungWithPublisher` so its own per-frame commit edge
+/// composes with the same victim ordering and revocation discipline.
 public func executeVirtSwapVictimRung(
   space: borrowing MemoryObjectSpace,
   directory: inout CompressedPoolDirectory,
@@ -405,9 +697,8 @@ public func executeVirtSwapVictimRung(
 ) -> SwapVictimRungReport {
   // These closures are passed directly into the non-escaping mechanism ports.
   // The victim step is itself invoked through the composition's segment-access
-  // port, so the invalidation port must be escapable in name for the duration
-  // of this one serialized call; it never escapes the call, because every
-  // port here runs inside it and none is stored.
+  // port, so the invalidation and frame-sink ports must be escapable in name
+  // for the duration of this one serialized call; neither is stored.
   return withoutActuallyEscaping(invalidate) { invalidate in
     unsafe withoutActuallyEscaping(swapOutput) { swapOutput in
       executeSwapVictimRung(
@@ -436,6 +727,64 @@ public func executeVirtSwapVictimRung(
         guard accessed else { return nil }
         return evidence
       }
+    }
+  }
+}
+
+/// Execute victim-ordered virt-joined write-out through a backing-specific
+/// publication edge. Victim ordering, bounded revocation quanta, incomplete
+/// transfer cancellation, clone-owner adoption and transfer completion are
+/// unchanged; only the durable slot-commit mechanism is supplied by the
+/// caller. This keeps staged backing honest without moving TRFS or another
+/// storage implementation into the memory-owner layer.
+public func executeVirtSwapVictimRungWithPublisher(
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  publisher: SwapSlotPublisher,
+  withPoolSegment: PoolSegmentAccess,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> SwapVictimRungReport {
+  // These closures are passed directly into the non-escaping mechanism ports.
+  // The victim step is itself invoked through the composition's segment-access
+  // port, so the invalidation port must be escapable in name for the duration
+  // of this one serialized call; it never escapes the call, because every
+  // port here runs inside it and none is stored.
+  return unsafe withoutActuallyEscaping(publisher) { publisher in
+    withoutActuallyEscaping(invalidate) { invalidate in
+      executeSwapVictimRung(
+        directory: &directory, thresholds: thresholds, pages: pages
+      ) { victim, coldThreshold, budget in
+      var evidence: SwapVictimBatchEvidence? = nil
+      let accessed = withPoolSegment(victim) { segment in
+        let batch = unsafe executeVirtSwapBatchWithPublisher(
+          space: space, pool: &segment, coldThreshold: coldThreshold, blocks: budget,
+          ledger: &ledger, key: key, compressedScratch: compressedScratch,
+          nonceScratch: nonceScratch, publisher: publisher,
+          director: director, revocationCursor: &revocationCursor,
+          invalidate: invalidate)
+        let used = segment.usedBytes
+        let coldest = compressedSegmentColdestAge(segment)
+        evidence = SwapVictimBatchEvidence(
+          report: batch.base,
+          liveBytes: used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max))),
+          pageCount: compressedSegmentPageCount(segment),
+          coldestAge: coldest,
+          blocked: batch.blocked,
+          transferFinishRefusals: batch.transferFinishRefusals,
+          incompleteTransferCancellations: batch.incompleteTransferCancellations,
+          cancellationRefusals: batch.cancellationRefusals)
+      }
+      guard accessed else { return nil }
+      return evidence
+    }
     }
   }
 }

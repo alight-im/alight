@@ -111,6 +111,22 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   return nil
 }
 
+@Test func rvBreakpointTrapIsADebugExitWithTrapInstructionEvidence() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  processor.fields[RVHypervisorField.cause] = 3
+  // EBREAK's transformed instruction encoding is evidence where the hart
+  // supplies it. A zero htinst is equally legal hardware evidence for a
+  // trigger match, so the run path must not depend on decoding it.
+  processor.fields[RVHypervisorField.htinst] = 0x0010_0073
+
+  let record = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(record?.reason == .debug)
+  #expect(record?.address == 3 && record?.data == 0x0010_0073)
+  #expect(record?.width == 0 && record?.write == false && record?.registerIndex == 0)
+  #expect(cpu.pc == 0 && !cpu.completion.owed)
+}
+
 @Test func rvRunPathReportsStoreMMIOAndCompletesItExactlyOnce() {
   var (cpu, processor, file, registers) = fixture()
   defer { registers.deallocate() }

@@ -283,7 +283,8 @@ private final class PressurePassHarness {
     watermarks: ReclaimWatermarks,
     freePagesAfter: UInt64,
     swapFileGovernor: UnsafeMutablePointer<SwapFileGovernor>? = nil,
-    extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil
+    extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
+    swapPublisher: SwapSlotPublisher? = nil
   ) -> ReclaimPassReport {
     withDirectorResult { director in
       executeVirtPressurePass(
@@ -319,6 +320,7 @@ private final class PressurePassHarness {
         invalidate: { _ in true },
         swapFileGovernor: swapFileGovernor,
         extendSwapFile: extendSwapFile,
+        swapPublisher: swapPublisher,
         measureFreePages: { freePagesAfter })
     }
   }
@@ -527,6 +529,66 @@ final class VirtPressurePassTests: XCTestCase {
       XCTAssertTrue(
         harness.pageMatches(object, page: page, marker: UInt8(0x40 + page)),
         "page \(page) bytes must survive compression and swap exactly")
+    }
+  }
+
+  /// A backing-specific publication edge threads through the full measured
+  /// pass: the same victim selection and adoption machinery runs, but every
+  /// frame reaches swap through the caller's commit port rather than the
+  /// memory-image convenience edge. The port receives the boot key and nonce
+  /// scratch as invocation arguments, so it does not capture the noncopyable
+  /// key owner.
+  func testPressurePassThreadsBackingSpecificSwapPublisher() {
+    guard let harness = PressurePassHarness(), let marks = passWatermarks() else {
+      return XCTFail("fixture")
+    }
+    guard let object = harness.space.create(kind: .anonymous, pages: 4) else {
+      return XCTFail("create")
+    }
+    for page in 0..<4 {
+      XCTAssertTrue(harness.writePage(object, page: page, marker: UInt8(0x51 + page)))
+    }
+    for _ in 0..<5 { executeResidentAgingEpoch(space: harness.space) }
+
+    var clock = AgingClock()
+    let compression = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10)
+    XCTAssertEqual(compression.outcome.compressed, 4)
+    for _ in 0..<7 {
+      _ = executePoolAgingEpoch(
+        space: harness.space, directory: &harness.directoryPointer.pointee,
+        withPoolSegment: { index, body in
+          guard index == harness.poolSegment else { return false }
+          body(&harness.poolPointer.pointee)
+          return true
+        })
+    }
+
+    var publishedFrames = 0
+    let publisher: SwapSlotPublisher = {
+      input, logical, tagged, codec, writeLedger, writeKey, writeNonce in
+      let slot = swapWriteFrame(
+        ledger: &writeLedger, key: writeKey, compressed: input,
+        logicalBytes: logical, tagged: tagged, codec: codec,
+        swapOutput: { slot in
+          guard slot >= 0, slot < PressurePassHarness.swapSlotCount,
+            let base = harness.swapImage.baseAddress
+          else { return nil }
+          return UnsafeMutableBufferPointer(
+            start: (base + slot * PressurePassHarness.swapStride).assumingMemoryBound(to: UInt8.self),
+            count: PressurePassHarness.swapStride)
+        },
+        nonceScratch: writeNonce)
+      if slot != nil { publishedFrames += 1 }
+      return slot
+    }
+    let swap = harness.runPass(
+      clock: &clock, freePages: 2, watermarks: marks, freePagesAfter: 10,
+      swapPublisher: publisher)
+    XCTAssertEqual(publishedFrames, 4)
+    XCTAssertEqual(swap.outcome.swapped, 4)
+    for page in 0..<4 {
+      XCTAssertEqual(harness.space.faultBacking(object, page: page), .swapped)
     }
   }
 

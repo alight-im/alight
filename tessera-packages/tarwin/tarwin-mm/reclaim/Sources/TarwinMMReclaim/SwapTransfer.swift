@@ -80,6 +80,25 @@ public struct SwapPublication: Equatable, Sendable {
   }
 }
 
+/// Commit one already copied compressed frame to swap backing and answer
+/// the ledger slot it was published in, or nil when encryption, backing or
+/// ledger space refused the write. Implementations are composition ports:
+/// the fixed memory-image form encrypts through `swapWriteFrame`, while the
+/// TRFS form encrypts into its pinned staging slot and commits that slot to
+/// the reserved extent before returning. A non-nil answer must mean the
+/// ciphertext is complete in durable backing and the ledger holds exactly
+/// the metadata arguments; returning early with bytes only staged is a
+/// correctness violation because the next frame may reuse that staging.
+public typealias SwapSlotPublisher = (
+  _ compressed: UnsafeRawBufferPointer,
+  _ logicalBytes: Int,
+  _ tagged: Bool,
+  _ codec: CompressedCodec,
+  _ ledger: inout SwapLedger,
+  _ key: borrowing BootSwapKey,
+  _ nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> Int?
+
 public enum SwapPublicationOutcome: Equatable, Sendable {
   case published(SwapPublication)
   /// The compressed reference no longer names a live block (or never did).
@@ -107,6 +126,50 @@ public enum SwapPublicationOutcome: Equatable, Sendable {
 // sub-buffer formed here is no longer than scratch because the byte count is
 // checked first, and swapWriteFrame answers for the backing window it asks
 // the sink for.
+public func publishCompressedPageToSwap(
+  segment: borrowing CompressedSegment,
+  page: CompressedPage,
+  logicalBytes: Int,
+  tagged: Bool,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  publisher: SwapSlotPublisher,
+  scratch: UnsafeMutableBufferPointer<UInt8>
+) -> SwapPublicationOutcome {
+  let stored = page.storedBytes
+  guard stored != 0, stored <= UInt64(scratch.count), stored <= UInt64(Int.max)
+  else { return .scratchTooSmall }
+  guard let codec = segment.codec(page) else { return .invalidCompressedReference }
+  let count = Int(stored)
+  let compressed = unsafe UnsafeMutableBufferPointer(
+    start: scratch.baseAddress.unsafelyUnwrapped, count: count)
+  guard unsafe segment.copyStoredBytes(page, into: compressed) else {
+    return .invalidCompressedReference
+  }
+  guard let slot = unsafe publisher(
+    UnsafeRawBufferPointer(compressed), logicalBytes, tagged, codec,
+    &ledger, key, nonceScratch),
+    let nonce = ledger.nonce(slot),
+    let metadata = ledger.metadata(slot),
+    metadata.compressedBytes == count,
+    metadata.logicalBytes == logicalBytes,
+    metadata.tagged == tagged,
+    metadata.codec == codec
+  else { return .writeFailed }
+  return .published(
+    SwapPublication(
+      slot: slot, nonce: nonce, compressedBytes: count, logicalBytes: logicalBytes,
+      tagged: tagged, codec: codec))
+}
+
+/// Publish through the fixed memory-image sink form. This is the same
+/// operation as the generalized publisher above with `swapWriteFrame` as its
+/// backing commitment edge; it remains the correct composition where the
+/// whole swap file is pinned kernel memory. TRFS and other staged backing use
+/// the generalized form so every frame is committed before its slot answer.
+// Invariant: scratch and nonceScratch are the caller's pinned storage for
+// this call. The backing sink contract is `swapWriteFrame`'s.
 public func publishCompressedPageToSwap(
   segment: borrowing CompressedSegment,
   page: CompressedPage,

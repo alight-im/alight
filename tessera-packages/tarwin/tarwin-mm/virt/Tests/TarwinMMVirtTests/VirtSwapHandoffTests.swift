@@ -181,6 +181,116 @@ final class VirtSwapHandoffTests: XCTestCase {
     }
   }
 
+  /// The conversion entry point is not tied to a whole memory-image swap
+  /// file: its publisher edge can commit one ciphertext frame through whatever
+  /// backing owns the slot. This test uses the memory-image writer inside the
+  /// custom edge so the encrypted bytes remain restorable, while the explicit
+  /// commit count proves the backing edge ran exactly once before adoption.
+  func testSwapConversionPublishesThroughBackingCommitPortBeforeOwnerAdoption() {
+    withColdCompressedFixture { space, pool, ledger, object, key, scratch, nonceScratch in
+      guard let backingBefore = space.backingIdentity(of: object, page: 0),
+        let compressed = backingBefore.compressed
+      else { return XCTFail("compressed backing") }
+      let identity = virtBackingIdentity(of: backingBefore, object: object, page: 0)
+
+      withVirtSwapDirector { director in
+        guard let geometry = SwapFileGeometry(stride: 4096, slots: 2, ceiling: 2)
+        else { return XCTFail("geometry") }
+        var image = [UInt8](repeating: 0, count: 8192)
+        var cursor = VirtTranslationRevocationCursor()
+        var commitCounts: [Int] = []
+        let report = image.withUnsafeMutableBufferPointer { imageBuffer in
+          let publisher: SwapSlotPublisher = {
+            input, logical, tagged, codec, writeLedger, writeKey, writeNonce in
+            let slot = swapWriteFrame(
+              ledger: &writeLedger, key: writeKey, compressed: input,
+              logicalBytes: logical, tagged: tagged, codec: codec,
+              swapOutput: { slot in
+                swapSlotWriteWindow(
+                  backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+              },
+              nonceScratch: writeNonce)
+            if slot != nil { commitCounts.append(input.count) }
+            return slot
+          }
+          return executeVirtSwapConversion(
+            object: object, page: 0, backing: backingBefore,
+            space: space, pool: &pool, ledger: &ledger, key: key,
+            compressedScratch: scratch, nonceScratch: nonceScratch,
+            publisher: publisher,
+            director: director, revocationCursor: &cursor,
+            invalidate: { _ in true })
+        }
+
+        XCTAssertEqual(commitCounts, [Int(compressed.storedBytes)])
+        XCTAssertEqual(report.adoption, .adopted(owners: 1))
+        XCTAssertTrue(report.converted)
+        if case .published(let publication) = report.publicationOutcome {
+          XCTAssertEqual(publication.logicalBytes, 4096)
+          XCTAssertEqual(publication.tagged, false)
+          XCTAssertEqual(ledger.referenceCount(publication.slot), 1)
+        } else {
+          XCTFail("publication outcome")
+        }
+        XCTAssertNil(report.abort)
+        XCTAssertEqual(space.pageSwapped(object, page: 0), true)
+        XCTAssertNil(director.handoffs.snapshot(of: identity))
+      }
+    }
+  }
+
+  /// If publication evidence has already acquired another memory reference,
+  /// adoption must fail closed rather than retargeting owners or abandoning a
+  /// slot that may now be live backing. The transfer is cancelled and the
+  /// compressed source remains intact.
+  func testSwapConversionNeverAbortsAlreadyConsumedPublication() {
+    withColdCompressedFixture { space, pool, ledger, object, key, scratch, nonceScratch in
+      guard let backingBefore = space.backingIdentity(of: object, page: 0)
+      else { return XCTFail("compressed backing") }
+      let identity = virtBackingIdentity(of: backingBefore, object: object, page: 0)
+
+      withVirtSwapDirector { director in
+        guard let geometry = SwapFileGeometry(stride: 4096, slots: 2, ceiling: 2)
+        else { return XCTFail("geometry") }
+        var image = [UInt8](repeating: 0, count: 8192)
+        var cursor = VirtTranslationRevocationCursor()
+        let report = image.withUnsafeMutableBufferPointer { imageBuffer in
+          let publisher: SwapSlotPublisher = {
+            input, logical, tagged, codec, writeLedger, writeKey, writeNonce in
+            guard let slot = swapWriteFrame(
+              ledger: &writeLedger, key: writeKey, compressed: input,
+              logicalBytes: logical, tagged: tagged, codec: codec,
+              swapOutput: { slot in
+                swapSlotWriteWindow(
+                  backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+              },
+              nonceScratch: writeNonce)
+            else { return nil }
+            // Simulate another owner winning the publication before adoption.
+            XCTAssertTrue(writeLedger.retainSlot(slot))
+            return slot
+          }
+          return executeVirtSwapConversion(
+            object: object, page: 0, backing: backingBefore,
+            space: space, pool: &pool, ledger: &ledger, key: key,
+            compressedScratch: scratch, nonceScratch: nonceScratch,
+            publisher: publisher,
+            director: director, revocationCursor: &cursor,
+            invalidate: { _ in true })
+        }
+
+        XCTAssertEqual(report.adoption, .publicationAlreadyConsumed)
+        XCTAssertEqual(report.abort?.leftConsumed, true)
+        XCTAssertEqual(report.abort?.abandoned, false)
+        XCTAssertEqual(report.transferOutcome, .cancelled)
+        XCTAssertFalse(report.converted)
+        XCTAssertEqual(space.pageCompressed(object, page: 0), true)
+        XCTAssertEqual(space.pageSwapped(object, page: 0), false)
+        XCTAssertNil(director.handoffs.snapshot(of: identity))
+      }
+    }
+  }
+
   /// A thirty-three-consumer fan-out is too large for one revocation quantum:
   /// the first batch drains exactly 32 consumers, blocks truthfully and
   /// converts nothing, then cancels its incomplete transfer so backing
