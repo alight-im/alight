@@ -108,6 +108,14 @@ public struct KernelBarrierSnapshot: Equatable, Sendable {
 /// is private to the barrier, that one outer mask covers count mutation,
 /// admission, generation completion, wake transfer and cancellation as one
 /// serialized edge.
+///
+/// The caller's bounded architecture `pause` shapes only contention on that
+/// short outer gate. It never represents rendezvous waiting, which is exact
+/// FIFO admission followed by scheduler parking, never runs on an uncontended
+/// gate fast path and cannot change generation or FIFO order because every
+/// mutation still occurs only inside the gate. Interrupt forms run any lost
+/// gate retry inside the caller's mask, so the closure remains bounded,
+/// non-sleeping, non-faulting and non-allocating fixed work.
 public struct KernelBarrier: ~Copyable {
   private let gate = KernelSpinLock(class: .barrierState)
   private let state: AdvancedPinnedCell<KernelBarrierState>
@@ -176,11 +184,12 @@ public struct KernelBarrier: ~Copyable {
   /// non-sleeping, non-faulting and non-allocating fixed work.
   @_semantics("tarwin.context.any")
   public borrowing func arrive(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     release: (WaitWake) -> Void = { _ in }
   ) -> BarrierArriveResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = arriveCritical(thread: thread, context: context, release: release)
     gate.unlock()
     return result
@@ -192,13 +201,14 @@ public struct KernelBarrier: ~Copyable {
   /// outside this primitive even though its evidence is published here.
   @_semantics("tarwin.context.any")
   public borrowing func arriveInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     mask: () -> UInt64,
     restore: (UInt64) -> Void,
     release: (WaitWake) -> Void = { _ in }
   ) -> BarrierArriveResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = arriveCritical(thread: thread, context: context, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -218,8 +228,10 @@ public struct KernelBarrier: ~Copyable {
   /// already won; for a ticket known to be live, the blocking adapter treats
   /// false as release rather than timeout.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: BarrierTicket) -> Bool {
-    gate.lock()
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: BarrierTicket
+  ) -> Bool {
+    gate.lock(pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlock()
     return removed
@@ -229,11 +241,12 @@ public struct KernelBarrier: ~Copyable {
   /// retraction and queue-list surgery occur in the same masked edge.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: BarrierTicket,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> Bool {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return removed

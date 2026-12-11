@@ -200,6 +200,44 @@ import Testing
   }
 }
 
+// The package-local probe gate is the same complete compile evidence, not a
+// stale partial shell duplicate. It builds the portable tool once in private
+// scratch storage, and both that build and the embedded compiler invocations
+// inside the tool are admitted by the machine-wide queue.
+@Test func probeEmbeddedCompileGateRunsCompleteQueuedTool() throws {
+  let conformance = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()  // AcceptanceTests
+    .deletingLastPathComponent()  // tests
+    .deletingLastPathComponent()  // conformance
+  let tarwin = conformance.deletingLastPathComponent()
+  let script = try String(
+    contentsOf: tarwin.appendingPathComponent("tarwin-probe/probe-kernel/check-embedded.sh"),
+    encoding: .utf8)
+  #expect(script.contains(". \"$root/conformance/swiftq.sh\""))
+  #expect(script.contains("tarwin_conformance_swiftq swift build"))
+  #expect(script.contains("--package-path \"$root/tarwin-probe/probe-kernel/embedded-check\""))
+  #expect(script.contains("--scratch-path \"$out/build\""))
+  #expect(script.contains("$out/build/Products/Release/tarwin-probe-embedded-check"))
+  #expect(script.contains("-j 1"))
+  #expect(script.contains("TARWIN_SWIFTQ=${TARWIN_SWIFTQ:-swiftq}"))
+  #expect(!script.contains("compile_module"))
+
+  let tool = try String(
+    contentsOf: tarwin.appendingPathComponent(
+      "tarwin-probe/probe-kernel/embedded-check/Sources/TarwinProbeEmbeddedCheck/EmbeddedCheck.swift"),
+    encoding: .utf8)
+  #expect(tool.contains("environment[\"TARWIN_SWIFTQ\"]"))
+  #expect(tool.contains("swiftq is required for Swift compile invocations"))
+  #expect(tool.contains("\"run\", compiler.path"))
+  #expect(tool.contains("runQueuedCompiler"))
+  #expect(!tool.contains("process.executableURL = compiler"))
+  for module in [
+    "TarwinProbeSecurity", "TarwinProbeEntries", "TarwinProbeKernel", "TarwinProbeVerified",
+  ] {
+    #expect(tool.contains("name: \"\(module)\""), Comment(rawValue: module))
+  }
+}
+
 // Shared-machine discipline is part of the harness contract. Every Swift
 // compile, build or test a conformance script starts goes through the
 // machine-wide queue. Emulators, debuggers and already-built executables are

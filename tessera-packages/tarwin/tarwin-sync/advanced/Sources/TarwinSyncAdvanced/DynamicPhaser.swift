@@ -196,6 +196,14 @@ public enum BlockingPhaserEnd: Equatable, Sendable {
 /// mask exactly the outer generation gate. Because the embedded wait queue is
 /// private, that mask covers registration accounting, admission, generation
 /// completion, wake publication and cancellation as one serialized edge.
+///
+/// The caller's bounded architecture `pause` shapes only contention on that
+/// short outer gate. It never represents phase waiting, which is exact FIFO
+/// admission followed by scheduler parking, never runs on an uncontended gate
+/// fast path and cannot change generation or FIFO release order because every
+/// mutation still occurs only inside the gate. Interrupt forms run any lost
+/// gate retry inside the caller's mask, so the closure remains bounded,
+/// non-sleeping, non-faulting and non-allocating fixed work.
 public struct KernelPhaser: ~Copyable {
   private let gate = KernelSpinLock(class: .phaserState)
   private let state: AdvancedPinnedCell<KernelPhaserState>
@@ -274,8 +282,8 @@ public struct KernelPhaser: ~Copyable {
   /// arrivals. Registration itself never completes that generation because the
   /// new party has not arrived.
   @_semantics("tarwin.context.any")
-  public borrowing func register() -> PhaserRegisterResult {
-    gate.lock()
+  public borrowing func register(pause: () -> Void = {}) -> PhaserRegisterResult {
+    gate.lock(pause: pause)
     let result = registerCritical()
     gate.unlock()
     return result
@@ -285,10 +293,11 @@ public struct KernelPhaser: ~Copyable {
   /// admission edge.
   @_semantics("tarwin.context.any")
   public borrowing func registerInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> PhaserRegisterResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = registerCritical()
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -320,10 +329,11 @@ public struct KernelPhaser: ~Copyable {
   /// evidence inside the gate and must be bounded fixed work.
   @_semantics("tarwin.context.any")
   public borrowing func deregister(
+    pause: () -> Void = {},
     _ registration: PhaserRegistration,
     release: (WaitWake) -> Void = { _ in }
   ) -> PhaserDeregisterResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = deregisterCritical(registration, release: release)
     gate.unlock()
     return result
@@ -333,12 +343,13 @@ public struct KernelPhaser: ~Copyable {
   /// completion, reset and the complete FIFO release batch are one masked edge.
   @_semantics("tarwin.context.any")
   public borrowing func deregisterInterrupts(
+    pause: () -> Void = {},
     _ registration: PhaserRegistration,
     mask: () -> UInt64,
     restore: (UInt64) -> Void,
     release: (WaitWake) -> Void = { _ in }
   ) -> PhaserDeregisterResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = deregisterCritical(registration, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -380,12 +391,13 @@ public struct KernelPhaser: ~Copyable {
   /// generation and may arrive in its successor after completion.
   @_semantics("tarwin.context.any")
   public borrowing func arrive(
+    pause: () -> Void = {},
     _ registration: PhaserRegistration,
     thread: UInt64,
     context: UInt64,
     release: (WaitWake) -> Void = { _ in }
   ) -> PhaserArriveResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = arriveCritical(
       registration, thread: thread, context: context, release: release)
     gate.unlock()
@@ -398,6 +410,7 @@ public struct KernelPhaser: ~Copyable {
   /// remains outside this primitive even though its evidence is published here.
   @_semantics("tarwin.context.any")
   public borrowing func arriveInterrupts(
+    pause: () -> Void = {},
     _ registration: PhaserRegistration,
     thread: UInt64,
     context: UInt64,
@@ -405,7 +418,7 @@ public struct KernelPhaser: ~Copyable {
     restore: (UInt64) -> Void,
     release: (WaitWake) -> Void = { _ in }
   ) -> PhaserArriveResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = arriveCritical(
       registration, thread: thread, context: context, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
@@ -435,8 +448,10 @@ public struct KernelPhaser: ~Copyable {
   /// means the ticket is stale or generation completion had already won; for a
   /// ticket known to be live, the blocking adapter treats false as release.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: PhaserTicket) -> Bool {
-    gate.lock()
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: PhaserTicket
+  ) -> Bool {
+    gate.lock(pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlock()
     return removed
@@ -446,11 +461,12 @@ public struct KernelPhaser: ~Copyable {
   /// retraction and queue-list surgery occur in the same masked edge.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: PhaserTicket,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> Bool {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return removed
@@ -500,11 +516,12 @@ public struct KernelPhaser: ~Copyable {
     _ registration: PhaserRegistration,
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingPhaserEnd {
     switch arrive(
-      registration, thread: thread, context: context,
+      pause: pause, registration, thread: thread, context: context,
       release: { machine.wakeWait($0) })
     {
     case .completed:
@@ -520,9 +537,9 @@ public struct KernelPhaser: ~Copyable {
       case .woken:
         return .released
       case .timeout:
-        return cancel(ticket) ? .timeout : .released
+        return cancel(pause: pause, ticket) ? .timeout : .released
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .released
+        return cancel(pause: pause, ticket) ? .cancelled : .released
       }
     }
   }
@@ -535,13 +552,14 @@ public struct KernelPhaser: ~Copyable {
     _ registration: PhaserRegistration,
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingPhaserEnd {
     switch arriveInterrupts(
-      registration, thread: thread, context: context,
+      pause: pause, registration, thread: thread, context: context,
       mask: mask, restore: restore,
       release: { machine.wakeWait($0) })
     {
@@ -558,10 +576,10 @@ public struct KernelPhaser: ~Copyable {
       case .woken:
         return .released
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore)
+        return cancelInterrupts(pause: pause, ticket, mask: mask, restore: restore)
           ? .timeout : .released
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore)
+        return cancelInterrupts(pause: pause, ticket, mask: mask, restore: restore)
           ? .cancelled : .released
       }
     }
@@ -572,21 +590,23 @@ public struct KernelPhaser: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func deregisterBlocking<M: WaitQueueBlockingMachine>(
     _ registration: PhaserRegistration,
+    pause: () -> Void = {},
     machine: inout M
   ) -> PhaserDeregisterResult {
-    deregister(registration, release: { machine.wakeWait($0) })
+    deregister(pause: pause, registration, release: { machine.wakeWait($0) })
   }
 
   /// Interrupt-safe form of `deregisterBlocking`.
   @_semantics("tarwin.context.any")
   public borrowing func deregisterBlockingInterrupts<M: WaitQueueBlockingMachine>(
     _ registration: PhaserRegistration,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> PhaserDeregisterResult {
     deregisterInterrupts(
-      registration, mask: mask, restore: restore,
+      pause: pause, registration, mask: mask, restore: restore,
       release: { machine.wakeWait($0) })
   }
 }

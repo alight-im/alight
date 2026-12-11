@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -100,6 +101,23 @@ private final class DoneResults: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return (active, inactive, underflow, invalid)
+  }
+}
+
+private final class WorkGroupBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Value?
+
+  func store(_ result: Value) {
+    lock.lock()
+    value = result
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
   }
 }
 
@@ -568,6 +586,67 @@ final class WorkGroupTests: XCTestCase {
     XCTAssertEqual(
       fixture.group.snapshot(),
       KernelWorkGroupSnapshot(maximum: 1, active: 0, queued: 0))
+  }
+
+  /// The caller-shaped pause belongs to the short outer gate, not to waiting
+  /// for work to drain. Zero-transition release publication is inside that
+  /// gate, so contenders started there can enter only through the shaped
+  /// spinlock retry. The same exact edge covers producer admission and
+  /// cancellation without making drain waiting itself a spin.
+  func testStateGatePauseShapesProducerAndCancellationContentionOnly() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(capacity: 2, initialActive: 1, maximumActive: 2))
+    var fastPauses = 0
+    guard case .queued(let completedTicket) = fixture.group.wait(
+      pause: { fastPauses += 1 },
+      thread: 1, context: 101)
+    else { return XCTFail("active-work wait did not queue") }
+    XCTAssertEqual(fastPauses, 0)
+
+    let addPauses = Atomic<Int>(0)
+    let cancelPauses = Atomic<Int>(0)
+    let addResult = WorkGroupBox<WorkGroupAddResult>()
+    let cancelResult = WorkGroupBox<Bool>()
+    let adder = Thread {
+      addResult.store(fixture.group.add(
+        pause: { addPauses.wrappingAdd(1, ordering: .relaxed) }))
+    }
+    let canceller = Thread {
+      cancelResult.store(fixture.group.cancel(
+        pause: { cancelPauses.wrappingAdd(1, ordering: .relaxed) },
+        completedTicket))
+    }
+    var observedAddPauseInsideGate = false
+    var observedCancelPauseInsideGate = false
+
+    XCTAssertEqual(
+      fixture.group.done(release: { _ in
+        adder.start()
+        canceller.start()
+        var spins = 0
+        while (addPauses.load(ordering: .relaxed) == 0
+          || cancelPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+        {
+          spins += 1
+        }
+        observedAddPauseInsideGate = addPauses.load(ordering: .relaxed) != 0
+        observedCancelPauseInsideGate = cancelPauses.load(ordering: .relaxed) != 0
+      }),
+      .inactive(releases: 1))
+    while !adder.isFinished || !canceller.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertTrue(observedAddPauseInsideGate)
+    XCTAssertTrue(observedCancelPauseInsideGate)
+    XCTAssertGreaterThan(addPauses.load(ordering: .relaxed), 0)
+    XCTAssertGreaterThan(cancelPauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(try XCTUnwrap(addResult.load()), .added(active: 1))
+    XCTAssertEqual(try XCTUnwrap(cancelResult.load()), false)
+    XCTAssertEqual(fixture.group.done(), .inactive(releases: 0))
+    XCTAssertEqual(
+      fixture.group.snapshot(),
+      KernelWorkGroupSnapshot(maximum: 2, active: 0, queued: 0))
   }
 
   func testActivityEpochTurnoverBenchmark() throws {

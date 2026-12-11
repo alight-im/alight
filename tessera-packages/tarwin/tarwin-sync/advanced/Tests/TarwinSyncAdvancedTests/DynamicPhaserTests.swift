@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -110,6 +111,23 @@ private final class PhaserArrivalResults: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return (completed, queued, other)
+  }
+}
+
+private final class PhaserBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Value?
+
+  func store(_ result: Value) {
+    lock.lock()
+    value = result
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
   }
 }
 
@@ -681,6 +699,95 @@ final class DynamicPhaserTests: XCTestCase {
 
     XCTAssertGreaterThan(model.generation, 0)
     XCTAssertGreaterThan(model.nextInstance, capacity)
+  }
+
+  /// The caller-shaped pause belongs to the short outer generation gate, not
+  /// to phase waiting. Completion's release publication is inside that gate,
+  /// so contenders started there can enter only through the shaped spinlock
+  /// retry. One exact edge covers registration, successor arrival and stale
+  /// cancellation while phase waiting itself remains scheduler parking.
+  func testStateGatePauseShapesRegistrationArrivalAndCancellationContentionOnly() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    var fastRegisterPauses = 0
+    guard case .registered(let first) = fixture.phaser.register(
+      pause: { fastRegisterPauses += 1 })
+    else { return XCTFail("first registration was not admitted") }
+    guard case .registered(let second) = fixture.phaser.register() else {
+      return XCTFail("second registration was not admitted")
+    }
+    XCTAssertEqual(fastRegisterPauses, 0)
+
+    var fastArrivePauses = 0
+    guard case .queued(let completedTicket) = fixture.phaser.arrive(
+      pause: { fastArrivePauses += 1 },
+      first, thread: 1, context: 101)
+    else { return XCTFail("first arrival did not queue") }
+    XCTAssertEqual(fastArrivePauses, 0)
+
+    let registerPauses = Atomic<Int>(0)
+    let arrivePauses = Atomic<Int>(0)
+    let cancelPauses = Atomic<Int>(0)
+    let registerResult = PhaserBox<PhaserRegisterResult>()
+    let arriveResult = PhaserBox<PhaserArriveResult>()
+    let cancelResult = PhaserBox<Bool>()
+    let registrar = Thread {
+      registerResult.store(fixture.phaser.register(
+        pause: { registerPauses.wrappingAdd(1, ordering: .relaxed) }))
+    }
+    let arriver = Thread {
+      arriveResult.store(fixture.phaser.arrive(
+        pause: { arrivePauses.wrappingAdd(1, ordering: .relaxed) },
+        second, thread: 3, context: 103))
+    }
+    let canceller = Thread {
+      cancelResult.store(fixture.phaser.cancel(
+        pause: { cancelPauses.wrappingAdd(1, ordering: .relaxed) },
+        completedTicket))
+    }
+    var observedRegisterPauseInsideGate = false
+    var observedArrivePauseInsideGate = false
+    var observedCancelPauseInsideGate = false
+
+    guard case .completed(generation: 0, releases: 1) = fixture.phaser.arrive(
+      second, thread: 2, context: 102,
+      release: { _ in
+        registrar.start()
+        arriver.start()
+        canceller.start()
+        var spins = 0
+        while (registerPauses.load(ordering: .relaxed) == 0
+          || arrivePauses.load(ordering: .relaxed) == 0
+          || cancelPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+        {
+          spins += 1
+        }
+        observedRegisterPauseInsideGate = registerPauses.load(ordering: .relaxed) != 0
+        observedArrivePauseInsideGate = arrivePauses.load(ordering: .relaxed) != 0
+        observedCancelPauseInsideGate = cancelPauses.load(ordering: .relaxed) != 0
+      })
+    else { return XCTFail("second arrival did not complete the generation") }
+    while !registrar.isFinished || !arriver.isFinished || !canceller.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertTrue(observedRegisterPauseInsideGate)
+    XCTAssertTrue(observedArrivePauseInsideGate)
+    XCTAssertTrue(observedCancelPauseInsideGate)
+    XCTAssertGreaterThan(registerPauses.load(ordering: .relaxed), 0)
+    XCTAssertGreaterThan(arrivePauses.load(ordering: .relaxed), 0)
+    XCTAssertGreaterThan(cancelPauses.load(ordering: .relaxed), 0)
+    guard case .registered = try XCTUnwrap(registerResult.load()) else {
+      return XCTFail("gate contender did not register the remaining fixed slot")
+    }
+    guard case .queued(let successor) = try XCTUnwrap(arriveResult.load()) else {
+      return XCTFail("gate contender did not enter the successor generation")
+    }
+    XCTAssertEqual(try XCTUnwrap(cancelResult.load()), false)
+    XCTAssertTrue(fixture.phaser.cancel(successor))
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(
+        generation: 1, registered: 3, arrived: 0, queued: 0, capacity: 3))
   }
 
   func testGenerationTurnoverBenchmark() throws {

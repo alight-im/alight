@@ -140,6 +140,14 @@ public enum BlockingWorkGroupEnd: Equatable, Sendable {
 /// embedded wait queue is private, that one mask covers count mutation,
 /// admission, the zero transition, release publication and cancellation as
 /// one serialized edge.
+///
+/// The caller's bounded architecture `pause` shapes only contention on that
+/// short outer gate. It never represents work-drain waiting, which is exact
+/// FIFO admission followed by scheduler parking, never runs on an uncontended
+/// gate fast path and cannot change FIFO release order because every mutation
+/// still occurs only inside the gate. Interrupt forms run any lost gate retry
+/// inside the caller's mask, so the closure remains bounded, non-sleeping,
+/// non-faulting and non-allocating fixed work.
 public struct KernelWorkGroup: ~Copyable {
   private let gate = KernelSpinLock(class: .workGroupState)
   private let state: AdvancedPinnedCell<KernelWorkGroupState>
@@ -187,8 +195,11 @@ public struct KernelWorkGroup: ~Copyable {
   /// `.queued` is the exact ticket a scheduler parks, while `.inactive` means
   /// the zero state was already visible in the same serialized state.
   @_semantics("tarwin.context.any")
-  public borrowing func wait(thread: UInt64, context: UInt64) -> WorkGroupWaitResult {
-    gate.lock()
+  public borrowing func wait(
+    pause: () -> Void = {},
+    thread: UInt64, context: UInt64
+  ) -> WorkGroupWaitResult {
+    gate.lock(pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlock()
     return result
@@ -198,12 +209,13 @@ public struct KernelWorkGroup: ~Copyable {
   /// count test and, when necessary, the complete FIFO insertion edge.
   @_semantics("tarwin.context.any")
   public borrowing func waitInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> WorkGroupWaitResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -228,8 +240,10 @@ public struct KernelWorkGroup: ~Copyable {
   /// those waiters belong to the still-active accounting epoch and complete
   /// when it next reaches zero.
   @_semantics("tarwin.context.any")
-  public borrowing func add(count: UInt32 = 1) -> WorkGroupAddResult {
-    gate.lock()
+  public borrowing func add(
+    pause: () -> Void = {}, count: UInt32 = 1
+  ) -> WorkGroupAddResult {
+    gate.lock(pause: pause)
     let result = addCritical(count: count)
     gate.unlock()
     return result
@@ -239,11 +253,12 @@ public struct KernelWorkGroup: ~Copyable {
   /// occur inside the architecture mask.
   @_semantics("tarwin.context.any")
   public borrowing func addInterrupts(
+    pause: () -> Void = {},
     count: UInt32 = 1,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> WorkGroupAddResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = addCritical(count: count)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -273,10 +288,11 @@ public struct KernelWorkGroup: ~Copyable {
   /// bounded, non-sleeping, non-faulting and non-allocating fixed work.
   @_semantics("tarwin.context.any")
   public borrowing func done(
+    pause: () -> Void = {},
     count: UInt32 = 1,
     release: (WaitWake) -> Void = { _ in }
   ) -> WorkGroupDoneResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = doneCritical(count: count, release: release)
     gate.unlock()
     return result
@@ -286,12 +302,13 @@ public struct KernelWorkGroup: ~Copyable {
   /// complete FIFO release batch occur inside the architecture mask.
   @_semantics("tarwin.context.any")
   public borrowing func doneInterrupts(
+    pause: () -> Void = {},
     count: UInt32 = 1,
     mask: () -> UInt64,
     restore: (UInt64) -> Void,
     release: (WaitWake) -> Void = { _ in }
   ) -> WorkGroupDoneResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = doneCritical(count: count, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -308,8 +325,10 @@ public struct KernelWorkGroup: ~Copyable {
   /// transition had already removed it; exactly-once resolution at the
   /// scheduler boundary treats the latter as `.inactive`.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: WorkGroupTicket) -> Bool {
-    gate.lock()
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: WorkGroupTicket
+  ) -> Bool {
+    gate.lock(pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlock()
     return removed
@@ -319,11 +338,12 @@ public struct KernelWorkGroup: ~Copyable {
   /// list surgery occur in the same masked edge.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: WorkGroupTicket,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> Bool {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let removed = cancelCritical(ticket)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return removed
@@ -370,10 +390,11 @@ public struct KernelWorkGroup: ~Copyable {
   public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingWorkGroupEnd {
-    switch wait(thread: thread, context: context) {
+    switch wait(pause: pause, thread: thread, context: context) {
     case .inactive:
       return .inactive
     case .full:
@@ -387,9 +408,9 @@ public struct KernelWorkGroup: ~Copyable {
         // already removed this exact ticket before the scheduler resumed it.
         return .inactive
       case .timeout:
-        return cancel(ticket) ? .timeout : .inactive
+        return cancel(pause: pause, ticket) ? .timeout : .inactive
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .inactive
+        return cancel(pause: pause, ticket) ? .cancelled : .inactive
       }
     }
   }
@@ -400,13 +421,14 @@ public struct KernelWorkGroup: ~Copyable {
   public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingWorkGroupEnd {
     switch waitInterrupts(
-      thread: thread, context: context,
+      pause: pause, thread: thread, context: context,
       mask: mask, restore: restore)
     {
     case .inactive:
@@ -420,10 +442,10 @@ public struct KernelWorkGroup: ~Copyable {
       case .woken:
         return .inactive
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore)
+        return cancelInterrupts(pause: pause, ticket, mask: mask, restore: restore)
           ? .timeout : .inactive
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore)
+        return cancelInterrupts(pause: pause, ticket, mask: mask, restore: restore)
           ? .cancelled : .inactive
       }
     }
@@ -434,20 +456,23 @@ public struct KernelWorkGroup: ~Copyable {
   @_semantics("tarwin.context.any")
   public borrowing func doneBlocking<M: WaitQueueBlockingMachine>(
     count: UInt32 = 1,
+    pause: () -> Void = {},
     machine: inout M
   ) -> WorkGroupDoneResult {
-    done(count: count, release: { machine.wakeWait($0) })
+    done(pause: pause, count: count, release: { machine.wakeWait($0) })
   }
 
   /// Interrupt-safe work completion and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func doneBlockingInterrupts<M: WaitQueueBlockingMachine>(
     count: UInt32 = 1,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> WorkGroupDoneResult {
     doneInterrupts(
+      pause: pause,
       count: count,
       mask: mask, restore: restore,
       release: { machine.wakeWait($0) })

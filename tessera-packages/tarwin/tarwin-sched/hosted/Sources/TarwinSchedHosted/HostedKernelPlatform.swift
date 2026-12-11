@@ -541,7 +541,10 @@ public protocol HostedKernelSchedulerOwner {
   /// 17.2 through a deadline center rather than folding every wake into the
   /// scheduler's own comparator call.
   static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>?
-  /// The scheduler's registration in that lane's deadline center.
+  /// The scheduler's registration in that lane's deadline center. The live
+  /// registration must be Monotonic and carry `kernelSchedulerDeepDeadlineToken(on:)`;
+  /// the platform proves that key/token identity before publishing, programming
+  /// or routing an interrupt through it.
   static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey?
   /// The kernel clock object of the same counter epoch as the hosted machine.
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>?
@@ -1002,9 +1005,12 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       let source = Owner.deepTimerSchedulerSource(on: cpu),
       let clocks = Owner.deepTimerClocks()
     {
+      guard let binding = KernelSchedulerDeepDeadlineBinding(
+        cpu: cpu, key: source, lane: lane.pointee)
+      else { return .refused }
       var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
       return programKernelSchedulerWake(
-        lane: &lane.pointee, source: source, schedulerWake: schedulerWake,
+        lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
         clock: clocks.pointee, hardware: &hardware)
     }
 
@@ -1039,8 +1045,11 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       let source = Owner.deepTimerSchedulerSource(on: cpu),
       let clocks = Owner.deepTimerClocks()
     {
+      guard let binding = KernelSchedulerDeepDeadlineBinding(
+        cpu: cpu, key: source, lane: lane.pointee)
+      else { return .refused }
       return publishKernelSchedulerWakeResult(
-        lane: &lane.pointee, source: source, schedulerWake: schedulerWake,
+        lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
         clock: clocks.pointee, counter: counterTicks()) ?? .refused
     }
     return programWake(on: cpu, schedulerWake: schedulerWake, at: now)
@@ -1055,11 +1064,12 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   ) -> KernelSchedulerComparatorInterruptBegin? {
     guard let lane = Owner.deepTimerLane(on: cpu),
       let source = Owner.deepTimerSchedulerSource(on: cpu),
-      let clocks = Owner.deepTimerClocks()
+      let clocks = Owner.deepTimerClocks(),
+      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
     else { return nil }
     var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
     return beginKernelSchedulerComparatorInterrupt(
-      lane: &lane.pointee, schedulerSource: source, clock: clocks.pointee,
+      lane: &lane.pointee, binding: binding, clock: clocks.pointee,
       hardware: &hardware, into: output)
   }
 

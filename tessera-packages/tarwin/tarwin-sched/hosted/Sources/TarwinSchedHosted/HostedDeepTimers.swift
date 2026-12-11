@@ -37,9 +37,13 @@ public struct HostedKernelDeadlineHardware<Owner: HostedKernelSchedulerOwner>:
 /// `DeepTimerLane` requires; these accessors expose the pinned objects and do
 /// not add a second synchronization domain.
 public final class HostedKernelTimerLanes: @unchecked Sendable {
-  /// Stable center token of the scheduler's one coalesced wake source. Tokens
-  /// 1 and 2 are the lane's own Monotonic and Boot queue publications.
-  public static var schedulerToken: UInt64 { 3 }
+  /// Stable center token of one processor's coalesced scheduler wake source.
+  /// The high-bit scheduler namespace keeps this positive identity distinct
+  /// from the lane-owned queue registrations and from timer-object or
+  /// CPU-accounting queue identities.
+  public static func schedulerToken(on cpu: Int) -> UInt64? {
+    kernelSchedulerDeepDeadlineToken(on: cpu)
+  }
 
   public let cpuCount: Int
   public let timerSlotsPerCPU: Int
@@ -92,9 +96,9 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
           monotonicStorage: monotonic, bootStorage: boot, centerStorage: center,
           identities: identities, wakesSystem: wakesSystem),
         let scheduler = registerKernelSchedulerDeadlineSource(
-          lane: &lane, token: Self.schedulerToken)
+          lane: &lane, cpu: cpu)
       else { return nil }
-      schedulerSources.append(scheduler)
+      schedulerSources.append(scheduler.key)
       lanes.advanced(by: cpu).initialize(to: consume lane)
       initializedLanes += 1
     }
@@ -131,9 +135,20 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     return lanes.advanced(by: cpu)
   }
 
+  /// The scheduler's identity-validated center binding in one CPU's lane.
+  /// Nil means the CPU is absent or the registration no longer carries the
+  /// exact scheduler token; callers never have to trust a bare same-domain
+  /// key as scheduler evidence.
+  public func schedulerBinding(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    guard cpu >= 0, cpu < schedulerSources.count,
+      let lane = lane(on: cpu)
+    else { return nil }
+    return KernelSchedulerDeepDeadlineBinding(
+      cpu: cpu, key: schedulerSources[cpu], lane: lane.pointee)
+  }
+
   /// The scheduler's center registration in one CPU's lane.
   public func schedulerSource(on cpu: Int) -> DeepDeadlineKey? {
-    guard cpu >= 0, cpu < schedulerSources.count else { return nil }
-    return schedulerSources[cpu]
+    schedulerBinding(on: cpu)?.key
   }
 }

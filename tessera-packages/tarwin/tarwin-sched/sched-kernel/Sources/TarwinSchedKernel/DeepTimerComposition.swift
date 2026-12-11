@@ -28,6 +28,85 @@ public func registerKernelSchedulerDeadlineSource(
   lane.registerDeadlineSource(token: token, domain: .monotonic)
 }
 
+/// The scheduler-source identity token of one processor's deep lane. The
+/// high bit reserves the kernel-scheduler namespace from the small queue
+/// identities used by timer lanes, while the low bits are the same nonzero
+/// processor identity `KernelScheduler.compose` gives the processor's run
+/// queue and sleep-timer queue. A scheduler source is not merely that sleep
+/// queue — it also carries slice and cluster-pass wake evidence — so its
+/// token is this distinct stable identity rather than the queue identity
+/// itself.
+@_semantics("tarwin.context.any")
+public func kernelSchedulerDeepDeadlineToken(on cpu: Int) -> UInt64? {
+  guard cpu >= 0, cpu < SchedulerPlacementBoard.maximumCPUs else { return nil }
+  return (UInt64(1) << 63) | (UInt64(cpu) + 1)
+}
+
+/// Positive identity evidence for the scheduler registration of one deep
+/// per-CPU lane. The key alone proves ownership and generation inside the
+/// center; binding it to the processor's namespaced token additionally
+/// proves that the registration was made as this processor's scheduler
+/// source, not merely as some other live Monotonic source. Validation is
+/// constant-time and is repeated at use because withdrawing the registration
+/// invalidates the key.
+public struct KernelSchedulerDeepDeadlineBinding: Equatable, Sendable {
+  public let cpu: Int
+  public let key: DeepDeadlineKey
+  public let token: UInt64
+
+  // Invariant: `lane` is borrowed only for the three indexed center queries;
+  // the binding stores no lane pointer or ownership.
+  @_semantics("tarwin.context.any")
+  public init?(cpu: Int, key: DeepDeadlineKey, lane: borrowing DeepTimerLane) {
+    guard let token = kernelSchedulerDeepDeadlineToken(on: cpu),
+      lane.deadlineSourceDomain(key) == .monotonic,
+      lane.deadlineSourceToken(key) == token
+    else { return nil }
+    self.cpu = cpu
+    self.key = key
+    self.token = token
+  }
+
+  /// Whether the binding still names a live scheduler registration in
+  /// `lane`. False is composition evidence: the caller must not publish,
+  /// program or route an interrupt through the old key.
+  @_semantics("tarwin.context.any")
+  public func isValid(in lane: borrowing DeepTimerLane) -> Bool {
+    lane.deadlineSourceDomain(key) == .monotonic && lane.deadlineSourceToken(key) == token
+  }
+}
+
+/// Register the scheduler source with its exact processor identity. This is
+/// the preferred construction for a fixed kernel composition; the raw-token
+/// form remains available only to owners that compose equivalent positive
+/// identity evidence themselves.
+// Invariant: the lane's own registration operation validates center storage;
+// construction then reads only the live registration it just made.
+@_semantics("tarwin.context.any")
+public func registerKernelSchedulerDeadlineSource(
+  lane: inout DeepTimerLane, cpu: Int
+) -> KernelSchedulerDeepDeadlineBinding? {
+  guard let token = kernelSchedulerDeepDeadlineToken(on: cpu),
+    let key = lane.registerDeadlineSource(token: token, domain: .monotonic)
+  else { return nil }
+  return KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: key, lane: lane)
+}
+
+/// Withdraw the scheduler source after its processor's scheduler evacuation
+/// has transferred every sleep timer and the lane is being taken out of use.
+/// Identity validation happens before withdrawal: a wrong or already dead key
+/// is false evidence and removes nothing. The destination processors' own
+/// scheduler sources continue to carry the migrated work; registration
+/// ownership is not moved through this operation.
+@_semantics("tarwin.context.any")
+@discardableResult
+public func withdrawKernelSchedulerDeadlineSource(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding
+) -> Bool {
+  guard binding.isValid(in: lane) else { return false }
+  return lane.unregisterDeadlineSource(binding.key)
+}
+
 /// Publish the scheduler's already coalesced wake without touching the
 /// architectural comparator. Normal scheduler mutations use
 /// `programKernelSchedulerWake`, whose publication and comparator replanning
@@ -222,4 +301,67 @@ public func programKernelSchedulerWake<Hardware: DeepDeadlineTimerHardware>(
     clock: clock, hardware: &hardware)
   guard result.mutation, let update = result.comparator else { return .refused }
   return wakeResult(update: update, lane: lane, clock: clock, hardware: &hardware)
+}
+
+/// Identity-validated form of `publishKernelSchedulerWake`. A binding whose
+/// registration was withdrawn, replaced or made for another source is false
+/// publication evidence before center state changes.
+// Invariant: as the key-taking form; validation is the same live-center
+// query the mutation itself performs.
+@_semantics("tarwin.context.any")
+@discardableResult
+public func publishKernelSchedulerWake(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  schedulerWake: SchedulerWakeProgramming
+) -> Bool {
+  guard binding.isValid(in: lane) else { return false }
+  return publishKernelSchedulerWake(
+    lane: &lane, source: binding.key, schedulerWake: schedulerWake)
+}
+
+/// Identity-validated form of `publishKernelSchedulerWakeResult`.
+// Invariant: as the key-taking form.
+@_semantics("tarwin.context.any")
+public func publishKernelSchedulerWakeResult(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  schedulerWake: SchedulerWakeProgramming, clock: SystemClocks, counter: UInt64
+) -> KernelSchedulerWakeResult? {
+  guard binding.isValid(in: lane) else { return nil }
+  return publishKernelSchedulerWakeResult(
+    lane: &lane, source: binding.key, schedulerWake: schedulerWake,
+    clock: clock, counter: counter)
+}
+
+/// Identity-validated form of `beginKernelSchedulerComparatorInterrupt`.
+/// Nil means either the bounded interrupt entry refused or the registration
+/// does not positively prove this processor's scheduler source; neither case
+/// routes scheduler work behind ambiguous center evidence.
+// Invariant: as the key-taking form.
+@_semantics("tarwin.context.any")
+@unsafe public func beginKernelSchedulerComparatorInterrupt<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  clock: SystemClocks, hardware: inout Hardware,
+  into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
+) -> KernelSchedulerComparatorInterruptBegin? {
+  guard binding.isValid(in: lane) else { return nil }
+  return unsafe beginKernelSchedulerComparatorInterrupt(
+    lane: &lane, schedulerSource: binding.key, clock: clock,
+    hardware: &hardware, into: output)
+}
+
+/// Identity-validated form of `programKernelSchedulerWake`. Refusal occurs
+/// before publication when the registration does not positively prove this
+/// processor's scheduler source, so a same-domain registration belonging to
+/// another subsystem cannot carry the scheduler's projection.
+// Invariant: as the key-taking form.
+@_semantics("tarwin.context.any")
+public func programKernelSchedulerWake<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  schedulerWake: SchedulerWakeProgramming, clock: SystemClocks,
+  hardware: inout Hardware
+) -> KernelSchedulerWakeResult {
+  guard binding.isValid(in: lane) else { return .refused }
+  return programKernelSchedulerWake(
+    lane: &lane, source: binding.key, schedulerWake: schedulerWake,
+    clock: clock, hardware: &hardware)
 }

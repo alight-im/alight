@@ -1473,7 +1473,8 @@ extension KernelBarrier {
   private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
     _ result: BarrierArriveResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingBarrierEnd {
     switch result {
     case .completed:
@@ -1489,9 +1490,9 @@ extension KernelBarrier {
         // already removed this exact ticket before the scheduler resumed it.
         return .released
       case .timeout:
-        return cancel(ticket) ? .timeout : .released
+        return cancel(pause: pause, ticket) ? .timeout : .released
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .released
+        return cancel(pause: pause, ticket) ? .cancelled : .released
       }
     }
   }
@@ -1501,6 +1502,7 @@ extension KernelBarrier {
     _ result: BarrierArriveResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingBarrierEnd {
@@ -1516,9 +1518,11 @@ extension KernelBarrier {
       case .woken:
         return .released
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .released
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .timeout : .released
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .released
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .cancelled : .released
       }
     }
   }
@@ -1534,13 +1538,15 @@ extension KernelBarrier {
   public borrowing func arriveBlocking<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingBarrierEnd {
     let result = arrive(
-      thread: thread, context: context,
+      pause: pause, thread: thread, context: context,
       release: { wake in machine.wakeWait(wake) })
-    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+    return finishBlockingAdmission(
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `arriveBlocking`. Admission, generation
@@ -1550,17 +1556,18 @@ extension KernelBarrier {
   public borrowing func arriveBlockingInterrupts<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingBarrierEnd {
     let result = arriveInterrupts(
-      thread: thread, context: context,
+      pause: pause, thread: thread, context: context,
       mask: mask, restore: restore,
       release: { wake in machine.wakeWait(wake) })
     return finishBlockingAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 }

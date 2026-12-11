@@ -6,6 +6,8 @@ import Foundation
 /// types, allocation and unsupported Swift constructs before the modules are
 /// composed into a kernel image. Source module order is the dependency order;
 /// every emitted `.swiftmodule` is private to the temporary target directory.
+/// Every compiler invocation is submitted through the machine-wide Swift
+/// queue, while this driver itself remains serial in dependency order.
 @main
 enum TarwinProbeEmbeddedCheck {
   struct Module {
@@ -80,32 +82,42 @@ enum TarwinProbeEmbeddedCheck {
     return nil
   }
 
+  /// Run one compiler invocation through the machine-wide compile queue. The
+  /// queue owns admission and parallelism; this tool remains a serial
+  /// dependency-order driver and never starts a second compile itself.
+  static func runQueuedCompiler(compiler: URL, queue: URL, arguments: [String]) throws -> Int32 {
+    let process = Process()
+    process.executableURL = queue
+    process.standardOutput = FileHandle.standardOutput
+    process.standardError = FileHandle.standardError
+    process.arguments = ["run", compiler.path] + arguments
+    try process.run()
+    process.waitUntilExit()
+    return process.terminationStatus
+  }
+
   /// Probe the compiler once per target before attributing a failure to a
   /// production module. An empty Embedded Swift source has no Tarwin input,
   /// so failure here is missing compiler equipment—most often a toolchain
   /// without the freestanding standard libraries—rather than evidence about
   /// the probe composition. The gate still fails closed, but the diagnostic
   /// names the harness deficiency instead of falsely blaming `TarwinABI`.
-  static func preflight(target: String, temporary: URL, compiler: URL) throws {
+  static func preflight(target: String, temporary: URL, compiler: URL, queue: URL) throws {
     let source = temporary.appendingPathComponent("embedded-preflight-\(target).swift")
     try Data().write(to: source)
     defer { try? FileManager.default.removeItem(at: source) }
 
-    let process = Process()
-    process.executableURL = compiler
-    process.standardOutput = FileHandle.standardOutput
-    process.standardError = FileHandle.standardError
-    process.arguments = ["-target", target, "-parse-as-library"]
-      + embeddedArguments + ["-typecheck", source.path]
-    try process.run()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
+    let status = try runQueuedCompiler(
+      compiler: compiler, queue: queue,
+      arguments: ["-target", target, "-parse-as-library"]
+        + embeddedArguments + ["-typecheck", source.path])
+    guard status == 0 else {
       fail("swiftc cannot compile empty Embedded Swift for \(target); use a toolchain with the freestanding standard libraries")
     }
   }
 
   static func compile(
-    _ module: Module, target: String, root: URL, objects: URL, compiler: URL
+    _ module: Module, target: String, root: URL, objects: URL, compiler: URL, queue: URL
   ) throws {
     let manager = FileManager.default
     let sourceDirectory = root.appendingPathComponent(module.path, isDirectory: true)
@@ -114,11 +126,7 @@ enum TarwinProbeEmbeddedCheck {
     ).filter { $0.pathExtension == "swift" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     guard !sources.isEmpty else { fail("no Swift sources in \(module.path)") }
 
-    let process = Process()
-    process.executableURL = compiler
-    process.standardOutput = FileHandle.standardOutput
-    process.standardError = FileHandle.standardError
-    process.arguments = [
+    let arguments = [
       "-target", target,
       "-wmo", "-O", "-no-allocations", "-parse-as-library",
     ] + embeddedArguments + [
@@ -130,16 +138,20 @@ enum TarwinProbeEmbeddedCheck {
     ] + sources.map(\.path) + [
       "-o", objects.appendingPathComponent("\(module.name).o").path,
     ]
-    try process.run()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
+    let status = try runQueuedCompiler(compiler: compiler, queue: queue, arguments: arguments)
+    guard status == 0 else {
       fail("\(module.name) did not compile for \(target)")
     }
   }
 
   static func main() throws {
-    guard let compiler = executable(ProcessInfo.processInfo.environment["SWIFTC"] ?? "swiftc")
+    let environment = ProcessInfo.processInfo.environment
+    guard let compiler = executable(environment["SWIFTC"] ?? "swiftc")
     else { fail("swiftc is not executable; set SWIFTC or PATH") }
+    let queueCommand = environment["TARWIN_SWIFTQ"].flatMap { $0.isEmpty ? nil : $0 } ?? "swiftq"
+    guard let queue = executable(queueCommand) else {
+      fail("swiftq is required for Swift compile invocations; set TARWIN_SWIFTQ or PATH")
+    }
 
     // EmbeddedCheck.swift lives at
     // tarwin-probe/probe-kernel/embedded-check/Sources/TarwinProbeEmbeddedCheck.
@@ -155,11 +167,11 @@ enum TarwinProbeEmbeddedCheck {
     defer { try? manager.removeItem(at: temporary) }
 
     for target in targets {
-      try preflight(target: target, temporary: temporary, compiler: compiler)
+      try preflight(target: target, temporary: temporary, compiler: compiler, queue: queue)
       let objects = temporary.appendingPathComponent(target, isDirectory: true)
       try manager.createDirectory(at: objects, withIntermediateDirectories: false)
       for module in modules {
-        try compile(module, target: target, root: root, objects: objects, compiler: compiler)
+        try compile(module, target: target, root: root, objects: objects, compiler: compiler, queue: queue)
       }
       print("Compiled TarwinProbeKernel and TarwinProbeVerified: \(target)")
     }

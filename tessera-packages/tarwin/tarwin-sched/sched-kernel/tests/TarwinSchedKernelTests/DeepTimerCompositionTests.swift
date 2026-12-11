@@ -273,6 +273,42 @@ final class DeepTimerCompositionTests: XCTestCase {
     }
   }
 
+  func testIdentityBindingRequiresTheExactSchedulerTokenAndLiveRegistration() throws {
+    try withLane { lane in
+      XCTAssertNil(kernelSchedulerDeepDeadlineToken(on: -1))
+      XCTAssertNil(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: -1))
+
+      let wrongToken = try XCTUnwrap(lane.registerDeadlineSource(token: 7, domain: .monotonic))
+      XCTAssertNil(KernelSchedulerDeepDeadlineBinding(cpu: 0, key: wrongToken, lane: lane))
+
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      XCTAssertEqual(binding.token, (UInt64(1) << 63) | 1)
+      XCTAssertTrue(binding.isValid(in: lane))
+      XCTAssertNil(KernelSchedulerDeepDeadlineBinding(cpu: 1, key: binding.key, lane: lane))
+
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(120),
+          clock: clock, hardware: &hardware),
+        .programmed(120))
+      XCTAssertEqual(hardware.programmed, 120)
+
+      XCTAssertTrue(withdrawKernelSchedulerDeadlineSource(lane: &lane, binding: binding))
+      XCTAssertFalse(binding.isValid(in: lane))
+      XCTAssertFalse(withdrawKernelSchedulerDeadlineSource(lane: &lane, binding: binding))
+      XCTAssertFalse(
+        publishKernelSchedulerWake(lane: &lane, binding: binding, schedulerWake: .atMonotonic(200)))
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(200),
+          clock: clock, hardware: &hardware),
+        .refused)
+      XCTAssertEqual(hardware.programmed, 120)
+    }
+  }
+
   /// Publish the scheduler's one coalesced source beside a full fixed center.
   /// The operation repairs indexed heaps only; it never scans timer-object or
   /// thread queues, so the measurement is a function of the fixed center

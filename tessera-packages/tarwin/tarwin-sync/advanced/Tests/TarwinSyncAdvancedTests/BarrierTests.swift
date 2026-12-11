@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -96,6 +97,40 @@ private final class ArrivalResults: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return (completed, queued, other)
+  }
+}
+
+private final class BarrierArriveResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: BarrierArriveResult?
+
+  func store(_ result: BarrierArriveResult) {
+    lock.lock()
+    value = result
+    lock.unlock()
+  }
+
+  func load() -> BarrierArriveResult? {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+}
+
+private final class BarrierBoolBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = false
+
+  func store(_ result: Bool) {
+    lock.lock()
+    value = result
+    lock.unlock()
+  }
+
+  func load() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
   }
 }
 
@@ -246,6 +281,69 @@ final class BarrierTests: XCTestCase {
       fixture.barrier.arrive(thread: 4, context: 104, release: { wakes.append($0) }),
       .completed(generation: 1, releases: 1))
     XCTAssertEqual(wakes.map(\.thread), [3])
+  }
+
+  /// The caller-shaped pause belongs to the short outer gate, not to
+  /// rendezvous waiting. Completion's release publication is inside that gate,
+  /// so contenders started there can make progress only through the shaped
+  /// spinlock retry. The same edge exercises both arrival and cancellation
+  /// gate admission without making waiting itself a spin.
+  func testStateGatePauseShapesArrivalAndCancellationContentionOnly() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 2))
+    var fastPauses = 0
+    guard case .queued(let completedTicket) = fixture.barrier.arrive(
+      pause: { fastPauses += 1 },
+      thread: 1, context: 101)
+    else { return XCTFail("first arrival did not queue") }
+    XCTAssertEqual(fastPauses, 0)
+
+    let arrivalPauses = Atomic<Int>(0)
+    let cancelPauses = Atomic<Int>(0)
+    let arrivalResult = BarrierArriveResultBox()
+    let cancelResult = BarrierBoolBox()
+    let arriver = Thread {
+      arrivalResult.store(fixture.barrier.arrive(
+        pause: { arrivalPauses.wrappingAdd(1, ordering: .relaxed) },
+        thread: 3, context: 103))
+    }
+    let canceller = Thread {
+      cancelResult.store(fixture.barrier.cancel(
+        pause: { cancelPauses.wrappingAdd(1, ordering: .relaxed) },
+        completedTicket))
+    }
+    var observedArrivalPauseInsideGate = false
+    var observedCancelPauseInsideGate = false
+
+    XCTAssertEqual(
+      fixture.barrier.arrive(thread: 2, context: 102, release: { _ in
+        arriver.start()
+        canceller.start()
+        var spins = 0
+        while (arrivalPauses.load(ordering: .relaxed) == 0
+          || cancelPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+        {
+          spins += 1
+        }
+        observedArrivalPauseInsideGate = arrivalPauses.load(ordering: .relaxed) != 0
+        observedCancelPauseInsideGate = cancelPauses.load(ordering: .relaxed) != 0
+      }),
+      .completed(generation: 0, releases: 1))
+    while !arriver.isFinished || !canceller.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertTrue(observedArrivalPauseInsideGate)
+    XCTAssertTrue(observedCancelPauseInsideGate)
+    XCTAssertGreaterThan(arrivalPauses.load(ordering: .relaxed), 0)
+    XCTAssertGreaterThan(cancelPauses.load(ordering: .relaxed), 0)
+    XCTAssertFalse(cancelResult.load())
+    guard case .queued(let successor) = try XCTUnwrap(arrivalResult.load()) else {
+      return XCTFail("gate contender did not enter the successor generation")
+    }
+    XCTAssertTrue(fixture.barrier.cancel(successor))
+    XCTAssertEqual(
+      fixture.barrier.snapshot(),
+      KernelBarrierSnapshot(generation: 1, parties: 2, arrived: 0, queued: 0))
   }
 
   func testInterruptFormsMaskExactlyTheOuterCompositionEdges() throws {

@@ -409,9 +409,21 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNotNil(lanes.lane(on: 0))
     XCTAssertNotNil(lanes.lane(on: 1))
     XCTAssertNil(lanes.lane(on: 2))
-    XCTAssertNotNil(lanes.schedulerSource(on: 0))
-    XCTAssertNotNil(lanes.schedulerSource(on: 1))
+    let source0 = try XCTUnwrap(lanes.schedulerSource(on: 0))
+    let source1 = try XCTUnwrap(lanes.schedulerSource(on: 1))
     XCTAssertNil(lanes.schedulerSource(on: 2))
+    let lane0 = try XCTUnwrap(lanes.lane(on: 0))
+    let lane1 = try XCTUnwrap(lanes.lane(on: 1))
+    XCTAssertEqual(
+      lane0.pointee.deadlineSourceToken(source0),
+      HostedKernelTimerLanes.schedulerToken(on: 0))
+    XCTAssertEqual(
+      lane1.pointee.deadlineSourceToken(source1),
+      HostedKernelTimerLanes.schedulerToken(on: 1))
+    XCTAssertNotEqual(source0, source1)
+    XCTAssertEqual(lanes.schedulerBinding(on: 0)?.token, HostedKernelTimerLanes.schedulerToken(on: 0))
+    XCTAssertEqual(lanes.schedulerBinding(on: 1)?.cpu, 1)
+    XCTAssertNil(lanes.schedulerBinding(on: 2))
   }
 
   /// Timer-retention evidence is copied beside the governor's rows rather

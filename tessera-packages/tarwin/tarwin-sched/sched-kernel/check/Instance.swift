@@ -158,6 +158,43 @@ public func checkDeepSchedulerSourceRegistration(
   unsafe registerKernelSchedulerDeadlineSource(lane: &lane.pointee, token: token) != nil ? 1 : 0
 }
 
+// Instantiate the identity-carrying registration, validation and publication
+// forms. The value is compile evidence only; the bit pattern merely keeps the
+// result dependent on every operation.
+public func checkDeepSchedulerIdentityBindingInstance(
+  _ lane: UnsafeMutablePointer<DeepTimerLane>, _ cpu: Int,
+  _ clocks: UnsafePointer<SystemClocks>
+) -> UInt64 {
+  guard let binding = unsafe registerKernelSchedulerDeadlineSource(lane: &lane.pointee, cpu: cpu)
+  else { return 0 }
+  var seen = binding.token
+  if unsafe binding.isValid(in: lane.pointee) { seen &+= 1 }
+  var hardware = CheckDeepHardware()
+  if unsafe publishKernelSchedulerWake(
+    lane: &lane.pointee, binding: binding, schedulerWake: .atMonotonic(40))
+  {
+    seen &+= 2
+  }
+  switch unsafe programKernelSchedulerWake(
+    lane: &lane.pointee, binding: binding, schedulerWake: .none,
+    clock: clocks.pointee, hardware: &hardware)
+  {
+  case .programmed(let deadline): seen &+= deadline ?? 4
+  case .unavailable: seen &+= 8
+  case .refused: seen &+= 16
+  }
+  if let revalidated = unsafe KernelSchedulerDeepDeadlineBinding(
+    cpu: cpu, key: binding.key, lane: lane.pointee),
+    revalidated.token == kernelSchedulerDeepDeadlineToken(on: cpu)
+  {
+    seen &+= 32
+  }
+  if unsafe withdrawKernelSchedulerDeadlineSource(lane: &lane.pointee, binding: binding) {
+    seen &+= 64
+  }
+  return seen
+}
+
 // Instantiate the pinned energy-boot composition and every accessor a kernel
 // boot uses. All storage is caller supplied exactly as in the kernel; the
 // function is compiled, never run, so nil and zero are only a control-flow
