@@ -7,9 +7,14 @@ private final class TaskMappings: HostedTaskMappings {
   var commands: [HostedMapCommand] = []
   var fail = false
   var failMapAt: UInt64?
+  var failNextMapAt: UInt64?
   var snapshotCommand: ((UInt64, UInt64) throws -> HostedMemoryEntry)?
 
   func map(_ command: HostedMapCommand) throws {
+    if command.address == failNextMapAt {
+      failNextMapAt = nil
+      throw TransportError.unavailable
+    }
     if fail || command.address == failMapAt { throw TransportError.unavailable }
     commands.append(command)
   }
@@ -77,6 +82,91 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(try space.fault(address: 2 * page, access: .read) == .mapped)
   #expect(reads == 1)
   #expect(task.commands[0].entry === task.commands[1].entry)
+  #expect(space.footprint == page)
+}
+
+@Test func writableFileReadFaultSharesCacheAndWriteUpgradesToPrivateCopy() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(8 * page), task: task)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    buffer.initializeMemory(as: UInt8.self, repeating: 31)
+    return buffer.count
+  }
+  let rw: HostedProtection = [.read, .write]
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  try space.reserveFile(address: 2 * page, size: page, backing: backing, offset: 0, protection: rw)
+
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  #expect(try space.fault(address: 2 * page, access: .read) == .mapped)
+  #expect(reads == 1)
+  #expect(task.commands.count == 2)
+  #expect(task.commands[0].entry === task.commands[1].entry)
+  #expect(task.commands[0].protection == .read)
+  #expect(space.footprint == page)
+
+  #expect(try space.fault(address: page, access: .write) == .mapped)
+  #expect(reads == 1)
+  #expect(task.commands.count == 2)
+  let upgraded = try #require(task.commands.first { $0.address == page })
+  #expect(upgraded.protection == rw)
+  #expect(upgraded.entry !== task.commands.first { $0.address == 2 * page }?.entry)
+  #expect(space.footprint == 2 * page)
+
+  let writable = try upgraded.entry.mapLocally(protection: rw)
+  let pointer = try #require(UnsafeMutableRawPointer(bitPattern: UInt(writable.address)))
+  #expect(pointer.load(as: UInt8.self) == 31)
+  try [UInt8(77)].withUnsafeBytes { try writable.write($0) }
+  #expect(pointer.load(as: UInt8.self) == 77)
+  #expect(try space.fault(address: page, access: .write) == .notPresentOnHost)
+}
+
+@Test func failedWriteUpgradeRestoresCleanFileMappingAndCanRetry() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    return buffer.count
+  }
+  let rw: HostedProtection = [.read, .write]
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  let clean = try #require(task.commands.first)
+
+  task.failNextMapAt = page
+  #expect(throws: TransportError.unavailable) { try space.fault(address: page, access: .write) }
+  #expect(task.commands.count == 1)
+  #expect(task.commands.first?.entry === clean.entry)
+  #expect(task.commands.first?.protection == .read)
+  #expect(space.footprint == page)
+
+  #expect(try space.fault(address: page, access: .write) == .mapped)
+  #expect(reads == 1)
+  #expect(task.commands.first?.entry !== clean.entry)
+  #expect(task.commands.first?.protection == rw)
+}
+
+@Test func writableFileCleanReadIsReclaimableBeforeWriteUpgrade() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  let backing = HostedFileBacking(size: page) { _, buffer in buffer.count }
+  let rw: HostedProtection = [.read, .write]
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  #expect(space.footprint == page)
+  let spaces = [HostedPressureAddressSpace(id: 1, band: 0, limit: 0, space: space)]
+  #expect(try HostedJetsam.handle(.warning, addressSpaces: spaces,
+    signal: { _, _ in }, reclaimed: { false }, terminate: { _ in Issue.record("unexpected jetsam") })
+    == .noAction)
+  #expect(space.footprint == 0)
+  #expect(task.commands.isEmpty)
+  #expect(try space.fault(address: page, access: .write) == .mapped)
+  #expect(task.commands.last?.protection == rw)
   #expect(space.footprint == page)
 }
 

@@ -79,6 +79,20 @@ public final class HostedFileBacking {
   fileprivate func page(at offset: UInt64, writable: Bool) throws -> HostedMemoryEntry {
     try lock.withLock {
       if !writable, let page = pages[offset]?.entry { return page }
+      if writable, let clean = pages[offset]?.entry {
+        // A write after a read upgrades the already authenticated cache page.
+        // Copying that page avoids a second pager read and, more importantly,
+        // makes the private copy descend from exactly the bytes the reader
+        // was shown rather than from a later backing-scan result.
+        let copy = try HostedMemoryEntry.anonymous(size: hostedPageSize)
+        let source = try clean.mapLocally(protection: .read)
+        let destination = try copy.mapLocally(protection: [.read, .write])
+        guard let sourceBase = UnsafeRawPointer(bitPattern: UInt(source.address)),
+          let destinationBase = UnsafeMutableRawPointer(bitPattern: UInt(destination.address))
+        else { throw HostedMemoryError.invalidRange }
+        destinationBase.copyMemory(from: sourceBase, byteCount: Int(hostedPageSize))
+        return copy
+      }
       var bytes = [UInt8](repeating: 0, count: Int(hostedPageSize))
       let valid = Int(min(hostedPageSize, size - offset))
       let count = try bytes.withUnsafeMutableBytes { try read(offset, $0) }
@@ -108,18 +122,29 @@ public final class HostedAddressSpace {
     let protection: HostedProtection
   }
 
+  private struct FilePageBacking {
+    let backing: HostedFileBacking
+    let offset: UInt64
+    let protection: HostedProtection
+  }
+
   private final class Mapping {
     let command: HostedMapCommand
     let charged: Bool
     let cleanSince: UInt64?
     let privateFilePage: Bool
+    let filePage: FilePageBacking?
     var protections: [(range: Range<UInt64>, access: HostedProtection)]
 
-    init(command: HostedMapCommand, charged: Bool, cleanSince: UInt64?, privateFilePage: Bool) {
+    init(
+      command: HostedMapCommand, charged: Bool, cleanSince: UInt64?, privateFilePage: Bool,
+      filePage: FilePageBacking? = nil
+    ) {
       self.command = command
       self.charged = charged
       self.cleanSince = cleanSince
       self.privateFilePage = privateFilePage
+      self.filePage = filePage
       protections = [(command.address..<(command.address + command.size), command.protection)]
     }
 
@@ -315,12 +340,14 @@ public final class HostedAddressSpace {
     try lock.withLock {
       guard access == .read || access == .write || access == .execute else { return .protection }
       if let mapped = mapping(containing: address) {
-        return mapped.protection(at: address).access.contains(access) ? .notPresentOnHost : .protection
+        if mapped.protection(at: address).access.contains(access) { return .notPresentOnHost }
+        if access == .write, try upgradeFileWrite(mapped) != nil { return .mapped }
+        return .protection
       }
       if guardIndex.find(containing: address) != nil { return .protection }
       guard let file = fileIndex.find(containing: address) else { return .unmapped }
       guard file.protection.contains(access) else { return .protection }
-      _ = try pageIn(address, from: file)
+      _ = try pageIn(address, from: file, access: access)
       return .mapped
     }
   }
@@ -380,7 +407,7 @@ public final class HostedAddressSpace {
       let end = address + UInt64(count)
       var cursor = address
       while cursor < end {
-        let mapped: Mapping
+        var mapped: Mapping
         if let resident = mapping(containing: cursor) {
           mapped = resident
         } else {
@@ -388,7 +415,12 @@ public final class HostedAddressSpace {
             throw HostedMemoryError.invalidRange
           }
           guard file.protection.contains(access) else { throw HostedMemoryError.invalidProtection }
-          mapped = try pageIn(cursor, from: file)
+          mapped = try pageIn(cursor, from: file, access: access)
+        }
+        if access == .write, !mapped.protection(at: cursor).access.contains(.write),
+          let upgraded = try upgradeFileWrite(mapped)
+        {
+          mapped = upgraded
         }
         let command = mapped.command
         let span = mapped.protection(at: cursor)
@@ -410,17 +442,54 @@ public final class HostedAddressSpace {
     mappingIndex.find(containing: address)
   }
 
-  private func pageIn(_ address: UInt64, from file: FileRegion) throws -> Mapping {
+  private func pageIn(_ address: UInt64, from file: FileRegion, access: HostedProtection) throws -> Mapping {
     let pageAddress = address & ~(hostedPageSize - 1)
     let offset = file.offset + (pageAddress - file.range.lowerBound)
-    let writable = file.protection.contains(.write)
-    let entry = try file.backing.page(at: offset, writable: writable)
+    // Writable file reservations are private copies at the first write, not
+    // at the first read: a read publishes the shared clean cache page, while
+    // write access takes the copy-on-write upgrade in `upgradeFileWrite`.
+    let privateCopy = access == .write && file.protection.contains(.write)
+    let entry = try file.backing.page(at: offset, writable: privateCopy)
+    let protection = privateCopy ? file.protection : HostedProtection.read
     let command = try HostedMapCommand(
-      address: pageAddress, size: hostedPageSize, entry: entry, protection: file.protection)
+      address: pageAddress, size: hostedPageSize, entry: entry, protection: protection)
+    let filePage = FilePageBacking(backing: file.backing, offset: offset, protection: file.protection)
     let mapping = Mapping(command: command, charged: true,
-      cleanSince: writable ? nil : DispatchTime.now().uptimeNanoseconds, privateFilePage: writable)
+      cleanSince: privateCopy ? nil : DispatchTime.now().uptimeNanoseconds,
+      privateFilePage: privateCopy, filePage: privateCopy ? nil : filePage)
     try install(mapping)
     return mapping
+  }
+
+  /// Replace a clean shared file-cache page by its private writable copy. The
+  /// host unmap and replacement map are one locked memory-owner operation;
+  /// if installation fails the original clean mapping is restored before the
+  /// error escapes, so no fault can observe a hole that metadata still calls
+  /// present.
+  private func upgradeFileWrite(_ mapping: Mapping) throws -> Mapping? {
+    guard let filePage = mapping.filePage, !mapping.privateFilePage,
+      filePage.protection.contains(.write)
+    else { return nil }
+    let entry = try filePage.backing.page(at: filePage.offset, writable: true)
+    let command = try HostedMapCommand(
+      address: mapping.command.address, size: mapping.command.size, entry: entry,
+      protection: filePage.protection)
+    let upgraded = Mapping(command: command, charged: mapping.charged, cleanSince: nil,
+      privateFilePage: true)
+    let address = mapping.command.address
+    guard pins[address] == nil else { throw HostedMemoryError.pinned }
+    try task.unmap(address: address, size: mapping.command.size)
+    do {
+      try task.map(command)
+    } catch {
+      do { try task.map(mapping.command) } catch { throw HostedMemoryError.rollbackFailed }
+      throw error
+    }
+    mappingIndex.remove(base: address)
+    let range = address..<(address + command.size)
+    guard mappingIndex.insert(range, element: upgraded) else { throw HostedMemoryError.rollbackFailed }
+    mappings[address] = upgraded
+    return upgraded
   }
 
   public func unmap(address: UInt64, size: UInt64) throws {

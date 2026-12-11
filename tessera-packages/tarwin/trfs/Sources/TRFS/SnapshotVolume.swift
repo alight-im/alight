@@ -773,7 +773,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     else { return nil }
     let length = h.value
     let bytes = unsafe Array(p[..<Int(length)])
-    return bytes.withUnsafeBytes { unsafe Self.validTarget($0) } ? bytes : nil
+    return Self.validLinkTarget(bytes) ? bytes : nil
   }
 #endif
   /// Copy one symlink target into walk scratch. The fixed volume metadata page
@@ -788,7 +788,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard count <= output.count, blank(count, 4096) else { return nil }
     for index in 0..<count { unsafe output[index] = p[index] }
     guard let base = output.baseAddress else { return nil }
-    return unsafe Self.validTarget(UnsafeRawBufferPointer(start: base, count: count)) ? count : nil
+    return unsafe Self.validLinkTargetBytes(UnsafeRawBufferPointer(start: base, count: count)) ? count : nil
   }
 #if !hasFeature(Embedded)
   /// Authenticate and return one symbolic link's exact relative target in one
