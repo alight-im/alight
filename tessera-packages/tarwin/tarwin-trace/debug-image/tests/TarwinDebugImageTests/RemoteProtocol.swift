@@ -35,7 +35,11 @@ private func runBytes(
   textOffset: UInt64? = nil,
   dataOffset: UInt64? = nil,
   reliableTransport: Bool = false,
-  targetArchitecture: DebugTargetArchitecture? = nil
+  targetArchitecture: DebugTargetArchitecture? = nil,
+  threadCount: UInt64 = 1,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   var session = session
@@ -47,6 +51,9 @@ private func runBytes(
       machine.registers[Int(index)] = byte
       return true
     },
+    threadRegisterByte: threadRegisterByte,
+    setThreadRegisterByte: setThreadRegisterByte,
+    threadProgramCounter: threadProgramCounter,
     readMemory: { address in
       if let readMemoryOverride { return readMemoryOverride(address) }
       return address < machine.memory.count ? machine.memory[Int(address)] : nil
@@ -84,6 +91,7 @@ private func runBytes(
       return index < xml.count ? xml[Int(index)] : nil
     },
     targetArchitecture: targetArchitecture,
+    threadCount: threadCount,
     registerSpan: { number in
       targetArchitecture?.registerSpan(number)
     },
@@ -95,9 +103,17 @@ private func runBytes(
 }
 
 private func run(
-  _ text: String, _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop
+  _ text: String, _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop,
+  threadCount: UInt64 = 1,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil
 ) -> (DebugPacketResult, [UInt8]) {
-  runBytes(packetBytes(text), &machine, xml: xml, session: session)
+  runBytes(
+    packetBytes(text), &machine, xml: xml, session: session,
+    threadCount: threadCount, threadRegisterByte: threadRegisterByte,
+    setThreadRegisterByte: setThreadRegisterByte,
+    threadProgramCounter: threadProgramCounter)
 }
 
 private func stoppedSession() -> RemoteStop {
@@ -112,9 +128,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;vContSupported+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;vContSupported+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -190,7 +206,7 @@ func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
     packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
   #expect(
     result.0 == .replied
-      && unpack(result.1) == "PacketSize=1000;vContSupported+;QStartNoAckMode+")
+      && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+")
 
   result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
@@ -209,7 +225,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;qXfer:features:read+;vContSupported+")
+  #expect(unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -863,4 +879,196 @@ func binaryMemoryReadRefusesMalformedOutOfRangeAndFailingReads() {
   result = run("xffffffffffffffff,2", &machine, session: session)
   #expect(unpack(result.1) == "E01")
   #expect(machine.memory[0x80] == 0x5a)
+}
+
+@Test
+func threadSuffixesAddressExplicitFramesWithoutChangingSelection() {
+  var machine = Machine(registers: [0xaa, 0xbb], memory: .init(repeating: 0, count: 16))
+  var frames: [[UInt8]] = [[1, 2], [3, 4]]
+  let readFrame: (UInt64, UInt64) -> UInt8? = { thread, offset in
+    guard thread >= 1, thread <= 2, offset < 2 else { return nil }
+    return frames[Int(thread - 1)][Int(offset)]
+  }
+  let writeFrame: (UInt64, UInt64, UInt8) -> Bool = { thread, offset, byte in
+    guard thread >= 1, thread <= 2, offset < 2 else { return false }
+    frames[Int(thread - 1)][Int(offset)] = byte
+    return true
+  }
+
+  var result = run(
+    "QThreadSuffixSupported", &machine, session: stoppedSession(),
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  result = run(
+    "qSupported", &machine, session: stoppedSession(), threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1)?.contains("QThreadSuffixSupported+") == true)
+  result = run(
+    "QThreadSuffixSupported", &machine, session: stoppedSession(),
+    threadRegisterByte: readFrame)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+
+  var session = stoppedSession()
+  session.threadSuffixEnabled = true
+  result = run(
+    "g;thread:1;", &machine, session: session, threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "0102")
+  result = run(
+    "g;thread:2;", &machine, session: session, threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "0304")
+  result = run(
+    "G0506;thread:2;", &machine, session: session, threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "OK")
+  #expect(frames[0] == [1, 2])
+  #expect(frames[1] == [5, 6])
+  #expect(machine.registers == [0xaa, 0xbb])
+
+  for malformed in ["g", "g;thread:0;", "g;thread:3;", "g;thread:2", "g;thread:2;x"] {
+    result = run(
+      malformed, &machine, session: session, threadCount: 2,
+      threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+    #expect(unpack(result.1) == "E01")
+  }
+  let partialFrame: (UInt64, UInt64) -> UInt8? = { thread, offset in
+    guard !(thread == 1 && offset == 1) else { return nil }
+    return readFrame(thread, offset)
+  }
+  result = run(
+    "g;thread:1;", &machine, session: session, threadCount: 2,
+    threadRegisterByte: partialFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "E01")
+}
+
+@Test
+func threadSuffixesApplyToSingleRegisterPacketsInArchitectureLayout() {
+  let architecture: DebugTargetArchitecture = .x64
+  let byteCount = Int(architecture.registerBytes)
+  var machine = Machine(
+    registers: .init(repeating: 0xaa, count: byteCount), memory: .init(repeating: 0, count: 16))
+  var frames: [[UInt8]] = [
+    .init(repeating: 0x11, count: byteCount),
+    .init(repeating: 0x22, count: byteCount),
+  ]
+  let readFrame: (UInt64, UInt64) -> UInt8? = { thread, offset in
+    guard thread >= 1, thread <= 2, offset < UInt64(byteCount) else { return nil }
+    return frames[Int(thread - 1)][Int(offset)]
+  }
+  let writeFrame: (UInt64, UInt64, UInt8) -> Bool = { thread, offset, byte in
+    guard thread >= 1, thread <= 2, offset < UInt64(byteCount) else { return false }
+    frames[Int(thread - 1)][Int(offset)] = byte
+    return true
+  }
+  guard let span = architecture.registerSpan(architecture.programCounter) else {
+    Issue.record("x64 must describe its program counter")
+    return
+  }
+  for index in 0..<Int(span.bytes) {
+    frames[1][Int(span.offset) + index] = UInt8(index + 1)
+  }
+
+  var session = stoppedSession()
+  session.threadSuffixEnabled = true
+  let number = String(architecture.programCounter, radix: 16)
+  var result = runBytes(
+    packetBytes("p\(number);thread:2;"), &machine, session: session,
+    targetArchitecture: architecture, threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "0102030405060708")
+
+  let written = "8070605040302010"
+  result = runBytes(
+    packetBytes("P\(number)=\(written);thread:2;"), &machine, session: session,
+    targetArchitecture: architecture, threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "OK")
+  let expected: [UInt8] = [0x80, 0x70, 0x60, 0x50, 0x40, 0x30, 0x20, 0x10]
+  for index in 0..<Int(span.bytes) {
+    #expect(frames[1][Int(span.offset) + index] == expected[index])
+  }
+  #expect(frames[0][Int(span.offset)] == 0x11)
+  #expect(machine.registers[Int(span.offset)] == 0xaa)
+
+  result = runBytes(
+    packetBytes("qThreadStopInfo2"), &machine, session: session,
+    targetArchitecture: architecture, threadCount: 2,
+    threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+  let repeatedTwos = String(repeating: "22", count: 8)
+  #expect(
+    unpack(result.1)
+      == "T056:\(repeatedTwos);7:\(repeatedTwos);10:8070605040302010;thread:2;")
+
+  let partialFrame: (UInt64, UInt64) -> UInt8? = { thread, offset in
+    guard offset != span.offset else { return nil }
+    return readFrame(thread, offset)
+  }
+  result = runBytes(
+    packetBytes("p\(number);thread:2;"), &machine, session: session,
+    targetArchitecture: architecture, threadCount: 2,
+    threadRegisterByte: partialFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "E01")
+  result = runBytes(
+    packetBytes("qThreadStopInfo2"), &machine, session: session,
+    targetArchitecture: architecture, threadCount: 2,
+    threadRegisterByte: partialFrame, setThreadRegisterByte: writeFrame)
+  #expect(unpack(result.1) == "T05thread:2;")
+  result = runBytes(
+    packetBytes("qThreadStopInfo1"), &machine, session: session,
+    targetArchitecture: architecture, threadCount: 2,
+    threadRegisterByte: partialFrame, setThreadRegisterByte: writeFrame)
+  let repeatedSelectedBytes = String(repeating: "aa", count: 8)
+  #expect(
+    unpack(result.1)
+      == "T056:\(repeatedSelectedBytes);7:\(repeatedSelectedBytes);10:\(repeatedSelectedBytes);thread:1;")
+}
+
+@Test
+func stopRepliesEnumerateThreadsAndParallelProgramCounters() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var result = run(
+    "QListThreadsInStopReply", &machine, session: stoppedSession(), threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  result = run(
+    "QListThreadsInStopReply", &machine, session: stoppedSession(), threadCount: 395)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  result = run(
+    "QListThreadsInStopReply", &machine, session: stoppedSession(), threadCount: 396)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run(
+    "QListThreadsInStopReply", &machine, session: stoppedSession(), threadCount: 4096)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+
+  var session = stoppedSession()
+  session.listThreadsInStopReply = true
+  result = run(
+    "?", &machine, session: session, threadCount: 3,
+    threadProgramCounter: { thread in
+      switch thread {
+      case 1: return 0x1000
+      case 2: return 0x2000
+      case 3: return 0x3000
+      default: return nil
+      }
+    })
+  #expect(
+    unpack(result.1)
+      == "T05threads:1,2,3;thread-pcs:1000,2000,3000;thread:1;")
+
+  result = run("?", &machine, session: session, threadCount: 3)
+  #expect(unpack(result.1) == "T05threads:1,2,3;thread:1;")
+  result = run(
+    "?", &machine, session: session, threadCount: 3,
+    threadProgramCounter: { thread in thread == 2 ? nil : 0x1000 })
+  #expect(unpack(result.1) == "T05threads:1,2,3;thread:1;")
+
+  var directOutput: [UInt8] = []
+  replyStop(thread: 0, listThreads: true) { directOutput.append($0) }
+  #expect(unpack(directOutput) == "T05threads:1;thread:1;")
+  directOutput.removeAll()
+  replyStop(
+    thread: 0, listThreads: true, threadProgramCounter: { thread in thread == 1 ? 0x40 : nil }
+  ) { directOutput.append($0) }
+  #expect(unpack(directOutput) == "T05threads:1;thread-pcs:40;thread:1;")
 }

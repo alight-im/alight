@@ -52,6 +52,9 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   setRegisterByte: (UInt64, UInt8) -> Bool,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   readMemory: (UInt64) -> UInt8?,
   writeMemory: (UInt64, UInt8) -> Bool,
   continueAll: () -> Bool,
@@ -96,6 +99,9 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
     registerBytes: registerBytes,
     getRegisterByte: getRegisterByte,
     setRegisterByte: setRegisterByte,
+    threadRegisterByte: threadRegisterByte,
+    setThreadRegisterByte: setThreadRegisterByte,
+    threadProgramCounter: threadProgramCounter,
     readMemory: readMemory,
     writeMemory: writeMemory,
     continueAll: continueAll,
@@ -140,9 +146,13 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
   line: PolledSerial16550<Registers>,
   transport: inout DebugTransport,
   output: inout DebugOutputBuffer,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   resumeAll: () -> Void
 ) -> Bool {
-  let published = transport.machineStopped(thread: thread, cause: cause) { output.write($0) }
+  let published = transport.machineStopped(
+    thread: thread, cause: cause, threadCount: threadCount,
+    threadProgramCounter: threadProgramCounter) { output.write($0) }
   if output.overflowed {
     transport.disconnect(resumeAll: resumeAll)
     output.removeAll()
@@ -218,6 +228,8 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   line: PolledSerial16550<Registers>,
   transport: inout DebugTransport,
   output: inout DebugOutputBuffer,
@@ -228,7 +240,9 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
     targetArchitecture: targetArchitecture,
     registerBytes: registerBytes,
     getRegisterByte: getRegisterByte,
-    registerSpan: registerSpan) { output.write($0) }
+    registerSpan: registerSpan,
+    threadCount: threadCount,
+    threadProgramCounter: threadProgramCounter) { output.write($0) }
   if output.overflowed {
     transport.disconnect(resumeAll: resumeAll)
     output.removeAll()

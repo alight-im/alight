@@ -1262,6 +1262,212 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 472(%rip)
 .Lprobe_xfd_done:
+    /* Vector-register data is entry evidence independent of the component
+     * controls above.  Capture the legacy x87 environment before touching
+     * vector state.  FNSTENV also masks x87 exceptions after storing, but
+     * every word this proof uses has already been written to memory.  The
+     * protected-mode environment layout has control, status and full tag
+     * words at byte offsets 0, 4 and 8; bytes 12...27 are the exception
+     * instruction/data pointer, selector and opcode residue ORed below. */
+    fnstenv probe_evidence_words + 1024(%rip)
+    movzwl probe_evidence_words + 1024(%rip), %eax
+    mov %rax, probe_evidence_words + 720(%rip)   /* 90: x87 control */
+    movzwl probe_evidence_words + 1028(%rip), %eax
+    mov %rax, probe_evidence_words + 728(%rip)   /* 91: x87 status */
+    movzwl probe_evidence_words + 1032(%rip), %eax
+    mov %rax, probe_evidence_words + 736(%rip)   /* 92: x87 tag */
+    mov probe_evidence_words + 1036(%rip), %r10  /* environment bytes 12...19 */
+    or probe_evidence_words + 1044(%rip), %r10   /* environment bytes 20...27 */
+    mov %r10, probe_evidence_words + 808(%rip)   /* 101: x87 exception OR */
+    stmxcsr probe_evidence_words + 1024(%rip)
+    mov probe_evidence_words + 1024(%rip), %eax
+    mov %rax, probe_evidence_words + 744(%rip)   /* 93: MXCSR */
+    /* Store each architectural xmm register and scalar-OR both qwords of its
+     * 128-bit lane.  The stores do not modify the lane file, so the complete
+     * reduction is exact even when a wider measurement below is absent. */
+    xor %r10d, %r10d
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    movdqu %xmm\n, probe_evidence_words + 1024(%rip)
+    or probe_evidence_words + 1024(%rip), %r10
+    or probe_evidence_words + 1032(%rip), %r10
+.endr
+    mov %r10, probe_evidence_words + 752(%rip)   /* 94: xmm OR */
+    /* Wider lanes are measurable only after opening the machine's valid user
+     * XCR0 components.  This is measurement, not entry composition: word 57
+     * already records the inherited control, and the measurement closes both
+     * XCR0 and OSXSAVE again before the probe's first Swift-visible state. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_vector_measurement_done
+    mov $0xd, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r13d                 /* valid user XCR0 components */
+    mov %edx, %r11d
+    /* XFD itself has already been sampled.  Clear it while measuring so a
+     * deliberately poisoned lazy-AMX control cannot fault the tile-config
+     * sample on a positive-failure kernel. */
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x10, %eax                /* XFD */
+    jz .Lprobe_measurement_xfd_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1c4, %ecx
+    wrmsr
+.Lprobe_measurement_xfd_done:
+    mov %cr4, %rax
+    bts $18, %rax                   /* OSXSAVE */
+    mov %rax, %cr4
+    mov %r13d, %eax
+    mov %r11d, %edx
+    xor %ecx, %ecx
+    xsetbv
+    /* XSAVE's fixed legacy region exposes the physical x87/MMX storage lane
+     * even though FNINIT has tagged every register empty.  Request only
+     * component zero so the frame is the fixed 576-byte legacy/header form;
+     * each 80-bit register occupies bytes 32+16n through 41+16n.  Reduce its
+     * low qword and high word exactly. */
+    mov $1, %eax                    /* x87 component only */
+    xor %edx, %edx
+    xsave64 probe_evidence_words + 1024(%rip)
+    xor %r10d, %r10d
+.irp n,0,1,2,3,4,5,6,7
+    or probe_evidence_words + 1056 + (16 * \n)(%rip), %r10
+    movzwl probe_evidence_words + 1064 + (16 * \n)(%rip), %eax
+    or %rax, %r10
+.endr
+    mov %r10, probe_evidence_words + 800(%rip)   /* 100: x87 data OR */
+    /* AVX's 256-bit lane file: four qwords from each ymm register. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x10000000, %ecx          /* AVX */
+    jz .Lprobe_ymm_sampled
+    test $4, %r13d                  /* XCR0 component 2 */
+    jz .Lprobe_ymm_sampled
+    xor %r10d, %r10d
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vmovdqu %ymm\n, probe_evidence_words + 1024(%rip)
+    or probe_evidence_words + 1024(%rip), %r10
+    or probe_evidence_words + 1032(%rip), %r10
+    or probe_evidence_words + 1040(%rip), %r10
+    or probe_evidence_words + 1048(%rip), %r10
+.endr
+    mov %r10, probe_evidence_words + 760(%rip)   /* 95: ymm OR */
+.Lprobe_ymm_sampled:
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_measurement_close
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d                 /* AVX-512 evidence */
+    mov %ecx, %r14d                 /* protection-key evidence */
+    mov %edx, %r15d                 /* AMX evidence */
+    /* AVX-512's complete component triple is required before the wide lane
+     * can carry Tarwin machine state.  Reduce all eight qwords of every zmm
+     * register, then every architectural opmask word exposed by AVX512F. */
+    mov %r13d, %eax
+    and $0xe0, %eax
+    cmp $0xe0, %eax
+    jne .Lprobe_zmm_sampled
+    test $0x10000, %r12d            /* AVX512F */
+    jz .Lprobe_zmm_sampled
+    xor %r10d, %r10d
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vmovdqu64 %zmm\n, probe_evidence_words + 1024(%rip)
+    or probe_evidence_words + 1024(%rip), %r10
+    or probe_evidence_words + 1032(%rip), %r10
+    or probe_evidence_words + 1040(%rip), %r10
+    or probe_evidence_words + 1048(%rip), %r10
+    or probe_evidence_words + 1056(%rip), %r10
+    or probe_evidence_words + 1064(%rip), %r10
+    or probe_evidence_words + 1072(%rip), %r10
+    or probe_evidence_words + 1080(%rip), %r10
+.endr
+    mov %r10, probe_evidence_words + 768(%rip)   /* 96: zmm OR */
+    /* Measure opmask state through its XSAVE component rather than through a
+     * mask-move instruction subset.  The component is the architectural
+     * eight-register 64-byte file even on a machine whose AVX512BW subset
+     * cannot move all sixty-four bits of one register in a single instruction;
+     * XSAVE component evidence, not instruction width, is the ownership
+     * boundary. */
+    mov $0xd, %eax
+    mov $5, %ecx                    /* opmask component */
+    cpuid
+    cmp $64, %eax
+    jb .Lprobe_opmask_xsave_done
+    mov %ebx, %r9d                  /* standard-format component offset */
+    lea 64(%rbx), %rax
+    cmp $3072, %rax                 /* bytes available after the 1 KiB line */
+    ja .Lprobe_opmask_xsave_done
+    mov $0x20, %eax                 /* XCR0 component 5 only */
+    xor %edx, %edx
+    xsave64 probe_evidence_words + 1024(%rip)
+    lea probe_evidence_words + 1024(%rip), %rdx
+    add %r9, %rdx
+    xor %r10d, %r10d
+    or 0(%rdx), %r10
+    or 8(%rdx), %r10
+    or 16(%rdx), %r10
+    or 24(%rdx), %r10
+    or 32(%rdx), %r10
+    or 40(%rdx), %r10
+    or 48(%rdx), %r10
+    or 56(%rdx), %r10
+    mov %r10, probe_evidence_words + 776(%rip)   /* 97: opmask OR */
+.Lprobe_opmask_xsave_done:
+.Lprobe_zmm_sampled:
+    /* PKRU is outside the fixed ordinary vector image and inaccessible while
+     * PKE is closed.  Open the control only long enough to read the register;
+     * the zero-padding rule for an absent machine is the same as XSS/XFD. */
+    test $8, %r14d                  /* PKU */
+    jz .Lprobe_pkru_sampled
+    test $0x200, %r13d              /* XCR0 component 9 */
+    jz .Lprobe_pkru_sampled
+    mov %cr4, %rax
+    bts $22, %rax                   /* PKE */
+    mov %rax, %cr4
+    xor %ecx, %ecx
+    rdpkru
+    mov %rax, probe_evidence_words + 784(%rip)   /* 98: PKRU */
+.Lprobe_pkru_sampled:
+    /* AMX tile data itself is architecturally released, but its
+     * configuration is directly observable.  STTILECFG writes the 64-byte
+     * configuration; a nonzero palette/start-row/row/column byte anywhere in
+     * it survives this scalar reduction. */
+    test $0x1000000, %r15d          /* AMX-TILE */
+    jz .Lprobe_amx_sampled
+    mov %r13d, %eax
+    and $0x60000, %eax
+    cmp $0x60000, %eax
+    jne .Lprobe_amx_sampled
+    sttilecfg probe_evidence_words + 1024(%rip)
+    xor %r10d, %r10d
+    or probe_evidence_words + 1024(%rip), %r10
+    or probe_evidence_words + 1032(%rip), %r10
+    or probe_evidence_words + 1040(%rip), %r10
+    or probe_evidence_words + 1048(%rip), %r10
+    or probe_evidence_words + 1056(%rip), %r10
+    or probe_evidence_words + 1064(%rip), %r10
+    or probe_evidence_words + 1072(%rip), %r10
+    or probe_evidence_words + 1080(%rip), %r10
+    mov %r10, probe_evidence_words + 792(%rip)   /* 99: tile-config OR */
+.Lprobe_amx_sampled:
+.Lprobe_measurement_close:
+    mov $1, %eax
+    xor %edx, %edx
+    xor %ecx, %ecx
+    xsetbv
+    mov %cr4, %rax
+    btr $18, %rax                   /* OSXSAVE */
+    btr $22, %rax                   /* PKE */
+    mov %rax, %cr4
+.Lprobe_vector_measurement_done:
     mov %r8d, %eax
     and $13, %eax                   /* a persistent control exists */
     jz .Lprobe_speculation_done
@@ -1660,16 +1866,111 @@ function probe_enter_trampoline
     wrmsr
 .Lprobe_tsc_aux_poison_done:
     /* Positive vector-state-control residue.  Tarwin's admitted machine has
-     * XSAVE and AVX, so opening the architectural control long enough to
-     * remove AVX from XCR0 is safe in these few scalar instructions.  Then
-     * arm CR0.EM/TS while OSXSAVE remains open.  The copied trampoline must
-     * restore the boot vector baseline before its own XSETBV; the entered kernel's
-     * exact evidence is proof of that restoration rather than reset state. */
+     * XSAVE and AVX, so the data lane can be poisoned under XCR0=7 and every
+     * valid optional component before the final narrowing below.  CR0.EM/TS
+     * are armed immediately before the jump while OSXSAVE remains open.  The
+     * copied trampoline must restore the boot vector baseline before its own
+     * XSETBV; the entered kernel's exact evidence is proof of that restoration
+     * rather than reset state. */
     mov %cr4, %rax
     bts $9, %rax                    /* OSFXSR */
     bts $10, %rax                   /* OSXMMEXCPT */
     bts $18, %rax                   /* OSXSAVE */
     mov %rax, %cr4
+    /* Positive vector-data residue beside the control residue.  The x87
+     * control word is given a legal rounding/precision difference, FLD1
+     * makes the tag word non-empty, MXCSR receives sticky exception
+     * evidence, and every xmm/ymm lane is made nonzero.  The final narrowing
+     * to XCR0=3 below leaves AVX data physically intact while making it
+     * inaccessible: the trampoline must erase the lane, not merely close the
+     * component mask. */
+    fldcw probe_x87_poison_control(%rip)
+    fld1
+    ldmxcsr probe_mxcsr_poison(%rip)
+    mov $7, %eax                    /* x87, SSE and AVX */
+    xor %edx, %edx
+    xor %ecx, %ecx
+    xsetbv
+    vmovdqu probe_vector_poison(%rip), %ymm0
+.irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vmovdqu %ymm0, %ymm\n
+.endr
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lprobe_vector_poison_narrow
+    mov $0xd, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r13d                 /* valid user XCR0 components */
+    mov %edx, %r11d
+    mov %r13d, %eax
+    mov %r11d, %edx
+    xor %ecx, %ecx
+    xsetbv
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_vector_poison_narrow
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r12d                 /* AVX-512 evidence */
+    mov %ecx, %r14d                 /* protection-key evidence */
+    mov %edx, %r15d                 /* AMX evidence */
+    /* Where the complete wide-vector component triple exists, poison every
+     * zmm register and every opmask register as well.  Writing ymm above
+     * cannot reach these upper lanes, so they are independent positive
+     * evidence rather than a wider restatement of the same residue. */
+    mov %r13d, %eax
+    and $0xe0, %eax
+    cmp $0xe0, %eax
+    jne .Lprobe_opmask_poison_done
+    test $0x10000, %r12d            /* AVX512F */
+    jz .Lprobe_opmask_poison_done
+    vmovdqu64 probe_vector_poison(%rip), %zmm0
+.irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vmovdqa64 %zmm0, %zmm\n
+.endr
+    test $0x40000000, %r12d         /* AVX512BW: 64-bit opmask moves */
+    jz .Lprobe_opmask_poison_word
+    mov $-1, %rax
+.irp n,0,1,2,3,4,5,6,7
+    kmovq %rax, %k\n
+.endr
+    jmp .Lprobe_opmask_poison_done
+.Lprobe_opmask_poison_word:
+    mov $0xffff, %eax
+.irp n,0,1,2,3,4,5,6,7
+    kmovw %eax, %k\n
+.endr
+.Lprobe_opmask_poison_done:
+    /* User key rights are per-thread data-plane residue.  PKE was already
+     * armed as control residue at startup where PKU exists, so WRPKRU is
+     * architecturally legal here on exactly the machines that can carry the
+     * state across the jump. */
+    test $8, %r14d                  /* PKU */
+    jz .Lprobe_pkru_poison_done
+    test $0x200, %r13d              /* XCR0 component 9 */
+    jz .Lprobe_pkru_poison_done
+    mov $0x55555555, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    wrpkru
+.Lprobe_pkru_poison_done:
+    /* A one-row, one-byte tile in palette one is a minimal valid nonzero
+     * AMX composition.  Loading the configuration makes the architectural
+     * tile file live; TILERELEASE in the trampoline must erase both sides
+     * before the entered kernel can measure a zero configuration. */
+    test $0x1000000, %r15d          /* AMX-TILE */
+    jz .Lprobe_amx_poison_done
+    mov %r13d, %eax
+    and $0x60000, %eax
+    cmp $0x60000, %eax
+    jne .Lprobe_amx_poison_done
+    ldtilecfg probe_amx_poison_config(%rip)
+.Lprobe_amx_poison_done:
+.Lprobe_vector_poison_narrow:
     mov $3, %eax                    /* x87 and SSE, but not AVX */
     xor %edx, %edx
     xor %ecx, %ecx
@@ -2277,8 +2578,24 @@ probe_ap_code_end:
 #endif
 
 .section .data,"aw",@progbits
-.balign 8
-probe_evidence_words: .zero 720
+.balign 64
+probe_evidence_words: .zero 4096
+.balign 64
+probe_vector_poison:
+    .quad -1, -1, -1, -1, -1, -1, -1, -1
+.balign 4
+probe_x87_poison_control: .word 0x77f
+probe_mxcsr_poison: .long 0x3f
+.balign 64
+probe_amx_poison_config:
+    .byte 1, 0                      /* palette one, start row zero */
+    .zero 14
+    .short 1                        /* tmm0: one column byte */
+    .zero 14                        /* tmm1...tmm7 column bytes zero */
+    .zero 16                        /* reserved bytes 32...47 */
+    .byte 1                         /* tmm0: one row */
+    .zero 7                         /* tmm1...tmm7 rows zero */
+    .zero 8                         /* reserved bytes 56...63 */
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

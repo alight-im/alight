@@ -440,7 +440,10 @@ private func putTransportRegister64(_ value: UInt64, at offset: Int, into regist
 private func feedThreads(
   _ bytes: [UInt8], _ transport: inout DebugTransport, _ machine: inout TransportMachine,
   scratch: inout [UInt8], output: inout [UInt8], runThreads: inout [UInt64],
-  refuseRunThread: UInt64? = nil
+  refuseRunThread: UInt64? = nil,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil
 ) -> DebugPacketResult? {
   var result: DebugPacketResult? = nil
   for byte in bytes {
@@ -451,6 +454,9 @@ private func feedThreads(
       registerBytes: UInt64(machine.registers.count),
       getRegisterByte: { machine.registers[Int($0)] },
       setRegisterByte: { _, _ in false },
+      threadRegisterByte: threadRegisterByte,
+      setThreadRegisterByte: setThreadRegisterByte,
+      threadProgramCounter: threadProgramCounter,
       readMemory: { _ in nil },
       writeMemory: { address, value in
         guard address < machine.memory.count else { return false }
@@ -551,4 +557,101 @@ private func feedThreads(
   #expect(reply("Hc-2")?.first == "E")
   #expect(reply("Hc-1x")?.first == "E")
   #expect(runThreads == [3, 0, 0])
+}
+
+@Test func negotiatedStopRepliesCarryTheWholeThreadListAndProgramCounters() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [1, 2], memory: [])
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  var runThreads: [UInt64] = []
+  let programCounter: (UInt64) -> UInt64? = { thread in
+    thread >= 1 && thread <= 4 ? thread * 0x100 : nil
+  }
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  let negotiation = feedThreads(
+    rspPacket("QListThreadsInStopReply"), &transport, &machine,
+    scratch: &scratch, output: &output, runThreads: &runThreads,
+    threadProgramCounter: programCounter)
+  #expect(negotiation == .replied)
+  #expect(unpackTransportReply(output) == "OK")
+
+  let resume = feedThreads(
+    rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output,
+    runThreads: &runThreads, threadProgramCounter: programCounter)
+  #expect(resume == .resumed)
+  let beforeStop = output.count
+  let stopped = transport.machineStopped(
+    thread: 2, threadCount: 4, threadProgramCounter: programCounter,
+    send: { output.append($0) })
+  #expect(stopped)
+  #expect(
+    unpackFramedReply(Array(output[beforeStop...]))
+      == "T05threads:1,2,3,4;thread-pcs:100,200,300,400;thread:2;")
+
+  let beforeQuery = output.count
+  let query = feedThreads(
+    rspPacket("?"), &transport, &machine, scratch: &scratch, output: &output,
+    runThreads: &runThreads, threadProgramCounter: programCounter)
+  #expect(query == .replied)
+  #expect(
+    unpackTransportReply(Array(output[beforeQuery...]))
+      == "T05threads:1,2,3,4;thread-pcs:100,200,300,400;thread:1;")
+
+  let beforeDetach = output.count
+  _ = feedThreads(
+    rspPacket("D"), &transport, &machine, scratch: &scratch, output: &output,
+    runThreads: &runThreads, threadProgramCounter: programCounter)
+  #expect(unpackTransportReply(Array(output[beforeDetach...])) == "OK")
+  let reconnected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(reconnected)
+  let beforeReconnectedQuery = output.count
+  _ = feedThreads(
+    rspPacket("?"), &transport, &machine, scratch: &scratch, output: &output,
+    runThreads: &runThreads, threadProgramCounter: programCounter)
+  #expect(unpackTransportReply(Array(output[beforeReconnectedQuery...])) == "T05thread:1;")
+}
+
+@Test func threadSuffixNegotiationPersistsForTheTransportConnection() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [0xaa, 0xbb], memory: [])
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  var runThreads: [UInt64] = []
+  var frames: [[UInt8]] = [[1, 2], [3, 4]]
+  let readFrame: (UInt64, UInt64) -> UInt8? = { thread, offset in
+    guard thread >= 1, thread <= 2, offset < 2 else { return nil }
+    return frames[Int(thread - 1)][Int(offset)]
+  }
+  let writeFrame: (UInt64, UInt64, UInt8) -> Bool = { thread, offset, byte in
+    guard thread >= 1, thread <= 2, offset < 2 else { return false }
+    frames[Int(thread - 1)][Int(offset)] = byte
+    return true
+  }
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  func reply(_ text: String) -> String? {
+    let before = output.count
+    _ = feedThreads(
+      rspPacket(text), &transport, &machine, scratch: &scratch, output: &output,
+      runThreads: &runThreads,
+      threadRegisterByte: readFrame, setThreadRegisterByte: writeFrame)
+    return unpackTransportReply(Array(output[before...]))
+  }
+
+  #expect(reply("QThreadSuffixSupported") == "OK")
+  #expect(reply("g;thread:2;") == "0304")
+  #expect(reply("g")?.first == "E")
+  #expect(machine.registers == [0xaa, 0xbb])
+  #expect(reply("D") == "OK")
+  let connectedAfterDetach = transport.connected
+  #expect(!connectedAfterDetach)
+  let reconnected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(reconnected)
+  #expect(reply("g;thread:2;") == "")
+  #expect(reply("QThreadSuffixSupported") == "OK")
+  #expect(reply("g;thread:2;") == "0304")
 }

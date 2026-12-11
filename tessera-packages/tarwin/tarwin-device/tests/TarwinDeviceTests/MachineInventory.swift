@@ -1145,7 +1145,7 @@ final class MachineInventoryTests: XCTestCase {
       ]
     }, unit: &unit)
     var sim = SimMachine()
-    let device = firmwareDevice(50, nil, "\\_SB_.ETH0", memory: [DeviceRange(base: 0xa000_0000, length: 0x1000)])
+    let device = firmwareDevice(50, "\\_SB_.ETH0", memory: [DeviceRange(base: 0xa000_0000, length: 0x1000)])
     let inventory = try enumerateMachine(
       firmware: [device], hosts: [host], access: &sim, stableIdentity: identities())
     XCTAssertEqual(
@@ -1180,7 +1180,7 @@ final class MachineInventoryTests: XCTestCase {
     }, unit: &unit)
     var sim = SimMachine()
     let inventory = try enumerateMachine(
-      firmware: [firmwareDevice(50, nil, "\\_SB_.ETH1")], hosts: [host], access: &sim,
+      firmware: [firmwareDevice(50, "\\_SB_.ETH1")], hosts: [host], access: &sim,
       stableIdentity: identities())
     XCTAssertNil(inventory.iommuTranslations[.firmware(50)])
   }
@@ -1202,8 +1202,8 @@ final class MachineInventoryTests: XCTestCase {
     var sim = SimMachine()
     let inventory = try enumerateMachine(
       firmware: [
-        firmwareDevice(50, nil, "\\_SB_.DMA0"),
-        firmwareDevice(51, nil, "\\_SB_.DMA1"),
+        firmwareDevice(50, "\\_SB_.DMA0"),
+        firmwareDevice(51, "\\_SB_.DMA1"),
       ], hosts: [host], access: &sim, stableIdentity: identities())
     let first = try XCTUnwrap(inventory.device(.firmware(50)))
     let second = try XCTUnwrap(inventory.device(.firmware(51)))
@@ -1224,7 +1224,7 @@ final class MachineInventoryTests: XCTestCase {
     }, unit: &unit)
     var sim = SimMachine()
     let inventory = try enumerateMachine(
-      firmware: [firmwareDevice(50, nil, "\\_SB_.SPI0")], hosts: [host], access: &sim,
+      firmware: [firmwareDevice(50, "\\_SB_.SPI0")], hosts: [host], access: &sim,
       stableIdentity: identities())
     XCTAssertEqual(inventory.iommuTranslations[.firmware(50)], .iortPlatformStreams([]))
     let published = try XCTUnwrap(inventory.device(.firmware(50)))
@@ -1255,8 +1255,8 @@ final class MachineInventoryTests: XCTestCase {
     var sim = SimMachine()
     let inventory = try enumerateMachine(
       firmware: [
-        firmwareDevice(50, nil, "\\_SB_.BAD0"),
-        firmwareDevice(51, nil, "\\_SB_.OK0"),
+        firmwareDevice(50, "\\_SB_.BAD0"),
+        firmwareDevice(51, "\\_SB_.OK0"),
       ], hosts: [host], access: &sim, stableIdentity: identities())
     XCTAssertNil(try XCTUnwrap(inventory.device(.firmware(50))).group)
     XCTAssertNotNil(try XCTUnwrap(inventory.device(.firmware(51))).group)
@@ -1278,7 +1278,7 @@ final class MachineInventoryTests: XCTestCase {
     }, unit: &unit)
     var sim = SimMachine()
     let inventory = try enumerateMachine(
-      firmware: [firmwareDevice(50, nil, "\\_SB_.WIDE")], hosts: [host], access: &sim,
+      firmware: [firmwareDevice(50, "\\_SB_.WIDE")], hosts: [host], access: &sim,
       stableIdentity: identities())
     XCTAssertNil(inventory.iommuTranslations[.firmware(50)])
     XCTAssertNil(try XCTUnwrap(inventory.device(.firmware(50))).group)
@@ -1303,7 +1303,7 @@ final class MachineInventoryTests: XCTestCase {
     }, unit: &unit)
     var sim = SimMachine()
     let inventory = try enumerateMachine(
-      firmware: [firmwareDevice(50, nil, "\\_SB_.MIXD")], hosts: [host], access: &sim,
+      firmware: [firmwareDevice(50, "\\_SB_.MIXD")], hosts: [host], access: &sim,
       stableIdentity: identities())
     let published = try XCTUnwrap(inventory.device(.firmware(50)))
     let group = try XCTUnwrap(published.group)

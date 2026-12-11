@@ -48,6 +48,9 @@ public func receiveDebugNetworkTransportFrame(
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   setRegisterByte: (UInt64, UInt8) -> Bool,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   readMemory: (UInt64) -> UInt8?,
   writeMemory: (UInt64, UInt8) -> Bool,
   continueAll: () -> Bool,
@@ -89,6 +92,9 @@ public func receiveDebugNetworkTransportFrame(
         registerBytes: registerBytes,
         getRegisterByte: getRegisterByte,
         setRegisterByte: setRegisterByte,
+        threadRegisterByte: threadRegisterByte,
+        setThreadRegisterByte: setThreadRegisterByte,
+        threadProgramCounter: threadProgramCounter,
         readMemory: readMemory,
         writeMemory: writeMemory,
         continueAll: continueAll,
@@ -149,10 +155,14 @@ public func machineStoppedDebugNetworkTransport(
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
   stream: inout DebugOutputBuffer,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   resumeAll: () -> Void,
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) -> Bool {
-  let published = transport.machineStopped(thread: thread, cause: cause) { stream.write($0) }
+  let published = transport.machineStopped(
+    thread: thread, cause: cause, threadCount: threadCount,
+    threadProgramCounter: threadProgramCounter) { stream.write($0) }
   endpoint.poll(
     now: now, stream: &stream,
     disconnect: { transport.disconnect(resumeAll: resumeAll) },
@@ -221,6 +231,8 @@ public func machineStoppedDebugNetworkTransport(
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   now: UInt64,
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
@@ -233,7 +245,9 @@ public func machineStoppedDebugNetworkTransport(
     targetArchitecture: targetArchitecture,
     registerBytes: registerBytes,
     getRegisterByte: getRegisterByte,
-    registerSpan: registerSpan) { stream.write($0) }
+    registerSpan: registerSpan,
+    threadCount: threadCount,
+    threadProgramCounter: threadProgramCounter) { stream.write($0) }
   endpoint.poll(
     now: now, stream: &stream,
     disconnect: { transport.disconnect(resumeAll: resumeAll) },

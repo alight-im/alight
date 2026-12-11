@@ -115,13 +115,32 @@ public func debugMachineTrap(
           clearHardware: clearHardware)
           ? .closeoutFinished : .invalid
       }
-      return transport.machineStopped(
-        thread: UInt64(cpu) + 1, cause: .trap,
-        targetArchitecture: control.architecture,
-        registerBytes: control.architecture.registerBytes,
-        getRegisterByte: { readRegister(cpu, $0) },
-        registerSpan: { control.architecture.registerSpan($0) },
-        send: send) ? .reported : .disconnected
+      let architecture = control.architecture
+      let cpuCount = control.cpus
+      return withoutActuallyEscaping(readRegister) { escapingReadRegister in
+        transport.machineStopped(
+          thread: UInt64(cpu) + 1, cause: .trap,
+          targetArchitecture: architecture,
+          registerBytes: architecture.registerBytes,
+          getRegisterByte: { readRegister(cpu, $0) },
+          registerSpan: { architecture.registerSpan($0) },
+          threadCount: UInt64(cpuCount),
+          threadProgramCounter: { thread in
+            guard thread >= 1, thread <= UInt64(cpuCount),
+              let processor = UInt32(exactly: thread - 1),
+              let span = architecture.registerSpan(architecture.programCounter),
+              span.bytes == 8
+            else { return nil }
+            var value: UInt64 = 0
+            var index: UInt64 = 0
+            while index < span.bytes {
+              value |= UInt64(escapingReadRegister(processor, span.offset + index)) << (index * 8)
+              index += 1
+            }
+            return value
+          },
+          send: send) ? .reported : .disconnected
+      }
     }
   }
 
@@ -158,11 +177,30 @@ public func debugMachineTrap(
     return .invalid
   }
 
-  return transport.machineStopped(
-    thread: UInt64(cpu) + 1, cause: cause,
-    targetArchitecture: control.architecture,
-    registerBytes: control.architecture.registerBytes,
-    getRegisterByte: { readRegister(cpu, $0) },
-    registerSpan: { control.architecture.registerSpan($0) },
-    send: send) ? .reported : .disconnected
+  let architecture = control.architecture
+  let cpuCount = control.cpus
+  return withoutActuallyEscaping(readRegister) { escapingReadRegister in
+    transport.machineStopped(
+      thread: UInt64(cpu) + 1, cause: cause,
+      targetArchitecture: architecture,
+      registerBytes: architecture.registerBytes,
+      getRegisterByte: { readRegister(cpu, $0) },
+      registerSpan: { architecture.registerSpan($0) },
+      threadCount: UInt64(cpuCount),
+      threadProgramCounter: { thread in
+        guard thread >= 1, thread <= UInt64(cpuCount),
+          let processor = UInt32(exactly: thread - 1),
+          let span = architecture.registerSpan(architecture.programCounter),
+          span.bytes == 8
+        else { return nil }
+        var value: UInt64 = 0
+        var index: UInt64 = 0
+        while index < span.bytes {
+          value |= UInt64(escapingReadRegister(processor, span.offset + index)) << (index * 8)
+          index += 1
+        }
+        return value
+      },
+      send: send) ? .reported : .disconnected
+  }
 }

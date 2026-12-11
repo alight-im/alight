@@ -171,10 +171,18 @@ private final class MachineTrapSingleMachine {
   }
 }
 
+private func framed(_ text: String) -> [UInt8] {
+  let payload = Array(text.utf8)
+  var sum: UInt64 = 0
+  for byte in payload { sum = (sum + UInt64(byte)) & 255 }
+  return [36] + payload + [35, digit(sum >> 4), digit(sum & 15)]
+}
+
 private func feed(
   _ bytes: [UInt8], _ transport: inout DebugTransport,
   continueAll: @escaping () -> Bool,
   stepAll: @escaping () -> Bool = { false },
+  threadCount: UInt64 = 1,
   send: @escaping (UInt8) -> Void
 ) -> DebugPacketResult? {
   var packet = [UInt8](repeating: 0, count: 4096)
@@ -191,6 +199,7 @@ private func feed(
       writeMemory: { _, _ in true },
       continueAll: continueAll,
       stepAll: stepAll,
+      threadCount: threadCount,
       resumeAll: {},
       send: send)
     {
@@ -224,6 +233,11 @@ private func feed(
     writeMemory: { machine.writeMemory($0, $1) })
   #expect(inserted)
   var output: [UInt8] = []
+  let negotiated = feed(
+    framed("QListThreadsInStopReply"), &transport,
+    continueAll: { false }, threadCount: 2, send: { output.append($0) })
+  #expect(negotiated == .replied)
+  output.removeAll()
   let continued = feed(
     [36, 99, 35, 54, 51], &transport,
     continueAll: {
@@ -257,6 +271,9 @@ private func feed(
   #expect(control.stopper == 1)
   #expect(control.currentThread == 2 && control.runThread == 2)
   #expect(String(decoding: output, as: UTF8.self).contains("swbreak"))
+  #expect(
+    String(decoding: output, as: UTF8.self).contains(
+      "threads:1,2;thread-pcs:\(String(breakAddress + 1, radix: 16)),\(String(breakAddress, radix: 16));"))
   if let pcSpan = DebugTargetArchitecture.x64.registerSpan(
     DebugTargetArchitecture.x64.programCounter)
   {

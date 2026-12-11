@@ -870,16 +870,163 @@ tarwin_soft_reboot_trampoline_long:
     btr $3, %rax                    /* TS */
     btr $2, %rax                    /* EM */
     mov %rax, %cr0
+    /* x87, SSE, AVX, wide-vector, protection-key and tile data are live
+     * thread-state residue of the same ownership class as the integer
+     * registers erased below.  Resetting XCR0 alone only decides which
+     * components later XSAVE frames can move; it does not initialize the
+     * register file.  FNINIT is the exact architectural x87 reset: control
+     * word 0x37f, status word zero, every data-register tag empty and the
+     * exception instruction/data pointers erased.  MXCSR's reset word is
+     * 0x1f80: exceptions masked, round-to-nearest, no sticky flags or
+     * flush/denormal modes.  Both writes are mandatory in the admitted
+     * x64 baseline now that CR0.EM/TS are clear and OSFXSR is open. */
+    fninit
+    /* FNINIT tags the x87 file empty but deliberately leaves its eight
+     * physical 80-bit data registers unchanged.  Fill that file with zeros
+     * while every slot is empty and TOP is zero, then initialize control,
+     * status, tags and pointers again.  The second FNINIT does not reintroduce
+     * data: the architecture preserves the register contents it has just
+     * made zero, so the x87/MMX storage lane cannot be recovered through a
+     * later XSAVE image of the entered machine. */
+.rept 8
+    fldz
+.endr
+    fninit
+    ldmxcsr .Lx64_mxcsr_reset_value(%rip)
+    /* SSE is in the architectural baseline.  Legacy PXOR writes only the
+     * low 128-bit lane and does not depend on AVX or XCR0 component 2. */
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    pxor %xmm\n, %xmm\n
+.endr
+    /* Temporarily open every user XSAVE component the machine itself
+     * enumerates.  Opening the mask makes the widest architectural lane
+     * writable without inventing model-specific component state; XSETBV
+     * does not initialize that state, so each implemented class is erased
+     * explicitly before XCR0 is narrowed again.  CPUID leaf 0d is the only
+     * architectural source of the valid user-component mask. */
+    xor %eax, %eax
+    cpuid
+    cmp $0xd, %eax
+    jb .Lvector_lane_erased
+    mov $0xd, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r13d                 /* valid user XCR0 components */
+    mov %edx, %r10d
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    mov %eax, %r12d                 /* extended-state mechanism evidence */
+    /* IA32_XFD can make even TILERELEASE fault while the old thread's lazy
+     * AMX policy survives.  Clear it before touching tile state; the same
+     * zero write below remains the observable control reset. */
+    test $0x10, %r12d               /* XFD */
+    jz .Lvector_xfd_open
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1c4, %ecx                /* IA32_XFD */
+    wrmsr
+.Lvector_xfd_open:
+    mov %r13d, %eax
+    mov %r10d, %edx
+    xor %ecx, %ecx
+    xsetbv
+    /* AVX is part of Tarwin's admitted x64 machine floor, but retain the
+     * architectural CPUID/component gate: a malformed machine is never a
+     * reason for the quiesced jump to fault.  VXORPS with a 256-bit
+     * destination zeroes the full ymm lane, including the xmm lanes just
+     * erased again in their wider architectural form. */
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x10000000, %ecx          /* AVX */
+    jz .Lwide_vector_erased
+    test $4, %r13d                  /* XCR0 component 2 */
+    jz .Lwide_vector_erased
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vxorps %ymm\n, %ymm\n, %ymm\n
+.endr
+.Lwide_vector_erased:
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lx64_tile_state_erased
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r14d                 /* AVX-512 foundation evidence */
+    mov %ecx, %r15d                 /* protection-key evidence */
+    mov %edx, %r11d                 /* AMX evidence */
+    /* The wide-vector lane exists as one state component triple only when
+     * AVX512F and all three XCR0 component controls are present.  ZMM0-15
+     * overwrite the ymm state just erased; ZMM16-31 are the additional
+     * architectural file.  KMOVW zero-extends its destination mask register,
+     * so writing a zero word erases the complete architectural opmask
+     * register even though only the low sixteen bits are part of the
+     * foundation instruction encoding. */
+    mov %r13d, %eax
+    and $0xe0, %eax                 /* opmask, upper-zmm and zmm16-31 */
+    cmp $0xe0, %eax
+    jne .Lx64_opmask_erased
+    test $0x10000, %r14d            /* AVX512F */
+    jz .Lx64_opmask_erased
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vpxord %zmm\n, %zmm\n, %zmm\n
+.endr
+    xor %eax, %eax
+.irp n,0,1,2,3,4,5,6,7
+    kmovw %eax, %k\n
+.endr
+.Lx64_opmask_erased:
+    /* PKRU is user machine state outside the fixed ordinary vector image.
+     * CR4.PKE is only temporary permission for WRPKRU here and is closed
+     * immediately after the write.  CPUID's PKU evidence and the XSAVE
+     * user-key component together are the machine contract under which the
+     * register can carry a stopped thread's page-access policy. */
+    test $8, %r15d                  /* PKU */
+    jz .Lx64_user_key_erased
+    test $0x200, %r13d              /* XCR0 component 9 */
+    jz .Lx64_user_key_erased
+    mov %cr4, %rax
+    bts $22, %rax                   /* PKE: temporary permission for WRPKRU */
+    mov %rax, %cr4
+    xor %eax, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    wrpkru
+    mov %cr4, %rax
+    btr $22, %rax                   /* PKE: permission ends with the write */
+    mov %rax, %cr4
+.Lx64_user_key_erased:
+    /* TILERELEASE is the architecture's complete tile-data erasure and
+     * tile-configuration reset.  It is valid only when AMX tile instructions
+     * and both XCR0 tile components exist; absence of either control means
+     * the replaced kernel could not have configured this machine lane. */
+    test $0x1000000, %r11d          /* AMX-TILE */
+    jz .Lx64_tile_state_erased
+    mov %r13d, %eax
+    and $0x60000, %eax              /* XTILECFG and XTILEDATA */
+    cmp $0x60000, %eax
+    jne .Lx64_tile_state_erased
+    tilerelease
+.Lx64_tile_state_erased:
     /* XCR0 is the component mask every XSAVE/XRESTORE layout depends on.
-     * Reset it to the architectural handoff's x87-only state: the entered
-     * kernel's section 6.7 composition is what opens OSXSAVE and then SSE,
-     * AVX, AVX-512, protection-key, CET-user, AMX or later components after
-     * proving its machine and policy.  OSXSAVE is therefore closed again
-     * after the control write rather than inherited as already-open residue. */
+     * After the live lane itself has been erased, reset the mask to the
+     * architectural handoff's x87-only state: the entered kernel's section
+     * 6.7 composition is what opens OSXSAVE and then SSE, AVX, AVX-512,
+     * protection-key, CET-user, AMX or later components after proving its
+     * machine and policy.  OSXSAVE is therefore closed again after the
+     * control write rather than inherited as already-open residue. */
     mov $1, %eax
     xor %edx, %edx
     xor %ecx, %ecx
     xsetbv
+    jmp .Lvector_control_reset
+.Lvector_lane_erased:
+    /* A machine with no extended-state enumeration has no architectural
+     * XCR0 to reset; the mandatory x87/SSE lane above is still exact. */
+    nop
+.Lvector_control_reset:
     /* IA32_XSS is the supervisor half of the same frame-layout control.
      * Resetting XCR0 does not reset it: CET supervisor state and later
      * supervisor components selected there still decide what XSAVES and
@@ -1198,6 +1345,9 @@ tarwin_soft_reboot_trampoline_halt:
     cli
 0:  hlt
     jmp 0b
+.balign 4
+.Lx64_mxcsr_reset_value:
+    .long 0x1f80
 .globl tarwin_soft_reboot_trampoline_end
 tarwin_soft_reboot_trampoline_end:
 .size tarwin_soft_reboot_trampoline, . - tarwin_soft_reboot_trampoline

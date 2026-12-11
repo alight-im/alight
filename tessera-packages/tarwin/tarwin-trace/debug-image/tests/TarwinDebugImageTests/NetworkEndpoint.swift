@@ -1007,7 +1007,7 @@ func networkTransportOffersNoAcknowledgeModeOverReliableTcp() {
     return
   }
   let reply = String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self)
-  #expect(reply == "PacketSize=1000;vContSupported+;QStartNoAckMode+")
+  #expect(reply == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+")
 }
 
 @Test

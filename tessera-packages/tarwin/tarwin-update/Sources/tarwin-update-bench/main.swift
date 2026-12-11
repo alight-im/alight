@@ -630,14 +630,15 @@ for samples in [1_024, 16_384] {
 // four ordinary floating-point/vector lane words and four hypervisor
 // translation/trap controls, five active PMU control words, one activity-monitor
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
-// exact x64 user/supervisor XSAVE component control, dormant x64 supervisor-key
-// policy, one rv64 supervisor counter-enable word and rv64's eager FS/VS boot
+// exact x64 user/supervisor XSAVE component control, x64 vector-lane,
+// user-key and AMX tile residue, dormant x64 supervisor-key policy, one rv64
+// supervisor counter-enable word and rv64's eager FS/VS boot
 // fields. The batch sizes show the proof cost stays proportional to entries
 // validated, never to machine counter count.
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 67, unit: "control word"
+    units: samples * 79, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -673,6 +674,11 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: 1),
         SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 0),
         SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 0),
+        SoftRebootTrampolineEntryControl.x64VectorStateNeutral(
+          x87Control: 0x37f, x87Status: 0, x87Tag: 0xffff, mxcsr: 0x1f80,
+          x87ExceptionOr: 0, x87DataOr: 0, xmmOr: 0, ymmOr: 0, zmmOr: 0, opmaskOr: 0),
+        SoftRebootTrampolineEntryControl.x64UserProtectionKeyStateNeutral(pkru: 0),
+        SoftRebootTrampolineEntryControl.x64AMXTileControlNeutral(tileConfigurationOr: 0),
         SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: 0),
         SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
         SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600)

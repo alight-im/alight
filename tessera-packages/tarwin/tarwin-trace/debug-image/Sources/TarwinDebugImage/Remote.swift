@@ -107,6 +107,11 @@ public struct RemoteStop {
   var stopThread: UInt64 = 0
   /// The next thread a thread-list request names; zero when the list ended.
   var threadCursor: UInt64 = 0
+  /// Whether LLDB has negotiated explicit `;thread:<id>;` register-packet
+  /// suffixes. The negotiation is connection state and resets with it.
+  var threadSuffixEnabled = false
+  /// Whether LLDB asked stop replies to carry every live processor thread.
+  var listThreadsInStopReply = false
   public var stopped: Bool { state == .stopped }
   public var running: Bool { state == .running }
 
@@ -121,6 +126,8 @@ public struct RemoteStop {
       state = .stopped
       stopCause = .trap
       stopThread = 0
+      threadSuffixEnabled = false
+      listThreadsInStopReply = false
       return true
     }
     return false
@@ -185,6 +192,8 @@ public struct RemoteStop {
     state = .disconnected
     stopCause = .trap
     stopThread = 0
+    threadSuffixEnabled = false
+    listThreadsInStopReply = false
   }
 }
 public struct Reply {

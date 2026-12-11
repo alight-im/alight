@@ -135,10 +135,20 @@ public struct DebugMachineControl: Sendable {
   /// target register set. The zero is the remote protocol's register-read
   /// sentinel rather than machine evidence.
   public func registerByte(board: borrowing DebugStopBoard, offset: UInt64) -> UInt8 {
-    guard validBoard(board), let cpu = processor(forThread: currentThread),
+    registerByte(thread: currentThread, board: board, offset: offset) ?? 0
+  }
+
+  /// One byte of the explicitly named stopped thread's registers, or nil
+  /// when that exact frame is not held. Unlike the selected-thread accessor's
+  /// protocol sentinel, nil is evidence failure: explicit register packets use
+  /// it to distinguish an unavailable frame from a byte whose value is zero.
+  public func registerByte(
+    thread: UInt64, board: borrowing DebugStopBoard, offset: UInt64
+  ) -> UInt8? {
+    guard validBoard(board), let cpu = processor(forThread: thread),
       let narrow = UInt32(exactly: offset), narrow < board.registerBytes
-    else { return 0 }
-    return board.registerByte(cpu: cpu, offset: narrow) ?? 0
+    else { return nil }
+    return board.registerByte(cpu: cpu, offset: narrow)
   }
 
   /// Change one byte of the selected thread's stopped registers. False when
@@ -147,7 +157,15 @@ public struct DebugMachineControl: Sendable {
   public func setRegisterByte(
     board: borrowing DebugStopBoard, offset: UInt64, _ byte: UInt8
   ) -> Bool {
-    guard validBoard(board), let cpu = processor(forThread: currentThread),
+    setRegisterByte(thread: currentThread, board: board, offset: offset, byte)
+  }
+
+  /// Change one byte of the explicitly named stopped thread's registers
+  /// without changing the debugger's selected thread.
+  public func setRegisterByte(
+    thread: UInt64, board: borrowing DebugStopBoard, offset: UInt64, _ byte: UInt8
+  ) -> Bool {
+    guard validBoard(board), let cpu = processor(forThread: thread),
       let narrow = UInt32(exactly: offset), narrow < board.registerBytes
     else { return false }
     return board.setRegisterByte(cpu: cpu, offset: narrow, byte)
@@ -172,6 +190,16 @@ public struct DebugMachineControl: Sendable {
       index += 1
     }
     return value
+  }
+
+  /// The explicitly named stopped thread's program counter. This is the
+  /// per-processor evidence used when one stop reply enumerates every thread;
+  /// it never selects or temporarily retargets another thread.
+  public func programCounter(
+    thread: UInt64, board: borrowing DebugStopBoard
+  ) -> UInt64? {
+    guard let cpu = processor(forThread: thread) else { return nil }
+    return programCounter(cpu: cpu, board: board)
   }
 
   /// Replace the stopped processor's program counter in the board layout.

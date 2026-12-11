@@ -673,3 +673,35 @@ private final class MachineControlRemoteMachine: @unchecked Sendable {
   print("hardware debug admission batch times (ns per \(batch) pairs): \(times)")
   #expect(operations == batch * 10 && last <= first * 5 + 1_000_000)
 }
+
+@Test func machineControlExplicitThreadAccessDoesNotRetargetSelection() throws {
+  let rig = MachineControlRig(architecture: .x64, cpus: 2)
+  #expect(rig.stop())
+  let control = try #require(DebugMachineControl(architecture: .x64, cpus: 2, stopper: 0))
+  guard let pcSpan = DebugTargetArchitecture.x64.registerSpan(
+    DebugTargetArchitecture.x64.programCounter)
+  else { return }
+  let firstPCWritten = control.setProgramCounter(cpu: 0, value: 0x1000, board: rig.board)
+  let secondPCWritten = control.setProgramCounter(cpu: 1, value: 0x2000, board: rig.board)
+  #expect(firstPCWritten)
+  #expect(secondPCWritten)
+  #expect(control.currentThread == 1)
+
+  #expect(control.registerByte(board: rig.board, offset: pcSpan.offset) == 0)
+  #expect(control.registerByte(thread: 2, board: rig.board, offset: pcSpan.offset) == 0)
+  #expect(control.registerByte(thread: 2, board: rig.board, offset: pcSpan.offset + 1) == 0x20)
+  #expect(control.programCounter(thread: 1, board: rig.board) == 0x1000)
+  #expect(control.programCounter(thread: 2, board: rig.board) == 0x2000)
+
+  let explicitByteWritten = control.setRegisterByte(
+    thread: 2, board: rig.board, offset: pcSpan.offset + 1, 0x30)
+  #expect(explicitByteWritten)
+  #expect(control.programCounter(thread: 1, board: rig.board) == 0x1000)
+  #expect(control.programCounter(thread: 2, board: rig.board) == 0x3000)
+  #expect(control.currentThread == 1)
+  #expect(control.registerByte(thread: 3, board: rig.board, offset: pcSpan.offset) == nil)
+  let invalidThreadWritten = control.setRegisterByte(
+    thread: 3, board: rig.board, offset: pcSpan.offset, 1)
+  #expect(!invalidThreadWritten)
+  #expect(control.programCounter(thread: 3, board: rig.board) == nil)
+}

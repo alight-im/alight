@@ -105,8 +105,12 @@ private func corruptedVGICSnapshot(
   #expect(snapshot.words[Layout.listRegisterBase + 1] == 0)
   #expect(snapshot.words[Layout.listRegisterBase + 3] != 0)
   #expect(snapshot.words[Layout.listRegisterBase + 7] != 0)
-  #expect(snapshot.words[Layout.activeGroup0Base] != 0)
-  #expect(snapshot.words[Layout.activeGroup1Base] != 0)
+  // With six implemented preemption bits, group-zero priority 0x40 maps
+  // to bit sixteen of APR0 word zero, while group-one priority 0x80 maps
+  // to bit zero of APR1 word one.
+  #expect(snapshot.words[Layout.activeGroup0Base] == UInt64(1) << 16)
+  #expect(snapshot.words[Layout.activeGroup1Base] == 0)
+  #expect(snapshot.words[Layout.activeGroup1Base + 1] == 1)
   #expect(snapshot.words[Layout.activeGroup0Base + 2] == 0)
   #expect(snapshot.words[Layout.reservedBase] == 0)
 

@@ -848,6 +848,62 @@ import Testing
         xfd: 0xffff_ffff_ffff_ffff))
   }
 
+  /// The x87/SSE reset controls are exact rather than generically zero, and
+  /// every ordinary or wide vector lane byte is folded into the scalar OR
+  /// reductions. Optional wider-lane samples are zero padding when the lane
+  /// does not exist, not permission to accept residue when it does.
+  @Test func x64VectorStateNeutralStateIsExact() {
+    func neutral(
+      x87Control: UInt64 = 0x37f, x87Status: UInt64 = 0, x87Tag: UInt64 = 0xffff,
+      mxcsr: UInt64 = 0x1f80, x87ExceptionOr: UInt64 = 0, x87DataOr: UInt64 = 0,
+      xmmOr: UInt64 = 0, ymmOr: UInt64 = 0, zmmOr: UInt64 = 0, opmaskOr: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64VectorStateNeutral(
+        x87Control: x87Control, x87Status: x87Status, x87Tag: x87Tag, mxcsr: mxcsr,
+        x87ExceptionOr: x87ExceptionOr, x87DataOr: x87DataOr, xmmOr: xmmOr, ymmOr: ymmOr,
+        zmmOr: zmmOr, opmaskOr: opmaskOr)
+    }
+    #expect(neutral())
+    #expect(!neutral(x87Control: 0))
+    #expect(!neutral(x87Control: 0x77f))
+    #expect(!neutral(x87Status: 1))
+    #expect(!neutral(x87Status: 0x8000))
+    #expect(!neutral(x87Tag: 0))
+    #expect(!neutral(x87Tag: 0xfffe))
+    #expect(!neutral(mxcsr: 0))
+    #expect(!neutral(mxcsr: 0x1f81))
+    #expect(!neutral(x87ExceptionOr: 1))
+    #expect(!neutral(x87ExceptionOr: UInt64.max))
+    #expect(!neutral(x87DataOr: 1))
+    #expect(!neutral(x87DataOr: UInt64.max))
+    #expect(!neutral(xmmOr: 1))
+    #expect(!neutral(ymmOr: 1 << 63))
+    #expect(!neutral(zmmOr: UInt64.max))
+    #expect(!neutral(opmaskOr: 1))
+    #expect(!neutral(opmaskOr: 0xffff_ffff_ffff_ffff))
+  }
+
+  /// PKRU is the user half of protection-key ownership: inactive while PKE is
+  /// closed, but live again under the next kernel unless its exact reset word
+  /// crossed the trampoline.
+  @Test func x64UserProtectionKeyStateNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64UserProtectionKeyStateNeutral(pkru: 0))
+    for residue in [UInt64(1), 2, 0x5555_5555, 0xffff_ffff, 0x1_0000_0000, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64UserProtectionKeyStateNeutral(pkru: residue))
+    }
+  }
+
+  /// AMX tile configuration decides the meaning of later tile data even when
+  /// the tile file itself has already been released; every configuration byte
+  /// must therefore reduce exactly to zero.
+  @Test func x64AMXTileControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64AMXTileControlNeutral(tileConfigurationOr: 0))
+    for residue in [UInt64(1), 1 << 8, 1 << 32, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64AMXTileControlNeutral(tileConfigurationOr: residue))
+    }
+  }
+
   /// IA32_PKRS is exact dormant ownership: zero is the reset and fail-closed
   /// handoff, while any surviving pair would become the next kernel's live
   /// supervisor-page policy when PKS is enabled again.

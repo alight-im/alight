@@ -945,6 +945,65 @@ public enum SoftRebootTrampolineEntryControl {
     xfd == 0
   }
 
+  /// x64: whether inherited ordinary and wide vector-register state is
+  /// neutral.
+  ///
+  /// The x87 samples are the legacy environment at the entered kernel's
+  /// first instruction: control word, status word and full tag word. FNINIT's
+  /// architectural reset is exactly control `0x37f`, status zero and every
+  /// data-register tag empty (`0xffff`). `x87ExceptionOr` is the scalar OR
+  /// reduction of environment bytes 12...27, covering the exception
+  /// instruction/data pointers, selectors and last opcode erased by FNINIT.
+  /// `mxcsr` is the exact SSE control/status reset word `0x1f80`. `x87DataOr` is the
+  /// scalar OR reduction of the eight physical 80-bit x87/MMX storage
+  /// registers as exposed through the fixed XSAVE legacy region: FNINIT tags
+  /// the file empty but does not erase those registers. The remaining
+  /// parameters are scalar OR reductions over the architectural xmm, ymm,
+  /// zmm and opmask lane files in that order, zero-padded where a wider lane
+  /// does not exist. Resetting XCR0 does not initialize any of these lanes:
+  /// even after AVX or AVX-512 components are closed, the stopped thread's
+  /// bits remain physical machine state and become observable again if the
+  /// entered kernel later opens the same component. Exact zero reduction is
+  /// therefore the handoff boundary for every lane byte, while the x87 and
+  /// SSE control words are exact reset values rather than generic zero.
+  public static func x64VectorStateNeutral(
+    x87Control: UInt64, x87Status: UInt64, x87Tag: UInt64, mxcsr: UInt64,
+    x87ExceptionOr: UInt64, x87DataOr: UInt64, xmmOr: UInt64, ymmOr: UInt64,
+    zmmOr: UInt64, opmaskOr: UInt64
+  ) -> Bool {
+    x87Control == 0x37f && x87Status == 0 && x87Tag == 0xffff && mxcsr == 0x1f80
+      && x87ExceptionOr == 0 && x87DataOr == 0 && xmmOr == 0 && ymmOr == 0 && zmmOr == 0
+      && opmaskOr == 0
+  }
+
+  /// x64: whether inherited user protection-key state is neutral.
+  ///
+  /// `pkru` is the user protection-key register at the entered kernel's
+  /// first instruction where user protection keys exist, and zero where they
+  /// do not. Unlike the supervisor `IA32_PKRS` word, PKRU is per-thread user
+  /// machine state. Clearing CR4.PKE makes it inaccessible but does not
+  /// erase it; a nonzero access-disable/write-disable pair would become live
+  /// again when the entered kernel enabled user keys for its own pages. Zero
+  /// is the reset and fail-closed handoff because no user page-key policy of
+  /// the replaced machine survives.
+  public static func x64UserProtectionKeyStateNeutral(pkru: UInt64) -> Bool {
+    pkru == 0
+  }
+
+  /// x64: whether inherited AMX tile composition is neutral.
+  ///
+  /// `tileConfigurationOr` is a scalar OR reduction over the architectural
+  /// 64-byte tile configuration, zero-padded where AMX tile state does not
+  /// exist. TILERELEASE both zeroes tile data and returns the configuration
+  /// to its zero init state. A surviving nonzero palette, start row, row
+  /// count or column-byte count is not inert bookkeeping: it decides how the
+  /// first later tile-data load or arithmetic instruction interprets the
+  /// architectural tile file, so no part of it may cross the soft-reboot
+  /// boundary.
+  public static func x64AMXTileControlNeutral(tileConfigurationOr: UInt64) -> Bool {
+    tileConfigurationOr == 0
+  }
+
   /// x64: whether inherited supervisor protection-key control is neutral.
   ///
   /// `pkrs` is the `IA32_PKRS` sample at the entered kernel's first

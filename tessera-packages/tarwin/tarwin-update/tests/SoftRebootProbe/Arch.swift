@@ -501,6 +501,25 @@ func busyWait(nanoseconds wait: UInt64) {
         xss: probe_evidence(58))
       && SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(
         xfd: probe_evidence(59))
+      // x87/SSE reset controls are exact nonzero values, while every byte of
+      // the physical x87/MMX storage file and the xmm/ymm/zmm/opmask lane
+      // files is OR-reduced to zero. The old
+      // kernel poisons the ordinary lanes unconditionally and the wider or
+      // optional lanes wherever the machine enumerates them, then narrows
+      // XCR0 so only physical erasure by the trampoline can produce zero.
+      && SoftRebootTrampolineEntryControl.x64VectorStateNeutral(
+        x87Control: probe_evidence(90), x87Status: probe_evidence(91),
+        x87Tag: probe_evidence(92), mxcsr: probe_evidence(93),
+        x87ExceptionOr: probe_evidence(101), x87DataOr: probe_evidence(100),
+        xmmOr: probe_evidence(94), ymmOr: probe_evidence(95),
+        zmmOr: probe_evidence(96), opmaskOr: probe_evidence(97))
+      // PKRU is per-thread user-page policy outside the fixed ordinary
+      // vector image; the AMX tile configuration decides the meaning of any
+      // later tile data even though the data file itself is released.
+      && SoftRebootTrampolineEntryControl.x64UserProtectionKeyStateNeutral(
+        pkru: probe_evidence(98))
+      && SoftRebootTrampolineEntryControl.x64AMXTileControlNeutral(
+        tileConfigurationOr: probe_evidence(99))
       // IA32_PKRS is dormant supervisor-page access policy: inactive while
       // PKS is clear, but live again if the entered kernel republishes PKS.
       && SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: probe_evidence(60))

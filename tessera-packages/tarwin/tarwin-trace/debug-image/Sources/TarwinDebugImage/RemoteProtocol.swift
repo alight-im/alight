@@ -106,7 +106,8 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
 }
 
 func replyPacketSize(
-  _ send: (UInt8) -> Void, targetXml: Bool, reliableTransport: Bool, memoryMap: Bool
+  _ send: (UInt8) -> Void, targetXml: Bool, reliableTransport: Bool, memoryMap: Bool,
+  threadSuffix: Bool, listThreads: Bool
 ) {
   // "PacketSize=1000" in hexadecimal, with target-description transfer only
   // when the verified composition actually supplied XML. The input reader
@@ -131,6 +132,8 @@ func replyPacketSize(
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
+  if threadSuffix { replyAscii(&out, ";QThreadSuffixSupported+", send) }
+  if listThreads { replyAscii(&out, ";QListThreadsInStopReply+", send) }
   if targetXml { for i in 0..<21 { out.byte(xfer[i], send) } }
   for i in 0..<16 { out.byte(vcont[i], send) }
   if reliableTransport { for i in 0..<17 { out.byte(noAcknowledge[i], send) } }
@@ -303,6 +306,57 @@ func packetStartsWith(_ n: UInt64, _ get: (UInt64) -> UInt8, _ text: StaticStrin
   return true
 }
 
+struct DebugThreadSuffix {
+  let present: Bool
+  let valid: Bool
+  let thread: UInt64
+}
+
+/// Parse the exact LLDB suffix `;thread:<hex-id>;` beginning at `start`.
+/// The suffix must end the packet. Thread zero and the all-thread spelling
+/// are not register evidence: unlike `Hg`, a suffix names the one processor
+/// whose frame the packet reads or writes.
+func scanThreadSuffix(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, start: UInt64, threadCount: UInt64
+) -> DebugThreadSuffix {
+  if start == n { return DebugThreadSuffix(present: false, valid: true, thread: 0) }
+  guard start + 10 <= n, get(start) == 59,  // ;
+    get(start + 1) == 116, get(start + 2) == 104, get(start + 3) == 114,
+    get(start + 4) == 101, get(start + 5) == 97, get(start + 6) == 100,
+    get(start + 7) == 58  // thread:
+  else { return DebugThreadSuffix(present: true, valid: false, thread: 0) }
+  let thread = scanHex(n, get, start + 8)
+  guard thread.valid, thread.next + 1 == n, get(thread.next) == 59,
+    thread.value >= 1, thread.value <= threadCount
+  else { return DebugThreadSuffix(present: true, valid: false, thread: 0) }
+  return DebugThreadSuffix(present: true, valid: true, thread: thread.value)
+}
+
+/// Whether the worst-case negotiated thread-list stop reply still fits the
+/// package's fixed output storage. Program counters occupy at most sixteen
+/// hex digits each; the remaining 128 bytes cover signal, cause, thread and
+/// all three expedited-register fields plus packet framing. A target with too
+/// many processors must not negotiate a reply that would overflow halfway and
+/// tear down the debug session.
+func debugStopThreadListFits(_ threadCount: UInt64) -> Bool {
+  guard threadCount >= 1, threadCount <= 4096 else { return false }
+  var threadDigits: UInt64 = 0
+  var thread: UInt64 = 1
+  while thread <= threadCount {
+    var digits: UInt64 = 1
+    var value = thread
+    while value >= 16 {
+      value >>= 4
+      digits += 1
+    }
+    threadDigits += digits
+    thread += 1
+  }
+  let threadsBytes = 8 + threadDigits + (threadCount - 1) + 1
+  let programCounterBytes = 11 + 16 * threadCount + (threadCount - 1) + 1
+  return threadsBytes + programCounterBytes + 128 <= DebugOutputBuffer.capacity
+}
+
 /// The stop reply. A causeless single-processor stop keeps the compact `Sxx`
 /// form unless it carries expedited registers; a thread, exact cause or
 /// register field uses `Txx`. Cause fields come first, then the target's
@@ -318,6 +372,9 @@ func replyStop(
   registerBytes: UInt64 = 0,
   getRegisterByte: (UInt64) -> UInt8 = { _ in 0 },
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
+  listThreads: Bool = false,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   _ send: (UInt8) -> Void
 ) {
   let signal: UInt8 = cause == .interrupt ? 2 : 5
@@ -350,9 +407,30 @@ func replyStop(
     }
   }
 
+  // Program-counter evidence is validated before the frame starts. If any
+  // processor's PC is unavailable the whole `thread-pcs` relation is absent:
+  // the protocol defines it as positional with `threads`, so a shortened or
+  // reordered list would attribute one processor's execution point to another.
+  let emitThreadList = listThreads && debugStopThreadListFits(threadCount)
+  var everyProgramCounter = false
+  if emitThreadList, let threadProgramCounter {
+    everyProgramCounter = true
+    var scan: UInt64 = 1
+    while scan <= threadCount {
+      if threadProgramCounter(scan) == nil {
+        everyProgramCounter = false
+        break
+      }
+      scan += 1
+    }
+  }
+
+  let reportedThread = thread == 0 && emitThreadList && threadCount == 1 ? 1 : thread
   var out = Reply()
   send(36)
-  out.byte(thread == 0 && !exact && expeditedCount == 0 ? 83 : 84, send)  // S or T
+  out.byte(
+    reportedThread == 0 && !exact && expeditedCount == 0 && !emitThreadList ? 83 : 84,
+    send)  // S or T
   out.byte(48 + signal / 10, send)
   out.byte(48 + signal % 10, send)
   switch cause {
@@ -377,6 +455,31 @@ func replyStop(
     replyHexNumber(&out, address, send)
     out.byte(59, send)
   }
+  if emitThreadList {
+    replyAscii(&out, "threads:", send)
+    var listed: UInt64 = 1
+    while listed <= threadCount {
+      if listed != 1 { out.byte(44, send) }  // ,
+      replyHexNumber(&out, listed, send)
+      listed += 1
+    }
+    out.byte(59, send)  // ;
+    if everyProgramCounter, let threadProgramCounter {
+      replyAscii(&out, "thread-pcs:", send)
+      listed = 1
+      while listed <= threadCount {
+        if listed != 1 { out.byte(44, send) }  // ,
+        // Validation above proved the accessor answers for every thread.
+        // The machine is stopped throughout the reply, so rereading the same
+        // captured register evidence cannot observe a newer execution point.
+        if let programCounter = threadProgramCounter(listed) {
+          replyHexNumber(&out, programCounter, send)
+        }
+        listed += 1
+      }
+      out.byte(59, send)  // ;
+    }
+  }
   var ordinal: UInt64 = 0
   while ordinal < expeditedCount {
     let number = expeditedNumbers[Int(ordinal)]
@@ -392,9 +495,9 @@ func replyStop(
     out.byte(59, send)  // ;
     ordinal += 1
   }
-  if thread != 0 {
+  if reportedThread != 0 {
     replyAscii(&out, "thread:", send)
-    replyHexNumber(&out, thread, send)
+    replyHexNumber(&out, reportedThread, send)
     out.byte(59, send)
   }
   out.finish(send)
@@ -430,6 +533,9 @@ public func handleDebugPacket(
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   setRegisterByte: (UInt64, UInt8) -> Bool,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   readMemory: (UInt64) -> UInt8?,
   writeMemory: (UInt64, UInt8) -> Bool,
   continueAll: () -> Bool,
@@ -467,6 +573,9 @@ public func handleDebugPacket(
     return .replied
   }
   if !session.stopped { return .ignored }
+  // Thread suffixes never change the debugger's selected thread. At each use
+  // below, an explicit thread uses only the composition's per-thread register
+  // evidence; a packet without a suffix keeps the already-selected accessors.
   if command == 63 && n == 1 {  // ?
     let reportThread = session.stopReportThread(
       currentThread: currentThread, threadCount: threadCount)
@@ -475,7 +584,10 @@ public func handleDebugPacket(
       cause: session.stopCause,
       targetArchitecture: reportThread == currentThread ? targetArchitecture : nil,
       registerBytes: registerBytes,
-      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan,
+      listThreads: session.listThreadsInStopReply,
+      threadCount: threadCount,
+      threadProgramCounter: threadProgramCounter, send)
     return .replied
   }
   if n >= 10 && command == 113 && get(1) == 83 && get(2) == 117 && get(3) == 112
@@ -485,7 +597,43 @@ public func handleDebugPacket(
     replyPacketSize(
       send, targetXml: targetXmlBytes != 0, reliableTransport: reliableTransport,
       memoryMap: debugMemoryMapXmlBytes(
-        regionCount: memoryMapRegionCount, region: memoryMapRegion) != nil)
+        regionCount: memoryMapRegionCount, region: memoryMapRegion) != nil,
+      threadSuffix: threadRegisterByte != nil && setThreadRegisterByte != nil
+        && threadCount >= 1 && threadCount <= 4096,
+      listThreads: debugStopThreadListFits(threadCount))
+    return .replied
+  }
+  if n == 22 && packetStartsWith(n, get, "QThreadSuffixSupported") {
+    // Explicit-thread register access is composition evidence. Without both
+    // directions the packet remains unsupported rather than negotiating a
+    // form whose write half would silently fall back to the selected thread.
+    if threadRegisterByte != nil && setThreadRegisterByte != nil
+      && threadCount >= 1 && threadCount <= 4096
+    {
+      session.threadSuffixEnabled = true
+      finishSimpleReply(1, send)
+    } else {
+      finishSimpleReply(0, send)
+    }
+    return .replied
+  }
+  if n == 23 && packetStartsWith(n, get, "QListThreadsInStopReply") {
+    // Processor numbering is fixed and bounded by the machine contract, and
+    // the negotiated reply must fit fixed output storage even when every PC
+    // needs sixteen hex digits. Otherwise the probe remains unsupported.
+    guard debugStopThreadListFits(threadCount) else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    session.listThreadsInStopReply = true
+    finishSimpleReply(1, send)
+    return .replied
+  }
+  if n == 26 && packetStartsWith(n, get, "qMemoryRegionInfoSupported") {
+    finishSimpleReply(
+      debugMemoryMapXmlBytes(regionCount: memoryMapRegionCount, region: memoryMapRegion) != nil
+        ? 1 : 0,
+      send)
     return .replied
   }
   if n == 9 && packetStartsWith(n, get, "qHostInfo") {
@@ -614,16 +762,50 @@ public func handleDebugPacket(
       finishSimpleReply(2, send)
       return .replied
     }
-    // The register accessors describe the selected thread. They can prove
-    // expedited fields for that thread's own stop-info answer; another
-    // thread's answer carries its cause and number without inventing which
-    // captured register set the accessor names.
+    // The selected-thread accessors prove expedited fields only for that
+    // thread. Explicit per-thread evidence is stronger: it names the queried
+    // processor directly, so stop-info answers can carry expedited registers
+    // for every processor without changing the debugger's selection.
+    var exactThreadRegisters = false
+    if let targetArchitecture, let threadRegisterByte {
+      exactThreadRegisters = true
+      var ordinal: UInt64 = 0
+      while ordinal < targetArchitecture.expeditedRegisterCount {
+        guard let number = targetArchitecture.expeditedRegister(ordinal),
+          let span = registerSpan(number), span.bytes != 0, span.bytes <= 64,
+          span.offset <= registerBytes, span.bytes <= registerBytes - span.offset
+        else {
+          exactThreadRegisters = false
+          break
+        }
+        var byteIndex: UInt64 = 0
+        while byteIndex < span.bytes {
+          if threadRegisterByte(thread.value, span.offset + byteIndex) == nil {
+            exactThreadRegisters = false
+            break
+          }
+          byteIndex += 1
+        }
+        if !exactThreadRegisters { break }
+        ordinal += 1
+      }
+    }
     replyStop(
       thread: threadCount > 1 ? thread.value : 0,
       cause: session.stopCause(for: thread.value, threadCount: threadCount),
-      targetArchitecture: thread.value == currentThread ? targetArchitecture : nil,
+      targetArchitecture: exactThreadRegisters || thread.value == currentThread
+        ? targetArchitecture : nil,
       registerBytes: registerBytes,
-      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
+      getRegisterByte: { offset in
+        if exactThreadRegisters, let threadRegisterByte {
+          return threadRegisterByte(thread.value, offset) ?? 0
+        }
+        return thread.value == currentThread ? getRegisterByte(offset) : 0
+      },
+      registerSpan: registerSpan,
+      listThreads: session.listThreadsInStopReply,
+      threadCount: threadCount,
+      threadProgramCounter: threadProgramCounter, send)
     return .replied
   }
   if n == 9 && command == 113 && get(1) == 65 && get(2) == 116 && get(3) == 116
@@ -668,9 +850,27 @@ public func handleDebugPacket(
     finishSimpleReply(alive ? 1 : 2, send)
     return .replied
   }
-  if command == 112 && n >= 2 {  // p: one register of the selected thread
+  if command == 112 && n >= 2 {  // p: one register of one stopped thread
     let number = scanHex(n, get, 1)
-    guard number.valid, number.next == n, let span = registerSpan(number.value),
+    var explicitThread: UInt64? = nil
+    if session.threadSuffixEnabled {
+      guard number.valid else {
+        finishSimpleReply(0, send)
+        return .replied
+      }
+      let suffix = scanThreadSuffix(n, get, start: number.next, threadCount: threadCount)
+      guard suffix.present, suffix.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      explicitThread = suffix.thread
+    } else {
+      guard number.valid, number.next == n else {
+        finishSimpleReply(0, send)
+        return .replied
+      }
+    }
+    guard let span = registerSpan(number.value),
       span.bytes != 0, span.bytes <= 64, span.offset <= registerBytes,
       span.bytes <= registerBytes - span.offset
     else {
@@ -678,17 +878,35 @@ public func handleDebugPacket(
       finishSimpleReply(0, send)
       return .replied
     }
+    if explicitThread != nil && threadRegisterByte == nil {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if let explicitThread, let threadRegisterByte {
+      var validate: UInt64 = 0
+      while validate < span.bytes {
+        guard threadRegisterByte(explicitThread, span.offset + validate) != nil else {
+          finishSimpleReply(2, send)
+          return .replied
+        }
+        validate += 1
+      }
+    }
     var out = Reply()
     send(36)
     var index: UInt64 = 0
     while index < span.bytes {
-      out.hex(getRegisterByte(span.offset + index), send)
+      if let explicitThread, let threadRegisterByte {
+        out.hex(threadRegisterByte(explicitThread, span.offset + index) ?? 0, send)
+      } else {
+        out.hex(getRegisterByte(span.offset + index), send)
+      }
       index += 1
     }
     out.finish(send)
     return .replied
   }
-  if command == 80 && n >= 4 {  // P: write one register of the selected thread
+  if command == 80 && n >= 4 {  // P: write one register of one stopped thread
     let number = scanHex(n, get, 1)
     guard number.valid, number.next < n, get(number.next) == 61,
       let span = registerSpan(number.value),
@@ -699,7 +917,24 @@ public func handleDebugPacket(
       return .replied
     }
     let data = number.next + 1
-    if n != data + span.bytes * 2 {
+    let dataEnd = data + span.bytes * 2
+    var explicitThread: UInt64? = nil
+    if session.threadSuffixEnabled {
+      guard dataEnd <= n else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let suffix = scanThreadSuffix(n, get, start: dataEnd, threadCount: threadCount)
+      guard suffix.present, suffix.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      explicitThread = suffix.thread
+    } else if n != dataEnd {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if explicitThread != nil && setThreadRegisterByte == nil {
       finishSimpleReply(2, send)
       return .replied
     }
@@ -720,29 +955,81 @@ public func handleDebugPacket(
       guard let byte = hexByte(get(data + index * 2), get(data + index * 2 + 1)) else {
         return .ignored
       }
-      if !setRegisterByte(span.offset + index, byte) { wrote = false }
+      if let explicitThread, let setThreadRegisterByte {
+        if !setThreadRegisterByte(explicitThread, span.offset + index, byte) { wrote = false }
+      } else if !setRegisterByte(span.offset + index, byte) {
+        wrote = false
+      }
       index += 1
     }
     finishSimpleReply(wrote ? 1 : 2, send)
     return .replied
   }
-  if command == 103 && n == 1 {  // g
+  if command == 103 && (n == 1 || session.threadSuffixEnabled) {  // g
+    var explicitThread: UInt64? = nil
+    if session.threadSuffixEnabled {
+      let suffix = scanThreadSuffix(n, get, start: 1, threadCount: threadCount)
+      guard suffix.present, suffix.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      explicitThread = suffix.thread
+    }
     if registerBytes == 0 || registerBytes > 1024 {
       finishSimpleReply(2, send)
       return .replied
+    }
+    if explicitThread != nil && threadRegisterByte == nil {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if let explicitThread, let threadRegisterByte {
+      var validate: UInt64 = 0
+      while validate < registerBytes {
+        guard threadRegisterByte(explicitThread, validate) != nil else {
+          finishSimpleReply(2, send)
+          return .replied
+        }
+        validate += 1
+      }
     }
     var out = Reply()
     send(36)
     var index: UInt64 = 0
     while index < registerBytes {
-      out.hex(getRegisterByte(index), send)
+      if let explicitThread, let threadRegisterByte {
+        out.hex(threadRegisterByte(explicitThread, index) ?? 0, send)
+      } else {
+        out.hex(getRegisterByte(index), send)
+      }
       index += 1
     }
     out.finish(send)
     return .replied
   }
   if command == 71 {  // G
-    if registerBytes == 0 || registerBytes > 1024 || n != 1 + registerBytes * 2 {
+    if registerBytes == 0 || registerBytes > 1024 {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let dataEnd = 1 + registerBytes * 2
+    var explicitThread: UInt64? = nil
+    if session.threadSuffixEnabled {
+      guard dataEnd <= n else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let suffix = scanThreadSuffix(n, get, start: dataEnd, threadCount: threadCount)
+      guard suffix.present, suffix.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      explicitThread = suffix.thread
+    } else if n != dataEnd {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if explicitThread != nil && setThreadRegisterByte == nil {
       finishSimpleReply(2, send)
       return .replied
     }
@@ -760,7 +1047,11 @@ public func handleDebugPacket(
     var wrote = true
     while index < registerBytes {
       guard let byte = hexByte(get(1 + index * 2), get(2 + index * 2)) else { return .ignored }
-      if !setRegisterByte(index, byte) { wrote = false }
+      if let explicitThread, let setThreadRegisterByte {
+        if !setThreadRegisterByte(explicitThread, index, byte) { wrote = false }
+      } else if !setRegisterByte(index, byte) {
+        wrote = false
+      }
       index += 1
     }
     finishSimpleReply(wrote ? 1 : 2, send)

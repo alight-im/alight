@@ -204,7 +204,7 @@ private final class SerialTransportRig {
   let rig = try #require(SerialTransportRig())
   _ = rig.feed(serialRSPPacket("qSupported"))
   rig.pollIdle(64)
-  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;vContSupported+")
+  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+")
 
   let beforeNegotiation = rig.model.sent.count
   _ = rig.feed(serialRSPPacket("QStartNoAckMode"))

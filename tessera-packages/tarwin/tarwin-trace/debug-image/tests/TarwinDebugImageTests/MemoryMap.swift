@@ -79,6 +79,8 @@ func memoryMapAdvertisedOnlyForValidRegionEvidence() {
   #expect(advertised?.contains("qXfer:memory-map:read+") == true)
   let absent = runMapPacket("qSupported", regions: [])
   #expect(absent?.contains("qXfer:memory-map:read+") == false)
+  #expect(runMapPacket("qMemoryRegionInfoSupported", regions: regions) == "OK")
+  #expect(runMapPacket("qMemoryRegionInfoSupported", regions: []) == "")
   // Overlapping, zero-length, wrapping and descending regions are no memory
   // map: the feature is not advertised and reads receive no document.
   for broken in [
@@ -88,6 +90,7 @@ func memoryMapAdvertisedOnlyForValidRegionEvidence() {
     [(0x2000, 0x1000, .ram), (0x1000, 0x1000, .ram)],
   ] as [[(start: UInt64, length: UInt64, type: DebugMemoryType)]] {
     #expect(runMapPacket("qSupported", regions: broken)?.contains("memory-map") == false)
+    #expect(runMapPacket("qMemoryRegionInfoSupported", regions: broken) == "")
     #expect(runMapPacket("qXfer:memory-map:read::0,40", regions: broken) == "")
   }
   // A region accessor that stops answering mid-list is no evidence either.

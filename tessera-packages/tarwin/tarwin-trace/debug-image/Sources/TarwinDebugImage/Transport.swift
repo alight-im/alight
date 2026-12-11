@@ -58,13 +58,17 @@ public struct DebugTransport: ~Copyable {
   /// the transport's own evidence: a stop requested by the protocol interrupt
   /// byte, or an otherwise unexplained trap.
   public mutating func machineStopped(
-    thread: UInt64 = 0, cause: DebugStopCause? = nil, send: (UInt8) -> Void
+    thread: UInt64 = 0, cause: DebugStopCause? = nil,
+    threadCount: UInt64 = 1,
+    threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
+    send: (UInt8) -> Void
   ) -> Bool {
     publishMachineStopped(
       thread: thread, cause: cause,
       includeExpeditedRegisters: false,
       targetArchitecture: nil, registerBytes: 0,
-      getRegisterByte: { _ in 0 }, registerSpan: { _ in nil }, send: send)
+      getRegisterByte: { _ in 0 }, registerSpan: { _ in nil },
+      threadCount: threadCount, threadProgramCounter: threadProgramCounter, send: send)
   }
 
   /// Report the synchronous stop with the stopped thread's captured register
@@ -80,13 +84,16 @@ public struct DebugTransport: ~Copyable {
     registerBytes: UInt64,
     getRegisterByte: (UInt64) -> UInt8,
     registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+    threadCount: UInt64 = 1,
+    threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
     send: (UInt8) -> Void
   ) -> Bool {
     publishMachineStopped(
       thread: thread, cause: cause,
       includeExpeditedRegisters: true,
       targetArchitecture: targetArchitecture, registerBytes: registerBytes,
-      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send: send)
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan,
+      threadCount: threadCount, threadProgramCounter: threadProgramCounter, send: send)
   }
 
   private mutating func publishMachineStopped(
@@ -97,6 +104,8 @@ public struct DebugTransport: ~Copyable {
     registerBytes: UInt64,
     getRegisterByte: (UInt64) -> UInt8,
     registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+    threadCount: UInt64,
+    threadProgramCounter: ((UInt64) -> UInt64?)?,
     send: (UInt8) -> Void
   ) -> Bool {
     let exactCause = cause ?? (interruptRequested ? DebugStopCause.interrupt : .trap)
@@ -106,7 +115,10 @@ public struct DebugTransport: ~Copyable {
       thread: thread, cause: exactCause,
       targetArchitecture: includeExpeditedRegisters ? targetArchitecture : nil,
       registerBytes: registerBytes,
-      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan,
+      listThreads: stop.listThreadsInStopReply,
+      threadCount: threadCount,
+      threadProgramCounter: threadProgramCounter, send)
     return true
   }
 
@@ -125,6 +137,9 @@ public struct DebugTransport: ~Copyable {
     registerBytes: UInt64,
     getRegisterByte: (UInt64) -> UInt8,
     setRegisterByte: (UInt64, UInt8) -> Bool,
+    threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+    setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+    threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
     readMemory: (UInt64) -> UInt8?,
     writeMemory: (UInt64, UInt8) -> Bool,
     continueAll: () -> Bool,
@@ -169,6 +184,9 @@ public struct DebugTransport: ~Copyable {
         registerBytes: registerBytes,
         getRegisterByte: getRegisterByte,
         setRegisterByte: setRegisterByte,
+        threadRegisterByte: threadRegisterByte,
+        setThreadRegisterByte: setThreadRegisterByte,
+        threadProgramCounter: threadProgramCounter,
         readMemory: readMemory,
         writeMemory: writeMemory,
         continueAll: continueAll,

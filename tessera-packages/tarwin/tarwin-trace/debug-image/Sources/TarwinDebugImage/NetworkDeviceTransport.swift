@@ -59,6 +59,9 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   setRegisterByte: (UInt64, UInt8) -> Bool,
+  threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
+  setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   readMemory: (UInt64) -> UInt8?,
   writeMemory: (UInt64, UInt8) -> Bool,
   continueAll: () -> Bool,
@@ -114,6 +117,9 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
         registerBytes: registerBytes,
         getRegisterByte: getRegisterByte,
         setRegisterByte: setRegisterByte,
+        threadRegisterByte: threadRegisterByte,
+        setThreadRegisterByte: setThreadRegisterByte,
+        threadProgramCounter: threadProgramCounter,
         readMemory: readMemory,
         writeMemory: writeMemory,
         continueAll: continueAll,
@@ -179,6 +185,8 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
   stream: inout DebugOutputBuffer,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   resumeAll: () -> Void
 ) -> Bool {
   var transmissionFailed = false
@@ -189,6 +197,8 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
     endpoint: &endpoint,
     transport: &transport,
     stream: &stream,
+    threadCount: threadCount,
+    threadProgramCounter: threadProgramCounter,
     resumeAll: resumeAll,
     emitFrame: { length, byte in
       if !device.transmitFrame(length: length, byte: byte) {
@@ -270,6 +280,8 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
   registerBytes: UInt64,
   getRegisterByte: (UInt64) -> UInt8,
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  threadCount: UInt64 = 1,
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   now: UInt64,
   device: inout Device,
   endpoint: inout DebugNetworkEndpoint,
@@ -285,6 +297,8 @@ public func machineStoppedDebugNetworkDeviceTransport<Device: PolledNetworkDevic
     registerBytes: registerBytes,
     getRegisterByte: getRegisterByte,
     registerSpan: registerSpan,
+    threadCount: threadCount,
+    threadProgramCounter: threadProgramCounter,
     now: now,
     endpoint: &endpoint,
     transport: &transport,

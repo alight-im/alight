@@ -527,6 +527,217 @@ private final class AddressQueueFixture: @unchecked Sendable {
   }
 }
 
+
+/// Fixed-storage owner for one reusable barrier and the embedded wait queue
+/// it adopts. Barrier waiter capacity must cover every participant but the
+/// final arriver, so the sleeper count tracks `parties - 1` exactly.
+private final class BarrierFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let state: UnsafeMutablePointer<KernelBarrierState>
+  let barrier: KernelBarrier
+
+  init?(parties: UInt64, capacity: Int = 4) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let state = UnsafeMutablePointer<KernelBarrierState>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    state.initialize(to: KernelBarrierState())
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
+      let barrier = KernelBarrier(state: state, queue: queue, parties: parties)
+    else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.state = state
+    self.barrier = barrier
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+  }
+}
+
+/// Fixed-storage owner for one event and the embedded wait queue it adopts.
+private final class EventFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let state: UnsafeMutablePointer<KernelEventState>
+  let event: KernelEvent
+
+  init?(mode: KernelEventMode, initiallySignaled: Bool = false, capacity: Int = 4) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let state = UnsafeMutablePointer<KernelEventState>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    state.initialize(to: KernelEventState())
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
+      let event = KernelEvent(
+        state: state, queue: queue, mode: mode, initiallySignaled: initiallySignaled)
+    else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.state = state
+    self.event = event
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+  }
+}
+
+/// Fixed-storage owner for one dynamic phaser, its registration records and
+/// the embedded wait queue it adopts.
+private final class PhaserFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let state: UnsafeMutablePointer<KernelPhaserState>
+  let parties: UnsafeMutableBufferPointer<KernelPhaserParty>
+  let phaser: KernelPhaser
+
+  init?(partyCapacity: Int = 4, capacity: Int = 4) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let state = UnsafeMutablePointer<KernelPhaserState>.allocate(capacity: 1)
+    let parties = UnsafeMutableBufferPointer<KernelPhaserParty>.allocate(capacity: partyCapacity)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    state.initialize(to: KernelPhaserState())
+    parties.initialize(repeating: KernelPhaserParty())
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
+      let phaser = KernelPhaser(state: state, parties: parties, queue: queue)
+    else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      parties.deinitialize()
+      parties.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.state = state
+    self.parties = parties
+    self.phaser = phaser
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+    parties.deinitialize()
+    parties.deallocate()
+  }
+}
+
+/// Fixed-storage owner for one counted work group and the embedded wait
+/// queue it adopts.
+private final class WorkGroupFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let state: UnsafeMutablePointer<KernelWorkGroupState>
+  let group: KernelWorkGroup
+
+  init?(initialActive: UInt64 = 0, maximumActive: UInt64 = 8, capacity: Int = 4) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let state = UnsafeMutablePointer<KernelWorkGroupState>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    state.initialize(to: KernelWorkGroupState())
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
+      let group = KernelWorkGroup(
+        state: state, queue: queue, initialActive: initialActive, maximumActive: maximumActive)
+    else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.state = state
+    self.group = group
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+    state.deinitialize(count: 1)
+    state.deallocate()
+  }
+}
+
 private final class ResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -1396,6 +1607,437 @@ final class HostedBlockingMachineTests: XCTestCase {
       if case .addressChange(.move(_, from: let movedFrom, to: let movedTo, oldOwner: 0, newOwner: 0)) = event {
         return movedFrom == source && movedTo == target
       }
+      return false
+    })
+  }
+
+  /// A reusable barrier's final arrival releases every already parked host
+  /// participant with exact FIFO wake evidence. The completing thread never
+  /// parks: its own result is release without a machine edge of its own.
+  func testBarrierFinalArrivalReleasesParkedHostParticipants() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(parties: 3))
+    let machine = HostedBlockingMachine()
+
+    let first = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(40))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.barrier.arriveBlocking(thread: 40, context: 400, machine: &machine)
+    }
+    let second = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(41))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.barrier.arriveBlocking(thread: 41, context: 410, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.parkedThreadCount == 2 })
+    var mainMachine = machine
+    XCTAssertEqual(
+      fixture.barrier.arriveBlocking(thread: 1, context: 100, machine: &mainMachine), .released)
+    XCTAssertEqual(finish(first), .released)
+    XCTAssertEqual(finish(second), .released)
+    let snapshot = fixture.barrier.snapshot()
+    XCTAssertEqual(snapshot.generation, 1)
+    XCTAssertEqual(snapshot.arrived, 0)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// A timed-out barrier arrival retracts its count exactly: the generation
+  /// does not carry a participant that is no longer waiting, so a later
+  /// complete set of arrivals still needs every party.
+  func testBarrierBlockingTimeoutRetractsArrival() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(parties: 2))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(42))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.barrier.arriveBlocking(
+        thread: 42, context: 420,
+        deadline: HostedBlockingMachine.monotonicNow() + 3_000_000,
+        machine: &machine)
+    }
+
+    XCTAssertEqual(finish(waiter), .timeout)
+    let snapshot = fixture.barrier.snapshot()
+    XCTAssertEqual(snapshot.arrived, 0)
+    XCTAssertEqual(snapshot.queued, 0)
+    XCTAssertEqual(snapshot.generation, 0)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// A manual-reset event's signal transfer reaches a real parked host
+  /// thread. The latched signal remains visible to later immediate waits
+  /// because manual publication is not consumed by the transfer.
+  func testEventManualSetBlockingWakesParkedHostWaiter() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(43))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.event.waitBlocking(thread: 43, context: 430, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 43) })
+    var mainMachine = machine
+    XCTAssertEqual(fixture.event.setBlocking(machine: &mainMachine), .set(grants: 1, latched: true))
+    XCTAssertEqual(finish(waiter), .signaled)
+    var immediateMachine = machine
+    XCTAssertEqual(
+      fixture.event.waitBlocking(thread: 1, context: 100, machine: &immediateMachine), .signaled)
+    XCTAssertTrue(fixture.event.isSignaled())
+  }
+
+  /// An auto-reset event's latched signal is consumed by the first waiter
+  /// without parking. A later waiter commits fixed storage and its winning
+  /// deadline retracts exactly that wait, leaving no latched state.
+  func testEventAutoResetConsumptionAndTimeoutRetraction() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .autoReset, initiallySignaled: true))
+    let machine = HostedBlockingMachine()
+
+    var immediateMachine = machine
+    XCTAssertEqual(
+      fixture.event.waitBlocking(thread: 1, context: 100, machine: &immediateMachine), .signaled)
+    XCTAssertFalse(fixture.event.isSignaled())
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(44))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.event.waitBlocking(
+        thread: 44, context: 440,
+        deadline: HostedBlockingMachine.monotonicNow() + 3_000_000,
+        machine: &machine)
+    }
+
+    XCTAssertEqual(finish(waiter), .timeout)
+    XCTAssertEqual(fixture.event.queuedCount(), 0)
+    XCTAssertFalse(fixture.event.isSignaled())
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// A dynamic phaser's generation completes when the final registered party
+  /// arrives: the completing thread never parks, and the exact parked host
+  /// thread of an earlier arrival is released with generation evidence.
+  func testDynamicPhaserGenerationCompletesThroughHostedParking() throws {
+    let fixture = try XCTUnwrap(PhaserFixture())
+    let machine = HostedBlockingMachine()
+    guard case .registered(let first) = fixture.phaser.register(),
+      case .registered(let second) = fixture.phaser.register()
+    else {
+      return XCTFail("registration did not admit two parties")
+    }
+
+    let parked = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(45))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.phaser.arriveBlocking(first, thread: 45, context: 450, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 45) })
+    var mainMachine = machine
+    XCTAssertEqual(
+      fixture.phaser.arriveBlocking(second, thread: 1, context: 100, machine: &mainMachine),
+      .released)
+    XCTAssertEqual(finish(parked), .released)
+    let snapshot = fixture.phaser.snapshot()
+    XCTAssertEqual(snapshot.generation, 1)
+    XCTAssertEqual(snapshot.arrived, 0)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Deregistering one not-yet-arrived party shrinks the generation
+  /// denominator inside the primitive gate, so the one remaining arrival
+  /// completes the generation and releases its own parked host thread.
+  func testDynamicPhaserDeregisterBlockingCompletesGeneration() throws {
+    let fixture = try XCTUnwrap(PhaserFixture())
+    let machine = HostedBlockingMachine()
+    guard case .registered(let first) = fixture.phaser.register(),
+      case .registered(let second) = fixture.phaser.register()
+    else {
+      return XCTFail("registration did not admit two parties")
+    }
+
+    let parked = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(46))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.phaser.arriveBlocking(first, thread: 46, context: 460, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 46) })
+    var mainMachine = machine
+    guard case .completed(let generation, releases: let releases) =
+      fixture.phaser.deregisterBlocking(second, machine: &mainMachine)
+    else {
+      return XCTFail("deregistration did not complete the generation")
+    }
+    XCTAssertEqual(generation, 0)
+    XCTAssertEqual(releases, 1)
+    XCTAssertEqual(finish(parked), .released)
+    XCTAssertEqual(fixture.phaser.snapshot().registered, 1)
+  }
+
+  /// Work-group completion forward-wakes a real parked host thread exactly
+  /// when the batch drains the active count to zero. The woken waiter's end
+  /// is `.inactive`: the zero transition won before its resume edge.
+  func testWorkGroupDrainReleasesParkedHostWaiter() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 2, maximumActive: 4))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(47))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.group.waitBlocking(thread: 47, context: 470, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 47) })
+    var mainMachine = machine
+    XCTAssertEqual(fixture.group.doneBlocking(count: 1, machine: &mainMachine), .active(remaining: 1))
+    XCTAssertTrue(machine.isParked(thread: 47))
+    XCTAssertEqual(fixture.group.doneBlocking(count: 1, machine: &mainMachine), .inactive(releases: 1))
+    XCTAssertEqual(finish(waiter), .inactive)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// A timed-out work-group wait retracts only the wait. The producer-owned
+  /// active count is producer evidence and cannot be consumed by scheduler
+  /// timeout resolution.
+  func testWorkGroupWaitTimeoutPreservesActiveCount() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 4))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(48))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.group.waitBlocking(
+        thread: 48, context: 480,
+        deadline: HostedBlockingMachine.monotonicNow() + 3_000_000,
+        machine: &machine)
+    }
+
+    XCTAssertEqual(finish(waiter), .timeout)
+    let snapshot = fixture.group.snapshot()
+    XCTAssertEqual(snapshot.active, 1)
+    XCTAssertEqual(snapshot.queued, 0)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Read-to-write conversion through the hosted boundary keeps continuous
+  /// ownership: the converting reader parks as a writer-kind wait while its
+  /// read ownership remains active, and the final peer release converts it
+  /// with exact wake evidence rather than a fresh acquisition race.
+  func testRwLockUpgradeConversionCompletesThroughHostedParking() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(fixture.lock.readLock(thread: 1, context: 100, precedence: 1), .acquired)
+    XCTAssertEqual(fixture.lock.readLock(thread: 49, context: 490, precedence: 1), .acquired)
+
+    let converting = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(49))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let end = fixture.lock.upgradeReadBlocking(thread: 49, machine: &machine)
+      if end == .acquired {
+        var machine = machine
+        _ = fixture.lock.unlockWriteBlocking(thread: 49, machine: &machine)
+      }
+      return end
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 49) })
+    var mainMachine = machine
+    _ = fixture.lock.unlockReadBlocking(thread: 1, machine: &mainMachine)
+    XCTAssertEqual(finish(converting), .acquired)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .rwWake(let wake) = event { return wake.thread == 49 && wake.kind == .write }
+      return false
+    })
+  }
+
+  /// Scheduler cancellation of a barrier arrival is only the machine edge;
+  /// the blocking adapter retracts the exact primitive arrival so the
+  /// generation cannot count a participant that never returns.
+  func testBarrierBlockingCancellationRetractsArrival() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(parties: 2))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(50))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.barrier.arriveBlocking(thread: 50, context: 500, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 50) })
+    machine.cancelPark(thread: 50)
+    XCTAssertEqual(finish(waiter), .cancelled)
+    let snapshot = fixture.barrier.snapshot()
+    XCTAssertEqual(snapshot.arrived, 0)
+    XCTAssertEqual(snapshot.queued, 0)
+    XCTAssertEqual(snapshot.generation, 0)
+  }
+
+  /// Cancellation of a parked event wait retracts exactly that wait. The
+  /// event's unpublished state is unchanged because no signal ever existed.
+  func testEventBlockingCancellationRetractsWait() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(51))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.event.waitBlocking(thread: 51, context: 510, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 51) })
+    machine.cancelPark(thread: 51)
+    XCTAssertEqual(finish(waiter), .cancelled)
+    XCTAssertEqual(fixture.event.queuedCount(), 0)
+    XCTAssertFalse(fixture.event.isSignaled())
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Cancellation of a parked phaser arrival retracts the committed arrival:
+  /// with a second party registered but never arrived, the generation
+  /// numerator returns to zero and the generation cannot complete.
+  func testPhaserBlockingCancellationRetractsArrival() throws {
+    let fixture = try XCTUnwrap(PhaserFixture())
+    let machine = HostedBlockingMachine()
+    guard case .registered(let registration) = fixture.phaser.register(),
+      case .registered = fixture.phaser.register()
+    else {
+      return XCTFail("registration did not admit two parties")
+    }
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(52))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.phaser.arriveBlocking(registration, thread: 52, context: 520, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 52) })
+    machine.cancelPark(thread: 52)
+    XCTAssertEqual(finish(waiter), .cancelled)
+    let snapshot = fixture.phaser.snapshot()
+    XCTAssertEqual(snapshot.arrived, 0)
+    XCTAssertEqual(snapshot.queued, 0)
+    XCTAssertEqual(snapshot.generation, 0)
+  }
+
+  /// Cancellation of a parked work-group wait retracts only the wait; the
+  /// producer-owned active count is unchanged producer evidence.
+  func testWorkGroupWaitCancellationRetractsTicket() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 4))
+    let machine = HostedBlockingMachine()
+
+    let waiter = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(53))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.group.waitBlocking(thread: 53, context: 530, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 53) })
+    machine.cancelPark(thread: 53)
+    XCTAssertEqual(finish(waiter), .cancelled)
+    let snapshot = fixture.group.snapshot()
+    XCTAssertEqual(snapshot.active, 1)
+    XCTAssertEqual(snapshot.queued, 0)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// A mutex-validated broadcast releases every parked host waiter in one
+  /// FIFO batch. Each woken waiter reacquires the associated mutex through
+  /// the same hosted machine before completing, exactly as the condition
+  /// composition requires.
+  func testConditionBroadcastWakesEveryParkedHostWaiter() throws {
+    let mutexFixture = try XCTUnwrap(MutexFixture())
+    let conditionFixture = try XCTUnwrap(ConditionFixture())
+    let machine = HostedBlockingMachine()
+
+    func parkedWaiter(_ thread: UInt64, context: UInt64) -> AsyncResult<ConditionWaitEnd> {
+      runAsync {
+        var machine = machine
+        XCTAssertTrue(machine.bindCurrentThread(thread))
+        defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+        XCTAssertEqual(
+          mutexFixture.mutex.lock(
+            thread: thread, context: context, precedence: 7, ownerRunning: false),
+          .acquired)
+        let end = conditionFixture.condition.waitBlocking(
+          mutex: mutexFixture.mutex,
+          thread: thread, context: context, precedence: 7,
+          ownerRunning: false,
+          machine: &machine)
+        if case .complete = end {
+          var machine = machine
+          _ = mutexFixture.mutex.unlockBlocking(thread: thread, machine: &machine)
+        }
+        return end
+      }
+    }
+
+    let first = parkedWaiter(54, context: 540)
+    let second = parkedWaiter(55, context: 550)
+    XCTAssertTrue(waitFor { machine.parkedThreadCount == 2 })
+    XCTAssertEqual(
+      mutexFixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false),
+      .acquired)
+    var mainMachine = machine
+    XCTAssertEqual(
+      conditionFixture.condition.broadcastBlocking(
+        mutex: mutexFixture.mutex, thread: 1, machine: &mainMachine),
+      .woken(2))
+    _ = mutexFixture.mutex.unlockBlocking(thread: 1, machine: &mainMachine)
+
+    XCTAssertEqual(finish(first), .complete(.signalled))
+    XCTAssertEqual(finish(second), .complete(.signalled))
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Write-to-read downgrade through the hosted boundary admits the queued
+  /// reader batch atomically with conversion: a real parked host reader is
+  /// granted shared ownership by the downgrade edge rather than by a later
+  /// release, and both owners then release shared ownership in order.
+  func testRwLockDowngradeGrantsParkedReaderThroughHostedParking() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    let machine = HostedBlockingMachine()
+    XCTAssertEqual(fixture.lock.writeLock(thread: 1, context: 11, precedence: 1), .acquired)
+
+    let reader = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(56))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let end = fixture.lock.readLockBlocking(
+        thread: 56, context: 560, precedence: 5, machine: &machine)
+      if end == .acquired {
+        var machine = machine
+        _ = fixture.lock.unlockReadBlocking(thread: 56, machine: &machine)
+      }
+      return end
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 56) })
+    var mainMachine = machine
+    XCTAssertEqual(
+      fixture.lock.downgradeWriteBlocking(thread: 1, machine: &mainMachine),
+      .downgradedWithGrants)
+    XCTAssertEqual(finish(reader), .acquired)
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 1), .unlocked)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+    XCTAssertTrue(machine.events().contains { event in
+      if case .rwWake(let wake) = event { return wake.thread == 56 && wake.kind == .read }
       return false
     })
   }
