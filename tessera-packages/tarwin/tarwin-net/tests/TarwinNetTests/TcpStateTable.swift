@@ -93,6 +93,81 @@ final class TcpStateTableTests: XCTestCase {
   }
 }
 
+final class TcpTransitionLogTests: XCTestCase {
+  private let states: [TcpState] = [
+    .idle, .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
+    .lastAck, .timeWait, .closed, .reset, .timedOut,
+  ]
+
+  private func withLog<R>(
+    connections: Int, _ body: (TcpTransitionLog, UnsafeMutableBufferPointer<UInt64>) -> R
+  ) -> R {
+    var words = [UInt64](
+      repeating: 0xdead_beef, count: TcpTransitionLog.storageWords(connections: connections)!)
+    return words.withUnsafeMutableBufferPointer { storage in
+      body(TcpTransitionLog(formatting: storage, connections: connections)!, storage)
+    }
+  }
+
+  private func transition(_ index: Int) -> (id: UInt64, from: TcpState, to: TcpState) {
+    (
+      id: UInt64(100 + index), from: states[index % states.count],
+      to: states[(index + 1) % states.count]
+    )
+  }
+
+  func testExactCapacityFifoAndWraparoundThroughAttach() {
+    withLog(connections: 1) { log, storage in
+      XCTAssertEqual(log.capacity, TcpTransitionLog.transitionsPerConnection)
+      for index in 0..<log.capacity {
+        let expected = transition(index)
+        XCTAssertTrue(log.append(id: expected.id, from: expected.from, to: expected.to))
+      }
+      let overflow = transition(log.capacity)
+      XCTAssertFalse(log.append(id: overflow.id, from: overflow.from, to: overflow.to))
+      XCTAssertEqual(log.count, log.capacity)
+
+      for index in 0..<5 {
+        XCTAssertEqual(log.popFirst()?.id, transition(index).id)
+      }
+      for index in log.capacity..<(log.capacity + 5) {
+        let expected = transition(index)
+        XCTAssertTrue(log.append(id: expected.id, from: expected.from, to: expected.to),
+          "popped slots are reusable after the ring wraps")
+      }
+      let attached = TcpTransitionLog(attaching: storage)
+      XCTAssertNotNil(attached)
+      XCTAssertEqual(attached?.count, log.capacity)
+      for index in 5..<(log.capacity + 5) {
+        let expected = transition(index)
+        let actual = attached?.popFirst()
+        XCTAssertEqual(actual?.id, expected.id)
+        XCTAssertEqual(actual?.from, expected.from)
+        XCTAssertEqual(actual?.to, expected.to)
+      }
+      XCTAssertTrue(attached?.isEmpty == true)
+      XCTAssertNil(attached?.popFirst())
+    }
+  }
+
+  func testRemoveAllAndStorageValidation() {
+    XCTAssertNil(TcpTransitionLog.storageWords(connections: 0))
+    withLog(connections: 2) { log, storage in
+      XCTAssertEqual(log.capacity, 2 * TcpTransitionLog.transitionsPerConnection)
+      let first = transition(0)
+      XCTAssertTrue(log.append(id: first.id, from: first.from, to: first.to))
+      log.removeAll()
+      XCTAssertTrue(log.isEmpty)
+      XCTAssertNil(log.popFirst())
+
+      let needed = TcpTransitionLog.storageWords(connections: 2)!
+      let short = UnsafeMutableBufferPointer(rebasing: storage[..<(needed - 1)])
+      XCTAssertNil(TcpTransitionLog(formatting: short, connections: 2))
+      XCTAssertNil(TcpTransitionLog(attaching: short))
+    }
+  }
+}
+
 /// A state snapshot lookup/update is one keyed probe, never a scan of
 /// unrelated connections.
 final class TcpStateTableBenchmarkTests: XCTestCase {

@@ -83,7 +83,12 @@ public final class NetPump {
   /// Endpoint completions (§15 connect/accept) and waitAsync signals are
   /// composition's rendering of these transitions.
   private var states: TcpStateMap
-  private var transitions: [(id: UInt64, from: TcpState, to: TcpState)] = []
+  /// Ordered transition backlog in fixed owner memory (decision NET-147).
+  /// Composition's drain still returns hosted arrays at the API boundary;
+  /// the pump's own backlog can no longer grow with repeated input and timer
+  /// events behind kernel composition.
+  private let transitionStore: TcpTransitionLogStore
+  private let transitions: TcpTransitionLog
   /// Conservative endpoint-readiness invalidations since composition last
   /// drained them. A set is enough: duplicate input events do not change the
   /// answer, and even if a user of NetPump never drains, storage is bounded
@@ -378,6 +383,10 @@ public final class NetPump {
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
       scratchBytes: connectionScratchBytes)
     states = TcpStateMap(capacity: capacity)
+    guard let transitionStore = TcpTransitionLogStore(connections: capacity)
+    else { preconditionFailure("pump transition memory does not format") }
+    self.transitionStore = transitionStore
+    transitions = transitionStore.log
     reassembler = IpReassembler(key: demuxKey)!
     guard let loopbackStore = LoopbackQueueStore(
       packets: loopbackPackets, byteCapacity: loopbackBytes)
@@ -501,7 +510,9 @@ public final class NetPump {
       _ = connectionTables.egressRetries.remove(id)
     }
     if let current = state?.tcpState, let previous = states.state(of: id), previous != current {
-      transitions.append((id, previous, current))
+      precondition(
+        transitions.append(id: id, from: previous, to: current),
+        "transition backlog exceeds the acyclic TCP state-machine bound")
       states.upsert(id, current)
       if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
     } else if state?.tcpState == .established, automaticSessions,
@@ -569,8 +580,8 @@ public final class NetPump {
   /// endpoint completions: connect completing (.synSent → .established or
   /// .reset/.timedOut), peer close (.established → .closeWait) and so on.
   public func drainTransitions() -> [(id: UInt64, from: TcpState, to: TcpState)] {
-    let out = transitions
-    transitions = []
+    var out: [(id: UInt64, from: TcpState, to: TcpState)] = []
+    while let transition = transitions.popFirst() { out.append(transition) }
     return out
   }
 

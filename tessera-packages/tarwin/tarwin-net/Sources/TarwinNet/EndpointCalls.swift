@@ -754,7 +754,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }, poll: { now in
         let readable = worker.streamReadable(koid)
         let state = worker.streamState(koid)
-        let readShut = worker.readShutEndpoints.contains(koid)
+        let readShut = worker.endpointReadShut(koid)
         let closedQuietly: Bool
         switch state {
         case .reset, .timedOut:

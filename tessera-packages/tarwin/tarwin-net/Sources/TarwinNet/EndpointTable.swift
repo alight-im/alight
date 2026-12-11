@@ -1515,3 +1515,119 @@ public struct EndpointOptionStateTable {
     }
   }
 }
+
+/// Worker-local endpoint facts that are neither binding nor socket option
+/// state: Background attribution, local read shutdown and the latest rendered
+/// readiness word. `lastSignaled` is optional because absence means the first
+/// rendering must publish even when the computed bits are zero.
+public struct EndpointLocalState: Equatable, Sendable {
+  public var background: Bool
+  public var readShut: Bool
+  public var lastSignaled: UInt32?
+
+  public init(background: Bool = false, readShut: Bool = false, lastSignaled: UInt32? = nil) {
+    self.background = background
+    self.readShut = readShut
+    self.lastSignaled = lastSignaled
+  }
+
+  /// Whether no local fact is present. Owners canonically remove empty
+  /// records so clearing flags returns fixed memory immediately.
+  public var isEmpty: Bool { self == EndpointLocalState() }
+}
+
+/// Per-endpoint local state in owner-supplied fixed words (decision NET-148).
+/// One exact-key word per endpoint carries every flag and the optional
+/// readiness snapshot. Mutation cost is the same short exact-key probe
+/// however many unrelated endpoints exist, and destroying an endpoint removes
+/// every local fact atomically.
+public struct EndpointLocalStateTable {
+  private let map: WordMap
+
+  private static let valueWords = 1
+  private static let background: UInt64 = 1 << 32
+  private static let readShut: UInt64 = 1 << 33
+  private static let lastSignaledPresent: UInt64 = 1 << 34
+
+  /// Words required for at most `capacity` endpoint local-state records.
+  public static func storageWords(capacity: Int) -> Int? {
+    WordMap.storageWords(capacity: capacity, valueWords: valueWords)
+  }
+
+  /// Format `storage` as an empty local-state table.
+  public init?(formatting storage: UnsafeMutableBufferPointer<UInt64>, capacity: Int) {
+    guard let map = WordMap(formatting: storage, capacity: capacity, valueWords: Self.valueWords)
+    else { return nil }
+    self.map = map
+  }
+
+  /// Attach storage already formatted as a local-state table.
+  public init?(attaching storage: UnsafeMutableBufferPointer<UInt64>) {
+    guard let map = WordMap(attaching: storage), map.valueWords == Self.valueWords else { return nil }
+    self.map = map
+  }
+
+  public var count: Int { map.count }
+  public var capacity: Int { map.capacity }
+
+  private static func word(_ state: EndpointLocalState) -> UInt64 {
+    var word = UInt64(state.lastSignaled ?? 0)
+    if state.lastSignaled != nil { word |= lastSignaledPresent }
+    if state.background { word |= background }
+    if state.readShut { word |= readShut }
+    return word
+  }
+
+  private static func state(_ word: UInt64) -> EndpointLocalState {
+    EndpointLocalState(
+      background: word & background != 0,
+      readShut: word & readShut != 0,
+      lastSignaled: word & lastSignaledPresent == 0 ? nil : UInt32(truncatingIfNeeded: word))
+  }
+
+  /// The complete state of `key`, or nil when no non-default fact exists.
+  public func state(of key: UInt64) -> EndpointLocalState? {
+    guard let position = map.position(of: key) else { return nil }
+    return Self.state(map[position, 0])
+  }
+
+  /// Insert or replace one complete state atomically at record granularity.
+  /// False, changing nothing, means fixed memory is full and `key` was absent.
+  @discardableResult
+  public func set(_ state: EndpointLocalState, for key: UInt64) -> Bool {
+    guard let position = map.insert(key) else { return false }
+    map[position, 0] = Self.word(state)
+    return true
+  }
+
+  /// Remove every local fact of `key`. False when no record existed.
+  @discardableResult
+  public func remove(_ key: UInt64) -> Bool { map.remove(key) }
+
+  /// Move every record into empty compatible storage, leaving this table
+  /// empty. False, changing nothing, when the destination cannot hold them.
+  @discardableResult
+  public func move(into other: EndpointLocalStateTable) -> Bool { map.move(into: other.map) }
+
+  /// Visit every live record exactly once. Table order is probe order and
+  /// carries no endpoint lifecycle meaning.
+  public func forEach(_ body: (UInt64, EndpointLocalState) -> Void) {
+    map.forEachPosition { position in
+      body(map.key(at: position), Self.state(map[position, 0]))
+    }
+  }
+
+  /// Dictionary-shaped access used by the hosted worker. Assigning nil
+  /// removes the endpoint's record. Capacity refusal is owner geometry
+  /// failure because the table is sized by endpoint admission.
+  public subscript(key: UInt64) -> EndpointLocalState? {
+    get { state(of: key) }
+    nonmutating set {
+      if let newValue {
+        guard set(newValue, for: key) else { preconditionFailure() }
+      } else {
+        _ = remove(key)
+      }
+    }
+  }
+}

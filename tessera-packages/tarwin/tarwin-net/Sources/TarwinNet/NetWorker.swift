@@ -229,6 +229,10 @@ public final class NetWorker {
     else { preconditionFailure("endpoint option memory does not format") }
     self.endpointOptionStateStore = endpointOptionStateStore
     endpointOptionStates = endpointOptionStateStore.table
+    guard let endpointLocalStateStore = EndpointLocalStateStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint local-state memory does not format") }
+    self.endpointLocalStateStore = endpointLocalStateStore
+    endpointLocalStates = endpointLocalStateStore.table
     guard let interfaceAddressStore = InterfaceAddressStore(limit: interfaceAddressLimit)
     else { preconditionFailure("interface-address memory does not format") }
     self.interfaceAddressStore = interfaceAddressStore
@@ -761,14 +765,16 @@ public final class NetWorker {
   /// hosted composition retains only the measured words.
   private let endpointOptionStateStore: EndpointOptionStateStore
   private let endpointOptionStates: EndpointOptionStateTable
-
-  /// Endpoints a `Background` thread created (§21.5). Everything such an
-  /// endpoint sends is marked, so the transmit queue serves it after other
-  /// traffic while the link is congested.
-  private var backgroundEndpoints: Set<UInt64> = []
+  /// Owner of fixed endpoint-local memory (decision NET-148). One exact-key
+  /// record carries Background attribution, read shutdown and readiness
+  /// render state without a dictionary or set per fact.
+  private let endpointLocalStateStore: EndpointLocalStateStore
+  private let endpointLocalStates: EndpointLocalStateTable
 
   /// Whether the endpoint's traffic carries the `Background` mark.
-  public func endpointIsBackground(_ koid: UInt64) -> Bool { backgroundEndpoints.contains(koid) }
+  public func endpointIsBackground(_ koid: UInt64) -> Bool {
+    endpointLocalState(koid).background
+  }
 
   /// `background` is whether the creating thread's QoS class is
   /// `Background` (§21.5); the endpoint keeps it for its lifetime.
@@ -781,7 +787,7 @@ public final class NetWorker {
       endpoints.set(.unbound, for: koid)
     else { return false }
     applicationPolicy.attribute(koid, to: application)
-    if background { backgroundEndpoints.insert(koid) }
+    if background { mutateEndpointLocalState(koid) { $0.background = true } }
     endpointMetadata[koid] = EndpointMetadata(
       family: family, proto: proto, dualStack: family == 1 && proto <= 1 && dualStack)
     markSignalDirty(koid)
@@ -843,6 +849,23 @@ public final class NetWorker {
     var state = endpointOptions(koid)
     body(&state)
     replaceEndpointOptions(state, for: koid)
+  }
+
+  /// Complete worker-local state of one endpoint, with absence spelled as
+  /// the all-default value. As with options, the fixed record is canonical:
+  /// returning every fact to its default releases the record.
+  private func endpointLocalState(_ koid: UInt64) -> EndpointLocalState {
+    endpointLocalStates[koid] ?? EndpointLocalState()
+  }
+
+  private func replaceEndpointLocalState(_ state: EndpointLocalState, for koid: UInt64) {
+    endpointLocalStates[koid] = state.isEmpty ? nil : state
+  }
+
+  private func mutateEndpointLocalState(_ koid: UInt64, _ body: (inout EndpointLocalState) -> Void) {
+    var state = endpointLocalState(koid)
+    body(&state)
+    replaceEndpointLocalState(state, for: koid)
   }
 
   // MARK: - VPN tunnel endpoints (Tarwin §21.3.3)
@@ -939,13 +962,16 @@ public final class NetWorker {
     )
   }
 
-  /// Read-shut endpoints: purely local — TCP carries no read-shutdown
-  /// wire signal. Pending and future receives observe end-of-stream.
-  public private(set) var readShutEndpoints: Set<UInt64> = []
+  /// Whether the endpoint's read side is shut. Read shutdown is purely
+  /// local — TCP carries no read-shutdown wire signal.
+  public func endpointReadShut(_ koid: UInt64) -> Bool {
+    endpointLocalState(koid).readShut
+  }
 
   /// Mark the endpoint's read side shut (endpointShutdown how=Read).
+  /// Pending and future receives observe end-of-stream.
   public func shutRead(_ koid: UInt64) {
-    readShutEndpoints.insert(koid)
+    mutateEndpointLocalState(koid) { $0.readShut = true }
     markSignalDirty(koid)
   }
 
@@ -978,7 +1004,7 @@ public final class NetWorker {
       body(
         koid,
         Self.endpointRecordBytes(
-          readShut: readShutEndpoints.contains(koid),
+          readShut: endpointLocalState(koid).readShut,
           linger: endpointOptions(koid).lingerSeconds != nil,
           stream: stream))
     }
@@ -1043,7 +1069,6 @@ public final class NetWorker {
     dirtySignalEndpoints.remove(koid)
     endpoints[koid] = nil
     endpointMetadata[koid] = nil
-    backgroundEndpoints.remove(koid)
     applicationPolicy.forget(koid)
     if let tuple = boundTuples.take(koid) {
       unclaimPort(koid, claim: tuple)
@@ -1051,8 +1076,7 @@ public final class NetWorker {
     if let shadow = shadowPortClaims.take(koid) {
       unclaimPort(koid, local: Self.shadowClaimBytes(shadow.address), port: shadow.port)
     }
-    lastSignaled[koid] = nil
-    readShutEndpoints.remove(koid)
+    endpointLocalStates[koid] = nil
     endpointOptionStates[koid] = nil
     _ = portOwnership.setReuse(koid, false)
     cancelOperations(endpoint: koid)
@@ -1195,7 +1219,7 @@ public final class NetWorker {
       listenerEndpointById[old] = nil
     }
     endpoints[koid] = binding
-    let background = backgroundEndpoints.contains(koid)
+    let background = endpointLocalState(koid).background
     if case .stream(let connection, let session) = binding {
       streamEndpointByConnection[connection] = koid
       if let session { streamEndpointBySession[session] = koid }
@@ -1222,11 +1246,8 @@ public final class NetWorker {
       }
       // It was established, and has been sending, under the listener's
       // QoS (§21.5); the accepted object continues it (decision NET-044).
-      if backgroundEndpoints.contains(listener) {
-        backgroundEndpoints.insert(koid)
-      } else {
-        backgroundEndpoints.remove(koid)
-      }
+      let listenerBackground = endpointLocalState(listener).background
+      mutateEndpointLocalState(koid) { $0.background = listenerBackground }
       let listenerOptions = endpointOptions(listener)
       mutateEndpointOptions(koid) { state in
         if let receive = listenerOptions.streamReceiveBuffer { state.streamReceiveBuffer = receive }
@@ -1682,7 +1703,7 @@ public final class NetWorker {
     }
     endpoints[koid] = .listener(id)
     listenerEndpointById[id] = koid
-    if backgroundEndpoints.contains(koid) {
+    if endpointLocalState(koid).background {
       pump.setBackground(id, true)
       if let shadow = listenerAlternates[id] { pump.setBackground(shadow, true) }
     }
@@ -2010,7 +2031,7 @@ public final class NetWorker {
       if streamReadable(koid) > 0 { bits |= readable }
       // Read shutdown is a local end-of-stream: a read never blocks again
       // even when the peer has neither sent bytes nor FIN (WORKER.md §8).
-      if readShutEndpoints.contains(koid) { bits |= readable }
+      if endpointLocalState(koid).readShut { bits |= readable }
       switch streamState(koid) {
       case .established, .closeWait:
         // closeWait still accepts writes — the peer closed ITS side only.
@@ -2516,7 +2537,7 @@ public final class NetWorker {
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
       mtu: linkMtu, dscp: endpointOptions(koid).dscp ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now,
-      background: backgroundEndpoints.contains(koid), departure: departure,
+      background: endpointLocalState(koid).background, departure: departure,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
     if countApplicationBytes { mailbox.noteSent(bytes: payload.count) }
@@ -2624,7 +2645,7 @@ public final class NetWorker {
     let packet = TxPacket(
       process: mailbox.binding.process, flow: schedule.flow, memory: scatter.memory,
       offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
-      background: backgroundEndpoints.contains(koid), offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
+      background: endpointLocalState(koid).background, offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
       scatterVectors: UInt32(scatter.vectors.count))
     registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
     let vectorLists = referencedTransmitVectorLists
@@ -2817,7 +2838,7 @@ public final class NetWorker {
       transportProtocol: transportProtocol, bytes: packet.count, at: now)
     _ = publishEgressWithProvenance(
       NetEgress(connection: 0, bytes: packet, notBefore: schedule.notBefore,
-        flow: schedule.flow, background: backgroundEndpoints.contains(koid)), checksumSeed: false)
+        flow: schedule.flow, background: endpointLocalState(koid).background), checksumSeed: false)
     mailbox.noteSent(bytes: payload.count)
     return nil
   }
@@ -3341,7 +3362,6 @@ public final class NetWorker {
       }
     }
   }
-  private var lastSignaled: [UInt64: UInt32] = [:]
   /// Endpoints whose readiness may have changed since the last rendering.
   /// Invalidations are event-driven (input object, timer expiry, operation
   /// polling or explicit mutation); a quiet pass costs no endpoint-table scan.
@@ -3544,13 +3564,10 @@ public final class NetWorker {
       let dirty = dirtySignalEndpoints
       dirtySignalEndpoints.removeAll()
       for koid in dirty {
-        guard endpoints[koid] != nil else {
-          lastSignaled[koid] = nil
-          continue
-        }
+        guard endpoints[koid] != nil else { continue }
         let bits = endpointSignals(koid)
-        if lastSignaled[koid] != bits {
-          lastSignaled[koid] = bits
+        if endpointLocalState(koid).lastSignaled != bits {
+          mutateEndpointLocalState(koid) { $0.lastSignaled = bits }
           signalSink(koid, bits)
         }
       }

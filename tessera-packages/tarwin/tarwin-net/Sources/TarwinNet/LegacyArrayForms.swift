@@ -140,6 +140,28 @@ final class EndpointOptionStateStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one worker's endpoint local-state table (decision
+/// NET-148). Kernel composition measures `EndpointLocalStateTable` inside its
+/// fixed worker image; this owner retains exactly those words in hosted
+/// composition.
+final class EndpointLocalStateStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointLocalStateTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointLocalStateTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointLocalStateTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one worker's reverse endpoint indexes (decision
 /// NET-136) and dual-stack listener associations (decision NET-138). The
 /// connection and session indexes admit at most one association per endpoint
@@ -580,6 +602,27 @@ struct TcpStateMap {
   mutating func remove(_ key: UInt64) -> Bool { withTable { $0.remove(key) } }
 
   mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
+}
+
+/// The hosted owner of one pump's ordered transition log (decision NET-147).
+/// Kernel composition measures `TcpTransitionLog` beside the connection table;
+/// this owner retains exactly the measured words in hosted composition.
+final class TcpTransitionLogStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let log: TcpTransitionLog
+
+  init?(connections: Int) {
+    guard let needed = TcpTransitionLog.storageWords(connections: connections) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let log = TcpTransitionLog(formatting: words, connections: connections) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.log = log
+  }
+
+  deinit { words.deallocate() }
 }
 
 /// The hosted owner of ping-tracker storage (decision NET-104): a
