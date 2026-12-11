@@ -541,3 +541,263 @@ final class SoundTests: XCTestCase {
     XCTAssertEqual(device.state.status, [])
   }
 }
+
+// MARK: Packed-ring service
+
+/// One packed queue's own memory, ring layout and publication frontier.
+private final class PackedQueueHarness {
+  let memory = ByteMemory(size: 0x10000)
+  let layout: PackedVirtqueueLayout
+  private(set) var nextDescriptor = 0
+
+  init(ring: UInt64, driver: UInt64, device: UInt64, size: Int = 8) {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: size, descriptorRing: ring, driverArea: driver, deviceArea: device)
+    else { fatalError("test layout is architectural") }
+    self.layout = layout
+  }
+
+  func descriptor(
+    index: Int, address: UInt64, length: UInt32, id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: layout.descriptorRing + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  /// Publish one direct two-entry chain and answer its first ring index.
+  @discardableResult
+  func publishPair(
+    readableAddress: UInt64, readableLength: UInt32,
+    writableAddress: UInt64, writableLength: UInt32, id: UInt16 = 0x42
+  ) throws -> Int {
+    let start = nextDescriptor
+    let available = VirtioPackedDescriptorFlag.available
+    try descriptor(
+      index: start, address: readableAddress, length: readableLength, id: 0,
+      flags: available | VirtioPackedDescriptorFlag.next)
+    try descriptor(
+      index: start + 1, address: writableAddress, length: writableLength, id: id,
+      flags: available | VirtioPackedDescriptorFlag.write)
+    nextDescriptor += 2
+    return start
+  }
+
+  /// Publish one single-entry chain of either direction.
+  @discardableResult
+  func publishSingle(
+    address: UInt64, length: UInt32, writable: Bool, id: UInt16 = 0x42
+  ) throws -> Int {
+    let start = nextDescriptor
+    var flags = VirtioPackedDescriptorFlag.available
+    if writable { flags |= VirtioPackedDescriptorFlag.write }
+    try descriptor(index: start, address: address, length: length, id: id, flags: flags)
+    nextDescriptor += 1
+    return start
+  }
+
+  func usedWord(_ index: Int, offset: UInt64) throws -> UInt32 {
+    try memory.readUInt32(at: layout.descriptorAddress(index) + offset)
+  }
+}
+
+final class SoundPackedTests: XCTestCase {
+  private func makeDevice() -> VirtioSoundDevice? {
+    VirtioSoundDevice(
+      streams: [
+        VirtioSoundStream(id: 0, maxBuffer: 4096, input: false),
+        VirtioSoundStream(id: 1, maxBuffer: 4096, input: true),
+      ],
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+  }
+
+  private func initializedDevice() throws -> VirtioSoundDevice {
+    guard var device = makeDevice() else { fatalError("valid stream profile") }
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
+  private func harness() -> PackedQueueHarness {
+    PackedQueueHarness(ring: 0x1000, driver: 0x2000, device: 0x3000)
+  }
+
+  func testPackedControlQueryAnswersExactPayloadInOneUsedDescriptor() throws {
+    var device = try initializedDevice()
+    let harness = harness()
+    let backend = RecordingSoundBackend()
+    let query = bytesLE32(VirtioSoundControl.pcmInfo) + bytesLE32(0) + bytesLE32(2) + bytesLE32(32)
+    try harness.memory.writeBytes(at: 0x4000, bytes: query)
+    let start = try harness.publishPair(
+      readableAddress: 0x4000, readableLength: UInt32(query.count),
+      writableAddress: 0x5000, writableLength: 256)
+
+    let interrupt = try XCTUnwrap(
+      device.processControlPacked(layout: harness.layout, memory: harness.memory, backend: backend))
+    XCTAssertTrue(interrupt)
+    XCTAssertEqual(try harness.memory.readUInt32(at: 0x5000), VirtioSoundStatus.ok)
+    // The used descriptor carries the exact 68-byte answer and the buffer id.
+    XCTAssertEqual(try harness.usedWord(start, offset: 8), 4 + 64)
+    XCTAssertEqual(try harness.memory.readUInt16(at: harness.layout.descriptorAddress(start) + 12), 0x42)
+    XCTAssertEqual(
+      try harness.memory.readUInt16(at: harness.layout.descriptorAddress(start) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+    XCTAssertEqual(device.packedControlQueue.nextAvailableIndex, start + 2)
+    let first = try harness.memory.readBytes(at: 0x5004, count: 32)
+    XCTAssertEqual(first[8], 1 << 5)
+    XCTAssertEqual(first[16], 1 << 7)
+  }
+
+  private func configuredOutputStream(
+    _ device: inout VirtioSoundDevice, harness: PackedQueueHarness,
+    backend: RecordingSoundBackend
+  ) throws {
+    for message in [
+      bytesLE32(VirtioSoundControl.pcmSetParams) + bytesLE32(0) + bytesLE32(1024) + bytesLE32(256)
+        + bytesLE32(0) + [2, 5, 7, 0],
+      bytesLE32(VirtioSoundControl.pcmPrepare) + bytesLE32(0),
+      bytesLE32(VirtioSoundControl.pcmStart) + bytesLE32(0),
+    ] {
+      try harness.memory.writeBytes(at: 0x4000, bytes: message)
+      _ = try harness.publishPair(
+        readableAddress: 0x4000, readableLength: UInt32(message.count),
+        writableAddress: 0x5000, writableLength: 256)
+      let interrupt = try XCTUnwrap(
+        device.processControlPacked(
+          layout: harness.layout, memory: harness.memory, backend: backend))
+      XCTAssertTrue(interrupt)
+      XCTAssertEqual(try harness.memory.readUInt32(at: 0x5000), VirtioSoundStatus.ok)
+    }
+  }
+
+  func testPackedTransmitConsumedExactlyOnceAheadOfYoungerWork() throws {
+    var device = try initializedDevice()
+    let control = harness()
+    let backend = RecordingSoundBackend()
+    try configuredOutputStream(&device, harness: control, backend: backend)
+
+    let tx = PackedQueueHarness(ring: 0x1800, driver: 0x2800, device: 0x3800)
+    // Transmit chains are a readable header+frames run with exactly eight
+    // writable status bytes at the end.
+    func publishTransmit(_ harness: PackedQueueHarness, frameBytes: [UInt8], at address: UInt64) throws -> Int {
+      try harness.memory.writeBytes(at: address, bytes: bytesLE32(0) + frameBytes)
+      let start = harness.nextDescriptor
+      let available = VirtioPackedDescriptorFlag.available
+      try harness.descriptor(
+        index: start, address: address, length: UInt32(4 + frameBytes.count), id: 0,
+        flags: available | VirtioPackedDescriptorFlag.next)
+      try harness.descriptor(
+        index: start + 1, address: 0x6000, length: 8, id: UInt16(start + 1),
+        flags: available | VirtioPackedDescriptorFlag.write)
+      return start
+    }
+
+    let first = try publishTransmit(tx, frameBytes: [1, 2, 3, 4], at: 0x4000)
+    backend.outputAnswer = .wait
+    XCTAssertEqual(
+      try device.processTransmitPacked(layout: tx.layout, memory: tx.memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.consumedOutput.count, 1)
+    XCTAssertEqual(backend.consumedOutput[0].bytes, [1, 2, 3, 4])
+
+    backend.outputAnswer = .consumed
+    XCTAssertEqual(
+      try device.processTransmitPacked(layout: tx.layout, memory: tx.memory, backend: backend),
+      .completed(interrupt: true))
+    // No re-consumption of the first chain: exactly one consume call per
+    // attempt, and the retried acceptance is the same frame bytes.
+    XCTAssertEqual(backend.consumedOutput.count, 2)
+    XCTAssertEqual(backend.consumedOutput[1].bytes, [1, 2, 3, 4])
+    XCTAssertEqual(try tx.memory.readUInt32(at: 0x6000), VirtioSoundStatus.ok)
+    XCTAssertEqual(try tx.usedWord(first, offset: 8), 8)
+  }
+
+  func testPackedReceiveFillsFramesAndTrailingStatus() throws {
+    var device = try initializedDevice()
+    let control = harness()
+    let backend = RecordingSoundBackend()
+    // Configure, prepare and start the input stream.
+    for message in [
+      bytesLE32(VirtioSoundControl.pcmSetParams) + bytesLE32(1) + bytesLE32(1024) + bytesLE32(256)
+        + bytesLE32(0) + [2, 5, 7, 0],
+      bytesLE32(VirtioSoundControl.pcmPrepare) + bytesLE32(1),
+      bytesLE32(VirtioSoundControl.pcmStart) + bytesLE32(1),
+    ] {
+      try control.memory.writeBytes(at: 0x4000, bytes: message)
+      _ = try control.publishPair(
+        readableAddress: 0x4000, readableLength: UInt32(message.count),
+        writableAddress: 0x5000, writableLength: 256)
+      _ = try device.processControlPacked(
+        layout: control.layout, memory: control.memory, backend: backend)
+    }
+
+    let rx = PackedQueueHarness(ring: 0x1800, driver: 0x2800, device: 0x3800)
+    try rx.memory.writeBytes(at: 0x4000, bytes: bytesLE32(1))
+    let start = rx.nextDescriptor
+    let available = VirtioPackedDescriptorFlag.available
+    try rx.descriptor(
+      index: start, address: 0x4000, length: 4, id: 0,
+      flags: available | VirtioPackedDescriptorFlag.next)
+    try rx.descriptor(
+      index: start + 1, address: 0x6000, length: 4 + 8, id: 0x33,
+      flags: available | VirtioPackedDescriptorFlag.write)
+    backend.inputAnswer = .frames([9, 8, 7, 6], final: false)
+    XCTAssertEqual(
+      try device.processReceivePacked(layout: rx.layout, memory: rx.memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.producedRequests.count, 1)
+    XCTAssertEqual(backend.producedRequests.first?.stream, 1)
+    XCTAssertEqual(backend.producedRequests.first?.count, 4)
+    XCTAssertEqual(try rx.memory.readBytes(at: 0x6000, count: 4), [9, 8, 7, 6])
+    XCTAssertEqual(try rx.memory.readUInt32(at: 0x6004), VirtioSoundStatus.ok)
+    XCTAssertEqual(try rx.usedWord(start, offset: 8), 4 + 8)
+  }
+
+  func testPackedEventBufferIsRetainedForTheResetGeneration() throws {
+    var device = try initializedDevice()
+    let events = PackedQueueHarness(ring: 0x1800, driver: 0x2800, device: 0x3800)
+    _ = try events.publishSingle(address: 0x6000, length: 16, writable: true)
+    XCTAssertEqual(
+      try device.processEventPacked(layout: events.layout, memory: events.memory),
+      .waiting)
+    // The held buffer is neither completed nor overtaken by younger posts.
+    _ = try events.publishSingle(address: 0x6100, length: 16, writable: true)
+    XCTAssertEqual(
+      try device.processEventPacked(layout: events.layout, memory: events.memory),
+      .waiting)
+    XCTAssertEqual(device.packedEventQueue.nextAvailableIndex, 1)
+    // Reset is the cancellation point.
+    try device.writeStatus(0)
+    XCTAssertEqual(device.packedEventQueue.nextAvailableIndex, 0)
+  }
+
+  func testPackedRingModeMismatchIsCompositionMisuse() throws {
+    var device = try initializedDevice()
+    let harness = harness()
+    let backend = RecordingSoundBackend()
+    guard let splitLayout = SplitVirtqueueLayout(
+      queueSize: 4, descriptorTable: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    XCTAssertThrowsError(
+      try device.processControl(layout: splitLayout, memory: harness.memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioSoundError, .ringModeNotNegotiated)
+    }
+    XCTAssertThrowsError(
+      try device.processTransmit(layout: splitLayout, memory: harness.memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioSoundError, .ringModeNotNegotiated)
+    }
+  }
+}

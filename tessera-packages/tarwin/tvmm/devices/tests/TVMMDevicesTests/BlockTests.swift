@@ -409,3 +409,202 @@ final class BlockTests: XCTestCase {
     XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
   }
 }
+
+
+final class BlockPackedTests: XCTestCase {
+  private func packedLayout(queueSize: Int = 8) -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: queueSize, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: 0x1000 + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func header(_ type: UInt32, sector: UInt64 = 0) -> [UInt8] {
+    bytesLE32(type) + bytesLE32(0) + bytesLE64(sector)
+  }
+
+  private func device(capacity: UInt64 = 16, queues: UInt16 = 1) throws -> VirtioBlockDevice {
+    var device = VirtioBlockDevice(
+      configuration: VirtioBlockConfiguration(
+        capacitySectors: capacity, sizeMaximum: 4096, segmentMaximum: 8,
+        blockSize: 512, queueCount: queues,
+        maximumDiscardSectors: 32, maximumDiscardSegments: 4, discardSectorAlignment: 1,
+        maximumWriteZeroesSectors: 32, maximumWriteZeroesSegments: 4,
+        writeZeroesMayUnmap: true),
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioFeature.ringPacked
+        | VirtioBlockFeature.flush | VirtioBlockFeature.discard
+        | VirtioBlockFeature.writeZeroes
+        | (queues > 1 ? VirtioBlockFeature.multiQueue : 0))
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
+  func testPackedWritePublishesExactlyTheStatusByteInOneUsedDescriptor() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = InMemoryBlockBackend(capacitySectors: 16)
+    var device = try device()
+
+    let payload = (0..<512).map { UInt8(truncatingIfNeeded: $0 ^ 0x5a) }
+    let readable = header(VirtioBlockRequestType.output.rawValue, sector: 2) + payload
+    try memory.writeBytes(at: 0x4000, bytes: readable)
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: UInt32(readable.count), id: 0x42,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 1, address: 0x5000, length: 1, id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+
+    XCTAssertEqual(
+      try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
+    // The one used descriptor overwrites the chain's last ring entry with
+    // the buffer identifier, the exact written length and pass polarity.
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(1) + 8), 1)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(1) + 12), 0x42)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(1) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+    XCTAssertEqual(device.packedQueues[0].nextAvailableIndex, 2)
+    XCTAssertEqual(
+      try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
+      .idle)
+    XCTAssertEqual(
+      Array(backend.storage[1024..<1536]), payload)
+  }
+
+  func testPackedReadFillsDataAndTrailingStatusExactly() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = InMemoryBlockBackend(capacitySectors: 16)
+    let payload = (0..<512).map { UInt8(truncatingIfNeeded: $0 + 7) }
+    XCTAssertEqual(backend.writeBlocks(at: 1024, bytes: payload), .completed)
+    var device = try device()
+
+    try memory.writeBytes(at: 0x4000, bytes: header(VirtioBlockRequestType.input.rawValue, sector: 2))
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: 16, id: 9,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 1, address: 0x6000, length: 512, id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write
+        | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 2, address: 0x5001, length: 1, id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+
+    XCTAssertEqual(
+      try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 512), payload)
+    XCTAssertEqual(try memory.readUInt8(at: 0x5001), VirtioBlockStatus.ok.rawValue)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(2) + 8), 513)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(2) + 12), 9)
+  }
+
+  func testPackedWaitRetainsExactOperationAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = GatedBlockBackend()
+    backend.readAnswer = .wait
+    var device = try device()
+
+    try memory.writeBytes(at: 0x4000, bytes: header(VirtioBlockRequestType.input.rawValue, sector: 2))
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: 16, id: 1,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 1, address: 0x6000, length: 512, id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write
+        | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 2, address: 0x5000, length: 1, id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+
+    XCTAssertEqual(
+      try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.readAttempts, [BlockReadAttempt(byteOffset: 1024, count: 512)])
+    // Nothing is written or published while the backend waits.
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000), 0)
+    XCTAssertEqual(device.packedQueues[0].nextAvailableIndex, 3)
+
+    // The retry hits the retained operation before any younger work, and
+    // the backend attempt count does not double-count the validation.
+    backend.readAnswer = .wait
+    XCTAssertEqual(
+      try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    backend.readAnswer = .data([UInt8](repeating: 0xab, count: 512))
+    XCTAssertEqual(
+      try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.readAttempts.count, 3)
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 512), [UInt8](repeating: 0xab, count: 512))
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
+  }
+
+  func testPackedRingModeMismatchIsCompositionMisuse() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = InMemoryBlockBackend(capacitySectors: 16)
+    // A device that never negotiated the packed ring must refuse packed
+    // service rather than reinterpret split-ring memory.
+    var splitOnly = VirtioBlockDevice(
+      configuration: VirtioBlockConfiguration(
+        capacitySectors: 16, sizeMaximum: 4096, segmentMaximum: 8,
+        blockSize: 512, queueCount: 1,
+        maximumDiscardSectors: 32, maximumDiscardSegments: 4, discardSectorAlignment: 1,
+        maximumWriteZeroesSectors: 32, maximumWriteZeroesSegments: 4,
+        writeZeroesMayUnmap: true))
+    try splitOnly.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try splitOnly.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try splitOnly.selectFeatures(VirtioFeature.version1 | VirtioBlockFeature.flush)
+    try splitOnly.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    XCTAssertThrowsError(
+      try splitOnly.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioBlockDeviceError, .ringModeNotNegotiated)
+    }
+
+    // And a packed-negotiated device must refuse split-ring service.
+    var packed = try device()
+    let splitLayout = SplitVirtqueueLayout(
+      queueSize: 8, descriptorTable: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    XCTAssertNotNil(splitLayout)
+    if let splitLayout {
+      XCTAssertThrowsError(
+        try packed.processOne(queue: 0, layout: splitLayout, memory: memory, backend: backend)
+      ) { error in
+        XCTAssertEqual(error as? VirtioBlockDeviceError, .ringModeNotNegotiated)
+      }
+    }
+  }
+}
+

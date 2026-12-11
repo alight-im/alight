@@ -326,4 +326,245 @@ final class BalloonTests: XCTestCase {
       device.configurationBytes(),
       bytesLE32(99) + bytesLE32(71) + bytesLE32(0) + bytesLE32(0xaa))
   }
+  // MARK: Packed-ring service
+
+  private func packedLayout() -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 4, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: 0x1000 + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func packedDevice() throws -> VirtioBalloonDevice {
+    var device = VirtioBalloonDevice(
+      poisonValue: 0xaa,
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioBalloonFeature.mustTellHost
+        | VirtioBalloonFeature.statisticsQueue | VirtioBalloonFeature.freePageHinting
+        | VirtioBalloonFeature.pagePoison | VirtioBalloonFeature.pageReporting
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
+  private func publishPackedReadable(
+    _ memory: ByteMemory, bytes: [UInt8], id: UInt16 = 0x42, at index: Int = 0
+  ) throws {
+    try memory.writeBytes(at: 0x4000, bytes: bytes)
+    try packedDescriptor(
+      memory, index: index, address: 0x4000, length: UInt32(bytes.count), id: id,
+      flags: VirtioPackedDescriptorFlag.available)
+  }
+
+  func testPackedInflateConsumesExactPageArrayAndPublishesOneUsedDescriptor() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    try publishPackedReadable(memory, bytes: bytesLE32(0x100) + bytesLE32(0x202))
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflatePacked(
+        .inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.inflated, [[0x100, 0x202]])
+    // The one used descriptor carries the buffer identifier, no written
+    // length and the pass polarity of the first pass.
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 0)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x42)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used)
+    XCTAssertEqual(device.packedInflateQueue.nextAvailableIndex, 1)
+    XCTAssertEqual(
+      try device.processInflateOrDeflatePacked(
+        .inflate, layout: layout, memory: memory, backend: backend),
+      .idle)
+  }
+
+  func testPackedInflateWaitRetainsExactPagesAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    let first = bytesLE32(0x100) + bytesLE32(0x202)
+    let second = bytesLE32(0x303)
+    try memory.writeBytes(at: 0x4000, bytes: first)
+    try memory.writeBytes(at: 0x4100, bytes: second)
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: UInt32(first.count), id: 1,
+      flags: VirtioPackedDescriptorFlag.available)
+    try packedDescriptor(
+      memory, index: 1, address: 0x4100, length: UInt32(second.count), id: 2,
+      flags: VirtioPackedDescriptorFlag.available)
+
+    backend.inflateAnswers = [.wait]
+    XCTAssertEqual(
+      try device.processInflateOrDeflatePacked(
+        .inflate, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.inflateAttempts, [[0x100, 0x202]])
+    XCTAssertTrue(backend.inflated.isEmpty)
+    XCTAssertEqual(device.packedInflateQueue.nextAvailableIndex, 1)
+
+    // Mutating the still-uncompleted command cannot replace the retained
+    // ownership batch.
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(0xffff) + bytesLE32(0xffff))
+    XCTAssertEqual(
+      try device.processInflateOrDeflatePacked(
+        .inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.inflateAttempts, [[0x100, 0x202], [0x100, 0x202]])
+    XCTAssertEqual(backend.inflated, [[0x100, 0x202]])
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflatePacked(
+        .inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.inflated, [[0x100, 0x202], [0x303]])
+    // Both completions landed in ring order at the entries their lists
+    // occupied.
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 1)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(1) + 12), 2)
+  }
+
+  func testPackedDeflateConsumesExactPageArray() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    try publishPackedReadable(memory, bytes: bytesLE32(0x77))
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflatePacked(
+        .deflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.deflated, [[0x77]])
+    XCTAssertEqual(device.packedDeflateQueue.nextAvailableIndex, 1)
+    XCTAssertEqual(device.packedInflateQueue.nextAvailableIndex, 0)
+  }
+
+  func testPackedStatisticsAreConsumedExactly() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    let entry = bytesLE16(3) + bytesLE64(0xfeed)
+    try publishPackedReadable(memory, bytes: entry + entry)
+
+    XCTAssertEqual(
+      try device.processStatisticsPacked(layout: layout, memory: memory, backend: backend),
+      true)
+    XCTAssertEqual(
+      backend.statistics,
+      [[VirtioBalloonStatistic(tag: 3, value: 0xfeed), VirtioBalloonStatistic(tag: 3, value: 0xfeed)]])
+    XCTAssertEqual(device.packedStatisticsQueue.nextAvailableIndex, 1)
+  }
+
+  func testPackedFreePageHintingCommandsAndPages() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    XCTAssertTrue(device.beginFreePageHintRound(commandID: 7))
+    // A four-byte readable chain is the begin command of the active round.
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(7))
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: 4, id: 0,
+      flags: VirtioPackedDescriptorFlag.available)
+    XCTAssertEqual(
+      try device.processFreePageHintingPacked(layout: layout, memory: memory, backend: backend),
+      true)
+    XCTAssertEqual(backend.begun, [7])
+    // A writable-only chain is one batch of hinted pages of that round.
+    try packedDescriptor(
+      memory, index: 1, address: 0x6000, length: 4096, id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+    XCTAssertEqual(
+      try device.processFreePageHintingPacked(layout: layout, memory: memory, backend: backend),
+      true)
+    XCTAssertEqual(backend.hinted.count, 1)
+    XCTAssertEqual(backend.hinted[0].0, 7)
+    XCTAssertEqual(backend.hinted[0].1, [VirtioBalloonPageExtent(address: 0x6000, length: 4096)])
+  }
+
+  func testPackedReportingWaitRetainsExactExtentsAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0xa000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    try packedDescriptor(
+      memory, index: 0, address: 0x6000, length: 4096, id: 1,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+    try packedDescriptor(
+      memory, index: 1, address: 0x7000, length: 8192, id: 2,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+
+    backend.reportAnswers = [.wait]
+    XCTAssertEqual(
+      try device.processFreePageReportingPacked(layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.reportAttempts.count, 1)
+    XCTAssertTrue(backend.reported.isEmpty)
+
+    // Mutating the uncompleted descriptor cannot replace the retained
+    // report's extents or poison.
+    try packedDescriptor(
+      memory, index: 0, address: 0x9000, length: 4096, id: 1,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+    XCTAssertEqual(
+      try device.processFreePageReportingPacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.reported.count, 1)
+    XCTAssertEqual(backend.reported[0].0, [VirtioBalloonPageExtent(address: 0x6000, length: 4096)])
+    XCTAssertEqual(backend.reported[0].1, 0xaa)
+
+    XCTAssertEqual(
+      try device.processFreePageReportingPacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.reported.count, 2)
+    XCTAssertEqual(backend.reported[1].0, [VirtioBalloonPageExtent(address: 0x7000, length: 8192)])
+  }
+
+  func testPackedRingModeMismatchIsCompositionMisuse() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = BalloonBackend()
+    var device = try packedDevice()
+    // A packed-negotiated device cannot be serviced through split-ring
+    // operations, nor the reverse.
+    let splitLayout = self.layout()
+    XCTAssertThrowsError(
+      try device.processInflateOrDeflate(
+        .inflate, layout: splitLayout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioBalloonDeviceError, .ringModeNotNegotiated)
+    }
+    var splitDevice = try self.device()
+    XCTAssertThrowsError(
+      try splitDevice.processInflateOrDeflatePacked(
+        .inflate, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioBalloonDeviceError, .ringModeNotNegotiated)
+    }
+  }
 }

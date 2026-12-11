@@ -89,20 +89,21 @@ extension VirtioBalloonBackend {
 /// A validated inflate or deflate request retained behind memory-service
 /// backpressure. The page-frame array is device-owned state from the first
 /// attempt, so a retry cannot turn later mutation of the uncompleted guest
-/// memory into a different ownership transfer.
-private struct RetainedBalloonPages: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
-  var pages: [UInt32]
+/// memory into a different ownership transfer. The ring format is part of
+/// the value so a split and a packed retry can never be confused.
+private enum RetainedBalloonPages: Equatable, Sendable {
+  case split(chain: VirtioDescriptorChain, pages: [UInt32])
+  case packed(chain: PackedVirtqueueChain, pages: [UInt32])
 }
 
 /// A validated free-page report retained behind memory-service backpressure.
 /// Extents and the poison value are fixed when the report is first attempted:
 /// the chain is still uncompleted guest memory, but neither may be replaced
-/// beneath a retry.
-private struct RetainedBalloonReport: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
-  var extents: [VirtioBalloonPageExtent]
-  var poisonValue: UInt32?
+/// beneath a retry. The ring format is part of the value so a split and a
+/// packed retry can never be confused.
+private enum RetainedBalloonReport: Equatable, Sendable {
+  case split(chain: VirtioDescriptorChain, extents: [VirtioBalloonPageExtent], poisonValue: UInt32?)
+  case packed(chain: PackedVirtqueueChain, extents: [VirtioBalloonPageExtent], poisonValue: UInt32?)
 }
 
 public enum VirtioBalloonDeviceError: Error, Equatable, Sendable {
@@ -116,6 +117,9 @@ public enum VirtioBalloonDeviceError: Error, Equatable, Sendable {
   case freePageBufferInvalid
   case reportingRequestContainsReadableBuffer
   case reportingExtentInvalid
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 /// Traditional virtio memory balloon, device ID 5. The model owns the exact
@@ -140,6 +144,11 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
   public private(set) var statisticsQueue: SplitVirtqueue
   public private(set) var freePageQueue: SplitVirtqueue
   public private(set) var reportingQueue: SplitVirtqueue
+  public private(set) var packedInflateQueue: PackedVirtqueue
+  public private(set) var packedDeflateQueue: PackedVirtqueue
+  public private(set) var packedStatisticsQueue: PackedVirtqueue
+  public private(set) var packedFreePageQueue: PackedVirtqueue
+  public private(set) var packedReportingQueue: PackedVirtqueue
 
   public private(set) var targetPageCount: UInt32
   public private(set) var actualPageCount: UInt32
@@ -171,6 +180,11 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     statisticsQueue = SplitVirtqueue()
     freePageQueue = SplitVirtqueue()
     reportingQueue = SplitVirtqueue()
+    packedInflateQueue = PackedVirtqueue()
+    packedDeflateQueue = PackedVirtqueue()
+    packedStatisticsQueue = PackedVirtqueue()
+    packedFreePageQueue = PackedVirtqueue()
+    packedReportingQueue = PackedVirtqueue()
     self.targetPageCount = targetPageCount
     actualPageCount = 0
     freePageHintCommandID = VirtioBalloonCommandID.stop.rawValue
@@ -185,6 +199,11 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     statisticsQueue.reset()
     freePageQueue.reset()
     reportingQueue.reset()
+    packedInflateQueue.reset()
+    packedDeflateQueue.reset()
+    packedStatisticsQueue.reset()
+    packedFreePageQueue.reset()
+    packedReportingQueue.reset()
     actualPageCount = 0
     freePageHintCommandID = VirtioBalloonCommandID.stop.rawValue
     poisonValue = initialPoisonValue
@@ -257,22 +276,23 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     }
   }
 
+  /// Validate one inflate or deflate chain shape exactly as the wire format
+  /// requires, then gather and decode its page-frame array. Validation
+  /// precedes the gather because a chain that cannot be a page array is a
+  /// protocol violation regardless of what memory reads would answer.
   private func pageNumbers(
-    from chain: VirtioDescriptorChain, memory: any VirtioMemory, writableAllowed: Bool
+    readableBytes: UInt64, writableBytes: UInt64, inflate: Bool,
+    gather: () throws -> [UInt8]
   ) throws -> [UInt32] {
-    if writableAllowed {
-      guard chain.writableBytes == 0 else {
-        throw VirtioBalloonDeviceError.inflateRequestContainsWritableBuffer
-      }
-    } else {
-      guard chain.writableBytes == 0 else {
-        throw VirtioBalloonDeviceError.deflateRequestContainsWritableBuffer
-      }
+    guard writableBytes == 0 else {
+      throw inflate
+        ? VirtioBalloonDeviceError.inflateRequestContainsWritableBuffer
+        : VirtioBalloonDeviceError.deflateRequestContainsWritableBuffer
     }
-    guard chain.readableBytes % 4 == 0, chain.readableBytes <= UInt64(Int.max) else {
+    guard readableBytes % 4 == 0, readableBytes <= UInt64(Int.max) else {
       throw VirtioBalloonDeviceError.pageArrayLengthInvalid
     }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
+    let bytes = try gather()
     var pages: [UInt32] = []
     pages.reserveCapacity(bytes.count / 4)
     for offset in stride(from: 0, to: bytes.count, by: 4) {
@@ -287,6 +307,12 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
       nextUsedIndex: queue.nextUsedIndex, broken: true)
   }
 
+  private static func brokenQueue(_ queue: PackedVirtqueue) -> PackedVirtqueue {
+    PackedVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      availableWrapCounter: queue.availableWrapCounter, broken: true)
+  }
+
   /// Service one inflateq or deflateq entry. Both queues carry only a
   /// device-readable array of little-endian 32-bit page-frame numbers and are
   /// acknowledged with a used length of zero. Host `.wait` retains the exact
@@ -298,6 +324,9 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     _ queue: Queue, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioBalloonBackend
   ) throws -> VirtioBalloonQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
     guard queue == .inflate || queue == .deflate else {
       throw VirtioBalloonDeviceError.invalidQueueIndex
     }
@@ -315,21 +344,28 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     }
 
     do {
-      let request: RetainedBalloonPages
-      if let waiting = retained {
-        request = waiting
+      let chain: VirtioDescriptorChain
+      let pages: [UInt32]
+      if case .split(let retainedChain, let retainedPages)? = retained {
+        chain = retainedChain
+        pages = retainedPages
+      } else if retained != nil {
+        throw VirtioBalloonDeviceError.ringModeNotNegotiated
       } else {
-        guard let chain = try ring.pop(
+        guard let popped = try ring.pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else { return .idle }
-        request = RetainedBalloonPages(
-          chain: chain,
-          pages: try pageNumbers(from: chain, memory: memory, writableAllowed: inflate))
+        chain = popped
+        pages = try pageNumbers(
+          readableBytes: popped.readableBytes, writableBytes: popped.writableBytes,
+          inflate: inflate
+        ) { try gatherReadableBytes(popped, memory: memory) }
       }
+      let request: RetainedBalloonPages = .split(chain: chain, pages: pages)
 
       let answer = inflate
-        ? backend.inflateBalloon(pages: request.pages)
-        : backend.deflateBalloon(pages: request.pages)
+        ? backend.inflateBalloon(pages: pages)
+        : backend.deflateBalloon(pages: pages)
       switch answer {
       case .wait:
         retained = request
@@ -340,7 +376,7 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
         // once. The queue is broken rather than reinterpreted later.
         retained = nil
         let interrupt = try ring.complete(
-          request.chain, bytesWritten: 0, layout: layout, memory: memory,
+          chain, bytesWritten: 0, layout: layout, memory: memory,
           features: state.acceptedFeatures)
         return .completed(interrupt: interrupt)
       }
@@ -351,25 +387,88 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     }
   }
 
-  /// Consume one statistics buffer. Statistics are ten-byte tag/value entries;
-  /// trailing partial bytes are a driver framing error because the driver may
-  /// submit only whole entries.
+  /// Service one inflateq or deflateq entry of a packed ring selected by
+  /// feature negotiation. The device-visible memory behavior is exactly the
+  /// split-ring behavior above; only availability detection, list metadata
+  /// and the one used descriptor's placement are packed-ring operations.
   @discardableResult
-  public mutating func processStatistics(
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+  public mutating func processInflateOrDeflatePacked(
+    _ queue: Queue, layout: PackedVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioBalloonBackend
-  ) throws -> Bool? {
-    guard state.acceptedFeatures & VirtioBalloonFeature.statisticsQueue != 0 else { return nil }
-    guard let chain = try statisticsQueue.pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
-    guard chain.writableBytes == 0 else {
+  ) throws -> VirtioBalloonQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
+    guard queue == .inflate || queue == .deflate else {
+      throw VirtioBalloonDeviceError.invalidQueueIndex
+    }
+    let inflate = queue == .inflate
+    var ring = inflate ? packedInflateQueue : packedDeflateQueue
+    var retained = inflate ? retainedInflate : retainedDeflate
+    defer {
+      if inflate {
+        packedInflateQueue = ring
+        retainedInflate = retained
+      } else {
+        packedDeflateQueue = ring
+        retainedDeflate = retained
+      }
+    }
+
+    do {
+      let chain: PackedVirtqueueChain
+      let pages: [UInt32]
+      if case .packed(let retainedChain, let retainedPages)? = retained {
+        chain = retainedChain
+        pages = retainedPages
+      } else if retained != nil {
+        throw VirtioBalloonDeviceError.ringModeNotNegotiated
+      } else {
+        guard let popped = try ring.pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        chain = popped
+        pages = try pageNumbers(
+          readableBytes: popped.readableBytes, writableBytes: popped.writableBytes,
+          inflate: inflate
+        ) { try gatherReadableBytes(popped, memory: memory) }
+      }
+      let request: RetainedBalloonPages = .packed(chain: chain, pages: pages)
+
+      let answer = inflate
+        ? backend.inflateBalloon(pages: pages)
+        : backend.deflateBalloon(pages: pages)
+      switch answer {
+      case .wait:
+        retained = request
+        return .waiting
+      case .completed:
+        // As in the split ring, the memory service's acceptance cannot be
+        // taken back once ownership moved; publication failure is device
+        // corruption, not a retry of the same pages as a younger request.
+        retained = nil
+        let interrupt = try ring.complete(
+          chain, bytesWritten: 0, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+        return .completed(interrupt: interrupt)
+      }
+    } catch {
+      retained = nil
+      if !ring.broken { ring = Self.brokenQueue(ring) }
+      throw error
+    }
+  }
+
+  private func validateStatisticsShape(readableBytes: UInt64, writableBytes: UInt64) throws {
+    guard writableBytes == 0 else {
       throw VirtioBalloonDeviceError.statisticsRequestContainsWritableBuffer
     }
-    guard chain.readableBytes % 10 == 0, chain.readableBytes <= UInt64(Int.max) else {
+    guard readableBytes % 10 == 0, readableBytes <= UInt64(Int.max) else {
       throw VirtioBalloonDeviceError.statisticsLengthInvalid
     }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
+  }
+
+  private func statistics(from bytes: [UInt8]) -> [VirtioBalloonStatistic] {
     var statistics: [VirtioBalloonStatistic] = []
     statistics.reserveCapacity(bytes.count / 10)
     for offset in stride(from: 0, to: bytes.count, by: 10) {
@@ -378,21 +477,92 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
           tag: le16(bytes[offset..<(offset + 2)]),
           value: le64(bytes[(offset + 2)..<(offset + 10)])))
     }
-    backend.consumeBalloonStatistics(statistics)
+    return statistics
+  }
+
+  /// Consume one statistics buffer. Statistics are ten-byte tag/value entries;
+  /// trailing partial bytes are a driver framing error because the driver may
+  /// submit only whole entries.
+  @discardableResult
+  public mutating func processStatistics(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioBalloonBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioBalloonFeature.statisticsQueue != 0 else { return nil }
+    guard let chain = try statisticsQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    try validateStatisticsShape(
+      readableBytes: chain.readableBytes, writableBytes: chain.writableBytes)
+    backend.consumeBalloonStatistics(
+      statistics(from: try gatherReadableBytes(chain, memory: memory)))
     return try statisticsQueue.complete(
       chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
   }
 
-  private func extents(from chain: VirtioDescriptorChain) throws -> [VirtioBalloonPageExtent] {
+  /// Consume one packed-ring statistics buffer. The statistics wire format
+  /// and the exact framing errors are the split-ring behavior; only
+  /// availability detection and the one used descriptor's placement are
+  /// packed-ring operations.
+  @discardableResult
+  public mutating func processStatisticsPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioBalloonBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioBalloonFeature.statisticsQueue != 0 else { return nil }
+    guard let chain = try packedStatisticsQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    try validateStatisticsShape(
+      readableBytes: chain.readableBytes, writableBytes: chain.writableBytes)
+    backend.consumeBalloonStatistics(
+      statistics(from: try gatherReadableBytes(chain, memory: memory)))
+    return try packedStatisticsQueue.complete(
+      chain, bytesWritten: 0, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+  }
+
+  private func extents(from segments: [VirtioDescriptorSegment]) throws -> [VirtioBalloonPageExtent] {
     var extents: [VirtioBalloonPageExtent] = []
-    for segment in chain.segments where segment.writable {
+    for segment in segments where segment.writable {
       guard segment.length != 0, segment.length % 4096 == 0,
         segment.address % 4096 == 0
       else { throw VirtioBalloonDeviceError.freePageBufferInvalid }
       extents.append(VirtioBalloonPageExtent(address: segment.address, length: segment.length))
     }
     return extents
+  }
+
+  /// Apply one free-page-hinting chain's wire meaning exactly once. Returns
+  /// nothing because the acknowledgement carries no bytes in either format.
+  private func serveFreePageHint(
+    readableBytes: UInt64, writableBytes: UInt64, segments: [VirtioDescriptorSegment],
+    gather: () throws -> [UInt8], backend: any VirtioBalloonBackend
+  ) throws {
+    if readableBytes != 0 {
+      guard readableBytes == 4, writableBytes == 0 else {
+        throw VirtioBalloonDeviceError.freePageCommandLengthInvalid
+      }
+      let bytes = try gather()
+      let command = le32(bytes[0..<4])
+      if command == VirtioBalloonCommandID.stop.rawValue {
+        backend.stopFreePageHinting()
+      } else if command == freePageHintCommandID && command > VirtioBalloonCommandID.done.rawValue {
+        backend.beginFreePageHinting(commandID: command)
+      }
+    } else {
+      let extents = try extents(from: segments)
+      if freePageHintCommandID > VirtioBalloonCommandID.done.rawValue {
+        backend.hintFreePages(commandID: freePageHintCommandID, extents: extents)
+      }
+    }
   }
 
   /// Service one free_page_vq entry. A four-byte device-readable chain is a
@@ -404,29 +574,45 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioBalloonBackend
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
     guard state.acceptedFeatures & VirtioBalloonFeature.freePageHinting != 0 else { return nil }
     guard let chain = try freePageQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
     else { return nil }
 
-    if chain.readableBytes != 0 {
-      guard chain.readableBytes == 4, chain.writableBytes == 0 else {
-        throw VirtioBalloonDeviceError.freePageCommandLengthInvalid
-      }
-      let bytes = try gatherReadableBytes(chain, memory: memory)
-      let command = le32(bytes[0..<4])
-      if command == VirtioBalloonCommandID.stop.rawValue {
-        backend.stopFreePageHinting()
-      } else if command == freePageHintCommandID && command > VirtioBalloonCommandID.done.rawValue {
-        backend.beginFreePageHinting(commandID: command)
-      }
-    } else {
-      let extents = try extents(from: chain)
-      if freePageHintCommandID > VirtioBalloonCommandID.done.rawValue {
-        backend.hintFreePages(commandID: freePageHintCommandID, extents: extents)
-      }
-    }
+    try serveFreePageHint(
+      readableBytes: chain.readableBytes, writableBytes: chain.writableBytes,
+      segments: chain.segments, gather: { try gatherReadableBytes(chain, memory: memory) },
+      backend: backend)
     return try freePageQueue.complete(
+      chain, bytesWritten: 0, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+  }
+
+  /// Service one packed-ring free_page_vq entry. The command-marker and
+  /// hinted-page wire meanings are exactly the split-ring behavior; only
+  /// availability detection and the one used descriptor's placement are
+  /// packed-ring operations.
+  @discardableResult
+  public mutating func processFreePageHintingPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioBalloonBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioBalloonFeature.freePageHinting != 0 else { return nil }
+    guard let chain = try packedFreePageQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+
+    try serveFreePageHint(
+      readableBytes: chain.readableBytes, writableBytes: chain.writableBytes,
+      segments: chain.segments, gather: { try gatherReadableBytes(chain, memory: memory) },
+      backend: backend)
+    return try packedFreePageQueue.complete(
       chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
   }
@@ -442,6 +628,9 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioBalloonBackend
   ) throws -> VirtioBalloonQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
     guard state.acceptedFeatures & VirtioBalloonFeature.pageReporting != 0 else { return .idle }
     var ring = reportingQueue
     var retained = retainedReporting
@@ -451,31 +640,106 @@ public struct VirtioBalloonDevice: Equatable, Sendable {
     }
 
     do {
-      let request: RetainedBalloonReport
-      if let waiting = retained {
-        request = waiting
+      let chain: VirtioDescriptorChain
+      let extents: [VirtioBalloonPageExtent]
+      let poison: UInt32?
+      if case .split(let retainedChain, let retainedExtents, let retainedPoison)? = retained {
+        chain = retainedChain
+        extents = retainedExtents
+        poison = retainedPoison
+      } else if retained != nil {
+        throw VirtioBalloonDeviceError.ringModeNotNegotiated
       } else {
-        guard let chain = try ring.pop(
+        guard let popped = try ring.pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else { return .idle }
-        guard chain.readableBytes == 0 else {
+        guard popped.readableBytes == 0 else {
           throw VirtioBalloonDeviceError.reportingRequestContainsReadableBuffer
         }
-        let extents = try extents(from: chain)
-        guard !extents.isEmpty else { throw VirtioBalloonDeviceError.reportingExtentInvalid }
-        let poison = state.acceptedFeatures & VirtioBalloonFeature.pagePoison != 0
+        let parsed = try self.extents(from: popped.segments)
+        guard !parsed.isEmpty else { throw VirtioBalloonDeviceError.reportingExtentInvalid }
+        chain = popped
+        extents = parsed
+        poison = state.acceptedFeatures & VirtioBalloonFeature.pagePoison != 0
           ? poisonValue : nil
-        request = RetainedBalloonReport(chain: chain, extents: extents, poisonValue: poison)
       }
+      let request: RetainedBalloonReport = .split(
+        chain: chain, extents: extents, poisonValue: poison)
 
-      switch backend.reportFreePages(request.extents, poisonValue: request.poisonValue) {
+      switch backend.reportFreePages(extents, poisonValue: poison) {
       case .wait:
         retained = request
         return .waiting
       case .completed:
         retained = nil
         let interrupt = try ring.complete(
-          request.chain, bytesWritten: 0, layout: layout, memory: memory,
+          chain, bytesWritten: 0, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+        return .completed(interrupt: interrupt)
+      }
+    } catch {
+      retained = nil
+      if !ring.broken { ring = Self.brokenQueue(ring) }
+      throw error
+    }
+  }
+
+  /// Service one free-page-reporting entry of a packed ring selected by
+  /// feature negotiation. The exact extent validation, poison capture and
+  /// backpressure retention are the split-ring behavior; only availability
+  /// detection, list metadata and the one used descriptor's placement are
+  /// packed-ring operations.
+  @discardableResult
+  public mutating func processFreePageReportingPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioBalloonBackend
+  ) throws -> VirtioBalloonQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioBalloonDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioBalloonFeature.pageReporting != 0 else { return .idle }
+    var ring = packedReportingQueue
+    var retained = retainedReporting
+    defer {
+      packedReportingQueue = ring
+      retainedReporting = retained
+    }
+
+    do {
+      let chain: PackedVirtqueueChain
+      let extents: [VirtioBalloonPageExtent]
+      let poison: UInt32?
+      if case .packed(let retainedChain, let retainedExtents, let retainedPoison)? = retained {
+        chain = retainedChain
+        extents = retainedExtents
+        poison = retainedPoison
+      } else if retained != nil {
+        throw VirtioBalloonDeviceError.ringModeNotNegotiated
+      } else {
+        guard let popped = try ring.pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        guard popped.readableBytes == 0 else {
+          throw VirtioBalloonDeviceError.reportingRequestContainsReadableBuffer
+        }
+        let parsed = try self.extents(from: popped.segments)
+        guard !parsed.isEmpty else { throw VirtioBalloonDeviceError.reportingExtentInvalid }
+        chain = popped
+        extents = parsed
+        poison = state.acceptedFeatures & VirtioBalloonFeature.pagePoison != 0
+          ? poisonValue : nil
+      }
+      let request: RetainedBalloonReport = .packed(
+        chain: chain, extents: extents, poisonValue: poison)
+
+      switch backend.reportFreePages(extents, poisonValue: poison) {
+      case .wait:
+        retained = request
+        return .waiting
+      case .completed:
+        retained = nil
+        let interrupt = try ring.complete(
+          chain, bytesWritten: 0, layout: layout, memory: memory,
           features: state.acceptedFeatures)
         return .completed(interrupt: interrupt)
       }

@@ -446,3 +446,189 @@ final class VsockTests: XCTestCase {
     XCTAssertTrue(device.hasPendingReceiveWork)
   }
 }
+
+// MARK: Packed-ring service
+
+final class VsockPackedTests: XCTestCase {
+  private func packedLayout(
+    ring: UInt64 = 0x1000, driverArea: UInt64 = 0x2000, deviceArea: UInt64 = 0x3000
+  ) -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 8, descriptorRing: ring, driverArea: driverArea, deviceArea: deviceArea)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16, ring: UInt64 = 0x1000
+  ) throws {
+    try memory.writeBytes(
+      at: ring + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func device() throws -> VirtioVsockDevice {
+    var device = VirtioVsockDevice(
+      guestCID: 3,
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioVsockFeature.stream | VirtioVsockFeature.seqpacket
+        | VirtioVsockFeature.noImpliedStream | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
+  private func streamPacket(
+    op: UInt16 = VirtioVsockOp.rw, type: UInt16 = VirtioVsockType.stream,
+    payload: [UInt8] = [1, 2, 3, 4]
+  ) -> VirtioVsockPacket {
+    VirtioVsockPacket(
+      sourceCID: 3, destinationCID: 2, sourcePort: 1024, destinationPort: 80,
+      type: type, op: op, bufferAllocation: 4096, forwardCount: 7, payload: payload)
+  }
+
+  private func postPackedTx(
+    _ memory: ByteMemory, bytes: [UInt8], at index: Int, address: UInt64 = 0x4000,
+    id: UInt16 = 0x42
+  ) throws {
+    try memory.writeBytes(at: address, bytes: bytes)
+    try packedDescriptor(
+      memory, index: index, address: address, length: UInt32(bytes.count), id: id,
+      flags: VirtioPackedDescriptorFlag.available)
+  }
+
+  func testPackedTransmitDeliversValidatedPacketAndPublishesOneUsedDescriptor() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = VsockBackend()
+    var device = try device()
+    let packet = streamPacket()
+    try postPackedTx(memory, bytes: packet.serialized, at: 0)
+
+    XCTAssertEqual(
+      try device.processTransmitOnePacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.packets, [packet])
+    // Transmit completes with used length zero: no WRITE bit, no length.
+    let used = layout.descriptorAddress(0)
+    XCTAssertEqual(try memory.readUInt32(at: used + 8), 0)
+    XCTAssertEqual(try memory.readUInt16(at: used + 12), 0x42)
+    XCTAssertEqual(
+      try memory.readUInt16(at: used + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used)
+    XCTAssertEqual(device.packedTransmitQueue.nextAvailableIndex, 1)
+  }
+
+  func testPackedTransmitWaitRetainsExactPacketAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = VsockBackend()
+    var device = try device()
+    let first = streamPacket(payload: [1, 1, 1, 1])
+    let second = streamPacket(payload: [2, 2, 2, 2])
+    try postPackedTx(memory, bytes: first.serialized, at: 0, id: 1)
+    try postPackedTx(memory, bytes: second.serialized, at: 1, address: 0x4100, id: 2)
+
+    backend.answer = .wait
+    XCTAssertEqual(
+      try device.processTransmitOnePacked(layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.attempts, 1)
+    XCTAssertTrue(backend.packets.isEmpty)
+
+    // Mutating the still-uncompleted memory cannot replace the retained
+    // immutable packet snapshot.
+    try memory.writeBytes(at: 0x4000, bytes: streamPacket(payload: [9, 9, 9, 9]).serialized)
+    backend.answer = .completed
+    XCTAssertEqual(
+      try device.processTransmitOnePacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.attempts, 2)
+    XCTAssertEqual(backend.packets, [first])
+
+    XCTAssertEqual(
+      try device.processTransmitOnePacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.packets, [first, second])
+  }
+
+  func testPackedUnknownTypeIsAnsweredWithRstThroughPackedReceive() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let txLayout = packedLayout()
+    let rxLayout = packedLayout(ring: 0x1800, driverArea: 0x2800, deviceArea: 0x3800)
+    let backend = VsockBackend()
+    var device = try device()
+    let offending = streamPacket(type: 99, payload: [])
+    try postPackedTx(memory, bytes: offending.serialized, at: 0)
+
+    XCTAssertEqual(
+      try device.processTransmitOnePacked(layout: txLayout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertTrue(backend.packets.isEmpty, "unknown type is never forwarded")
+    XCTAssertTrue(device.hasPendingReceiveWork)
+
+    // Post one packed rx buffer; the RST must fit it whole.
+    try packedDescriptor(
+      memory, index: 0, address: 0x5000, length: 128, id: 7,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write,
+      ring: 0x1800)
+    XCTAssertEqual(
+      try device.processReceiveOnePacked(layout: rxLayout, memory: memory),
+      true)
+    let answer = try memory.readBytes(at: 0x5000, count: VirtioVsockPacket.headerByteCount)
+    let rst = try XCTUnwrap(VirtioVsockPacket(headerBytes: answer, payload: []))
+    XCTAssertEqual(rst.op, VirtioVsockOp.rst)
+    XCTAssertEqual(rst.type, 99)
+    XCTAssertEqual(rst.destinationCID, 3)
+    XCTAssertEqual(try memory.readUInt32(at: rxLayout.descriptorAddress(0) + 8), 44)
+    XCTAssertFalse(device.hasPendingReceiveWork)
+  }
+
+  func testPackedTransportResetEventPublishesExactFourBytes() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let eventLayout = packedLayout(ring: 0x1800, driverArea: 0x2800, deviceArea: 0x3800)
+    var device = try device()
+    device.applyTransportReset(newGuestCID: 4)
+    XCTAssertTrue(device.hasPendingEventWork)
+
+    try packedDescriptor(
+      memory, index: 0, address: 0x5000, length: 16, id: 3,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write,
+      ring: 0x1800)
+    XCTAssertEqual(
+      try device.processEventOnePacked(layout: eventLayout, memory: memory),
+      true)
+    XCTAssertEqual(try memory.readBytes(at: 0x5000, count: 4), bytesLE32(0))
+    XCTAssertEqual(try memory.readUInt32(at: eventLayout.descriptorAddress(0) + 8), 4)
+    XCTAssertFalse(device.hasPendingEventWork)
+  }
+
+  func testPackedRingModeMismatchIsCompositionMisuse() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let backend = VsockBackend()
+    var device = try device()
+    guard let splitLayout = SplitVirtqueueLayout(
+      queueSize: 4, descriptorTable: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    XCTAssertThrowsError(
+      try device.processTransmitOne(layout: splitLayout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioVsockError, .ringModeNotNegotiated)
+    }
+    XCTAssertThrowsError(
+      try device.processReceiveOne(layout: splitLayout, memory: memory)
+    ) { error in
+      XCTAssertEqual(error as? VirtioVsockError, .ringModeNotNegotiated)
+    }
+  }
+}

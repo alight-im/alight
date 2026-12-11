@@ -80,6 +80,9 @@ public protocol VirtioRTCTimeBackend: Sendable {
 public enum VirtioRTCDeviceError: Error, Equatable, Sendable {
   case alarmRequestContainsReadableBuffer
   case alarmBufferTooSmall
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 private struct VirtioRTCAlarmState: Equatable, Sendable {
@@ -132,22 +135,33 @@ public struct VirtioRTCDevice: Equatable, Sendable {
   /// been published. `response` is nil while even the command bytes still
   /// have to be read; once the host operation has executed, the complete
   /// response is cached so retrying publication never commits that operation
-  /// a second time.
-  private struct RetainedRequest: Equatable, Sendable {
-    var chain: VirtioDescriptorChain
-    var response: [UInt8]?
+  /// a second time. The ring format is part of the value so a split and a
+  /// packed retry can never be confused.
+  private enum RetainedRequest: Equatable, Sendable {
+    case split(chain: VirtioDescriptorChain, response: [UInt8]?)
+    case packed(chain: PackedVirtqueueChain, response: [UInt8]?)
+  }
+
+  /// One alarmq buffer list device-owned while it waits for an expiration.
+  /// The ring format is part of the value so a split and a packed buffer can
+  /// never be confused.
+  private enum HeldAlarmChain: Equatable, Sendable {
+    case split(VirtioDescriptorChain)
+    case packed(PackedVirtqueueChain)
   }
 
   public private(set) var state: VirtioDeviceState
   public private(set) var requestQueue: SplitVirtqueue
   public private(set) var alarmQueue: SplitVirtqueue
+  public private(set) var packedRequestQueue: PackedVirtqueue
+  public private(set) var packedAlarmQueue: PackedVirtqueue
   public let clocks: [VirtioRTCClock]
   public let offersAlarm: Bool
 
   private var alarms: [VirtioRTCAlarmState]
   private var generations: [UInt64]
   private var retainedRequest: RetainedRequest?
-  private var heldAlarmChain: VirtioDescriptorChain?
+  private var heldAlarmChain: HeldAlarmChain?
 
   /// Whether one alarmq chain is device-owned while it waits for an
   /// expiration. Holding it is what makes the notification exactly once:
@@ -169,6 +183,8 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     state = VirtioDeviceState(offeredFeatures: features)
     requestQueue = SplitVirtqueue()
     alarmQueue = SplitVirtqueue()
+    packedRequestQueue = PackedVirtqueue()
+    packedAlarmQueue = PackedVirtqueue()
     alarms = [VirtioRTCAlarmState](repeating: VirtioRTCAlarmState(), count: clocks.count)
     generations = [UInt64](repeating: 0, count: clocks.count)
   }
@@ -180,6 +196,8 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     state.reset()
     requestQueue.reset()
     alarmQueue.reset()
+    packedRequestQueue.reset()
+    packedAlarmQueue.reset()
     alarms = [VirtioRTCAlarmState](repeating: VirtioRTCAlarmState(), count: clocks.count)
     for index in generations.indices { generations[index] &+= 1 }
     retainedRequest = nil
@@ -383,11 +401,11 @@ public struct VirtioRTCDevice: Equatable, Sendable {
   /// Copy at most the fixed architectural request prefix. Excess readable
   /// buffer space is ignored without being read, as the RTC contract requires.
   private static func gatherRequest(
-    _ chain: VirtioDescriptorChain, memory: any VirtioMemory
+    segments: [VirtioDescriptorSegment], memory: any VirtioMemory
   ) throws -> [UInt8] {
     var bytes: [UInt8] = []
     bytes.reserveCapacity(maximumMessageBytes)
-    for segment in chain.segments where !segment.writable {
+    for segment in segments where !segment.writable {
       let needed = maximumMessageBytes - bytes.count
       if needed == 0 { break }
       guard segment.length <= UInt64(Int.max) else {
@@ -410,42 +428,107 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioRTCTimeBackend
   ) throws -> Bool? {
-    let request: RetainedRequest
-    if let retainedRequest {
-      request = retainedRequest
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
+    }
+    let chain: VirtioDescriptorChain
+    let cachedResponse: [UInt8]?
+    if case .split(let retainedChain, let retainedResponse)? = retainedRequest {
+      chain = retainedChain
+      cachedResponse = retainedResponse
+    } else if retainedRequest != nil {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
     } else {
-      guard let chain = try requestQueue.pop(
+      guard let popped = try requestQueue.pop(
         layout: layout, memory: memory, features: state.acceptedFeatures)
       else { return nil }
-      request = RetainedRequest(chain: chain, response: nil)
-      self.retainedRequest = request
+      chain = popped
+      cachedResponse = nil
+      retainedRequest = .split(chain: chain, response: nil)
     }
 
     let reply: [UInt8]
-    if let cached = request.response {
+    if let cached = cachedResponse {
       reply = cached
     } else {
-      let command = try VirtioRTCDevice.gatherRequest(request.chain, memory: memory)
+      let command = try VirtioRTCDevice.gatherRequest(segments: chain.segments, memory: memory)
       let writeCapacity = min(
-        request.chain.writableBytes, UInt64(VirtioRTCDevice.maximumMessageBytes))
+        chain.writableBytes, UInt64(VirtioRTCDevice.maximumMessageBytes))
       reply = execute(command, writeCapacity: Int(writeCapacity), backend: backend)
-      retainedRequest = RetainedRequest(chain: request.chain, response: reply)
+      retainedRequest = .split(chain: chain, response: reply)
     }
-    if !reply.isEmpty { try scatterWritableBytes(reply, into: request.chain, memory: memory) }
+    if !reply.isEmpty { try scatterWritableBytes(reply, into: chain, memory: memory) }
     let interrupt = try requestQueue.complete(
-      request.chain, bytesWritten: UInt64(reply.count), layout: layout,
+      chain, bytesWritten: UInt64(reply.count), layout: layout,
       memory: memory, features: state.acceptedFeatures)
     retainedRequest = nil
     return interrupt
   }
 
-  private func validateAlarmChain(_ chain: VirtioDescriptorChain) throws {
-    guard chain.readableBytes == 0 else {
+  /// Service one requestq buffer list of a packed ring selected by feature
+  /// negotiation. The command decoding, cached-response retry and exact used
+  /// length are the split-ring behavior; only availability detection, list
+  /// metadata and the one used descriptor's placement are packed-ring
+  /// operations.
+  @discardableResult
+  public mutating func processRequestPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioRTCTimeBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
+    }
+    let chain: PackedVirtqueueChain
+    let cachedResponse: [UInt8]?
+    if case .packed(let retainedChain, let retainedResponse)? = retainedRequest {
+      chain = retainedChain
+      cachedResponse = retainedResponse
+    } else if retainedRequest != nil {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
+    } else {
+      guard let popped = try packedRequestQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
+      chain = popped
+      cachedResponse = nil
+      retainedRequest = .packed(chain: chain, response: nil)
+    }
+
+    let reply: [UInt8]
+    if let cached = cachedResponse {
+      reply = cached
+    } else {
+      let command = try VirtioRTCDevice.gatherRequest(segments: chain.segments, memory: memory)
+      let writeCapacity = min(
+        chain.writableBytes, UInt64(VirtioRTCDevice.maximumMessageBytes))
+      reply = execute(command, writeCapacity: Int(writeCapacity), backend: backend)
+      retainedRequest = .packed(chain: chain, response: reply)
+    }
+    if !reply.isEmpty { try scatterWritableBytes(reply, into: chain, memory: memory) }
+    let interrupt = try packedRequestQueue.complete(
+      chain, bytesWritten: UInt64(reply.count), layout: layout,
+      memory: memory, features: state.acceptedFeatures)
+    retainedRequest = nil
+    return interrupt
+  }
+
+  private func validateAlarmShape(readableBytes: UInt64, writableBytes: UInt64) throws {
+    guard readableBytes == 0 else {
       throw VirtioRTCDeviceError.alarmRequestContainsReadableBuffer
     }
-    guard chain.writableBytes >= UInt64(VirtioRTCDevice.alarmNotificationBytes) else {
+    guard writableBytes >= UInt64(VirtioRTCDevice.alarmNotificationBytes) else {
       throw VirtioRTCDeviceError.alarmBufferTooSmall
     }
+  }
+
+  /// The fixed alarm-notification record for one clock index.
+  private static func alarmNotificationBytes(clock index: Int) -> [UInt8] {
+    var bytes: [UInt8] = []
+    appendRTCWord(&bytes, UInt64(RTCMessage.alarmNotification), 2)
+    bytes += [UInt8](repeating: 0, count: 6)
+    appendRTCWord(&bytes, UInt64(index), 2)
+    bytes += [UInt8](repeating: 0, count: 6)
+    return bytes
   }
 
   /// Service one alarmq chain. While no expiration is pending the first
@@ -455,15 +538,21 @@ public struct VirtioRTCDevice: Equatable, Sendable {
   public mutating func processAlarm(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
+    }
     guard alarmNegotiated else { return nil }
     let chain: VirtioDescriptorChain
-    if let heldAlarmChain {
-      chain = heldAlarmChain
+    if case .split(let held)? = heldAlarmChain {
+      chain = held
+    } else if heldAlarmChain != nil {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
     } else {
       guard let popped = try alarmQueue.pop(
         layout: layout, memory: memory, features: state.acceptedFeatures)
       else { return nil }
-      try validateAlarmChain(popped)
+      try validateAlarmShape(
+        readableBytes: popped.readableBytes, writableBytes: popped.writableBytes)
       chain = popped
     }
 
@@ -472,16 +561,12 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     // Keeping it across a failed scatter or completion makes the retry use
     // exactly this buffer instead of leaking the chain and overtaking it
     // with a younger post.
-    heldAlarmChain = chain
+    heldAlarmChain = .split(chain)
     guard let index = alarms.indices.first(where: { alarms[$0].expirationPending }) else {
       return nil
     }
 
-    var bytes: [UInt8] = []
-    appendRTCWord(&bytes, UInt64(RTCMessage.alarmNotification), 2)
-    bytes += [UInt8](repeating: 0, count: 6)
-    appendRTCWord(&bytes, UInt64(index), 2)
-    bytes += [UInt8](repeating: 0, count: 6)
+    let bytes = VirtioRTCDevice.alarmNotificationBytes(clock: index)
     try scatterWritableBytes(bytes, into: chain, memory: memory)
     let interrupt = try alarmQueue.complete(
       chain, bytesWritten: UInt64(bytes.count), layout: layout,
@@ -489,6 +574,47 @@ public struct VirtioRTCDevice: Equatable, Sendable {
     // Expiration evidence is device state until publication. Partial writes
     // inside an unpublished buffer are not observable, so only now may the
     // pending notification and buffer ownership end.
+    alarms[index].expirationPending = false
+    heldAlarmChain = nil
+    return interrupt
+  }
+
+  /// Service one alarmq buffer list of a packed ring selected by feature
+  /// negotiation. The held-buffer exactly-once notification behavior is the
+  /// split-ring behavior; only availability detection, list metadata and the
+  /// one used descriptor's placement are packed-ring operations.
+  @discardableResult
+  public mutating func processAlarmPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
+    }
+    guard alarmNegotiated else { return nil }
+    let chain: PackedVirtqueueChain
+    if case .packed(let held)? = heldAlarmChain {
+      chain = held
+    } else if heldAlarmChain != nil {
+      throw VirtioRTCDeviceError.ringModeNotNegotiated
+    } else {
+      guard let popped = try packedAlarmQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
+      try validateAlarmShape(
+        readableBytes: popped.readableBytes, writableBytes: popped.writableBytes)
+      chain = popped
+    }
+
+    heldAlarmChain = .packed(chain)
+    guard let index = alarms.indices.first(where: { alarms[$0].expirationPending }) else {
+      return nil
+    }
+
+    let bytes = VirtioRTCDevice.alarmNotificationBytes(clock: index)
+    try scatterWritableBytes(bytes, into: chain, memory: memory)
+    let interrupt = try packedAlarmQueue.complete(
+      chain, bytesWritten: UInt64(bytes.count), layout: layout,
+      memory: memory, features: state.acceptedFeatures)
     alarms[index].expirationPending = false
     heldAlarmChain = nil
     return interrupt

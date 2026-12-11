@@ -198,6 +198,7 @@ public enum VirtioBlockDeviceError: Error, Equatable, Sendable {
   case requestHeaderTooShort
   case requestMissingStatusByte
   case invalidQueueIndex
+  case ringModeNotNegotiated
 }
 
 /// What one request-queue service call did. `.waiting` means a validated
@@ -225,9 +226,19 @@ private enum VirtioBlockBackendOperation: Equatable, Sendable {
   case secureErase([VirtioBlockRange])
 }
 
-private struct RetainedBlockRequest: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
-  var operation: VirtioBlockBackendOperation
+/// One validated request whose backend answered `.wait`. The ring format
+/// is part of the value so a split and a packed retry can never be
+/// confused, and the operation snapshot makes the retry immune to later
+/// guest memory writes.
+private enum RetainedBlockRequest: Equatable, Sendable {
+  case split(chain: VirtioDescriptorChain, operation: VirtioBlockBackendOperation)
+  case packed(chain: PackedVirtqueueChain, operation: VirtioBlockBackendOperation)
+
+  var operation: VirtioBlockBackendOperation {
+    switch self {
+    case .split(_, let operation), .packed(_, let operation): return operation
+    }
+  }
 }
 
 private enum VirtioBlockExecutionAnswer: Equatable, Sendable {
@@ -251,6 +262,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
 
   public private(set) var state: VirtioDeviceState
   public private(set) var queues: [SplitVirtqueue]
+  public private(set) var packedQueues: [PackedVirtqueue]
   public private(set) var configuration: VirtioBlockConfiguration
   public private(set) var writeback: UInt8
   private let readOnly: Bool
@@ -283,6 +295,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     if supportsConfigurationWriteback { features |= VirtioBlockFeature.configurationWriteback }
     self.state = VirtioDeviceState(offeredFeatures: features)
     self.queues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: Int(configuration.queueCount))
+    packedQueues = [PackedVirtqueue](repeating: PackedVirtqueue(), count: Int(configuration.queueCount))
     self.configuration = configuration
     self.writeback = configuration.initialWriteback
     self.readOnly = readOnly
@@ -301,6 +314,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
   public mutating func reset() {
     state.reset()
     for index in queues.indices { queues[index].reset() }
+    for index in packedQueues.indices { packedQueues[index].reset() }
     writeback = configuration.initialWriteback
     // Reset is the cancellation point of every retained request. `.wait`
     // means the backend never started it, so forgetting the chain and its
@@ -459,14 +473,13 @@ public struct VirtioBlockDevice: Equatable, Sendable {
   /// request errors are ordinary block completions because the wire format
   /// carries their status byte.
   private func planRequest(
-    _ chain: VirtioDescriptorChain, memory: any VirtioMemory,
+    writableBytes: UInt64, readable: [UInt8],
     backend: any VirtioBlockBackend
   ) throws -> VirtioBlockRequestDecision {
-    guard chain.writableBytes >= 1 else {
+    guard writableBytes >= 1 else {
       throw VirtioBlockDeviceError.requestMissingStatusByte
     }
-    let dataWritableBytes = chain.writableBytes - 1
-    let readable = try gatherReadableBytes(chain, memory: memory)
+    let dataWritableBytes = writableBytes - 1
     guard readable.count >= 16 else {
       throw VirtioBlockDeviceError.requestHeaderTooShort
     }
@@ -604,10 +617,35 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     return .completed(interrupt: interrupt)
   }
 
+  private mutating func completeRequestPacked(
+    _ chain: PackedVirtqueueChain, status: VirtioBlockStatus, data: [UInt8],
+    queue queueIndex: Int, layout: PackedVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> VirtioBlockQueueResult {
+    var bytesWritten: UInt64 = 0
+    if !data.isEmpty {
+      try writeWritableBytes(data, at: 0, into: chain, memory: memory)
+      bytesWritten += UInt64(data.count)
+    }
+    let dataWritableBytes = chain.writableBytes - 1
+    try writeWritableBytes(
+      [status.rawValue], at: dataWritableBytes, into: chain, memory: memory)
+    bytesWritten += 1
+    let interrupt = try packedQueues[queueIndex].complete(
+      chain, bytesWritten: bytesWritten, layout: layout,
+      memory: memory, features: state.acceptedFeatures)
+    return .completed(interrupt: interrupt)
+  }
+
   private func brokenQueue(_ queue: SplitVirtqueue) -> SplitVirtqueue {
     SplitVirtqueue(
       nextAvailableIndex: queue.nextAvailableIndex,
       nextUsedIndex: queue.nextUsedIndex, broken: true)
+  }
+
+  private func brokenPackedQueue(_ queue: PackedVirtqueue) -> PackedVirtqueue {
+    PackedVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      availableWrapCounter: queue.availableWrapCounter, broken: true)
   }
 
   /// Service one request on a request queue. Backend `.wait` is definite
@@ -625,24 +663,33 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     queue queueIndex: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioBlockBackend
   ) throws -> VirtioBlockQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioBlockDeviceError.ringModeNotNegotiated
+    }
     guard queueIndex >= 0 && queueIndex < queueCount else {
       throw VirtioBlockDeviceError.invalidQueueIndex
     }
     do {
       let request: RetainedBlockRequest
       if let retained = retainedRequests[queueIndex] {
+        guard case .split = retained else {
+          throw VirtioBlockDeviceError.ringModeNotNegotiated
+        }
         request = retained
       } else {
         guard let chain = try queues[queueIndex].pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else { return .idle }
-        switch try planRequest(chain, memory: memory, backend: backend) {
+        let readable = try gatherReadableBytes(chain, memory: memory)
+        switch try planRequest(
+          writableBytes: chain.writableBytes, readable: readable, backend: backend)
+        {
         case .complete(let status, let data):
           return try completeRequest(
             chain, status: status, data: data, queue: queueIndex,
             layout: layout, memory: memory)
         case .operation(let operation):
-          request = RetainedBlockRequest(chain: chain, operation: operation)
+          request = .split(chain: chain, operation: operation)
         }
       }
 
@@ -652,14 +699,77 @@ public struct VirtioBlockDevice: Equatable, Sendable {
         return .waiting
       case .complete(let status, let data):
         retainedRequests[queueIndex] = nil
+        guard case .split(let chain, _) = request else {
+          throw VirtioBlockDeviceError.ringModeNotNegotiated
+        }
         return try completeRequest(
-          request.chain, status: status, data: data, queue: queueIndex,
+          chain, status: status, data: data, queue: queueIndex,
           layout: layout, memory: memory)
       }
     } catch {
       retainedRequests[queueIndex] = nil
       let queue = queues[queueIndex]
       if !queue.broken { queues[queueIndex] = brokenQueue(queue) }
+      throw error
+    }
+  }
+
+  /// Service one request on a request queue of a packed ring selected by
+  /// feature negotiation. The device-visible data behavior is exactly the
+  /// split-ring behavior above; only availability detection, list metadata
+  /// and the one used descriptor's placement are packed-ring operations.
+  @discardableResult
+  public mutating func processOnePacked(
+    queue queueIndex: Int, layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioBlockBackend
+  ) throws -> VirtioBlockQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioBlockDeviceError.ringModeNotNegotiated
+    }
+    guard queueIndex >= 0 && queueIndex < queueCount else {
+      throw VirtioBlockDeviceError.invalidQueueIndex
+    }
+    do {
+      let request: RetainedBlockRequest
+      if let retained = retainedRequests[queueIndex] {
+        guard case .packed = retained else {
+          throw VirtioBlockDeviceError.ringModeNotNegotiated
+        }
+        request = retained
+      } else {
+        guard let chain = try packedQueues[queueIndex].pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        let readable = try gatherReadableBytes(chain, memory: memory)
+        switch try planRequest(
+          writableBytes: chain.writableBytes, readable: readable, backend: backend)
+        {
+        case .complete(let status, let data):
+          return try completeRequestPacked(
+            chain, status: status, data: data, queue: queueIndex,
+            layout: layout, memory: memory)
+        case .operation(let operation):
+          request = .packed(chain: chain, operation: operation)
+        }
+      }
+
+      switch executeBackend(request.operation, backend: backend) {
+      case .wait:
+        retainedRequests[queueIndex] = request
+        return .waiting
+      case .complete(let status, let data):
+        retainedRequests[queueIndex] = nil
+        guard case .packed(let chain, _) = request else {
+          throw VirtioBlockDeviceError.ringModeNotNegotiated
+        }
+        return try completeRequestPacked(
+          chain, status: status, data: data, queue: queueIndex,
+          layout: layout, memory: memory)
+      }
+    } catch {
+      retainedRequests[queueIndex] = nil
+      let queue = packedQueues[queueIndex]
+      if !queue.broken { packedQueues[queueIndex] = brokenPackedQueue(queue) }
       throw error
     }
   }
