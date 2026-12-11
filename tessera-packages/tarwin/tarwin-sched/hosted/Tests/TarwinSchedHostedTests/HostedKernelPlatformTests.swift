@@ -1157,3 +1157,249 @@ final class HostedKernelPlatformTests: XCTestCase {
     }
   }
 }
+
+// The machine-wide thermal composition (sections 12.7 rule 1 and 26.4 rule
+// 1): zone reports become one serialized evaluation-and-reaction transition
+// across every governed cluster of the composed hosted kernel, unchanged
+// evaluations cost no frequency pass, refused sensor evidence evaluates
+// nothing, and lost input fails closed rather than looking cool.
+final class HostedThermalCompositionTests: XCTestCase {
+  private typealias Composition = HostedKernelSchedulerComposition<HostedKernelPlatformOwner>
+  private let owner: UInt64 = 41
+
+  private func limits() throws -> ClusterThermalLimits {
+    try XCTUnwrap(ClusterThermalLimits(
+      nominalHz: 1_200, fairHz: 900, seriousHz: 600, criticalHz: 300,
+      windowNs: 10_000_000, utilityBackgroundNs: 1_000_000, userInitiatedNs: 5_000_000))
+  }
+
+  private func thermal() throws -> HostedKernelThermalComposition {
+    try XCTUnwrap(HostedKernelThermalComposition.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [try limits()]))
+  }
+
+  private func scheduler() throws -> Composition {
+    let fixture = HostedKernelPlatformOwner.fixture
+    return try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 1,
+      features: [.max, .max], efficiency: [false, false],
+      clocks: UnsafePointer(fixture.clockStorage)))
+  }
+
+  private func registerZone(
+    _ thermal: HostedKernelThermalComposition, _ composition: Composition
+  ) throws -> UInt64 {
+    let machine = HostedKernelPlatformOwner.fixture.machine
+    return try XCTUnwrap(machine.run(cpu: 0) {
+      let id = thermal.registerZone(
+        scheduler: composition.scheduler, owner: owner, origin: .firmwareTable,
+        role: .platform, fair: 70_000, serious: 85_000, critical: 95_000,
+        staleAfter: 50_000_000)
+      XCTAssertNotEqual(id, 0)
+      return id
+    })
+  }
+
+  /// A heating report takes the machine to the band the zone certifies, a
+  /// repeated report in the same band costs nothing, recovery restores the
+  /// loosest rung, and losing the input fails closed to Critical rather
+  /// than keeping a cool machine's enforcement.
+  func testZoneReportsDriveTheComposedMachinesReaction() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try thermal()
+    let zone = try registerZone(thermal, composition)
+
+    // Cool: the first evaluation is enforced because nothing was enforced
+    // before; the measured pressure is Nominal and no runtime cap exists.
+    let cool = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertTrue(cool.applied)
+    XCTAssertEqual(cool.evaluation.band, .nominal)
+    XCTAssertEqual(cool.clusters.count, 1)
+    XCTAssertEqual(cool.clusters.first?.cluster, 0)
+    XCTAssertEqual(cool.clusters.first?.step?.reaction.measuredLevel, .nominal)
+    XCTAssertNil(cool.clusters.first?.step?.reaction.throttlePolicy?.backgroundCapPpb)
+
+    // The same band again: the evaluation already enforced is the selected
+    // one, so no cluster runs a frequency pass.
+    let unchanged = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 62_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertFalse(unchanged.applied)
+    XCTAssertTrue(unchanged.clusters.isEmpty)
+
+    // Into the serious band: the measured pressure is serious and the
+    // enforcement carries at least the serious rung's runtime caps; exact
+    // escalation beyond the measured rung is the frequency hardware's
+    // evidence, which the kernel reaction already covers.
+    machine.advanceCounter(by: 1_000)
+    let hot = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 88_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertTrue(hot.applied)
+    XCTAssertEqual(hot.evaluation.band, .serious)
+    let measured = try XCTUnwrap(hot.clusters.first?.step?.reaction.measuredLevel)
+    XCTAssertEqual(measured, .serious)
+    XCTAssertEqual(
+      hot.clusters.first?.step?.reaction.throttlePolicy?.utilityCapPpb, 100_000_000)
+
+    // Cooling recovers through the same serialization.
+    machine.advanceCounter(by: 1_000)
+    let recovered = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 50_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertTrue(recovered.applied)
+    XCTAssertEqual(recovered.evaluation.band, .nominal)
+    XCTAssertEqual(recovered.clusters.first?.step?.reaction.measuredLevel, .nominal)
+
+    // The input is lost: incomplete evidence is Critical, never the cool
+    // band the stale value carried.
+    machine.advanceCounter(by: 1_000)
+    let lost = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.invalidateSample(
+        scheduler: composition.scheduler, owner: owner, id: zone, now: machine.counter())
+    } ?? nil)
+    XCTAssertTrue(lost.applied)
+    XCTAssertFalse(lost.evaluation.complete)
+    XCTAssertEqual(lost.clusters.first?.step?.reaction.measuredLevel, .critical)
+    XCTAssertEqual(
+      lost.clusters.first?.step?.reaction.throttlePolicy?.initiatedCapPpb, 500_000_000)
+  }
+
+  /// Evidence the registry refuses — a foreign owner, a dead zone handle,
+  /// boot time moving backwards — changes nothing and evaluates nothing.
+  func testRefusedSensorEvidenceEvaluatesNothing() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try thermal()
+    let zone = try registerZone(thermal, composition)
+
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner + 1, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone + 100,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    let accepted = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter() + 1_000)
+    } ?? nil)
+    XCTAssertTrue(accepted.applied)
+    // A reordered older report is refused: fresh input cannot be made stale.
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 90_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.invalidateSample(
+        scheduler: composition.scheduler, owner: owner + 1, id: zone, now: machine.counter())
+    } ?? nil)
+  }
+
+  /// The power service's refresh re-enforces an unchanged evaluation only
+  /// when forced; staleness alone moves the evaluation when the freshness
+  /// window passes without any event.
+  func testRefreshPointsAndStaleness() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try thermal()
+    let zone = try registerZone(thermal, composition)
+
+    let accepted = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertTrue(accepted.applied)
+
+    let plain = machine.run(cpu: 0) {
+      thermal.reevaluate(scheduler: composition.scheduler, now: machine.counter())
+    }
+    XCTAssertFalse(plain?.applied ?? true)
+    let forced = machine.run(cpu: 0) {
+      thermal.reevaluate(scheduler: composition.scheduler, now: machine.counter(), force: true)
+    }
+    XCTAssertEqual(forced?.applied, true)
+    XCTAssertEqual(forced?.clusters.count, 1)
+
+    // Let the freshness window pass with no report: the sample is stale,
+    // the evaluation incomplete, and enforcement fails closed.
+    machine.advanceCounter(by: 60_000_000)
+    let stale = machine.run(cpu: 0) {
+      thermal.reevaluate(scheduler: composition.scheduler, now: machine.counter())
+    }
+    XCTAssertEqual(stale?.applied, true)
+    XCTAssertEqual(stale?.evaluation.complete, false)
+    XCTAssertEqual(stale?.clusters.first?.step?.reaction.measuredLevel, .critical)
+  }
+
+  /// Owner teardown removes exactly that authority's zones, and a machine
+  /// left with no zones evaluates as incomplete input rather than as an
+  /// unconstrained cool machine.
+  func testDropOwnerFailsClosed() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try thermal()
+    let zone = try registerZone(thermal, composition)
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(thermal.zoneCount, 1)
+
+    machine.advanceCounter(by: 1_000)
+    let dropped = machine.run(cpu: 0) {
+      thermal.dropOwner(scheduler: composition.scheduler, owner: owner, now: machine.counter())
+    }
+    XCTAssertEqual(thermal.zoneCount, 0)
+    XCTAssertEqual(dropped?.applied, true)
+    XCTAssertEqual(dropped?.evaluation.complete, false)
+    XCTAssertEqual(dropped?.clusters.first?.step?.reaction.measuredLevel, .critical)
+  }
+
+  /// Malformed boot geometry is a pin refusal, never a partially enforced
+  /// machine: empty geometry, a full-tableless registry, a non-power-of-two
+  /// owner table, and certified limits whose allowances do not form the
+  /// ordered reaction ladder.
+  func testPinRefusesMalformedGeometry() throws {
+    XCTAssertNil(HostedKernelThermalComposition.pin(
+      zoneCapacity: 0, ownerBucketCount: 4, handheld: false, clusterLimits: [try limits()]))
+    XCTAssertNil(HostedKernelThermalComposition.pin(
+      zoneCapacity: 4, ownerBucketCount: 3, handheld: false, clusterLimits: [try limits()]))
+    XCTAssertNil(HostedKernelThermalComposition.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false, clusterLimits: []))
+    let disordered = try XCTUnwrap(ClusterThermalLimits(
+      nominalHz: 1_200, fairHz: 900, seriousHz: 600, criticalHz: 300,
+      windowNs: 10_000_000, utilityBackgroundNs: 6_000_000, userInitiatedNs: 5_000_000))
+    XCTAssertNil(HostedKernelThermalComposition.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false, clusterLimits: [disordered]))
+    // A cluster with no certified geometry is valid boot evidence: it is
+    // simply not pressure-governed.
+    let partial = try XCTUnwrap(HostedKernelThermalComposition.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [nil, try limits()]))
+    XCTAssertEqual(partial.governedClusters, [1])
+  }
+}

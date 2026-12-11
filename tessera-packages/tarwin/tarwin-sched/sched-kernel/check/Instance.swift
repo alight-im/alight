@@ -460,6 +460,27 @@ public func checkSchedulerInstance(
   {
     seen += 1
   }
+  let checkLadder = ThermalResponseLadder(
+    nominal: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+    fair: ThermalResponseStep(frequencyCeilingPpb: 750_000_000),
+    serious: ThermalResponseStep(
+      frequencyCeilingPpb: 500_000_000, backgroundCapPpb: 100_000_000,
+      utilityCapPpb: 100_000_000),
+    critical: ThermalResponseStep(
+      frequencyCeilingPpb: 250_000_000, backgroundCapPpb: 100_000_000,
+      utilityCapPpb: 100_000_000, initiatedCapPpb: 500_000_000))
+  if scheduler.applyThermalPressure(
+    cluster: 0, pressure: .serious, ladder: checkLadder, throttleWindowNS: 1_000_000) != nil
+  {
+    seen += 1
+  }
+  let thermalMask = scheduler.enter()
+  if scheduler.applyThermalPressureLocked(
+    cluster: 0, pressure: .nominal, ladder: checkLadder, throttleWindowNS: 1_000_000) != nil
+  {
+    seen += 1
+  }
+  scheduler.leave(thermalMask)
   seen += scheduler.clusterCounts(of: 0)?.passes ?? 0
   seen += UInt64(scheduler.clusterCount)
   seen += scheduler.counters.reschedulesSent

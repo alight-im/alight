@@ -21,6 +21,10 @@ private let large6Bit: UInt64 = 1 << 8
 private let ecnBit: UInt64 = 1 << 9
 private let mergeBit: UInt64 = 1 << 15
 
+private func guestOffloadPayload(_ bits: UInt64) -> [UInt8] {
+  (0..<8).map { UInt8(truncatingIfNeeded: bits >> ($0 * 8)) }
+}
+
 private func offloadProfile() -> VirtioNetProfile {
   VirtioNetProfile(
     mac: netStation, mtu: 1500, pairs: 1, checksum: true, tso4: true, tso6: true,
@@ -326,6 +330,112 @@ private func reassembled(_ frames: [[UInt8]], from sequence: UInt32) -> [UInt8]?
   #expect(packets[0].header[0] & 1 == 1 && packets[0].header[1] == 4)
   #expect((Int(packets[0].header[2]) | Int(packets[0].header[3]) << 8) == Int(large.headerLength))
   #expect((Int(packets[0].header[4]) | Int(packets[0].header[5]) << 8) == 1400)
+}
+
+@Test func virtioNetGuestOffloadControlReplacesDynamicReceiveOffloads() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit | mergeBit)
+  #expect(driver.device.enabledGuestOffloads == checksumBit | largeBit)
+
+  var buffers = driver.postBuffers(3, bytes: 2048)
+  let data = payload(5000)
+  let large = stream(payload: data, segment: 1460)
+  driver.host.incomingPackets = [large]
+  driver.device.linkReady()
+  var packets = driver.received(from: 0, buffers: buffers, merged: true)
+  try #require(packets.count == 1)
+  #expect(packets[0].frame == large.frame)
+  #expect(packets[0].header[1] == 1)
+
+  // Clearing GUEST_TSO4 does not renegotiate the device: the same large
+  // packet is now segmented by the device before the guest sees it.
+  #expect(driver.command(5, 0, guestOffloadPayload(checksumBit)) == 0)
+  #expect(driver.device.enabledGuestOffloads == checksumBit)
+  let dividedStart = driver.used(0)
+  buffers += driver.postBuffers(4, bytes: 1600)
+  driver.host.incomingPackets = [large]
+  driver.device.linkReady()
+  packets = driver.received(from: dividedStart, buffers: buffers, merged: false)
+  #expect(packets.count == 4)
+  #expect(packets.allSatisfy { $0.header[0] == 0 && $0.header[1] == 0 })
+  #expect(reassembled(packets.map(\.frame), from: 0xffff_fff0) == data)
+
+  // The command is exact replacement, but only within configurable and
+  // negotiated receive offload bits. TCP/IPv6 was not negotiated here and
+  // host TSO is not a guest receive offload at all; neither error changes
+  // the live bitmask.
+  #expect(driver.command(5, 0, guestOffloadPayload(checksumBit | large6Bit)) == 1)
+  #expect(driver.command(5, 0, guestOffloadPayload(checksumBit | (1 << 11))) == 1)
+  #expect(driver.command(5, 0, Array(guestOffloadPayload(checksumBit).dropLast())) == 1)
+  #expect(driver.device.enabledGuestOffloads == checksumBit)
+
+  // Setting the bit again restores the negotiated large-receive behavior.
+  #expect(driver.command(5, 0, guestOffloadPayload(checksumBit | largeBit)) == 0)
+  #expect(driver.device.enabledGuestOffloads == checksumBit | largeBit)
+  let wholeStart = driver.used(0)
+  buffers += driver.postBuffers(3, bytes: 2048)
+  driver.host.incomingPackets = [large]
+  driver.device.linkReady()
+  packets = driver.received(from: wholeStart, buffers: buffers, merged: true)
+  try #require(packets.count == 1)
+  #expect(packets[0].frame == large.frame)
+  #expect(packets[0].header[1] == 1)
+}
+
+@Test func virtioNetGuestOffloadControlDisablesReceiveChecksumDynamically() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit)
+  let buffers = driver.postBuffers(3, bytes: 1600)
+  let partial = stream(payload: [1, 2, 3], segment: 1460)
+
+  driver.host.incomingPackets = [partial]
+  driver.device.linkReady()
+  var packets = driver.received(from: 0, buffers: buffers, merged: false)
+  try #require(packets.count == 1)
+  #expect(packets[0].header[0] == 1)
+  #expect(packets[0].frame == partial.frame)
+
+  // Zero is a complete replacement state: with GUEST_CSUM dynamically off,
+  // the device finishes the transport checksum before publishing the frame.
+  #expect(driver.command(5, 0, guestOffloadPayload(0)) == 0)
+  #expect(driver.device.enabledGuestOffloads == 0)
+  driver.host.incomingPackets = [partial]
+  driver.device.linkReady()
+  packets = driver.received(from: 1, buffers: buffers, merged: false)
+  try #require(packets.count == 1)
+  #expect(packets[0].header[0] == 0)
+  #expect(sound(packets[0].frame))
+
+  #expect(driver.command(5, 0, guestOffloadPayload(checksumBit)) == 0)
+  driver.host.incomingPackets = [partial]
+  driver.device.linkReady()
+  packets = driver.received(from: 2, buffers: buffers, merged: false)
+  try #require(packets.count == 1)
+  #expect(packets[0].header[0] == 1)
+  #expect(packets[0].frame == partial.frame)
+}
+
+@Test func virtioNetStoppedStateCarriesDynamicGuestOffloads() throws {
+  let driver = try NetDriver(pairs: 1, profile: offloadProfile())
+  try driver.start(features: NetDriver.everything | checksumBit | largeBit | mergeBit)
+  #expect(driver.command(5, 0, guestOffloadPayload(checksumBit)) == 0)
+  _ = driver.postBuffers(6, bytes: 1600, kick: false)
+  let record = try #require(driver.device.function.stoppedState())
+
+  let host = NetPort()
+  host.bytes = driver.host.bytes
+  let device = try #require(
+    VirtioNet(queueSize: 16, vectors: 8, profile: offloadProfile(), host: host))
+  try #require(device.function.restoreStoppedState(record))
+  #expect(device.enabledGuestOffloads == checksumBit)
+
+  // The restored bitmask is receive behavior, not merely a retained integer:
+  // this large TCP/IPv4 packet is divided even though the transport record
+  // still proves GUEST_TSO4 was negotiated.
+  let data = payload(5000)
+  host.incomingPackets = [stream(payload: data, segment: 1460)]
+  device.linkReady()
+  #expect(Int(host.load16Acquire(0x1000 + 0x140 + 2)) == 4)
 }
 
 @Test func virtioNetPublishesReceiveEcnOnlyWhenTheDriverTookIt() throws {

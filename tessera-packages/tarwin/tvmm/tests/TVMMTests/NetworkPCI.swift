@@ -116,6 +116,25 @@ private func netHeader(
   return bytes
 }
 
+/// An untagged IPv4 TCP or UDP frame in the exact header shape the
+/// transmit parser accepts. Checksums and length values are not the
+/// parser's evidence for segmentation, so zeroes are sufficient here.
+private func ipv4TransmitFrame(transport: UInt8, payloadBytes: Int = 100) -> [UInt8] {
+  let transportBytes = transport == 6 ? 20 : 8
+  var frame = [UInt8](repeating: 0, count: 14 + 20 + transportBytes + payloadBytes)
+  frame[12] = 0x08
+  frame[14] = 0x45
+  frame[23] = transport
+  let total = 20 + transportBytes + payloadBytes
+  frame[16] = UInt8(total >> 8)
+  frame[17] = UInt8(truncatingIfNeeded: total)
+  if transport == 6 { frame[34 + 12] = 0x50 }
+  for index in 0..<payloadBytes {
+    frame[14 + 20 + transportBytes + index] = UInt8(truncatingIfNeeded: index)
+  }
+  return frame
+}
+
 @Test func virtioNetTransmitCompletesChecksumAndRetriesAtomically() throws {
   let host = NetPort()
   var command = netHeader(flags: 1, checksumStart: 0, checksumOffset: 0)
@@ -148,11 +167,44 @@ private func netHeader(
       == .invalid)
 }
 
+@Test func virtioNetTransmitRejectsTheReceiveOnlyNumBuffersField() throws {
+  let host = NetPort()
+  var command = netHeader()
+  command.append(contentsOf: Array(repeating: 0, count: 14))
+  command[10] = 1
+  writeNetBytes(host, 1024, command)
+  let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
+  #expect(
+    VirtioNet.transfer(segments: chain, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .invalid)
+
+  command[10] = 0
+  writeNetBytes(host, 1024, command)
+  #expect(
+    VirtioNet.transfer(segments: chain, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .complete(0))
+
+  // Undefined transmit flag bits are ignored for future extension; the two
+  // receive-only meanings already assigned are malformed transmit input.
+  command[0] = 0x80
+  writeNetBytes(host, 1024, command)
+  #expect(
+    VirtioNet.transfer(segments: chain, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .complete(0))
+  command[0] = 2
+  writeNetBytes(host, 1024, command)
+  #expect(
+    VirtioNet.transfer(segments: chain, host: host, profile: netProfile(), acceptedFeatures: 0)
+      == .invalid)
+}
+
 @Test func virtioNetTransmitPassesTsoExactlyWithoutSegmentingInTheDevice() throws {
   let host = NetPort()
+  let frame = ipv4TransmitFrame(transport: 6)
   var command = netHeader(
-    gso: 1, headerLength: 40, segmentSize: 1200, checksumStart: 14, checksumOffset: 16)
-  command.append(contentsOf: Array(repeating: 0x5a, count: 100))
+    flags: 1, gso: 1, headerLength: 40, segmentSize: 1200,
+    checksumStart: 34, checksumOffset: 16)
+  command.append(contentsOf: frame)
   writeNetBytes(host, 1024, command)
   let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
 
@@ -167,9 +219,28 @@ private func netHeader(
   try #require(host.packets.count == 1)
   let packet = host.packets[0]
   #expect(packet.gsoType == 1)
-  #expect(packet.headerLength == 40 && packet.segmentSize == 1200)
-  #expect(packet.checksumStart == 14 && packet.checksumOffset == 16)
-  #expect(packet.frame.allSatisfy { $0 == 0x5a })
+  // The supplied hdr_len of 40 is only a hint without GUEST_HDRLEN. The
+  // device parses Ethernet/IPv4/TCP itself and publishes the exact 54 bytes.
+  #expect(packet.headerLength == 54 && packet.segmentSize == 1200)
+  #expect(packet.checksumStart == 34 && packet.checksumOffset == 16)
+  #expect(packet.frame == frame)
+
+  // With GUEST_HDRLEN the hint is contractual: the wrong 40 is malformed,
+  // while the parsed 54 is accepted byte-for-byte.
+  let guestHeaderLength = UInt64(1) << 59
+  writeNetBytes(host, 1024, command)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, host: host, profile: netProfile(),
+      acceptedFeatures: (1 << 0) | (1 << 11) | guestHeaderLength) == .invalid)
+  var exactCommand = command
+  exactCommand[2] = 54
+  writeNetBytes(host, 1024, exactCommand)
+  #expect(
+    VirtioNet.transfer(
+      segments: chain, host: host, profile: netProfile(),
+      acceptedFeatures: (1 << 0) | (1 << 11) | guestHeaderLength) == .complete(0))
+  #expect(host.packets.last?.headerLength == 54)
 
   var ecn = command
   ecn[1] = 0x81
@@ -182,15 +253,17 @@ private func netHeader(
     VirtioNet.transfer(
       segments: chain, host: host, profile: netProfile(),
       acceptedFeatures: (1 << 0) | (1 << 11) | (1 << 13)) == .complete(0))
-  try #require(host.packets.count == 2)
-  #expect(host.packets[1].gsoType == 0x81)
+  try #require(host.packets.count == 3)
+  #expect(host.packets[2].gsoType == 0x81)
 }
 
 @Test func virtioNetTransmitPassesUdpSegmentationExactlyAndRejectsTcpEcnOnIt() throws {
   let host = NetPort()
+  let frame = ipv4TransmitFrame(transport: 17)
   var command = netHeader(
-    gso: 5, headerLength: 42, segmentSize: 1200, checksumStart: 34, checksumOffset: 6)
-  command.append(contentsOf: Array(repeating: 0xa5, count: 100))
+    flags: 1, gso: 5, headerLength: 42, segmentSize: 1200,
+    checksumStart: 34, checksumOffset: 6)
+  command.append(contentsOf: frame)
   writeNetBytes(host, 1024, command)
   let chain = [Segment(address: 1024, length: UInt64(command.count), writable: false)]
   let checksum: UInt64 = 1
@@ -212,7 +285,7 @@ private func netHeader(
   #expect(packet.gsoType == 5)
   #expect(packet.headerLength == 42 && packet.segmentSize == 1200)
   #expect(packet.checksumStart == 34 && packet.checksumOffset == 6)
-  #expect(packet.frame.allSatisfy { $0 == 0xa5 })
+  #expect(packet.frame == frame)
 
   // The high GSO bit is TCP ECN, not a UDP variant. UDP_L4 carrying it is
   // invalid even when HOST_ECN was negotiated.
@@ -229,7 +302,8 @@ private func netHeader(
   let profile = VirtioNetProfile(
     mac: [2, 0, 0x54, 0x45, 0x53, 1], mtu: 1500, pairs: 1, checksum: true,
     tso4: true, tso6: true, receiveChecksum: true, receiveTso4: true,
-    receiveTso6: true, receiveEcn: true, hostEcn: true)
+    receiveTso6: true, receiveEcn: true, receiveUso4: true, receiveUso6: true,
+    hostUso: true, hostEcn: true)
   let device = try #require(VirtioNet(queueSize: 4, vectors: 8, profile: profile, host: host))
   // USO follows virtio's split dependency shape: transmit HOST_USO depends
   // on host checksum offload; receive GUEST_USO4/6 depends on GUEST_CSUM.
@@ -237,6 +311,11 @@ private func netHeader(
   #expect(device.validateFeatures(1 | (1 << 56)))
   #expect(!device.validateFeatures(1 << 54) && !device.validateFeatures(1 << 55))
   #expect(device.validateFeatures(2 | (1 << 54)) && device.validateFeatures(2 | (1 << 55)))
+  // Exact transmit header length has no virtio feature dependency of its
+  // own, although it only changes behavior once segmentation is negotiated.
+  #expect(device.validateFeatures(UInt64(1) << 59))
+  #expect(device.validateFeatures(1 | (1 << 11) | (UInt64(1) << 59)))
+  #expect(device.validateFeatures(1 | (1 << 56) | (UInt64(1) << 59)))
   let base: UInt64 = 0xc000_0000
   let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
   try #require(bridge.install(device.function, slot: 0))

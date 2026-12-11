@@ -832,7 +832,8 @@ reader preserves every entry without inventing a domain-index mapping.
 `power-domains-child-ids` is decoded only for enabled multi-cell providers and
 must have exactly as many cells as that provider's parent `power-domains`
 references decoded by `deviceTreePowerDomains`; each row keeps the opaque child
-identifier beside the reference ordinal. Disabled providers retain malformed
+identifier beside the reference ordinal, and the property is malformed on an
+enabled non-provider. Disabled providers retain malformed
 cell-shape rejection but do not validate endpoints they cannot use. No row
 programs a power-domain controller or selects an operating point (PW-224).
 

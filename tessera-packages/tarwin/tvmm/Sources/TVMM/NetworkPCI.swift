@@ -571,13 +571,16 @@ public struct VirtioNet {
   public static let pairLimit = 64
   public static let segmentLimit = 128
 
+  static let controlGuestOffloadsFeature = 2
   static let controlQueueFeature = 17
   static let receiveModeFeature = 18
   static let vlanFeature = 19
+  static let receiveExtraFeature = 20
   static let guestAnnounceFeature = 21
   static let multiqueueFeature = 22
   static let stationAddressFeature = 23
   static let hashReportFeature = 57
+  static let guestHeaderLengthFeature = 59
   static let rssFeature = 60
   static let receiveChecksumFeature = 1
   static let receiveTso4Feature = 7
@@ -602,14 +605,19 @@ public struct VirtioNet {
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
     var features: UInt64 = (1 << 32) | (1 << 3) | (1 << 5) | (1 << 16)
+    features |= 1 << Self.controlGuestOffloadsFeature
     features |= 1 << Self.controlQueueFeature | 1 << Self.receiveModeFeature
-    features |= 1 << Self.vlanFeature | 1 << Self.guestAnnounceFeature
+    features |= 1 << Self.vlanFeature | 1 << Self.receiveExtraFeature
+    features |= 1 << Self.guestAnnounceFeature
     features |= 1 << Self.stationAddressFeature
     if profile.checksum { features |= 1 << 0 }
     if profile.tso4 { features |= 1 << 11 }
     if profile.tso6 { features |= 1 << 12 }
     if profile.hostUso { features |= 1 << Self.hostUsoFeature }
     if profile.hostEcn { features |= 1 << Self.hostEcnFeature }
+    if profile.tso4 || profile.tso6 || profile.hostUso {
+      features |= 1 << Self.guestHeaderLengthFeature
+    }
     if profile.pairs > 1 { features |= 1 << Self.multiqueueFeature }
     if profile.rss { features |= 1 << Self.rssFeature }
     if profile.hashReport { features |= 1 << Self.hashReportFeature }
@@ -643,6 +651,12 @@ public struct VirtioNet {
   /// Whether the device configuration presently asks the guest to announce
   /// itself on the network. This bit is exact machine state across snapshots.
   public var guestAnnouncementPending: Bool { backend.announcePending }
+
+  /// The dynamic guest receive offload bitmask currently in force. Negotiated
+  /// offloads start enabled for backward compatibility; an accepted
+  /// CTRL_GUEST_OFFLOADS_SET command replaces exactly this state and cannot
+  /// widen it beyond negotiation.
+  public var enabledGuestOffloads: UInt64 { backend.enabledGuestOffloads }
 
   /// Validate a requested feature set against virtio-net's dependency rules
   /// before FEATURES_OK can commit it. This deliberately exposes the same
@@ -788,7 +802,14 @@ public struct VirtioNet {
         }
         let flags = command[0]
         let gso = command[1]
-        guard flags & ~UInt8(1) == 0 else { return .invalid }
+        // DATA_VALID and RSC_INFO are receive-only flags the driver must
+        // never transmit. Higher unrecognized bits are ignored exactly as
+        // virtio's transmit rule requires, so future flag extensions do not
+        // break the queue. `num_buffers` is receive-side mergeable-buffer
+        // output and is reserved zero in a transmit header.
+        guard flags & 0x06 == 0, command[10] == 0, command[11] == 0 else {
+          return .invalid
+        }
         let wantsChecksum = flags & 1 != 0
         guard !wantsChecksum || feature(acceptedFeatures, 0) else { return .invalid }
         let headerLength = vword(command, 2, 2)
@@ -803,29 +824,23 @@ public struct VirtioNet {
           && !checksumFields(decodedFrame, checksumStart, checksumOffset)
         { return .invalid }
 
+        // A segmentation request has no meaning without its partial
+        // checksum or MSS. hdr_len is not trusted: the device parses the
+        // frame and publishes the real replicated-header length to the
+        // link. When GUEST_HDRLEN was negotiated the supplied field is
+        // contractual and must agree with it.
+        var exactHeaderLength: UInt16 = 0
         if gso != 0 {
-          let ecn = gso & 0x80 != 0
-          let base = gso & 0x7f
-          switch base {
-          case 1:
-            guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 11) else { return .invalid }
-          case 4:
-            guard feature(acceptedFeatures, 0), feature(acceptedFeatures, 12) else { return .invalid }
-          case 5:
-            guard feature(acceptedFeatures, 0), feature(acceptedFeatures, Self.hostUsoFeature),
-              !ecn
-            else { return .invalid }
-          default:
-            return .invalid
-          }
-          if base != 5 && ecn, !feature(acceptedFeatures, Self.hostEcnFeature) { return .invalid }
-        }
-        if gso != 0 {
-          guard headerLength != 0, segmentSize != 0,
-            headerLength <= UInt64(decodedFrame.count), UInt64(decodedFrame.count) > headerLength,
-            headerLength > checksumStart,
-            checksumStart + checksumOffset + 2 <= headerLength
+          guard wantsChecksum, segmentSize != 0,
+            let exact = NetSegmenter.transmitHeaderLength(
+              frame: decodedFrame, gsoType: gso,
+              checksumStart: UInt16(checksumStart), checksumOffset: UInt16(checksumOffset),
+              acceptedFeatures: acceptedFeatures)
           else { return .invalid }
+          if feature(acceptedFeatures, Self.guestHeaderLengthFeature),
+            headerLength != UInt64(exact)
+          { return .invalid }
+          exactHeaderLength = exact
         }
 
         var packetChecksumStart: UInt16 = .max
@@ -841,7 +856,7 @@ public struct VirtioNet {
         let decoded = NetTxPacket(
           frame: decodedFrame, checksumStart: packetChecksumStart,
           checksumOffset: packetChecksumOffset, gsoType: UInt8(gso),
-          headerLength: UInt16(headerLength), segmentSize: UInt16(segmentSize))
+          headerLength: exactHeaderLength, segmentSize: UInt16(segmentSize))
         snapshot?(decoded)
         packet = decoded
         frame = decodedFrame
@@ -941,6 +956,11 @@ private final class NetBackend: VirtioPCIBackend {
   /// steering to automatic mode; only device reset discards it.
   var steeringUsesRss = false
   var rss: NetRssState?
+  /// Guest receive offloads currently enabled by the dynamic offload
+  /// control. Feature negotiation starts each negotiated offload enabled for
+  /// backward compatibility; CTRL_GUEST_OFFLOADS_SET replaces exactly the
+  /// configurable bits and never widens them beyond the negotiated features.
+  var enabledGuestOffloads: UInt64 = 0
   /// VIRTIO_NET_S_ANNOUNCE in the status byte: the device asks the guest
   /// for gratuitous network announcements until the driver's control ACK.
   var announcePending = false
@@ -970,6 +990,18 @@ private final class NetBackend: VirtioPCIBackend {
 
   private var controlQueue: Int { profile.pairs * 2 }
   private func accepted(_ bit: Int) -> Bool { VirtioNet.feature(acceptedFeatures, bit) }
+
+  /// The receive offload bits VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET may name.
+  /// UFO is absent because tvmm does not offer or implement UDP
+  /// fragmentation offload; every other bit is one this device can honor.
+  private static let configurableGuestOffloads: UInt64 = (1 << VirtioNet.receiveChecksumFeature)
+    | (1 << VirtioNet.receiveTso4Feature) | (1 << VirtioNet.receiveTso6Feature)
+    | (1 << VirtioNet.receiveEcnFeature) | (1 << VirtioNet.receiveUso4Feature)
+    | (1 << VirtioNet.receiveUso6Feature)
+
+  private var defaultGuestOffloads: UInt64 {
+    acceptedFeatures & Self.configurableGuestOffloads
+  }
 
   private static func put(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt64, _ width: Int) {
     for index in 0..<width { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
@@ -1023,6 +1055,7 @@ private final class NetBackend: VirtioPCIBackend {
     steering.clear()
     steeringUsesRss = false
     rss = nil
+    enabledGuestOffloads = 0
     hashParameters = nil
     held = nil
     spill = []
@@ -1050,9 +1083,11 @@ private final class NetBackend: VirtioPCIBackend {
       !has(VirtioNet.receiveTso4Feature), !has(VirtioNet.receiveTso6Feature)
     { return false }
     if has(VirtioNet.hostEcnFeature), !has(11), !has(12) { return false }
-    if has(VirtioNet.receiveModeFeature) || has(VirtioNet.vlanFeature)
-      || has(VirtioNet.guestAnnounceFeature) || has(VirtioNet.multiqueueFeature)
-      || has(VirtioNet.stationAddressFeature) || has(VirtioNet.rssFeature)
+    if has(VirtioNet.controlGuestOffloadsFeature) || has(VirtioNet.receiveModeFeature)
+      || has(VirtioNet.vlanFeature) || has(VirtioNet.receiveExtraFeature)
+      || has(VirtioNet.guestAnnounceFeature)
+      || has(VirtioNet.multiqueueFeature) || has(VirtioNet.stationAddressFeature)
+      || has(VirtioNet.hashReportFeature) || has(VirtioNet.rssFeature)
     {
       guard has(VirtioNet.controlQueueFeature) else { return false }
     }
@@ -1060,7 +1095,11 @@ private final class NetBackend: VirtioPCIBackend {
   }
 
   func transportStateDidChange() {
-    acceptedFeatures = function?.common.transport.accepted ?? 0
+    let accepted = function?.common.transport.accepted ?? 0
+    if accepted != acceptedFeatures {
+      enabledGuestOffloads = accepted & Self.configurableGuestOffloads
+    }
+    acceptedFeatures = accepted
   }
 
   func setBusMaster(_ enabled: Bool) -> Bool {
@@ -1084,14 +1123,21 @@ private final class NetBackend: VirtioPCIBackend {
   private func command(_ bytes: [UInt8]) -> Bool {
     let data = Array(bytes[2...])
     switch (bytes[0], bytes[1]) {
-    case (0, 0...5):
+    case (0, 0), (0, 1):
       guard accepted(VirtioNet.receiveModeFeature), data.count == 1, data[0] <= 1 else {
+        return false
+      }
+      if bytes[1] == 0 { filter.promiscuous = data[0] == 1 }
+      else { filter.allMulticast = data[0] == 1 }
+      return true
+    case (0, 2...5):
+      // ALLUNI, NOMULTI, NOUNI and NOBCAST are the CTRL_RX_EXTRA command
+      // set. CTRL_RX alone carries only PROMISC and ALLMULTI.
+      guard accepted(VirtioNet.receiveExtraFeature), data.count == 1, data[0] <= 1 else {
         return false
       }
       let on = data[0] == 1
       switch bytes[1] {
-      case 0: filter.promiscuous = on
-      case 1: filter.allMulticast = on
       case 2: filter.allUnicast = on
       case 3: filter.noMulticast = on
       case 4: filter.noUnicast = on
@@ -1147,6 +1193,21 @@ private final class NetBackend: VirtioPCIBackend {
       // clears the status bit before the control chain is marked used.
       guard accepted(VirtioNet.guestAnnounceFeature), data.isEmpty else { return false }
       announcePending = false
+      return true
+    case (5, 0):
+      // CTRL_GUEST_OFFLOADS_SET carries exactly the little-endian feature
+      // bitmask of guest receive offloads. Negotiated offloads begin enabled;
+      // this command replaces that dynamic state but cannot enable an
+      // offload whose feature negotiation did not admit it.
+      guard accepted(VirtioNet.controlGuestOffloadsFeature), data.count == 8 else {
+        return false
+      }
+      var offloads: UInt64 = 0
+      for index in 0..<8 { offloads |= UInt64(data[index]) << (index * 8) }
+      guard offloads & ~Self.configurableGuestOffloads == 0,
+        offloads & ~acceptedFeatures == 0
+      else { return false }
+      enabledGuestOffloads = offloads
       return true
     case (4, 0):
       guard accepted(VirtioNet.multiqueueFeature), data.count == 2 else { return false }
@@ -1284,14 +1345,16 @@ private final class NetBackend: VirtioPCIBackend {
     return nil
   }
 
-  private var guestChecksum: Bool { accepted(VirtioNet.receiveChecksumFeature) }
+  private var guestChecksum: Bool {
+    enabledGuestOffloads & (1 << VirtioNet.receiveChecksumFeature) != 0
+  }
   /// A driver may take large packets only with the checksum left to it.
   /// The offer covers any TCP or UDP family the driver negotiated; the
   /// packet itself is checked below before it is given whole.
   private var guestLarge: Bool {
     guestChecksum
-      && (accepted(VirtioNet.receiveTso4Feature) || accepted(VirtioNet.receiveTso6Feature)
-        || accepted(VirtioNet.receiveUso4Feature) || accepted(VirtioNet.receiveUso6Feature))
+      && (enabledGuestOffloads & ((1 << VirtioNet.receiveTso4Feature) | (1 << VirtioNet.receiveTso6Feature)
+        | (1 << VirtioNet.receiveUso4Feature) | (1 << VirtioNet.receiveUso6Feature))) != 0
   }
 
   private func guestTakesWhole(_ packet: NetRxPacket) -> Bool {
@@ -1303,13 +1366,16 @@ private final class NetBackend: VirtioPCIBackend {
       // GUEST_USO6 are not. Admission therefore uses the parsed frame's
       // family, never the fact that a link called the packet UDP.
       return version == 6
-        ? accepted(VirtioNet.receiveUso6Feature) : accepted(VirtioNet.receiveUso4Feature)
+        ? enabledGuestOffloads & (1 << VirtioNet.receiveUso6Feature) != 0
+        : enabledGuestOffloads & (1 << VirtioNet.receiveUso4Feature) != 0
     }
     guard transport == 6 else { return false }
     let family = version == 6
-      ? accepted(VirtioNet.receiveTso6Feature) : accepted(VirtioNet.receiveTso4Feature)
+      ? enabledGuestOffloads & (1 << VirtioNet.receiveTso6Feature) != 0
+      : enabledGuestOffloads & (1 << VirtioNet.receiveTso4Feature) != 0
     return family
-      && (!NetSegmenter.ecnCapable(packet) || accepted(VirtioNet.receiveEcnFeature))
+      && (!NetSegmenter.ecnCapable(packet)
+        || enabledGuestOffloads & (1 << VirtioNet.receiveEcnFeature) != 0)
   }
 
   /// Make plain frames of a large packet: the first is returned, the rest
@@ -1546,11 +1612,14 @@ private final class NetBackend: VirtioPCIBackend {
     out.put(UInt64(filter.vlans.count), 2)
     for identifier in filter.vlans.sorted() { out.put(UInt64(identifier), 2) }
     out.put(announcePending)
-    // Hash state is an extension. Form 1 is the original active-RSS record
-    // and remains byte-for-byte stable; form 2 carries the retained RSS
-    // parameters independently of the last steering command and the
-    // HASH_CONFIG parameters of a hash-report-only device. No extension at
-    // all remains the pre-RSS automatic form with every hash type disabled.
+    // Hash and dynamic-offload state are extensions. Form 1 is the original
+    // active-RSS record and remains byte-for-byte stable; form 2 carries the
+    // retained RSS parameters independently of the last steering command and
+    // the HASH_CONFIG parameters of a hash-report-only device. Form 3 is form
+    // 2 plus the dynamic guest-offload bitmask and is used only when that
+    // bitmask differs from the negotiation default, so an unmodified driver
+    // keeps the older snapshot shape. No extension at all remains the pre-RSS
+    // automatic form with every hash type disabled.
     func putRss(_ rss: NetRssState) {
       out.put(UInt64(rss.hashTypes), 4)
       out.put(UInt64(rss.key.count), 1)
@@ -1564,11 +1633,14 @@ private final class NetBackend: VirtioPCIBackend {
     // HASH_REPORT: a later RSS command replaces them wholesale, so dropping
     // them without that feature preserves the older automatic record exactly.
     let retainedRssObservable = accepted(VirtioNet.hashReportFeature)
-    if steeringUsesRss, let rss, hashParameters == nil {
+    let carriesGuestOffloads = enabledGuestOffloads != defaultGuestOffloads
+    if !carriesGuestOffloads, steeringUsesRss, let rss, hashParameters == nil {
       out.put(true)
       putRss(rss)
-    } else if (retainedRssObservable && rss != nil) || hashParameters != nil {
-      out.put(UInt64(2), 1)
+    } else if carriesGuestOffloads || (retainedRssObservable && rss != nil)
+      || hashParameters != nil
+    {
+      out.put(UInt64(carriesGuestOffloads ? 3 : 2), 1)
       out.put(steeringUsesRss)
       out.put(rss != nil)
       if let rss { putRss(rss) }
@@ -1578,6 +1650,7 @@ private final class NetBackend: VirtioPCIBackend {
         out.put(UInt64(hashParameters.key.count), 1)
         for byte in hashParameters.key { out.put(UInt64(byte), 1) }
       }
+      if carriesGuestOffloads { out.put(enabledGuestOffloads, 8) }
     }
     return out.bytes
   }
@@ -1624,6 +1697,7 @@ private final class NetBackend: VirtioPCIBackend {
       maxTransmitPairs: Int
     )?
     var hashValues: (hashTypes: UInt32, key: [UInt8])?
+    var guestOffloadValues: UInt64?
     var steeringWanted = false
     func takeRss() -> (
       hashTypes: UInt32, key: [UInt8], unclassifiedPair: Int, indirection: [UInt16],
@@ -1647,7 +1721,7 @@ private final class NetBackend: VirtioPCIBackend {
       if marker == 1 {
         steeringWanted = true
         rssValues = takeRss()
-      } else if marker == 2 {
+      } else if marker == 2 || marker == 3 {
         steeringWanted = input.flag()
         if input.flag() { rssValues = takeRss() }
         if input.flag() {
@@ -1657,6 +1731,7 @@ private final class NetBackend: VirtioPCIBackend {
           for _ in 0..<keyLength { key.append(UInt8(input.take(1))) }
           hashValues = (hashTypes, key)
         }
+        if marker == 3 { guestOffloadValues = input.take(8) }
       } else {
         return false
       }
@@ -1679,6 +1754,20 @@ private final class NetBackend: VirtioPCIBackend {
       pumps[queue]?.nextAvail = position.nextAvail
       pumps[queue]?.nextUsed = position.nextUsed
       pumps[queue]?.broken = position.broken
+    }
+    var restoredGuestOffloads = acceptedFeatures & Self.configurableGuestOffloads
+    if let values = guestOffloadValues {
+      // Without the control feature a same-shaped driver cannot have moved
+      // the bitmask away from its negotiation default. With the feature the
+      // record still may name only offload bits negotiation admitted.
+      guard values & ~Self.configurableGuestOffloads == 0,
+        values & ~acceptedFeatures == 0,
+        accepted(VirtioNet.controlGuestOffloadsFeature) || values == restoredGuestOffloads
+      else {
+        _ = reset()
+        return false
+      }
+      restoredGuestOffloads = values
     }
     var restoredRss: NetRssState?
     if let values = rssValues {
@@ -1722,6 +1811,7 @@ private final class NetBackend: VirtioPCIBackend {
     announcePending = pending
     rss = restoredRss
     hashParameters = restoredHash
+    enabledGuestOffloads = restoredGuestOffloads
     steeringUsesRss = steeringWanted
     return setBusMaster(state.master)
   }

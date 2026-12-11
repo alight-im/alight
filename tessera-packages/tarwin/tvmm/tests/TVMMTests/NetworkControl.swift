@@ -31,16 +31,19 @@ final class NetDriver {
 
   /// Bits 0, 3, 5, 11, 12 and 16 are what a driver of the plain device takes.
   static let plain: UInt64 = 0x11829
+  static let controlGuestOffloads: UInt64 = 1 << 2
   static let control: UInt64 = 1 << 17
   static let receiveModes: UInt64 = 1 << 18
   static let vlan: UInt64 = 1 << 19
+  static let receiveExtra: UInt64 = 1 << 20
   static let guestAnnounce: UInt64 = 1 << 21
   static let multiqueue: UInt64 = 1 << 22
   static let stationAddress: UInt64 = 1 << 23
   static let hashReport: UInt64 = 1 << 57
   static let rss: UInt64 = 1 << 60
   static let everything =
-    plain | control | receiveModes | vlan | guestAnnounce | multiqueue | stationAddress
+    plain | controlGuestOffloads | control | receiveModes | vlan | receiveExtra | guestAnnounce
+    | multiqueue | stationAddress
 
   var controlQueue: Int { device.pairCount * 2 }
 
@@ -236,7 +239,15 @@ private func tagged(_ frame: [UInt8], vlan: UInt16, type: UInt16 = 0x8100) -> [U
   #expect(driver.command(1, 1, [2, 9, 9, 9, 9, 9]) == 1)
   #expect(driver.command(2, 0, [1, 0]) == 1)
   #expect(driver.command(3, 0, []) == 1)
+  #expect(driver.command(5, 0, [UInt8](repeating: 0, count: 8)) == 1)
   #expect(driver.device.mac == netStation && driver.device.activePairs == 1)
+  // CTRL_GUEST_OFFLOADS and HASH_REPORT are control-queue commands or
+  // parameters: neither may be negotiated without the control queue.
+  #expect(!driver.device.validateFeatures(NetDriver.plain | NetDriver.controlGuestOffloads))
+  #expect(!driver.device.validateFeatures(NetDriver.plain | NetDriver.hashReport))
+  #expect(
+    driver.device.validateFeatures(
+      NetDriver.plain | NetDriver.control | NetDriver.controlGuestOffloads))
 
   // A driver that did not take the control queue has no such queue, and
   // without it no pair but the first.
@@ -245,15 +256,30 @@ private func tagged(_ frame: [UInt8], vlan: UInt16, type: UInt16 = 0x8100) -> [U
   try #require(plain.register(8, 4, 0) && plain.register(12, 4, NetDriver.plain | NetDriver.multiqueue))
   try #require(plain.register(8, 4, 1) && plain.register(12, 4, 1))
   // Multi-queue depends on the control queue; FEATURES_OK refuses the
-  // combination and neither additional nor control queues can be enabled.
+  // combination. Queue configuration is not open in that pre-FEATURES_OK
+  // state at all, so neither additional nor control queues can be enabled.
   #expect(!plain.register(20, 1, 11))
   for queue in [2, 4] {
     try #require(plain.register(22, 2, UInt64(queue)))
-    try #require(
-      plain.register(32, 8, 0x1000) && plain.register(40, 8, 0x1100)
-        && plain.register(48, 8, 0x1140))
+    #expect(!plain.register(32, 8, 0x1000))
+    #expect(!plain.register(40, 8, 0x1100))
+    #expect(!plain.register(48, 8, 0x1140))
     #expect(!plain.register(28, 2, 1))
   }
+}
+
+@Test func virtioNetReceiveExtraCommandsNeedTheirOwnFeature() throws {
+  let driver = try NetDriver(pairs: 1)
+  try driver.start(features: NetDriver.plain | NetDriver.control | NetDriver.receiveModes)
+  // PROMISC and ALLMULTI are the base CTRL_RX set.
+  #expect(driver.command(0, 0, [1]) == 0)
+  #expect(driver.command(0, 1, [1]) == 0)
+  // The four extended modes are not made available by CTRL_RX alone.
+  for command in UInt8(2)...UInt8(5) { #expect(driver.command(0, command, [1]) == 1) }
+
+  let extra = try NetDriver(pairs: 1)
+  try extra.start(features: NetDriver.everything)
+  for command in UInt8(2)...UInt8(5) { #expect(extra.command(0, command, [1]) == 0) }
 }
 
 @Test func virtioNetControlChainWithoutAnAnswerByteStopsTheQueue() throws {

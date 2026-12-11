@@ -212,6 +212,43 @@ enum NetSegmenter {
       : layout.network + 65_535
   }
 
+  /// Validate one transmit segmentation request against the packet's own
+  /// parsed layout and the negotiated host offload features. The result is
+  /// the exact replicated header length; the supplied virtio `hdr_len`
+  /// field is only a hint unless GUEST_HDRLEN was negotiated, so correct
+  /// operation never relies on it. UDP_L4 is family-neutral on the wire:
+  /// HOST_USO is the one transmit feature for both IP families, while the
+  /// ECN modifier is defined only for TCP and makes a UDP request malformed.
+  static func transmitHeaderLength(
+    frame: [UInt8], gsoType: UInt8, checksumStart: UInt16, checksumOffset: UInt16,
+    acceptedFeatures: UInt64
+  ) -> UInt16? {
+    let base = gsoType & 0x7f
+    guard base == 1 || base == 4 || base == 5,
+      acceptedFeatures & 1 != 0,
+      let parsed = parse(frame), frame.count > parsed.headerBytes,
+      parsed.headerBytes <= Int(UInt16.max),
+      Int(checksumStart) == parsed.transport
+    else { return nil }
+
+    if base == 5 {
+      guard gsoType & 0x80 == 0,
+        acceptedFeatures & (1 << VirtioNet.hostUsoFeature) != 0,
+        parsed.transportProtocol == 17, checksumOffset == 6
+      else { return nil }
+    } else {
+      let needed = base == 1 ? UInt64(1 << 11) : UInt64(1 << 12)
+      guard acceptedFeatures & needed != 0,
+        parsed.transportProtocol == 6,
+        parsed.version == (base == 1 ? 4 : 6), checksumOffset == 16
+      else { return nil }
+      if gsoType & 0x80 != 0,
+        acceptedFeatures & (1 << VirtioNet.hostEcnFeature) == 0
+      { return nil }
+    }
+    return UInt16(parsed.headerBytes)
+  }
+
   /// Where the headers of a large packet lie, nil for a packet that is not
   /// TCP or UDP over IPv4 or IPv6 over Ethernet described the way
   /// `NetRxPacket` says. The prototype packet's own IP and UDP length

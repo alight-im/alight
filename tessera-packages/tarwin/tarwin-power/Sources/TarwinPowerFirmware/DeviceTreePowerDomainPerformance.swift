@@ -12,8 +12,9 @@ import TarwinBoot
 
 /// The phandle identity of one node compatible with `operating-points-v2`.
 ///
-/// Rows are sorted by nonzero `phandle`. Table nodes without a phandle cannot
-/// be named by a power-domain provider and are not part of this output.
+/// Rows are sorted by nonzero `phandle` or legacy `linux,phandle`. Table nodes
+/// without a handle cannot be named by a power-domain provider and are not part
+/// of this output.
 /// Node-name bytes remain in the immutable tree; `enabled` is false when the
 /// table node itself is disabled. A disabled table may be visible as firmware
 /// evidence, but an enabled power-domain provider may not reference it.
@@ -146,8 +147,9 @@ public enum DeviceTreePowerDomainPerformanceFailure: UInt8, Equatable, Sendable,
   case malformedTree = 1
   /// Two operating-point table nodes carry one nonzero phandle.
   case malformedTable = 2
-  /// A provider performance reference names an unknown, invalid or disabled
-  /// table, a single-domain provider does not carry exactly one table, child
+  /// A provider's cells property is malformed or repeated, a provider
+  /// performance reference names an unknown, invalid or disabled table, a
+  /// single-domain provider does not carry exactly one table, child
   /// identifiers are malformed or inapplicable, their count differs from the
   /// provider's `power-domains` references, or the supplied power-domain link
   /// rows are inconsistent with this tree's consumer-node order or reference
@@ -455,7 +457,11 @@ private func scanPowerDomainPerformanceSurface<Tree: ByteSource>(
         }
       }
 
-      if let cells = frame.powerDomainCells {
+      if frame.enabled, frame.sawChildIDs, frame.powerDomainCells == nil {
+        return .failure(.malformedReference)
+      }
+
+      if frame.powerDomainCells != nil {
         // Property cell shape is malformed even in a disabled provider. Only
         // endpoint resolution and semantic cardinality are suppressed there,
         // matching the power-domain idle-state decoder's treatment of unusable
@@ -483,10 +489,8 @@ private func scanPowerDomainPerformanceSurface<Tree: ByteSource>(
             }
           }
           if frame.sawChildIDs {
-            var childFrame = frame
-            childFrame.powerDomainCells = cells
             switch writePowerDomainChildIDs(
-              tree, frame: childFrame, powerDomainReferenceCount: powerDomainReferenceCount,
+              tree, frame: frame, powerDomainReferenceCount: powerDomainReferenceCount,
               into: writeChildIDs, first: counts.childIDs)
             {
             case .failure(let failure): return .failure(failure)
@@ -526,7 +530,8 @@ private func scanPowerDomainPerformanceSurface<Tree: ByteSource>(
 /// `power-domains` tuples without reparsing variable-width specifiers. When a
 /// provider carries `power-domains-child-ids`, the provider must have nonzero
 /// `#power-domain-cells` and the cell count must equal that reference count;
-/// one opaque child-ID row is written per reference ordinal.
+/// one opaque child-ID row is written per reference ordinal. The property is
+/// malformed on an enabled node that is not a power-domain provider.
 ///
 /// Disabled providers produce no reference or child-ID rows and do not
 /// validate endpoints they cannot use, although malformed cell shapes remain

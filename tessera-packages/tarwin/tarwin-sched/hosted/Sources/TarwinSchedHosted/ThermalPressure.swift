@@ -82,4 +82,21 @@ extension KernelScheduler {
       cluster: cluster, pressure: thermalPressureLevel(for: evaluation),
       ladder: ladder, throttleWindowNS: limits.window)
   }
+
+  /// `applyHostedThermalPressure` for a zone composition already holding the
+  /// scheduler lock. The machine-wide composition evaluates once inside one
+  /// serialization and applies every governed cluster through this form, so
+  /// no cooling evaluation can be enforced behind the heating evaluation it
+  /// superseded.
+  // Invariant: `limits` was validated at construction; the scheduler lock is
+  // held.
+  @_semantics("tarwin.context.any")
+  public func applyHostedThermalPressureLocked(
+    cluster: UInt32, evaluation: ThermalZoneEvaluation, limits: ClusterThermalLimits
+  ) -> KernelThermalPressureStep? {
+    guard let ladder = thermalResponseLadder(limits: limits) else { return nil }
+    return applyThermalPressureLocked(
+      cluster: cluster, pressure: thermalPressureLevel(for: evaluation),
+      ladder: ladder, throttleWindowNS: limits.window)
+  }
 }

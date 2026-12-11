@@ -265,6 +265,18 @@ final class DeviceTreePowerDomainPerformanceTests: XCTestCase {
     XCTAssertNoThrow(try decodePerformance(tree(cells: 1, ids: [7], parentReferences: [5, 2])))
   }
 
+  func testChildIDsOnANonProviderAreMalformed() {
+    let tree = TreeNode(
+      "", [],
+      [
+        TreeNode(
+          "device@0", [
+            ("power-domains-child-ids", .cells([7])),
+          ])
+      ])
+    XCTAssertEqual(performanceFailure(tree), .malformedReference)
+  }
+
   func testExtraPowerDomainLinkInputIsMalformed() throws {
     let tree = performanceTree()
     let blob = flatten(tree)

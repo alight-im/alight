@@ -536,7 +536,6 @@ extension KernelScheduler {
         cluster: cluster, policy: policy, now: now,
         reschedule: { target in notify(target, from: cpu) })
     else {
-      leave(mask)
       return nil
     }
     unsafe record.pointee.runtimeCapsActive = policy.map {
@@ -583,13 +582,32 @@ extension KernelScheduler {
   ) -> KernelThermalPressureStep? {
     guard cluster < UInt32(clusterCount), throttleWindowNS != 0 else { return nil }
     let mask = enter()
+    let step = applyThermalPressureLocked(
+      cluster: cluster, pressure: pressure, ladder: ladder, throttleWindowNS: throttleWindowNS)
+    leave(mask)
+    return step
+  }
+
+  /// `applyThermalPressure` for a composition that already holds the
+  /// scheduler lock, exactly as `settleEnergyLocked` is the locked form of
+  /// `settleEnergy`. A zone or power composition that must serialize the
+  /// evaluation behind the report with the reaction itself — so a cooling
+  /// report can never be applied behind the heating report it supersedes —
+  /// enters the scheduler once and applies every governed cluster through
+  /// this form inside that one serialization.
+  // Invariant: as this file's header; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  public func applyThermalPressureLocked(
+    cluster: UInt32, pressure: ThermalPressureLevel, ladder: ThermalResponseLadder,
+    throttleWindowNS: UInt64
+  ) -> KernelThermalPressureStep? {
+    guard cluster < UInt32(clusterCount), throttleWindowNS != 0 else { return nil }
     let cpu = Platform.currentCPU()
     let now = monotonic()
     let record = unsafe clusters + Int(cluster)
     guard unsafe record.pointee.id == cluster,
       let domain = Platform.frequencyDomain(cluster: cluster)
     else {
-      leave(mask)
       return nil
     }
 
@@ -604,7 +622,6 @@ extension KernelScheduler {
     }
     let maximumFrequencyHz = unsafe maximumFrequencyHz(of: domain.points)
     guard usablePoints, maximumFrequencyHz != 0 else {
-      leave(mask)
       return nil
     }
 
@@ -620,7 +637,6 @@ extension KernelScheduler {
         level: enforcement, ladder: ladder, maximumFrequencyHz: maximumFrequencyHz,
         windowNS: throttleWindowNS, measuredLevel: pressure)
       else {
-        leave(mask)
         return nil
       }
       let platformCeiling = Platform.thermalCeilingHz(cluster: cluster)
@@ -657,7 +673,6 @@ extension KernelScheduler {
     }
 
     guard let reaction = finalReaction, let frequencyStep = finalStep else {
-      leave(mask)
       return nil
     }
     unsafe armThermalFrequencyFollowUp(record, after: frequencyStep, now: now, from: cpu)
@@ -671,7 +686,6 @@ extension KernelScheduler {
         cluster: cluster, policy: reaction.throttlePolicy, now: now,
         reschedule: { target in notify(target, from: cpu) })
     else {
-      leave(mask)
       return nil
     }
     unsafe record.pointee.runtimeCapsActive = reaction.throttlePolicy.map {
@@ -684,7 +698,6 @@ extension KernelScheduler {
     unsafe publishThermalHeadroom(
       record, points: domain.points, now: now, ceiling: finalCeiling)
     settle(cpu)
-    leave(mask)
     return KernelThermalPressureStep(
       reaction: reaction, effectiveFrequencyCeilingHz: finalCeiling,
       frequency: frequencyStep, throttle: throttleStep)
