@@ -51,6 +51,31 @@ struct KiosModuleSupportTests {
     #expect(KiosTree.compilerToolModuleName("-tool") == nil)
   }
 
+  @Test func buildProductStagingCreatesNoModuleDirectoryBeforeTheFirstArtifact() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-staging-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let products = root.appending(path: "products", directoryHint: .isDirectory)
+    let modules = root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
+
+    try KiosTree.stageBuildProducts(
+      productsDirectory: products, moduleDirectory: modules, overwrite: false)
+    #expect(!FileManager.default.fileExists(atPath: modules.path))
+
+    FileManager.default.createFile(
+      atPath: products.appending(path: "Combine.swiftmodule").path, contents: Data("gate".utf8))
+    try KiosTree.stageBuildProducts(
+      productsDirectory: products, moduleDirectory: modules, overwrite: false)
+    #expect(!FileManager.default.fileExists(atPath: modules.path))
+
+    FileManager.default.createFile(
+      atPath: products.appending(path: "KExample.swiftmodule").path, contents: Data("module".utf8))
+    try KiosTree.stageBuildProducts(
+      productsDirectory: products, moduleDirectory: modules, overwrite: false)
+    #expect(FileManager.default.fileExists(atPath: modules.appending(path: "KExample.swiftmodule").path))
+    #expect(!FileManager.default.fileExists(atPath: modules.appending(path: "Combine.swiftmodule").path))
+  }
+
   @Test func appleSwiftUIIntegrationShimsFillOnlyMissingModules() {
     let missing = KiosTree.missingAppleSwiftUIIntegrationModules(productsByPackage: [
       "KAuthenticationServices": ["KAuthenticationServices"],

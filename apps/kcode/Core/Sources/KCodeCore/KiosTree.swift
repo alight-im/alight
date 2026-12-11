@@ -330,6 +330,69 @@ public struct KiosTree: Sendable {
     return flags
   }
 
+  /// Whether a staged artifact must replace its existing copy. Size wins over
+  /// timestamps because archive tables can preserve object timestamps; equal
+  /// content at an older or equal source time is already staged.
+  static func artifactNeedsCopy(source: URL, destination: URL, overwrite: Bool) throws -> Bool {
+    if overwrite || !FileManager.default.fileExists(atPath: destination.path) { return true }
+    let sourceAttributes = try FileManager.default.attributesOfItem(atPath: source.path)
+    let destinationAttributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+    if (sourceAttributes[.size] as? Int) != (destinationAttributes[.size] as? Int) { return true }
+    let sourceModified = (sourceAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    let destinationModified = (destinationAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    return sourceModified > destinationModified
+  }
+
+  /// Copies the framework-set's loadable and interface artifacts into one
+  /// module directory. Creating the module directory is deliberately part of
+  /// the first successful copy operation rather than a separate preparation
+  /// step: a compile that produces nothing must leave no overlay-shaped SDK.
+  static func stageBuildProducts(
+    productsDirectory bin: URL,
+    moduleDirectory modules: URL,
+    overwrite: Bool,
+    report: (String) -> Void = { _ in }
+  ) throws {
+    var createdModules = false
+    var copiedAny = false
+    for pattern in ["Modules", "."] {
+      let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
+      guard FileManager.default.fileExists(atPath: source.path) else { continue }
+      let entries: [String]
+      do {
+        entries = try FileManager.default.contentsOfDirectory(atPath: source.path)
+      } catch {
+        report("note: could not list KiOS build products at \(source.path): \(error)")
+        continue
+      }
+      for entry in entries
+      where (entry.hasSuffix(".swiftmodule") || entry.hasSuffix(".swiftinterface")
+            || entry.hasSuffix(".a") || entry.hasSuffix(".so") || entry.hasSuffix(".dylib"))
+            && !Self.isCombineGateArtifact(entry) {
+        let sourceArtifact = source.appending(path: entry)
+        let destination = modules.appending(path: entry)
+        guard try artifactNeedsCopy(source: sourceArtifact, destination: destination, overwrite: overwrite)
+        else { continue }
+        if !createdModules {
+          try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+          createdModules = true
+        }
+        if FileManager.default.fileExists(atPath: destination.path) {
+          try FileManager.default.removeItem(at: destination)
+        }
+        do {
+          try FileManager.default.copyItem(at: sourceArtifact, to: destination)
+          copiedAny = true
+        } catch {
+          if createdModules, !copiedAny {
+            try? FileManager.default.removeItem(at: modules)
+          }
+          throw error
+        }
+      }
+    }
+  }
+
   /// Builds every framework package in the tree and collects its
   /// `.swiftmodule`s, libraries, aggregate object archives, C target header
   /// modules and host compiler-plugin tools into `<sdk>/usr/lib/kios`, writing an
@@ -495,47 +558,15 @@ public struct KiosTree: Sendable {
     }
     let bin = try await driver.binPath(for: request)
 
-    func artifactNeedsCopy(source: URL, destination: URL, overwrite: Bool) throws -> Bool {
-      if overwrite || !FileManager.default.fileExists(atPath: destination.path) { return true }
-      let sourceAttributes = try FileManager.default.attributesOfItem(atPath: source.path)
-      let destinationAttributes = try FileManager.default.attributesOfItem(atPath: destination.path)
-      if (sourceAttributes[.size] as? Int) != (destinationAttributes[.size] as? Int) { return true }
-      let sourceModified = (sourceAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-      let destinationModified = (destinationAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-      return sourceModified > destinationModified
-    }
-
     func stageBuildProducts(overwrite: Bool) throws {
       // A compile that fails before its first successful target must not leave an empty module
       // directory behind: downstream builds would otherwise see an overlay-shaped SDK that cannot
       // satisfy any Apple-framework replacement and silently compile against the platform modules
       // instead. The first staged artifact creates the directory; before that point a failed build
       // leaves no module-set shape at all.
-      try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
-      for pattern in ["Modules", "."] {
-        let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
-        guard FileManager.default.fileExists(atPath: source.path) else { continue }
-        let entries: [String]
-        do {
-          entries = try FileManager.default.contentsOfDirectory(atPath: source.path)
-        } catch {
-          driver.console("note: could not list KiOS build products at \(source.path): \(error)")
-          continue
-        }
-        for entry in entries
-        where (entry.hasSuffix(".swiftmodule") || entry.hasSuffix(".swiftinterface")
-              || entry.hasSuffix(".a") || entry.hasSuffix(".so") || entry.hasSuffix(".dylib"))
-              && !Self.isCombineGateArtifact(entry) {
-          let sourceArtifact = source.appending(path: entry)
-          let destination = modules.appending(path: entry)
-          guard try artifactNeedsCopy(source: sourceArtifact, destination: destination, overwrite: overwrite)
-          else { continue }
-          if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-          }
-          try FileManager.default.copyItem(at: sourceArtifact, to: destination)
-        }
-      }
+      try Self.stageBuildProducts(
+        productsDirectory: bin, moduleDirectory: modules, overwrite: overwrite,
+        report: { driver.console($0) })
     }
 
     if emitModuleOnly {
