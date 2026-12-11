@@ -13,10 +13,13 @@ import TarwinSyscall
 public protocol ChannelCallMachine: PortCallMachine {
   /// A call was taken on whose deadline is earlier than every other
   /// outstanding call's: the kernel programs its timer for `deadline`
-  /// (Monotonic) and calls `KernelRingPortContext.expireCalls` when it is
-  /// reached, then programs it again for `KernelCallSpace.nextDeadline`.
+  /// (Monotonic) and calls `expireKernelCalls` when it is reached, then
+  /// programs it again for `KernelCallSpace.nextDeadline`.
   /// Called under the caller's handle-table lock and a channel's lock, so
-  /// it only posts the request.
+  /// it only posts the request. `KernelCallDeadlineSignal` is the IPC
+  /// package's exact coalescing post for this boundary; a deep-timer kernel
+  /// claims it with `programKernelCallDeadlineFromPost`, and its comparator
+  /// interrupt drains with `drainKernelCallDeadline`.
   @_semantics("tarwin.context.any")
   func callDeadlineChanged(_ deadline: UInt64)
 }
@@ -46,6 +49,61 @@ private enum CallTarget {
   case named(UInt64, key: UInt64)
 }
 
+// Invariant: The routing's spaces are pinned kernel storage; the lending
+// table override, when present, is pinned initialized storage.
+@_semantics("tarwin.context.any")
+@discardableResult
+private func expireKernelCalls<M: PortCallMachine>(
+  _ routing: KernelCallRouting, machine: M, limit: Int,
+  completionWaits: UnsafeMutablePointer<PortCompletionWaits>?
+) -> Int {
+  let now = machine.monotonic()
+  let ports = unsafe routing.ports
+  let objects = unsafe ports.pointee.objects
+  return unsafe routing.calls.pointee.expire(now: now, limit: limit) { pending, _, _ in
+    // A call that was cancelled meanwhile is parked and refuses this; its
+    // cancellation is what completes it.
+    routing.endCompletionWork(
+      port: pending.port, source: pending.operation.source,
+      operation: pending.transaction, machine: machine)
+    unsafe finishKernelRingOperation(
+      pending.operation, port: pending.port, ports: ports, objects: objects,
+      machine: machine, completionWaits: completionWaits) { callFailed(25) }
+  }
+}
+
+/// End the calls whose deadline has passed, at most `limit`, as `Timeout`
+/// (Tarwin §16.5), and return how many were ended. This is the timer path's
+/// kernel-global form: it needs the machine and the pinned routing only,
+/// never a calling process, a channel context or user-memory access. Called
+/// holding no lock; the cost is the calls ended.
+// Invariant: The routing's call, port and object spaces are pinned storage
+// by its promise; its completion-lending table is pinned initialized storage
+// when present.
+@_semantics("tarwin.context.any")
+@discardableResult
+public func expireKernelCalls<M: PortCallMachine>(
+  _ routing: KernelCallRouting, machine: M, limit: Int = 64
+) -> Int {
+  unsafe expireKernelCalls(
+    routing, machine: machine, limit: limit, completionWaits: routing.completionWaits)
+}
+
+extension KernelPortContext {
+  /// End the calls whose deadline has passed through this context's machine.
+  /// Completion lending uses this context's table when it has one, exactly
+  /// as the context's other finished port operations do; otherwise it uses
+  /// the routing's table.
+  // Invariant: As for the kernel-global `expireKernelCalls`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func expireCalls(_ routing: KernelCallRouting, limit: Int = 64) -> Int {
+    unsafe expireKernelCalls(
+      routing, machine: calls.machine, limit: limit,
+      completionWaits: completionWaits ?? routing.completionWaits)
+  }
+}
+
 extension KernelRingPortContext where M: ChannelCallMachine {
   /// Join the kernel's asynchronous `Channel.call` transactions to this
   /// context: its rings then carry `Channel.call` records, `callChannel` is
@@ -72,15 +130,7 @@ extension KernelRingPortContext {
   @discardableResult
   public func expireCalls(limit: Int = 64) -> Int {
     guard let routing = self.routing else { return 0 }
-    let now = ports.calls.machine.monotonic()
-    return unsafe routing.calls.pointee.expire(now: now, limit: limit) { pending, _, _ in
-      // A call that was cancelled meanwhile is parked and refuses this; its
-      // cancellation is what completes it.
-      unsafe routing.endCompletionWork(
-        port: pending.port, source: pending.operation.source,
-        operation: pending.transaction, machine: ports.calls.machine)
-      finish(pending.operation, port: pending.port) { callFailed(25) }
-    }
+    return ports.expireCalls(routing, limit: limit)
   }
 
   // MARK: Parked work
@@ -620,6 +670,10 @@ extension KernelRingPortContext {
   /// everything that happens to it is its one completion on the port.
   // Invariant: Headers come from names the locked table holds.
   public mutating func callChannel(words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    // Submission is another bounded no-lock point: asynchronous-call traffic
+    // itself retires deadlines that have already passed before a new call is
+    // taken on.
+    if routing != nil { expireCalls() }
     guard words.count == 12 else { return callStatus(1) }
     let channel = unsafe words[0]
     let portName = unsafe words[10]
@@ -698,6 +752,10 @@ extension KernelRingPortContext: PortNamespace {
     let space = unsafe ports.ports
     let objects = unsafe ports.calls.space
     let machine = ports.calls.machine
+    // Entering a port is a bounded point at which the caller holds no lock:
+    // calls whose deadline passed complete before the wait is taken, even on
+    // a kernel whose timer has not run first.
+    if routing != nil { expireCalls() }
     while true {
       var owed: UInt64? = nil
       let result = ports.calls.withWriter { table, lifecycle -> CallResult in

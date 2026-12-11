@@ -726,6 +726,30 @@ final class AsyncCallTests: XCTestCase {
     _ = d
   }
 
+  /// Entering the completion port is itself a deadline point: a caller need
+  /// not run the kernel's timer hook by hand before `Port.wait` can observe
+  /// Timeout, and a reply that arrived after the deadline cannot win.
+  func testWaitingOnThePortExpiresADeadlineFirst() {
+    let kernel = CallHost(channels: 2)
+    let host = kernel.host
+    host.manualClock.store(1000, ordering: .relaxed)
+    let user = CallUser(kernel, host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 6, port: port, key: 1, deadline: 5000), 0)
+    host.manualClock.store(4999, ordering: .relaxed)
+    XCTAssertEqual(user.wait(port).status, timedOut)
+    host.manualClock.store(5000, ordering: .relaxed)
+    user.serve(b)
+    // No explicit expireCalls: the wait itself retires the deadline before
+    // it looks for completions.
+    XCTAssertEqual(
+      user.wait(port).done,
+      [CallCompletion(key: 1, error: 25, result0: 0, result1: 0, detail: 0, subsystem: 1)])
+    XCTAssertNotEqual(user.ring.kernel.take(a).status, 0)
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
   /// A call whose deadline had passed when it was made is taken on, sends
   /// nothing and completes as Timeout.
   func testACallMadeAfterItsDeadlineTimesOut() {

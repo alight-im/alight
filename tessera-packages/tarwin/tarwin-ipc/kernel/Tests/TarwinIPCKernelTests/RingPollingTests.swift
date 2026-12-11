@@ -569,6 +569,33 @@ final class KernelRingChannelPollingTests: XCTestCase {
     XCTAssertEqual(kernel.space.pointee.boundCount, 0)
   }
 
+  /// A polled service may never enter the kernel. Its dedicated CPU is
+  /// therefore a deadline point as well: when a call's Monotonic deadline
+  /// passes, the next quiet pass completes it as Timeout without test code
+  /// invoking the timer expiration itself.
+  func testAPolledCallTimesOutWithoutEntering() {
+    let kernel = CallHost(channels: 2, pollCPUs: 1)
+    let host = kernel.host
+    host.manualClock.store(1000, ordering: .relaxed)
+    let process = host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    let (a, b) = user.ring.kernel.createPair()
+    XCTAssertTrue(grant(host, process))
+    var cpu = channelPoller(host, routing: kernel.routing)
+
+    user.ringCall(a, transaction: 21, body: [9, 9], key: 5, deadline: 5000)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 1))
+    XCTAssertEqual(user.ring.completions(), [])
+    host.manualClock.store(5000, ordering: .relaxed)
+    XCTAssertEqual(cpu.pass(budget: 4), .quiet(consumed: 0))
+    XCTAssertEqual(
+      user.ring.completions(),
+      [RingCompletion(key: 5, error: 25, result0: 0, result1: 0, detail: 0)])
+    XCTAssertEqual(
+      user.ring.kernel.take(b).bytes, CallUser.message(21, reply: false, body: [9, 9]))
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
   /// §10.5 rule 2 with §16.4: a polled service that answers through its own
   /// submission ring — the realistic shape of a service whose replies are
   /// ring writes — has its response routed to the caller exactly as one

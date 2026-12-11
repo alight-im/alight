@@ -338,6 +338,12 @@ public protocol RingPollChannels {
   associatedtype Memory: ChannelUserInput & ChannelUserOutput
   associatedtype Lifecycle: HandleRetirement
   associatedtype Transfers: ChannelPageTransfers
+  /// The kernel-global asynchronous `Channel.call` routing these contexts
+  /// join, or nil where the kernel has no asynchronous calls. The poller
+  /// reads it once per pass so deadline expiration is independent of which
+  /// process, if any, currently owns the CPU.
+  var callRouting: KernelCallRouting? { get }
+
   /// The context `Port.enter` would have for a thread of the process
   /// `ports.calls.process` is, with the polling thread's machine: the same
   /// channel space, transfers, call routing and buffer-account charge the
@@ -345,6 +351,12 @@ public protocol RingPollChannels {
   /// process's address space from the polling thread, which runs in none.
   func ringPorts(_ ports: KernelPortContext<M>)
     -> KernelRingPortContext<M, Space, Memory, Lifecycle, Transfers>
+}
+
+extension RingPollChannels {
+  /// A ring-channel composition made before asynchronous-call routing was
+  /// part of this protocol has none.
+  public var callRouting: KernelCallRouting? { nil }
 }
 
 /// The machine-specific pieces of a production ring-channel polling
@@ -444,6 +456,9 @@ public struct KernelRingChannelComposition<C: KernelRingPollComposition>: RingPo
 
   /// The machine-specific composition values and factories.
   public let composition: C
+
+  /// The kernel-global asynchronous-call routing the composition supplies.
+  public var callRouting: KernelCallRouting? { composition.routing }
 
   /// Store the composition. Its pinned channel space and routing must remain
   /// the kernel-wide instances for the life of every poller using the
@@ -603,6 +618,14 @@ public struct KernelRingChannelPoller<C: RingPollChannels>: RingPollMachine {
   /// memory, which may wait for a page.
   // Invariant: `polling` is the pinned space the initializer was promised.
   public mutating func pass(budget: UInt32) -> RingPollPass {
+    // A continuously polling service may never enter `Port.wait` or
+    // `Port.enter`, so every pass is also a bounded asynchronous-call timer
+    // point. This is kernel-global work and does not depend on whether the
+    // CPU currently has an assigned process; the scan is one atomic load
+    // while no deadline is due.
+    if let routing = channels.callRouting {
+      _ = expireKernelCalls(routing, machine: machine)
+    }
     hold()
     guard unsafe process != nil else { return .unassigned }
     let result = ringPollPass(cpu: cpu, budget: budget, machine: &self)

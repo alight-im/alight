@@ -18,6 +18,7 @@ let package = Package(
     .package(path: "../../tarwin-sync"),
     .package(path: "../../tarwin-sched"),
     .package(name: "TarwinSchedKernel", path: "../../tarwin-sched/sched-kernel"),
+    .package(name: "TarwinTimeDeep", path: "../../tarwin-time/deep"),
   ],
   targets: [
     .target(
@@ -37,6 +38,7 @@ let package = Package(
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinSchedKernel", package: "TarwinSchedKernel"),
+        .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinIPCKernelTests",
@@ -47,5 +49,6 @@ let package = Package(
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinSchedKernel", package: "TarwinSchedKernel"),
+        .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
       ]),
   ])

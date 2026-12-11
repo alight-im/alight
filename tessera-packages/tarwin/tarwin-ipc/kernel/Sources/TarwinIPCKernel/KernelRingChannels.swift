@@ -54,6 +54,55 @@ func failed(_ error: UInt32, detail: UInt64 = 0, result1: UInt64 = 0) -> PortPac
   return packet
 }
 
+/// End parked ring work in completion lending whether it completed, failed
+/// or was cancelled. `.absent` covers operations whose lending table was not
+/// composed or whose work was never begun because cancellation won first.
+// Invariant: `completionWaits` is pinned initialized storage. The caller
+// holds no lock; the machine boundary takes only propagation locks.
+@_semantics("tarwin.context.any")
+func endKernelRingCompletionWork<M: PortCallMachine>(
+  completionWaits: UnsafeMutablePointer<PortCompletionWaits>?, machine: M,
+  port koid: UInt64, source: UInt64, operation: UInt64
+) {
+  guard let waits = unsafe completionWaits,
+    let boundary = machine as? any PortCompletionLendingMachine
+  else { return }
+  _ = boundary.withPropagation { graph, baseClass, apply in
+    unsafe waits.pointee.endWork(
+      port: koid, source: source, operation: operation,
+      graph: &graph, baseClass: baseClass, apply: apply)
+  }
+}
+
+/// Finish `operation` on its port. `perform` is the operation itself: it
+/// runs under the port's lock only while the operation is still live, so one
+/// that was cancelled is not carried out. A port that was closed meanwhile
+/// takes no completion, and its operation is not carried out either.
+// Invariant: The port space and the object space are the kernel's pinned
+// storage; the header handed on is the live port's, under its lock.
+@_semantics("tarwin.context.any")
+func finishKernelRingOperation<M: PortCallMachine>(
+  _ operation: PortOperation, port koid: UInt64,
+  ports: UnsafePointer<KernelPortSpace>, objects: UnsafePointer<KernelObjectSpace>, machine: M,
+  completionWaits: UnsafeMutablePointer<PortCompletionWaits>?, perform: () -> PortPacket
+) {
+  let now = machine.monotonic()
+  _ = unsafe ports.pointee.withPort(koid: koid, cpu: machine.cpuSlot) { port, header in
+    var notes = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
+    let woken = port.withQueue(notify: { notes.portEvent($0) }) { queue -> Int in
+      if queue.isLive(operation) {
+        let packet = perform()
+        return queue.finish(operation, at: now) { packet }
+      }
+      return queue.finishCancellation(operation, at: now, destroying: false) ?? 0
+    }
+    for _ in 0..<woken { notes.wakeOne(port: koid) }
+  }
+  unsafe endKernelRingCompletionWork(
+    completionWaits: completionWaits, machine: machine, port: koid,
+    source: operation.source, operation: operation.completionKey)
+}
+
 /// One turn's work for a port whose rings carry channel operations in the
 /// native kernel (Tarwin §10.5 rule 2, §16.1). A `Channel.write` or
 /// `Channel.read` record is not carried out in the turn: the turn holds the
@@ -286,15 +335,9 @@ public struct KernelRingPortContext<
   // Invariant: As for `beginCompletionWork`.
   @_semantics("tarwin.context.any")
   private func endCompletionWork(_ operation: PortOperation, port koid: UInt64) {
-    guard let waits = unsafe ports.completionWaits,
-      let boundary = ports.calls.machine as? any PortCompletionLendingMachine
-    else { return }
-    _ = boundary.withPropagation { graph, baseClass, apply in
-      unsafe waits.pointee.endWork(
-        port: koid, source: operation.source,
-        operation: operation.completionKey,
-        graph: &graph, baseClass: baseClass, apply: apply)
-    }
+    unsafe endKernelRingCompletionWork(
+      completionWaits: ports.completionWaits, machine: ports.calls.machine, port: koid,
+      source: operation.source, operation: operation.completionKey)
   }
 
   /// Carry out the channel operations parked on the port, unless another
@@ -356,22 +399,9 @@ public struct KernelRingPortContext<
   // under its lock.
   @_semantics("tarwin.context.any")
   func finish(_ operation: PortOperation, port koid: UInt64, perform: () -> PortPacket) {
-    let space = unsafe ports.ports
-    let objects = unsafe ports.calls.space
-    let machine = ports.calls.machine
-    let now = machine.monotonic()
-    _ = unsafe space.pointee.withPort(koid: koid, cpu: machine.cpuSlot) { port, header in
-      var notes = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
-      let woken = port.withQueue(notify: { notes.portEvent($0) }) { queue -> Int in
-        if queue.isLive(operation) {
-          let packet = perform()
-          return queue.finish(operation, at: now) { packet }
-        }
-        return queue.finishCancellation(operation, at: now, destroying: false) ?? 0
-      }
-      for _ in 0..<woken { notes.wakeOne(port: koid) }
-    }
-    endCompletionWork(operation, port: koid)
+    unsafe finishKernelRingOperation(
+      operation, port: koid, ports: ports.ports, objects: ports.calls.space,
+      machine: ports.calls.machine, completionWaits: ports.completionWaits, perform: perform)
   }
 
   /// Finish an operation that was cancelled before its work was taken.
@@ -656,6 +686,9 @@ extension KernelRingPortContext: PortEnterCaller {
     let process = unsafe ports.calls.process.pointee.koid
     var scheduler = ports.waiter()
     let joinsCalls = routing != nil
+    // A ring turn is likewise a bounded no-lock point. Expiring first makes
+    // Timeout win over any reply that became ready only after its deadline.
+    if joinsCalls { expireCalls() }
     while true {
     var owed: UInt64? = nil
     let result = ports.calls.withWriter {
