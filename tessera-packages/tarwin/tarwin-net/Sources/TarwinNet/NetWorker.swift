@@ -102,11 +102,13 @@ public final class NetWorker {
   var applicationPolicy = ApplicationPolicyState()
   /// §27.3 endpoint-filter attachments, keyed by endpoint object.
   var endpointFilters = EndpointFilterState()
-  /// Application of each endpoint-independent closing stream, and the
-  /// closing streams of each application, so a denial also silences drains
-  /// that outlived their endpoint object.
-  private var closingApplication: [UInt64: UInt64] = [:]
-  private var closingOfApplication: [UInt64: Set<UInt64>] = [:]
+  /// Endpoint-independent closing streams in fixed owner memory (decision
+  /// NET-149): each orphan's Linger deadline and the application it is
+  /// attributed to, so a denial also silences drains that outlived their
+  /// endpoint object. The deadline value 0 means no abort deadline:
+  /// ordinary TCP retransmission/user-timeout machinery owns the rest. A
+  /// nonzero value is the Linger deadline in monotonic nanoseconds.
+  private var closingStreams = ClosingStreamMap()
   /// RSS-staged wire frames ingress hooks hand the loop. One queue count
   /// is the existing single-stream behavior; multi-queue compositions pass
   /// the interface's RssIngress at construction.
@@ -1123,18 +1125,11 @@ public final class NetWorker {
   }
 
   private func trackClosing(_ connection: UInt64, deadline: UInt64, application: UInt64) {
-    closingStreams[connection] = deadline
-    closingApplication[connection] = application
-    closingOfApplication[application, default: []].insert(connection)
+    closingStreams.track(connection: connection, deadline: deadline, application: application)
   }
 
   private func forgetClosing(_ connection: UInt64) {
-    closingStreams[connection] = nil
-    guard let application = closingApplication.removeValue(forKey: connection) else { return }
-    closingOfApplication[application]?.remove(connection)
-    if closingOfApplication[application]?.isEmpty == true {
-      closingOfApplication[application] = nil
-    }
+    closingStreams.forget(connection)
   }
 
   /// Remove a stream's transport state without emitting anything.
@@ -1189,11 +1184,12 @@ public final class NetWorker {
   }
 
   /// Silence the endpoint-independent closing streams of one application.
+  /// The reverse lookup is a bounded scan of the fixed tracking table
+  /// rather than a second growing index; denial is never the hot path.
   func revokeClosingStreams(application: UInt64) {
-    guard let closing = closingOfApplication[application] else { return }
-    for connection in closing {
-      pump.remove(connection)
-      forgetClosing(connection)
+    for entry in closingStreams.snapshot() where entry.application == application {
+      pump.remove(entry.connection)
+      forgetClosing(entry.connection)
     }
   }
 
@@ -3016,14 +3012,10 @@ public final class NetWorker {
     endpointOptions(koid).receiveTimestamps
   }
 
-  /// Endpoint-independent stream closes. Value 0 means no abort deadline:
-  /// ordinary TCP retransmission/user-timeout machinery owns the rest. A
-  /// nonzero value is the Linger deadline in monotonic nanoseconds.
-  private var closingStreams: [UInt64: UInt64] = [:]
-
   private func serviceClosingStreams(at now: UInt64) {
-    let pending = closingStreams
-    for (connection, deadline) in pending {
+    // The snapshot is the same pass copy the dictionary form iterated;
+    // servicing one orphan may remove it from the table being walked.
+    for (connection, deadline, _) in closingStreams.snapshot() {
       guard pump.state(of: connection) != nil else {
         forgetClosing(connection)
         continue
@@ -3042,7 +3034,7 @@ public final class NetWorker {
       // never the peer's own close or the standardized quiet interval.
       // Keep tracking only so the orphan is reclaimed at closed.
       if state == .finWait2 || state == .timeWait, deadline != 0 {
-        closingStreams[connection] = 0
+        closingStreams.setDeadline(connection, to: 0)
       }
       if state != .finWait2, state != .timeWait, deadline != 0, now >= deadline {
         _ = pump.reset(connection, at: now, publish: { self.publishEgress($0) })

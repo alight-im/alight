@@ -167,6 +167,13 @@ public struct WordMap {
     return true
   }
 
+  /// Drop every key. The table keeps its capacity and storage; removal is
+  /// one bounded pass over the slots rather than per-key probing.
+  public func removeAll() {
+    for slot in 0..<slotCount { words[record(slot)] = 0 }
+    words[0] = 0
+  }
+
   /// Visit every occupied position exactly once. Positions are probe-table
   /// slots, not insertion or key order; callers that need a semantic order
   /// must keep it separately. The closure runs synchronously and must not

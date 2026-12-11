@@ -625,6 +625,151 @@ struct TcpStateMap {
   mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
 }
 
+/// The hosted owner of closing-stream tracking storage (decision
+/// NET-149): a `ClosingStreamTable` in words this owns, moved into storage
+/// twice the size when another orphaned stream does not fit. A kernel
+/// composition sizes the table beside its connection table once and uses
+/// it directly.
+struct ClosingStreamMap {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: ClosingStreamTable.storageWords(capacity: 16)!)
+    words.withUnsafeMutableBufferPointer { _ = ClosingStreamTable(formatting: $0, capacity: 16)! }
+  }
+
+  private mutating func withTable<R>(_ body: (ClosingStreamTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(ClosingStreamTable(attaching: $0)!) }
+  }
+
+  private mutating func grow() {
+    let capacity = withTable { $0.capacity * 2 }
+    var larger = [UInt64](repeating: 0, count: ClosingStreamTable.storageWords(capacity: capacity)!)
+    let moved = withTable { table in
+      larger.withUnsafeMutableBufferPointer {
+        table.move(into: ClosingStreamTable(formatting: $0, capacity: capacity)!)
+      }
+    }
+    precondition(moved, "closing streams did not fit their larger storage")
+    words = larger
+  }
+
+  /// Track one closing stream, growing the hosted storage first when full,
+  /// exactly as the dictionary form never refused a new key.
+  mutating func track(connection: UInt64, deadline: UInt64, application: UInt64) {
+    while !withTable({ $0.track(connection: connection, deadline: deadline, application: application) }) {
+      grow()
+    }
+  }
+
+  @discardableResult
+  mutating func setDeadline(_ connection: UInt64, to deadline: UInt64) -> Bool {
+    withTable { $0.setDeadline(connection, to: deadline) }
+  }
+
+  mutating func deadline(of connection: UInt64) -> UInt64? {
+    withTable { $0.deadline(of: connection) }
+  }
+
+  mutating func application(of connection: UInt64) -> UInt64? {
+    withTable { $0.application(of: connection) }
+  }
+
+  @discardableResult
+  mutating func forget(_ connection: UInt64) -> Bool { withTable { $0.forget(connection) } }
+
+  mutating func contains(_ connection: UInt64) -> Bool { withTable { $0.contains(connection) } }
+
+  var count: Int { mutating get { withTable { $0.count } } }
+  var isEmpty: Bool { mutating get { count == 0 } }
+
+  /// Snapshot every tracked stream in the table's probe order. The array
+  /// is the hosted handoff the servicing pass already made of its
+  /// dictionary; the kernel table exposes the same walk without one.
+  mutating func snapshot() -> [(connection: UInt64, deadline: UInt64, application: UInt64)] {
+    withTable { table in
+      var out: [(connection: UInt64, deadline: UInt64, application: UInt64)] = []
+      table.forEach { out.append(($0, $1, $2)) }
+      return out
+    }
+  }
+}
+
+/// The hosted owner of endpoint-readiness invalidation storage (decision
+/// NET-150): a `PumpSignalTable` in words this owns, moved into storage
+/// twice the size when a newly marked object does not fit. A kernel
+/// composition sizes the table for its registered objects once and uses it
+/// directly.
+struct PumpSignalMarks {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: PumpSignalTable.storageWords(capacity: 16)!)
+    words.withUnsafeMutableBufferPointer { _ = PumpSignalTable(formatting: $0, capacity: 16)! }
+  }
+
+  private mutating func withTable<R>(_ body: (PumpSignalTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(PumpSignalTable(attaching: $0)!) }
+  }
+
+  private mutating func grow() {
+    let capacity = withTable { $0.capacity * 2 }
+    var larger = [UInt64](repeating: 0, count: PumpSignalTable.storageWords(capacity: capacity)!)
+    let moved = withTable { table in
+      larger.withUnsafeMutableBufferPointer {
+        table.move(into: PumpSignalTable(formatting: $0, capacity: capacity)!)
+      }
+    }
+    precondition(moved, "signal marks did not fit their larger storage")
+    words = larger
+  }
+
+  /// Mark one object, growing the hosted storage first when full, exactly
+  /// as the set form never refused a new member.
+  mutating func insert(_ object: PumpSignalObject) {
+    let id: UInt64
+    let mask: UInt64
+    switch object {
+    case .connection(let objectId):
+      id = objectId
+      mask = PumpSignalTable.connectionMask
+    case .listener(let objectId):
+      id = objectId
+      mask = PumpSignalTable.listenerMask
+    case .session(let objectId):
+      id = objectId
+      mask = PumpSignalTable.sessionMask
+    case .datagram(let objectId):
+      id = objectId
+      mask = PumpSignalTable.datagramMask
+    case .raw(let objectId):
+      id = objectId
+      mask = PumpSignalTable.rawMask
+    }
+    while !withTable({ $0.mark(id, mask: mask) }) { grow() }
+  }
+
+  var isEmpty: Bool { mutating get { withTable { $0.isEmpty } } }
+
+  /// The set rendering of every mark, draining the table. Ordering is not
+  /// semantic — composition recomputes current bits after the serialized
+  /// pass — so the probe order the walk yields needs no sorting.
+  mutating func drain() -> Set<PumpSignalObject> {
+    var out: Set<PumpSignalObject> = []
+    withTable { table in
+      table.forEach { id, mask in
+        if mask & PumpSignalTable.connectionMask != 0 { out.insert(.connection(id)) }
+        if mask & PumpSignalTable.listenerMask != 0 { out.insert(.listener(id)) }
+        if mask & PumpSignalTable.sessionMask != 0 { out.insert(.session(id)) }
+        if mask & PumpSignalTable.datagramMask != 0 { out.insert(.datagram(id)) }
+        if mask & PumpSignalTable.rawMask != 0 { out.insert(.raw(id)) }
+      }
+      table.removeAll()
+    }
+    return out
+  }
+}
+
 /// The hosted owner of one pump's ordered transition log (decision NET-147).
 /// Kernel composition measures `TcpTransitionLog` beside the connection table;
 /// this owner retains exactly the measured words in hosted composition.

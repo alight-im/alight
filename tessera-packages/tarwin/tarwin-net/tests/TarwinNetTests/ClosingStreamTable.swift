@@ -1,0 +1,135 @@
+import XCTest
+
+@testable import TarwinNet
+
+final class ClosingStreamTableTests: XCTestCase {
+  private struct Record: Equatable {
+    var deadline: UInt64
+    var application: UInt64
+  }
+
+  private func withTable<R>(capacity: Int, _ body: (ClosingStreamTable) -> R) -> R {
+    var words = [UInt64](repeating: 0, count: ClosingStreamTable.storageWords(capacity: capacity)!)
+    return words.withUnsafeMutableBufferPointer {
+      body(ClosingStreamTable(formatting: $0, capacity: capacity)!)
+    }
+  }
+
+  func testAgreesWithADictionaryThroughChurn() {
+    withTable(capacity: 64) { table in
+      var oracle: [UInt64: Record] = [:]
+      var random: UInt64 = 29
+      func next() -> UInt64 {
+        random = random &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return random >> 33
+      }
+      for _ in 0..<10_000 {
+        let key = next() % 100
+        let record = Record(deadline: next() % 1_000, application: next() % 7)
+        switch next() % 5 {
+        case 0:
+          XCTAssertEqual(table.forget(key), oracle.removeValue(forKey: key) != nil)
+        case 1:
+          XCTAssertEqual(
+            table.setDeadline(key, to: record.deadline), oracle[key] != nil)
+          if oracle[key] != nil { oracle[key]!.deadline = record.deadline }
+        default:
+          let admitted = table.track(
+            connection: key, deadline: record.deadline, application: record.application)
+          if oracle[key] == nil && oracle.count == 64 {
+            XCTAssertFalse(admitted)
+          } else {
+            XCTAssertTrue(admitted)
+            oracle[key] = record
+          }
+        }
+        XCTAssertEqual(table.count, oracle.count)
+        XCTAssertEqual(table.deadline(of: key), oracle[key]?.deadline)
+        XCTAssertEqual(table.application(of: key), oracle[key]?.application)
+      }
+      for key in 0..<UInt64(100) {
+        XCTAssertEqual(table.deadline(of: key), oracle[key]?.deadline)
+        XCTAssertEqual(table.application(of: key), oracle[key]?.application)
+        XCTAssertEqual(table.contains(key), oracle[key] != nil)
+      }
+    }
+  }
+
+  func testForEachVisitsEveryRecordExactlyOnce() {
+    withTable(capacity: 32) { table in
+      var expected: [UInt64: Record] = [:]
+      for key in 1..<UInt64(30) {
+        XCTAssertTrue(table.track(connection: key, deadline: key * 10, application: key % 3))
+        expected[key] = Record(deadline: key * 10, application: key % 3)
+      }
+      var seen: [UInt64: Record] = [:]
+      table.forEach { connection, deadline, application in
+        XCTAssertNil(seen[connection], "one visit per connection")
+        seen[connection] = Record(deadline: deadline, application: application)
+      }
+      XCTAssertEqual(seen, expected)
+    }
+  }
+
+  func testMovingKeepsEveryRecordAndStorageIsValidated() {
+    withTable(capacity: 2) { small in
+      withTable(capacity: 5) { large in
+        XCTAssertTrue(small.track(connection: 4, deadline: 40, application: 2))
+        XCTAssertTrue(small.track(connection: 9, deadline: 90, application: 1))
+        XCTAssertFalse(small.track(connection: 10, deadline: 0, application: 0))
+        XCTAssertTrue(
+          small.track(connection: 9, deadline: 91, application: 3),
+          "replacing a held key never needs more room")
+        XCTAssertFalse(small.move(into: small))
+        XCTAssertTrue(small.move(into: large))
+        XCTAssertEqual(small.count, 0)
+        XCTAssertNil(small.deadline(of: 4))
+        XCTAssertEqual(large.count, 2)
+        XCTAssertEqual(large.deadline(of: 4), 40)
+        XCTAssertEqual(large.application(of: 4), 2)
+        XCTAssertEqual(large.deadline(of: 9), 91)
+        XCTAssertEqual(large.application(of: 9), 3)
+      }
+    }
+  }
+
+  func testAttachingRejectsForeignStorage() {
+    withTable(capacity: 4) { table in
+      XCTAssertTrue(table.track(connection: 1, deadline: 2, application: 3))
+      var oneValueWords = [UInt64](
+        repeating: 0, count: TcpStateTable.storageWords(capacity: 4)!)
+      oneValueWords.withUnsafeMutableBufferPointer { storage in
+        _ = TcpStateTable(formatting: storage, capacity: 4)
+        XCTAssertNil(
+          ClosingStreamTable(attaching: storage),
+          "a one-value word map is not closing-stream storage")
+      }
+    }
+  }
+
+  func testHostedOwnerGrowsWithoutLosingRecords() {
+    var owner = ClosingStreamMap()
+    var oracle: [UInt64: Record] = [:]
+    for key in 0..<UInt64(600) {
+      owner.track(connection: key, deadline: key &+ 100, application: key % 5)
+      oracle[key] = Record(deadline: key &+ 100, application: key % 5)
+    }
+    XCTAssertEqual(owner.count, oracle.count)
+    for key in 0..<UInt64(600) {
+      XCTAssertEqual(owner.deadline(of: key), oracle[key]?.deadline)
+      XCTAssertEqual(owner.application(of: key), oracle[key]?.application)
+    }
+    for key in stride(from: 0, to: UInt64(600), by: 2) {
+      XCTAssertTrue(owner.forget(key))
+      oracle.removeValue(forKey: key)
+    }
+    XCTAssertEqual(owner.count, oracle.count)
+    var visited = 0
+    for entry in owner.snapshot() {
+      XCTAssertEqual(entry.deadline, oracle[entry.connection]?.deadline)
+      XCTAssertEqual(entry.application, oracle[entry.connection]?.application)
+      visited += 1
+    }
+    XCTAssertEqual(visited, oracle.count)
+  }
+}

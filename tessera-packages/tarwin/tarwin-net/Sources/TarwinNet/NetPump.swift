@@ -96,10 +96,11 @@ public final class NetPump {
   private let transitionStore: TcpTransitionLogStore
   private let transitions: TcpTransitionLog
   /// Conservative endpoint-readiness invalidations since composition last
-  /// drained them. A set is enough: duplicate input events do not change the
-  /// answer, and even if a user of NetPump never drains, storage is bounded
-  /// by the registered objects rather than by packet count.
-  private var signalObjects: Set<PumpSignalObject> = []
+  /// drained them, in fixed owner memory (decision NET-150). A mark is
+  /// enough: duplicate input events do not change the answer, and even if a
+  /// user of NetPump never drains, storage is bounded by the registered
+  /// objects rather than by packet count.
+  private var signalObjects = PumpSignalMarks()
   /// Loopback reinjection queue: frames published onto a loopback
   /// interface return as input on the next cycle, per the interface
   /// kind's contract (driverless, no rings — input reinjection IS the
@@ -603,9 +604,7 @@ public final class NetPump {
   /// worker recomputes current bits after the serialized pass — so returning
   /// the set directly avoids a second ordering structure.
   public func drainSignalObjects() -> Set<PumpSignalObject> {
-    let out = signalObjects
-    signalObjects.removeAll()
-    return out
+    signalObjects.drain()
   }
 
   /// Drain connections whose automatic multipath adoption completed, in
