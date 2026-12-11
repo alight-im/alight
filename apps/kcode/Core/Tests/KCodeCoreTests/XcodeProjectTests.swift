@@ -49,6 +49,7 @@ struct XcodeProjectTests {
           "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG EXTRA_FEATURE",
           "MACOSX_DEPLOYMENT_TARGET": "13.3",
           "IPHONEOS_DEPLOYMENT_TARGET": "16.4",
+          "MACCATALYST_DEPLOYMENT_TARGET": "16.4",
           "INFOPLIST_FILE": "App/Info.plist",
           "GENERATE_INFOPLIST_FILE": "YES",
           "INFOPLIST_KEY_CFBundleDisplayName": "My App",
@@ -95,6 +96,7 @@ struct XcodeProjectTests {
     #expect(target.bundleIdentifier == "com.example.My-App")
     #expect(target.version == "2.1")
     #expect(target.buildNumber == "7")
+    #expect(target.macCatalystDeploymentTarget == "16.4")
 
     let treeRoot = root.appending(path: "kios", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(
@@ -137,6 +139,7 @@ struct XcodeProjectTests {
     let sceneManifest = try #require(applicationInfo["UIApplicationSceneManifest"] as? [String: Any])
     #expect(sceneManifest["UIApplicationSupportsMultipleScenes"] as? Bool == true)
     let manifest = try String(contentsOf: package.appending(path: "Package.swift"), encoding: .utf8)
+    #expect(manifest.contains("platforms: [.macOS(\"13.3\"), .iOS(\"16.4\"), .macCatalyst(\"16.4\")],"))
     #expect(manifest.contains(".executable(name: \"My App\", targets: [\"MyApp\"])"))
     #expect(manifest.contains(".define(\"EXTRA_FEATURE\")"))
     #expect(!manifest.contains(".process(\"Resources\")"))

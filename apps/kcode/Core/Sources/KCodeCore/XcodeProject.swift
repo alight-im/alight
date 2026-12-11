@@ -450,9 +450,11 @@ public struct XcodeProject: Sendable {
     let projectName = url.deletingPathExtension().lastPathComponent
     let allMacOS = targets.compactMap(\.macOSDeploymentTarget).min()
     let allIOS = targets.compactMap(\.iOSDeploymentTarget).min()
+    let allMacCatalyst = targets.compactMap(\.macCatalystDeploymentTarget).min()
     var platforms: [String] = []
     if let allMacOS { platforms.append(".macOS(\(quoted(allMacOS)))") }
     if let allIOS { platforms.append(".iOS(\(quoted(allIOS)))") }
+    if let allMacCatalyst { platforms.append(".macCatalyst(\(quoted(allMacCatalyst)))") }
 
     var lines = [
       "// swift-tools-version: 6.4",
