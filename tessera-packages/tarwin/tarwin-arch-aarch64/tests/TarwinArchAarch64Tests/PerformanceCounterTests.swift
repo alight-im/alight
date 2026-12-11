@@ -673,6 +673,32 @@ private struct OverflowSampleSink: ArmPerformanceCounterOverflowSampleSink {
   #expect(failed.restartedBits == 0)
 }
 
+@Test func overflowRouterReportsOnlySamplingBitsAsRequiringCapture() throws {
+  var machine = CounterMachine()
+  let evidence = evidence(&machine)
+  let counting = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0, event: try retiredInstructions(.kernel), mode: .counting,
+    evidence: evidence))
+  let sampling = try #require(ArmPerformanceCounterSession(
+    counterIndex: 1, event: try retiredInstructions(.kernel), mode: .sampling(period: 100),
+    evidence: evidence))
+  let cycle = try #require(ArmPerformanceCycleCounterSession(
+    scope: .kernel, mode: .sampling(period: 100), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let countingInstalled = router.install(counting)
+  let samplingInstalled = router.install(sampling)
+  let cycleInstalled = router.installCycleCounter(cycle)
+  #expect(countingInstalled)
+  #expect(samplingInstalled)
+  #expect(cycleInstalled)
+
+  let pending = counting.counterBit | sampling.counterBit | ArmPMU.cycleCounterBit | (UInt64(1) << 2)
+  #expect(router.samplingServiceRequiredBits(pendingOverflows: pending) ==
+    sampling.counterBit | ArmPMU.cycleCounterBit)
+  #expect(router.samplingServiceRequiredBits(pendingOverflows: counting.counterBit) == 0)
+  #expect(router.samplingServiceRequiredBits(pendingOverflows: UInt64(1) << 2) == 0)
+}
+
 @Test func overflowRouterPublishesSamplesAndLossEvidenceWithoutInterruptStackStorage() throws {
   var machine = CounterMachine()
   let evidence = evidence(&machine)

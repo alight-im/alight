@@ -303,6 +303,33 @@ public struct ArmPerformanceCounterOverflowRouter: Sendable {
     return .removed(session)
   }
 
+  /// Bits in `pendingOverflows` whose registered sessions produce sampling
+  /// boundaries. A composition that cannot capture chain evidence must not
+  /// use a counting-only service when this is nonzero: restarting such a
+  /// counter without even attempting bounded chain capture would silently
+  /// destroy the profiling evidence the overflow exists to produce. Counting
+  /// sessions do not appear here because folding their exact total is complete
+  /// overflow service. Bit thirty-one examines the architected cycle-counter
+  /// registration rather than indexing the general-counter table.
+  @_semantics("tarwin.context.any")
+  public func samplingServiceRequiredBits(pendingOverflows: UInt64) -> UInt64 {
+    var required: UInt64 = 0
+    var scan = pendingOverflows & registeredCounters & Self.architecturalCounterMask
+    while scan != 0 {
+      let index = UInt8(scan.trailingZeroBitCount)
+      let bit = UInt64(1) << index
+      scan &= scan - 1
+      if index == Self.cycleCounterIndex {
+        if cycleCounterSession?.mode.samplePeriod != nil { required |= bit }
+      } else if index < Self.maximumCounters,
+        sessions[Int(index)]?.mode.samplePeriod != nil
+      {
+        required |= bit
+      }
+    }
+    return required
+  }
+
   /// Service the indexed general-counter half of the shared overflow
   /// interrupt without capturing call chains. The pending bitmap is sampled
   /// once so bits that arrive during service remain later hardware evidence

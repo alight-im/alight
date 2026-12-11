@@ -577,6 +577,12 @@ public enum TpmSealedKeyObjectTableUnsealResult: Equatable, Sendable {
 /// exhaustion is reported before the Load transaction rather than after the
 /// hardware policy has been exercised.
 ///
+/// When the record's class is `.storagePair`, `volumeIdentity` is mandatory
+/// trusted mount state because the unsealed XTS pair is a volume key. The
+/// object stores that exact mount binding; non-storage classes must leave it
+/// nil. The record cannot carry this fact in its current wire form, so it is
+/// supplied by the trusted composition rather than decoded from request bytes.
+///
 /// The lower transfer still performs exactly the canonical Load,
 /// StartAuthSession, PolicyPCR, Unseal and FlushContext sequence and erases
 /// transport and clear-secret copies on every entered path. Success installs
@@ -594,6 +600,7 @@ public func unsealTpmSealedKeyObject<Port: TpmPort>(
   objects: inout KernelKeyObjectTable,
   maximumTypeRights: UInt64,
   sealedTo bootMeasurements: BootMeasurements,
+  volumeIdentity: FilesystemVolumeIdentity? = nil,
   commandScratch: UnsafeMutableRawBufferPointer,
   responseScratch: UnsafeMutableRawBufferPointer,
   secretScratch: UnsafeMutableRawBufferPointer
@@ -609,13 +616,12 @@ public func unsealTpmSealedKeyObject<Port: TpmPort>(
     }
     return .unsealIncomplete(.invalidRequest)
   }
-  guard objects.installationShapeValid(
+  guard objects.installationObjectShapeValid(
     kind: .sealedBoot, keyClass: parsed.keyClass,
-    maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
-  else {
-    return objects.liveCount >= objects.capacity
-      ? .objectTableFull : .malformedCustodyRequest
-  }
+    maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements,
+    volumeIdentity: volumeIdentity)
+  else { return .malformedCustodyRequest }
+  guard objects.liveCount < objects.capacity else { return .objectTableFull }
   guard keyring.liveCount < keyring.capacity else { return .keyringFull }
 
   let result = unsealTpmSealedKeyIntoKeyring(
@@ -630,7 +636,8 @@ public func unsealTpmSealedKeyObject<Port: TpmPort>(
     let objectReference = objects.install(
       kind: .sealedBoot, backendReference: backendReference,
       maximumTypeRights: maximumTypeRights,
-      keyring: keyring, sealedTo: bootMeasurements)
+      keyring: keyring, sealedTo: bootMeasurements,
+      volumeIdentity: volumeIdentity)
   else {
     _ = keyring.destroy(backendReference)
     return .objectInstallFailed

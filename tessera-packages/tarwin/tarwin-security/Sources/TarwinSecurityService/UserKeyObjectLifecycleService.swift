@@ -148,13 +148,13 @@ public func performSecurityServiceUserKeyObjectOperation(
       keyring.storageIsDisjoint(from: credential),
       keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(output))
     else { return userKeyObjectFailure(.malformedRequest) }
-    guard objects.liveCount < objects.capacity else {
-      return userKeyObjectFailure(.objectTableFull)
-    }
-    guard objects.installationShapeValid(
+    guard objects.installationObjectShapeValid(
       kind: .user, keyClass: keyClass,
       maximumTypeRights: maximumTypeRights)
     else { return userKeyObjectFailure(.malformedRequest) }
+    guard objects.liveCount < objects.capacity else {
+      return userKeyObjectFailure(.objectTableFull)
+    }
     guard keyring.capacity - keyring.liveCount >= 2 else {
       return userKeyObjectFailure(.keyringFull)
     }

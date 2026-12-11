@@ -80,6 +80,29 @@ private func makeRoute(
     allocation: &allocation))
 }
 
+/// Dictionary-backed memory for chain walkers in these host tests. Reads are
+/// counted so the route tests can prove memory authority is used only after
+/// counter ownership has been proved.
+private struct RouteSampleMemory: ArmCallChainMemory {
+  var words: [UInt64: UInt64]
+  var reads = 0
+  mutating func readWord(at address: UInt64) -> UInt64? {
+    reads += 1
+    return words[address]
+  }
+}
+
+private struct RouteSampleSink: ArmPerformanceCounterOverflowSampleSink {
+  var capacity: Int
+  private(set) var samples: [ArmPerformanceSampleEvidence] = []
+
+  mutating func consumeOverflowSample(_ sample: ArmPerformanceSampleEvidence) -> Bool {
+    guard samples.count < capacity else { return false }
+    samples.append(sample)
+    return true
+  }
+}
+
 @Test func sharedOverflowRouteServicesEveryOwnerFromOneMaskedSnapshot() throws {
   var allocation = ArmGICPrivateInterruptAllocation()
   let route = try makeRoute(allocation: &allocation)
@@ -98,7 +121,7 @@ private func makeRoute(
   let evidence = armDiscoverPerformanceCounterEvidence(machine: &machine)
   let event = try #require(ArmPerformanceCounterEvent(rawEvent: 0x08, scope: .system))
   let session = try #require(ArmPerformanceCounterSession(
-    counterIndex: 0, event: event, mode: .sampling(period: 512), evidence: evidence))
+    counterIndex: 0, event: event, mode: .counting, evidence: evidence))
   var router = ArmPerformanceCounterOverflowRouter()
   let sessionInstalled = router.install(session)
   #expect(sessionInstalled)
@@ -137,7 +160,7 @@ private func makeRoute(
   let evidence = armDiscoverPerformanceCounterEvidence(machine: &machine)
   let event = try #require(ArmPerformanceCounterEvent(rawEvent: 0x08, scope: .system))
   let session = try #require(ArmPerformanceCounterSession(
-    counterIndex: 0, event: event, mode: .sampling(period: 512), evidence: evidence))
+    counterIndex: 0, event: event, mode: .counting, evidence: evidence))
   var router = ArmPerformanceCounterOverflowRouter()
   let sessionInstalled = router.install(session)
   #expect(sessionInstalled)
@@ -253,13 +276,34 @@ private func makeRoute(
 
   machine.overflowStatus = ArmPMU.cycleCounterBit
   machine.overflowReads = 0
-  let result = route.serviceSharedWithCycleCounter(
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let frameBase = try #require(bytes.baseAddress)
+  frameBase.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  frameBase.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = RouteSampleMemory(words: [0x1800: 0, 0x1808: 0xaaaa_0000])
+  var sink = RouteSampleSink(capacity: 1)
+
+  let result = route.serviceSharedSamplesWithCycleCounter(
     interruptID: 23,
     hardLockup: nil,
     router: &router,
     performanceMachine: &machine,
     interruptMachine: &interruptMachine,
-    registerWritePolls: 16)
+    registerWritePolls: 16,
+    frame: frame,
+    walker: walker,
+    memory: &memory,
+    sink: &sink)
   guard case .completed(let service) = result else {
     Issue.record("shared PMU overflow route refused exact cycle-counter ownership")
     return
@@ -267,10 +311,15 @@ private func makeRoute(
   #expect(machine.overflowReads == 1)
   #expect(service.pendingBits == ArmPMU.cycleCounterBit)
   #expect(service.counterSummary.restartedBits == ArmPMU.cycleCounterBit)
+  #expect(service.counterSummary.acceptedSampleBits == ArmPMU.cycleCounterBit)
   #expect(service.counterSummary.unownedOverflowBits == 0)
   #expect(service.foreignOverflowBits == 0)
   #expect(machine.overflowStatus == 0)
   #expect(interruptMachine.enabled[0] & (UInt32(1) << 23) != 0)
+  let sample = try #require(sink.samples.first)
+  #expect(sample.counterIndex == ArmPerformanceCounterOverflowRouter.cycleCounterIndex)
+  #expect(sample.callChain[0] == 0xcccc_0000)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
 
   machine.overflowStatus = ArmPMU.cycleCounterBit
   let stoppedCycle = router.stopCycleCounter(machine: &machine)
@@ -292,4 +341,177 @@ private func makeRoute(
   }
   #expect(unowned.foreignOverflowBits == ArmPMU.cycleCounterBit)
   #expect(machine.overflowStatus & ArmPMU.cycleCounterBit != 0)
+}
+
+@Test func sharedOverflowRouteRefusesCountingOnlyServiceForSamplingCounters() throws {
+  var allocation = ArmGICPrivateInterruptAllocation()
+  let route = try makeRoute(allocation: &allocation)
+  var interruptMachine = PrivateMachine()
+  #expect(route.installMasked(interruptMachine: &interruptMachine, registerWritePolls: 16))
+  #expect(route.publish(interruptMachine: &interruptMachine, registerWritePolls: 16))
+
+  var machine = RouteCounterMachine()
+  let evidence = armDiscoverPerformanceCounterEvidence(machine: &machine)
+  let event = try #require(ArmPerformanceCounterEvent(rawEvent: 0x08, scope: .system))
+  let session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0, event: event, mode: .sampling(period: 512), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let sessionInstalled = router.install(session)
+  #expect(sessionInstalled)
+  let sessionArmed = router.arm(counterIndex: 0, machine: &machine)
+  #expect(sessionArmed)
+  machine.overflowStatus = session.counterBit
+
+  let result = route.serviceShared(
+    interruptID: 23,
+    hardLockup: nil,
+    router: &router,
+    performanceMachine: &machine,
+    interruptMachine: &interruptMachine,
+    registerWritePolls: 16)
+  #expect(result == .sampleCaptureRequired(session.counterBit))
+  #expect(machine.overflowStatus == session.counterBit)
+  #expect(machine.counterEnable & session.counterBit != 0)
+  #expect(interruptMachine.enabled[0] & (UInt32(1) << 23) == 0)
+}
+
+@Test func sharedOverflowRouteCapturesFrameSamplesBesideWatchdogFromOneSnapshot() throws {
+  var allocation = ArmGICPrivateInterruptAllocation()
+  let route = try makeRoute(allocation: &allocation)
+  var interruptMachine = PrivateMachine()
+  #expect(route.installMasked(interruptMachine: &interruptMachine, registerWritePolls: 16))
+  #expect(route.publish(interruptMachine: &interruptMachine, registerWritePolls: 16))
+
+  var machine = RouteCounterMachine()
+  let watchdogCounter = try #require(ArmHardLockupCounter(
+    debugFeature0: machine.debugFeature0,
+    control: machine.control,
+    commonEventSupport0: machine.support0))
+  let hardLockup = try #require(ArmHardLockupSource(counter: watchdogCounter, period: 256))
+  #expect(hardLockup.arm(&machine))
+
+  let evidence = armDiscoverPerformanceCounterEvidence(machine: &machine)
+  let event = try #require(ArmPerformanceCounterEvent(rawEvent: 0x08, scope: .system))
+  let session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0, event: event, mode: .sampling(period: 512), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let sessionInstalled = router.install(session)
+  #expect(sessionInstalled)
+  let sessionArmed = router.arm(counterIndex: 0, machine: &machine)
+  #expect(sessionArmed)
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let frameBase = try #require(bytes.baseAddress)
+  frameBase.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  frameBase.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = RouteSampleMemory(words: [0x1800: 0, 0x1808: 0xaaaa_0000])
+  var sink = RouteSampleSink(capacity: 1)
+
+  machine.overflowStatus = watchdogCounter.bit | session.counterBit
+  machine.overflowReads = 0
+  let result = route.serviceSharedSamples(
+    interruptID: 23,
+    hardLockup: hardLockup,
+    router: &router,
+    performanceMachine: &machine,
+    interruptMachine: &interruptMachine,
+    registerWritePolls: 16,
+    frame: frame,
+    walker: walker,
+    memory: &memory,
+    sink: &sink)
+  guard case .completed(let service) = result else {
+    Issue.record("shared PMU sample route refused exact ownership")
+    return
+  }
+  #expect(machine.overflowReads == 1)
+  #expect(service.pendingBits == watchdogCounter.bit | session.counterBit)
+  #expect(service.watchdogClaim == .some(.heartbeat))
+  #expect(service.counterSummary.restartedBits == session.counterBit)
+  #expect(service.counterSummary.acceptedSampleBits == session.counterBit)
+  #expect(service.counterSummary.lostSampleBits == 0)
+  #expect(service.foreignOverflowBits == 0)
+  #expect(machine.overflowStatus == 0)
+  #expect(interruptMachine.enabled[0] & (UInt32(1) << 23) != 0)
+  let sample = try #require(sink.samples.first)
+  #expect(sample.counterIndex == 0)
+  #expect(sample.sampleOrdinal == 1)
+  #expect(sample.callChain.termination == .complete)
+  #expect(sample.callChain[0] == 0xcccc_0000)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
+}
+
+@Test func sharedOverflowRouteCapturesGuardedControlCorroboration() throws {
+  var allocation = ArmGICPrivateInterruptAllocation()
+  let route = try makeRoute(allocation: &allocation)
+  var interruptMachine = PrivateMachine()
+  #expect(route.installMasked(interruptMachine: &interruptMachine, registerWritePolls: 16))
+  #expect(route.publish(interruptMachine: &interruptMachine, registerWritePolls: 16))
+
+  var machine = RouteCounterMachine()
+  let evidence = armDiscoverPerformanceCounterEvidence(machine: &machine)
+  let event = try #require(ArmPerformanceCounterEvent(rawEvent: 0x08, scope: .system))
+  let session = try #require(ArmPerformanceCounterSession(
+    counterIndex: 0, event: event, mode: .sampling(period: 512), evidence: evidence))
+  var router = ArmPerformanceCounterOverflowRouter()
+  let sessionInstalled = router.install(session)
+  #expect(sessionInstalled)
+  let sessionArmed = router.arm(counterIndex: 0, machine: &machine)
+  #expect(sessionArmed)
+
+  let bytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  let frameBase = try #require(bytes.baseAddress)
+  frameBase.storeBytes(of: UInt64(0x1800), toByteOffset: 29 * 8, as: UInt64.self)
+  frameBase.storeBytes(of: UInt64(0xcccc_0000), toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+  frameBase.storeBytes(of: UInt64(0x4800), toByteOffset: ArmTrapLayout.userGCSPointer, as: UInt64.self)
+  guard case .some(let frame) = ArmTrapFrame(bytes: bytes) else {
+    Issue.record("missing trap frame")
+    return
+  }
+  let window = try #require(ArmCallChainWindow(baseAddress: 0x1000, length: 0x1000))
+  let walker = try #require(ArmFramePointerCallChainWalker(window: window, depth: 8))
+  var memory = RouteSampleMemory(words: [0x1800: 0, 0x1808: 0xaaaa_0000])
+  let guardedWindow = try #require(ArmGuardedControlStackWindow(baseAddress: 0x4800, length: 0x10))
+  let guardedWalker = try #require(ArmGuardedControlCallChainWalker(window: guardedWindow, depth: 8))
+  var guardedMemory = RouteSampleMemory(words: [0x4800: 0xbbbb_0000, 0x4808: 0xdddd_0000])
+  var sink = RouteSampleSink(capacity: 1)
+
+  machine.overflowStatus = session.counterBit
+  let result = route.serviceSharedSamplesWithGuardedControl(
+    interruptID: 23,
+    hardLockup: nil,
+    router: &router,
+    performanceMachine: &machine,
+    interruptMachine: &interruptMachine,
+    registerWritePolls: 16,
+    frame: frame,
+    walker: walker,
+    memory: &memory,
+    guardedWalker: guardedWalker,
+    guardedMemory: &guardedMemory,
+    sink: &sink)
+  guard case .completed(let service) = result else {
+    Issue.record("shared PMU guarded sample route refused exact ownership")
+    return
+  }
+  #expect(service.counterSummary.restartedBits == session.counterBit)
+  #expect(service.counterSummary.acceptedSampleBits == session.counterBit)
+  let sample = try #require(sink.samples.first)
+  #expect(sample.callChain[1] == 0xaaaa_0000)
+  let guarded = try #require(sample.guardedControlCallChain)
+  #expect(guarded.termination == .complete)
+  #expect(guarded[0] == 0xbbbb_0000)
+  #expect(guarded[1] == 0xdddd_0000)
 }

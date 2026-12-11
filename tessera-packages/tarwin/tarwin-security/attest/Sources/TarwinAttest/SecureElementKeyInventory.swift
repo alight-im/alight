@@ -341,6 +341,11 @@ public enum SecureElementMeasuredKeyObjectUnsealResult: Equatable, Sendable {
 /// is closed does this function install the object table row and return its
 /// generation-checked object reference.
 ///
+/// When `keyClass` is `.storagePair`, `volumeIdentity` is mandatory trusted
+/// mount state because an extracted XTS pair is a volume key and object
+/// custody never separates that key from its exact mount binding. Non-storage
+/// classes must leave it nil.
+///
 /// `bootMeasurements` is trusted composition state naming the measured boot
 /// whose secure-element policy admitted extraction; it is never decoded
 /// from client bytes here. The hardware remains the root of measurement
@@ -355,15 +360,15 @@ public func unsealSecureElementMeasuredKeyObject<R: SecureElementRegisters>(
   objects: inout KernelKeyObjectTable,
   scratch: UnsafeMutableRawBufferPointer, inventory: inout SecureElementKeyInventory,
   bindingReference: UInt64, maximumTypeRights: UInt64,
-  sealedTo bootMeasurements: BootMeasurements
+  sealedTo bootMeasurements: BootMeasurements,
+  volumeIdentity: FilesystemVolumeIdentity? = nil
 ) -> SecureElementMeasuredKeyObjectUnsealResult {
-  guard objects.installationShapeValid(
+  guard objects.installationObjectShapeValid(
     kind: .sealedBoot, keyClass: keyClass,
-    maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
-  else {
-    return objects.liveCount >= objects.capacity
-      ? .objectTableFull : .malformedCustodyRequest
-  }
+    maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements,
+    volumeIdentity: volumeIdentity)
+  else { return .malformedCustodyRequest }
+  guard objects.liveCount < objects.capacity else { return .objectTableFull }
   guard keyring.liveCount < keyring.capacity else { return .keyringFull }
   let unsealed = unsealSecureElementKeyIntoKeyringAndInventory(
     secureElement: &secureElement, description: description, slot: slot,
@@ -375,7 +380,7 @@ public func unsealSecureElementMeasuredKeyObject<R: SecureElementRegisters>(
       let objectReference = objects.install(
         kind: .sealedBoot, backendReference: keyringReference,
         maximumTypeRights: maximumTypeRights, keyring: keyring,
-        sealedTo: bootMeasurements)
+        sealedTo: bootMeasurements, volumeIdentity: volumeIdentity)
     else {
       _ = keyring.destroy(keyringReference)
       return .objectInstallFailed

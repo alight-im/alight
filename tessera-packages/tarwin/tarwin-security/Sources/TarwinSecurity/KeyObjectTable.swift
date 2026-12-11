@@ -20,6 +20,7 @@ public struct KernelKeyObjectSlot {
   fileprivate var kind: KernelKeyKind?
   fileprivate var maximumTypeRights: UInt64 = 0
   fileprivate var bootMeasurements: BootMeasurements?
+  fileprivate var volumeIdentity: FilesystemVolumeIdentity?
   fileprivate var installed = false
 
   public init() {}
@@ -30,6 +31,7 @@ public struct KernelKeyObjectSlot {
     kind = nil
     maximumTypeRights = 0
     bootMeasurements = nil
+    volumeIdentity = nil
     installed = false
   }
 }
@@ -57,16 +59,21 @@ public struct KernelKeyObjectSnapshot: Equatable, Sendable {
   public let keyClass: KeyringKeyClass
   public let maximumTypeRights: UInt64
   public let bootMeasurements: BootMeasurements?
+  /// The exact volume whose canonical derivation context produced a storage
+  /// pair. Nil for every non-storage key class.
+  public let volumeIdentity: FilesystemVolumeIdentity?
   public let backendState: KernelKeyState
 
   public init(
     kind: KernelKeyKind, keyClass: KeyringKeyClass, maximumTypeRights: UInt64,
-    bootMeasurements: BootMeasurements?, backendState: KernelKeyState
+    bootMeasurements: BootMeasurements?, volumeIdentity: FilesystemVolumeIdentity? = nil,
+    backendState: KernelKeyState
   ) {
     self.kind = kind
     self.keyClass = keyClass
     self.maximumTypeRights = maximumTypeRights
     self.bootMeasurements = bootMeasurements
+    self.volumeIdentity = volumeIdentity
     self.backendState = backendState
   }
 }
@@ -177,6 +184,47 @@ public struct KernelKeyObjectTable: ~Copyable {
     return (backendIndex, keyClass)
   }
 
+  /// Validate the rights, provenance, measurement-binding and volume-binding
+  /// facts of an installation that depend neither on a particular backend key
+  /// nor on remaining object capacity. Trusted creation compositions use this
+  /// before capacity admission so malformed custody cannot be reported as
+  /// fullness and so resource exhaustion cannot be probed with invalid rights.
+  ///
+  /// Every storage-pair object carries the exact volume identity whose
+  /// canonical context derived its halves. Storage pairs are nonexportable in
+  /// object custody: wrapped export would let a volume key leave the device in
+  /// ciphertext even though the key itself is never usable without exact-mount
+  /// evidence. A volume identity on any other key class is meaningless and is
+  /// refused rather than stored as uninterpreted provenance.
+  public func installationObjectShapeValid(
+    kind: KernelKeyKind,
+    keyClass: KeyringKeyClass,
+    maximumTypeRights: UInt64,
+    sealedTo bootMeasurements: BootMeasurements? = nil,
+    volumeIdentity: FilesystemVolumeIdentity? = nil
+  ) -> Bool {
+    guard maximumTypeRights != 0,
+      maximumTypeRights & ~KernelKeyRights.assignedTypeMask == 0,
+      KernelKeyRights.typeRightsValid(maximumTypeRights, for: keyClass)
+    else { return false }
+    if keyClass == .storagePair {
+      guard volumeIdentity != nil,
+        maximumTypeRights & KernelKeyRights.exportWrapped == 0
+      else { return false }
+    } else {
+      guard volumeIdentity == nil else { return false }
+    }
+    switch kind {
+    case .sealedBoot:
+      return bootMeasurements != nil
+    case .hardwareRoot:
+      return bootMeasurements == nil
+        && maximumTypeRights & KernelKeyRights.exportWrapped == 0
+    case .user, .filesystem:
+      return bootMeasurements == nil
+    }
+  }
+
   /// Validate the object-capacity, rights, provenance and measurement-binding
   /// facts of an installation that do not depend on a particular backend key.
   /// Trusted creation compositions use this before consuming entropy or a
@@ -187,22 +235,13 @@ public struct KernelKeyObjectTable: ~Copyable {
     kind: KernelKeyKind,
     keyClass: KeyringKeyClass,
     maximumTypeRights: UInt64,
-    sealedTo bootMeasurements: BootMeasurements? = nil
+    sealedTo bootMeasurements: BootMeasurements? = nil,
+    volumeIdentity: FilesystemVolumeIdentity? = nil
   ) -> Bool {
-    guard liveCount < capacity,
-      maximumTypeRights != 0,
-      maximumTypeRights & ~KernelKeyRights.assignedTypeMask == 0,
-      KernelKeyRights.typeRightsValid(maximumTypeRights, for: keyClass)
-    else { return false }
-    switch kind {
-    case .sealedBoot:
-      return bootMeasurements != nil
-    case .hardwareRoot:
-      return bootMeasurements == nil
-        && maximumTypeRights & KernelKeyRights.exportWrapped == 0
-    case .user, .filesystem:
-      return bootMeasurements == nil
-    }
+    liveCount < capacity
+      && installationObjectShapeValid(
+        kind: kind, keyClass: keyClass, maximumTypeRights: maximumTypeRights,
+        sealedTo: bootMeasurements, volumeIdentity: volumeIdentity)
   }
 
   /// Install one existing keyring key as a kernel key object.
@@ -229,13 +268,15 @@ public struct KernelKeyObjectTable: ~Copyable {
     backendReference: UInt64,
     maximumTypeRights: UInt64,
     keyring: borrowing KernelKeyring,
-    sealedTo bootMeasurements: BootMeasurements? = nil
+    sealedTo bootMeasurements: BootMeasurements? = nil,
+    volumeIdentity: FilesystemVolumeIdentity? = nil
   ) -> UInt64? {
     guard let backend = validatedBackend(backendReference, keyring: keyring),
       backendOwners[backend.index].objectReference == 0,
       installationShapeValid(
         kind: kind, keyClass: backend.keyClass,
-        maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
+        maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements,
+        volumeIdentity: volumeIdentity)
     else { return nil }
     switch kind {
     case .sealedBoot, .hardwareRoot, .filesystem:
@@ -251,6 +292,7 @@ public struct KernelKeyObjectTable: ~Copyable {
     objects[index].kind = kind
     objects[index].maximumTypeRights = maximumTypeRights
     objects[index].bootMeasurements = bootMeasurements
+    objects[index].volumeIdentity = volumeIdentity
     objects[index].installed = true
     backendOwners[backend.index].objectReference = allocation.reference
     return allocation.reference
@@ -335,6 +377,7 @@ public struct KernelKeyObjectTable: ~Copyable {
       kind: kind, keyClass: payload.keyClass,
       maximumTypeRights: objects[payload.index].maximumTypeRights,
       bootMeasurements: objects[payload.index].bootMeasurements,
+      volumeIdentity: objects[payload.index].volumeIdentity,
       backendState: state)
   }
 
@@ -391,6 +434,59 @@ public struct KernelKeyObjectTable: ~Copyable {
     return keyring.rewrapLocked(
       objects[payload.index].backendReference, from: currentWrappingKey,
       under: newWrappingKey, into: output)
+  }
+
+  /// Encrypt or decrypt exactly one TRFS logical data unit through the
+  /// volume-bound storage-pair object.
+  ///
+  /// All memory-shape facts independent of object state are proved before
+  /// object lookup: the input and output are exactly one canonical logical
+  /// data unit, they are disjoint, and neither overlaps keyring backing. The
+  /// trusted mount identity's sector bound is likewise checked before the
+  /// object reference can act as an existence oracle. Resolution then proves
+  /// generation, reverse backend ownership, class, narrowed rights and exact
+  /// `.storageXTS` admission, while the object's stored volume identity must
+  /// equal the mount identity. The canonical tweak is constructed only after
+  /// those proofs and the capability-checked keyring operation repeats
+  /// admission immediately before the transform. False writes no output byte.
+  public func storageCrypt(
+    _ input: UnsafeRawBufferPointer,
+    objectReference: UInt64,
+    rights: UInt64,
+    keyring: borrowing KernelKeyring,
+    mountIdentity: FilesystemVolumeIdentity,
+    partitionRelativeSector: UInt64,
+    into output: UnsafeMutableRawBufferPointer,
+    decrypt: Bool
+  ) -> Bool {
+    guard input.count == filesystemVolumeDataUnitBytes,
+      output.count == filesystemVolumeDataUnitBytes,
+      partitionRelativeSector < mountIdentity.sectorCount,
+      outputDisjoint(from: input, into: output),
+      keyring.storageIsDisjoint(from: input),
+      keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(output)),
+      KernelKeyRights.rightsWordShapeValid(rights),
+      let payload = resolvedPayload(objectReference, keyring: keyring)
+    else { return false }
+    let typeRights = rights & KernelKeyRights.typeMask
+    guard typeRights & ~objects[payload.index].maximumTypeRights == 0,
+      objects[payload.index].volumeIdentity == mountIdentity
+    else { return false }
+    let capability = KernelKeyObjectCapability(
+      reference: objects[payload.index].backendReference, rights: rights)
+    guard kernelKeyUseAdmission(
+      keyring: keyring, capability: capability, use: .storageXTS) == .admitted
+    else { return false }
+    var tweak = InlineArray<16, UInt8>(repeating: 0)
+    return withUnsafeMutableBytes(of: &tweak) { tweakBytes in
+      guard filesystemXTSTweak(
+        identity: mountIdentity, partitionRelativeSector: partitionRelativeSector,
+        into: tweakBytes)
+      else { return false }
+      return keyring.storageCrypt(
+        input, with: capability, tweak: UnsafeRawBufferPointer(tweakBytes),
+        into: output, decrypt: decrypt)
+    }
   }
 
   /// Retire one exact live object generation and destroy the keyring key it

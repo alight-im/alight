@@ -97,7 +97,10 @@ private func sealedCodeOperationStorageDisjoint(
 
 extension KernelKeyring {
   /// Write and sign the canonical compile-service seal transcript in one
-  /// write-nothing operation.
+  /// write-nothing operation using raw backend pair custody. Fixed-object
+  /// compositions use `writeAndSignSealedCodeObjectTranscript` as the
+  /// production custody boundary; this lower form remains for bootstrap and
+  /// legacy custody transitions.
   ///
   /// The pair is validated, all storage is proved isolated, the random input
   /// is exactly the hedged-signing length and the ML-DSA work area is large

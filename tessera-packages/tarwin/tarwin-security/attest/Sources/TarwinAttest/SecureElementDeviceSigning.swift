@@ -30,8 +30,12 @@ private func secureElementDeviceSigningContextBytes() -> UnsafeRawBufferPointer 
 /// scratch and keyring custody. `scratch` is reused for the two independent
 /// transfers because each transfer erases it before returning.
 ///
-/// The result is the canonical `DeviceSigningKeyPair` rather than two loose
-/// references. If either derivation or installation fails, any already
+/// The result is the raw `DeviceSigningKeyPair` backend form rather than two
+/// loose references. It remains available for bootstrap and legacy custody
+/// transitions, but `installSecureElementDeviceSigningKeyObjects` is the
+/// canonical production boundary because it never lets either backend
+/// reference escape fixed object custody. If either derivation or
+/// installation fails, any already
 /// installed half is destroyed before nil is returned, so provisioning can
 /// never leave a partial device identity for the compile-service composition
 /// to mistake for a complete one. The pair remains evidence only while both
@@ -129,10 +133,10 @@ public func installSecureElementDeviceSigningKeyObjects<R: SecureElementRegister
   guard keyring.capacity - keyring.liveCount >= 2 else { return .keyringFull }
 
   let maximumTypeRights = KernelKeyRights.sign | KernelKeyRights.publicKey
-  guard objects.installationShapeValid(
+  guard objects.installationObjectShapeValid(
     kind: .hardwareRoot, keyClass: .signing,
     maximumTypeRights: maximumTypeRights),
-    objects.installationShapeValid(
+    objects.installationObjectShapeValid(
       kind: .hardwareRoot, keyClass: .postQuantumSigning,
       maximumTypeRights: maximumTypeRights)
   else { return .malformedCustodyRequest }

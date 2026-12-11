@@ -231,6 +231,22 @@ private func tpmSealedRecord() -> [UInt8] {
   return output
 }
 
+private func tpmSealedStoragePairRecord() -> [UInt8] {
+  var output = [UInt8](repeating: 0, count: 74)
+  let publicBlob = tpmSealedPublicBlob()
+  let written = publicBlob.withUnsafeBytes { publicBytes in
+    tpmSealedTestPrivate.withUnsafeBytes { privateBytes in
+      output.withUnsafeMutableBytes { outputBytes in
+        writeTarwinTpmSealedKeyRecord(
+          keyClass: .storagePair, publicBlob: publicBytes, privateBlob: privateBytes,
+          into: outputBytes)
+      }
+    }
+  }
+  precondition(written == output.count)
+  return output
+}
+
 private func runTpmSealedUnseal(
   port: inout TpmSealedTestPort,
   record: inout [UInt8],
@@ -315,6 +331,7 @@ private func runTpmSealedObjectTableUnseal(
   fixture: TpmSealedObjectTableFixture,
   record: [UInt8] = tpmSealedRecord(),
   maximumTypeRights: UInt64 = KernelKeyRights.seal | KernelKeyRights.open,
+  volumeIdentity: FilesystemVolumeIdentity? = nil,
   overlap: Bool = false
 ) -> TpmSealedKeyObjectTableUnsealResult {
   var command = [UInt8](repeating: 0x6d, count: 256)
@@ -333,7 +350,8 @@ private func runTpmSealedObjectTableUnseal(
               port: &port, parentHandle: 0x8100_0001, record: recordBytes,
               nonceCaller: nonceBytes, keyring: &fixture.keyring,
               objects: &fixture.table, maximumTypeRights: maximumTypeRights,
-              sealedTo: tpmSealedMeasurements(), commandScratch: commandBytes,
+              sealedTo: tpmSealedMeasurements(), volumeIdentity: volumeIdentity,
+              commandScratch: commandBytes,
               responseScratch: responseArea, secretScratch: secretBytes)
           }
         }
@@ -653,6 +671,46 @@ final class TpmSealedKeyTests: XCTestCase {
         objectReference: objectReference,
         rights: KernelKeyRights.seal, use: .seal, keyring: fixture.keyring),
       .admitted)
+  }
+
+
+  func testObjectTableCompositionStoragePairRequiresAndStoresVolumeIdentity() throws {
+    let fixture = try XCTUnwrap(
+      TpmSealedObjectTableFixture(objectCapacity: 1, keyringCapacity: 2))
+    let identity = try XCTUnwrap(FilesystemVolumeIdentity(
+      partitionLow: 101, partitionHigh: 202, firstSector: 16,
+      sectorCount: 256, keyEpoch: 5))
+    var port = TpmSealedTestPort()
+    let missingIdentity = runTpmSealedObjectTableUnseal(
+      port: &port, fixture: fixture, record: tpmSealedStoragePairRecord(),
+      maximumTypeRights: KernelKeyRights.storage)
+    XCTAssertEqual(missingIdentity, .malformedCustodyRequest)
+    XCTAssertEqual(port.submissions, 0)
+    XCTAssertEqual(fixture.keyring.liveCount, 0)
+    XCTAssertEqual(fixture.table.liveCount, 0)
+
+    let secret = (0..<64).map { UInt8(truncatingIfNeeded: 1 + $0) }
+    port = TpmSealedTestPort(
+      unsealResponse: tpmSealedUnsealResponse(payload: secret))
+    let installed = runTpmSealedObjectTableUnseal(
+      port: &port, fixture: fixture, record: tpmSealedStoragePairRecord(),
+      maximumTypeRights: KernelKeyRights.storage, volumeIdentity: identity)
+    guard case .installed(let objectReference) = installed else {
+      XCTFail("TPM volume key did not enter fixed object custody: \(installed)")
+      return
+    }
+    XCTAssertEqual(port.submissions, 5)
+    let snapshot = try XCTUnwrap(fixture.table.snapshot(
+      of: objectReference, keyring: fixture.keyring))
+    XCTAssertEqual(snapshot.kind, .sealedBoot)
+    XCTAssertEqual(snapshot.keyClass, .storagePair)
+    XCTAssertEqual(snapshot.maximumTypeRights, KernelKeyRights.storage)
+    XCTAssertEqual(snapshot.volumeIdentity, identity)
+    XCTAssertEqual(snapshot.backendState, .ready)
+    XCTAssertEqual(
+      fixture.table.admission(
+        objectReference: objectReference, rights: KernelKeyRights.storage,
+        use: .storageXTS, keyring: fixture.keyring), .admitted)
   }
 
   func testObjectTableCompositionPreflightsCustodyShapeAndCapacityBeforeTPM() throws {

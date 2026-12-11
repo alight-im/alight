@@ -994,6 +994,78 @@ final class SecureElementKeyTests: XCTestCase {
     }
   }
 
+
+  func testSecureElementFilesystemVolumeObjectTableCompositionPrevalidatesAndBindsMount() throws {
+    try withSecureElementKeyringAndObjects(keyringCapacity: 1, objectCapacity: 1) { keyring, objects in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x73, identifierByte: 0x36)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let identity = try XCTUnwrap(
+          FilesystemVolumeIdentity(
+            partitionLow: 31, partitionHigh: 13, firstSector: 64,
+            sectorCount: 512, keyEpoch: 4))
+        let contextCapacity = filesystemVolumeKeyContextByteCount()
+        let contextStorage = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: contextCapacity, alignment: 8)
+        contextStorage.initializeMemory(as: UInt8.self, repeating: 0xcc)
+        defer {
+          contextStorage.initializeMemory(as: UInt8.self, repeating: 0)
+          contextStorage.deallocate()
+        }
+
+        let exportable = deriveSecureElementFilesystemVolumeKeyObject(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          identity: identity,
+          maximumTypeRights: KernelKeyRights.storage | KernelKeyRights.exportWrapped,
+          contextStorage: contextStorage, keyScratch: keyScratch)
+        XCTAssertEqual(exportable, .malformedCustodyRequest)
+        XCTAssertEqual(registers.commands, [])
+
+        let installed = deriveSecureElementFilesystemVolumeKeyObject(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          identity: identity, maximumTypeRights: KernelKeyRights.storage,
+          contextStorage: contextStorage, keyScratch: keyScratch)
+        guard case .installed(objectReference: let volumeObject) = installed else {
+          XCTFail("secure-element volume object composition refused derivation: \(installed)")
+          return
+        }
+        XCTAssertEqual(registers.commands, [.deriveKey, .deriveKey])
+        XCTAssertEqual(keyring.liveCount, 1)
+        XCTAssertEqual(objects.liveCount, 1)
+        let snapshot = try XCTUnwrap(objects.snapshot(of: volumeObject, keyring: keyring))
+        XCTAssertEqual(snapshot.kind, .filesystem)
+        XCTAssertEqual(snapshot.keyClass, .storagePair)
+        XCTAssertEqual(snapshot.maximumTypeRights, KernelKeyRights.storage)
+        XCTAssertEqual(snapshot.volumeIdentity, identity)
+        XCTAssertEqual(snapshot.backendState, .ready)
+        XCTAssertEqual(
+          objects.admission(
+            objectReference: volumeObject, rights: KernelKeyRights.storage,
+            use: .storageXTS, keyring: keyring), .admitted)
+        XCTAssertTrue(keyScratch[0..<64].allSatisfy { $0 == 0 })
+
+        let commandCount = registers.commands.count
+        let objectFull = deriveSecureElementFilesystemVolumeKeyObject(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          identity: identity, maximumTypeRights: KernelKeyRights.storage,
+          contextStorage: contextStorage, keyScratch: keyScratch)
+        XCTAssertEqual(objectFull, .objectTableFull)
+        XCTAssertEqual(registers.commands.count, commandCount)
+
+        XCTAssertEqual(objects.retire(volumeObject, keyring: &keyring)?.complete, true)
+        XCTAssertNotNil(
+          installSecureElementTestKey(
+            &keyring, [UInt8](repeating: 0x19, count: 32), .derivation))
+        let keyringFull = deriveSecureElementFilesystemVolumeKeyObject(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          identity: identity, maximumTypeRights: KernelKeyRights.storage,
+          contextStorage: contextStorage, keyScratch: keyScratch)
+        XCTAssertEqual(keyringFull, .keyringFull)
+        XCTAssertEqual(registers.commands.count, commandCount)
+      }
+    }
+  }
+
   func testHardwareRootFailureInstallsNothingAndBackingOverlapIsEraseNothing() throws {
     try withSecureElementKeyring(capacity: 4) { keyring, backing in
       try withSecureElementScratchPair { mailboxScratch, keyScratch in
@@ -2224,6 +2296,66 @@ final class SecureElementKeyProvisioningTests: XCTestCase {
             return
           }
           XCTAssertEqual(registers.commands.filter { $0 == .unseal }.count, 2)
+        }
+      }
+    }
+  }
+
+
+  func testMeasuredStoragePairObjectTableCompositionRequiresAndStoresVolumeIdentity() throws {
+    try withSecureElementKeyringAndObjects(keyringCapacity: 2, objectCapacity: 1) { keyring, objects in
+      try withSecureElementInventory(capacity: 1) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x97)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let material = [UInt8](1...64)
+          let report = provisionSecureElementMeasuredKey(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .storagePair,
+            currentChain: keyInline32(0x97), softRebootChain: nil,
+            inventory: &inventory, secretScratch: keyScratch,
+            random: { output in self.fill(material, into: output) })
+          let binding = try XCTUnwrap(report.bindingReference)
+          let measurements = measurementForKeyObjectTests()
+          let identity = try XCTUnwrap(FilesystemVolumeIdentity(
+            partitionLow: 71, partitionHigh: 72, firstSector: 96,
+            sectorCount: 384, keyEpoch: 11))
+
+          let missingIdentity = unsealSecureElementMeasuredKeyObject(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .storagePair, keyring: &keyring, objects: &objects,
+            scratch: keyScratch, inventory: &inventory,
+            bindingReference: binding,
+            maximumTypeRights: KernelKeyRights.storage,
+            sealedTo: measurements)
+          XCTAssertEqual(missingIdentity, .malformedCustodyRequest)
+          XCTAssertEqual(registers.commands.filter { $0 == .unseal }.count, 0)
+          XCTAssertFalse(registers.isLocked(slot: 0))
+
+          let installed = unsealSecureElementMeasuredKeyObject(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .storagePair, keyring: &keyring, objects: &objects,
+            scratch: keyScratch, inventory: &inventory,
+            bindingReference: binding,
+            maximumTypeRights: KernelKeyRights.storage,
+            sealedTo: measurements, volumeIdentity: identity)
+          guard case .installed(objectReference: let object) = installed else {
+            XCTFail("measured volume key did not enter object custody: \(installed)")
+            return
+          }
+          XCTAssertEqual(registers.commands.filter { $0 == .unseal }.count, 1)
+          let snapshot = try XCTUnwrap(objects.snapshot(of: object, keyring: keyring))
+          XCTAssertEqual(snapshot.kind, .sealedBoot)
+          XCTAssertEqual(snapshot.keyClass, .storagePair)
+          XCTAssertEqual(snapshot.maximumTypeRights, KernelKeyRights.storage)
+          XCTAssertEqual(snapshot.bootMeasurements, measurements)
+          XCTAssertEqual(snapshot.volumeIdentity, identity)
+          XCTAssertEqual(snapshot.backendState, .ready)
+          XCTAssertEqual(
+            objects.admission(
+              objectReference: object, rights: KernelKeyRights.storage,
+              use: .storageXTS, keyring: keyring), .admitted)
         }
       }
     }

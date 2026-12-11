@@ -1038,4 +1038,146 @@ final class KeyObjectTableTests: XCTestCase {
     XCTAssertEqual(fixture.keyring.liveCount, 1)
     XCTAssertEqual(fixture.table.liveCount, 1)
   }
+
+  func testVolumeBoundStoragePairObjectEnforcesExactMountAndRights() throws {
+    let fixture = try XCTUnwrap(KeyObjectTableFixture(objectCapacity: 2, keyringCapacity: 3))
+    let backend = try XCTUnwrap(fixture.installKey(.storagePair, seed: 0x66))
+    let identity = try XCTUnwrap(FilesystemVolumeIdentity(
+      partitionLow: 0x1111, partitionHigh: 0x2222,
+      firstSector: 32, sectorCount: 128, keyEpoch: 7))
+    let wrongIdentity = try XCTUnwrap(FilesystemVolumeIdentity(
+      partitionLow: identity.partitionLow, partitionHigh: identity.partitionHigh,
+      firstSector: identity.firstSector, sectorCount: identity.sectorCount, keyEpoch: 8))
+
+    XCTAssertNil(fixture.table.install(
+      kind: .filesystem, backendReference: backend,
+      maximumTypeRights: KernelKeyRights.storage, keyring: fixture.keyring))
+    XCTAssertNil(fixture.table.install(
+      kind: .filesystem, backendReference: backend,
+      maximumTypeRights: KernelKeyRights.storage | KernelKeyRights.exportWrapped,
+      keyring: fixture.keyring, volumeIdentity: identity))
+    XCTAssertEqual(fixture.table.liveCount, 0)
+
+    let object = try XCTUnwrap(fixture.table.install(
+      kind: .filesystem, backendReference: backend,
+      maximumTypeRights: KernelKeyRights.storage, keyring: fixture.keyring,
+      volumeIdentity: identity))
+    let snapshot = try XCTUnwrap(fixture.table.snapshot(of: object, keyring: fixture.keyring))
+    XCTAssertEqual(snapshot.keyClass, .storagePair)
+    XCTAssertEqual(snapshot.volumeIdentity, identity)
+
+    var plaintext = [UInt8](repeating: 0, count: filesystemVolumeDataUnitBytes)
+    for index in 0..<plaintext.count {
+      plaintext[index] = UInt8(truncatingIfNeeded: index &* 37 &+ (index >> 8))
+    }
+    var ciphertext = [UInt8](repeating: 0xa5, count: plaintext.count)
+    var roundTrip = [UInt8](repeating: 0x5a, count: plaintext.count)
+    var refusalOutput = [UInt8](repeating: 0x3c, count: plaintext.count)
+    let originalRefusalOutput = refusalOutput
+
+    func objectCrypt(
+      input: inout [UInt8], output: inout [UInt8], rights: UInt64,
+      mountIdentity: FilesystemVolumeIdentity, sector: UInt64, decrypt: Bool
+    ) -> Bool {
+      input.withUnsafeBytes { inputBytes in
+        output.withUnsafeMutableBytes { outputBytes in
+          fixture.table.storageCrypt(
+            inputBytes, objectReference: object, rights: rights,
+            keyring: fixture.keyring, mountIdentity: mountIdentity,
+            partitionRelativeSector: sector, into: outputBytes, decrypt: decrypt)
+        }
+      }
+    }
+
+    XCTAssertFalse(objectCrypt(
+      input: &plaintext, output: &refusalOutput, rights: KernelKeyRights.storage,
+      mountIdentity: wrongIdentity, sector: 17, decrypt: false))
+    XCTAssertFalse(objectCrypt(
+      input: &plaintext, output: &refusalOutput, rights: KernelKeyRights.storage,
+      mountIdentity: identity, sector: identity.sectorCount, decrypt: false))
+    XCTAssertFalse(objectCrypt(
+      input: &plaintext, output: &refusalOutput, rights: 0,
+      mountIdentity: identity, sector: 17, decrypt: false))
+    XCTAssertEqual(refusalOutput, originalRefusalOutput)
+
+    XCTAssertTrue(objectCrypt(
+      input: &plaintext, output: &ciphertext, rights: KernelKeyRights.storage,
+      mountIdentity: identity, sector: 17, decrypt: false))
+    XCTAssertNotEqual(ciphertext, plaintext)
+    XCTAssertTrue(objectCrypt(
+      input: &ciphertext, output: &roundTrip, rights: KernelKeyRights.storage,
+      mountIdentity: identity, sector: 17, decrypt: true))
+    XCTAssertEqual(roundTrip, plaintext)
+  }
+
+
+  func testFilesystemVolumeObjectDerivationBindsIdentityAndErasesCanonicalContext() throws {
+    let fixture = try XCTUnwrap(KeyObjectTableFixture(objectCapacity: 4, keyringCapacity: 5))
+    let parentBackend = try XCTUnwrap(fixture.installKey(.derivation, seed: 0x83))
+    let parentObject = try XCTUnwrap(fixture.table.install(
+      kind: .hardwareRoot, backendReference: parentBackend,
+      maximumTypeRights: KernelKeyRights.derive,
+      keyring: fixture.keyring))
+    let identity = try XCTUnwrap(FilesystemVolumeIdentity(
+      partitionLow: 0xabc, partitionHigh: 0xdef,
+      firstSector: 512, sectorCount: 1024, keyEpoch: 12))
+    let contextBytes = filesystemVolumeKeyContextByteCount()
+    var contextStorage = [UInt8](repeating: 0xcc, count: contextBytes)
+
+    let outcome = contextStorage.withUnsafeMutableBytes { context in
+      performSecurityServiceFilesystemVolumeKeyObjectDerivation(
+        keyring: &fixture.keyring, objects: &fixture.table,
+        parentObjectReference: parentObject,
+        parentRights: KernelKeyRights.derive,
+        identity: identity, maximumTypeRights: KernelKeyRights.storage,
+        contextStorage: context,
+        securityResourceAuthorized: true, caller: .securityService)
+    }
+    let volumeObject = try XCTUnwrap(createdKeyObjectReference(outcome))
+    let snapshot = try XCTUnwrap(fixture.table.snapshot(of: volumeObject, keyring: fixture.keyring))
+    XCTAssertEqual(snapshot.kind, .filesystem)
+    XCTAssertEqual(snapshot.keyClass, .storagePair)
+    XCTAssertEqual(snapshot.maximumTypeRights, KernelKeyRights.storage)
+    XCTAssertEqual(snapshot.volumeIdentity, identity)
+    XCTAssertEqual(contextStorage, [UInt8](repeating: 0, count: contextBytes))
+    XCTAssertEqual(
+      fixture.table.admission(
+        objectReference: volumeObject, rights: KernelKeyRights.storage,
+        use: .storageXTS, keyring: fixture.keyring), .admitted)
+
+    contextStorage = [UInt8](repeating: 0xcc, count: contextBytes)
+    let exportable = contextStorage.withUnsafeMutableBytes { context in
+      performSecurityServiceFilesystemVolumeKeyObjectDerivation(
+        keyring: &fixture.keyring, objects: &fixture.table,
+        parentObjectReference: parentObject,
+        parentRights: KernelKeyRights.derive,
+        identity: identity,
+        maximumTypeRights: KernelKeyRights.storage | KernelKeyRights.exportWrapped,
+        contextStorage: context,
+        securityResourceAuthorized: true, caller: .securityService)
+    }
+    XCTAssertEqual(exportable, .failed(.malformedRequest))
+    XCTAssertEqual(contextStorage, [UInt8](repeating: 0xcc, count: contextBytes))
+    XCTAssertEqual(fixture.keyring.liveCount, 2)
+    XCTAssertEqual(fixture.table.liveCount, 2)
+
+    let filesystemParentBackend = try XCTUnwrap(fixture.installKey(.derivation, seed: 0x84))
+    let filesystemParent = try XCTUnwrap(fixture.table.install(
+      kind: .filesystem, backendReference: filesystemParentBackend,
+      maximumTypeRights: KernelKeyRights.derive,
+      keyring: fixture.keyring))
+    let forbiddenParent = contextStorage.withUnsafeMutableBytes { context in
+      performSecurityServiceFilesystemVolumeKeyObjectDerivation(
+        keyring: &fixture.keyring, objects: &fixture.table,
+        parentObjectReference: filesystemParent,
+        parentRights: KernelKeyRights.derive,
+        identity: identity, maximumTypeRights: KernelKeyRights.storage,
+        contextStorage: context,
+        securityResourceAuthorized: true, caller: .securityService)
+    }
+    XCTAssertEqual(forbiddenParent, .failed(.insufficientRights))
+    XCTAssertEqual(fixture.keyring.liveCount, 3)
+    XCTAssertEqual(fixture.table.liveCount, 3)
+  }
+
 }

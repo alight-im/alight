@@ -71,12 +71,12 @@ public func performSecurityServiceKeyObjectGeneration(
     return keyObjectLifecycleFailure(failure)
   }
   guard kind == .user || kind == .filesystem,
-    objects.installationShapeValid(
+    objects.installationObjectShapeValid(
       kind: kind, keyClass: keyClass,
       maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
-  else {
-    return keyObjectLifecycleFailure(
-      objects.liveCount >= objects.capacity ? .objectTableFull : .malformedRequest)
+  else { return keyObjectLifecycleFailure(.malformedRequest) }
+  guard objects.liveCount < objects.capacity else {
+    return keyObjectLifecycleFailure(.objectTableFull)
   }
 
   let outcome = performSecurityServiceKeyLifecycleOperation(
@@ -108,12 +108,11 @@ private func keyObjectCreationShapeFailure(
   sealedTo bootMeasurements: BootMeasurements? = nil
 ) -> SecurityServiceKeyOperationFailure? {
   guard kind == .user || kind == .filesystem,
-    objects.installationShapeValid(
+    objects.installationObjectShapeValid(
       kind: kind, keyClass: keyClass,
       maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
-  else {
-    return objects.liveCount >= objects.capacity ? .objectTableFull : .malformedRequest
-  }
+  else { return .malformedRequest }
+  guard objects.liveCount < objects.capacity else { return .objectTableFull }
   return nil
 }
 
@@ -210,6 +209,102 @@ public func performSecurityServiceKeyObjectDerivation(
       backendReference: backendReference,
       maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
   else { return keyObjectLifecycleFailure(.operationFailed) }
+  return .derived(objectReference: objectReference)
+}
+
+
+/// Derive one exact TRFS volume key through a parent key object and publish
+/// it as one volume-bound `.filesystem` object.
+///
+/// This is the fixed-object production form of `deriveFilesystemVolumeKey`.
+/// Service authority is proved first. Scratch capacity and keyring-backing
+/// isolation are validated before object lookup, followed by the child
+/// object's nonexportable `.filesystem` storage-pair shape, object-table
+/// capacity and keyring backend capacity. Resource exhaustion and malformed
+/// custody therefore cannot be
+/// probed through parent-object existence and no canonical context is written
+/// before those independent facts pass.
+///
+/// The parent object must pass exact `.derive` admission and must not itself
+/// be `.filesystem` provenance: volume keys are leaves, never derivation
+/// parents for further volume keys. Only then is the canonical volume context
+/// written into caller scratch. The capability-checked keyring derivation
+/// repeats parent admission immediately before deriving the AES-256-XTS pair;
+/// scratch is erased on every path after it is written. Success installs
+/// exactly one object carrying `identity` and returns `.derived` with only its
+/// generation-checked object reference. If object minting unexpectedly fails,
+/// the backend copy is destroyed rather than escaping as unowned custody.
+public func performSecurityServiceFilesystemVolumeKeyObjectDerivation(
+  keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  parentObjectReference: UInt64,
+  parentRights: UInt64,
+  identity: FilesystemVolumeIdentity,
+  maximumTypeRights: UInt64,
+  contextStorage: UnsafeMutableRawBufferPointer,
+  securityResourceAuthorized: Bool,
+  caller: SecurityOperationCaller
+) -> SecurityServiceKeyObjectLifecycleOutcome {
+  if let failure = lifecycleServiceAdmissionFailure(
+    admitSecurityOperation(
+      .keyManagement,
+      securityResourceAuthorized: securityResourceAuthorized,
+      caller: caller))
+  {
+    return keyObjectLifecycleFailure(failure)
+  }
+  let contextBytes = filesystemVolumeKeyContextByteCount()
+  guard contextStorage.count >= contextBytes,
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(contextStorage))
+  else { return keyObjectLifecycleFailure(.malformedRequest) }
+  guard objects.installationObjectShapeValid(
+    kind: .filesystem, keyClass: .storagePair,
+    maximumTypeRights: maximumTypeRights, volumeIdentity: identity)
+  else { return keyObjectLifecycleFailure(.malformedRequest) }
+  guard objects.liveCount < objects.capacity else {
+    return keyObjectLifecycleFailure(.objectTableFull)
+  }
+  guard keyring.liveCount < keyring.capacity else {
+    return keyObjectLifecycleFailure(.keyringFull)
+  }
+  if let failure = securityOperationAdmissionFailure(
+    objects.admission(
+      objectReference: parentObjectReference, rights: parentRights,
+      use: .derive, keyring: keyring))
+  {
+    return keyObjectLifecycleFailure(failure)
+  }
+  guard
+    let parentSnapshot = objects.snapshot(
+      of: parentObjectReference, keyring: keyring),
+    parentSnapshot.kind != .filesystem,
+    let parent = objects.capability(
+      objectReference: parentObjectReference, rights: parentRights,
+      keyring: keyring)
+  else { return keyObjectLifecycleFailure(.insufficientRights) }
+
+  guard
+    let contextCount = writeFilesystemVolumeKeyContext(
+      identity, into: contextStorage)
+  else { return keyObjectLifecycleFailure(.malformedRequest) }
+  defer {
+    for index in 0..<contextCount { contextStorage[index] = 0 }
+  }
+  let context = UnsafeRawBufferPointer(
+    start: contextStorage.baseAddress, count: contextCount)
+  guard
+    let backendReference = keyring.derive(
+      from: parent, context: context, as: .storagePair)
+  else { return keyObjectLifecycleFailure(.operationFailed) }
+  guard
+    let objectReference = objects.install(
+      kind: .filesystem, backendReference: backendReference,
+      maximumTypeRights: maximumTypeRights, keyring: keyring,
+      volumeIdentity: identity)
+  else {
+    _ = keyring.destroy(backendReference)
+    return keyObjectLifecycleFailure(.operationFailed)
+  }
   return .derived(objectReference: objectReference)
 }
 

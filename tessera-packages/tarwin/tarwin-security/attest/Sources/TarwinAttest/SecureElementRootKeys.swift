@@ -233,13 +233,11 @@ public func installSecureElementRootKeyObject<R: SecureElementRegisters>(
     keyring.storageIsDisjoint(from: context),
     outputDisjoint(from: context, into: secret)
   else { return .malformedCustodyRequest }
-  guard objects.installationShapeValid(
+  guard objects.installationObjectShapeValid(
     kind: .hardwareRoot, keyClass: keyClass,
     maximumTypeRights: maximumTypeRights)
-  else {
-    return objects.liveCount >= objects.capacity
-      ? .objectTableFull : .malformedCustodyRequest
-  }
+  else { return .malformedCustodyRequest }
+  guard objects.liveCount < objects.capacity else { return .objectTableFull }
   guard keyring.liveCount < keyring.capacity else { return .keyringFull }
   guard
     let backendReference = installSecureElementRootKey(
@@ -326,3 +324,98 @@ public func deriveSecureElementFilesystemVolumeKeyObject<R: SecureElementRegiste
   return key
 }
 
+
+/// The result of secure-element filesystem-volume derivation directly into
+/// fixed key-object custody.
+public enum SecureElementFilesystemVolumeObjectTableDeriveResult: Equatable, Sendable {
+  /// Derivation, keyring installation and volume-bound object installation
+  /// completed. The associated value is the generation-checked key-object
+  /// reference; no raw keyring reference left the composition.
+  case installed(objectReference: UInt64)
+  /// Transfer memory is not isolated, the volume identity cannot form its
+  /// canonical derivation context, or the requested maximum rights are not
+  /// the nonexportable storage rights of a volume-bound object. No mailbox
+  /// command was sent.
+  case malformedCustodyRequest
+  /// The fixed object table has no free object row. No mailbox command was
+  /// sent.
+  case objectTableFull
+  /// The keyring has no free backend slot. No mailbox command was sent.
+  case keyringFull
+  /// The secure element or the keyring did not install the derived storage
+  /// pair. The lower transfer boundary erased scratch and installed no
+  /// partial pair.
+  case keyInstallFailed
+  /// The prevalidated object mint unexpectedly failed after keyring
+  /// installation. The backend copy was destroyed immediately rather than
+  /// escaping as unowned custody.
+  case objectInstallFailed
+}
+
+/// Derive a filesystem volume's AES-256-XTS pair from the secure element
+/// directly into fixed object custody.
+///
+/// This is the production fixed-table form of
+/// `deriveSecureElementFilesystemVolumeKeyObject`. Transfer-memory shape is
+/// validated first, including isolation of the exact canonical context and
+/// 64-byte transfer secret. Before the first mailbox command the composition
+/// then proves that a volume-bound `.filesystem` storage-pair object with
+/// `maximumTypeRights` can be represented and that both object and keyring
+/// capacity exist. Resource exhaustion therefore cannot consume the two
+/// hardware-root derivations. Because object custody admits no exported
+/// storage pair, the only valid nonzero type-rights ceiling here is exactly
+/// `.storage`.
+///
+/// The lower secure-element boundary still derives two independent halves
+/// under the canonical volume context, erases context and key transfer
+/// storage on every entered path and installs no partial pair. Success
+/// installs exactly one object carrying `identity` as exact-mount evidence
+/// and returns only its generation-checked object reference. Object use is
+/// `KernelKeyObjectTable.storageCrypt`, which repeats exact-mount, sector,
+/// rights and keyring admission at every data unit. A defensive object-install
+/// failure destroys the backend copy immediately; no raw backend authority
+/// escapes on any path.
+public func deriveSecureElementFilesystemVolumeKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  identity: FilesystemVolumeIdentity,
+  maximumTypeRights: UInt64,
+  contextStorage: UnsafeMutableRawBufferPointer,
+  keyScratch: UnsafeMutableRawBufferPointer
+) -> SecureElementFilesystemVolumeObjectTableDeriveResult {
+  let contextBytes = filesystemVolumeKeyContextByteCount()
+  let keyBytes = KeyringKeyClass.storagePair.byteCount
+  guard contextStorage.count >= contextBytes,
+    keyScratch.count >= keyBytes,
+    let contextBase = contextStorage.baseAddress,
+    let keyBase = keyScratch.baseAddress
+  else { return .malformedCustodyRequest }
+  let context = UnsafeRawBufferPointer(start: contextBase, count: contextBytes)
+  let secret = UnsafeMutableRawBufferPointer(start: keyBase, count: keyBytes)
+  guard keyring.storageIsDisjoint(from: context),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(secret)),
+    outputDisjoint(from: context, into: secret)
+  else { return .malformedCustodyRequest }
+  guard objects.installationObjectShapeValid(
+    kind: .filesystem, keyClass: .storagePair,
+    maximumTypeRights: maximumTypeRights, volumeIdentity: identity)
+  else { return .malformedCustodyRequest }
+  guard objects.liveCount < objects.capacity else { return .objectTableFull }
+  guard keyring.liveCount < keyring.capacity else { return .keyringFull }
+
+  guard
+    let backendReference = deriveSecureElementFilesystemVolumeKey(
+      secureElement: &secureElement, keyring: &keyring, identity: identity,
+      contextStorage: contextStorage, keyScratch: keyScratch)
+  else { return .keyInstallFailed }
+  guard
+    let objectReference = objects.install(
+      kind: .filesystem, backendReference: backendReference,
+      maximumTypeRights: maximumTypeRights, keyring: keyring,
+      volumeIdentity: identity)
+  else {
+    _ = keyring.destroy(backendReference)
+    return .objectInstallFailed
+  }
+  return .installed(objectReference: objectReference)
+}

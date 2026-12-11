@@ -69,6 +69,11 @@ public enum ArmPerformanceCounterInterruptServiceResult: Equatable, Sendable {
   /// The PPI could not be proved masked, so the overflow bitmap was not
   /// consumed.
   case maskFailed
+  /// The no-capture service found a pending sampling-mode session. Nothing
+  /// was consumed because restarting it without even attempting bounded
+  /// call-chain capture would silently destroy the profiling evidence the
+  /// overflow exists to produce. Use a sample-capturing service form.
+  case sampleCaptureRequired(UInt64)
   /// All admitted owners were serviced from one bitmap and delivery was
   /// proved enabled again.
   case completed(ArmPerformanceCounterSharedService)
@@ -187,12 +192,39 @@ public struct ArmPerformanceCounterInterruptRoute: Equatable, Sendable {
     binding.line.complete(machine: &interruptMachine, registerWritePolls: registerWritePolls)
   }
 
+  /// Construct the exact shared-service evidence and make the route's one
+  /// reopen decision. Foreign overflow evidence leaves the PPI masked by
+  /// absence of a completion write; a completion-write failure carries the
+  /// same exact owner evidence rather than hiding it.
+  @_semantics("tarwin.context.any")
+  private func completeSharedService<G: ArmGICPrivateInterruptMachine>(
+    pendingBits: UInt64,
+    watchdogClaim: ArmHardLockupClaim?,
+    counterSummary: ArmPerformanceCounterOverflowServiceSummary,
+    foreignOverflowBits: UInt64,
+    interruptMachine: inout G,
+    registerWritePolls: UInt32
+  ) -> ArmPerformanceCounterInterruptServiceResult {
+    let service = ArmPerformanceCounterSharedService(
+      pendingBits: pendingBits,
+      watchdogClaim: watchdogClaim,
+      counterSummary: counterSummary,
+      foreignOverflowBits: foreignOverflowBits)
+    guard service.foreignOverflowBits == 0 else { return .foreignSource(service) }
+    guard finishService(
+      interruptMachine: &interruptMachine, registerWritePolls: registerWritePolls)
+    else { return .completionFailed(service) }
+    return .completed(service)
+  }
+
   /// Service one shared generation with the two architectural owner classes
   /// this package implements. The watchdog bit and sampling registrations
   /// must be disjoint; overlap is contradictory composition ownership and is
   /// refused before hardware is touched. Foreign pending bits are reported
   /// but never acknowledged, because clearing them would destroy evidence of
-  /// an owner this route does not know.
+  /// an owner this route does not know. A pending sampling-mode counter is
+  /// refused before service: use one of the sample-capturing forms so chain
+  /// capture is at least attempted.
   @_semantics("tarwin.context.any")
   public func serviceShared<M: ArmPerformanceMonitorMachine, G: ArmGICPrivateInterruptMachine>(
     interruptID: UInt32,
@@ -217,6 +249,8 @@ public struct ArmPerformanceCounterInterruptRoute: Equatable, Sendable {
     case .pending(let bits): pending = bits
     }
 
+    let sampleRequired = router.samplingServiceRequiredBits(pendingOverflows: pending)
+    guard sampleRequired == 0 else { return .sampleCaptureRequired(sampleRequired) }
     let watchdogClaim = hardLockup?.claim(
       pendingOverflows: pending, machine: &performanceMachine)
     let summary = router.serviceOverflows(
@@ -226,17 +260,14 @@ public struct ArmPerformanceCounterInterruptRoute: Equatable, Sendable {
     case .heartbeat, .heartbeatWithoutRestart: watchdogEvidenceBit = watchdogBit
     case .anotherOverflow, nil: watchdogEvidenceBit = 0
     }
-    let service = ArmPerformanceCounterSharedService(
+    return completeSharedService(
       pendingBits: pending,
       watchdogClaim: watchdogClaim,
       counterSummary: summary,
       foreignOverflowBits: (summary.unownedOverflowBits | (pending & (UInt64(1) << 31)))
-        & ~watchdogEvidenceBit)
-    guard service.foreignOverflowBits == 0 else { return .foreignSource(service) }
-    guard finishService(
-      interruptMachine: &interruptMachine, registerWritePolls: registerWritePolls)
-    else { return .completionFailed(service) }
-    return .completed(service)
+        & ~watchdogEvidenceBit,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
   }
 
   /// Service one shared generation when the composition also owns PMCCNTR.
@@ -274,6 +305,8 @@ public struct ArmPerformanceCounterInterruptRoute: Equatable, Sendable {
     case .pending(let bits): pending = bits
     }
 
+    let sampleRequired = router.samplingServiceRequiredBits(pendingOverflows: pending)
+    guard sampleRequired == 0 else { return .sampleCaptureRequired(sampleRequired) }
     let watchdogClaim = hardLockup?.claim(
       pendingOverflows: pending, machine: &performanceMachine)
     let summary = router.serviceOverflowsWithCycleCounter(
@@ -283,16 +316,273 @@ public struct ArmPerformanceCounterInterruptRoute: Equatable, Sendable {
     case .heartbeat, .heartbeatWithoutRestart: watchdogEvidenceBit = watchdogBit
     case .anotherOverflow, nil: watchdogEvidenceBit = 0
     }
-    let service = ArmPerformanceCounterSharedService(
+    return completeSharedService(
       pendingBits: pending,
       watchdogClaim: watchdogClaim,
       counterSummary: summary,
-      foreignOverflowBits: summary.unownedOverflowBits & ~watchdogEvidenceBit)
-    guard service.foreignOverflowBits == 0 else { return .foreignSource(service) }
-    guard finishService(
-      interruptMachine: &interruptMachine, registerWritePolls: registerWritePolls)
-    else { return .completionFailed(service) }
-    return .completed(service)
+      foreignOverflowBits: summary.unownedOverflowBits & ~watchdogEvidenceBit,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+  }
+
+  /// Service one shared general-counter generation and capture bounded
+  /// frame-pointer evidence for sampling counters. The ordering is the same
+  /// as the no-capture form: the PPI is masked before PMOVSCLR is sampled,
+  /// watchdog evidence is claimed while delivery remains masked, exactly the
+  /// original bitmap is serviced, foreign evidence is never acknowledged and
+  /// the line is reopened only when every bit was attributable. A sample whose
+  /// chain cannot be captured or whose sink has no room is exact loss evidence
+  /// in the counter summary; the counter is still restarted because the
+  /// measurement boundary itself was owned.
+  @_semantics("tarwin.context.any")
+  public func serviceSharedSamples<
+    M: ArmPerformanceMonitorMachine,
+    G: ArmGICPrivateInterruptMachine,
+    C: ArmCallChainMemory,
+    S: ArmPerformanceCounterOverflowSampleSink
+  >(
+    interruptID: UInt32,
+    hardLockup: ArmHardLockupSource?,
+    router: inout ArmPerformanceCounterOverflowRouter,
+    performanceMachine: inout M,
+    interruptMachine: inout G,
+    registerWritePolls: UInt32,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C,
+    sink: inout S
+  ) -> ArmPerformanceCounterInterruptServiceResult {
+    let watchdogBit = hardLockup?.counter.bit ?? 0
+    guard watchdogBit & router.registeredCounters == 0 else { return .ownershipConflict }
+    let started = beginService(
+      interruptID: interruptID,
+      performanceMachine: &performanceMachine,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+    let pending: UInt64
+    switch started {
+    case .foreignInterrupt: return .foreignInterrupt
+    case .maskFailed: return .maskFailed
+    case .quiescent: pending = 0
+    case .pending(let bits): pending = bits
+    }
+
+    let watchdogClaim = hardLockup?.claim(
+      pendingOverflows: pending, machine: &performanceMachine)
+    let summary = router.serviceOverflowSamples(
+      pendingOverflows: pending,
+      machine: &performanceMachine,
+      frame: frame,
+      walker: walker,
+      memory: &memory,
+      sink: &sink)
+    let watchdogEvidenceBit: UInt64
+    switch watchdogClaim {
+    case .heartbeat, .heartbeatWithoutRestart: watchdogEvidenceBit = watchdogBit
+    case .anotherOverflow, nil: watchdogEvidenceBit = 0
+    }
+    return completeSharedService(
+      pendingBits: pending,
+      watchdogClaim: watchdogClaim,
+      counterSummary: summary,
+      foreignOverflowBits: (summary.unownedOverflowBits | (pending & (UInt64(1) << 31)))
+        & ~watchdogEvidenceBit,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+  }
+
+  /// Service one complete architectural overflow bitmap, including PMCCNTR,
+  /// with bounded frame-pointer capture. Bit thirty-one is owned by the
+  /// registered cycle-counter session rather than permanently foreign, while
+  /// the one masked snapshot remains the exact generation shared by watchdog,
+  /// indexed-counter and cycle-counter evidence.
+  @_semantics("tarwin.context.any")
+  public func serviceSharedSamplesWithCycleCounter<
+    M: ArmPerformanceCycleCounterMachine,
+    G: ArmGICPrivateInterruptMachine,
+    C: ArmCallChainMemory,
+    S: ArmPerformanceCounterOverflowSampleSink
+  >(
+    interruptID: UInt32,
+    hardLockup: ArmHardLockupSource?,
+    router: inout ArmPerformanceCounterOverflowRouter,
+    performanceMachine: inout M,
+    interruptMachine: inout G,
+    registerWritePolls: UInt32,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C,
+    sink: inout S
+  ) -> ArmPerformanceCounterInterruptServiceResult {
+    let watchdogBit = hardLockup?.counter.bit ?? 0
+    guard watchdogBit & router.registeredCounters == 0 else { return .ownershipConflict }
+    let started = beginService(
+      interruptID: interruptID,
+      performanceMachine: &performanceMachine,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+    let pending: UInt64
+    switch started {
+    case .foreignInterrupt: return .foreignInterrupt
+    case .maskFailed: return .maskFailed
+    case .quiescent: pending = 0
+    case .pending(let bits): pending = bits
+    }
+
+    let watchdogClaim = hardLockup?.claim(
+      pendingOverflows: pending, machine: &performanceMachine)
+    let summary = router.serviceOverflowSamplesWithCycleCounter(
+      pendingOverflows: pending,
+      machine: &performanceMachine,
+      frame: frame,
+      walker: walker,
+      memory: &memory,
+      sink: &sink)
+    let watchdogEvidenceBit: UInt64
+    switch watchdogClaim {
+    case .heartbeat, .heartbeatWithoutRestart: watchdogEvidenceBit = watchdogBit
+    case .anotherOverflow, nil: watchdogEvidenceBit = 0
+    }
+    return completeSharedService(
+      pendingBits: pending,
+      watchdogClaim: watchdogClaim,
+      counterSummary: summary,
+      foreignOverflowBits: summary.unownedOverflowBits & ~watchdogEvidenceBit,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+  }
+
+  /// Service one shared general-counter generation with ordinary frame and
+  /// FEAT_GCS corroboration. Ownership is proved before either memory
+  /// authority is touched. The guarded-control window is separate authority
+  /// because its copy-fault behavior can differ from the interrupted thread's
+  /// ordinary stack even when both describe the same sample.
+  @_semantics("tarwin.context.any")
+  public func serviceSharedSamplesWithGuardedControl<
+    M: ArmPerformanceMonitorMachine,
+    G: ArmGICPrivateInterruptMachine,
+    C: ArmCallChainMemory,
+    GC: ArmCallChainMemory,
+    S: ArmPerformanceCounterOverflowSampleSink
+  >(
+    interruptID: UInt32,
+    hardLockup: ArmHardLockupSource?,
+    router: inout ArmPerformanceCounterOverflowRouter,
+    performanceMachine: inout M,
+    interruptMachine: inout G,
+    registerWritePolls: UInt32,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C,
+    guardedWalker: ArmGuardedControlCallChainWalker,
+    guardedMemory: inout GC,
+    sink: inout S
+  ) -> ArmPerformanceCounterInterruptServiceResult {
+    let watchdogBit = hardLockup?.counter.bit ?? 0
+    guard watchdogBit & router.registeredCounters == 0 else { return .ownershipConflict }
+    let started = beginService(
+      interruptID: interruptID,
+      performanceMachine: &performanceMachine,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+    let pending: UInt64
+    switch started {
+    case .foreignInterrupt: return .foreignInterrupt
+    case .maskFailed: return .maskFailed
+    case .quiescent: pending = 0
+    case .pending(let bits): pending = bits
+    }
+
+    let watchdogClaim = hardLockup?.claim(
+      pendingOverflows: pending, machine: &performanceMachine)
+    let summary = router.serviceOverflowSamplesWithGuardedControl(
+      pendingOverflows: pending,
+      machine: &performanceMachine,
+      frame: frame,
+      walker: walker,
+      memory: &memory,
+      guardedWalker: guardedWalker,
+      guardedMemory: &guardedMemory,
+      sink: &sink)
+    let watchdogEvidenceBit: UInt64
+    switch watchdogClaim {
+    case .heartbeat, .heartbeatWithoutRestart: watchdogEvidenceBit = watchdogBit
+    case .anotherOverflow, nil: watchdogEvidenceBit = 0
+    }
+    return completeSharedService(
+      pendingBits: pending,
+      watchdogClaim: watchdogClaim,
+      counterSummary: summary,
+      foreignOverflowBits: (summary.unownedOverflowBits | (pending & (UInt64(1) << 31)))
+        & ~watchdogEvidenceBit,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+  }
+
+  /// Service the complete architectural bitmap with ordinary frame and
+  /// FEAT_GCS corroboration, including PMCCNTR. Snapshot sharing keeps
+  /// watchdog, indexed-counter and cycle-counter ownership in one hardware
+  /// generation while preserving ownership-before-memory ordering for both
+  /// chain authorities.
+  @_semantics("tarwin.context.any")
+  public func serviceSharedSamplesWithCycleCounterAndGuardedControl<
+    M: ArmPerformanceCycleCounterMachine,
+    G: ArmGICPrivateInterruptMachine,
+    C: ArmCallChainMemory,
+    GC: ArmCallChainMemory,
+    S: ArmPerformanceCounterOverflowSampleSink
+  >(
+    interruptID: UInt32,
+    hardLockup: ArmHardLockupSource?,
+    router: inout ArmPerformanceCounterOverflowRouter,
+    performanceMachine: inout M,
+    interruptMachine: inout G,
+    registerWritePolls: UInt32,
+    frame: borrowing ArmTrapFrame,
+    walker: ArmFramePointerCallChainWalker,
+    memory: inout C,
+    guardedWalker: ArmGuardedControlCallChainWalker,
+    guardedMemory: inout GC,
+    sink: inout S
+  ) -> ArmPerformanceCounterInterruptServiceResult {
+    let watchdogBit = hardLockup?.counter.bit ?? 0
+    guard watchdogBit & router.registeredCounters == 0 else { return .ownershipConflict }
+    let started = beginService(
+      interruptID: interruptID,
+      performanceMachine: &performanceMachine,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
+    let pending: UInt64
+    switch started {
+    case .foreignInterrupt: return .foreignInterrupt
+    case .maskFailed: return .maskFailed
+    case .quiescent: pending = 0
+    case .pending(let bits): pending = bits
+    }
+
+    let watchdogClaim = hardLockup?.claim(
+      pendingOverflows: pending, machine: &performanceMachine)
+    let summary = router.serviceOverflowSamplesWithCycleCounterAndGuardedControl(
+      pendingOverflows: pending,
+      machine: &performanceMachine,
+      frame: frame,
+      walker: walker,
+      memory: &memory,
+      guardedWalker: guardedWalker,
+      guardedMemory: &guardedMemory,
+      sink: &sink)
+    let watchdogEvidenceBit: UInt64
+    switch watchdogClaim {
+    case .heartbeat, .heartbeatWithoutRestart: watchdogEvidenceBit = watchdogBit
+    case .anotherOverflow, nil: watchdogEvidenceBit = 0
+    }
+    return completeSharedService(
+      pendingBits: pending,
+      watchdogClaim: watchdogClaim,
+      counterSummary: summary,
+      foreignOverflowBits: summary.unownedOverflowBits & ~watchdogEvidenceBit,
+      interruptMachine: &interruptMachine,
+      registerWritePolls: registerWritePolls)
   }
 
   /// Stop controller delivery. Counter and watchdog teardown remain separate
