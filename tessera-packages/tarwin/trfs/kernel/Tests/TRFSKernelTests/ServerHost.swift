@@ -310,17 +310,14 @@ extension CallHost {
       requests: ring.endpoint(completion: false, producer: false)!,
       replies: ring.endpoint(completion: true, producer: true)!)
     let input = bytes(stage), output = bytes(stage), watch = bytes(1024)
-    let link = MemoryServerLink(server: server, input: input, output: output, watch: watch)
-    link.state.watchEvent = { mask, object, node, cookie, name in
-      name.withUnsafeBufferPointer { bytes in
-        self.context().serverEvent(
-          volume: MemoryServer.volume, mount: MemoryServer.epoch, object: object,
-          event: UInt32(mask), node: node, cookie: cookie, name: bytes)
-      }
-    }
-    link.state.watchOverflow = {
-      self.context().serverOverflow(volume: MemoryServer.volume, mount: MemoryServer.epoch)
-    }
+    let base = MemoryServerLink(server: server, input: input, output: output, watch: watch)
+    // The production routing of the change subscription: server-originated
+    // events and overflows reach the file space and the file-memory table
+    // through the adapter a composition uses, not test-only closures.
+    let link = ServerWatchLink(
+      base: base, volume: MemoryServer.volume, mount: MemoryServer.epoch,
+      machine: Machine(host: self), space: UnsafePointer(objects.space),
+      files: UnsafePointer(objects.files), memory: UnsafePointer(memory))
     let volume = ServerVolume(
       session: session, root: 1, link: link,
       input: FsStage(id: 1, backing: 40, offset: 0, bytes: input)!,
@@ -329,9 +326,9 @@ extension CallHost {
       watch: FsStage(id: 3, backing: 42, offset: 0, bytes: watch)!)!
     served = KernelServerMount(
       volume: volume, fileSizeLimit: fileSizeLimit,
-      scratch: bytes(KernelServerMount<MemoryServerLink>.scratchBytes(bounce: bounce)))!
-    link.state.events = []
-    links = link.state
+      scratch: bytes(KernelServerMount<ServerWatchLink>.scratchBytes(bounce: bounce)))!
+    base.state.events = []
+    links = base.state
     return server
   }
 }

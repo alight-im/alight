@@ -371,6 +371,29 @@ final class PumpListenerChainStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one pump's UDP demultiplexing chains (decision
+/// NET-151). Kernel composition measures `PumpDatagramChains` inside its
+/// fixed pump image; this owner lets the hosted pump use exact fixed memory
+/// rather than one dictionary of growing arrays per family and port.
+final class PumpDatagramChainStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let chains: PumpDatagramChains
+
+  init?(capacity: Int) {
+    guard let needed = PumpDatagramChains.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let chains = PumpDatagramChains(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.chains = chains
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's fixed listener-object table (decision
 /// NET-144). Kernel composition measures the object bytes and index words
 /// inside its fixed pump image; this owner lets the hosted pump place every

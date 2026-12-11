@@ -112,11 +112,13 @@ public final class NetPump {
   private let loopbackStore: LoopbackQueueStore
   private let loopbackQueue: LoopbackQueue
   /// Registered UDP mailboxes by koid. Input demux indexes them by
-  /// family+destination port: a packet never scans unrelated endpoints,
-  /// while the per-key registration-order array preserves overlapping-bind
-  /// and multicast replication order exactly.
+  /// family+destination port in fixed owner memory (decision NET-151): a
+  /// packet never scans unrelated endpoints, while each exact key's
+  /// registration-order chain preserves overlapping-bind and multicast
+  /// replication order exactly. The hosted store only retains that memory.
   private var mailboxes: [UInt64: UdpMailbox] = [:]
-  private var mailboxDemuxIndex: [UInt32: [UInt64]] = [:]
+  private let datagramChainStore: PumpDatagramChainStore
+  private let datagramChains: PumpDatagramChains
   /// Exact input tuple of one raw tap registration. Local is the bound
   /// address itself; all-zero is the wildcard binding by endpoint contract.
   private struct RawDemuxKey: Hashable {
@@ -384,12 +386,18 @@ public final class NetPump {
   /// `tryAddListener` refuses beyond this explicit memory rather than
   /// growing it dynamically. Background membership uses the same measured
   /// listener geometry beside connection capacity (decision NET-145).
+  ///
+  /// `datagramCapacity` is the fixed simultaneous-mailbox geometry of UDP
+  /// demultiplexing (decision NET-151). Worker composition passes endpoint
+  /// admission exactly, so endpoint geometry makes registration failure
+  /// impossible; direct hosted composition must pass its measured mailbox
+  /// population and observe `addMailbox`'s refusal.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
     connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
     loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
-    listenerCapacity: Int = 1024
+    listenerCapacity: Int = 1024, datagramCapacity: Int = 1024
   ) {
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
@@ -425,6 +433,10 @@ public final class NetPump {
     else { preconditionFailure("pump traffic-mark memory does not format") }
     self.trafficMarkStore = trafficMarkStore
     trafficMarks = trafficMarkStore.marks
+    guard let datagramChainStore = PumpDatagramChainStore(capacity: datagramCapacity)
+    else { preconditionFailure("pump datagram-chain memory does not format") }
+    self.datagramChainStore = datagramChainStore
+    datagramChains = datagramChainStore.chains
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
@@ -1704,18 +1716,18 @@ public final class NetPump {
       guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
       else { return .noTuple }
       var matched = false, filtered = false
-      for koid in udpMailboxCandidates(family: error.originalFamily, port: sourcePort) {
-        guard let mailbox = mailboxes[koid], !mailbox.closed else { continue }
+      datagramChains.forEach(family: error.originalFamily, port: sourcePort) { koid in
+        guard let mailbox = mailboxes[koid], !mailbox.closed else { return true }
         let binding = mailbox.binding
         // The quoted packet is one this endpoint sent: its source is the
         // mailbox's local, its destination the peer. A fixed peer must
         // match exactly; an unbound local matches any source address.
         guard udpWireMatch(binding.local, wire: error.originalSource, dualStack: binding.dualStack)
-        else { continue }
+        else { return true }
         if !binding.peer.isEmpty || binding.peerPort != 0 {
           guard binding.peerPort == destinationPort,
             udpWireMatch(binding.peer, wire: error.originalDestination, dualStack: binding.dualStack)
-          else { continue }
+          else { return true }
         }
         signalObjects.insert(.datagram(koid))
         switch udpIcmpErrorClass(family: error.family, kind: error.kind) {
@@ -1737,6 +1749,7 @@ public final class NetPump {
           // surface and do not fail datagram operations here.
           break
         }
+        return true
       }
       return matched ? .udpNotified : filtered ? .udpFiltered : .noMailbox
     }
@@ -1779,53 +1792,49 @@ public final class NetPump {
     mailboxes[koid]?.takeIcmpError()
   }
 
-  /// Family is part of the demux key: equal port numbers in IPv4 and IPv6
-  /// are unrelated endpoint namespaces, and an ICMP error quoting one family
-  /// must never notify an endpoint of the other.
-  private func udpDemuxKey(family: IpFamily, port: UInt16) -> UInt32 {
-    (family == .v4 ? 0 : 0x0001_0000) | UInt32(port)
-  }
-
-  private func udpMailboxCandidates(family: IpFamily, port: UInt16) -> [UInt64] {
-    mailboxDemuxIndex[udpDemuxKey(family: family, port: port)] ?? []
-  }
-
-  private func udpDemuxFamilies(_ binding: UdpEndpoint) -> [IpFamily] {
-    binding.family == .v6 && binding.dualStack ? [.v6, .v4] : [binding.family]
-  }
-
-  private func udpDemuxKeys(_ binding: UdpEndpoint) -> [UInt32] {
-    udpDemuxFamilies(binding).map { udpDemuxKey(family: $0, port: binding.port) }
-  }
-
-  private func removeMailboxFromDemuxIndex(_ mailbox: UdpMailbox) {
-    for key in udpDemuxKeys(mailbox.binding) {
-      guard var koids = mailboxDemuxIndex[key],
-        let position = koids.firstIndex(of: mailbox.koid)
-      else { continue }
-      koids.remove(at: position)
-      if koids.isEmpty { mailboxDemuxIndex.removeValue(forKey: key) } else { mailboxDemuxIndex[key] = koids }
+  /// Fixed chains carry registration-order candidates of one exact family
+  /// and port. Input walks them in place, so candidate discovery itself
+  /// allocates nothing and never scans unrelated bindings.
+  ///
+  /// This is the family membership of one binding in those chains.
+  /// Equal port numbers in IPv4 and IPv6 remain unrelated namespaces; only
+  /// a dual-stack IPv6 binding joins both chains.
+  private func udpDemuxMask(_ binding: UdpEndpoint) -> UInt64 {
+    if binding.family == .v6 && binding.dualStack {
+      return PumpDatagramChains.v4Mask | PumpDatagramChains.v6Mask
     }
+    return binding.family == .v4 ? PumpDatagramChains.v4Mask : PumpDatagramChains.v6Mask
+  }
+
+  private func insertMailboxIntoDemux(_ mailbox: UdpMailbox) -> Bool {
+    datagramChains.append(
+      mailbox.koid, port: mailbox.binding.port, families: udpDemuxMask(mailbox.binding))
   }
 
   /// Register a mailbox for input demux. Keyed by koid; registration order
   /// inside one family+port candidate set is demux order. Replacement of a
-  /// koid retires the old binding's index entry before installing the new one.
-  public func addMailbox(_ mailbox: UdpMailbox) {
-    let keys = udpDemuxKeys(mailbox.binding)
+  /// koid retires the old binding's chain position before installing the new
+  /// one, exactly as the array index did. False means the koid is new and
+  /// fixed demultiplexing memory is full; replacement reuses the node slot
+  /// it just vacated, so capacity cannot refuse it.
+  @discardableResult
+  public func addMailbox(_ mailbox: UdpMailbox) -> Bool {
+    let mask = udpDemuxMask(mailbox.binding)
     if let existing = mailboxes[mailbox.koid] {
-      if udpDemuxKeys(existing.binding) == keys {
-        // Same koid and same demux key: replacing the object does not disturb
+      if udpDemuxMask(existing.binding) == mask && existing.binding.port == mailbox.binding.port {
+        // Same koid and same demux keys: replacing the object does not disturb
         // its existing registration-order position.
         mailboxes[mailbox.koid] = mailbox
-        return
+        return true
       }
-      removeMailboxFromDemuxIndex(existing)
+      _ = datagramChains.remove(existing.koid)
+      guard insertMailboxIntoDemux(mailbox) else { preconditionFailure() }
+      mailboxes[mailbox.koid] = mailbox
+      return true
     }
+    guard insertMailboxIntoDemux(mailbox) else { return false }
     mailboxes[mailbox.koid] = mailbox
-    for key in keys {
-      mailboxDemuxIndex[key, default: []].append(mailbox.koid)
-    }
+    return true
   }
 
   /// Live lookup for composition seams resolving endpoint objects to
@@ -1833,7 +1842,7 @@ public final class NetPump {
   public func mailbox(_ koid: UInt64) -> UdpMailbox? { mailboxes[koid] }
 
   public func removeMailbox(_ koid: UInt64) {
-    if let mailbox = mailboxes[koid] { removeMailboxFromDemuxIndex(mailbox) }
+    if mailboxes[koid] != nil { _ = datagramChains.remove(koid) }
     mailboxes[koid] = nil
   }
 
@@ -1860,8 +1869,9 @@ public final class NetPump {
     let replicating =
       v4 ? (ip[16] & 0xf0 == 224 || ip[16] == 255) : ip[24] == 0xff
     var best: DatagramAdmission = .ignored
-    for koid in udpMailboxCandidates(family: datagram.family, port: datagram.destinationPort) {
-      guard let mailbox = mailboxes[koid] else { continue }
+    var immediate: DatagramAdmission?
+    datagramChains.forEach(family: datagram.family, port: datagram.destinationPort) { koid in
+      guard let mailbox = mailboxes[koid] else { return true }
       let result: DatagramAdmission
       if let endpointFilter {
         // The mailbox asks only for a datagram its binding matched; a
@@ -1879,12 +1889,16 @@ public final class NetPump {
       }
       if result != .ignored {
         signalObjects.insert(.datagram(koid))
-        if !replicating { return result }
+        if !replicating {
+          immediate = result
+          return false
+        }
         if case .queued = result { best = .queued }
         if best == .ignored { best = result }
       }
+      return true
     }
-    return best
+    return immediate ?? best
   }
 
   /// Paced UDP egress: encode and publish through the same departure-time

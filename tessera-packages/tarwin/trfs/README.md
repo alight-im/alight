@@ -200,6 +200,13 @@ the optional service, and malformed event bytes end the volume. The mount's
 link delivers those facts through `KernelFileContext.serverEvent` and
 `serverOverflow`: direct watches receive the event, recursive watches
 rescan, and a server overflow rescans every Watch of the mount.
+`KernelServerWatchLink` (`kernel/Sources/TRFSKernel/KernelServerWatchLink.swift`)
+is the production form of that delivery: an `FsServerLink` decorator bound
+once per mount to the volume number, epoch, pinned object space, file space
+and file-memory table, forwarding grant, revoke, notify, wait and the
+section 27.3 request events to the decorated link unchanged while exact
+content and attribute events end the file's current file-memory version
+before the fact is posted.
 
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
 drives a real folder through the host-folder server, whose regular files,

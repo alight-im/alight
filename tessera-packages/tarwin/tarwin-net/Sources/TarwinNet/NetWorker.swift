@@ -251,7 +251,8 @@ public final class NetWorker {
     let loopbackFrameBytes = min(65_535, max(2048, Int(linkMtu)))
     pump = NetPump(
       capacity: capacity, demuxKey: (word(), word()),
-      loopbackPackets: 64, loopbackBytes: 64 * loopbackFrameBytes)
+      loopbackPackets: 64, loopbackBytes: 64 * loopbackFrameBytes,
+      datagramCapacity: endpointLimit)
     // Every promoted stream occupies one connection-table slot until it is
     // accepted or reset, so the table capacity is the exact worst-case accept
     // queue size. Sizing it once makes the worker's promotion memory fixed
@@ -2480,12 +2481,12 @@ public final class NetWorker {
         receiveBudget: receiveBytes, sendBudget: sendBytes)
     else { return .invalidTuple }
     mailbox.checksumOffload = pump.udpChecksumOffload
+    guard pump.addMailbox(mailbox) else { return .tableFull }
     mutateEndpointOptions(koid) { state in
       if state.datagramReceiveBuffer == nil { state.datagramReceiveBuffer = UInt32(bytes) }
       if state.datagramSendBuffer == nil { state.datagramSendBuffer = UInt32(bytes) }
     }
     mailbox.receiveErrorQueue = options.receiveErrorQueue
-    pump.addMailbox(mailbox)
     setBoundTuple(koid, local: local, port: port)
     claimPort(koid, local: local, port: port)
     if let shadow {

@@ -38,6 +38,10 @@ final class MemoryDisk: TrfsMedia {
   func flush() -> Bool { true }
 }
 
+/// The server-mount link the harness mounts with: the in-memory link behind
+/// the production watch-event routing adapter a composition uses.
+typealias ServerWatchLink = KernelServerWatchLink<MemoryServerLink, CallHost.Machine>
+
 /// A kernel around one mounted volume, for one calling thread: a process
 /// with a handle table, a completion port, user memory, memory objects and
 /// the file space, wired as a kernel wires them (`destroy` of a Node, File
@@ -54,7 +58,7 @@ final class CallHost {
   var port: CompletionPort
   var mounted: KernelMount<MemoryDisk>?
   /// A file-system server's volume, when a test mounted one (`serve`).
-  var served: KernelServerMount<MemoryServerLink>?
+  var served: KernelServerMount<ServerWatchLink>?
   var memories: [UInt64: UnsafeMutableRawBufferPointer] = [:]
   var containers: [String: SharedContainerLookup] = [:]
   var paths: [UInt64: String] = [:]
@@ -310,7 +314,7 @@ final class CallHost {
       return result
     }
     func withServer<R>(
-      volume: UInt64, mount: UInt64, _ body: (inout KernelServerMount<MemoryServerLink>) -> R
+      volume: UInt64, mount: UInt64, _ body: (inout KernelServerMount<ServerWatchLink>) -> R
     ) -> R? {
       guard volume == MemoryServer.volume, mount == MemoryServer.epoch,
         var taken = host.served.take()

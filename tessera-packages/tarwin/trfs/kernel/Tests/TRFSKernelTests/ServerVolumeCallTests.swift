@@ -404,6 +404,31 @@ final class ServerVolumeCallTests: XCTestCase {
     }
   }
 
+  /// The production watch-routing link the mount is built over
+  /// (`KernelServerWatchLink`) forwards the ring pair's operations to the
+  /// decorated link unchanged: the server's accesses are granted and
+  /// revoked exactly, and the section 27.3 request and completion events
+  /// of one lookup reach the observer in order.
+  func testTheWatchRoutingLinkForwardsPairOperationsAndRequestEvents() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "present", bytes: "bytes")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    XCTAssertEqual(lookup(&c, root, "present").error, 0)
+    let events = host.links?.events ?? []
+    guard case .request(let volume, let epoch, _) = events.first,
+      case .completion(_, _, _, let status, _) = events.last
+    else {
+      return XCTFail("the request and its completion did not reach the observer")
+    }
+    XCTAssertEqual(volume, MemoryServer.volume)
+    XCTAssertEqual(epoch, MemoryServer.epoch)
+    XCTAssertEqual(status, .ok)
+    XCTAssertEqual(host.links?.refused, 0)
+    XCTAssertEqual(host.links?.granted.isEmpty, true, "the server kept no access to a stage")
+  }
+
   /// Rename modes over the wire (decision ST-083): no-replace is enforced
   /// by the server, replace displaces a file, and an exchange swaps the
   /// inode identities of two files in one request.
