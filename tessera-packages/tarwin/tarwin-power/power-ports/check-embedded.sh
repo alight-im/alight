@@ -6,8 +6,11 @@
 # rv64 firmware calls. It does not link or boot a kernel (the probes under
 # `tests/` do that on every architecture: `tests/Rv64PerformanceProbe`
 # boots the rv64 CPPC performance boundary, `tests/Aarch64PerformanceProbe`
-# boots the memory-mapped performance port and `tests/X64PerformanceProbe`
-# boots the x64 model-specific-register port).
+# boots the memory-mapped performance port, `tests/X64PerformanceProbe`
+# boots the x64 model-specific-register port and
+# `tests/Aarch64SystemPowerProbe` boots the PSCI terminal-power boundary and
+# `tests/Rv64SystemPowerProbe` boots the SBI terminal-power boundary and
+# `tests/X64SystemPowerProbe` boots the ACPI terminal-power boundary).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
