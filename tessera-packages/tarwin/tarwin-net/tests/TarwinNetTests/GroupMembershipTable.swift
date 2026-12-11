@@ -276,3 +276,76 @@ final class GroupMembershipTableTests: XCTestCase {
     XCTAssertLessThanOrEqual(many, few * 4 + .milliseconds(2))
   }
 }
+
+
+/// The fixed per-interface membership registry: exact interface keys,
+/// slot exhaustion and release, formatting persistence and measured storage.
+final class GroupMembershipSetTests: XCTestCase {
+  private let host = NetAddress(v4: 0xc000_0202)
+  private func group(_ n: Int) -> NetAddress { NetAddress(v4: 0xef01_0000 + UInt32(n)) }
+
+  private func withSet(
+    interfaces: Int = 2, groups: Int = 2,
+    _ body: (GroupMembershipSet, UnsafeMutableRawBufferPointer) -> Void
+  ) {
+    let needed = GroupMembershipSet.storageWords(interfaces: interfaces, groups: groups, sources: 4)!
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    words.initialize(repeating: 0xdead_beef_dead_beef)
+    let scratch = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: GroupMembershipTable.packetBytes(.v4), alignment: 8)
+    defer {
+      words.deallocate()
+      scratch.deallocate()
+    }
+    body(
+      GroupMembershipSet(
+        formatting: words, family: .v4, interfaces: interfaces, groups: groups, sources: 4,
+        seed: 19)!, scratch)
+  }
+
+  func testInterfaceSlotsAreExactAndReusable() {
+    withSet { set, scratch in
+      let first = set.ensure(interface: 7, source: host)
+      XCTAssertNotNil(first)
+      XCTAssertEqual(
+        first?.join(group(1), at: 0, scratch: scratch, random: { $0 }, emit: { _, _, _ in }),
+        .joined)
+      XCTAssertNotNil(set.ensure(interface: 8, source: host))
+      XCTAssertNil(set.ensure(interface: 9, source: host))
+      XCTAssertEqual(set.count, 2)
+      XCTAssertTrue(set.release(interface: 7))
+      XCTAssertNil(set.table(for: 7))
+      XCTAssertNotNil(set.ensure(interface: 9, source: host))
+      XCTAssertEqual(set.count, 2)
+    }
+  }
+
+  func testAttachPreservesInterfaceMembershipState() {
+    let needed = GroupMembershipSet.storageWords(interfaces: 2, groups: 2, sources: 4)!
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    let scratch = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: GroupMembershipTable.packetBytes(.v4), alignment: 8)
+    defer {
+      words.deallocate()
+      scratch.deallocate()
+    }
+    let set = GroupMembershipSet(
+      formatting: words, family: .v4, interfaces: 2, groups: 2, sources: 4, seed: 19)!
+    let table = set.ensure(interface: 7, source: host)
+    XCTAssertEqual(
+      table?.join(group(1), at: 0, scratch: scratch, random: { $0 }, emit: { _, _, _ in }),
+      .joined)
+    let attached = GroupMembershipSet(attaching: words)
+    XCTAssertEqual(attached?.count, 1)
+    XCTAssertEqual(attached?.table(for: 7)?.isJoined(group(1)), true)
+    XCTAssertNil(attached?.table(for: 8))
+  }
+
+  func testWrongFamilySourceDoesNotConsumeAnInterfaceSlot() {
+    withSet { set, _ in
+      XCTAssertNil(set.ensure(interface: 7, source: NetAddress(v6High: 0xfe80, low: 1)))
+      XCTAssertEqual(set.count, 0)
+      XCTAssertNotNil(set.ensure(interface: 7, source: host))
+    }
+  }
+}

@@ -3332,6 +3332,71 @@ public struct GroupMembership {
   }
 }
 
+
+// MARK: - Pump multicast membership ownership
+
+/// The hosted owner of one family of a pump's interface membership tables
+/// (decision NET-160). Kernel composition measures `GroupMembershipSet`
+/// beside the interface geometry whose control state it can hold; this owner
+/// retains exactly those measured words instead of growing one hosted table
+/// whenever another group is joined.
+final class GroupMembershipSetStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let set: GroupMembershipSet
+
+  init?(family: IpFamily, interfaces: Int, groups: Int, sources: Int, seed: UInt64) {
+    guard let needed = GroupMembershipSet.storageWords(
+      interfaces: interfaces, groups: groups, sources: sources)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard
+      let set = GroupMembershipSet(
+        formatting: words, family: family, interfaces: interfaces, groups: groups,
+        sources: sources, seed: seed)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.set = set
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// Fixed wire-side multicast control memory of one pump. A worker serves one
+/// interface generation and passes one; direct hosted compositions pass the
+/// number of interfaces they really serve. Group capacity is explicit because
+/// fixed memory can never stay consistent with an unlimited number of distinct
+/// joined groups. One scratch frame is shared by the serialized pump: control
+/// emission is synchronous and the packet is copied into egress before the
+/// operation returns.
+final class PumpMembershipStore {
+  private let v4Store: GroupMembershipSetStore
+  private let v6Store: GroupMembershipSetStore
+  let scratch: UnsafeMutableRawBufferPointer
+
+  init?(interfaces: Int, groups: Int, sources: Int, seed: UInt64) {
+    guard
+      let v4Store = GroupMembershipSetStore(
+        family: .v4, interfaces: interfaces, groups: groups, sources: sources, seed: seed),
+      let v6Store = GroupMembershipSetStore(
+        family: .v6, interfaces: interfaces, groups: groups, sources: sources,
+        seed: seed ^ 0x9e37_79b9_7f4a_7c15)
+    else { return nil }
+    self.v4Store = v4Store
+    self.v6Store = v6Store
+    scratch = .allocate(byteCount: GroupMembershipTable.packetBytes(.v6), alignment: 8)
+  }
+
+  deinit { scratch.deallocate() }
+
+  func set(for family: IpFamily) -> GroupMembershipSet {
+    family == .v4 ? v4Store.set : v6Store.set
+  }
+
+}
+
 // MARK: - Neighbor runtime (array form of NdRuntime.swift)
 
 /// `NeighborRuntime` owning its cache, its address table and its frame

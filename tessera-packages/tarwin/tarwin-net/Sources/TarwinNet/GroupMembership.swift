@@ -1246,3 +1246,231 @@ public struct GroupMembershipTable {
     return true
   }
 }
+
+
+/// Fixed host-membership tables for one address family across a bounded
+/// interface population. Each interface that speaks IGMP or MLD receives at
+/// most one `GroupMembershipTable`; the table is formatted lazily on first
+/// use so an interface with no multicast control state costs only index
+/// presence, while every table it can occupy is already measured in the
+/// owner's storage. Releasing an idle interface returns its slot to the free
+/// chain. Copies of this value name the same storage.
+///
+/// The interface index is exact, not a hash: `WordMap` resolves the slot in
+/// a short probe however many unrelated interfaces exist. Interface numbers
+/// use the full sixty-four-bit namespace. Storage layout is a header, the
+/// `WordMap`, then uniform table storage for every simultaneous interface.
+/// The first word of a free table slot chains the next free slot; formatting
+/// a table overwrites it.
+public struct GroupMembershipSet {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let map: WordMap
+  public let family: IpFamily
+  public let interfaceCapacity: Int
+  public let groupCapacity: Int
+  public let sourceCapacity: Int
+  private let tableWords: Int
+  private let tableBase: Int
+
+  private static let header = 6
+  private static let hCapacity = 0, hGroups = 1, hSources = 2, hFree = 3
+  private static let hSeed = 4, hFamily = 5
+
+  /// The largest simultaneous-interface geometry one set can describe.
+  /// Beyond this the index itself is outside `WordMap`'s contract; practical
+  /// compositions are far smaller because every interface slot measures a
+  /// complete membership table.
+  public static var interfaceCapacityLimit: Int { WordMap.capacityLimit }
+
+  /// Words of storage for `interfaces` simultaneous interface states, each
+  /// able to hold `groups` multicast groups and `sources` query sources.
+  /// Nil for arithmetic outside the component tables' contracts.
+  public static func storageWords(interfaces: Int, groups: Int, sources: Int) -> Int? {
+    guard interfaces >= 1, interfaces <= interfaceCapacityLimit,
+      let mapWords = WordMap.storageWords(capacity: interfaces, valueWords: 1),
+      let oneTable = GroupMembershipTable.storageWords(capacity: groups, sources: sources)
+    else { return nil }
+    let (tables, tableOverflow) = oneTable.multipliedReportingOverflow(by: interfaces)
+    let (withMap, mapOverflow) = mapWords.addingReportingOverflow(tables)
+    let (total, headerOverflow) = withMap.addingReportingOverflow(header)
+    guard !tableOverflow, !mapOverflow, !headerOverflow else { return nil }
+    return total
+  }
+
+  private static func mapWords(interfaces: Int) -> Int? {
+    WordMap.storageWords(capacity: interfaces, valueWords: 1)
+  }
+
+  private static func firstTable(interfaces: Int) -> Int? {
+    guard let map = mapWords(interfaces: interfaces) else { return nil }
+    let (at, overflow) = map.addingReportingOverflow(header)
+    return overflow ? nil : at
+  }
+
+  /// Format `storage` as an empty set. `seed` keys each membership table,
+  /// mixed with the exact interface number so interfaces do not share probe
+  /// chains. Nil when the geometry or storage length is outside
+  /// `storageWords(interfaces:groups:sources:)`.
+  public init?(
+    formatting storage: UnsafeMutableBufferPointer<UInt64>, family: IpFamily,
+    interfaces: Int, groups: Int, sources: Int, seed: UInt64
+  ) {
+    guard let needed = Self.storageWords(interfaces: interfaces, groups: groups, sources: sources),
+      storage.count >= needed, let oneTable = GroupMembershipTable.storageWords(
+        capacity: groups, sources: sources), let first = Self.firstTable(interfaces: interfaces),
+      let mapByteCount = Self.mapWords(interfaces: interfaces)
+    else { return nil }
+    for i in 0..<needed { storage[i] = 0 }
+    guard
+      let map = WordMap(
+        formatting: UnsafeMutableBufferPointer(
+          rebasing: storage[Self.header..<Self.header + mapByteCount]),
+        capacity: interfaces, valueWords: 1)
+    else { return nil }
+    words = storage
+    self.map = map
+    self.family = family
+    interfaceCapacity = interfaces
+    groupCapacity = groups
+    sourceCapacity = sources
+    tableWords = oneTable
+    tableBase = first
+    words[Self.hCapacity] = UInt64(interfaces)
+    words[Self.hGroups] = UInt64(groups)
+    words[Self.hSources] = UInt64(sources)
+    words[Self.hSeed] = seed
+    words[Self.hFamily] = family == .v4 ? 4 : 6
+    var slot = interfaces
+    while slot > 0 {
+      slot -= 1
+      let at = first + slot * oneTable
+      words[at] = slot + 1 < interfaces ? UInt64(slot + 2) : 0
+      if slot == 0 { words[Self.hFree] = 1 }
+    }
+  }
+
+  /// Use `storage` a set was formatted in. Nil when its header, index or
+  /// measured table geometry does not fit the storage.
+  public init?(attaching storage: UnsafeMutableBufferPointer<UInt64>) {
+    guard storage.count >= Self.header,
+      storage[Self.hFamily] == 4 || storage[Self.hFamily] == 6,
+      storage[Self.hCapacity] >= 1, storage[Self.hCapacity] <= UInt64(Self.interfaceCapacityLimit),
+      storage[Self.hGroups] <= UInt64(GroupMembershipTable.capacityLimit),
+      storage[Self.hSources] <= UInt64(GroupMembershipTable.capacityLimit)
+    else { return nil }
+    let interfaces = Int(storage[Self.hCapacity])
+    let groups = Int(storage[Self.hGroups])
+    let sources = Int(storage[Self.hSources])
+    guard let needed = Self.storageWords(interfaces: interfaces, groups: groups, sources: sources),
+      storage.count >= needed, let oneTable = GroupMembershipTable.storageWords(
+        capacity: groups, sources: sources), let first = Self.firstTable(interfaces: interfaces),
+      let mapByteCount = Self.mapWords(interfaces: interfaces),
+      let map = WordMap(
+        attaching: UnsafeMutableBufferPointer(
+          rebasing: storage[Self.header..<Self.header + mapByteCount])),
+      map.capacity == interfaces, map.valueWords == 1,
+      storage[Self.hFree] <= UInt64(interfaces)
+    else { return nil }
+    words = storage
+    self.map = map
+    family = storage[Self.hFamily] == 4 ? .v4 : .v6
+    interfaceCapacity = interfaces
+    groupCapacity = groups
+    sourceCapacity = sources
+    tableWords = oneTable
+    tableBase = first
+    var coherent = true
+    map.forEachPosition { position in
+      let slot = map[position, 0]
+      guard slot >= 1 && slot <= UInt64(interfaces) else {
+        coherent = false
+        return
+      }
+      let at = first + (Int(slot) - 1) * oneTable
+      if GroupMembershipTable(
+        attaching: UnsafeMutableBufferPointer(rebasing: storage[at..<at + oneTable])) == nil
+      {
+        coherent = false
+      }
+    }
+    guard coherent else { return nil }
+  }
+
+  public var count: Int { map.count }
+
+  // Invariant for the slot accessors below: values in the map are slot
+  // numbers plus one, formatting linked exactly `interfaceCapacity` slots,
+  // and both initializers proved the table memory fits the storage.
+  private func tableAt(_ slot: Int) -> UnsafeMutableBufferPointer<UInt64> {
+    let at = tableBase + slot * tableWords
+    return UnsafeMutableBufferPointer(rebasing: words[at..<at + tableWords])
+  }
+
+  private func tableSeed(_ interface: UInt64) -> UInt64 {
+    words[Self.hSeed] ^ (interface &* 0x9e37_79b9_7f4a_7c15)
+  }
+
+  /// The membership table of `interface`, when one is formatted.
+  public func table(for interface: UInt64) -> GroupMembershipTable? {
+    guard let position = map.position(of: interface) else { return nil }
+    let slot = Int(map[position, 0]) - 1
+    return GroupMembershipTable(attaching: tableAt(slot))
+  }
+
+  /// The table of `interface`, formatting a free slot with `source` when
+  /// the interface has none. Nil means every simultaneous-interface slot is
+  /// already owned; nothing changes in that case.
+  public func ensure(interface: UInt64, source: NetAddress) -> GroupMembershipTable? {
+    if let held = table(for: interface) { return held }
+    guard source.family == family, let position = map.insert(interface) else { return nil }
+    guard words[Self.hFree] != 0 else {
+      _ = map.remove(interface)
+      return nil
+    }
+    let slot = Int(words[Self.hFree]) - 1
+    let storage = tableAt(slot)
+    words[Self.hFree] = storage[0]
+    guard
+      let table = GroupMembershipTable(
+        formatting: storage, family: family, source: source, capacity: groupCapacity,
+        sources: sourceCapacity, seed: tableSeed(interface))
+    else { preconditionFailure() }
+    map[position, 0] = UInt64(slot + 1)
+    return table
+  }
+
+  /// Release the interface's table slot. False when it has none. The wire
+  /// state owner decides idleness; this operation only makes memory reusable.
+  @discardableResult
+  public func release(interface: UInt64) -> Bool {
+    guard let position = map.position(of: interface) else { return false }
+    let slot = Int(map[position, 0]) - 1
+    _ = map.remove(interface)
+    let at = tableBase + slot * tableWords
+    words[at] = words[Self.hFree]
+    words[Self.hFree] = UInt64(slot + 1)
+    return true
+  }
+
+  /// Visit every live interface exactly once with its table. Positions are
+  /// probe order rather than interface or creation order; multicast control
+  /// ordering is per-interface, so this aggregate order is not semantic. The
+  /// closure must not insert or release interfaces during the walk.
+  public func forEach(_ body: (UInt64, GroupMembershipTable) -> Void) {
+    map.forEachPosition { position in
+      let slot = Int(map[position, 0]) - 1
+      if let table = GroupMembershipTable(attaching: tableAt(slot)) {
+        body(map.key(at: position), table)
+      }
+    }
+  }
+
+  /// The earliest timer owed by any live interface, if any.
+  public var nextDeadline: UInt64? {
+    var next: UInt64?
+    forEach { _, table in
+      if let due = table.nextDeadline { next = min(next ?? due, due) }
+    }
+    return next
+  }
+}

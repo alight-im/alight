@@ -185,14 +185,14 @@ final class PumpSignalTableBenchmarkTests: XCTestCase {
         for _ in 0..<5 {
           table.removeAll()
           let start = Self.nanoseconds()
-          for round in 0..<100_000 {
+          for round in 0..<131_072 {
             let id = UInt64(round % objects)
             XCTAssertTrue(table.mark(id, mask: PumpSignalTable.connectionMask))
             if table.mask(of: id) != 0 { held &+= 1 }
           }
           best = min(best, Self.nanoseconds() - start)
         }
-        XCTAssertEqual(held, 500_000)
+        XCTAssertEqual(held, 655_360)
         XCTAssertEqual(table.count, objects)
         return best
       }

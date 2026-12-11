@@ -178,13 +178,13 @@ public final class NetPump {
   /// destination is stronger than the RFC 8200 per-(source,destination)
   /// uniqueness requirement; composition entropy chooses its starting point.
   private var ipv6FragmentIdentification: UInt32 = 0
-  /// IGMP/MLD host state per interface, keyed by interface number. Created
-  /// lazily on first join; reports and leaves emit paced like all egress.
-  private struct MembershipKey: Hashable {
-    var interface: UInt64
-    var family: IpFamily
-  }
-  private var memberships: [MembershipKey: GroupMembership] = [:]
+  /// IGMP/MLD host state per interface in fixed owner memory (decision
+  /// NET-160). Tables are created lazily inside premeasured interface slots;
+  /// reports and leaves emit paced like all egress, and an idle interface
+  /// releases its slot without ever growing storage with group count.
+  private let membershipStore: PumpMembershipStore
+  private let membershipV4: GroupMembershipSet
+  private let membershipV6: GroupMembershipSet
   /// Uniform value in [0, bound) for query-response delays (RFC 2236 §3,
   /// RFC 2710 §4). Composition installs its entropy source; the default
   /// spreads responses without one.
@@ -420,13 +420,25 @@ public final class NetPump {
   /// composition passes endpoint admission plus connection capacity:
   /// endpoint-owned sessions can outlive every subflow while the connection
   /// table additionally holds unaccepted or joined sessions.
+  ///
+  /// `membershipInterfaceCapacity`, `membershipGroupCapacity` and
+  /// `membershipSourceCapacity` are the fixed wire-side multicast-control
+  /// geometry (decision NET-160). The first is simultaneous interfaces per
+  /// address family, not interface-family pairs; a worker serving one
+  /// interface passes one. Group capacity counts distinct joined groups in
+  /// one interface's host table, not endpoint membership references; joining
+  /// beyond it is refused honestly. Source capacity bounds the addresses a
+  /// group-and-source query can carry before the table answers for the whole
+  /// group, and 1024 is the mechanism's completeness threshold.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
     connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
     loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
     listenerCapacity: Int = 1024, datagramCapacity: Int = 1024, rawCapacity: Int = 1024,
-    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024, sessionCapacity: Int = 1024
+    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024, sessionCapacity: Int = 1024,
+    membershipInterfaceCapacity: Int = 8, membershipGroupCapacity: Int = 1024,
+    membershipSourceCapacity: Int = 1024
   ) {
     self.sessionCapacity = sessionCapacity
     table = ConnectionTable(
@@ -441,6 +453,14 @@ public final class NetPump {
     let foldedEntropy = demuxKey.0 ^ (demuxKey.1 &* 0x9e37_79b9_7f4a_7c15)
     ipv6FragmentIdentification = UInt32(
       truncatingIfNeeded: foldedEntropy ^ (foldedEntropy >> 32))
+    guard
+      let membershipStore = PumpMembershipStore(
+        interfaces: membershipInterfaceCapacity, groups: membershipGroupCapacity,
+        sources: membershipSourceCapacity, seed: foldedEntropy)
+    else { preconditionFailure("pump multicast memory does not format") }
+    self.membershipStore = membershipStore
+    membershipV4 = membershipStore.set(for: .v4)
+    membershipV6 = membershipStore.set(for: .v6)
     guard let loopbackStore = LoopbackQueueStore(
       packets: loopbackPackets, byteCapacity: loopbackBytes)
     else { preconditionFailure("loopback reinjection memory does not format") }
@@ -2267,12 +2287,38 @@ public final class NetPump {
     case endpointFiltered
   }
 
+  private func membershipSet(for family: IpFamily) -> GroupMembershipSet {
+    family == .v4 ? membershipV4 : membershipV6
+  }
+
+  /// The fixed table of one interface and family, creating it from
+  /// premeasured interface geometry when `create` is true. An existing
+  /// table's report source follows the interface's current primary address.
+  private func membershipTable(
+    interface: UInt64, family: IpFamily, source: NetAddress, create: Bool
+  ) -> GroupMembershipTable? {
+    let set = membershipSet(for: family)
+    if let table = set.table(for: interface) {
+      _ = table.setSource(source)
+      return table
+    }
+    guard create else { return nil }
+    return set.ensure(interface: interface, source: source)
+  }
+
+  private func releaseMembershipIfIdle(interface: UInt64, family: IpFamily, at now: UInt64) {
+    let set = membershipSet(for: family)
+    guard let table = set.table(for: interface), table.isIdle(at: now) else { return }
+    _ = set.release(interface: interface)
+  }
+
   /// Join a multicast group on a mailbox: endpoint state first, then the
   /// interface's IGMP/MLD host state, whose report emits paced. The source
   /// is the interface's primary address for the group family. False when
-  /// the endpoint rejects (non-multicast, capacity, wrong family) — the
-  /// wire side only moves when the endpoint did. The interface reports a
-  /// group once, when its first endpoint joins.
+  /// the endpoint rejects (non-multicast, capacity, wrong family) or the
+  /// fixed wire-side interface/group geometry is full; a wire-side refusal
+  /// rolls the endpoint membership back so the two never disagree. The
+  /// interface reports a group once, when its first endpoint joins.
   @discardableResult
   public func joinGroup(
     _ koid: UInt64, _ group: [UInt8], source: [UInt8], interface: UInt64, at now: UInt64,
@@ -2289,14 +2335,25 @@ public final class NetPump {
     // still grew dynamically behind composition.
     guard groupHolderCount(group, interface: interface) == 1 else { return true }
     let family: IpFamily = group.count == 4 ? .v4 : .v6
-    let key = MembershipKey(interface: interface, family: family)
-    if memberships[key] == nil {
-      memberships[key] = GroupMembership(family: family, source: source)
-    } else {
-      memberships[key]?.setSource(source)
+    guard let groupAddress = NetAddress(group), let sourceAddress = NetAddress(source),
+      sourceAddress.family == family,
+      let table = membershipTable(
+        interface: interface, family: family, source: sourceAddress, create: true)
+    else {
+      _ = mailbox.leaveGroup(group)
+      return false
     }
-    guard let messages = memberships[key]?.join(group, at: now, random: random) else { return true }
-    emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
+    var result: GroupJoin?
+    result = table.join(groupAddress, at: now, scratch: membershipStore.scratch, random: random) {
+      _, group, packet in
+      emitGroupPacket(
+        group, packet, interface: interface, family: family, at: now, publish: publish)
+    }
+    guard result == .joined || result == .held else {
+      _ = mailbox.leaveGroup(group)
+      releaseMembershipIfIdle(interface: interface, family: family, at: now)
+      return false
+    }
     return true
   }
   /// Leave a group on a mailbox. The interface leaves it on the wire when
@@ -2331,19 +2388,23 @@ public final class NetPump {
     // live mailbox, so the interface membership must stay; zero means this
     // was the last holder. Invalid cross-interface use is harmless: the
     // wire-state leave below is idempotent.
-    guard groupHolderCount(group, interface: interface) == 0 else { return }
+    guard groupHolderCount(group, interface: interface) == 0,
+      let groupAddress = NetAddress(group)
+    else { return }
     let family: IpFamily = group.count == 4 ? .v4 : .v6
-    let key = MembershipKey(interface: interface, family: family)
-    // Taken out of the dictionary while it changes, so its words are not
-    // copied.
-    guard var membership = memberships.removeValue(forKey: key) else { return }
+    let set = membershipSet(for: family)
+    guard let table = set.table(for: interface) else { return }
     if let publish {
-      let messages = membership.leave(group, at: now) { self.membershipDelay($0) }
-      emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
+      _ = table.leave(groupAddress, at: now, scratch: membershipStore.scratch, random: {
+        self.membershipDelay($0)
+      }) { _, group, packet in
+        emitGroupPacket(
+          group, packet, interface: interface, family: family, at: now, publish: publish)
+      }
     } else {
-      membership.forget(group)
+      table.forget(groupAddress)
     }
-    memberships[key] = membership.isIdle(at: now) ? nil : membership
+    releaseMembershipIfIdle(interface: interface, family: family, at: now)
   }
   /// How many endpoints hold `group` on `interface`. This reverse lookup is
   /// a bounded scan of the fixed mailbox population rather than a second
@@ -2359,76 +2420,83 @@ public final class NetPump {
   }
   /// Source address later reports of one interface and family carry.
   public func setMembershipSource(_ source: [UInt8], interface: UInt64, family: IpFamily) {
-    let key = MembershipKey(interface: interface, family: family)
-    _ = memberships[key]?.setSource(source)
+    guard let address = NetAddress(source) else { return }
+    _ = membershipSet(for: family).table(for: interface)?.setSource(address)
   }
   /// Feed one IGMP or MLD packet (full IP packet) to the interface's host
-  /// state; any reports due in reply emit paced.
+  /// state; any reports due in reply emit paced. If the fixed interface
+  /// geometry is full, the packet is ignored exactly as control input whose
+  /// state cannot be admitted.
   public func inputGroupProtocol(
     _ packet: [UInt8], interface: UInt64, at now: UInt64,
     random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
   ) {
     guard let first = packet.first else { return }
     let family: IpFamily = first >> 4 == 4 ? .v4 : .v6
-    let key = MembershipKey(interface: interface, family: family)
     // An interface that has joined nothing still has to remember which
     // version its querier speaks, for the reports of a later join.
-    let unspecified = [UInt8](repeating: 0, count: family == .v4 ? 4 : 16)
+    let unspecified = NetAddress.unspecified(family)
     guard
-      var membership = memberships.removeValue(forKey: key)
-        ?? GroupMembership(family: family, source: unspecified)
+      let table = membershipTable(
+        interface: interface, family: family, source: unspecified, create: true)
     else { return }
-    let messages = membership.input(packet, at: now, random: random)
-    memberships[key] = membership.isIdle(at: now) ? nil : membership
-    emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
+    packet.withPacketBytes { table.input($0, at: now, random: random) }
+    releaseMembershipIfIdle(interface: interface, family: family, at: now)
+    // The table's input path only schedules query answers; it never emits
+    // synchronously. `publish` remains part of the serialized contract for
+    // implementations that make a zero-length delay due inside this pass.
+    _ = publish
   }
   /// The earliest time a membership report is owed, if any.
   public func nextMembershipDeadline() -> UInt64? {
-    var next: UInt64?
-    for membership in memberships.values {
-      guard let due = membership.nextDeadline else { continue }
-      next = min(next ?? due, due)
-    }
-    return next
+    let v4 = membershipV4.nextDeadline
+    let v6 = membershipV6.nextDeadline
+    if let v4, let v6 { return min(v4, v6) }
+    return v4 ?? v6
   }
   /// Membership timer service: retransmissions and query-deferred reports.
   /// Returns emitted-packet count. There are at most two host states per
   /// interface (one per family) and each skips its groups until a report
-  /// is due.
+  /// is due. Slots whose state becomes idle are released after the walk.
   @discardableResult
   public func serviceMemberships(
     at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Int {
     var emitted = 0
-    for key in Array(memberships.keys) {
-      guard let due = memberships[key]?.nextDeadline, now >= due,
-        var membership = memberships.removeValue(forKey: key)
-      else { continue }
-      let messages = membership.timer(at: now)
-      memberships[key] = membership
-      emitGroupMessages(messages, interface: key.interface, family: key.family, at: now) { e in
-        if publish(e) { emitted += 1; return true }
-        return false
+    for family in [IpFamily.v4, .v6] {
+      let set = membershipSet(for: family)
+      var idle: [UInt64] = []
+      set.forEach { interface, table in
+        guard let due = table.nextDeadline, now >= due else { return }
+        table.timer(at: now, scratch: membershipStore.scratch) { _, group, packet in
+          if emitGroupPacket(
+            group, packet, interface: interface, family: family, at: now, publish: publish)
+          {
+            emitted += 1
+          }
+        }
+        if table.isIdle(at: now) { idle.append(interface) }
       }
+      for interface in idle { _ = set.release(interface: interface) }
     }
     return emitted
   }
-  private func emitGroupMessages(
-    _ messages: [GroupMembership.Message], interface: UInt64, family: IpFamily, at now: UInt64,
+  /// Copy one synchronously emitted control packet across the hosted egress
+  /// boundary and publish it paced. The packet view names the fixed scratch
+  /// frame and expires when the table operation returns, so the copy is the
+  /// ownership boundary rather than a retained message backlog.
+  @discardableResult
+  private func emitGroupPacket(
+    _ group: NetAddress, _ packet: PacketBytes, interface: UInt64, family: IpFamily, at now: UInt64,
     publish: (NetEgress) -> Bool
-  ) {
-    for message in messages {
-      let packet: [UInt8], group: [UInt8]
-      switch message {
-      case .report(let g, let p): group = g; packet = p
-      case .leave(let g, let p): group = g; packet = p
-      }
-      let flow = flowKey(
-        family: family, source: [], destination: group, sourcePort: 0, destinationPort: 0,
-        transportProtocol: family == .v4 ? 2 : 58)
-      let notBefore = scheduleFlowPacer(flow, bytes: UInt32(packet.count), now: now)
-      _ = publish(NetEgress(connection: 0, bytes: packet, notBefore: notBefore, flow: flow, background: false))
-    }
+  ) -> Bool {
+    let bytes = (0..<packet.count).map { packet[$0] }
+    let flow = flowKey(
+      family: family, source: [], destination: group.bytes, sourcePort: 0, destinationPort: 0,
+      transportProtocol: family == .v4 ? 2 : 58)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
+    return publish(
+      NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
   }
 
   /// Emit one ping echo request. Composition authorizes source and

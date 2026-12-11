@@ -196,7 +196,8 @@ public final class NetWorker {
     interfaceOffloads: InterfaceOffloads? = nil,
     interfaceAddressLimit: Int = InterfaceAddressList.limitBound,
     endpointLimit requestedEndpointLimit: Int? = nil,
-    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024
+    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024,
+    membershipGroupCapacity: Int = 1024, membershipSourceCapacity: Int = 1024
   ) {
     // Invariant: the fixed composition capacities below are positive and far
     // under their tables' arithmetic bounds, so their measured storage formats.
@@ -268,7 +269,9 @@ public final class NetWorker {
       loopbackPackets: 64, loopbackBytes: 64 * loopbackFrameBytes,
       listenerCapacity: listenerCapacity, datagramCapacity: endpointLimit,
       rawCapacity: endpointLimit, pingCapacity: pingCapacity,
-      pacingFlowCapacity: pacingFlowCapacity, sessionCapacity: sessionCapacity)
+      pacingFlowCapacity: pacingFlowCapacity, sessionCapacity: sessionCapacity,
+      membershipInterfaceCapacity: 1, membershipGroupCapacity: membershipGroupCapacity,
+      membershipSourceCapacity: membershipSourceCapacity)
     // Every promoted stream occupies one connection-table slot until it is
     // accepted or reset, so the table capacity is the exact worst-case accept
     // queue size. Sizing it once makes the worker's promotion memory fixed

@@ -6,10 +6,11 @@ final class NetPumpMulticastTests: XCTestCase {
   private let local: [UInt8] = [192, 0, 2, 2], peer: [UInt8] = [192, 0, 2, 9]
   private let group: [UInt8] = [239, 1, 2, 3]
 
-  private func mailbox() -> UdpMailbox {
-    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+  private func mailbox(koid: UInt64 = 99, interface: UInt32 = 5, port: UInt16 = 9) -> UdpMailbox {
+    var binding = UdpEndpoint(process: 7, family: .v4, port: port, limit: 1)
     binding.local = local
-    return UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 1, packets: 2, bytes: 4096)!
+    return UdpMailbox(
+      koid: koid, binding: binding, interface: interface, epoch: 1, packets: 2, bytes: 4096)!
   }
   private func multicastDatagram() -> [UInt8] {
     let route = UdpRoute(
@@ -111,4 +112,30 @@ final class NetPumpMulticastTests: XCTestCase {
         _ in true
       })
   }
+
+  func testFixedGroupGeometryRefusesAndRollsBackEndpointJoin() {
+    let pump = NetPump(capacity: 4, membershipGroupCapacity: 1)
+    pump.addMailbox(mailbox())
+    let first = group
+    let second: [UInt8] = [239, 1, 2, 4]
+    XCTAssertTrue(
+      pump.joinGroup(99, first, source: local, interface: 5, at: 0, random: { $0 }) { _ in true })
+    XCTAssertFalse(
+      pump.joinGroup(99, second, source: local, interface: 5, at: 1, random: { $0 }) { _ in true })
+    XCTAssertEqual(pump.groupHolderCount(second, interface: 5), 0)
+    XCTAssertEqual(pump.groupHolderCount(first, interface: 5), 1)
+  }
+
+  func testFixedInterfaceGeometryRefusesAndRollsBackEndpointJoin() {
+    let pump = NetPump(capacity: 4, membershipInterfaceCapacity: 1)
+    pump.addMailbox(mailbox())
+    pump.addMailbox(mailbox(koid: 100, interface: 6, port: 10))
+    XCTAssertTrue(
+      pump.joinGroup(99, group, source: local, interface: 5, at: 0, random: { $0 }) { _ in true })
+    XCTAssertFalse(
+      pump.joinGroup(100, group, source: local, interface: 6, at: 1, random: { $0 }) { _ in true })
+    XCTAssertEqual(pump.groupHolderCount(group, interface: 6), 0)
+    XCTAssertEqual(pump.groupHolderCount(group, interface: 5), 1)
+  }
 }
+
