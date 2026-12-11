@@ -1273,9 +1273,8 @@ public struct SwiftPMDriver: Sendable {
         .appending(path: "Applications", directoryHint: .isDirectory)
       let installedBundle = try bundleDescription.install(executable: builtExecutable, in: applications)
       let bundleResources = installedBundle.appending(path: "Contents/Resources", directoryHint: .isDirectory)
-      if let applicationResources = runRequest.applicationResources {
-        try Bundler.copyResourceTreeContents(from: applicationResources, into: bundleResources)
-      }
+      try Bundler.copyResourceTreeContents(
+        from: Bundler.applicationResourceDirectory(for: runRequest), into: bundleResources)
       try Bundler.copySwiftPMResourceBundles(from: products, into: bundleResources)
       try await Bundler(driver: self).compileAssetCatalogs(
         in: bundleResources, for: runRequest,

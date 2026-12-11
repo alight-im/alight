@@ -90,8 +90,7 @@ public struct Bundler: Sendable {
     try plist.write(to: contents.appending(path: "Info.plist"))
 
     let resourceDestination = contents.appending(path: "Resources", directoryHint: .isDirectory)
-    let resourceSource = resources ?? request.applicationResources
-      ?? request.package.appending(path: "Resources", directoryHint: .isDirectory)
+    let resourceSource = resources ?? Self.applicationResourceDirectory(for: request)
     var isDirectory: ObjCBool = false
     if FileManager.default.fileExists(atPath: resourceSource.path, isDirectory: &isDirectory),
        isDirectory.boolValue {
@@ -289,6 +288,15 @@ public struct Bundler: Sendable {
     }
     throw KCodeError.artifactMissing(
       "Apple's actool (looked in \(candidates.map(\.path).joined(separator: ", ")))")
+  }
+
+  /// The application resource tree `request` selects, falling back to the
+  /// package's conventional `Resources` directory. `kcode bundle` and the
+  /// bundled form of `kcode run` must agree on this default: target resources
+  /// arrive in SwiftPM resource bundles, while this tree is main-bundle content.
+  static func applicationResourceDirectory(for request: BuildRequest) -> URL {
+    request.applicationResources
+      ?? request.package.appending(path: "Resources", directoryHint: .isDirectory)
   }
 
   /// Copies the immediate contents of a resource tree into `resources`,

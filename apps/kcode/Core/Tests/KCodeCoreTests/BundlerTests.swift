@@ -89,6 +89,19 @@ struct BundlerTests {
     #expect(explicitPlist["CFBundleIdentifier"] as? String == "com.example.commandline")
   }
 
+  @Test func applicationResourcesDefaultToThePackageResourcesDirectory() throws {
+    let package = URL(filePath: "/tmp/Package", directoryHint: .isDirectory)
+    var request = BuildRequest(package: package)
+
+    #expect(
+      Bundler.applicationResourceDirectory(for: request)
+        == package.appending(path: "Resources", directoryHint: .isDirectory))
+
+    let explicit = URL(filePath: "/tmp/Elsewhere/Resources", directoryHint: .isDirectory)
+    request.applicationResources = explicit
+    #expect(Bundler.applicationResourceDirectory(for: request) == explicit)
+  }
+
   @Test func swiftPMResourceBundlesMoveIntoApplicationResources() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-bundler-resources-\(UUID().uuidString)", directoryHint: .isDirectory)
