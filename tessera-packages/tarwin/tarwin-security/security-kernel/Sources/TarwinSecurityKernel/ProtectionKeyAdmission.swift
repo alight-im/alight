@@ -1,4 +1,5 @@
 import KCore
+import TarwinSecurity
 
 /// The result of trying to admit one CPU's protection-key activation into
 /// the machine-wide boot proof.
@@ -63,16 +64,36 @@ public struct ProtectionKeyAdmission: @unchecked Sendable {
     return cpuCount / 64 + (cpuCount % 64 == 0 ? 0 : 1)
   }
 
+  /// Validate exactly the shape and disjointness the constructor proves
+  /// before initialization. Machine-wide boot composition uses this pure
+  /// preflight before any unrelated security backing is written; validation
+  /// itself initializes nothing and establishes no activation evidence.
+  static func storageShapeValid(
+    cpuCount: Int,
+    bitmap storage: UnsafeMutableBufferPointer<KernelAtomicUInt64>,
+    control: UnsafeMutablePointer<KernelAtomicUInt64>
+  ) -> Bool {
+    let storageBytes = UnsafeMutableRawBufferPointer(storage)
+    guard let words = bitmapWords(cpuCount: cpuCount), storage.count == words,
+      memoryRegionsDisjoint(
+        UnsafeRawPointer(storageBytes.baseAddress), storageBytes.count,
+        UnsafeRawPointer(control), MemoryLayout<KernelAtomicUInt64>.stride)
+    else { return false }
+    return true
+  }
+
   /// Adopt and initialize the pinned activation state. Nil, with nothing
-  /// initialized, when the machine has no CPUs or the bitmap storage is not
-  /// exactly the size `bitmapWords` reports.
+  /// initialized, when the machine has no CPUs, the bitmap storage is not
+  /// exactly the size `bitmapWords` reports, or the bitmap overlaps `control`.
+  /// Claim bits and the machine count/failure latch are independent security
+  /// evidence and are initialized before either may corrupt the other.
   public init?(
     cpuCount: Int,
     bitmap storage: UnsafeMutableBufferPointer<KernelAtomicUInt64>,
     control: UnsafeMutablePointer<KernelAtomicUInt64>
   ) {
-    guard let words = Self.bitmapWords(cpuCount: cpuCount), storage.count == words,
-      let bitmap = storage.baseAddress
+    guard Self.storageShapeValid(cpuCount: cpuCount, bitmap: storage, control: control),
+      let words = Self.bitmapWords(cpuCount: cpuCount), let bitmap = storage.baseAddress
     else { return nil }
     for index in 0..<words {
       unsafe (bitmap + index).initialize(to: KernelAtomicUInt64(0))

@@ -10,6 +10,7 @@
 /// - bit 19: aarch64 FEAT_LPA2 output addresses, x64 SMEP, rv64 Svnapot
 /// - bit 20: aarch64 FEAT_BTI guarded pages, x64 SMAP, rv64 Svpbmt
 /// - bit 21: x64 CR4.PKE user protection keys, rv64 Svrsw60t59b
+/// - bit 22: x64 CR4.CET shadow-stack memory
 /// - bits 21...28: aarch64 translation-granule shift (12 or 14)
 ///
 /// Every bit not named here is reserved and must be zero. This packing is a
@@ -52,6 +53,7 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       if configuration.smep { value |= 1 << 19 }
       if configuration.smap { value |= 1 << 20 }
       if configuration.protectionKeys { value |= 1 << 21 }
+      if configuration.shadowStack { value |= 1 << 22 }
       return value
     case .rv64(let configuration, _):
       var value = UInt64(configuration.levels) | UInt64(configuration.physicalBits) << 8
@@ -120,13 +122,14 @@ public enum NestedStageOneDescription: Equatable, Sendable {
       else { return nil }
       self = .arm(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
     case 2:
-      // Bit 21 is x64 CR4.PKE evidence. Higher bits remain reserved so
-      // malformed control cannot smuggle a future encoding into the page.
-      guard packedConfiguration >> 22 == 0 else { return nil }
+      // Bit 21 is x64 CR4.PKE evidence and bit 22 its CR4.CET shadow-stack
+      // evidence. Higher bits remain reserved so malformed control cannot
+      // smuggle a future encoding into the page.
+      guard packedConfiguration >> 23 == 0 else { return nil }
       let configuration = X64StageOneConfiguration(
         levels: first, physicalBits: physical, nxe: flag(18),
         writeProtect: flag(17), smep: flag(19), smap: flag(20),
-        protectionKeys: flag(21), accessAndDirtyBits: flag(16))
+        protectionKeys: flag(21), shadowStack: flag(22), accessAndDirtyBits: flag(16))
       guard configuration.valid,
         rootIntermediateAddress >> UInt64(configuration.physicalBits) == 0
       else { return nil }

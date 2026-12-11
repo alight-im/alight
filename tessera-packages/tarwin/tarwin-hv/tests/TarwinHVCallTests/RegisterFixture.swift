@@ -38,6 +38,12 @@ struct RegisterFixture: RegisterCallContext {
   /// aarch64 vGIC backing for register set 5, per vCPU zero. Mutually
   /// exclusive with the other interrupt-controller fixtures.
   var gic: VGicv3?
+  /// aarch64 context storage: 32 words of extended state then 130 of
+  /// AdvSIMD/floating-point state; nil models a backing without those sets.
+  var armContext: UnsafeMutablePointer<UInt64>?
+  /// Machine facts the aarch64 validation is run against.
+  var armPhysicalBits: UInt8 = 40
+  var armFeatures: ArmGuestFeatures = .all
   /// rv64 context storage: 16 words of extended state then 34 of vector
   /// state; nil models a backing without the rv64 sets.
   var rvContext: UnsafeMutablePointer<UInt64>?
@@ -51,6 +57,7 @@ struct RegisterFixture: RegisterCallContext {
   var rvSv57 = false
   var rvSTimecmp = true
   var rvPmm = false
+  var rvAsidBits: UInt8 = 0
   private mutating func event(_ id: RegisterEvent) {
     #if !hasFeature(Embedded)
       events.append(id)
@@ -75,7 +82,7 @@ struct RegisterFixture: RegisterCallContext {
     case GuestRegisterSet.program, GuestRegisterSet.completion: return program != nil
     case GuestRegisterSet.system: return system != nil
     case GuestRegisterSet.extended, GuestRegisterSet.vector:
-      return context != nil || rvContext != nil
+      return context != nil || rvContext != nil || armContext != nil
     case GuestRegisterSet.vectorUnit:
       return rvVectorUnit != nil
     case GuestRegisterSet.interruptController:
@@ -94,11 +101,13 @@ struct RegisterFixture: RegisterCallContext {
     switch set {
     case GuestRegisterSet.extended:
       if rvContext != nil { return RVExtendedRegisters.wordCount }
+      if armContext != nil { return ArmExtendedRegisters.wordCount }
       return context == nil ? nil : X64ExtendedRegisters.wordCount
     case GuestRegisterSet.interruptController:
       return context == nil || apic == nil ? nil : X64ApicState.wordCount
     case GuestRegisterSet.vector:
       if rvContext != nil { return RVVectorState.wordCount }
+      if armContext != nil { return ArmVectorState.wordCount }
       return context == nil ? nil : X64VectorState.wordCount
     case GuestRegisterSet.vectorUnit:
       return rvVectorUnit == nil ? nil : RVVectorUnitState.wordCount(vlenb: rvVectorVlenb)
@@ -207,6 +216,27 @@ struct RegisterFixture: RegisterCallContext {
       for index in 0..<pin { memory[index] = rvVectorUnit[index] }
       return .ok
     }
+    if let armContext, set == GuestRegisterSet.extended || set == GuestRegisterSet.vector {
+      let base = set == GuestRegisterSet.extended ? 0 : ArmExtendedRegisters.wordCount
+      if write {
+        event(.read)
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: pin) { staging in
+          for index in 0..<pin { staging[index] = memory[index] }
+          let words = UnsafeBufferPointer(staging)
+          let accepted =
+            set == GuestRegisterSet.extended
+            ? ArmExtendedRegisters.valid(
+              words, physicalBits: armPhysicalBits, features: armFeatures)
+            : ArmVectorState.valid(words)
+          guard accepted else { return .invalid }
+          for index in 0..<pin { armContext[base + index] = staging[index] }
+          return .ok
+        }
+      }
+      event(.write)
+      for index in 0..<pin { memory[index] = armContext[base + index] }
+      return .ok
+    }
     if let rvContext, set == GuestRegisterSet.extended || set == GuestRegisterSet.vector {
       let base = set == GuestRegisterSet.extended ? 0 : RVExtendedRegisters.wordCount
       if write {
@@ -217,7 +247,8 @@ struct RegisterFixture: RegisterCallContext {
           let accepted =
             set == GuestRegisterSet.extended
             ? RVExtendedRegisters.valid(
-              words, physicalBits: rvPhysicalBits, sv57: rvSv57, stimecmp: rvSTimecmp, pmm: rvPmm)
+              words, physicalBits: rvPhysicalBits, sv57: rvSv57, stimecmp: rvSTimecmp, pmm: rvPmm,
+              asidBits: rvAsidBits)
             : RVVectorState.valid(words)
           guard accepted else { return .invalid }
           for index in 0..<pin { rvContext[base + index] = staging[index] }

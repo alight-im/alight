@@ -205,4 +205,139 @@ final class LifecycleRoutingTests: XCTestCase {
     }
     XCTAssertEqual(outcome, .notBootService)
   }
+
+  /// The endpoint half of boot-service death attribution is wired into object
+  /// destruction: a kernel-held bootstrap peer end still discoverable through
+  /// the registry is named and withdrawn exactly once when its object dies.
+  func testDestroyingRegisteredBootEndpointAttributesItExactlyOnce() {
+    let slots = UnsafeMutableBufferPointer<BootServiceSlot>.allocate(capacity: 2)
+    slots.initialize(repeating: BootServiceSlot())
+    let nameBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    nameBuckets.initialize(repeating: -1)
+    let endpointBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    endpointBuckets.initialize(repeating: -1)
+    let processBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    processBuckets.initialize(repeating: -1)
+    let registry = UnsafeMutablePointer<BootServiceTable>.allocate(capacity: 1)
+    registry.initialize(
+      to: BootServiceTable(
+        slots: slots, nameBuckets: nameBuckets, endpointBuckets: endpointBuckets,
+        processBuckets: processBuckets)!)
+    let reportStorage = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 64)
+    reportStorage.initialize(repeating: 0)
+    let bootLock = UnsafeMutablePointer<KernelSpinLock>.allocate(capacity: 1)
+    bootLock.initialize(to: KernelSpinLock())
+    defer {
+      bootLock.deinitialize(count: 1)
+      bootLock.deallocate()
+      reportStorage.deallocate()
+      registry.deinitialize(count: 1)
+      registry.deallocate()
+      processBuckets.deallocate()
+      endpointBuckets.deallocate()
+      nameBuckets.deallocate()
+      slots.deallocate()
+    }
+
+    let host = Host(channels: 1)
+    guard let channelSlot = host.channels.pointee.create(ownerJob: 0) else {
+      return XCTFail("the channel pool is empty at boot")
+    }
+    let ends = host.channels.pointee.ends(of: channelSlot)
+    let endpoint = ends.a.pointee.koid
+    let serviceName = Array("tessera.time".utf8)
+    let registration = serviceName.withUnsafeBytes { name -> BootServiceRegistration? in
+      guard case .registered(let registration) = registry.pointee.register(
+        name: name, process: 991, endpoint: endpoint)
+      else { return nil }
+      return registration
+    }
+    guard let registration else { return XCTFail("boot service registration failed") }
+    let lifecycle = KernelObjectLifecycle(
+      channels: UnsafePointer(host.channels), ports: UnsafePointer(host.ports),
+      observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
+      bootServices: registry, bootServicesLock: UnsafePointer(bootLock))
+
+    var outcome = BootServiceDeathOutcome.notBootService
+    withUnsafeMutablePointer(to: &outcome) { outcomePointer in
+      XCTAssertTrue(
+        lifecycle.destroyedObject(
+          ends.a, bootDeathReport: reportStorage, bootServiceDeath: outcomePointer))
+    }
+    guard case .bootService(let dead, nameLength: let length) = outcome,
+      length == serviceName.count
+    else {
+      return XCTFail("boot endpoint destruction was not attributed exactly")
+    }
+    XCTAssertEqual(dead, registration)
+    XCTAssertEqual(Array(reportStorage.prefix(serviceName.count)), serviceName)
+    XCTAssertNil(registry.pointee.lookupEndpoint(endpoint))
+    XCTAssertEqual(registry.pointee.count, 0)
+
+    withUnsafeMutablePointer(to: &outcome) { outcomePointer in
+      XCTAssertTrue(
+        lifecycle.destroyedObject(ends.a, bootServiceDeath: outcomePointer))
+    }
+    XCTAssertEqual(outcome, .notBootService)
+  }
+
+  /// Consumption, not object destruction, is the ownership handoff. Once the
+  /// boot wiring has published the peer end in a startup message, destroying
+  /// that object later is the consumer's ordinary channel lifecycle and must
+  /// not withdraw the still-live service registration.
+  func testDestroyingConsumedBootEndpointIsNotAttributed() {
+    let slots = UnsafeMutableBufferPointer<BootServiceSlot>.allocate(capacity: 2)
+    slots.initialize(repeating: BootServiceSlot())
+    let nameBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    nameBuckets.initialize(repeating: -1)
+    let endpointBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    endpointBuckets.initialize(repeating: -1)
+    let processBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    processBuckets.initialize(repeating: -1)
+    let registry = UnsafeMutablePointer<BootServiceTable>.allocate(capacity: 1)
+    registry.initialize(
+      to: BootServiceTable(
+        slots: slots, nameBuckets: nameBuckets, endpointBuckets: endpointBuckets,
+        processBuckets: processBuckets)!)
+    let bootLock = UnsafeMutablePointer<KernelSpinLock>.allocate(capacity: 1)
+    bootLock.initialize(to: KernelSpinLock())
+    defer {
+      bootLock.deinitialize(count: 1)
+      bootLock.deallocate()
+      registry.deinitialize(count: 1)
+      registry.deallocate()
+      processBuckets.deallocate()
+      endpointBuckets.deallocate()
+      nameBuckets.deallocate()
+      slots.deallocate()
+    }
+
+    let host = Host(channels: 1)
+    guard let channelSlot = host.channels.pointee.create(ownerJob: 0) else {
+      return XCTFail("the channel pool is empty at boot")
+    }
+    let ends = host.channels.pointee.ends(of: channelSlot)
+    let endpoint = ends.a.pointee.koid
+    let serviceName = Array("tessera.storage".utf8)
+    let registration = serviceName.withUnsafeBytes { name -> BootServiceRegistration? in
+      guard case .registered(let registration) = registry.pointee.register(
+        name: name, process: 992, endpoint: endpoint)
+      else { return nil }
+      return registration
+    }
+    guard let registration else { return XCTFail("boot service registration failed") }
+    XCTAssertTrue(registry.pointee.consumeEndpoint(token: registration.token))
+    let lifecycle = KernelObjectLifecycle(
+      channels: UnsafePointer(host.channels), ports: UnsafePointer(host.ports),
+      observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
+      bootServices: registry, bootServicesLock: UnsafePointer(bootLock))
+
+    var outcome = BootServiceDeathOutcome.bootService(registration, nameLength: 0)
+    withUnsafeMutablePointer(to: &outcome) { outcomePointer in
+      XCTAssertTrue(lifecycle.destroyedObject(ends.a, bootServiceDeath: outcomePointer))
+    }
+    XCTAssertEqual(outcome, .notBootService)
+    XCTAssertEqual(registry.pointee.count, 1)
+    XCTAssertNotNil(registry.pointee.lookupProcess(992))
+  }
 }

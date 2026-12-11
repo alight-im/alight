@@ -87,7 +87,8 @@ private func put32(_ instruction: UInt32, at pc: UInt64, into processor: inout T
 
 private func fixture(
   vmid: Bool = false, physicalBits: UInt8 = 48, features: RVGuestFeatures = .all,
-  vectorVlenb: Int = 16, vectorElen: UInt64 = 64, pointerMask16: Bool = false
+  vectorVlenb: Int = 16, vectorElen: UInt64 = 64, asidBits: UInt8 = 0,
+  pointerMask16: Bool = false
 ) -> (
   cpu: RVGuestCpu, processor: TestRVProcessor, file: GuestInterruptFile,
   registers: UnsafeMutablePointer<UInt64>
@@ -98,7 +99,7 @@ private func fixture(
   let configuration = RVGuestConfiguration(
     index: 0, cpuCount: 2, physicalBits: physicalBits, timeHz: 1_000_000_000,
     timeDelta: 0, clockOrigin: 0, features: features, vectorUnit: vectorUnit,
-    pointerMask16: pointerMask16, vmid: vmid)
+    asidBits: asidBits, pointerMask16: pointerMask16, vmid: vmid)
   let cpu = RVGuestCpu(configuration: configuration, registers: registers)!
   let processor = TestRVProcessor()
   let file = GuestInterruptFile(lastID: 2047)!
@@ -679,17 +680,38 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   #expect(wideCPU.validExtended(image.withUnsafeBufferPointer { $0 }))
 }
 
-@Test func rvSv57MigrationStateRequiresTheMachineFeatureEvenOnA57BitMachine() {
+@Test func rvMigrationStateBoundsAsidsByMachineEvidence() {
+  var image = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  image.withUnsafeMutableBufferPointer { RVExtendedRegisters.reset(into: $0) }
+  image[RVExtendedRegisters.atp] = 8 << 60 | 511 << 44
+
+  var noASIDs = fixture()
+  defer { noASIDs.registers.deallocate() }
+  #expect(!image.withUnsafeBufferPointer { noASIDs.cpu.validExtended($0) })
+  #expect(!image.withUnsafeBufferPointer { noASIDs.cpu.loadExtended(&noASIDs.processor, from: $0) })
+
+  var nineBits = fixture(asidBits: 9)
+  defer { nineBits.registers.deallocate() }
+  #expect(image.withUnsafeBufferPointer { nineBits.cpu.validExtended($0) })
+  #expect(image.withUnsafeBufferPointer { nineBits.cpu.loadExtended(&nineBits.processor, from: $0) })
+  image[RVExtendedRegisters.atp] |= 1 << 53
+  #expect(!image.withUnsafeBufferPointer { nineBits.cpu.validExtended($0) })
+}
+
+@Test func rvSv57MigrationStateRequiresTheMachineFeatureNotPhysicalWidth() {
   var image = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
   image.withUnsafeMutableBufferPointer { RVExtendedRegisters.reset(into: $0) }
   image[RVExtendedRegisters.atp] = 10 << 60
 
-  var withoutFeature = fixture(physicalBits: 57, features: RVGuestFeatures.all.subtracting(.sv57))
+  var withoutFeature = fixture(physicalBits: 44, features: RVGuestFeatures.all.subtracting(.sv57))
   defer { withoutFeature.registers.deallocate() }
   #expect(!image.withUnsafeBufferPointer { withoutFeature.cpu.validExtended($0) })
   #expect(!image.withUnsafeBufferPointer { withoutFeature.cpu.loadExtended(&withoutFeature.processor, from: $0) })
 
-  var withFeature = fixture(physicalBits: 57, features: .all)
+  // The 57 of Sv57 is the virtual-address width. A 44-bit guest-physical
+  // machine can still enter that mode; only roots and leaf outputs are
+  // bounded by its physical width.
+  var withFeature = fixture(physicalBits: 44, features: .all)
   defer { withFeature.registers.deallocate() }
   #expect(image.withUnsafeBufferPointer { withFeature.cpu.validExtended($0) })
   #expect(image.withUnsafeBufferPointer { withFeature.cpu.loadExtended(&withFeature.processor, from: $0) })

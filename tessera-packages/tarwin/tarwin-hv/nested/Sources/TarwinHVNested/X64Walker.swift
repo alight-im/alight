@@ -9,12 +9,17 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
   /// against data accesses. PKRU is runtime control state supplied to each
   /// translation rather than part of this static paging configuration.
   public var protectionKeys: Bool
+  /// CR4.CET: a leaf entry with R/W clear and D set is a shadow-stack page
+  /// rather than an ordinary read-only dirty one. Without that evidence the
+  /// same bits keep their ordinary meaning and nothing here is reserved.
+  public var shadowStack: Bool
   public var accessAndDirtyBits: Bool
 
   public init(
     levels: UInt8 = 4, physicalBits: UInt8 = 48, nxe: Bool = true,
     writeProtect: Bool = true, smep: Bool = false, smap: Bool = false,
-    protectionKeys: Bool = false, accessAndDirtyBits: Bool = true
+    protectionKeys: Bool = false, shadowStack: Bool = false,
+    accessAndDirtyBits: Bool = true
   ) {
     self.levels = levels
     self.physicalBits = physicalBits
@@ -23,6 +28,7 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
     self.smep = smep
     self.smap = smap
     self.protectionKeys = protectionKeys
+    self.shadowStack = shadowStack
     self.accessAndDirtyBits = accessAndDirtyBits
   }
 
@@ -33,7 +39,12 @@ public struct X64StageOneConfiguration: Equatable, Sendable {
 
 /// A long-mode x64 stage-one walker. It supports four- and five-level paging,
 /// 4 KiB, 2 MiB and 1 GiB leaves, NX, SMEP/SMAP, CR0.WP and hardware A/D
-/// updates, and user-page protection keys when CR4.PKE is exposed. When
+/// updates, user-page protection keys when CR4.PKE is exposed and CR4.CET
+/// shadow-stack pages: with the control evidence, a leaf whose R/W is clear
+/// and D set is shadow-stack memory, ordinary reads remain legal, ordinary
+/// writes fault in every ring whatever CR0.WP says — the shadow-stack store
+/// forms that could write it are outside TVISA — and the set D is encoding,
+/// never dirtiness software or hardware maintains. When
 /// hardware updates are disabled, a valid permitted access
 /// instead reports access state until software marks every hierarchical
 /// accessed entry and, for a write, the leaf dirty entry. Accessed state is
@@ -229,10 +240,25 @@ public struct X64StageOneWalker: Sendable {
       }
     }
 
+    // With CR4.CET exposed, a leaf whose own R/W is clear while D is set is
+    // a shadow-stack page. The marking is the leaf entry's alone: hierarchy
+    // bits decide the ordinary write right but never undo the encoding, and
+    // the set D is part of it rather than evidence of a completed store.
+    // Ordinary stores to shadow-stack memory fault in every ring — CR0.WP
+    // does not admit supervisor writes to it — because only the shadow-stack
+    // store forms may write there, and those forms are outside TVISA. The
+    // same bits without the control evidence are an ordinary read-only page
+    // that happens to be dirty, so nothing is reserved either way.
+    let leafEntry = entries[leafLevel]
+    let shadowStackPage = configuration.shadowStack
+      && leafEntry & Self.writable == 0 && leafEntry & Self.dirty != 0
+
     switch operation {
     case .write:
       let allowed = privilege == .user ? writePermitted : writePermitted || !configuration.writeProtect
-      guard allowed else { return .fault(.stage1Permission(virtualAddress, operation)) }
+      guard allowed, !shadowStackPage else {
+        return .fault(.stage1Permission(virtualAddress, operation))
+      }
     case .execute:
       guard !(configuration.nxe && executionDisabled) else {
         return .fault(.stage1Permission(virtualAddress, operation))
@@ -295,7 +321,9 @@ public struct X64StageOneWalker: Sendable {
         let writeAccessible = privilege == .user
           ? writePermitted
           : writePermitted || !configuration.writeProtect
-        if writeAccessible, writeKey { stage1.insert(.write) }
+        // A shadow-stack page never reports an ordinary write right: no
+        // access through a reused translation may store to it either.
+        if writeAccessible, writeKey, !shadowStackPage { stage1.insert(.write) }
       }
       // SMEP is likewise a right-filter, not only a property of an execute
       // operation: a supervisor instruction fetch of a user page cannot use

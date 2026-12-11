@@ -353,7 +353,9 @@ final class NestedIntegrationTests: XCTestCase {
   /// must clear AP[2] atomically before the access proceeds.
   private func writeArmStageOneTables(
     _ machine: PhysicalMachine,
-    leaves: [(va: UInt64, ipa: UInt64, dirtyBitManagedReadOnly: Bool)]
+    leaves: [(va: UInt64, ipa: UInt64, dirtyBitManagedReadOnly: Bool)],
+    level1IPA: UInt64 = 0x1_0000, level2IPA: UInt64 = 0x1_4000,
+    level3IPA: UInt64 = 0x1_8000
   ) {
     let backing = PhysicalMachine.ramPA
     func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(14 + 11 * (3 - level))) & 2047 }
@@ -364,10 +366,10 @@ final class NestedIntegrationTests: XCTestCase {
       return ipa | 3 | accessPermissions | dirtyBitModifier
     }
     for leafEntry in leaves {
-      machine.writeWord(backing + 0x1_0000 + index(leafEntry.va, 1) * 8, table(0x1_4000))
-      machine.writeWord(backing + 0x1_4000 + index(leafEntry.va, 2) * 8, table(0x1_8000))
+      machine.writeWord(backing + level1IPA + index(leafEntry.va, 1) * 8, table(level2IPA))
+      machine.writeWord(backing + level2IPA + index(leafEntry.va, 2) * 8, table(level3IPA))
       machine.writeWord(
-        backing + 0x1_8000 + index(leafEntry.va, 3) * 8,
+        backing + level3IPA + index(leafEntry.va, 3) * 8,
         leaf(leafEntry.ipa, dirtyBitManagedReadOnly: leafEntry.dirtyBitManagedReadOnly))
     }
   }
@@ -438,6 +440,92 @@ final class NestedIntegrationTests: XCTestCase {
     XCTAssertTrue(dataLeaf & UInt64(1) << 51 != 0)
     let codeLeaf = machine.readWord(ram + 0x1_8000 + index(0x10_0000, 3) * 8)
     XCTAssertTrue(codeLeaf & 1 << 10 != 0)
+  }
+
+  /// TTBR0 and TTBR1 are independent stage-one address spaces over the same
+  /// outer stage-two machine. The low bank is deliberately an empty valid
+  /// table, so reaching either inner instruction or data proves that the
+  /// canonical high-half form selected the independent TTBR1 bank.
+  func testArmHighHalfStageOneSelectsTTBR1ThroughRealStageTwoTables() {
+    guard let machine = PhysicalMachine(),
+      var tables = machine.makeArmTables()
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let ram = PhysicalMachine.ramPA
+    guard tables.install(ipa: 0, bytes: 0x8000, pinnedPA: ram, permissions: 5),
+      tables.install(ipa: 0x8000, bytes: 0x2_4000, pinnedPA: ram + 0x8000, permissions: 3)
+    else {
+      XCTFail("stage-two construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+
+    // TTBR1 width 38 means bits 63...38 are one. The architectural input
+    // bits are the low 38, so the table indexes below are the same shape as
+    // the low-half integration test while the selected bank is different.
+    let highBase = UInt64.max << 38
+    let codeVA = highBase | 0x10_0000
+    let dataVA = highBase | 0x20_0000
+    writeArmStageOneTables(
+      machine,
+      leaves: [(va: 0x10_0000, ipa: 0x4000, dirtyBitManagedReadOnly: false),
+        (va: 0x20_0000, ipa: 0xc000, dirtyBitManagedReadOnly: true)],
+      level1IPA: 0x1_c000, level2IPA: 0x2_0000, level3IPA: 0x2_4000)
+    machine.writeWord(ram + 0xc000, 0x1234)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: dataVA))
+    machine.writeInstruction(ram + 0x4010, .load(register: 6, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4020, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4030, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4040, .hypercall(3))
+
+    let lowConfiguration = ArmStageOneConfiguration(
+      virtualBits: 37, physicalBits: 40, granuleShift: 14)
+    let lowDescription = NestedStageOneDescription.arm(
+      configuration: lowConfiguration, rootIntermediateAddress: 0x2_8000)
+    let highConfiguration = ArmStageOneConfiguration(
+      virtualBits: 38, physicalBits: 40, granuleShift: 14)
+    let highDescription = NestedStageOneDescription.arm(
+      configuration: highConfiguration, rootIntermediateAddress: 0x1_c000)
+    writeStageOneControl(
+      machine, architecture: .aarch64,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: codeVA, description: lowDescription, ipa: 0x8000)
+    let page = ram + 0x8000
+    machine.writeWord(page, machine.readWord(page) | NestedRegisterLayout.stage1HighHalf)
+    machine.writeWord(
+      page + NestedRegisterLayout.stage1HighHalfConfiguration * 8,
+      highDescription.packedConfiguration)
+    machine.writeWord(
+      page + NestedRegisterLayout.stage1HighHalfRoot * 8,
+      highDescription.rootIntermediateAddress)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .aarch64, registerPageBase: 0x8000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertEqual(machine.readWord(ram + 0xc000), 0xbeef)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(
+      machine.readWord(page + (NestedRegisterLayout.firstGeneralRegister + 6) * 8), 0x1234)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.programCounter * 8), codeVA + 0x50)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.executed * 8), 5)
+    // TTBR1 hardware access state reached the independent high tables through
+    // the outer stage-two mapping. The empty TTBR0 root remains exactly zero:
+    // it was a valid fallback trap, not a participant in this translation.
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(14 + 11 * (3 - level))) & 2047 }
+    let dataLeaf = machine.readWord(ram + 0x2_4000 + index(0x20_0000, 3) * 8)
+    XCTAssertTrue(dataLeaf & 1 << 10 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 7 == 0)
+    XCTAssertTrue(dataLeaf & UInt64(1) << 51 != 0)
+    XCTAssertEqual(machine.readWord(ram + 0x2_8000), 0)
   }
 
   /// The x64 stage-one table shape the integration guests share: root at IPA
@@ -631,6 +719,66 @@ final class NestedIntegrationTests: XCTestCase {
     let dataLeaf = machine.readWord(leafAddress)
     XCTAssertTrue(dataLeaf & 1 << 5 != 0)
     XCTAssertTrue(dataLeaf & 1 << 6 == 0)
+  }
+
+  func testX64ShadowStackLeafRefusesInnerStoreThroughRealTables() {
+    guard let machine = PhysicalMachine(),
+      let tables = buildOuterMachine(machine, format: .ept)
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    let ram = PhysicalMachine.ramPA
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    writeX64StageOneTables(
+      machine, leaves: [(va: 0x10_0000, ipa: 0x4000, writable: true),
+        (va: 0x20_0000, ipa: 0x7000, writable: false)])
+    machine.writeWord(ram + 0x7000, 0x1234)
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    let leafAddress = ram + 0xb000 + index(0x20_0000, 0) * 8
+    // R/W clear with D set is the CR4.CET shadow-stack encoding. The inner
+    // vCPU runs as a supervisor with CR0.WP clear, so nothing but the
+    // encoding itself can refuse the store: an ordinary read-only page in
+    // this exact shape would be writable here.
+    machine.writeWord(leafAddress, machine.readWord(leafAddress) | 1 << 6)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: 0x20_0000))
+    machine.writeInstruction(ram + 0x4010, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4020, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4030, .hypercall(3))
+    let description = NestedStageOneDescription.x64(
+      configuration: X64StageOneConfiguration(writeProtect: false, shadowStack: true),
+      rootIntermediateAddress: 0x8000)
+    writeStageOneControl(
+      machine, architecture: .x64VMX,
+      interceptMask: UInt64(1) << NestedExitCause.memoryFault,
+      pc: 0x10_0000, description: description)
+    let page = ram + 0x1000
+    machine.writeWord(page, machine.readWord(page) | NestedRegisterLayout.supervisor)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .x64VMX, registerPageBase: 0x1000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    // The store faults exactly as a stage-one permission refusal: reflected
+    // to the intercepting guest hypervisor with its virtual address and
+    // write qualification, never a write to the shadow-stack backing.
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.memoryFault)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitAddress * 8), 0x20_0000)
+    XCTAssertEqual(
+      machine.readWord(page + NestedRegisterLayout.exitQualification * 8),
+      1 | (8 << 8) | (7 << 16) | (1 << 24) | (5 << 25))
+    XCTAssertEqual(machine.readWord(ram + 0x7000), 0x1234)
+    // The leaf's set D was the encoding all along: the faulting store added
+    // accessed state exactly as any permission-faulting walk does and left
+    // the encoding bit itself untouched.
+    let dataLeaf = machine.readWord(leafAddress)
+    XCTAssertTrue(dataLeaf & 1 << 5 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 6 != 0)
   }
 
   /// The rv64 stage-one table shape: root at IPA 0x8000, then one table per

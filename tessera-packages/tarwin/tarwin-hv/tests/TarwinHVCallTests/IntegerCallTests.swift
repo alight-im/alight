@@ -564,10 +564,20 @@ private func writeContext(
       p.context.memory[RVExtendedRegisters.status] = 2 << 32
       p.context.memory[RVExtendedRegisters.atp] = 8 << 60 | 0x1234
       p.context.memory[RVExtendedRegisters.timecmp] = 1_000_000
-      p.context.memory[RVExtendedRegisters.ie] = 1 << 5
+      p.context.memory[RVExtendedRegisters.ie] = 1 << 6
       call(set, name, &p, selector: 4, count: UInt64(RVExtendedRegisters.wordCount))
       #expect(storage[RVExtendedRegisters.atp] == 8 << 60 | 0x1234)
       #expect(storage[RVExtendedRegisters.timecmp] == 1_000_000)
+
+      // Implemented ASID width is machine evidence through the same call:
+      // nine bits admit tag 511 and refuse bit nine as hardware-zero state.
+      p.context.rvAsidBits = 9
+      p.context.memory[RVExtendedRegisters.atp] = 8 << 60 | 511 << 44 | 0x1234
+      call(set, name, &p, selector: 4, count: UInt64(RVExtendedRegisters.wordCount))
+      #expect(storage[RVExtendedRegisters.atp] == 8 << 60 | 511 << 44 | 0x1234)
+      p.context.memory[RVExtendedRegisters.atp] |= 1 << 53
+      call(set, name, &p, selector: 4, count: UInt64(RVExtendedRegisters.wordCount), error: 1)
+      #expect(storage[RVExtendedRegisters.atp] == 8 << 60 | 511 << 44 | 0x1234)
 
       // An unreachable image — SD clear while FS is dirty — is refused at
       // the call and the installed state is untouched.
@@ -583,6 +593,45 @@ private func writeContext(
       p.context.memory[RVVectorState.fcsr] = 7 << 5
       call(set, name, &p, selector: 6, count: UInt64(RVVectorState.wordCount), error: 1)
       #expect(storage[16 + RVVectorState.fcsr] == 4 << 5)
+    }
+  }
+}
+
+@Test func aarch64ContextSetsTransferValidatedSystemAndVectorState() throws {
+  withFixture(.aarch64, userWords: ArmVectorState.wordCount) { p, name, _ in
+    var backing = [UInt64](
+      repeating: 0, count: ArmExtendedRegisters.wordCount + ArmVectorState.wordCount)
+    backing.withUnsafeMutableBufferPointer { storage in
+      p.context.armContext = storage.baseAddress
+      ArmExtendedRegisters.reset(into: .init(rebasing: storage[0..<ArmExtendedRegisters.wordCount]))
+      ArmVectorState.reset(into: .init(rebasing: storage[
+        ArmExtendedRegisters.wordCount..<(ArmExtendedRegisters.wordCount + ArmVectorState.wordCount)]))
+
+      // The widths are the aarch64 layouts, not the x64 or rv64 ones.
+      call(get, name, &p, selector: 4, count: UInt64(X64ExtendedRegisters.wordCount), error: 1)
+      call(get, name, &p, selector: 4, count: UInt64(ArmExtendedRegisters.wordCount))
+      #expect(p.context.memory[ArmExtendedRegisters.tcr] == 32 | 32 << 16 | 2 << 30)
+
+      // CPACR.ZEN is bits 17:16. A complete SVE2 machine accepts them while
+      // the adjacent reserved pair 19:18 is refused without touching state.
+      for index in 0..<ArmExtendedRegisters.wordCount { p.context.memory[index] = 0 }
+      p.context.memory[ArmExtendedRegisters.tcr] = 32 | 32 << 16 | 2 << 30
+      p.context.memory[ArmExtendedRegisters.cpacr] = 3 << 16
+      call(set, name, &p, selector: 4, count: UInt64(ArmExtendedRegisters.wordCount))
+      #expect(storage[ArmExtendedRegisters.cpacr] == 3 << 16)
+      p.context.memory[ArmExtendedRegisters.cpacr] = 3 << 18
+      call(set, name, &p, selector: 4, count: UInt64(ArmExtendedRegisters.wordCount), error: 1)
+      #expect(storage[ArmExtendedRegisters.cpacr] == 3 << 16)
+
+      // Vector state installs as a whole. FPCR bit three is outside the
+      // architectural control mask and never reaches the backing.
+      for index in 0..<ArmVectorState.wordCount { p.context.memory[index] = 0 }
+      p.context.memory[ArmVectorState.fpcr] = 1 << 22
+      call(set, name, &p, selector: 6, count: UInt64(ArmVectorState.wordCount))
+      #expect(storage[ArmExtendedRegisters.wordCount + ArmVectorState.fpcr] == 1 << 22)
+      p.context.memory[ArmVectorState.fpcr] = 1 << 3
+      call(set, name, &p, selector: 6, count: UInt64(ArmVectorState.wordCount), error: 1)
+      #expect(storage[ArmExtendedRegisters.wordCount + ArmVectorState.fpcr] == 1 << 22)
     }
   }
 }

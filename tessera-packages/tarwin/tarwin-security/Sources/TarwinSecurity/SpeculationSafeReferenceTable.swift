@@ -81,14 +81,17 @@ public struct SpeculationSafeReferenceTable: ~Copyable {
   /// Number of usable payload positions, excluding sacrificial slot zero.
   public let capacity: Int
 
+  static func storageShapeValid(count: Int) -> Bool {
+    count >= 2 && UInt64(count - 1) <= UInt64(UInt32.max)
+  }
+
   /// Initializes pinned reference metadata and its free chain.
   ///
   /// Initialization is all-or-nothing. It returns `nil` when storage cannot
   /// represent at least one allocation or when the payload count could not be
   /// encoded in the reference's low 32 bits.
   public init?(storage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>) {
-    guard storage.count >= 2,
-      UInt64(storage.count - 1) <= UInt64(UInt32.max)
+    guard SpeculationSafeReferenceTable.storageShapeValid(count: storage.count)
     else { return nil }
 
     for index in storage.indices {

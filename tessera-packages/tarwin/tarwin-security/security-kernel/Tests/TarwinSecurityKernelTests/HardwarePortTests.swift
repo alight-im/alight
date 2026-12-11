@@ -433,6 +433,16 @@ final class HardwarePortTests: XCTestCase {
     }
     fill(hardware.aliasAddress(cpu: 1))
     XCTAssertNotNil(port())
+    fill(hardware.aliasAddress(cpu: 0))
+    XCTAssertNil(port(), "two CPUs sharing one alias address")
+    fill(hardware.aliasAddress(cpu: 1))
+    slots.initializeElement(
+      at: 1, to: ProtectedAliasSlot(entry: hardware.entries, address: hardware.aliasAddress(cpu: 1)))
+    XCTAssertNil(port(), "two CPUs sharing one alias entry")
+    fill(hardware.aliasAddress(cpu: 1))
+    frames[1] = frames[0]
+    XCTAssertNil(port(), "two protected pages sharing one physical frame")
+    frames[1] = UInt64(HostTranslation.pageBytes)
     XCTAssertNil(port(slots: 1), "a CPU without an alias")
     XCTAssertNil(port(words: words + 1), "a run that does not start a page")
     fill(hardware.aliasAddress(cpu: 1) + 8)
@@ -461,6 +471,18 @@ final class HardwarePortTests: XCTestCase {
       KeyedProtectedMemoryPort(
         hardware: hardware, words: run, pageWordCount: pageWords, pageCount: 2,
         open: UnsafeMutableBufferPointer(rebasing: open[0..<1])))
+
+    let backing = UnsafeMutableRawPointer.allocate(
+      byteCount: 2 * HostTranslation.pageBytes, alignment: HostTranslation.pageBytes)
+    defer { backing.deallocate() }
+    let overlappingWords = backing.assumingMemoryBound(to: UInt64.self)
+    let overlappingOpen = UnsafeMutableBufferPointer<Int>(
+      start: backing.assumingMemoryBound(to: Int.self), count: 2)
+    XCTAssertNil(
+      KeyedProtectedMemoryPort(
+        hardware: hardware, words: overlappingWords, pageWordCount: pageWords, pageCount: 2,
+        open: overlappingOpen),
+      "open-page evidence overlapping the protected run")
   }
 
   func testAKeyOpensTheRunOnlyForTheStore() throws {

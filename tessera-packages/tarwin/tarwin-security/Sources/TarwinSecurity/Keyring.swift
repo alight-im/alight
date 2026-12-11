@@ -82,8 +82,12 @@ public struct KernelKeyring: ~Copyable {
   /// entry the speculation target of every out-of-range reference. The
   /// slot is initialized as permanently spent before the free chain of
   /// slots one onward is built.
+  static func storageShapeValid(count: Int) -> Bool {
+    count >= 2 && count < Int(UInt32.max)
+  }
+
   public init?(storage: UnsafeMutableBufferPointer<KeyringSlot>) {
-    guard storage.count >= 2, storage.count < Int(UInt32.max) else { return nil }
+    guard KernelKeyring.storageShapeValid(count: storage.count) else { return nil }
     slots = storage
     var sentinel = KeyringSlot()
     sentinel.state = slotSpent

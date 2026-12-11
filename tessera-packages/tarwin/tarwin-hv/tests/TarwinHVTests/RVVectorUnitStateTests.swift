@@ -12,9 +12,12 @@ private func validUnitState(
   words.withUnsafeBufferPointer { RVVectorUnitState.valid($0, vlenb: vlenb, elen: elen) }
 }
 
-@Test func rvVectorUnitLengthAdmissionIsTheArchitectureBoundsPowerOfTwo() {
-  #expect(RVVectorUnitState.validVlenb(1))
-  #expect(RVVectorUnitState.validVlenb(4))
+@Test func rvVectorUnitLengthAdmissionIsTheRv64BasePowerOfTwoWindow() {
+  // Single-letter V includes Zvl128b. Narrower Zve widths are architecturally
+  // real, but they are not the rv64.base machine this migration surface admits.
+  #expect(!RVVectorUnitState.validVlenb(1))
+  #expect(!RVVectorUnitState.validVlenb(4))
+  #expect(!RVVectorUnitState.validVlenb(8))
   #expect(RVVectorUnitState.validVlenb(16))
   #expect(RVVectorUnitState.validVlenb(128))
   #expect(RVVectorUnitState.validVlenb(8192))
@@ -26,9 +29,9 @@ private func validUnitState(
 
 @Test func rvVectorUnitWordCountFollowsTheMachineVectorLength() {
   // 16 bytes per register: 32 registers in two words each, then the four
-  // control words. At one byte per register the 32 register bytes pack into
-  // four words before the same control words.
-  #expect(RVVectorUnitState.wordCount(vlenb: 1) == 8)
+  // control words. Widths below Zvl128b have no rv64.base transfer layout.
+  #expect(RVVectorUnitState.wordCount(vlenb: 1) == nil)
+  #expect(RVVectorUnitState.wordCount(vlenb: 8) == nil)
   #expect(RVVectorUnitState.wordCount(vlenb: 16) == 68)
   #expect(RVVectorUnitState.wordCount(vlenb: 64) == 260)
   #expect(RVVectorUnitState.wordCount(vlenb: 8192) == 32772)
@@ -76,23 +79,12 @@ private func validUnitState(
 }
 
 @Test func rvVectorUnitVlmaxUsesTheWholeRegisterGroupBeforeDivision() {
-  // VLEN 32 with ELEN 32: one register cannot hold a 64-bit element, but an
+  // The arithmetic helper covers embedded widths below the rv64.base admission
+  // floor too: VLEN 32 cannot hold one 64-bit element in one register, but an
   // eight-register group is 256 bits wide and architecturally holds four.
-  // Dividing VLEN by SEW before applying LMUL would wrongly answer vill.
-  let vlenb = 4
-  var words = unitStateWords(vlenb)
-  let control = vlenb * 4
-  words[control] = (3 << 3) | 3  // SEW 64, LMUL 8: VLMAX is four.
-  words[control + 1] = 4
-  words[control + 2] = 3
-  #expect(validUnitState(words, vlenb: vlenb, elen: 32))
-
-  words[control + 1] = 5
-  #expect(!validUnitState(words, vlenb: vlenb, elen: 32))
-
-  words[control + 1] = 4
-  words[control + 2] = 4
-  #expect(!validUnitState(words, vlenb: vlenb, elen: 32))
+  // Dividing VLEN by SEW before applying LMUL would wrongly answer zero.
+  #expect(RVVectorUnitState.vlmax(vlenb: 4, vsew: 3, lmulBits: 3) == 4)
+  #expect(RVVectorUnitState.vlmax(vlenb: 16, vsew: 3, lmulBits: 3) == 16)
 }
 
 @Test func rvVectorUnitVlmaxMatchesPowerOfTwoCapacityAcrossTheMatrix() {
@@ -199,13 +191,13 @@ private func validUnitState(
 @Test func rvVectorUnitConfigurationIsValidatedMachineEvidence() {
   #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 64) != nil)
   #expect(RVVectorUnitConfiguration(vlenb: 8192, elen: 8) != nil)
-  #expect(RVVectorUnitConfiguration(vlenb: 1, elen: 8) != nil)
-  #expect(RVVectorUnitConfiguration(vlenb: 4, elen: 64) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 1, elen: 8) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 4, elen: 32) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 128) == nil)
   #expect(RVVectorUnitConfiguration(vlenb: 24, elen: 64) == nil)
   #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 0) == nil)
   #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 4) == nil)
   #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 24) == nil)
-  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 128) == nil)
 }
 
 @Test func rvVectorUnitAppliesTheArchitecturalSEWLMULElementRelation() {
@@ -235,25 +227,19 @@ private func validUnitState(
   #expect(!validUnitState(words, vlenb: vlenb))
 }
 
-@Test func rvVectorUnitSubwordLengthsValidateAgainstElementEvidence() {
-  // One-byte registers with ELEN 8: SEW 8 at LMUL 1 has exactly one element
-  // of VLMAX. The register bytes share the leading words with their neighbours.
-  var tiny = unitStateWords(1)
-  tiny.withUnsafeMutableBufferPointer { RVVectorUnitState.reset(into: $0, vlenb: 1) }
-  #expect(validUnitState(tiny, vlenb: 1, elen: 8))
-  let tinyControl = 4
-  tiny[tinyControl] = 0
-  tiny[tinyControl + 1] = 1
-  #expect(validUnitState(tiny, vlenb: 1, elen: 8))
-  tiny[tinyControl + 1] = 2
-  #expect(!validUnitState(tiny, vlenb: 1, elen: 8))
+@Test func rvVectorUnitMinimumLengthValidationUsesElementEvidence() {
+  // Even a self-consistent narrow embedded-vector shape is not rv64.base
+  // migration state: the guest contract begins at Zvl128b.
+  var embeddedShape = [UInt64](repeating: 0, count: 8)
+  embeddedShape[4] = 0
+  embeddedShape[5] = 1
+  #expect(!validUnitState(embeddedShape, vlenb: 1, elen: 8))
 
-  // VLEN >= ELEN is architectural machine evidence: four-byte registers can
-  // carry ELEN 32 but not ELEN 64.
-  var narrow = unitStateWords(4)
-  let narrowControl = 16
-  narrow[narrowControl] = 2 << 3
-  narrow[narrowControl + 1] = 1
-  #expect(validUnitState(narrow, vlenb: 4, elen: 32))
-  #expect(!validUnitState(narrow, vlenb: 4, elen: 64))
+  // At the floor, VLEN >= ELEN remains independent machine evidence.
+  var narrow = unitStateWords(16)
+  let narrowControl = 16 * 4
+  narrow[narrowControl] = 3 << 3  // SEW 64, LMUL 1
+  narrow[narrowControl + 1] = 2
+  #expect(validUnitState(narrow, vlenb: 16, elen: 64))
+  #expect(!validUnitState(narrow, vlenb: 16, elen: 32))
 }

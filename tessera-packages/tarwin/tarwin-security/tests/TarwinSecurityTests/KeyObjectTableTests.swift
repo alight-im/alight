@@ -146,6 +146,31 @@ final class KeyObjectTableTests: XCTestCase {
     }
   }
 
+  func testInitializationRejectsOverlappingPinnedStorageWithoutUsingIt() {
+    let byteCount = max(
+      4 * MemoryLayout<SpeculationSafeReferenceSlot>.stride,
+      4 * MemoryLayout<KernelKeyObjectSlot>.stride)
+    let overlapping = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: byteCount, alignment: 16)
+    defer { overlapping.deallocate() }
+    for index in overlapping.indices { overlapping[index] = 0 }
+    let before = Array(UnsafeRawBufferPointer(overlapping))
+    var owners = [KernelKeyObjectBackendOwner](repeating: .init(), count: 5)
+
+    let referenceStorage = UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>(
+      start: overlapping.baseAddress!.assumingMemoryBound(to: SpeculationSafeReferenceSlot.self),
+      count: 4)
+    let objectStorage = UnsafeMutableBufferPointer<KernelKeyObjectSlot>(
+      start: overlapping.baseAddress!.assumingMemoryBound(to: KernelKeyObjectSlot.self),
+      count: 4)
+    owners.withUnsafeMutableBufferPointer { ownerStorage in
+      XCTAssertFalse(keyObjectTableShapeAccepted(
+        referenceStorage: referenceStorage, objectStorage: objectStorage,
+        ownerStorage: ownerStorage, keyringCapacity: 4))
+    }
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(overlapping)), before)
+  }
+
   func testInstallResolveAndAdmissionUseExactBackendAndNarrowedRights() throws {
     let fixture = try XCTUnwrap(KeyObjectTableFixture(objectCapacity: 3, keyringCapacity: 4))
     let backend = try XCTUnwrap(fixture.installKey(.authentication, seed: 0x41))
@@ -1210,6 +1235,51 @@ final class KeyObjectTableTests: XCTestCase {
     let replacementBackend = try XCTUnwrap(fixture.installKey(.authentication, seed: 0x43))
     XCTAssertNil(fixture.table.objectReference(
       owningBackend: replacementBackend, keyring: fixture.keyring))
+  }
+
+  func testReverseBackendResolutionCostDoesNotGrowWithOccupancy() throws {
+    func measure(_ occupancy: Int) throws -> UInt64 {
+      let fixture = try XCTUnwrap(KeyObjectTableFixture(
+        objectCapacity: occupancy, keyringCapacity: occupancy))
+      var backends: [UInt64] = []
+      var objects: [UInt64] = []
+      for index in 0..<occupancy {
+        let backend = try XCTUnwrap(fixture.installKey(
+          .authentication, seed: UInt8(truncatingIfNeeded: index + 1)))
+        let object = try XCTUnwrap(fixture.table.install(
+          kind: .user, backendReference: backend,
+          maximumTypeRights: KernelKeyRights.authenticate, keyring: fixture.keyring))
+        backends.append(backend)
+        objects.append(object)
+      }
+      // Resolve owners across the whole backing-index range so the measured
+      // cost is the indexed reverse lookup, never a scan-shaped artifact of
+      // one favorable slot.
+      var found = 0
+      var best = UInt64.max
+      for _ in 0..<4 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        for index in 0..<occupancy {
+          if fixture.table.objectReference(
+            owningBackend: backends[index], keyring: fixture.keyring) == objects[index]
+          {
+            found += 1
+          }
+        }
+        let cost = DispatchTime.now().uptimeNanoseconds - start
+        if cost < best { best = cost }
+      }
+      XCTAssertEqual(found, 4 * occupancy)
+      return best
+    }
+
+    let small = try measure(32)
+    let large = try measure(1_024)
+    let perResolutionSmall = small / 32
+    let perResolutionLarge = large / 1_024
+    XCTAssertLessThan(
+      perResolutionLarge, max(perResolutionSmall * 4, 2_000),
+      "reverse backend resolution must remain indexed as object occupancy grows")
   }
 
 }

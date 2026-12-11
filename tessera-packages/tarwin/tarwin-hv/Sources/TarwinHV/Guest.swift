@@ -77,6 +77,11 @@ public struct GuestCapabilities {
   /// migration may not invent one because register set seven's size and its
   /// validation both depend on it.
   public let rv64VectorUnit: RVVectorUnitConfiguration?
+  /// Machine-wide implemented low bits of rv64's architectural ASID field.
+  /// Zero means no field. Composition takes the narrowest uniform contract:
+  /// unlike vector width, ASID width does not change the meaning of the low
+  /// tag bits, so a narrower width is exact on processors implementing more.
+  public let rv64ASIDBits: UInt8
   /// Machine-wide exact readback evidence for rv64's optional PMLEN=16
   /// pointer-mask mode. False means the mode is unavailable or unproven on at
   /// least one processor; the mandatory disabled and PMLEN=7 modes remain
@@ -92,7 +97,8 @@ public struct GuestCapabilities {
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool, nested: Bool,
     confidential: Bool, attestation: Bool, nestedConfidential: Bool, addressBits: UInt64,
     cpuFeatures: UInt64, nestedArchitecture: NestedArchitecture? = nil,
-    rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64PointerMask16: Bool = false
+    rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64ASIDBits: UInt8 = 0,
+    rv64PointerMask16: Bool = false
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -104,6 +110,7 @@ public struct GuestCapabilities {
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
     self.rv64VectorUnit = rv64VectorUnit
+    self.rv64ASIDBits = rv64ASIDBits
     self.rv64PointerMask16 = rv64PointerMask16
     self.nestedArchitecture = nestedArchitecture
   }

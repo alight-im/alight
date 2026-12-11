@@ -503,3 +503,125 @@ public func destroySecureElementKeyInventory<R: SecureElementRegisters>(
     keyringCopiesDestroyed: keyringCopiesDestroyed,
     bindingsRetired: retired, incomplete: incomplete, invalid: invalid)
 }
+
+/// Accounting evidence from one object-custody pass over the secure-element
+/// destruction inventory.
+///
+/// The counts mirror the raw-custody pass with one addition:
+/// `objectCustodiesRetired` counts bindings whose kernel copy was retired
+/// through the fixed key-object table's terminal transition rather than
+/// destroyed as raw keyring custody. `keyringCopiesDestroyed` counts live
+/// backend keys destroyed by either path. `complete` has the same meaning:
+/// every live association present at the start of the pass was proved
+/// absent in non-volatile storage and retired from the inventory.
+public struct SecureElementKeyObjectInventoryEraseReport: Equatable, Sendable {
+  /// Live associations the pass found.
+  public let bindingsPresent: Int
+  /// Slots whose erase command returned `.done`.
+  public let slotsErased: Int
+  /// Slots already proved empty.
+  public let slotsAlreadyEmpty: Int
+  /// Live backend keys found and destroyed during the pass, by either
+  /// custody path.
+  public let keyringCopiesDestroyed: Int
+  /// Kernel copies retired through fixed object custody rather than raw
+  /// keyring destruction.
+  public let objectCustodiesRetired: Int
+  /// Associations retired after both halves were proved absent.
+  public let bindingsRetired: Int
+  /// Associations whose hardware answer refused destruction or whose
+  /// transport left the outcome uncertain.
+  public let incomplete: Int
+  /// Associations whose recorded slot is not valid destruction geometry for
+  /// the described element. These enter neither hardware nor kernel
+  /// destruction.
+  public let invalid: Int
+
+  public init(
+    bindingsPresent: Int, slotsErased: Int, slotsAlreadyEmpty: Int,
+    keyringCopiesDestroyed: Int, objectCustodiesRetired: Int,
+    bindingsRetired: Int, incomplete: Int, invalid: Int
+  ) {
+    self.bindingsPresent = bindingsPresent
+    self.slotsErased = slotsErased
+    self.slotsAlreadyEmpty = slotsAlreadyEmpty
+    self.keyringCopiesDestroyed = keyringCopiesDestroyed
+    self.objectCustodiesRetired = objectCustodiesRetired
+    self.bindingsRetired = bindingsRetired
+    self.incomplete = incomplete
+    self.invalid = invalid
+  }
+
+  /// Whether the inventory pass leaves no live destruction association.
+  /// Empty inventory is complete: it is positive evidence that every binding
+  /// the composition knew about has already been retired.
+  public var complete: Bool {
+    incomplete == 0 && invalid == 0 && bindingsRetired == bindingsPresent
+  }
+}
+
+/// Destroy every key recorded in the secure-element destruction inventory
+/// when kernel copies may be in fixed key-object custody.
+///
+/// This is the object-custody form of `destroySecureElementKeyInventory`.
+/// Inventory bindings are recorded against backend references before object
+/// minting, so each live binding's kernel half is retired through the fixed
+/// table when a live object owns the exact backend generation and destroyed
+/// as raw keyring custody when none does. Both paths are the one terminal
+/// custody transition of their copy: object retirement erases payload and
+/// reverse ownership even when backend destruction evidence is uncertain,
+/// so an interrupted pass can never leave object metadata resolving to a
+/// destroyed generation or a live backend hidden behind a retired wrapper.
+///
+/// Visitation order, per-binding independence, in-place retirement and
+/// retry idempotence are exactly those of the raw pass: the slot erase is
+/// attempted first, one binding's failure does not stop later bindings and
+/// incomplete bindings keep their association so a repeated pass after
+/// reset or repair converges on absence of every key.
+public func destroySecureElementKeyObjectInventory<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, description: SecureElementDescription,
+  keyring: inout KernelKeyring, objects: inout KernelKeyObjectTable,
+  inventory: inout SecureElementKeyInventory
+) -> SecureElementKeyObjectInventoryEraseReport {
+  var present = 0
+  var slotsErased = 0
+  var slotsAlreadyEmpty = 0
+  var keyringCopiesDestroyed = 0
+  var objectCustodiesRetired = 0
+  var retired = 0
+  var incomplete = 0
+  var invalid = 0
+
+  for entryIndex in 1..<inventory.entries.count {
+    guard inventory.entries[entryIndex].state == secureElementBindingLive else { continue }
+    present += 1
+    let slot = inventory.entries[entryIndex].slot
+    let keyringReference = inventory.entries[entryIndex].keyringReference
+    guard
+      let destruction = destroySecureElementKeyObject(
+        secureElement: &secureElement, description: description, slot: slot,
+        keyring: &keyring, objects: &objects, reference: keyringReference)
+    else {
+      invalid += 1
+      continue
+    }
+    switch destruction.slotOutcome {
+    case .erased: slotsErased += 1
+    case .alreadyEmpty: slotsAlreadyEmpty += 1
+    case .refused, .indeterminate, .invalidRequest: incomplete += 1
+    }
+    if destruction.keyringCopyDestroyed { keyringCopiesDestroyed += 1 }
+    if destruction.objectCustodyRetired { objectCustodiesRetired += 1 }
+    if destruction.complete {
+      inventory.giveBack(entryIndex)
+      retired += 1
+    }
+  }
+
+  return SecureElementKeyObjectInventoryEraseReport(
+    bindingsPresent: present, slotsErased: slotsErased,
+    slotsAlreadyEmpty: slotsAlreadyEmpty,
+    keyringCopiesDestroyed: keyringCopiesDestroyed,
+    objectCustodiesRetired: objectCustodiesRetired,
+    bindingsRetired: retired, incomplete: incomplete, invalid: invalid)
+}

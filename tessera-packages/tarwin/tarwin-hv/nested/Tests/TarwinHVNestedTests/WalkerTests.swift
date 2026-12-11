@@ -66,6 +66,143 @@ final class WalkerTests: XCTestCase {
     XCTAssertTrue(memory.readWord(pt + index(0) * 8) & (1 << 6) == 0)
   }
 
+  private func makeX64ShadowStackWalk(
+    memory: inout FlatMemory, leafExtra: UInt64 = 0
+  ) -> (root: UInt64, leafEntryAddress: UInt64, va: UInt64, data: UInt64) {
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let pt: UInt64 = 0x13000
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x4567
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    // The hierarchy is writable end to end: only the leaf's own R/W clear
+    // with D set can be the shadow-stack encoding, so every write refusal
+    // the tests observe is the encoding's rather than an ordinary hierarchical
+    // read-only fault.
+    _ = memory.store64(root + index(3) * 8, x64Entry(pdpt))
+    _ = memory.store64(pdpt + index(2) * 8, x64Entry(pd))
+    _ = memory.store64(pd + index(1) * 8, x64Entry(pt))
+    let leafAddress = pt + index(0) * 8
+    _ = memory.store64(leafAddress, x64Entry(data, write: false) | (1 << 6) | leafExtra)
+    return (root, leafAddress, va, data)
+  }
+
+  func testX64ShadowStackPageRefusesOrdinaryWritesInEveryRing() {
+    var (memory, stage2) = makeIdentityMachine()
+    let (root, leafAddress, va, data) = makeX64ShadowStackWalk(memory: &memory)
+    // CR0.WP clear would let a supervisor write an ordinary read-only page;
+    // shadow-stack memory admits no ordinary store in either ring because
+    // the forms that could write it are outside TVISA.
+    let walker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(writeProtect: false, shadowStack: true))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .fault(.stage1Permission(va, .write)))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Permission(va, .write)))
+    // Ordinary reads of a shadow-stack page are legal, but the translation
+    // never reports an ordinary write right a reused translation could
+    // store through. The set D is the encoding itself, so the walk leaves
+    // every table entry without adding dirtiness anywhere.
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: [.read, .execute]))
+    XCTAssertTrue(memory.readWord(leafAddress) & (1 << 6) != 0)
+  }
+
+  func testX64ShadowStackEncodingIsOrdinaryReadOnlyPageWithoutEvidence() {
+    var (memory, stage2) = makeIdentityMachine()
+    let (root, _, va, data) = makeX64ShadowStackWalk(memory: &memory)
+    // Without CR4.CET evidence the same bits are an ordinary read-only page
+    // whose D means ordinary dirtiness: a supervisor with CR0.WP clear may
+    // write it and the translation reports the write right.
+    let walker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(writeProtect: false))
+    guard case .translated = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+      privilege: .supervisor, stage2: stage2, memory: memory)
+    else {
+      XCTFail("a read-only dirty leaf without CET evidence is ordinary memory")
+      return
+    }
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: .all))
+  }
+
+  func testX64ShadowStackEncodingIsTheLeafEntryAlone() {
+    var (memory, stage2) = makeIdentityMachine()
+    let (root, leafAddress, va, data) = makeX64ShadowStackWalk(memory: &memory)
+    // Dirty state of the hierarchy is ordinary access state, never part of
+    // the encoding: only the leaf's own R/W/D pair marks shadow-stack
+    // memory, so a writable leaf below dirty non-leaf entries is ordinary
+    // memory a supervisor with CR0.WP clear may write even with CET on.
+    _ = memory.store64(leafAddress, x64Entry(data, write: true) | (1 << 6))
+    let walker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(writeProtect: false, shadowStack: true))
+    guard case .translated = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+      privilege: .supervisor, stage2: stage2, memory: memory)
+    else {
+      XCTFail("a writable leaf is ordinary memory however its hierarchy is marked")
+      return
+    }
+    // A read-only leaf whose D is clear is ordinary clean memory, not the
+    // encoding: without the D half of the pair nothing is shadow-stack.
+    _ = memory.store64(leafAddress, x64Entry(data, write: false))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: .all))
+  }
+
+  func testX64ShadowStackLargeLeafIsEncodingAtEveryLeafSize() {
+    var (memory, stage2) = makeIdentityMachine(memorySize: 1 << 22, limit: 1 << 22)
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let data: UInt64 = 0x200000
+    let va: UInt64 = 0x201234
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(3) * 8, x64Entry(pdpt))
+    _ = memory.store64(pdpt + index(2) * 8, x64Entry(pd))
+    _ = memory.store64(
+      pd + index(1) * 8, x64Entry(data, write: false, leaf: true) | (1 << 6))
+
+    let walker = X64StageOneWalker(
+      configuration: X64StageOneConfiguration(writeProtect: false, shadowStack: true))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .write,
+        privilege: .supervisor, stage2: stage2, memory: memory),
+      .fault(.stage1Permission(va, .write)))
+    guard case .translated(_, _, let permissions) = walker.translate(
+      virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+      privilege: .supervisor, stage2: stage2, memory: memory)
+    else {
+      XCTFail("ordinary reads of a large-leaf shadow-stack page are legal")
+      return
+    }
+    XCTAssertFalse(permissions.contains(.write))
+  }
+
   func testX64PermissionFaultPublishesAccessedButNotDirtyState() {
     var (memory, stage2) = makeIdentityMachine()
     let root: UInt64 = 0x10000
@@ -1015,7 +1152,8 @@ final class WalkerTests: XCTestCase {
 
     let x64Configuration = X64StageOneConfiguration(
       levels: 5, physicalBits: 52, nxe: true, writeProtect: true,
-      smep: true, smap: true, protectionKeys: true, accessAndDirtyBits: true)
+      smep: true, smap: true, protectionKeys: true, shadowStack: true,
+      accessAndDirtyBits: true)
     let x64 = NestedStageOneDescription.x64(
       configuration: x64Configuration, rootIntermediateAddress: 0x11000)
     XCTAssertEqual(
@@ -1025,9 +1163,9 @@ final class WalkerTests: XCTestCase {
       x64)
     XCTAssertNil(
       NestedStageOneDescription(
-        mode: x64.mode, packedConfiguration: x64.packedConfiguration | 1 << 22,
+        mode: x64.mode, packedConfiguration: x64.packedConfiguration | 1 << 23,
         rootIntermediateAddress: x64.rootIntermediateAddress),
-      "x64 configuration bit 22 is reserved")
+      "x64 configuration bit 23 is reserved")
 
     let rvConfiguration = RVStageOneConfiguration(
       levels: 4, physicalBits: 56,

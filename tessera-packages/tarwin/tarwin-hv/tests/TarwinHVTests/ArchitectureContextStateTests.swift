@@ -19,12 +19,52 @@ private func validArm(
 
 private func validRV(
   _ storage: [UInt64], physicalBits: UInt8 = 40, sv57: Bool = false, stimecmp: Bool = true,
-  pmm: Bool = false, pmm16: Bool = false
+  pmm: Bool = false, pmm16: Bool = false, asidBits: UInt8 = 0
 ) -> Bool {
   storage.withUnsafeBufferPointer {
     RVExtendedRegisters.valid(
-      $0, physicalBits: physicalBits, sv57: sv57, stimecmp: stimecmp, pmm: pmm, pmm16: pmm16)
+      $0, physicalBits: physicalBits, sv57: sv57, stimecmp: stimecmp, pmm: pmm, pmm16: pmm16,
+      asidBits: asidBits)
   }
+}
+
+private func validX64(_ storage: [UInt64]) -> Bool {
+  storage.withUnsafeBufferPointer {
+    X64ExtendedRegisters.valid($0, physicalBits: 40, components: 7, rdtscp: true)
+  }
+}
+
+// MARK: - x64 set 4
+
+@Test func x64ExtendedDebugControlRestoresGeneralDetectExactly() {
+  var storage = words(X64ExtendedRegisters.wordCount)
+  storage.withUnsafeMutableBufferPointer { X64ExtendedRegisters.reset(into: $0) }
+  #expect(validX64(storage))
+
+  // GD is guest architectural state: when set, the guest's own debug-register
+  // accesses raise #DB, so dropping it in migration would change execution.
+  storage[X64ExtendedRegisters.dr7] |= 1 << 13
+  #expect(validX64(storage))
+
+  // RTM debug state is outside the admitted feature closure; the remaining
+  // named reserved bits are never machine-produced restore data.
+  for bit: UInt64 in [11, 12, 14, 15] {
+    storage[X64ExtendedRegisters.dr7] = 0x400 | 1 << bit
+    #expect(!validX64(storage))
+  }
+}
+
+@Test func x64ExtendedCR2MustBeACanonicalFaultAddress() {
+  var storage = words(X64ExtendedRegisters.wordCount)
+  storage.withUnsafeMutableBufferPointer { X64ExtendedRegisters.reset(into: $0) }
+  storage[X64ExtendedRegisters.cr2] = 0x0000_7fff_ffff_f000
+  #expect(validX64(storage))
+  storage[X64ExtendedRegisters.cr2] = 0xffff_8000_0000_1000
+  #expect(validX64(storage))
+  storage[X64ExtendedRegisters.cr2] = 0x0000_8000_0000_0000
+  #expect(!validX64(storage))
+  storage[X64ExtendedRegisters.cr2] = 0xffff_7000_0000_0000
+  #expect(!validX64(storage))
 }
 
 // MARK: - aarch64 set 4
@@ -61,28 +101,46 @@ private func validRV(
   #expect(!validArm(storage))
   storage[ArmExtendedRegisters.tcr] = 3 << 30  // TG1 unallocated
   #expect(!validArm(storage))
-  // A 53-bit input address is never valid; a 52-bit one needs LPA2 evidence.
-  storage[ArmExtendedRegisters.tcr] = UInt64(64 - 53)
+  // A 53-bit input address is never valid. A 52-bit one needs both LPA2
+  // evidence and the matching DS descriptor regime; T1SZ stays at the valid
+  // 32-bit input shape in these words.
+  storage[ArmExtendedRegisters.tcr] = UInt64(64 - 53) | 32 << 16
   #expect(!validArm(storage, features: .lpa2))
-  storage[ArmExtendedRegisters.tcr] = UInt64(64 - 52)
+  storage[ArmExtendedRegisters.tcr] = UInt64(64 - 52) | 32 << 16
+  #expect(!validArm(storage, features: .lpa2))
   #expect(!validArm(storage))
+  storage[ArmExtendedRegisters.tcr] |= UInt64(1) << 59
   #expect(validArm(storage, features: .lpa2))
   // Input addresses below 25 bits are outside the architectural window.
-  storage[ArmExtendedRegisters.tcr] = 40
+  storage[ArmExtendedRegisters.tcr] = 40 | 32 << 16
   #expect(!validArm(storage))
 }
 
 @Test func armExtendedRejectsAnIpsWiderThanTheMachineAndFeaturelessControls() {
   var storage = words(ArmExtendedRegisters.wordCount)
-  storage[ArmExtendedRegisters.tcr] = 6 << 32  // IPS 52 bits on a 40-bit machine
+  storage[ArmExtendedRegisters.tcr] = 32 | 32 << 16 | 6 << 32  // IPS 52 on a 40-bit machine
+  #expect(!validArm(storage, physicalBits: 40, features: .lpa2))
+  // Even on a 52-bit machine, IPS 52 exists only in the DS regime.
+  #expect(!validArm(storage, physicalBits: 52, features: .lpa2))
+  storage[ArmExtendedRegisters.tcr] |= UInt64(1) << 59
+  #expect(validArm(storage, physicalBits: 52, features: .lpa2))
+  // DS itself is reserved without the feature.
+  storage[ArmExtendedRegisters.tcr] = 32 | 32 << 16 | UInt64(1) << 59
   #expect(!validArm(storage))
-  storage[ArmExtendedRegisters.tcr] = 0
+  storage[ArmExtendedRegisters.tcr] = 32 | 32 << 16
   #expect(validArm(storage))
 
   // CPACR vector and matrix trap controls exist only with their feature.
-  storage[ArmExtendedRegisters.cpacr] = 3 << 18
+  // ZEN is bits 17:16; bits 19:18 are not guest SVE control and remain
+  // reserved even when the machine offers SVE2.
+  storage[ArmExtendedRegisters.cpacr] = 3 << 16
   #expect(!validArm(storage))
   #expect(validArm(storage, features: .sve2))
+  storage[ArmExtendedRegisters.cpacr] = 3 << 18
+  #expect(!validArm(storage, features: .sve2))
+  storage[ArmExtendedRegisters.cpacr] = 3 << 24
+  #expect(!validArm(storage, features: .sve2))
+  #expect(validArm(storage, features: [.sve2, .sme2]))
   storage[ArmExtendedRegisters.cpacr] = 1 << 28
   #expect(!validArm(storage, features: .sve2))
   #expect(validArm(storage, features: [.sve2, .mte2]))
@@ -165,6 +223,14 @@ private func validRV(
   #expect(!validRV(storage))
   storage[RVExtendedRegisters.status] |= 1 << 63
   #expect(validRV(storage))
+  // SPELP is restorable control-flow state, while UBE is not: Tarwin's rv64
+  // guest contract is little-endian throughout.
+  storage[RVExtendedRegisters.status] |= 1 << 23
+  #expect(validRV(storage))
+  storage[RVExtendedRegisters.status] |= 1 << 6
+  #expect(!validRV(storage))
+  storage[RVExtendedRegisters.status] &= ~(1 << 6)
+  #expect(validRV(storage))
   // Bits outside the architectural mask are never restorable.
   storage[RVExtendedRegisters.status] |= 1 << 2
   #expect(!validRV(storage))
@@ -181,18 +247,36 @@ private func validRV(
   storage[RVExtendedRegisters.atp] |= UInt64(1) << 28  // root page 2^40
   #expect(!validRV(storage))
   #expect(validRV(storage, physicalBits: 41))
-  // Sv48 requires the width it translates into.
+  // Sv48 and Sv57 are virtual-address widths, not physical-width claims:
+  // both can translate on a narrower machine as long as their root PPN is
+  // inside it. Sv57 alone needs optional machine evidence.
   storage[RVExtendedRegisters.atp] = 9 << 60
-  #expect(!validRV(storage))
-  #expect(validRV(storage, physicalBits: 48))
-  // Sv57 needs both its 57-bit machine width and the feature word; neither
-  // one substitutes for the other during migration.
+  #expect(validRV(storage))
   storage[RVExtendedRegisters.atp] = 10 << 60
-  #expect(!validRV(storage, physicalBits: 57))
-  #expect(!validRV(storage, physicalBits: 56, sv57: true))
-  #expect(validRV(storage, physicalBits: 57, sv57: true))
+  #expect(!validRV(storage, physicalBits: 44))
+  #expect(validRV(storage, physicalBits: 44, sv57: true))
+  #expect(validRV(storage, physicalBits: 56, sv57: true))
   storage[RVExtendedRegisters.atp] = 11 << 60  // unallocated mode
   #expect(!validRV(storage, physicalBits: 48))
+}
+
+@Test func rvExtendedValidationBoundsTheImplementedAsidWidth() {
+  var storage = words(RVExtendedRegisters.wordCount)
+  storage[RVExtendedRegisters.status] = 2 << 32
+  storage[RVExtendedRegisters.atp] = 8 << 60 | 511 << 44
+  // A machine without an ASID field reads it zero even though the encoding
+  // position exists in vsatp. Nine implemented bits admit every tag below
+  // 512, while bit nine is hardware-zero rather than migratable state.
+  #expect(!validRV(storage))
+  #expect(validRV(storage, asidBits: 9))
+  storage[RVExtendedRegisters.atp] |= 1 << 53
+  #expect(!validRV(storage, asidBits: 9))
+  #expect(validRV(storage, asidBits: 10))
+  storage[RVExtendedRegisters.atp] |= 0xffff << 44
+  #expect(!validRV(storage, asidBits: 10))
+  #expect(validRV(storage, asidBits: 16))
+  // Width evidence is itself bounded by the architectural sixteen-bit field.
+  #expect(!validRV(storage, asidBits: 17))
 }
 
 @Test func rvExtendedRejectsFeaturelessTimerAndUndefinedControls() {
@@ -207,10 +291,14 @@ private func validRV(
   #expect(!validRV(storage))
   storage[RVExtendedRegisters.tvec] = 1
   #expect(validRV(storage))
-  // Interrupt enables beyond the three standard sources are not defined.
+  // Interrupt enables beyond the three standard virtual-supervisor sources
+  // are not defined. Those sources are the hypervisor-extension positions
+  // 2, 6 and 10, never the nonvirtual supervisor positions 1, 5 and 9.
   storage[RVExtendedRegisters.ie] = 1 << 13
   #expect(!validRV(storage))
   storage[RVExtendedRegisters.ie] = (1 << 1) | (1 << 5) | (1 << 9)
+  #expect(!validRV(storage))
+  storage[RVExtendedRegisters.ie] = (1 << 2) | (1 << 6) | (1 << 10)
   #expect(validRV(storage))
   // senvcfg pointer masking exists only with the evidence. PMLEN=7 is the
   // mandatory selectable mode; PMLEN=16 additionally needs exact machine

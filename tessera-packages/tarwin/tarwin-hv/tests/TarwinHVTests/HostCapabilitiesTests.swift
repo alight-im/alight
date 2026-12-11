@@ -8,14 +8,16 @@ private func evidence(
   nested: Bool = false, confidential: Bool = false, isolation: Bool = false,
   addressBits: UInt64 = 48, cpuFeatures: UInt64 = .max,
   nestedArchitecture: NestedArchitecture? = nil,
-  rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64PointerMask16: Bool = false
+  rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64ASIDBits: UInt8 = 0,
+  rv64PointerMask16: Bool = false
 ) -> ProcessorVirtualizationEvidence {
   ProcessorVirtualizationEvidence(
     stageTwo: stageTwo, interruptController: interruptController,
     architecturalTimer: architecturalTimer, nested: nested, confidential: confidential,
     nestedConfidentialIsolation: isolation, addressBits: addressBits, cpuFeatures: cpuFeatures,
     nestedArchitecture: nestedArchitecture ?? (nested ? .x64VMX : nil),
-    rv64VectorUnit: rv64VectorUnit, rv64PointerMask16: rv64PointerMask16)
+    rv64VectorUnit: rv64VectorUnit, rv64ASIDBits: rv64ASIDBits,
+    rv64PointerMask16: rv64PointerMask16)
 }
 
 private func compose(
@@ -72,6 +74,20 @@ func rv64VectorUnitEvidenceSurvivesOnlyAsOneUniformMachineFact() {
     compose([
       evidence(rv64VectorUnit: unit), evidence(rv64VectorUnit: narrowerElements),
     ]).rv64VectorUnit == nil)
+}
+
+@Test
+func rv64ASIDWidthComposesToTheNarrowestValidMachineContract() {
+  #expect(compose([
+    evidence(rv64ASIDBits: 12), evidence(rv64ASIDBits: 9),
+  ]).rv64ASIDBits == 9)
+  // Absence is itself exact architecture: one ASID-less hart means no
+  // machine-wide tag width can be exposed. Malformed over-wide discovery
+  // evidence likewise fails closed to no field rather than widening state.
+  #expect(compose([
+    evidence(rv64ASIDBits: 16), evidence(rv64ASIDBits: 0),
+  ]).rv64ASIDBits == 0)
+  #expect(compose([evidence(rv64ASIDBits: 17)]).rv64ASIDBits == 0)
 }
 
 @Test

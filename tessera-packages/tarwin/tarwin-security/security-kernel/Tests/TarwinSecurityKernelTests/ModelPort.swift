@@ -15,6 +15,7 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   let cpuCount: Int
   let pageWordCount: Int
   let wordCount: Int
+  let requiresProtectionKeyAdmission: Bool
   private let words: UnsafeMutablePointer<UInt64>
   private let cpus: UnsafeMutablePointer<CPU>
   private static let key: pthread_key_t = {
@@ -30,9 +31,13 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   private(set) var refusedStores = 0
   private let counterLock = NSLock()
 
-  init(cpuCount: Int, pageWordCount: Int = 512, pageCount: Int) {
+  init(
+    cpuCount: Int, pageWordCount: Int = 512, pageCount: Int,
+    requiresProtectionKeyAdmission: Bool = false
+  ) {
     self.cpuCount = cpuCount
     self.pageWordCount = pageWordCount
+    self.requiresProtectionKeyAdmission = requiresProtectionKeyAdmission
     wordCount = pageWordCount * pageCount
     words = .allocate(capacity: wordCount)
     words.initialize(repeating: 0, count: wordCount)

@@ -110,11 +110,44 @@ public struct KernelObjectLifecycle {
   /// when a channel, port or timer space claimed it; a false answer means
   /// the object is not IPC's and the machine routes it elsewhere. Constant
   /// work under any lock; each space's `settle` performs the teardown.
-  // Invariant: the initializer's promise; the address is only located in
-  // each space's slab, never followed, exactly as the spaces specify.
+  ///
+  /// While the kernel-owned boot window is live, destruction of a channel
+  /// end is also endpoint death attribution: the registration still
+  /// discoverable through that endpoint is withdrawn and named exactly as
+  /// `processTerminated` names a dead boot service. The lookup cannot hit a
+  /// consumed endpoint because consumption retired discovery before the end
+  /// moved into a startup message; its later close belongs to the consumer.
+  /// `bootDeathReport` is per-destruction-lane storage, never shared between
+  /// processors that can destroy objects concurrently. Attribution runs even
+  /// when either output is absent, because withdrawal is object-lifecycle
+  /// state rather than logging.
+  // Invariant: the initializer's promise. The address is only located in
+  // each space's slab; once the channel space has claimed it, the immutable
+  // koid of the still-pinned slab header is read for exact endpoint
+  // attribution. The boot registry lock is a leaf and is never held across
+  // any object-space call.
   @_semantics("tarwin.context.any")
-  public func destroyedObject(_ header: UnsafePointer<ObjectHeader>) -> Bool {
-    if unsafe channels.pointee.destroy(header) { return true }
+  public func destroyedObject(
+    _ header: UnsafePointer<ObjectHeader>,
+    bootDeathReport report: UnsafeMutableBufferPointer<UInt8>? = nil,
+    bootServiceDeath outcome: UnsafeMutablePointer<BootServiceDeathOutcome>? = nil
+  ) -> Bool {
+    var attribution = BootServiceDeathOutcome.notBootService
+    let channelOwned = unsafe channels.pointee.destroy(header)
+    if channelOwned, let registry = unsafe bootServices, let lock = unsafe bootServicesLock {
+      unsafe lock.pointee.lock()
+      if let report = unsafe report {
+        attribution = BootServiceDeath.endpointClosed(
+          unsafe header.pointee.koid, registry: &registry.pointee, report: report)
+      } else {
+        let empty = UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
+        attribution = BootServiceDeath.endpointClosed(
+          unsafe header.pointee.koid, registry: &registry.pointee, report: empty)
+      }
+      unsafe lock.pointee.unlock()
+    }
+    if let outcome = unsafe outcome { unsafe outcome.pointee = attribution }
+    if channelOwned { return true }
     if unsafe ports.pointee.destroy(header) { return true }
     if unsafe timers.pointee.destroy(header) { return true }
     return false

@@ -110,11 +110,22 @@ public enum ArmExtendedRegisters {
     default: return false
     }
     guard ipsWidth <= UInt64(physicalBits) else { return false }
-    // CPACR: FPEN in bits 21:20, ZEN in 19:18 only with SVE evidence and
+    // TCR.DS is the FEAT_LPA2 descriptor-format control. Without the feature
+    // it is reserved state; with it, a 52-bit input or intermediate physical
+    // size is meaningful only in the 52-bit descriptor regime. A 48-bit
+    // regime remains selectable either way on a machine that has LPA2.
+    let ds = tcr & (UInt64(1) << 59) != 0
+    if features.contains(.lpa2) {
+      guard ds || (64 - t0sz <= 48 && 64 - t1sz <= 48 && ipsWidth <= 48)
+      else { return false }
+    } else {
+      guard !ds else { return false }
+    }
+    // CPACR: FPEN in bits 21:20, ZEN in 17:16 only with SVE evidence and
     // SMEN in 25:24 only with SME evidence. TTA (bit 28) requires memory
     // tagging. Nothing else is defined for a guest to control.
     var cpacrMask: UInt64 = 3 << 20
-    if features.contains(.sve2) { cpacrMask |= 3 << 18 }
+    if features.contains(.sve2) { cpacrMask |= 3 << 16 }
     if features.contains(.sme2) { cpacrMask |= 3 << 24 }
     if features.contains(.mte2) { cpacrMask |= 1 << 28 }
     guard state[cpacr] & ~cpacrMask == 0 else { return false }

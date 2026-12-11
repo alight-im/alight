@@ -146,6 +146,11 @@ public struct RVGuestConfiguration: Sendable {
   /// optional vector-crypto closure is not offered; the length is host
   /// evidence fixed at machine creation rather than a guest-selectable mode.
   public var vectorUnit: RVVectorUnitConfiguration
+  /// Implemented low bits of the architectural ASID field in `vsatp`, the
+  /// machine-wide width composed from every hart. Zero means no ASID field:
+  /// hardware then reads the field as zero and migration must do likewise
+  /// rather than preserving bits a vCPU could never observe.
+  public var asidBits: UInt8
   /// True only when machine composition proved by exact readback that every
   /// processor accepts the optional PMLEN=16 pointer-mask mode for this
   /// machine. The RVA23 minimum selectable modes, disabled and PMLEN=7, need
@@ -161,7 +166,8 @@ public struct RVGuestConfiguration: Sendable {
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, timeHz: UInt64,
     timeDelta: UInt64, clockOrigin: UInt64, features: RVGuestFeatures = .all,
-    vectorUnit: RVVectorUnitConfiguration, pointerMask16: Bool = false, vmid: Bool = false
+    vectorUnit: RVVectorUnitConfiguration, asidBits: UInt8 = 0,
+    pointerMask16: Bool = false, vmid: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -171,6 +177,7 @@ public struct RVGuestConfiguration: Sendable {
     self.clockOrigin = clockOrigin
     self.features = features
     self.vectorUnit = vectorUnit
+    self.asidBits = asidBits
     self.pointerMask16 = pointerMask16
     self.vmid = vmid
   }
@@ -364,7 +371,7 @@ public struct RVGuestCpu {
     RVExtendedRegisters.valid(
       words, physicalBits: configuration.physicalBits,
       sv57: configuration.features.contains(.sv57), stimecmp: true, pmm: true,
-      pmm16: configuration.pointerMask16)
+      pmm16: configuration.pointerMask16, asidBits: configuration.asidBits)
   }
 
   /// Capture register set four. The processor supplies the architectural

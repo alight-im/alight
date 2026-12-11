@@ -168,6 +168,22 @@ final class ProtectionKeyAdmissionTests: XCTestCase {
     XCTAssertNotNil(ProtectionKeyAdmission(cpuCount: 64, bitmap: bitmap, control: control))
   }
 
+  /// Claim bits and the machine count/failure latch cannot share storage:
+  /// initialization of one would overwrite the other before activation began.
+  func testOverlappingAdmissionStorageRefusesBeforeWriting() throws {
+    let byteCount = max(64, MemoryLayout<KernelAtomicUInt64>.stride)
+    let overlapping = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 64)
+    for index in overlapping.indices { overlapping[index] = 0 }
+    let before = Array(UnsafeRawBufferPointer(overlapping))
+    defer { overlapping.deallocate() }
+
+    let bitmap = UnsafeMutableBufferPointer<KernelAtomicUInt64>(
+      start: overlapping.baseAddress!.assumingMemoryBound(to: KernelAtomicUInt64.self), count: 1)
+    let control = overlapping.baseAddress!.assumingMemoryBound(to: KernelAtomicUInt64.self)
+    XCTAssertNil(ProtectionKeyAdmission(cpuCount: 1, bitmap: bitmap, control: control))
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(overlapping)), before)
+  }
+
   func testEveryCPUInstallsExactlyOnceBeforeMachineAdmission() throws {
     let cpus = 130
     let fixture = try makeFixture(cpuCount: cpus)

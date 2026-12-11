@@ -89,6 +89,29 @@ final class ProtectedDataTests: XCTestCase {
       source: .verifiedImage, identity: identity(n), canonicalByteCount: 0x4000, train: 26)
   }
 
+  /// The capacities passed to the hosted composition are exact usable
+  /// capacities; sacrificial slot zero is backing metadata, not one of them.
+  func testDeclaredCapacitiesAreExact() throws {
+    let data = try data(images: 3, processes: 2)
+    XCTAssertEqual(data.imageCapacity, 3)
+    XCTAssertEqual(data.processCapacity, 2)
+    try data.machine.run(cpu: 0) {
+      for n in 1...3 {
+        XCTAssertNoThrow(try named(name(data, UInt64(n))))
+      }
+      XCTAssertEqual(name(data, 4), .full)
+      for n in 1...2 {
+        guard case .installed = data.installEntitlements(
+          owner: UInt64(n), signed: KernelEntitlements(mask: 1), jobCeiling: ~0)
+        else { return XCTFail("process \(n) not installed") }
+      }
+      XCTAssertEqual(
+        data.installEntitlements(
+          owner: 3, signed: KernelEntitlements(mask: 1), jobCeiling: ~0),
+        .full)
+    }
+  }
+
   func testAliasCompositionProtectsWholeTranslationTablePages() throws {
     let data = try data(tables: 2)
     let pageWords = data.memory.pageBytes / MemoryLayout<UInt64>.size

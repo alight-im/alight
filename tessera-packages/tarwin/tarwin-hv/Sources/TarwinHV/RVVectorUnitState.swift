@@ -9,10 +9,12 @@
 // The machine composition fixes `vlenb` (VLEN/8) at creation from host
 // evidence and never changes it: a snapshot restores onto a machine of the
 // same vector length, because vector register contents have no meaning
-// across widths. The vector architecture bounds VLEN only by ELEN below
-// and 65,536 bits above, so this surface accepts any nonzero power-of-two
-// length up to 8,192 bytes; the element-width evidence then supplies the
-// architectural VLEN >= ELEN constraint.
+// across widths. rv64.base selects the single-letter V extension, which
+// itself includes Zvl128b, so Tarwin's guest floor is 128 bits (16 bytes);
+// the vector architecture's upper bound is 65,536 bits. Embedded Zve
+// profiles may use narrower registers, but they are not the rv64.base
+// machine this guest surface describes. Element-width evidence then
+// supplies the architectural VLEN >= ELEN constraint.
 //
 // Wire layout, in words, for a machine of `vlenb` bytes per vector
 // register:
@@ -20,8 +22,7 @@
 //   words 0 ..< vlenb*4     v0...v31 in register order as one little-endian
 //                           byte stream packed into words (lane byte zero of
 //                           each architectural register precedes its next
-//                           byte; registers narrower than one word share a
-//                           word with their neighbours)
+//                           byte)
 //   word  vlenb*4           vtype, the architectural encoding: vill in
 //                           bit 63, vma in bit 7, vta in bit 6, vsew in
 //                           bits 5...3, vlmul in bits 2...0
@@ -69,17 +70,19 @@ public struct RVVectorUnitConfiguration: Equatable, Sendable {
 public enum RVVectorUnitState {
   /// Control words after the register lanes: vtype, vl, vstart, vcsr.
   public static let controlWords = 4
-  /// Smallest nonzero vector length encoding in bytes. The effective floor
-  /// of a real machine is higher whenever ELEN requires it.
-  public static let minimumVlenb = 1
+  /// Smallest vector length of the single-letter V extension in bytes:
+  /// Zvl128b is part of V, and rv64.base selects V rather than a narrower
+  /// embedded Zve profile. The effective floor of a real machine is higher
+  /// whenever ELEN requires it.
+  public static let minimumVlenb = 16
   /// The architecture's largest VLEN encoding, 65,536 bits, in bytes.
   public static let maximumVlenb = 8192
 
-  /// True when `vlenb` is one machine-fixed vector length encoding: a
-  /// nonzero power of two no wider than the architecture's 65,536-bit cap.
-  /// This deliberately does not impose a profile floor: VLEN >= ELEN is the
-  /// architectural constraint and ELEN is machine evidence validated with
-  /// each image.
+  /// True when `vlenb` is one machine-fixed vector length encoding for
+  /// rv64.base: a power of two no narrower than Zvl128b's 16 bytes and no
+  /// wider than the architecture's 65,536-bit cap. VLEN >= ELEN remains a
+  /// separate architectural constraint checked with the element evidence
+  /// of each image.
   public static func validVlenb(_ vlenb: Int) -> Bool {
     vlenb >= minimumVlenb && vlenb <= maximumVlenb && vlenb & (vlenb - 1) == 0
   }

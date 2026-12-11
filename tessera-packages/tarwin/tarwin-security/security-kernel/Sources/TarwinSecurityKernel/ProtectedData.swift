@@ -57,6 +57,73 @@ extension ProtectedResourceCreation: GateRefusable {
   }
 }
 
+/// One resource the kernel records before user code runs: its fixed kind,
+/// nonzero kernel object identifier and maximum handle-rights ceiling.
+public struct ProtectedBootResource: Equatable, Sendable {
+  public let kind: UInt32
+  public let object: UInt64
+  public let rights: UInt64
+
+  public init(kind: UInt32, object: UInt64, rights: UInt64) {
+    self.kind = kind
+    self.object = object
+    self.rights = rights
+  }
+}
+
+/// The exact result of boot resource admission. Input indexes are indexes
+/// into the caller's resource array. `creationFailed` can leave earlier
+/// resources recorded; that is fatal boot evidence, never a degraded state
+/// in which user code may run.
+public enum ProtectedBootResourceAdmission: Equatable, Sendable {
+  case admitted(count: Int)
+  case tooManyResources
+  case invalidInput(index: Int)
+  case duplicateInput(index: Int)
+  case creationFailed(index: Int, ProtectedResourceCreation)
+  case sealFailed(GatedWriteOutcome)
+  case gateFailed(GatedWriteOutcome)
+}
+
+extension ProtectedBootResourceAdmission: GateRefusable {
+  static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .gateFailed(outcome) }
+  func replacingOpenFailureWithCloseFailure() -> Self {
+    switch self {
+    case .gateFailed(.aliasOpenFailed):
+      return .gateFailed(.aliasCloseFailed)
+    case .creationFailed(let index, let creation):
+      return .creationFailed(index: index, creation.replacingOpenFailureWithCloseFailure())
+    case .sealFailed(.aliasOpenFailed):
+      return .sealFailed(.aliasCloseFailed)
+    default:
+      return self
+    }
+  }
+}
+
+@inline(__always)
+private func protectedControlBuffersDisjoint<Element, Other>(
+  _ first: UnsafeMutableBufferPointer<Element>,
+  _ second: UnsafeMutableBufferPointer<Other>
+) -> Bool {
+  let firstBytes = UnsafeMutableRawBufferPointer(first)
+  let secondBytes = UnsafeMutableRawBufferPointer(second)
+  return memoryRegionsDisjoint(
+    UnsafeRawPointer(firstBytes.baseAddress), firstBytes.count,
+    UnsafeRawPointer(secondBytes.baseAddress), secondBytes.count)
+}
+
+@inline(__always)
+private func protectedControlStateDisjoint<Element>(
+  _ state: UnsafeMutablePointer<ProtectedDataState>,
+  _ buffer: UnsafeMutableBufferPointer<Element>
+) -> Bool {
+  let bytes = UnsafeMutableRawBufferPointer(buffer)
+  return memoryRegionsDisjoint(
+    UnsafeRawPointer(state), MemoryLayout<ProtectedDataState>.stride,
+    UnsafeRawPointer(bytes.baseAddress), bytes.count)
+}
+
 /// Where the protected data lies in a port's run: code-signing records from
 /// word 0, entitlement records from the next page boundary, the resource
 /// directory in the page after them, and the pages the memory manager uses
@@ -133,6 +200,42 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
 
   public let resources: ProtectedResourceDirectory
 
+  /// Validate exactly the storage-shape and control-memory-disjointness
+  /// facts the failable constructor proves before its first initialization
+  /// write. Machine-wide boot composition uses this preflight so overlap or
+  /// shape refusal in either security subsystem is known before any pinned
+  /// backing array is initialized. This is validation only: it writes no
+  /// memory and establishes no authority by itself.
+  static func storageShapeValid(
+    port: borrowing Port,
+    resources directoryLayout: ResourceRightsDirectoryLayout,
+    state: UnsafeMutablePointer<ProtectedDataState>,
+    imageLinks: UnsafeMutableBufferPointer<UInt32>,
+    processLinks: UnsafeMutableBufferPointer<UInt32>,
+    writers: UnsafeMutableBufferPointer<GatedWriter>, pageTablePageCount: Int
+  ) -> Bool {
+    // The layout's capacity rule alone would admit `UInt32.max` backing
+    // entries, while the chain's reference-number rule does not. Validate
+    // the chain shape explicitly so this predicate is exactly the set of
+    // inputs whose constructor cannot fail for a storage reason.
+    guard imageLinks.count >= 2, imageLinks.count < Int(UInt32.max),
+      processLinks.count >= 2, processLinks.count < Int(UInt32.max),
+      let layout = ProtectedDataLayout(
+        imageCapacity: imageLinks.count - 1, processCapacity: processLinks.count - 1,
+        pageWordCount: port.pageWordCount, pageTablePageCount: pageTablePageCount),
+      port.wordCount >= layout.wordCount, port.cpuCount > 0, writers.count == port.cpuCount,
+      protectedControlStateDisjoint(state, imageLinks),
+      protectedControlStateDisjoint(state, processLinks),
+      protectedControlStateDisjoint(state, writers),
+      protectedControlBuffersDisjoint(imageLinks, processLinks),
+      protectedControlBuffersDisjoint(imageLinks, writers),
+      protectedControlBuffersDisjoint(processLinks, writers),
+      ProtectedResourceDirectory(layout: directoryLayout, pageWordCount: layout.pageWordCount)
+        != nil
+    else { return false }
+    return true
+  }
+
   /// Protected data whose backing link storage has `imageLinks.count` and
   /// `processLinks.count` entries; usable capacity is one less in each table
   /// because backing slot zero is reserved for speculation-safe indexing.
@@ -155,9 +258,14 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// which must hold zeroes. `state` (uninitialized), the links and `writers`
   /// (uninitialized, one per CPU of the port) are kernel memory the caller
   /// keeps pinned for the life of the kernel; every copy of the value shares
-  /// them. Nil, with the memory still the caller's, when a capacity is zero,
-  /// the directory does not fit in one page, the run is shorter than
-  /// `ProtectedDataLayout.wordCount` or `writers` is not one per CPU.
+  /// them. These control regions must be pairwise disjoint: the state, free
+  /// chains and per-CPU writer objects are independently mutable security
+  /// evidence, so aliasing them would let initialization or one indexed write
+  /// corrupt another proof. Nil, with the memory still the caller's, when a
+  /// capacity is zero, the directory does not fit in one page, the run is
+  /// shorter than `ProtectedDataLayout.wordCount`, `writers` is not one per
+  /// CPU or any two control regions overlap. Validation completes before the
+  /// first initialization write.
   public init?(
     port: Port, resources directoryLayout: ResourceRightsDirectoryLayout,
     state: UnsafeMutablePointer<ProtectedDataState>,
@@ -166,10 +274,13 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     writers: UnsafeMutableBufferPointer<GatedWriter>, pageTablePageCount: Int
   ) {
     guard
+      Self.storageShapeValid(
+        port: port, resources: directoryLayout, state: state, imageLinks: imageLinks,
+        processLinks: processLinks, writers: writers,
+        pageTablePageCount: pageTablePageCount),
       let layout = ProtectedDataLayout(
         imageCapacity: imageLinks.count - 1, processCapacity: processLinks.count - 1,
         pageWordCount: port.pageWordCount, pageTablePageCount: pageTablePageCount),
-      port.wordCount >= layout.wordCount, port.cpuCount > 0, writers.count == port.cpuCount,
       let directory = ProtectedResourceDirectory(
         layout: directoryLayout, pageWordCount: layout.pageWordCount),
       let images = ProtectedCodeSigningTable(links: imageLinks),
@@ -472,6 +583,64 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     store { writer, _ in
       resources.createDetailed(
         kind: kind, object: object, rights: rights, writer: &writer, pages: resourcePages)
+    }
+  }
+
+  /// Record the machine's boot resources and seal their directory as one
+  /// protected-data store decision.
+  ///
+  /// Input shape is proved before the first create inside the same store
+  /// lock that then performs every write: each kind is defined by the train,
+  /// each object identifier is nonzero, each rights word is within the
+  /// directory maximum, the input has no duplicate kind or object and cannot
+  /// exceed the number of kinds. Because validation, creation and sealing
+  /// all run under the one protected-data store lock, no other CPU can create
+  /// or seal between the policy proof and the final write. A policy failure
+  /// before creation writes nothing. A creation or gate failure after writes
+  /// is fatal boot evidence and is reported with its exact index; it is not
+  /// rolled back into a seemingly clean machine. `.admitted` exists only
+  /// after the seal itself lands.
+  public func admitBootResources(
+    _ bootResources: UnsafeBufferPointer<ProtectedBootResource>
+  ) -> ProtectedBootResourceAdmission {
+    store { writer, _ in
+      guard bootResources.count <= Int(resources.layout.kindCount) else {
+        return .tooManyResources
+      }
+      var index = 0
+      while index < bootResources.count {
+        let resource = bootResources[index]
+        guard resource.kind < resources.layout.kindCount, resource.object != 0,
+          resource.rights & ~resources.layout.maximumRights == 0
+        else { return .invalidInput(index: index) }
+        var earlier = 0
+        while earlier < index {
+          let before = bootResources[earlier]
+          guard before.kind != resource.kind, before.object != resource.object else {
+            return .duplicateInput(index: index)
+          }
+          earlier += 1
+        }
+        index += 1
+      }
+
+      index = 0
+      while index < bootResources.count {
+        let resource = bootResources[index]
+        let creation = resources.createDetailed(
+          kind: resource.kind, object: resource.object, rights: resource.rights,
+          writer: &writer, pages: resourcePages)
+        guard creation == .created else {
+          return .creationFailed(index: index, creation)
+        }
+        index += 1
+      }
+      switch resources.seal(writer: &writer, pages: resourcePages) {
+      case .written:
+        return .admitted(count: bootResources.count)
+      case let outcome:
+        return .sealFailed(outcome)
+      }
     }
   }
 

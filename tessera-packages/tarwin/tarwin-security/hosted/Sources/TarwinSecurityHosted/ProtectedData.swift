@@ -87,8 +87,10 @@ public final class HostedProtectedData: @unchecked Sendable {
         machine: machine, pageCount: tables.wordCount / tables.pageWordCount)
     else { return nil }
     let state = UnsafeMutablePointer<ProtectedDataState>.allocate(capacity: 1)
-    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity)
-    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity)
+    // Record-table backing includes sacrificial slot zero in addition to
+    // the usable capacities exposed by the layout.
+    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity + 1)
+    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity + 1)
     let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: machine.cpuCount)
     guard
       let kernel = KernelProtectedData(
@@ -208,6 +210,14 @@ public final class HostedProtectedData: @unchecked Sendable {
 
   public func createResource(kind: UInt32, object: UInt64, rights: UInt64) -> GatedWriteOutcome {
     kernel.createResource(kind: kind, object: object, rights: rights)
+  }
+
+  /// Record the machine's boot resources and seal their directory as one
+  /// protected-data store decision.
+  public func admitBootResources(
+    _ bootResources: UnsafeBufferPointer<ProtectedBootResource>
+  ) -> ProtectedBootResourceAdmission {
+    kernel.admitBootResources(bootResources)
   }
 
   /// End of kernel boot: no resource is made after this.

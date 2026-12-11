@@ -104,6 +104,11 @@ public enum X64ExtendedRegisters {
       rdtscp ? state[tscAux] >> 32 == 0 : state[tscAux] == 0,
       state[xcr0] == 1 || validExtendedControl(state[xcr0], components: components)
     else { return false }
+    // CR2 is the linear address of a page fault. Canonicality is enforced
+    // before paging reaches the fault that publishes it, so a noncanonical
+    // value is invented state rather than a processor image. Every legacy
+    // 32-bit linear address is inside that canonical form.
+    guard canonical(state[cr2]) else { return false }
     // Each PAT entry is a defined memory type.
     for entry in 0..<8 {
       let type = state[pat] >> UInt64(8 * entry) & 0xff
@@ -111,9 +116,12 @@ public enum X64ExtendedRegisters {
     }
     for index in 0..<4 { guard canonical(state[dr0 + index]) else { return false } }
     // DR6 and DR7: the upper halves and the always-clear bits are zero,
-    // the always-set bits are set.
+    // the always-set bits are set. DR7.GD (bit 13) is architectural
+    // debug-register-access detection state and restores exactly; RTM (bit
+    // 11) is outside Tarwin's admitted x64 feature closure, while bits 12,
+    // 14 and 15 are reserved.
     guard state[dr6] >> 32 == 0, state[dr6] & 0x1000 == 0, state[dr6] & 0xffff_0ff0 == 0xffff_0ff0,
-      state[dr7] >> 32 == 0, state[dr7] & 0xd000 == 0, state[dr7] & 0x400 != 0
+      state[dr7] >> 32 == 0, state[dr7] & 0xd800 == 0, state[dr7] & 0x400 != 0
     else { return false }
     let activity = state[self.activity]
     guard activity >> 5 == 0, activity & 3 != 3, activity & 12 != 12,

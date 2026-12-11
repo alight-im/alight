@@ -144,3 +144,91 @@ public func destroySecureElementKey<R: SecureElementRegisters>(
   return SecureElementKeyDestructionReport(
     slotOutcome: slotOutcome, keyringCopyDestroyed: keyringCopyDestroyed)
 }
+
+/// The report of one secure-element/key-object destruction boundary.
+///
+/// `keyringCopyDestroyed` is audit evidence about whether this call found a
+/// live backend key, exactly as in the raw-custody form. `objectCustodyRetired`
+/// is evidence about the path taken: true when the copy was in fixed object
+/// custody and its terminal object transition retired the generation-checked
+/// reference, false when the copy was raw keyring custody or no kernel copy
+/// existed. Completion remains governed by the non-volatile copy alone: a
+/// false `objectCustodyRetired` never means live object custody was left
+/// behind, because the table's terminal transition erases its payload on
+/// every path once entered.
+public struct SecureElementKeyObjectDestructionReport: Equatable, Sendable {
+  /// Evidence about the secure element's non-volatile copy.
+  public let slotOutcome: SecureElementSlotEraseOutcome
+  /// Whether this call found and destroyed a live kernel-keyring key.
+  public let keyringCopyDestroyed: Bool
+  /// Whether the destroyed copy was retired through fixed object custody
+  /// rather than raw keyring destruction.
+  public let objectCustodyRetired: Bool
+
+  public init(
+    slotOutcome: SecureElementSlotEraseOutcome, keyringCopyDestroyed: Bool,
+    objectCustodyRetired: Bool
+  ) {
+    self.slotOutcome = slotOutcome
+    self.keyringCopyDestroyed = keyringCopyDestroyed
+    self.objectCustodyRetired = objectCustodyRetired
+  }
+
+  /// Whether the non-volatile slot is proved empty after the kernel half
+  /// has been made absent. A false result is safe partial destruction, never
+  /// a rollback: the operation intentionally does not restore either copy.
+  public var complete: Bool {
+    slotOutcome.keyMaterialAbsent
+  }
+}
+
+/// Destroy one measurement-sealed secure-element key in both places it can
+/// exist when its kernel copy may be in fixed key-object custody: its
+/// non-volatile slot and, when `reference` is nonzero, the kernel copy made
+/// by this boot's exactly-once unseal.
+///
+/// This is the object-custody form of `destroySecureElementKey`. The
+/// destruction-inventory binding established before object minting names the
+/// backend reference, so the composition first asks the fixed table whether
+/// a live object owns that exact backend generation. When one does, the
+/// table's terminal retirement is the kernel half of destruction: backend
+/// destruction, payload erasure and object-generation retirement are one
+/// transition, so the destruction can never strand reverse ownership or
+/// leave object metadata resolving to a retired backend. When no object
+/// owns the backend the copy is raw keyring custody and is destroyed
+/// directly, exactly as in the raw composition.
+///
+/// All ordering and idempotence rules of the raw form are preserved: the
+/// slot erase is issued first, the kernel copy is retired even when the
+/// hardware command is refused or transport fails, a stale reference is
+/// positive already-absent evidence and nil means the slot itself was not
+/// valid destruction geometry. Retirement is entered at most once per exact
+/// object generation; repeating the destruction with the original reference
+/// after a completed first attempt finds no live object and no live backend,
+/// which is the same already-absent evidence as in the raw form.
+public func destroySecureElementKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, description: SecureElementDescription,
+  slot: UInt32, keyring: inout KernelKeyring, objects: inout KernelKeyObjectTable,
+  reference: UInt64
+) -> SecureElementKeyObjectDestructionReport? {
+  let slotOutcome = eraseSecureElementKeySlot(
+    secureElement: &secureElement, description: description, slot: slot)
+  guard slotOutcome != .invalidRequest else { return nil }
+  var keyringCopyDestroyed = false
+  var objectCustodyRetired = false
+  if reference != 0 {
+    if let objectReference = objects.objectReference(
+      owningBackend: reference, keyring: keyring)
+    {
+      if let retirement = objects.retire(objectReference, keyring: &keyring) {
+        keyringCopyDestroyed = retirement.backendDestroyed
+        objectCustodyRetired = retirement.objectReferenceRetired
+      }
+    } else {
+      keyringCopyDestroyed = keyring.destroy(reference)
+    }
+  }
+  return SecureElementKeyObjectDestructionReport(
+    slotOutcome: slotOutcome, keyringCopyDestroyed: keyringCopyDestroyed,
+    objectCustodyRetired: objectCustodyRetired)
+}

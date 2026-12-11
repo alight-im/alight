@@ -105,6 +105,18 @@ public struct KernelKeyObjectRetirement: Equatable, Sendable {
   public var complete: Bool { backendDestroyed && objectReferenceRetired }
 }
 
+@inline(__always)
+private func pinnedKeyObjectBuffersDisjoint<Element, Other>(
+  _ first: UnsafeMutableBufferPointer<Element>,
+  _ second: UnsafeMutableBufferPointer<Other>
+) -> Bool {
+  let firstBytes = UnsafeMutableRawBufferPointer(first)
+  let secondBytes = UnsafeMutableRawBufferPointer(second)
+  return memoryRegionsDisjoint(
+    UnsafeRawPointer(firstBytes.baseAddress), firstBytes.count,
+    UnsafeRawPointer(secondBytes.baseAddress), secondBytes.count)
+}
+
 /// A fixed table joining generation-checked key object references to their
 /// keyring backend custody.
 ///
@@ -146,20 +158,40 @@ public struct KernelKeyObjectTable: ~Copyable {
   /// Number of live object references.
   public var liveCount: Int { references.liveCount }
 
+  static func storageShapeValid(
+    referenceCount: Int,
+    objectCount: Int,
+    backendOwnerCount: Int,
+    keyringCapacity: Int
+  ) -> Bool {
+    guard keyringCapacity > 0, keyringCapacity < Int.max else { return false }
+    return referenceCount == objectCount
+      && backendOwnerCount == keyringCapacity + 1
+      && SpeculationSafeReferenceTable.storageShapeValid(count: referenceCount)
+  }
+
   /// Initialize the three pinned backing arrays. Nil when their shapes do
-  /// not match, when either object table is too small for one object or when
+  /// not match, when either object table is too small for one object, when
   /// reverse-owner storage does not describe exactly the keyring's slot
-  /// population. Initialization writes every payload and owner entry before
-  /// the table can be used.
+  /// population or when any two pinned regions overlap. Overlap is not an
+  /// implementation detail: reference metadata, object payloads and reverse
+  /// ownership are independently mutable security evidence, so aliasing them
+  /// would let one indexed write corrupt another proof. Validation completes
+  /// before initialization writes its first byte.
   public init?(
     referenceStorage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>,
     objectStorage: UnsafeMutableBufferPointer<KernelKeyObjectSlot>,
     backendOwnerStorage: UnsafeMutableBufferPointer<KernelKeyObjectBackendOwner>,
     keyringCapacity: Int
   ) {
-    guard referenceStorage.count == objectStorage.count,
-      backendOwnerStorage.count == keyringCapacity + 1,
-      keyringCapacity > 0,
+    guard KernelKeyObjectTable.storageShapeValid(
+      referenceCount: referenceStorage.count,
+      objectCount: objectStorage.count,
+      backendOwnerCount: backendOwnerStorage.count,
+      keyringCapacity: keyringCapacity),
+      pinnedKeyObjectBuffersDisjoint(referenceStorage, objectStorage),
+      pinnedKeyObjectBuffersDisjoint(referenceStorage, backendOwnerStorage),
+      pinnedKeyObjectBuffersDisjoint(objectStorage, backendOwnerStorage),
       let references = SpeculationSafeReferenceTable(storage: referenceStorage)
     else { return nil }
     for index in objectStorage.indices {
@@ -309,6 +341,32 @@ public struct KernelKeyObjectTable: ~Copyable {
       backendOwners[backend.index].objectReference == objectReference
     else { return nil }
     return (payloadIndex, backend.index, backend.keyClass)
+  }
+
+  /// Resolve the live object owning one exact keyring backend reference, if
+  /// any.
+  ///
+  /// Destruction compositions join custody recorded against a bare backend
+  /// reference — a destruction-inventory binding or a hardware association —
+  /// to the object custody that backend entered afterwards. Nil means no
+  /// live object owns the exact generation: the backend is either unowned
+  /// raw keyring custody or already stale. The reverse-owner entry is
+  /// believed only when forward resolution of the object it names lands on
+  /// the same backing slot and the payload names the same backend
+  /// generation, so corrupt or partially erased custody evidence can never
+  /// manufacture a destruction target.
+  public func objectReference(
+    owningBackend backendReference: UInt64, keyring: borrowing KernelKeyring
+  ) -> UInt64? {
+    guard let backend = validatedBackend(backendReference, keyring: keyring)
+    else { return nil }
+    let owner = backendOwners[backend.index].objectReference
+    guard owner != 0,
+      let payload = resolvedPayload(owner, keyring: keyring),
+      payload.backendIndex == backend.index,
+      objects[payload.index].backendReference == backendReference
+    else { return nil }
+    return owner
   }
 
   /// Resolve one object reference and narrowed rights word into the keyring

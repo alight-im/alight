@@ -15,6 +15,12 @@ public protocol ProtectedMemoryPort {
   var pageWordCount: Int { get }
   /// Words in the run.
   var wordCount: Int { get }
+  /// Whether this mechanism needs exact-once machine activation evidence
+  /// before user code runs. Protection keys and permission overlays have a
+  /// register/overlay installation proof; the per-CPU translation alias does
+  /// not. Machine boot composition uses this to require, rather than merely
+  /// permit, activation backing for the mechanism the port actually uses.
+  var requiresProtectionKeyAdmission: Bool { get }
   /// The CPU the caller runs on, below `cpuCount`. Asked with interrupts
   /// masked, so the answer holds until they are restored. Nil when the
   /// caller runs on no CPU of the machine.
@@ -43,6 +49,12 @@ public protocol ProtectedMemoryPort {
 }
 
 extension ProtectedMemoryPort {
+  /// The architectural per-page alias needs no machine-wide register
+  /// activation proof. Ports that implement a protection key or permission
+  /// overlay must override this default; machine boot treats omitted
+  /// activation backing for them as refusal rather than degraded admission.
+  public var requiresProtectionKeyAdmission: Bool { false }
+
   /// A port that does not document and implement its exact failed-open
   /// withdrawal cannot prove the mechanism closed. Failing closed here is
   /// deliberate: an unknown port never turns that uncertainty into a

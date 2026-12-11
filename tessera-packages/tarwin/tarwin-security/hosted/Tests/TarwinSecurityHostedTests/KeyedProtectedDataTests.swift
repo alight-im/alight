@@ -52,6 +52,8 @@ final class KeyedProtectedDataTests: XCTestCase {
 
   func testKeyedRecordsChangeOnlyThroughTheGate() throws {
     let data = try data()
+    XCTAssertEqual(data.imageCapacity, 3)
+    XCTAssertEqual(data.processCapacity, 2)
     data.machine.run(cpu: 0) {
       data.machine.restoreInterrupts(0)
       XCTAssertTrue(data.closeKeyOnCurrentCPU())

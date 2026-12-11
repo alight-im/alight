@@ -36,6 +36,9 @@ public struct HostedKeyedProtectedPort: ProtectedMemoryPort, @unchecked Sendable
   public var cpuCount: Int { key.cpuCount }
   public var pageWordCount: Int { memory.pageBytes / wordBytes }
   public var wordCount: Int { memory.byteCount / wordBytes }
+  /// The hosted key is the same machine-wide activation mechanism as a
+  /// hardware protection key: boot must prove its initial close exactly once.
+  public var requiresProtectionKeyAdmission: Bool { true }
 
   public init?(key: HostedProtectionKey, memory: HostedKeyedMemory, open: UnsafeMutableBufferPointer<Int>) {
     guard key.machine === memory.machine, key.key == memory.key, open.count == key.cpuCount
@@ -136,8 +139,10 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
       let admissionWords = ProtectionKeyAdmission.bitmapWords(cpuCount: machine.cpuCount)
     else { return nil }
     let state = UnsafeMutablePointer<ProtectedDataState>.allocate(capacity: 1)
-    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity)
-    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity)
+    // Record-table backing includes sacrificial slot zero in addition to
+    // the usable capacities exposed by the layout.
+    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity + 1)
+    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity + 1)
     let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: machine.cpuCount)
     let open = UnsafeMutableBufferPointer<Int>.allocate(capacity: machine.cpuCount)
     let admissionBitmap = UnsafeMutableBufferPointer<KernelAtomicUInt64>.allocate(

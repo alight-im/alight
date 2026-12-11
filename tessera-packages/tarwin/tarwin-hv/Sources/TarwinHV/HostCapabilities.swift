@@ -48,6 +48,11 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
   /// state width, not an optional operation a narrower machine-wide claim can
   /// emulate.
   public let rv64VectorUnit: RVVectorUnitConfiguration?
+  /// Implemented low bits of this rv64 processor's architectural ASID field.
+  /// Zero means no ASID field is implemented. Values above sixteen are
+  /// malformed discovery evidence and compose as no field rather than
+  /// widening architectural state beyond `vsatp`'s sixteen-bit encoding.
+  public let rv64ASIDBits: UInt8
   /// Exact readback evidence that this rv64 processor accepts the optional
   /// PMLEN=16 guest pointer-mask mode. False is the safe absence of evidence;
   /// unlike the fixed vector width, refusing the wider mode is a complete
@@ -60,7 +65,8 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
     nested: Bool, confidential: Bool, nestedConfidentialIsolation: Bool,
     addressBits: UInt64, cpuFeatures: UInt64,
     nestedArchitecture: NestedArchitecture? = nil,
-    rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64PointerMask16: Bool = false
+    rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64ASIDBits: UInt8 = 0,
+    rv64PointerMask16: Bool = false
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -72,6 +78,7 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
     self.rv64VectorUnit = rv64VectorUnit
+    self.rv64ASIDBits = rv64ASIDBits
     self.rv64PointerMask16 = rv64PointerMask16
   }
 }
@@ -93,6 +100,11 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
 ///   on every processor. Its width is the width of architectural state that
 ///   migrates with the vCPU, so heterogeneous evidence has no weaker safe
 ///   machine-wide value to expose.
+/// - `rv64ASIDBits` is the minimum implemented width over all processors,
+///   with malformed over-wide evidence treated as zero. ASID width is a
+///   readback-width contract, not a change in state meaning: every low-width
+///   value is exact on a wider hart, while wider state is not restorable on
+///   a narrower one. Zero means no machine-wide architectural ASID field.
 /// - `rv64PointerMask16` is conjunction evidence. PMLEN=16 is optional
 ///   architectural behavior rather than state width, so a machine that cannot
 ///   prove it everywhere simply does not expose that mode; the mandatory
@@ -127,6 +139,7 @@ public func composeGuestCapabilities(
   var cpuFeatures = first.cpuFeatures
   let vectorUnit = first.rv64VectorUnit
   var vectorUnitUniform = true
+  var asidBits = first.rv64ASIDBits <= 16 ? first.rv64ASIDBits : 0
   var pointerMask16 = first.rv64PointerMask16
   var index = 1
   while index < processors.count {
@@ -144,6 +157,8 @@ public func composeGuestCapabilities(
     addressBits = processor.addressBits < addressBits ? processor.addressBits : addressBits
     cpuFeatures &= processor.cpuFeatures
     vectorUnitUniform = vectorUnitUniform && processor.rv64VectorUnit == vectorUnit
+    let processorASIDBits = processor.rv64ASIDBits <= 16 ? processor.rv64ASIDBits : 0
+    asidBits = processorASIDBits < asidBits ? processorASIDBits : asidBits
     pointerMask16 = pointerMask16 && processor.rv64PointerMask16
     index += 1
   }
@@ -158,5 +173,5 @@ public func composeGuestCapabilities(
     addressBits: addressBits, cpuFeatures: cpuFeatures,
     nestedArchitecture: machineNestedArchitecture,
     rv64VectorUnit: vectorUnitUniform ? vectorUnit : nil,
-    rv64PointerMask16: pointerMask16)
+    rv64ASIDBits: asidBits, rv64PointerMask16: pointerMask16)
 }

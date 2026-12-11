@@ -123,6 +123,98 @@ final class KernelProtectedDataTests: XCTestCase {
     XCTAssertEqual(fixture.port.refusedStores, 0)
   }
 
+  /// Boot resource admission records the train's fixed resources and seals
+  /// the directory in one store decision; later creation is boot-policy
+  /// refusal rather than a raced write.
+  func testBootResourcesAdmitExactlyAndSeal() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let data = fixture.data
+    try fixture.port.run(cpu: 0) {
+      let bootResources = [
+        ProtectedBootResource(kind: 1, object: 40, rights: 0x0f),
+        ProtectedBootResource(kind: 2, object: 50, rights: 0x03),
+      ]
+      bootResources.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .admitted(count: 2))
+      }
+      XCTAssertTrue(data.resourcesSealed)
+      XCTAssertEqual(data.resourceObject(kind: 1), 40)
+      XCTAssertEqual(data.resourceObject(kind: 2), 50)
+      XCTAssertTrue(data.resourcePermits(kind: 1, object: 40, handleRights: 0x0f, required: 0x01))
+      XCTAssertFalse(data.resourcePermits(kind: 2, object: 50, handleRights: 0x0f, required: 0x01))
+      XCTAssertEqual(data.createResourceDetailed(kind: 3, object: 60, rights: 1), .sealed)
+    }
+    XCTAssertEqual(fixture.port.refusedStores, 0)
+  }
+
+  /// A store attempted while boot admission holds the protected-data lock is
+  /// refused rather than interleaving another create before the seal.
+  func testNoStoreInterleavesBootResourceAdmission() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let (port, data) = (fixture.port, fixture.data)
+    try port.run(cpu: 0) {
+      var nested: GatedWriteOutcome?
+      port.whileAliasOpens = {
+        port.whileAliasOpens = nil
+        nested = data.createResource(kind: 3, object: 60, rights: 1)
+      }
+      let bootResources = [ProtectedBootResource(kind: 1, object: 40, rights: 1)]
+      bootResources.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .admitted(count: 1))
+      }
+      XCTAssertEqual(nested, .busy)
+      XCTAssertEqual(data.resourceObject(kind: 3), 0)
+      XCTAssertTrue(data.resourcesSealed)
+    }
+  }
+
+  /// Malformed or self-contradictory boot input is proved as input before
+  /// the first create, so it neither records a resource nor seals the page.
+  func testBootResourceInputFailuresWriteNothing() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let data = fixture.data
+    fixture.port.run(cpu: 0) {
+      let zeroObject = [
+        ProtectedBootResource(kind: 1, object: 40, rights: 1),
+        ProtectedBootResource(kind: 2, object: 0, rights: 1),
+      ]
+      zeroObject.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .invalidInput(index: 1))
+      }
+
+      let duplicateKind = [
+        ProtectedBootResource(kind: 1, object: 40, rights: 1),
+        ProtectedBootResource(kind: 1, object: 41, rights: 1),
+      ]
+      duplicateKind.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .duplicateInput(index: 1))
+      }
+
+      let duplicateObject = [
+        ProtectedBootResource(kind: 1, object: 40, rights: 1),
+        ProtectedBootResource(kind: 2, object: 40, rights: 1),
+      ]
+      duplicateObject.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .duplicateInput(index: 1))
+      }
+
+      let tooWide = [ProtectedBootResource(kind: 1, object: 40, rights: 0x100)]
+      tooWide.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .invalidInput(index: 0))
+      }
+
+      let tooMany = [ProtectedBootResource](
+        repeating: ProtectedBootResource(kind: 0, object: 40, rights: 1), count: 5)
+      tooMany.withUnsafeBufferPointer { input in
+        XCTAssertEqual(data.admitBootResources(input), .tooManyResources)
+      }
+
+      XCTAssertFalse(data.resourcesSealed)
+      XCTAssertEqual(data.resourceObject(kind: 1), 0)
+      XCTAssertEqual(data.resourceObject(kind: 2), 0)
+    }
+  }
+
   /// A thread that runs on no CPU has no alias: it reads, and stores
   /// nothing.
   func testAThreadOnNoCPUStoresNothing() throws {
@@ -232,6 +324,35 @@ final class KernelProtectedDataTests: XCTestCase {
       KernelProtectedData(
         port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
         processLinks: processLinks, writers: writers))
+  }
+
+  /// State, free-chain backing and writer objects are independent security
+  /// evidence. Aliasing them is refused before initialization writes anything.
+  func testOverlappingControlStorageRefusesBeforeWriting() throws {
+    let layout = try XCTUnwrap(
+      ProtectedDataLayout(imageCapacity: 4, processCapacity: 4, pageWordCount: 512))
+    let port = ModelPort(cpuCount: 1, pageCount: layout.wordCount / 512)
+    let byteCount = max(4096, MemoryLayout<ProtectedDataState>.stride)
+    let overlapping = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 64)
+    for index in overlapping.indices { overlapping[index] = 0 }
+    let before = Array(UnsafeRawBufferPointer(overlapping))
+    defer { overlapping.deallocate() }
+
+    let state = overlapping.baseAddress!.assumingMemoryBound(to: ProtectedDataState.self)
+    let imageLinks = UnsafeMutableBufferPointer<UInt32>(
+      start: overlapping.baseAddress!.assumingMemoryBound(to: UInt32.self), count: 5)
+    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 5)
+    let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: 1)
+    defer {
+      processLinks.deallocate()
+      writers.deallocate()
+    }
+
+    XCTAssertNil(
+      KernelProtectedData(
+        port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
+        processLinks: processLinks, writers: writers))
+    XCTAssertEqual(Array(UnsafeRawBufferPointer(overlapping)), before)
   }
 
   /// Several CPUs load and unload images and start and end processes at

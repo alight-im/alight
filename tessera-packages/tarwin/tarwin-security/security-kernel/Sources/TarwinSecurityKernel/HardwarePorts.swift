@@ -66,6 +66,14 @@ public struct ProtectedAliasSlot {
   }
 }
 
+@inline(__always)
+private func protectedPortRegionsDisjoint(
+  _ firstBase: UnsafeRawPointer?, _ firstCount: Int,
+  _ secondBase: UnsafeRawPointer?, _ secondCount: Int
+) -> Bool {
+  memoryRegionsDisjoint(firstBase, firstCount, secondBase, secondCount)
+}
+
 public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: ProtectedMemoryPort {
   public let hardware: Hardware
   public let pageWordCount: Int
@@ -77,10 +85,17 @@ public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: Protec
   private let slots: UnsafeMutableBufferPointer<ProtectedAliasSlot>
 
   /// A port over `frames.count` pages mapped read-only from `words`.
-  /// `slots` holds one closed alias per CPU of `hardware`. Nil when there
-  /// are no pages, a page holds no word, the run or an alias address is not
-  /// page-aligned, a frame address is not page-aligned, an alias entry is
-  /// not empty, or `slots` is not one per CPU.
+  /// `slots` holds one closed alias per CPU of `hardware`. Frame numbers and
+  /// alias virtual addresses must each be distinct: duplicated backing would
+  /// make two protected words share evidence, and a shared alias address
+  /// would make two CPUs' opening mechanisms interfere. Frame metadata,
+  /// slot metadata, entry memory and the protected run must also be
+  /// pairwise disjoint because alias-entry stores are mutable mechanism
+  /// evidence. Nil when there are no pages, a page holds no word, the run
+  /// or an alias address is not page-aligned, a frame address is not
+  /// page-aligned or is duplicated, an alias entry is not empty or overlaps
+  /// another control region, alias addresses are duplicated, or `slots` is
+  /// not one per CPU.
   public init?(
     hardware: Hardware, words: UnsafePointer<UInt64>, pageWordCount: Int,
     frames: UnsafeBufferPointer<UInt64>, slots: UnsafeMutableBufferPointer<ProtectedAliasSlot>
@@ -90,12 +105,59 @@ public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: Protec
       slots.count == hardware.cpuCount, UInt(bitPattern: words) % UInt(pageBytes.partialValue) == 0
     else { return nil }
     let total = frames.count.multipliedReportingOverflow(by: pageWordCount)
-    guard !total.overflow else { return nil }
-    for frame in frames where frame % UInt64(pageBytes.partialValue) != 0 { return nil }
-    for slot in slots {
+    let totalBytes = total.partialValue.multipliedReportingOverflow(by: 8)
+    guard !total.overflow, !totalBytes.overflow else { return nil }
+    let frameBytes = UnsafeRawBufferPointer(frames)
+    let slotBytes = UnsafeMutableRawBufferPointer(slots)
+    guard protectedPortRegionsDisjoint(
+      frameBytes.baseAddress, frameBytes.count,
+      UnsafeRawPointer(slotBytes.baseAddress), slotBytes.count),
+      protectedPortRegionsDisjoint(
+        UnsafeRawPointer(words), totalBytes.partialValue,
+        frameBytes.baseAddress, frameBytes.count),
+      protectedPortRegionsDisjoint(
+        UnsafeRawPointer(words), totalBytes.partialValue,
+        UnsafeRawPointer(slotBytes.baseAddress), slotBytes.count)
+    else { return nil }
+
+    var frameIndex = 0
+    while frameIndex < frames.count {
+      let frame = frames[frameIndex]
+      guard frame % UInt64(pageBytes.partialValue) == 0 else { return nil }
+      var earlierFrame = 0
+      while earlierFrame < frameIndex {
+        guard frames[earlierFrame] != frame else { return nil }
+        earlierFrame += 1
+      }
+      frameIndex += 1
+    }
+
+    var slotIndex = 0
+    while slotIndex < slots.count {
+      let slot = slots[slotIndex]
       guard slot.open == 0, slot.address % UInt(pageBytes.partialValue) == 0,
+        protectedPortRegionsDisjoint(
+          UnsafeRawPointer(slot.entry), MemoryLayout<UInt64>.stride,
+          frameBytes.baseAddress, frameBytes.count),
+        protectedPortRegionsDisjoint(
+          UnsafeRawPointer(slot.entry), MemoryLayout<UInt64>.stride,
+          UnsafeRawPointer(slotBytes.baseAddress), slotBytes.count),
+        protectedPortRegionsDisjoint(
+          UnsafeRawPointer(slot.entry), MemoryLayout<UInt64>.stride,
+          UnsafeRawPointer(words), totalBytes.partialValue),
         slot.entry.pointee == 0
       else { return nil }
+      var earlierSlot = 0
+      while earlierSlot < slotIndex {
+        let before = slots[earlierSlot]
+        guard before.address != slot.address,
+          protectedPortRegionsDisjoint(
+            UnsafeRawPointer(before.entry), MemoryLayout<UInt64>.stride,
+            UnsafeRawPointer(slot.entry), MemoryLayout<UInt64>.stride)
+        else { return nil }
+        earlierSlot += 1
+      }
+      slotIndex += 1
     }
     self.hardware = hardware
     self.words = words
@@ -197,18 +259,25 @@ public struct KeyedProtectedMemoryPort<Hardware: ProtectionKeyHardware>: Protect
   private let open: UnsafeMutableBufferPointer<Int>
 
   /// A port over `pageCount` pages at `words`. `open` (uninitialized, one
-  /// per CPU of `hardware`) is kernel memory the caller keeps pinned. Nil,
-  /// with the memory untouched, when there are no pages, a page holds no
-  /// word, the run is not page-aligned or `open` is not one per CPU.
+  /// per CPU of `hardware`) is kernel memory the caller keeps pinned and
+  /// must not overlap the protected run: initializing or updating the open
+  /// page evidence may never write protected data. Nil, with the memory
+  /// untouched, when there are no pages, a page holds no word, the run is
+  /// not page-aligned, `open` is not one per CPU or it overlaps the run.
   public init?(
     hardware: Hardware, words: UnsafeMutablePointer<UInt64>, pageWordCount: Int, pageCount: Int,
     open: UnsafeMutableBufferPointer<Int>
   ) {
     let pageBytes = pageWordCount.multipliedReportingOverflow(by: 8)
     let total = pageCount.multipliedReportingOverflow(by: pageWordCount)
+    let totalBytes = total.partialValue.multipliedReportingOverflow(by: 8)
+    let openBytes = UnsafeMutableRawBufferPointer(open)
     guard pageWordCount > 0, pageCount > 0, !pageBytes.overflow, !total.overflow,
-      hardware.cpuCount > 0, open.count == hardware.cpuCount,
-      UInt(bitPattern: words) % UInt(pageBytes.partialValue) == 0
+      !totalBytes.overflow, hardware.cpuCount > 0, open.count == hardware.cpuCount,
+      UInt(bitPattern: words) % UInt(pageBytes.partialValue) == 0,
+      protectedPortRegionsDisjoint(
+        UnsafeRawPointer(words), totalBytes.partialValue,
+        UnsafeRawPointer(openBytes.baseAddress), openBytes.count)
     else { return nil }
     open.initialize(repeating: 0)
     self.hardware = hardware
@@ -219,6 +288,8 @@ public struct KeyedProtectedMemoryPort<Hardware: ProtectionKeyHardware>: Protect
   }
 
   public var cpuCount: Int { hardware.cpuCount }
+  /// A key or overlay exists only after its machine-wide activation proof.
+  public var requiresProtectionKeyAdmission: Bool { true }
   public func currentCPU() -> Int? { hardware.currentCPU() }
   public func maskInterrupts() -> Hardware.InterruptState { hardware.maskInterrupts() }
   public func restoreInterrupts(_ state: Hardware.InterruptState) {

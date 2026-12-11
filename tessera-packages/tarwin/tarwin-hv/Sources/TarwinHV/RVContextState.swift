@@ -112,43 +112,57 @@ public enum RVExtendedRegisters {
   /// `sv57` whether the machine's feature set offers five-level translation
   /// (conservatively absent when the caller does not supply the fact),
   /// `stimecmp` whether the machine exposes Sstc, `pmm` whether it exposes
-  /// pointer masking (Ssnpm) to the guest, and `pmm16` whether exact machine
-  /// readback evidence also offers the optional PMLEN=16 mode.
+  /// pointer masking (Ssnpm) to the guest, `pmm16` whether exact machine
+  /// readback evidence also offers the optional PMLEN=16 mode, and
+  /// `asidBits` the implemented low-bit width of the architectural ASID
+  /// field (zero when no field is implemented).
   public static func valid(
     _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, sv57: Bool = false,
-    stimecmp: Bool, pmm: Bool, pmm16: Bool = false
+    stimecmp: Bool, pmm: Bool, pmm16: Bool = false, asidBits: UInt8 = 0
   ) -> Bool {
-    guard state.count == wordCount, physicalBits >= 32, physicalBits <= 57 else { return false }
+    guard state.count == wordCount, physicalBits >= 32, physicalBits <= 57,
+      asidBits <= 16
+    else { return false }
     // vsstatus: defined writable or constant fields only, XS clear (the
     // machine implements no custom extension), UXL reading 2 and SD the
     // exact summary of FS and VS being dirty.
     let status = state[self.status]
     let fs = status >> 13 & 3, vs = status >> 9 & 3
-    let statusMask: UInt64 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 8) | (3 << 9) | (3 << 13)
-      | (1 << 18) | (1 << 19) | (3 << 32) | (1 << 63)
+    let statusMask: UInt64 = (1 << 1) | (1 << 5) | (1 << 8) | (3 << 9) | (3 << 13)
+      | (1 << 18) | (1 << 19) | (1 << 23) | (3 << 32) | (1 << 63)
     guard status & ~statusMask == 0, status >> 32 & 3 == 2,
       status >> 63 == ((fs == 3 || vs == 3) ? 1 : 0)
     else { return false }
-    // vsie: the three standard interrupt enables; LCOFIE requires counter
-    // overflow evidence the machine does not expose to guests.
-    guard state[ie] & ~((1 << 1) | (1 << 5) | (1 << 9)) == 0 else { return false }
+    // vsie: the three standard virtual-supervisor interrupt enables in
+    // positions 2, 6 and 10; LCOFIE requires counter-overflow evidence the
+    // machine does not expose to guests.
+    guard state[ie] & ~((1 << 2) | (1 << 6) | (1 << 10)) == 0 else { return false }
     // vstvec: a WLRL field whose only encodable constraint is the mode,
     // direct or vectored; the base is stored exactly as the guest wrote it.
     guard state[self.tvec] & 3 < 2 else { return false }
     // vsatp: bare, Sv39, Sv48 or Sv57, with the root page inside the
-    // machine's physical width. Sv48 and Sv57 require the width they
-    // translate into, and Sv57 additionally requires the machine feature:
-    // without it the mode encoding is not merely over-wide, it is
-    // architecturally absent from this guest.
+    // machine's physical width. The mode number is a virtual-address width,
+    // not a physical-width requirement: Sv48 and Sv57 both emit the same
+    // bounded PPN form on a narrower machine. Sv57 additionally requires
+    // the machine feature because without it the mode encoding is absent.
     let atp = state[self.atp]
     let mode = atp >> 60, ppn = atp & ((1 << 44) - 1)
     switch mode {
-    case 0, 8: break
-    case 9: guard physicalBits >= 48 else { return false }
-    case 10: guard sv57, physicalBits >= 57 else { return false }
+    case 0, 8, 9: break
+    case 10: guard sv57 else { return false }
     default: return false
     }
     guard Int(physicalBits) >= 56 || ppn >> (UInt64(physicalBits) - 12) == 0 else { return false }
+    // ASID and PPN are meaningful WARL fields in every mode, including Bare:
+    // hardware may retain them even while translation is inactive. The ASID
+    // half is exact implemented-width evidence rather than a free sixteen-bit
+    // snapshot field; absent or narrower hardware reads the upper bits zero.
+    let asid = (atp >> 44) & 0xffff
+    if asidBits == 0 {
+      guard asid == 0 else { return false }
+    } else if asidBits < 16 {
+      guard asid < UInt64(1) << UInt64(asidBits) else { return false }
+    }
     // vstimecmp is architectural state only when the machine has Sstc.
     guard stimecmp || state[timecmp] == 0 else { return false }
     // scounteren: CY/TM/IR and the HPM counter enables, all in the low
