@@ -148,7 +148,7 @@ x64_swiftq_compile "$lld" --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/
 # scanning the exact executable makes the SSE compile fallback incapable of
 # weakening the kernel-register evidence: any retained vector or x87 register
 # use anywhere in the booted image fails the build before QEMU runs it.
-"$objdump" -d --no-show-raw-insn "$out/hard-lockup-probe.elf" \
+x64_swiftq_compile "$objdump" -d --no-show-raw-insn "$out/hard-lockup-probe.elf" \
   >"$out/hard-lockup-probe.disassembly"
 if awk -F'\t' 'NF >= 2 { print $2 " " $3 }' "$out/hard-lockup-probe.disassembly" \
   | grep -E '%[xyz]mm|%mm[0-7]|%st' >&2; then

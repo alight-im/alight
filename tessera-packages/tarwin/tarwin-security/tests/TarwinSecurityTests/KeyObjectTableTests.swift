@@ -1180,4 +1180,36 @@ final class KeyObjectTableTests: XCTestCase {
     XCTAssertEqual(fixture.table.liveCount, 3)
   }
 
+  func testReverseBackendResolutionNamesOnlyExactLiveObjectCustody() throws {
+    let fixture = try XCTUnwrap(KeyObjectTableFixture(objectCapacity: 2, keyringCapacity: 3))
+    let objectBackend = try XCTUnwrap(fixture.installKey(.authentication, seed: 0x41))
+    let rawBackend = try XCTUnwrap(fixture.installKey(.authentication, seed: 0x42))
+
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: objectBackend, keyring: fixture.keyring))
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: rawBackend, keyring: fixture.keyring))
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: 0, keyring: fixture.keyring))
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: UInt64.max, keyring: fixture.keyring))
+
+    let object = try XCTUnwrap(fixture.table.install(
+      kind: .user, backendReference: objectBackend,
+      maximumTypeRights: KernelKeyRights.authenticate, keyring: fixture.keyring))
+    XCTAssertEqual(fixture.table.objectReference(
+      owningBackend: objectBackend, keyring: fixture.keyring), object)
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: rawBackend, keyring: fixture.keyring))
+
+    let retirement = try XCTUnwrap(fixture.table.retire(object, keyring: &fixture.keyring))
+    XCTAssertTrue(retirement.complete)
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: objectBackend, keyring: fixture.keyring))
+
+    let replacementBackend = try XCTUnwrap(fixture.installKey(.authentication, seed: 0x43))
+    XCTAssertNil(fixture.table.objectReference(
+      owningBackend: replacementBackend, keyring: fixture.keyring))
+  }
+
 }

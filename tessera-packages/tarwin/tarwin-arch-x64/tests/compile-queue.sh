@@ -1,7 +1,8 @@
 #!/bin/sh
 # Sourced by the x64 probe and conformance-gate scripts. Submit every
-# assembler, compiler and linker invocation to the machine-wide compile queue
-# without queueing the emulator or analysis time those invocations prepare.
+# assembler, compiler, linker and object-inspection invocation to the
+# machine-wide compile queue without queueing the emulator or analysis time
+# those invocations prepare.
 # TARWIN_SWIFTQ names the queue command when it is not `swiftq` on PATH. A
 # script already running as one compile job (TARWIN_SCRIPT_QUEUE or
 # SWIFTQ_HELD) executes the tool directly: queueing again there would nest one
@@ -19,6 +20,9 @@ x64_swiftq_compile() {
     swiftc) x64_compile_tool=${TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC:-$x64_compile_tool} ;;
     clang) x64_compile_tool=${TARWIN_EMBEDDED_TOOLCHAIN_CLANG:-$x64_compile_tool} ;;
     ld.lld) x64_compile_tool=${TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD:-$x64_compile_tool} ;;
+    llvm-nm) x64_compile_tool=${TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM:-$x64_compile_tool} ;;
+    llvm-objcopy) x64_compile_tool=${TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY:-$x64_compile_tool} ;;
+    llvm-objdump) x64_compile_tool=${TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP:-$x64_compile_tool} ;;
   esac
 
   if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ] || [ -n "${SWIFTQ_HELD:-}" ]; then

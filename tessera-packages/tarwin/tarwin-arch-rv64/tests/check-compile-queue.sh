@@ -40,7 +40,9 @@ unset RV64_COMPILE_REAL_LLVM_NM RV64_COMPILE_REAL_LLVM_OBJDUMP
 unset RV64_COMPILE_REAL_LLVM_OBJCOPY TARWIN_SCRIPT_QUEUE SWIFTQ_HELD TARWIN_SWIFTQ
 unset TARWIN_EMBEDDED_TOOLCHAIN_CLANG TARWIN_EMBEDDED_TOOLCHAIN_SWIFT
 unset TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD
-unset EMBEDDED_SWIFTC SWIFTC
+unset TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP
+unset TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY
+unset EMBEDDED_SWIFTC EMBEDDED_LLD SWIFTC
 export RV64_TEST_DIR=$here
 
 # Toolchain selection itself is compile work, so the capability probe is the
@@ -68,10 +70,12 @@ TMPDIR="$out/tmpdir" PATH=$test_path \
   TARWIN_EMBEDDED_TOOLCHAIN_SWIFT=/harness/swift \
   TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC=/harness/swiftc \
   TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD=/harness/ld.lld \
+  TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP=/harness/llvm-objdump \
   sh -c '
     . "$RV64_TEST_DIR/rv64-clang.sh"
     swiftc --version >/dev/null 2>&1 || true
     ld.lld --version >/dev/null 2>&1 || true
+    llvm-objdump --version >/dev/null 2>&1 || true
   '
 grep -F 'QUEUE:run /harness/swiftc --version' "$log" >/dev/null || {
   echo "rv64 compile queue: harness swiftc was not preserved" >&2
@@ -83,8 +87,46 @@ grep -F 'QUEUE:run /harness/ld.lld --version' "$log" >/dev/null || {
   cat "$log" >&2
   exit 1
 }
-[ "$(queue_count)" -eq 2 ] || {
+grep -F 'QUEUE:run /harness/llvm-objdump --version' "$log" >/dev/null || {
+  echo "rv64 compile queue: harness llvm-objdump was not preserved" >&2
+  cat "$log" >&2
+  exit 1
+}
+[ "$(queue_count)" -eq 3 ] || {
   echo "rv64 compile queue: explicit harness clang was probed again" >&2
+  cat "$log" >&2
+  exit 1
+}
+
+# Outside the platform harness, EMBEDDED_SWIFTC supplies the compiler and its
+# sibling ld.lld rather than accidental host tools. RV64_CLANG is explicit
+# here so the two queue admissions are exactly the tool invocations under test.
+embedded_bin=$out/embedded-bin
+mkdir "$embedded_bin"
+for tool in swiftc ld.lld; do
+  printf '%s\n' '#!/bin/sh' 'exit 0' >"$embedded_bin/$tool"
+  chmod +x "$embedded_bin/$tool"
+done
+: >"$log"
+TMPDIR="$out/tmpdir" PATH=$test_path \
+  RV64_CLANG="$fakebin/clang" EMBEDDED_SWIFTC="$embedded_bin/swiftc" \
+  sh -c '
+    . "$RV64_TEST_DIR/rv64-clang.sh"
+    swiftc --version >/dev/null 2>&1 || true
+    ld.lld --version >/dev/null 2>&1 || true
+  '
+grep -F "QUEUE:run $embedded_bin/swiftc --version" "$log" >/dev/null || {
+  echo "rv64 compile queue: EMBEDDED_SWIFTC was not preserved" >&2
+  cat "$log" >&2
+  exit 1
+}
+grep -F "QUEUE:run $embedded_bin/ld.lld --version" "$log" >/dev/null || {
+  echo "rv64 compile queue: the Embedded compiler's sibling ld.lld was not preserved" >&2
+  cat "$log" >&2
+  exit 1
+}
+[ "$(queue_count)" -eq 2 ] || {
+  echo "rv64 compile queue: explicit rv64 clang was probed again" >&2
   cat "$log" >&2
   exit 1
 }

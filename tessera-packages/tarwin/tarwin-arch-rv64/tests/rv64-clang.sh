@@ -4,7 +4,12 @@
 # TARWIN_EMBEDDED_TOOLCHAIN_CLANG. Otherwise the first working candidate
 # of `clang` on PATH, the host package manager's llvm installation (reported
 # by the package manager itself, never a hard-coded location) and the
-# versioned clang binaries on PATH is used. When none assembles a trivial
+# versioned clang binaries on PATH is used. The harness's Embedded Swift
+# tools likewise win for the compile-pipeline shims; outside that harness
+# EMBEDDED_SWIFTC and EMBEDDED_LLD name the swift.org compiler and linker,
+# with the compiler's sibling ld.lld preferred over an unrelated host one.
+# The harness's LLVM object-tool identities are preserved for the same
+# reason. When none assembles a trivial
 # rv64 object the probe is reported NOT RUN and exits successfully, matching
 # the missing-qemu convention: a host without the toolchain proves nothing
 # about the port. The capability probe matters because the Xcode clang
@@ -117,11 +122,39 @@ if [ -z "$rv64_compile_real_clang" ]; then
 fi
 RV64_COMPILE_REAL_CLANG=$rv64_compile_real_clang
 RV64_COMPILE_REAL_SWIFT=${RV64_COMPILE_REAL_SWIFT:-${TARWIN_EMBEDDED_TOOLCHAIN_SWIFT:-$(command -v swift 2>/dev/null || true)}}
-RV64_COMPILE_REAL_SWIFTC=${RV64_COMPILE_REAL_SWIFTC:-${TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC:-$(command -v swiftc 2>/dev/null || true)}}
-RV64_COMPILE_REAL_LD_LLD=${RV64_COMPILE_REAL_LD_LLD:-${TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD:-$(command -v ld.lld 2>/dev/null || true)}}
-RV64_COMPILE_REAL_LLVM_NM=${RV64_COMPILE_REAL_LLVM_NM:-$(command -v llvm-nm 2>/dev/null || true)}
-RV64_COMPILE_REAL_LLVM_OBJDUMP=${RV64_COMPILE_REAL_LLVM_OBJDUMP:-$(command -v llvm-objdump 2>/dev/null || true)}
-RV64_COMPILE_REAL_LLVM_OBJCOPY=${RV64_COMPILE_REAL_LLVM_OBJCOPY:-$(command -v llvm-objcopy 2>/dev/null || true)}
+rv64_embedded_swiftc=${TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC:-${EMBEDDED_SWIFTC:-}}
+if [ -z "${RV64_COMPILE_REAL_SWIFTC:-}" ]; then
+  if [ -n "$rv64_embedded_swiftc" ]; then
+    RV64_COMPILE_REAL_SWIFTC=$rv64_embedded_swiftc
+  else
+    RV64_COMPILE_REAL_SWIFTC=$(command -v swiftc 2>/dev/null || true)
+  fi
+fi
+if [ -z "${RV64_COMPILE_REAL_LD_LLD:-}" ]; then
+  if [ -n "${TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD:-}" ]; then
+    RV64_COMPILE_REAL_LD_LLD=$TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD
+  elif [ -n "${EMBEDDED_LLD:-}" ]; then
+    RV64_COMPILE_REAL_LD_LLD=$EMBEDDED_LLD
+  else
+    rv64_compile_swiftc_path=$RV64_COMPILE_REAL_SWIFTC
+    case $rv64_compile_swiftc_path in
+      */*) ;;
+      *) rv64_compile_swiftc_path=$(command -v "$rv64_compile_swiftc_path" 2>/dev/null || true) ;;
+    esac
+    rv64_embedded_ld=
+    if [ -n "$rv64_compile_swiftc_path" ] && [ -x "$rv64_compile_swiftc_path" ]; then
+      rv64_embedded_bin=$(CDPATH= cd -- "$(dirname -- "$rv64_compile_swiftc_path")" 2>/dev/null && pwd) \
+        || rv64_embedded_bin=
+      if [ -n "$rv64_embedded_bin" ] && [ -x "$rv64_embedded_bin/ld.lld" ]; then
+        rv64_embedded_ld=$rv64_embedded_bin/ld.lld
+      fi
+    fi
+    RV64_COMPILE_REAL_LD_LLD=${rv64_embedded_ld:-$(command -v ld.lld 2>/dev/null || true)}
+  fi
+fi
+RV64_COMPILE_REAL_LLVM_NM=${RV64_COMPILE_REAL_LLVM_NM:-${TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM:-$(command -v llvm-nm 2>/dev/null || true)}}
+RV64_COMPILE_REAL_LLVM_OBJDUMP=${RV64_COMPILE_REAL_LLVM_OBJDUMP:-${TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP:-$(command -v llvm-objdump 2>/dev/null || true)}}
+RV64_COMPILE_REAL_LLVM_OBJCOPY=${RV64_COMPILE_REAL_LLVM_OBJCOPY:-${TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY:-$(command -v llvm-objcopy 2>/dev/null || true)}}
 export RV64_COMPILE_REAL_CLANG RV64_COMPILE_REAL_SWIFT RV64_COMPILE_REAL_SWIFTC
 export RV64_COMPILE_REAL_LD_LLD RV64_COMPILE_REAL_LLVM_NM
 export RV64_COMPILE_REAL_LLVM_OBJDUMP RV64_COMPILE_REAL_LLVM_OBJCOPY
