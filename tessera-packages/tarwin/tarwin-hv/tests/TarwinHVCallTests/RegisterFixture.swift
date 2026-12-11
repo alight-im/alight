@@ -43,6 +43,7 @@ struct RegisterFixture: RegisterCallContext {
   var rvContext: UnsafeMutablePointer<UInt64>?
   /// Machine facts the rv64 validation is run against.
   var rvPhysicalBits: UInt8 = 40
+  var rvSv57 = false
   var rvSTimecmp = true
   var rvPmm = false
   private mutating func event(_ id: RegisterEvent) {
@@ -190,7 +191,7 @@ struct RegisterFixture: RegisterCallContext {
           let accepted =
             set == GuestRegisterSet.extended
             ? RVExtendedRegisters.valid(
-              words, physicalBits: rvPhysicalBits, stimecmp: rvSTimecmp, pmm: rvPmm)
+              words, physicalBits: rvPhysicalBits, sv57: rvSv57, stimecmp: rvSTimecmp, pmm: rvPmm)
             : RVVectorState.valid(words)
           guard accepted else { return .invalid }
           for index in 0..<pin { rvContext[base + index] = staging[index] }

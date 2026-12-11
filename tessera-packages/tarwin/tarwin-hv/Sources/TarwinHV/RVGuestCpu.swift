@@ -296,7 +296,8 @@ public struct RVGuestCpu {
   /// machine evidence and is not currently exposed through the feature word.
   public func validExtended(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
     RVExtendedRegisters.valid(
-      words, physicalBits: configuration.physicalBits, stimecmp: true, pmm: false)
+      words, physicalBits: configuration.physicalBits,
+      sv57: configuration.features.contains(.sv57), stimecmp: true, pmm: false)
   }
 
   /// Capture register set four. The processor supplies the architectural

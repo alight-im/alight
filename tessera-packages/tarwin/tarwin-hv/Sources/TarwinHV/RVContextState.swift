@@ -64,10 +64,12 @@ public enum RVExtendedRegisters {
 
   /// True when every word of `state` is one the kernel can load into a
   /// vCPU and enter. `physicalBits` is the machine's guest-physical width,
+  /// `sv57` whether the machine's feature set offers five-level translation,
   /// `stimecmp` whether the machine exposes Sstc, `pmm` whether it exposes
   /// pointer masking (Ssnpm) to the guest.
   public static func valid(
-    _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, stimecmp: Bool, pmm: Bool
+    _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, sv57: Bool, stimecmp: Bool,
+    pmm: Bool
   ) -> Bool {
     guard state.count == wordCount, physicalBits >= 32, physicalBits <= 57 else { return false }
     // vsstatus: defined writable or constant fields only, XS clear (the
@@ -88,13 +90,15 @@ public enum RVExtendedRegisters {
     guard state[self.tvec] & 3 < 2 else { return false }
     // vsatp: bare, Sv39, Sv48 or Sv57, with the root page inside the
     // machine's physical width. Sv48 and Sv57 require the width they
-    // translate into.
+    // translate into, and Sv57 additionally requires the machine feature:
+    // without it the mode encoding is not merely over-wide, it is
+    // architecturally absent from this guest.
     let atp = state[self.atp]
     let mode = atp >> 60, ppn = atp & ((1 << 44) - 1)
     switch mode {
     case 0, 8: break
     case 9: guard physicalBits >= 48 else { return false }
-    case 10: guard physicalBits >= 57 else { return false }
+    case 10: guard sv57, physicalBits >= 57 else { return false }
     default: return false
     }
     guard Int(physicalBits) >= 56 || ppn >> (UInt64(physicalBits) - 12) == 0 else { return false }

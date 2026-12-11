@@ -18,11 +18,12 @@ private func validArm(
 }
 
 private func validRV(
-  _ storage: [UInt64], physicalBits: UInt8 = 40, stimecmp: Bool = true, pmm: Bool = false
+  _ storage: [UInt64], physicalBits: UInt8 = 40, sv57: Bool = false, stimecmp: Bool = true,
+  pmm: Bool = false
 ) -> Bool {
   storage.withUnsafeBufferPointer {
     RVExtendedRegisters.valid(
-      $0, physicalBits: physicalBits, stimecmp: stimecmp, pmm: pmm)
+      $0, physicalBits: physicalBits, sv57: sv57, stimecmp: stimecmp, pmm: pmm)
   }
 }
 
@@ -184,6 +185,12 @@ private func validRV(
   storage[RVExtendedRegisters.atp] = 9 << 60
   #expect(!validRV(storage))
   #expect(validRV(storage, physicalBits: 48))
+  // Sv57 needs both its 57-bit machine width and the feature word; neither
+  // one substitutes for the other during migration.
+  storage[RVExtendedRegisters.atp] = 10 << 60
+  #expect(!validRV(storage, physicalBits: 57))
+  #expect(!validRV(storage, physicalBits: 56, sv57: true))
+  #expect(validRV(storage, physicalBits: 57, sv57: true))
   storage[RVExtendedRegisters.atp] = 11 << 60  // unallocated mode
   #expect(!validRV(storage, physicalBits: 48))
 }

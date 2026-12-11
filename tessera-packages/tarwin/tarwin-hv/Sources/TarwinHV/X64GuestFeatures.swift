@@ -18,7 +18,8 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
   public static let avx = X64GuestFeatures(rawValue: 1 << 2)
   /// AVX2, BMI1, BMI2, LZCNT and MOVBE, and the AVX2 extensions. Needs `avx`.
   public static let avx2 = X64GuestFeatures(rawValue: 1 << 3)
-  /// AVX-512 in every part the host has, with its register state. Needs `avx2`.
+  /// AVX-512 and AVX10 in every part the host has, with their register
+  /// state. Needs `avx2`.
   public static let avx512 = X64GuestFeatures(rawValue: 1 << 4)
   /// The SHA extensions.
   public static let sha = X64GuestFeatures(rawValue: 1 << 5)
@@ -48,6 +49,22 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
     return host.contains(features) ? .success(features) : .failure(.featureUnavailable)
   }
 
+  /// Whether CPUID supplies coherent usable AVX10 instruction evidence.
+  /// CPUID.7.1:EDX[19] is only the architecture enumeration: the version in
+  /// CPUID.24.0:EBX[7:0] and at least one vector length in EBX[18:16] must
+  /// also be present. A malformed or unreachable leaf-24 row is absence of
+  /// the feature, never a version-one guess. Even the narrower vector
+  /// lengths use the architectural opmask/ZMM state encoding, so state
+  /// admission is checked separately rather than weakened by width.
+  static func coherentAVX10Evidence(host cpuid: (UInt32, UInt32) -> X64CpuidResult) -> Bool {
+    guard cpuid(0, 0).eax >= 0x24 else { return false }
+    let leaf70 = cpuid(7, 0)
+    guard leaf70.eax >= 1 else { return false }
+    guard cpuid(7, 1).edx & (1 << 19) != 0 else { return false }
+    let row = cpuid(0x24, 0).ebx
+    return row & 0xff != 0 && row & (7 << 16) != 0
+  }
+
   /// The groups one processor has, from its CPUID. A machine's host set is
   /// the intersection of this over every processor it may run on.
   public static func host(_ cpuid: (UInt32, UInt32) -> X64CpuidResult) -> X64GuestFeatures {
@@ -66,7 +83,13 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
     if features.contains(.avx), has(leaf7.ebx, 1 << 3 | 1 << 5 | 1 << 8) {
       features.insert(.avx2)
     }
-    if features.contains(.avx2), has(leaf7.ebx, 1 << 16), has(state, 0xe0) {
+    // Legacy AVX-512 and coherent AVX10 are alternative instruction
+    // enumerations over the same opmask/ZMM state closure. AVX10-only
+    // processors are not demoted to scalar guests merely because they lack
+    // the legacy AVX512F bit.
+    if features.contains(.avx2), has(state, 0xe0),
+      has(leaf7.ebx, 1 << 16) || coherentAVX10Evidence(host: cpuid)
+    {
       features.insert(.avx512)
     }
     if has(leaf7.ebx, 1 << 29) { features.insert(.sha) }
@@ -112,6 +135,11 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
         r.eax |= 1 << 5
         r.edx |= 1 << 19
       }
+    case (0x24, 0):
+      // AVX10's version and vector-length evidence. EAX is the leaf's
+      // structural maximum-subleaf value rather than group evidence, while
+      // subleaf 1 is not published by the hypervisor at all.
+      if avx512 { r.ebx |= 0xff | 7 << 16 }
     case (0x8000_0001, _):
       if sse4 { r.ecx |= 1 << 0 }
       if avx2 { r.ecx |= 1 << 5 }

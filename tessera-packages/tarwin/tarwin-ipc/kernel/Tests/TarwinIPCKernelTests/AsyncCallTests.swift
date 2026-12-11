@@ -133,9 +133,10 @@ final class CallUser {
   func call(
     _ channel: UInt64, transaction: UInt64, body: [UInt8] = [], port: UInt64, key: UInt64,
     deadline: UInt64 = .max, capacity: Int = 256, handles: Int = 4,
-    responseHandleShift: UInt64 = 0
+    responseHandleShift: UInt64 = 0, requestBytes: Int? = nil
   ) -> UInt64 {
-    let count = storeRequest(transaction, body)
+    let written = storeRequest(transaction, body)
+    let count = requestBytes ?? written
     let words: [UInt64] = [
       channel, Host.userBase + UInt64(Self.requestAt), UInt64(count), 0, 0,
       Host.userBase + UInt64(Self.responseAt), UInt64(capacity),
@@ -149,9 +150,10 @@ final class CallUser {
   func ringCall(
     _ channel: UInt64, transaction: UInt64, body: [UInt8] = [], key: UInt64,
     deadline: UInt64 = .max, capacity: Int = 256, handles: Int = 4,
-    responseHandleShift: UInt64 = 0
+    responseHandleShift: UInt64 = 0, requestBytes: Int? = nil
   ) {
-    let count = storeRequest(transaction, body)
+    let written = storeRequest(transaction, body)
+    let count = requestBytes ?? written
     let block: [UInt64] = [
       Host.userBase + UInt64(Self.requestAt), UInt64(count), 0, 0,
       Host.userBase + UInt64(Self.responseAt), UInt64(capacity),
@@ -191,6 +193,13 @@ final class CallUser {
 
   func response(_ count: Int) -> [UInt8] {
     (0..<count).map { memory.load(fromByteOffset: Self.responseAt + $0, as: UInt8.self) }
+  }
+
+  /// A second name of `name`, with every right the caller may give.
+  func duplicate(_ name: UInt64, file: StaticString = #filePath, line: UInt = #line) -> UInt64 {
+    let copy = ring.kernel.call(TarwinCall.handleDuplicate, [name, .max])
+    XCTAssertEqual(copy.status, 0, file: file, line: line)
+    return copy.first
   }
 
   /// The server's side: take the request and answer it.
@@ -448,10 +457,12 @@ final class AsyncCallTests: XCTestCase {
     let (a, b) = user.ring.kernel.createPair()
     let (c, _) = user.ring.kernel.createPair()
     let port = user.createPort()
-    let writableBefore = user.host.writableAccesses
     XCTAssertEqual(
       user.call(a, transaction: 6, port: port, key: 9, capacity: 0, handles: 0), 0)
     XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+    // Taking the request writes through the server's user output. Measure
+    // after it so only response delivery is covered by the assertion below.
+    let writableBefore = user.host.writableAccesses
 
     var body = [UInt8](repeating: 0, count: 16)
     // ShouldWait (24), subsystem 6, its required retryable flag and no detail.
@@ -488,10 +499,12 @@ final class AsyncCallTests: XCTestCase {
     let user = CallUser(kernel, kernel.host.process(handles: 16))
     let (a, b) = user.ring.kernel.createPair()
     let (c, _) = user.ring.kernel.createPair()
-    let writableBefore = user.host.writableAccesses
     user.ringCall(a, transaction: 22, key: 6, capacity: 0, handles: 0)
     XCTAssertEqual(user.ring.enter(), timedOut)
     XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+    // As above, request delivery is server input and is not part of the
+    // response-memory measurement.
+    let writableBefore = user.host.writableAccesses
 
     var body = [UInt8](repeating: 0, count: 16)
     body[0] = 24
@@ -765,6 +778,76 @@ final class AsyncCallTests: XCTestCase {
     _ = b
   }
 
+  /// Tarwin §9.1 names operations by the exact handle they were started
+  /// through, not merely by their object. Closing one duplicate cancels the
+  /// calls made through it while a call made through another name of the
+  /// same end remains live and completes.
+  func testClosingOneDuplicateCancelsOnlyTheCallsMadeThroughIt() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let copy = user.duplicate(a)
+    let port = user.createPort()
+    XCTAssertEqual(user.call(copy, transaction: 6, port: port, key: 1), 0)
+    XCTAssertEqual(user.call(a, transaction: 7, port: port, key: 2), 0)
+
+    user.ring.kernel.close(copy)
+    user.context.ports.settle()
+
+    let cancelled = user.wait(port)
+    XCTAssertEqual(cancelled.done.map(\.key), [1])
+    XCTAssertEqual(cancelled.done.first?.error, 26)
+    XCTAssertEqual(user.wait(port).status, timedOut)
+    // The cancelled call's request is taken but not answered, so no orphan
+    // reply can become ambiguous ordinary input ahead of the surviving call's
+    // reply. The other name's call still takes its own reply.
+    let cancelledRequest = user.ring.kernel.take(b)
+    XCTAssertEqual(cancelledRequest.status, 0)
+    XCTAssertEqual(cancelledRequest.bytes.first, 6)
+    user.serve(b, body: [8])
+    let waited = user.wait(port)
+    XCTAssertEqual(waited.done.map(\.key), [2])
+    XCTAssertEqual(waited.done.first?.error, 0)
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
+  /// A `Channel.call` consumed from a submission ring is owned by the
+  /// channel name in its record exactly as the system-call form is: closing
+  /// that duplicate cancels it without cancelling the call made through the
+  /// surviving name.
+  func testClosingOneDuplicateCancelsOnlyTheRingCallsMadeThroughIt() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let copy = user.duplicate(a)
+    user.ringCall(copy, transaction: 8, key: 3)
+    XCTAssertEqual(user.ring.enter(), timedOut)
+    // Ring capture is deferred, so the second request is written only after
+    // the first enter has copied the first request out of the shared test
+    // buffer.
+    user.ringCall(a, transaction: 9, key: 4)
+    XCTAssertEqual(user.ring.enter(), timedOut)
+
+    user.ring.kernel.close(copy)
+    user.context.ports.settle()
+
+    XCTAssertEqual(user.ring.enter(), 0)
+    let cancelled = user.ring.completions()
+    XCTAssertEqual(cancelled.map(\.key), [3])
+    XCTAssertEqual(cancelled.first?.error, 26)
+    // Leave the cancelled transaction unanswered; answer only the surviving
+    // name's request.
+    let cancelledRequest = user.ring.kernel.take(b)
+    XCTAssertEqual(cancelledRequest.status, 0)
+    XCTAssertEqual(cancelledRequest.bytes.first, 8)
+    user.serve(b, body: [9])
+    XCTAssertEqual(user.ring.enter(), 0)
+    XCTAssertEqual(
+      user.ring.completions(),
+      [RingCompletion(key: 4, error: 0, result0: 25, result1: 0, detail: 0)])
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+  }
+
   /// §16.5: closing a channel end fails the pending calls of the other end
   /// with PeerClosed.
   func testClosingThePeerFailsPendingCalls() {
@@ -803,6 +886,41 @@ final class AsyncCallTests: XCTestCase {
     done.sort { $0.key < $1.key }
     XCTAssertEqual(done.map(\.error), [0, 27])
     XCTAssertEqual(done.first?.result0, 25)
+  }
+
+  /// A request shorter than the fixed v1 service header is refused before
+  /// the kernel reads the transaction. The memory at the request address is
+  /// deliberately a complete header while its declared length is 23 bytes:
+  /// the refusal must come from the length, not from incidentally readable
+  /// bytes beyond the message.
+  func testSystemCallRefusesAShortRequestBeforeReadingItsHeader() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+
+    let submitted = user.call(a, transaction: 11, port: port, key: 7, requestBytes: 23)
+
+    XCTAssertEqual(submitted, status(1))
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+    XCTAssertNotEqual(user.ring.kernel.take(b).status, 0)
+    XCTAssertEqual(user.wait(port).status, timedOut)
+  }
+
+  /// The submission-ring form is the same input contract and reports the
+  /// refusal as the operation's completion rather than trusting the bytes
+  /// that happen to follow a short message.
+  func testRingCallRefusesAShortRequestBeforeReadingItsHeader() {
+    let kernel = CallHost(channels: 2)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    user.ringCall(a, transaction: 14, key: 10, requestBytes: 23)
+
+    XCTAssertEqual(user.ring.enter(), 0)
+
+    XCTAssertEqual(user.ring.completions().map(\.error), [1])
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+    XCTAssertNotEqual(user.ring.kernel.take(b).status, 0)
   }
 
   /// A nonempty response handle array is read as words. The system-call

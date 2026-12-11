@@ -366,8 +366,11 @@ public protocol RingPollChannels {
 /// ranges when the parked operation later runs; it is not a snapshot of the
 /// address space.
 public protocol KernelRingPollComposition {
-  /// The machine the kernel's polling threads run.
-  associatedtype M: PortCallMachine
+  /// The machine the kernel's polling threads run. Channel polling can
+  /// carry the asynchronous `Channel.call` records of a joined routing, so
+  /// the machine must expose the call-deadline hook those records require
+  /// even in a composition whose current routing is nil.
+  associatedtype M: ChannelCallMachine
   /// User-memory access for the process whose rings are being polled.
   associatedtype Memory: ChannelUserInput & ChannelUserOutput
   /// The composition's copy-on-write transfer owner, or its copy-only

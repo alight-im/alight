@@ -73,15 +73,17 @@ private func put32(_ instruction: UInt32, at pc: UInt64, into processor: inout T
   processor.text[pc + 2] = UInt16(truncatingIfNeeded: instruction >> 16)
 }
 
-private func fixture(vmid: Bool = false) -> (
+private func fixture(
+  vmid: Bool = false, physicalBits: UInt8 = 48, features: RVGuestFeatures = .all
+) -> (
   cpu: RVGuestCpu, processor: TestRVProcessor, file: GuestInterruptFile,
   registers: UnsafeMutablePointer<UInt64>
 ) {
   let registers = UnsafeMutablePointer<UInt64>.allocate(capacity: RVGuestCpu.registerWords)
   registers.initialize(repeating: 0, count: RVGuestCpu.registerWords)
   let configuration = RVGuestConfiguration(
-    index: 0, cpuCount: 2, physicalBits: 48, timeHz: 1_000_000_000,
-    timeDelta: 0, clockOrigin: 0, vmid: vmid)
+    index: 0, cpuCount: 2, physicalBits: physicalBits, timeHz: 1_000_000_000,
+    timeDelta: 0, clockOrigin: 0, features: features, vmid: vmid)
   let cpu = RVGuestCpu(configuration: configuration, registers: registers)!
   let processor = TestRVProcessor()
   let file = GuestInterruptFile(lastID: 2047)!
@@ -480,4 +482,20 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
   #expect((processor.fields[RVHypervisorField.vsstatus] ?? 0) == (extendedStatus | UInt64(1) << 8))
   #expect(cpu.pstate == (extendedStatus | 1 << 8) & UInt64(1 << 8))
+}
+
+@Test func rvSv57MigrationStateRequiresTheMachineFeatureEvenOnA57BitMachine() {
+  var image = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  image.withUnsafeMutableBufferPointer { RVExtendedRegisters.reset(into: $0) }
+  image[RVExtendedRegisters.atp] = 10 << 60
+
+  var withoutFeature = fixture(physicalBits: 57, features: RVGuestFeatures.all.subtracting(.sv57))
+  defer { withoutFeature.registers.deallocate() }
+  #expect(!image.withUnsafeBufferPointer { withoutFeature.cpu.validExtended($0) })
+  #expect(!image.withUnsafeBufferPointer { withoutFeature.cpu.loadExtended(&withoutFeature.processor, from: $0) })
+
+  var withFeature = fixture(physicalBits: 57, features: .all)
+  defer { withFeature.registers.deallocate() }
+  #expect(image.withUnsafeBufferPointer { withFeature.cpu.validExtended($0) })
+  #expect(image.withUnsafeBufferPointer { withFeature.cpu.loadExtended(&withFeature.processor, from: $0) })
 }

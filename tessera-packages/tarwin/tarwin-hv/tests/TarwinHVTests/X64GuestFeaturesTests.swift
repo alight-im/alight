@@ -8,18 +8,47 @@ import Testing
 /// the extended state has every component the hypervisor offers.
 private func fullHost(_ leaf: UInt32, _ subleaf: UInt32) -> X64CpuidResult {
   switch (leaf, subleaf) {
-  case (0, _): return X64CpuidResult(0x16, 0, 0, 0)
+  case (0, _): return X64CpuidResult(0x24, 0, 0, 0)
   case (1, _): return X64CpuidResult(0x306c3, 0, 0xffff_ffff, 0xffff_ffff)
   case (7, 0): return X64CpuidResult(1, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff)
+  case (7, 1): return X64CpuidResult(0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff)
   case (0xd, 0): return X64CpuidResult(0xe7, 0, 0, 0)
   case (0xd, 1): return X64CpuidResult(7, 0, 0, 0)
   case (0xd, 2): return X64CpuidResult(256, 576, 0, 0)
   case (0xd, 5): return X64CpuidResult(64, 1088, 0, 0)
   case (0xd, 6): return X64CpuidResult(512, 1152, 0, 0)
   case (0xd, 7): return X64CpuidResult(1024, 1664, 0, 0)
+  case (0x24, 0): return X64CpuidResult(1, 2 | 7 << 16, 0xffff_ffff, 0xffff_ffff)
   case (0x8000_0000, _): return X64CpuidResult(0x8000_0008, 0, 0, 0)
   case (0x8000_0001, _): return X64CpuidResult(0, 0, 0xffff_ffff, 0xffff_ffff)
   default: return .zero
+  }
+}
+
+/// A processor whose wide-vector instructions are enumerable only through
+/// AVX10: there is no legacy AVX512F foundation bit, while every other host
+/// fact needed by the feature groups remains the full fixture's fact.
+private func avx10Host(
+  _ leaf: UInt32, _ subleaf: UInt32,
+  maximumBasicLeaf: UInt32 = 0x24,
+  leaf7SubleafLimit: UInt32 = 1,
+  foundation: Bool = true,
+  version: UInt32 = 2,
+  widths: UInt32 = 7 << 16
+) -> X64CpuidResult {
+  switch (leaf, subleaf) {
+  case (0, _): return X64CpuidResult(maximumBasicLeaf, 0, 0, 0)
+  case (7, 0):
+    var r = fullHost(leaf, subleaf)
+    r.eax = leaf7SubleafLimit
+    r.ebx &= ~(1 << 16)
+    return r
+  case (7, 1):
+    return X64CpuidResult(0, 0, 0, foundation ? 1 << 19 : 0)
+  case (0x24, 0):
+    return X64CpuidResult(1, version | widths, 0, 0)
+  default:
+    return fullHost(leaf, subleaf)
   }
 }
 
@@ -42,7 +71,7 @@ private func answer(_ cpuid: X64GuestCpuid, _ leaf: UInt32, _ subleaf: UInt32 = 
 /// missing groups withhold.
 @Test func aGuestSeesTheCpuidBitsOfExactlyTheGroupsItWasCreatedWith() throws {
   let full = guest(.all)
-  let leaves: [(UInt32, UInt32)] = [(1, 0), (7, 0), (0x8000_0001, 0)]
+  let leaves: [(UInt32, UInt32)] = [(1, 0), (7, 0), (7, 1), (0x24, 0), (0x8000_0001, 0)]
   for word in UInt64(0)..<64 {
     guard let features = X64GuestFeatures(word: word) else { continue }
     let cpuid = guest(features)
@@ -122,6 +151,83 @@ private func answer(_ cpuid: X64GuestCpuid, _ leaf: UInt32, _ subleaf: UInt32 = 
     try X64GuestFeatures.admit(word: 0b1100, host: host).get()
   }
   #expect(throws: HvError.invalid) { try X64GuestFeatures.admit(word: 0b1000, host: host).get() }
+}
+
+/// AVX10 is an alternative wide-vector instruction enumeration, not a
+/// scalar-only host merely because legacy AVX512F is absent. A guest created
+/// with the wide-vector group receives exactly the coherent architecture bit
+/// and the version/vector-length row, while APX and unimplemented leaf-24
+/// subleaves remain absent.
+@Test func avx10OnlyEvidenceAdmitsAndPublishesTheWideVectorGroup() {
+  let hostFeatures = X64GuestFeatures.host { leaf, subleaf in
+    avx10Host(leaf, subleaf)
+  }
+  #expect(hostFeatures.contains(.avx2))
+  #expect(hostFeatures.contains(.avx512))
+
+  let cpuid = guest(hostFeatures)
+  let leaf0 = cpuid.answer(leaf: 0, subleaf: 0, cr4: 1 << 18, xcr0: 0xe7, host: { leaf, subleaf in avx10Host(leaf, subleaf) })
+  let leaf70 = cpuid.answer(leaf: 7, subleaf: 0, cr4: 1 << 18, xcr0: 0xe7, host: { leaf, subleaf in avx10Host(leaf, subleaf) })
+  let leaf71 = cpuid.answer(leaf: 7, subleaf: 1, cr4: 1 << 18, xcr0: 0xe7, host: { leaf, subleaf in avx10Host(leaf, subleaf) })
+  let leaf24 = cpuid.answer(leaf: 0x24, subleaf: 0, cr4: 1 << 18, xcr0: 0xe7, host: { leaf, subleaf in avx10Host(leaf, subleaf) })
+  #expect(leaf0.eax == 0x24)
+  #expect(leaf70.eax == 1)
+  #expect(leaf71.edx & (1 << 19) != 0)
+  #expect(leaf71.edx & (1 << 21) == 0)
+  #expect(leaf24 == X64CpuidResult(0, 2 | 7 << 16, 0, 0))
+  #expect(cpuid.answer(leaf: 0x24, subleaf: 1, cr4: 1 << 18, xcr0: 0xe7, host: { leaf, subleaf in avx10Host(leaf, subleaf) }) == .zero)
+}
+
+/// The architecture bit alone is not AVX10 evidence. A missing leaf-24
+/// reachability condition, a zero version or zero vector-length mask is not
+/// admitted as host support, and even a machine created with the wide-vector
+/// group cannot publish an incoherent bit/detail pair on such a host.
+@Test func malformedAVX10EvidenceIsNeitherAdmittedNorPublished() {
+  let malformedHosts: [(String, (UInt32, UInt32) -> X64CpuidResult)] = [
+    ("low maximum leaf", { leaf, subleaf in avx10Host(leaf, subleaf, maximumBasicLeaf: 0x16) }),
+    ("missing subleaf", { leaf, subleaf in avx10Host(leaf, subleaf, leaf7SubleafLimit: 0) }),
+    ("missing foundation", { leaf, subleaf in avx10Host(leaf, subleaf, foundation: false) }),
+    ("zero version", { leaf, subleaf in avx10Host(leaf, subleaf, version: 0) }),
+    ("zero widths", { leaf, subleaf in avx10Host(leaf, subleaf, widths: 0) }),
+  ]
+  for (_, host) in malformedHosts {
+    #expect(!X64GuestFeatures.host(host).contains(.avx512))
+    let cpuid = guest(.all)
+    let leaf71 = cpuid.answer(leaf: 7, subleaf: 1, cr4: 1 << 18, xcr0: 0xe7, host: host)
+    #expect(leaf71.edx & (1 << 19) == 0)
+    #expect(cpuid.answer(leaf: 0x24, subleaf: 0, cr4: 1 << 18, xcr0: 0xe7, host: host) == .zero)
+  }
+}
+
+/// Wide-vector publication follows the same extended-state control rule as
+/// the rest of the AVX closure: a machine whose CR4 policy does not offer
+/// XSAVE cannot advertise AVX10 instructions whose execution needs that
+/// state.
+@Test func avx10PublicationRequiresTheExtendedStateControl() {
+  let cpuid = X64GuestCpuid(
+    cpuCount: 1, apicIdentifier: 0, physicalBits: 40, cr4Allowed: 0, rdtscp: true,
+    invpcid: true, features: .all)
+  let leaf71 = cpuid.answer(leaf: 7, subleaf: 1, cr4: 0, xcr0: 1, host: { leaf, subleaf in avx10Host(leaf, subleaf) })
+  #expect(leaf71.edx & (1 << 19) == 0)
+  #expect(cpuid.answer(leaf: 0x24, subleaf: 0, cr4: 0, xcr0: 1, host: { leaf, subleaf in avx10Host(leaf, subleaf) }) == .zero)
+}
+
+/// Raising the implemented basic-leaf boundary for AVX10 does not strand
+/// topology software on the zeroed intervening leaves: the V2 topology leaf
+/// carries the same exact one-thread-per-vCPU machine shape as leaf 0xb.
+@Test func v2TopologyMatchesTheHypervisorsTopologyShape() {
+  let cpuid = X64GuestCpuid(
+    cpuCount: 5, apicIdentifier: 3, physicalBits: 40, cr4Allowed: 0x0037_07ff,
+    rdtscp: true, invpcid: true, features: .all)
+  #expect(cpuid.answer(leaf: 0x1f, subleaf: 0, cr4: 1 << 18, xcr0: 3, host: fullHost)
+    == X64CpuidResult(0, 1, 0x100, 3))
+  #expect(cpuid.answer(leaf: 0x1f, subleaf: 1, cr4: 1 << 18, xcr0: 3, host: fullHost)
+    == X64CpuidResult(3, 5, 0x201, 3))
+  for subleaf in UInt32(0)..<4 {
+    #expect(
+      cpuid.answer(leaf: 0x1f, subleaf: subleaf, cr4: 1 << 18, xcr0: 3, host: fullHost)
+        == cpuid.answer(leaf: 0xb, subleaf: subleaf, cr4: 1 << 18, xcr0: 3, host: fullHost))
+  }
 }
 
 /// What the guest sees costs the same whatever was withheld: the answer is

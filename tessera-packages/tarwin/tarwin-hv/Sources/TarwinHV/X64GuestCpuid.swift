@@ -104,7 +104,11 @@ public struct X64GuestCpuid: Sendable {
     if let hv = X64HypervisorLeaves.cpuid(leaf: leaf) {
       return X64CpuidResult(hv.0, hv.1, hv.2, hv.3)
     }
-    let basicLimit = min(host(0, 0).eax, 0x16)
+    // The hypervisor implements leaf 0x24 for coherent AVX10 evidence and
+    // therefore caps the basic leaf there rather than at the older 0x16
+    // boundary. Intervening leaves whose facilities are not virtualized read
+    // as zero; topology is supplied explicitly at 0x1f below.
+    let basicLimit = min(host(0, 0).eax, 0x24)
     let extendedLimit = min(host(0x8000_0000, 0).eax, 0x8000_0008)
     // An out-of-range leaf answers as the highest basic leaf does; every
     // leaf not listed below reads as zero, so that is zero as well.
@@ -141,28 +145,59 @@ public struct X64GuestCpuid: Sendable {
       // The APIC timer runs in every idle state.
       r = X64CpuidResult(1 << 2, 0, 0, 0)
     case 7:
-      guard subleaf == 0 else { return .zero }
-      r.eax = 0
-      // Not presented: TSC adjust, SGX, MPX, RDT, processor trace; PKU, WAITPKG, CET,
-      // LA57, key locker, bus-lock, SGX-LC, PKS; user interrupts, hybrid,
-      // PCONFIG, LBR, CET-IBT, AMX and the speculation-control MSRs.
-      r.ebx &= ~(1 << 1 | 1 << 2 | 1 << 12 | 1 << 14 | 1 << 15 | 1 << 25)
-      r.ecx &=
-        ~(1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 16 | 1 << 23 | 1 << 24 | 1 << 30 | 1 << 31)
-      r.edx &=
-        ~(1 << 5 | 1 << 15 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 22 | 1 << 24 | 1 << 25
-        | 0xfc00_0000)
-      if !allowed(16) { r.ebx &= ~1 }
-      if !allowed(20) { r.ebx &= ~(1 << 7) }
-      if !allowed(21) { r.ebx &= ~(1 << 20) }
-      if !allowed(11) { r.ecx &= ~(1 << 2) }
-      if !invpcid || !allowed(17) { r.ebx &= ~(1 << 10) }
-      if !rdtscp { r.ecx &= ~(1 << 22) }
-      if !allowed(18) {
-        // AVX2, AVX-512 and what else needs the extended state.
-        r.ebx &= ~(1 << 5 | 1 << 16 | 1 << 17 | 1 << 21 | 0xdc00_0000)
-        r.ecx &= ~(1 << 1 | 1 << 6 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14)
-        r.edx &= ~(1 << 2 | 1 << 3 | 1 << 8 | 1 << 23)
+      switch subleaf {
+      case 0:
+        // The hypervisor implements subleaf 1 for the AVX/AVX-512 extension
+        // enumeration below, and no later subleaf. The host may enumerate
+        // more; the guest's implemented maximum is therefore capped rather
+        // than passed through.
+        r.eax = min(r.eax, 1)
+        // Not presented: TSC adjust, SGX, MPX, RDT, processor trace; PKU,
+        // WAITPKG, CET, LA57, key locker, bus-lock, SGX-LC, PKS; user
+        // interrupts, hybrid, PCONFIG, LBR, CET-IBT, AMX and the
+        // speculation-control MSRs.
+        r.ebx &= ~(1 << 1 | 1 << 2 | 1 << 12 | 1 << 14 | 1 << 15 | 1 << 25)
+        r.ecx &=
+          ~(1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 16 | 1 << 23 | 1 << 24 | 1 << 30
+          | 1 << 31)
+        r.edx &=
+          ~(1 << 5 | 1 << 15 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 22 | 1 << 24 | 1 << 25
+          | 0xfc00_0000)
+        if !allowed(16) { r.ebx &= ~1 }
+        if !allowed(20) { r.ebx &= ~(1 << 7) }
+        if !allowed(21) { r.ebx &= ~(1 << 20) }
+        if !allowed(11) { r.ecx &= ~(1 << 2) }
+        if !invpcid || !allowed(17) { r.ebx &= ~(1 << 10) }
+        if !rdtscp { r.ecx &= ~(1 << 22) }
+        if !allowed(18) {
+          // AVX2, AVX-512 and what else needs the extended state.
+          r.ebx &= ~(1 << 5 | 1 << 16 | 1 << 17 | 1 << 21 | 0xdc00_0000)
+          r.ecx &= ~(1 << 1 | 1 << 6 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 14)
+          r.edx &= ~(1 << 2 | 1 << 3 | 1 << 8 | 1 << 23)
+        }
+      case 1:
+        // Subleaf 1 is implemented only when the host says it exists. Its
+        // published bits are exactly the vector extensions Tarwin's feature
+        // groups own. LASS, FRED, APX, immediate-MOV MSRs, speculation
+        // controls and every reserved or unvirtualized facility remain zero;
+        // in particular APX is not hidden merely by group omission here,
+        // it is never published without its additional XSAVE state contract.
+        guard host(7, 0).eax >= 1 else { return .zero }
+        let vectorEAX: UInt32 = 1 << 4 | 1 << 5 | 1 << 23
+        let vectorEDX: UInt32 = 1 << 4 | 1 << 5 | 1 << 10 | 1 << 19
+        r.eax &= vectorEAX
+        r.ebx = 0
+        r.ecx = 0
+        r.edx &= vectorEDX
+        if !allowed(18) {
+          r.eax &= ~vectorEAX
+          r.edx &= ~vectorEDX
+        }
+        if !X64GuestFeatures.coherentAVX10Evidence(host: host) {
+          r.edx &= ~(1 << 19)
+        }
+      default:
+        return .zero
       }
     case 0xb:
       // Level 0 is the thread (one per core), level 1 the package.
@@ -191,6 +226,29 @@ public struct X64GuestCpuid: Sendable {
         guard subleaf < 63, offered >> UInt64(subleaf) & 1 != 0 else { return .zero }
       }
     case 0x15, 0x16: break
+    case 0x1f:
+      // V2 topology for the same one-thread-per-vCPU machine shape leaf 0xb
+      // publishes. The hypervisor has no module or die level; the first
+      // invalid subleaf terminates the architectural enumeration.
+      let shift = bits(cpuCount)
+      switch subleaf {
+      case 0: r = X64CpuidResult(0, 1, 0x100, apicIdentifier)
+      case 1: r = X64CpuidResult(shift, cpuCount, 0x201, apicIdentifier)
+      default: r = X64CpuidResult(0, 0, subleaf & 0xff, apicIdentifier)
+      }
+    case 0x24:
+      // Only subleaf zero's AVX10 version and vector lengths are published.
+      // Subleaf one carries further instruction enumeration whose grouping
+      // is not part of HV-030, so the maximum-subleaf answer is deliberately
+      // zero rather than the host's larger leaf shape. Publication requires
+      // the machine feature group, the guest's extended-state control and
+      // coherent host evidence; malformed host evidence cannot leave a
+      // feature bit and an empty detail leaf disagreeing with one another.
+      guard subleaf == 0, features.contains(.avx512), allowed(18),
+        X64GuestFeatures.coherentAVX10Evidence(host: host)
+      else { return .zero }
+      let row = host(0x24, 0)
+      r = X64CpuidResult(0, row.ebx & (0xff | 7 << 16), 0, 0)
     case 0x8000_0000:
       r.eax = extendedLimit
     case 0x8000_0001:
