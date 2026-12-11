@@ -177,6 +177,24 @@ public enum GICv4Command {
   }
 }
 
+/// Where one vCPU's vPE is made resident for a run. The physical CPU and
+/// redistributor belong together; `itsList` is the bitmap of physical ITS
+/// blocks whose vPE caches must observe a VMOVP, exactly as encoded in that
+/// command. Virtual group enables are deliberately absent: they are live
+/// guest-controlled vGIC state and the run path reads them from the
+/// serialized controller at entry rather than accepting a stale copy here.
+public struct GICv4VpeTarget: Equatable, Sendable {
+  public let cpu: UInt32
+  public let redistributor: UInt64
+  public let itsList: UInt16
+
+  public init(cpu: UInt32, redistributor: UInt64, itsList: UInt16) {
+    self.cpu = cpu
+    self.redistributor = redistributor
+    self.itsList = itsList
+  }
+}
+
 /// One vCPU's virtual PE: resident on a redistributor exactly while its vCPU
 /// runs there, so vLPIs go to the guest without an exit. While it is not
 /// resident a pending vLPI raises the default doorbell, which wakes the vCPU.
@@ -235,20 +253,53 @@ public struct GICv4Vpe {
     return 1 << 63 | (group0 ? 1 << 59 : 0) | (group1 ? 1 << 58 : 0) | UInt64(id)
   }
 
-  /// The value written to GICR_VPENDBASER to make the vPE non-resident:
-  /// Valid clear, and the doorbell requested only when the vCPU is going to
-  /// block, so a preempted vCPU costs no doorbell interrupt.
-  public static func putRequest(blocking: Bool) -> UInt64 { blocking ? 1 << 62 : 0 }
+  /// The control-only non-resident GICR_VPENDBASER value used when no live
+  /// resident fields need preservation (notably initial table teardown). A
+  /// blocked vCPU requests its default doorbell through bit 62. A runnable
+  /// preempted vCPU instead writes the architecture's pending-last/no-
+  /// doorbell parking state through bit 61; passing zero could strand a
+  /// wake-producing interrupt.
+  public static func nonResidentValue(requestDoorbell: Bool) -> UInt64 {
+    UInt64(1) << (requestDoorbell ? 62 : 61)
+  }
+
+  /// Form the live non-resident transition from a clean resident
+  /// GICR_VPENDBASER sample. The architecture requires read-modify-write
+  /// polarity: Valid clears while the resident vPE/group fields are
+  /// preserved; blocking selects Doorbell and clears PendingLast, while a
+  /// runnable preemption selects PendingLast and clears Doorbell. Nil means
+  /// the sample is not valid or is still dirty, so no safe deschedule write
+  /// exists.
+  public static func putTransition(currentReadback: UInt64, blocking: Bool) -> UInt64? {
+    let valid = UInt64(1) << 63
+    let dirty = UInt64(1) << 60
+    let pendingLast = UInt64(1) << 61
+    let doorbell = UInt64(1) << 62
+    guard currentReadback & valid != 0, currentReadback & dirty == 0 else { return nil }
+    var value = currentReadback & ~valid
+    if blocking {
+      value &= ~pendingLast
+      value |= doorbell
+    } else {
+      value &= ~doorbell
+      value |= pendingLast
+    }
+    return value
+  }
 
   /// The vCPU left the guest. `readback` is GICR_VPENDBASER once its Dirty
-  /// bit (60) has cleared; nil means it has not cleared yet and the caller
-  /// polls again. Returns whether vLPIs are pending, in which case a
-  /// blocking vCPU must not block.
+  /// bit (60) has cleared. Nil means Dirty is still set or the readback is
+  /// not a non-resident sample for this vPE; the caller treats the former as
+  /// incomplete quiescence and the latter as consistency failure. Returns
+  /// whether vLPIs are pending, in which case a blocking vCPU must not block.
   public mutating func put(readback: UInt64) -> Bool? {
     guard case .resident = residency else { return nil }
-    guard readback & (1 << 60) == 0 else { return nil }
+    guard readback & (UInt64(1) << 63) == 0,
+      readback & (UInt64(1) << 60) == 0,
+      readback & 0xffff == UInt64(id)
+    else { return nil }
     residency = .parked
-    pendingWhileParked = readback & (1 << 61) != 0
+    pendingWhileParked = readback & (UInt64(1) << 61) != 0
     return pendingWhileParked
   }
 

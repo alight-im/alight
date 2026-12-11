@@ -31,6 +31,12 @@ private struct ReplayArmProcessor: ArmProcessor {
   var entries = 0
   var forcedResults: [ArmEntryResult] = []
   var vmidInvalidations = 0
+  var vpeWrites: [(redistributor: UInt64, value: UInt64)] = []
+  var vpeParks: [(redistributor: UInt64, blocking: Bool)] = []
+  var vpeParkWrites: [(redistributor: UInt64, value: UInt64)] = []
+  var vpeCurrentPendingBase: UInt64 = 0
+  var vpeParkReadback: UInt64 = 0
+  var vpeParkFails = false
 
   mutating func read(_ field: UInt32) -> UInt64 { fields[field] ?? 0 }
 
@@ -74,6 +80,25 @@ private struct ReplayArmProcessor: ArmProcessor {
 
   mutating func invalidateVMIDTranslations() {
     vmidInvalidations += 1
+  }
+
+  mutating func writeVpePendingBase(redistributor: UInt64, value: UInt64) {
+    vpeWrites.append((redistributor, value))
+    vpeCurrentPendingBase = value
+  }
+
+  mutating func parkVpePendingBase(redistributor: UInt64, blocking: Bool) -> UInt64? {
+    vpeParks.append((redistributor, blocking))
+    guard !vpeParkFails,
+      let transition = GICv4Vpe.putTransition(
+        currentReadback: vpeCurrentPendingBase, blocking: blocking)
+    else { return nil }
+    vpeParkWrites.append((redistributor, transition))
+    vpeCurrentPendingBase = transition
+    // Dirty and PendingLast are outcomes of the writeout, not preserved
+    // control bits. The fixture's readback value supplies those two status
+    // bits over an otherwise architecturally preserved transition sample.
+    return (transition & ~((UInt64(1) << 61) | (UInt64(1) << 60))) | vpeParkReadback
   }
 
   mutating func captureSystem(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
@@ -448,6 +473,185 @@ private func armMachine(
     #expect(fixture.processor.vmidInvalidations == 1)
     #expect((fixture.processor.fields[ArmEL2Field.vmid] ?? 0) != 0)
     #expect(fixture.processor.entries == 1)
+  }
+}
+
+private func vpeTarget(cpu: UInt32, redistributor: UInt64) -> GICv4VpeTarget {
+  GICv4VpeTarget(cpu: cpu, redistributor: redistributor, itsList: 1)
+}
+
+@Test func armDirectInjectionPublishesAndParksVpeAcrossRun() {
+  armMachine(traps: [ArmTrap(esr: hvcESR())]) { fixture in
+    fixture.registers[0] = 0x8400_0003
+    var vpe = GICv4Vpe(id: 0x123, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    let group1Only = fixture.gic.setGroupEnables(0, group0: false, group1: true)
+    #expect(group1Only)
+    let outcome = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 0, redistributor: 0x1_0000),
+      moveVpe: { _ in false }
+    ) { _ in }
+    guard case .exit(let record) = outcome else {
+      Issue.record("expected the direct-injection run to reach its hypercall exit")
+      return
+    }
+    #expect(record.reason == .hypercall)
+    let load = (UInt64(1) << 63) | (UInt64(1) << 58) | 0x123
+    #expect(fixture.processor.vpeWrites.count == 1)
+    #expect(fixture.processor.vpeWrites[0].redistributor == 0x1_0000)
+    #expect(fixture.processor.vpeWrites[0].value == load)
+    #expect(fixture.processor.vpeParks.count == 1)
+    #expect(fixture.processor.vpeParks[0].redistributor == 0x1_0000)
+    #expect(!fixture.processor.vpeParks[0].blocking)
+    #expect(fixture.processor.vpeParkWrites.count == 1)
+    #expect(fixture.processor.vpeParkWrites[0].value == (UInt64(1) << 61) | (UInt64(1) << 58) | 0x123)
+    #expect(vpe.residency == .parked && !vpe.pendingWhileParked)
+    #expect(fixture.processor.entries == 1)
+  }
+}
+
+@Test func armDirectInjectionRequestsDoorbellOnlyForHaltedVcpuAndKeepsPendingEvidence() {
+  armMachine(traps: [ArmTrap(esr: wfiESR())]) { fixture in
+    var vpe = GICv4Vpe(id: 7, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    fixture.processor.vpeParkReadback = UInt64(1) << 61
+    let outcome = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 0, redistributor: 0x1_0000),
+      moveVpe: { _ in false }
+    ) { _ in }
+    guard case .exit(let record) = outcome else {
+      Issue.record("expected the direct-injection run to reach WFI")
+      return
+    }
+    #expect(record.reason == .wait)
+    #expect(fixture.processor.vpeParks.count == 1)
+    #expect(fixture.processor.vpeParks[0].blocking)
+    #expect(fixture.processor.vpeParkWrites[0].value & (UInt64(1) << 62) != 0)
+    #expect(fixture.processor.vpeParkWrites[0].value & (UInt64(1) << 61) == 0)
+    #expect(vpe.residency == .parked && vpe.pendingWhileParked)
+    #expect(!fixture.cpu.interruptPending(controller: fixture.gic))
+    #expect(fixture.cpu.interruptPending(controller: fixture.gic, vpe: vpe))
+  }
+}
+
+@Test func armDirectInjectionMovesVpeBeforeEntryOnMigration() {
+  armMachine(traps: []) { fixture in
+    fixture.processor.forcedResults = [.hostInterrupt, .hostInterrupt]
+    var vpe = GICv4Vpe(id: 9, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    var moves: [ItsCommand] = []
+    let move = { (command: ItsCommand) -> Bool in
+      moves.append(command)
+      return true
+    }
+    _ = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 0, redistributor: 0x1_0000), moveVpe: move
+    ) { _ in }
+    #expect(moves.isEmpty)
+    _ = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 1, redistributor: 0x2_0000), moveVpe: move
+    ) { _ in }
+    #expect(moves.count == 1)
+    #expect(moves[0][0] & 0xff == 0x22)
+    #expect(moves[0][1] >> 32 == 9)
+    #expect(fixture.processor.vpeWrites.count == 2)
+    #expect(fixture.processor.vpeWrites[0].redistributor == 0x1_0000)
+    #expect(fixture.processor.vpeWrites[1].redistributor == 0x2_0000)
+    #expect(fixture.processor.vpeParks.count == 2)
+    #expect(vpe.residency == .parked && vpe.cpu == 1)
+    #expect(fixture.processor.entries == 2)
+  }
+}
+
+@Test func armDirectInjectionFailedMoveOrDirtyParkFailsClosedWithoutEntryDivergence() {
+  armMachine(traps: [ArmTrap(esr: hvcESR())]) { fixture in
+    fixture.registers[0] = 0x8400_0003
+    var vpe = GICv4Vpe(id: 9, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    let moved = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 1, redistributor: 0x2_0000),
+      moveVpe: { _ in false }
+    ) { _ in }
+    guard case .failed = moved else {
+      Issue.record("a failed vPE migration entered the guest")
+      return
+    }
+    #expect(fixture.processor.entries == 0)
+    #expect(fixture.processor.vpeWrites.isEmpty && fixture.processor.vpeParks.isEmpty)
+    #expect(vpe.residency == .parked && vpe.cpu == 0)
+  }
+
+  armMachine(traps: [ArmTrap(esr: hvcESR())]) { fixture in
+    fixture.registers[0] = 0x8400_0003
+    fixture.processor.vpeParkFails = true
+    var vpe = GICv4Vpe(id: 9, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    let outcome = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 0, redistributor: 0x1_0000),
+      moveVpe: { _ in false }
+    ) { _ in }
+    guard case .failed = outcome else {
+      Issue.record("a dirty vPE park was reported as a normal guest exit")
+      return
+    }
+    #expect(fixture.processor.entries == 1)
+    #expect(fixture.processor.vpeParks.count == 1)
+    #expect(fixture.cpu.failed)
+    #expect(vpe.residency == .resident(cpu: 0))
+  }
+}
+
+@Test func armDirectInjectionDoesNotMoveVpeForExpiredSlice() {
+  armMachine(traps: []) { fixture in
+    var vpe = GICv4Vpe(id: 4, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    var moved = false
+    let outcome = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 0,
+      vpe: &vpe, target: vpeTarget(cpu: 1, redistributor: 0x2_0000),
+      moveVpe: { _ in moved = true; return true }
+    ) { _ in }
+    guard case .preempted = outcome else {
+      Issue.record("expected an expired slice to preempt without entry")
+      return
+    }
+    #expect(!moved)
+    #expect(fixture.processor.entries == 0)
+    #expect(fixture.processor.vpeWrites.isEmpty && fixture.processor.vpeParks.isEmpty)
+    #expect(vpe.residency == .parked && vpe.cpu == 0)
+  }
+}
+
+@Test func armDirectInjectionParksVpeOnHostPreemption() {
+  armMachine(traps: []) { fixture in
+    fixture.processor.forcedResults = [.hostInterrupt]
+    var vpe = GICv4Vpe(id: 4, doorbell: 8192)
+    let mappedVpe = vpe.mapped(cpu: 0)
+    #expect(mappedVpe)
+    let outcome = fixture.cpu.run(
+      &fixture.processor, controller: &fixture.gic, slice: 100,
+      vpe: &vpe, target: vpeTarget(cpu: 0, redistributor: 0x1_0000),
+      moveVpe: { _ in false }
+    ) { _ in }
+    guard case .preempted = outcome else {
+      Issue.record("expected host preemption")
+      return
+    }
+    #expect(fixture.processor.vpeParks.count == 1)
+    #expect(!fixture.processor.vpeParks[0].blocking)
+    #expect(vpe.residency == .parked && !vpe.pendingWhileParked)
   }
 }
 

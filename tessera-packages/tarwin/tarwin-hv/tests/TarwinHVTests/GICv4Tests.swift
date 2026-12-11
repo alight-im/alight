@@ -95,6 +95,36 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(published)
 }
 
+@Test func physicalItsMovePublicationMatchesRunPathLoadClosure() throws {
+  let recording = PhysicalITSRecording()
+  var coordinator = GICv4DirectInjectionCoordinator(queue: PhysicalITSQueue(recording: recording))
+  var vpe = GICv4Vpe(id: 12, doorbell: 9000)
+  let mappedVpe = vpe.mapped(cpu: 0)
+  #expect(mappedVpe)
+  let loaded = vpe.load(
+    cpu: 1, redistributor: 0x2_0000, itsList: 1, group0: false, group1: true
+  ) { command in
+    coordinator.synchronizeVpeMove(command, vpeID: 12, doorbell: 9000)
+  }
+  let pendingBase = try #require(loaded)
+  #expect(pendingBase & UInt64(12) == 12)
+  #expect(vpe.residency == .resident(cpu: 1))
+  #expect(recording.batches.count == 1)
+  let batch = recording.batches[0]
+  #expect(batch.count == 2)
+  #expect(field(batch.commands[0], 0, 7, 0) == 0x22)
+  #expect(field(batch.commands[0], 1, 47, 32) == 12)
+  #expect(field(batch.commands[1], 0, 7, 0) == 0x25)
+
+  // A corrupted closure command is not a migration of this vPE and must not
+  // reach the physical queue under the migration transaction's authority.
+  var corrupted = batch.commands[0]
+  corrupted[3] = 9001
+  let accepted = coordinator.synchronizeVpeMove(corrupted, vpeID: 12, doorbell: 9000)
+  #expect(!accepted)
+  #expect(recording.batches.count == 1)
+}
+
 @Test func directInjectionIsOfferedOnlyOnGICv41() {
   #expect(GICv4Capabilities(itsTyper: v41ITS, redistributorTyper: v41RD, vpeBits: 16) != nil)
   // GICv3 only, GICv4.0 (no VMAPP form / no RVPEID), and a mixed machine
@@ -200,9 +230,13 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(second == nil)
 
   // Leaving: the redistributor is still parsing the pending table.
-  let dirty = vpe.put(readback: 1 << 60)
+  let dirty = vpe.put(readback: (UInt64(1) << 60) | 42)
   #expect(dirty == nil && vpe.residency == .resident(cpu: 0))
-  let quiet = vpe.put(readback: 0)
+  let wrongVpe = vpe.put(readback: 43)
+  #expect(wrongVpe == nil && vpe.residency == .resident(cpu: 0))
+  let stillValid = vpe.put(readback: (UInt64(1) << 63) | 42)
+  #expect(stillValid == nil && vpe.residency == .resident(cpu: 0))
+  let quiet = vpe.put(readback: 42)
   #expect(quiet == false && vpe.residency == .parked)
 
   // The thread migrated: the vPE follows before it becomes resident.
@@ -213,7 +247,7 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(field(moves[0], 2, 51, 16) == 2 && field(moves[0], 1, 47, 32) == 42)
 
   // Pending vLPIs at exit keep a blocking vCPU awake.
-  let pending = vpe.put(readback: 1 << 61)
+  let pending = vpe.put(readback: (UInt64(1) << 61) | 42)
   #expect(pending == true && vpe.pendingWhileParked)
 
   // A failed move leaves the vPE parked on its old CPU.
@@ -234,10 +268,21 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   _ = vpe.load(cpu: 0, redistributor: 0, itsList: 1, group0: false, group1: true) { _ in true }
   let residentBell = vpe.doorbellFired()
   #expect(!residentBell && !vpe.pendingWhileParked)
-  // Only a blocking vCPU asks for the doorbell.
-  #expect(GICv4Vpe.putRequest(blocking: true) & (1 << 62) != 0)
-  #expect(GICv4Vpe.putRequest(blocking: false) == 0)
-  #expect(GICv4Vpe.putRequest(blocking: true) >> 63 == 0)
+  // Only a blocking vCPU asks for the doorbell; a runnable vPE is parked in
+  // the architecture's pending-last/no-doorbell state rather than zero.
+  #expect(GICv4Vpe.nonResidentValue(requestDoorbell: true) == UInt64(1) << 62)
+  #expect(GICv4Vpe.nonResidentValue(requestDoorbell: false) == UInt64(1) << 61)
+
+  // Live parking is a read-modify-write transition preserving the resident
+  // vPE and group fields, never a control-only word that forgets them.
+  let resident = UInt64(1) << 63 | UInt64(1) << 59 | UInt64(1) << 58 | 7
+  let blockedPark = try #require(GICv4Vpe.putTransition(currentReadback: resident, blocking: true))
+  #expect(blockedPark == UInt64(1) << 62 | UInt64(1) << 59 | UInt64(1) << 58 | 7)
+  let preemptedPark = try #require(
+    GICv4Vpe.putTransition(currentReadback: resident | UInt64(1) << 62, blocking: false))
+  #expect(preemptedPark == UInt64(1) << 61 | UInt64(1) << 59 | UInt64(1) << 58 | 7)
+  #expect(GICv4Vpe.putTransition(currentReadback: resident | UInt64(1) << 60, blocking: true) == nil)
+  #expect(GICv4Vpe.putTransition(currentReadback: 7, blocking: true) == nil)
 }
 
 @Test func routeFallsBackToSoftwareWheneverHardwareCannotInject() throws {

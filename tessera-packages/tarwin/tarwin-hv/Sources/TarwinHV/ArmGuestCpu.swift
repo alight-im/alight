@@ -91,6 +91,25 @@ public protocol ArmProcessor {
   /// reported and a false failure cannot be rolled back safely.
   mutating func invalidateVMIDTranslations()
 
+  /// Store the supplied GICR_VPENDBASER value in the redistributor frame
+  /// whose base is `redistributor`, completing the architectural ordering
+  /// required before guest entry. This is an MMIO publication to machine-
+  /// composition-proven redistributor memory, so it has no failure result:
+  /// a machine that cannot address that frame must not configure direct
+  /// injection for the vCPU.
+  mutating func writeVpePendingBase(redistributor: UInt64, value: UInt64)
+  /// Make the currently resident vPE non-resident in the redistributor frame
+  /// whose base is `redistributor`. The implementation performs the exact
+  /// architectural sequence: sample GICR_VPENDBASER, refuse a non-valid or
+  /// still-dirty sample, form the read-modify-write transition that clears
+  /// Valid while preserving the resident vPE/group fields, choose Doorbell
+  /// when `blocking` and PendingLast otherwise, write it, wait with an
+  /// implementation-bounded poll until Dirty clears, complete the required
+  /// barriers and return the final readback. Nil is any inconsistency or
+  /// bounded wait ending without clean quiescence; the run path treats that
+  /// as vPE consistency failure because hardware may still own state.
+  mutating func parkVpePendingBase(redistributor: UInt64, blocking: Bool) -> UInt64?
+
   /// Capture the stopped vCPU's EL1 system context into the architectural
   /// slots zero through twenty-two of `words` (`ArmExtendedRegisters`).
   /// Slots twenty-three through thirty-one are software migration metadata
@@ -261,6 +280,23 @@ public struct ArmGuestCpu {
 
   /// A paravirtual kick addressed to this vCPU: its halt ends.
   public mutating func kick() { kicked = true }
+
+  /// The answer an idle-aware outer run admission needs: whether this vCPU
+  /// has any interrupt visible through the serialized software vGIC. Direct
+  /// LPIs are not represented there while hardware owns their delivery.
+  public func interruptPending(controller: borrowing VGicv3) -> Bool {
+    controller.highestInterrupt(for: configuration.index) != nil
+  }
+
+  /// Idle admission with a GICv4.1 vPE. A doorbell or a clean non-resident
+  /// readback may have established that direct vLPIs are pending even though
+  /// they deliberately bypass the software vGIC's pending edges. The vPE is
+  /// parked whenever its vCPU is outside `run`, so `pendingWhileParked` is
+  /// exact evidence in this serialized query.
+  public func interruptPending(controller: borrowing VGicv3, vpe: borrowing GICv4Vpe) -> Bool {
+    if vpe.pendingWhileParked { return true }
+    return controller.highestInterrupt(for: configuration.index) != nil
+  }
 
   // MARK: Stopped context transfer (register sets 4 and 6)
 
@@ -647,7 +683,30 @@ public struct ArmGuestCpu {
       failed = true
       return .failed
     }
-    return runAssigned(&p, controller: &controller, slice: slice, effect: effect)
+    return runAssigned(
+      &p, controller: &controller, slice: slice, vpe: nil, target: nil,
+      moveVpe: { _ in false }, effect: effect)
+  }
+
+  /// Run with this vCPU's GICv4.1 vPE resident on the logical CPU executing
+  /// the call. `moveVpe` publishes the returned VMOVP and the synchronization
+  /// that proves it completed; it is used only when the serialized vCPU has
+  /// migrated since the vPE last ran. Direct-injection state never changes
+  /// the guest-visible outcome contract: failure to establish or retire it
+  /// cleanly is consistency failure, never a fallback while hardware may own
+  /// the vPE.
+  public mutating func run<P: ArmProcessor>(
+    _ p: inout P, controller: inout VGicv3, slice: UInt64,
+    vpe: inout GICv4Vpe, target: GICv4VpeTarget, moveVpe: (ItsCommand) -> Bool,
+    effect: (ArmGuestEffect) -> Void
+  ) -> ArmRunOutcome {
+    guard !configuration.vmid else {
+      failed = true
+      return .failed
+    }
+    return runAssigned(
+      &p, controller: &controller, slice: slice, vpe: &vpe, target: target,
+      moveVpe: moveVpe, effect: effect)
   }
 
   /// Run after leasing the machine-wide VMID on the logical CPU executing
@@ -665,11 +724,37 @@ public struct ArmGuestCpu {
     let assignment = allocator.assign(vmidLease, cpu: cpu, pause: pause)
     if assignment.flushLocal { p.invalidateVMIDTranslations() }
     p.write(ArmEL2Field.vmid, UInt64(assignment.vmid))
-    return runAssigned(&p, controller: &controller, slice: slice, effect: effect)
+    return runAssigned(
+      &p, controller: &controller, slice: slice, vpe: nil, target: nil,
+      moveVpe: { _ in false }, effect: effect)
+  }
+
+  /// The VMID-taking form with GICv4.1 direct injection. `target.cpu` must
+  /// name the same logical CPU whose VMID assignment is used; disagreement is
+  /// machine-composition corruption and fails closed before entry.
+  public mutating func run<P: ArmProcessor>(
+    _ p: inout P, controller: inout VGicv3, slice: UInt64,
+    vmidLease: borrowing ArmVmidLease, allocator: borrowing ArmVmidAllocator,
+    cpu: Int, pause: () -> Void,
+    vpe: inout GICv4Vpe, target: GICv4VpeTarget, moveVpe: (ItsCommand) -> Bool,
+    effect: (ArmGuestEffect) -> Void
+  ) -> ArmRunOutcome {
+    guard cpu >= 0 && UInt32(cpu) == target.cpu else {
+      failed = true
+      return .failed
+    }
+    let assignment = allocator.assign(vmidLease, cpu: cpu, pause: pause)
+    if assignment.flushLocal { p.invalidateVMIDTranslations() }
+    p.write(ArmEL2Field.vmid, UInt64(assignment.vmid))
+    return runAssigned(
+      &p, controller: &controller, slice: slice, vpe: &vpe, target: target,
+      moveVpe: moveVpe, effect: effect)
   }
 
   private mutating func runAssigned<P: ArmProcessor>(
     _ p: inout P, controller: inout VGicv3, slice: UInt64,
+    vpe: UnsafeMutablePointer<GICv4Vpe>?, target: GICv4VpeTarget?,
+    moveVpe: (ItsCommand) -> Bool,
     effect: (ArmGuestEffect) -> Void
   ) -> ArmRunOutcome {
     guard !failed else { return .failed }
@@ -694,6 +779,12 @@ public struct ArmGuestCpu {
       kicked = false
     }
 
+    // The vPE becomes resident only once the time slice admits a first
+    // entry; a zero-length or already-expired slice must not move interrupt
+    // state for a guest that will not run. Once loaded it remains resident
+    // across kernel-handled resume entries and is retired on every outcome
+    // of this serialized run.
+    var residentVpe = false
     let start = p.physicalCounter()
     steal.scheduled(at: nanoseconds(sinceOrigin: start))
     var outcome = ArmRunOutcome.preempted
@@ -703,6 +794,23 @@ public struct ArmGuestCpu {
       if used >= slice { break }
       serviceTimer(&p, at: now, controller: &controller)
       injectInterrupts(&p, controller: &controller)
+      if let vpe, let target, !residentVpe {
+        // A migration VMOVP is transactional at the physical-ITS closure:
+        // when it cannot be proven complete the vCPU must not enter, because
+        // the interrupt target hardware would use is unknowable.
+        guard
+          let groups = controller.groupEnables(configuration.index),
+          let pendingBase = vpe.pointee.load(
+            cpu: target.cpu, redistributor: target.redistributor, itsList: target.itsList,
+            group0: groups.group0, group1: groups.group1, move: moveVpe)
+        else {
+          failed = true
+          outcome = .failed
+          break entryLoop
+        }
+        p.writeVpePendingBase(redistributor: target.redistributor, value: pendingBase)
+        residentVpe = true
+      }
       p.write(ArmEL2Field.elr, pc)
       p.write(ArmEL2Field.spsr, pstate)
       p.write(ArmEL2Field.spEL1, spEL1.pointee)
@@ -716,7 +824,8 @@ public struct ArmGuestCpu {
         break entryLoop
       case .failed:
         failed = true
-        return .failed
+        outcome = .failed
+        break entryLoop
       }
       pc = p.read(ArmEL2Field.elr)
       pstate = p.read(ArmEL2Field.spsr)
@@ -736,6 +845,24 @@ public struct ArmGuestCpu {
       }
       break
     }
+
+    // The doorbell bit is architectural evidence about the state the vCPU is
+    // being left in: a halted vCPU is woken by the default doorbell, while a
+    // runnable or preempted one must not pay for a spurious host interrupt.
+    if residentVpe, let vpe, let target {
+      guard
+        let readback = p.parkVpePendingBase(redistributor: target.redistributor, blocking: halted),
+        vpe.pointee.put(readback: readback) != nil
+      else {
+        failed = true
+        return .failed
+      }
+    }
+
+    // Preserve the historical failure boundary: a failed entry or context
+    // classification neither publishes nor ages steal time as though a valid
+    // scheduling interval had completed.
+    guard !failed else { return .failed }
     let end = p.physicalCounter()
     // A guest stopped at WFI is idle rather than runnable while its creator
     // waits; every other preempted or exiting vCPU was ready to continue.

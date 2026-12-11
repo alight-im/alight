@@ -569,6 +569,14 @@ public struct VGicv3 {
     return true
   }
 
+  /// The current virtual CPU-interface group enables. Direct-injection
+  /// residency needs this exact serialized state rather than a second copy
+  /// supplied by machine composition.
+  public func groupEnables(_ cpu: Int) -> (group0: Bool, group1: Bool)? {
+    guard validCpu(cpu) else { return nil }
+    return (group0Enabled[cpu] != 0, group1Enabled[cpu] != 0)
+  }
+
   public mutating func configureSPI(_ id: UInt32, edgeTriggered: Bool) -> Bool {
     distributor.configureSPI(id, edgeTriggered: edgeTriggered)
   }

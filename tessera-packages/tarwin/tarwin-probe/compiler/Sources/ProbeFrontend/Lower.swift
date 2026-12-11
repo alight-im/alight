@@ -493,6 +493,8 @@ struct ProbeLowerer {
   /// argument registers; AArch64 and RV64 have eight. Using the smaller
   /// register count is conservative for Swift internal calls whose convention
   /// may use more registers, and exact for the extern helper entry points.
+  /// Every target keeps the public-call stack sixteen-byte aligned, so an
+  /// odd number of spilled words also occupies its alignment padding.
   private func outgoingArgumentBytes(_ types: [IRType]) -> UInt64 {
     let registers: UInt64 = architecture == .x64 ? 6 : 8
     var words: UInt64 = 0
@@ -504,14 +506,26 @@ struct ProbeLowerer {
     guard words > registers else { return 0 }
     let spilled = words - registers
     let (bytes, overflow) = spilled.multipliedReportingOverflow(by: 8)
-    return overflow ? UInt64.max : bytes
+    if overflow { return UInt64.max }
+    let alignment: UInt64 = 16
+    let remainder = bytes % alignment
+    guard remainder != 0 else { return bytes }
+    let (aligned, alignmentOverflow) = bytes.addingReportingOverflow(alignment - remainder)
+    return alignmentOverflow ? UInt64.max : aligned
   }
 
   /// Saturating addition of a call's outgoing argument bytes and the stack
-  /// need of the callee beneath them.
+  /// need of the callee beneath them. An x64 `call` also writes its return
+  /// address below the outgoing arguments; AArch64 and RV64 leave the return
+  /// address in a link register, so their direct ABI-visible addition is zero.
+  /// Tail calls need no such slot, but retaining it here is a conservative
+  /// bound while the verifier does not depend on backend tail-call selection.
   private func activeCallStack(outgoing: UInt64, callee: UInt64) -> UInt64 {
-    let (total, overflow) = outgoing.addingReportingOverflow(callee)
-    return overflow ? UInt64.max : total
+    let (withArguments, argumentOverflow) = outgoing.addingReportingOverflow(callee)
+    if argumentOverflow { return UInt64.max }
+    let returnSlot: UInt64 = architecture == .x64 ? 8 : 0
+    let (total, returnOverflow) = withArguments.addingReportingOverflow(returnSlot)
+    return returnOverflow ? UInt64.max : total
   }
 
   private mutating func judge(
@@ -695,7 +709,8 @@ struct ProbeLowerer {
     }
     let operands = instruction.operands
     let outgoing = outgoingArgumentBytes(instruction.operandTypes)
-    if outgoing > deepest { deepest = outgoing }
+    let active = activeCallStack(outgoing: outgoing, callee: 0)
+    if active > deepest { deepest = active }
     for type in instruction.operandTypes where module.resolved(type) != .integer(64) {
       return refused(.helperArgument)
     }

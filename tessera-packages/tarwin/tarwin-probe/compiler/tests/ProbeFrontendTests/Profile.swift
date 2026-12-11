@@ -436,8 +436,57 @@ private func upCount(_ rounds: Int, step: Int = 1) -> [UInt8] {
     return
   }
   // x64's six argument registers spill four words, so the same source needs
-  // thirty-two bytes of outgoing argument stack there.
-  #expect(x64Lowering.stackBytes == 96)
+  // thirty-two bytes of outgoing argument stack plus the call's return slot.
+  #expect(x64Lowering.stackBytes == 104)
+}
+
+@Test func oddOutgoingArgumentAreasIncludeABIAlignmentAndCallSlots() {
+  let sevenParameters = (0..<7).map { "i64 %\($0)" }.joined(separator: ", ")
+  let sevenArguments = (0..<7).map { "i64 \($0)" }.joined(separator: ", ")
+  let nineParameters = (0..<9).map { "i64 %\($0)" }.joined(separator: ", ")
+  let nineArguments = (0..<9).map { "i64 \($0)" }.joined(separator: ", ")
+  func callee(_ parameters: String) -> String {
+    """
+    define i64 @inner(\(parameters)) {
+    entry:
+      %slot = alloca [64 x i8]
+      ret i64 0
+    }
+    """
+  }
+  let x64Module = module(
+    "entry:\n  %word = call i64 @inner(\(sevenArguments))\n  ret i64 0",
+    extra: callee(sevenParameters), triple: "x86_64-unknown-none-elf",
+    attributes: #"noredzone "target-features"="+cx8,-avx,-mmx,-sse,-sse2""#)
+  guard case .verified(_, let x64Lowering) = verifyProbeModule(
+    x64Module, hook: .tracepoint, architecture: .x64)
+  else {
+    Issue.record("a seven-argument x64 probe did not verify")
+    return
+  }
+  let aarch64Module = module(
+    "entry:\n  %word = call i64 @inner(\(nineArguments))\n  ret i64 0",
+    extra: callee(nineParameters))
+  guard case .verified(_, let aarch64Lowering) = verifyProbeModule(
+    aarch64Module, hook: .tracepoint, architecture: .aarch64)
+  else {
+    Issue.record("a nine-argument aarch64 probe did not verify")
+    return
+  }
+  let rv64Module = module(
+    "entry:\n  %word = call i64 @inner(\(nineArguments))\n  ret i64 0",
+    extra: callee(nineParameters), triple: "riscv64-none-none-eabi",
+    attributes: #""target-features"="+64bit,+m,-d,-f,-v,+experimental-zicfilp,+experimental-zicfiss""#)
+  guard case .verified(_, let rv64Lowering) = verifyProbeModule(
+    rv64Module, hook: .tracepoint, architecture: .rv64)
+  else {
+    Issue.record("a nine-argument rv64 probe did not verify")
+    return
+  }
+  // One spilled word is still a sixteen-byte aligned outgoing area. On x64
+  // the call instruction's return slot sits beneath it; AArch64 and RV64
+  // keep their return addresses in link registers rather than probe stack memory.
+  #expect([x64Lowering.stackBytes, aarch64Lowering.stackBytes, rv64Lowering.stackBytes] == [88, 80, 80])
 }
 
 @Test func wideRingEmissionsStackboundIncludesItsOutgoingArguments() {
@@ -466,7 +515,7 @@ private func upCount(_ rounds: Int, step: Int = 1) -> [UInt8] {
     Issue.record("a wide x64 ring probe did not verify")
     return
   }
-  #expect(x64Lowering.stackBytes == 224)
+  #expect(x64Lowering.stackBytes == 232)
   #expect(x64Lowering.stackBytes > aarch64Lowering.stackBytes)
 
   let rv64Text = module(

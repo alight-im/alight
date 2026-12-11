@@ -137,6 +137,27 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
     return vpe.mapped(cpu: cpu)
   }
 
+  /// Publish and synchronize one VMOVP emitted by `GICv4Vpe.load`. This is
+  /// the closure primitive the aarch64 run path needs: the vPE state machine
+  /// remains in the run path, while command ordering and completion evidence
+  /// stay here. The opcode, vPE identifier and default doorbell are checked
+  /// so a corrupted closure cannot synchronize an unrelated command as though
+  /// it were the migration whose scalar identity the caller captured before
+  /// entering the vPE's mutating load operation.
+  public mutating func synchronizeVpeMove(
+    _ command: ItsCommand, vpeID: UInt16, doorbell: UInt32
+  ) -> Bool {
+    guard doorbell >= 8192,
+      command[0] & 0xff == 0x22,
+      command[1] >> 32 == UInt64(vpeID),
+      command[3] == UInt64(doorbell)
+    else { return false }
+    var batch = GICv4CommandBatch()
+    _ = batch.append(command)
+    _ = batch.append(GICv4Command.sync(vpe: vpeID))
+    return synchronized(batch)
+  }
+
   /// Make a mapped vPE resident for a guest entry. When the vCPU migrated,
   /// the VMOVP emitted by `GICv4Vpe.load` is published and synchronized by
   /// this coordinator before the returned GICR_VPENDBASER value may be used.
@@ -150,14 +171,12 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
   ) -> UInt64? {
     guard !completionEvidenceLost else { return nil }
     let vpeID = vpe.id
+    let doorbell = vpe.doorbell
     return vpe.load(
       cpu: cpu, redistributor: redistributor, itsList: itsList,
       group0: group0, group1: group1
     ) { command in
-      var batch = GICv4CommandBatch()
-      _ = batch.append(command)
-      _ = batch.append(GICv4Command.sync(vpe: vpeID))
-      return self.synchronized(batch)
+      self.synchronizeVpeMove(command, vpeID: vpeID, doorbell: doorbell)
     }
   }
 
