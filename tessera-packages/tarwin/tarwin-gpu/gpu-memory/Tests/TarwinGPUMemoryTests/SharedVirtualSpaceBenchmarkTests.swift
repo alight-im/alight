@@ -31,10 +31,7 @@ final class SharedVirtualSpaceBenchmarkTests: XCTestCase {
       for other in 0..<population {
         let (standing, _) = host.object()
         guard host.map(standing, at: 8 * (other + 1)) != nil,
-          (try? host.domain.pointee.bind(process: UInt64(1_000_000 + other)) { pasid in
-            host.table.pointee.bind(
-              device: sharedGroup, pasid: pasid, process: UInt64(1_000_000 + other)) != nil
-          }.get()) != nil
+          host.occupySharedBinding(process: UInt64(1_000_000 + other))
         else { return XCTFail("the standing binding was refused") }
       }
       let storage = host.records()

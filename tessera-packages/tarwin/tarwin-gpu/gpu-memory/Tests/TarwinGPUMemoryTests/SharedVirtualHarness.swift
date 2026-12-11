@@ -37,6 +37,8 @@ final class SharedHost {
   let table = UnsafeMutablePointer<SharedVirtualAddressingTable>.allocate(capacity: 1)
   let domain = UnsafeMutablePointer<SvaDomain>.allocate(capacity: 1)
   var iommu = TestIommu()
+  var nextConsent: UInt64 = 700
+  let lease = GroupLease(node: 71, group: sharedGroup, process: 88, epoch: 3)
   let geometry = GpuAddressSpaceGeometry(
     base: sharedBase, bytes: 1 << 30, pageBytes: UInt64(pageBytes))!
   private var headers: [UInt64: UnsafeMutablePointer<ObjectHeader>] = [:]
@@ -100,29 +102,81 @@ final class SharedHost {
     return storage
   }
 
+  /// A fresh manager-issued consent for the host's one live slot lease.
+  /// Identifiers are never reused, including after a binding retires.
+  func consent(process: UInt64, group: UInt64? = nil, epoch: UInt64? = nil) -> SvaConsentProof {
+    let id = nextConsent
+    nextConsent += 1
+    return SvaConsentProof(
+      id: id, process: process,
+      lease: GroupLease(
+        node: lease.node, group: group ?? lease.group, process: lease.process,
+        epoch: epoch ?? lease.epoch))!
+  }
+
   func open(
     _ process: ProcessKey, context: UInt64 = 44,
-    storage: UnsafeMutableBufferPointer<GpuTranslationRecord>? = nil
+    storage: UnsafeMutableBufferPointer<GpuTranslationRecord>? = nil,
+    consent proof: SvaConsentProof? = nil,
+    liveLease: GroupLease? = nil,
+    validConsent: SvaConsentProof? = nil
   ) throws(GpuSharedVirtualRefusal) -> GpuSharedVirtualSpace {
-    try GpuSharedVirtualSpace(
-      process: process, context: context, device: 55, slotEpoch: 3, geometry: geometry,
+    let proof = proof ?? consent(process: process.id)
+    let live = liveLease ?? proof.lease
+    let valid = validConsent ?? proof
+    return try GpuSharedVirtualSpace(
+      process: process, consent: proof,
+      validateLease: { $0 == live }, validateConsent: { $0 == valid },
+      context: context, device: 55, slotEpoch: 3, geometry: geometry,
       storage: storage ?? records(), domain: &domain.pointee, bindings: table.pointee,
       hardware: &iommu)
+  }
+
+  /// Occupy one PASID directly in the device domain, as another client's
+  /// already authenticated binding.
+  func occupyDomain(process: UInt64) -> Bool {
+    let proof = consent(process: process)
+    guard
+      case .success = domain.pointee.bind(
+        consent: proof, validateLease: { $0 == proof.lease },
+        validateConsent: { $0 == proof }, attach: { _ in true })
+    else { return false }
+    return true
+  }
+
+  /// Occupy one PASID in both the device domain and the memory manager, as
+  /// another client's standing shared-virtual binding.
+  func occupySharedBinding(process: UInt64) -> Bool {
+    let proof = consent(process: process)
+    guard
+      case .success = domain.pointee.bind(
+        consent: proof, validateLease: { $0 == proof.lease },
+        validateConsent: { $0 == proof },
+        attach: { pasid in
+          table.pointee.bind(device: sharedGroup, pasid: pasid, process: process) != nil
+        })
+    else { return false }
+    return true
   }
 
   func retire(_ space: inout GpuSharedVirtualSpace) -> Bool {
     space.retire(domain: &domain.pointee, bindings: table.pointee, hardware: &iommu)
   }
 
-  /// What the memory manager answers for a device page request.
-  func service(pasid: UInt32, page: Int, _ access: DmaAccess) -> MappingInfo? {
+  /// The authenticated memory-manager request for a device page request.
+  func request(pasid: UInt32, page: Int, _ access: SvaPagePermissions) -> DevicePageRequest? {
     guard
       let request = SvaPageRequest(
         pasid: pasid, address: sharedBase + UInt64(page * pageBytes), access: access, last: true,
-        page: UInt64(pageBytes)),
-      let asked = GpuSharedVirtualSpace.pageRequest(
-        request, kind: .pageRequestInterface, domain: domain.pointee)
+        page: UInt64(pageBytes))
     else { return nil }
+    return GpuSharedVirtualSpace.pageRequest(
+      request, kind: .pageRequestInterface, domain: domain.pointee, bindings: table.pointee)
+  }
+
+  /// What the memory manager answers for a device page request.
+  func service(pasid: UInt32, page: Int, _ access: SvaPagePermissions) -> MappingInfo? {
+    guard let asked = request(pasid: pasid, page: page, access) else { return nil }
     return table.pointee.service(asked, space: user.pointee)
   }
 }

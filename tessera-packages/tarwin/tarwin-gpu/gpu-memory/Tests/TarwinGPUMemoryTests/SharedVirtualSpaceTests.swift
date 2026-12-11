@@ -62,7 +62,17 @@ final class SharedVirtualSpaceTests: XCTestCase {
         space.space.resolve(gpuAddress: sharedBase, bytes: page, access: access(read: true)),
         "a mapped address that was never admitted resolved")
 
-      // Device page requests get the process's own permissions.
+      // Device page requests get the process's own permissions through the
+      // exact epoch of the live page-table binding.
+      guard let writeRequest = host.request(pasid: space.pasid, page: 0, .deviceWrite),
+        let executeRequest = host.request(pasid: space.pasid, page: 0, .execute)
+      else { return XCTFail("a live binding did not authenticate its page request") }
+      XCTAssertTrue(writeRequest.write)
+      XCTAssertFalse(writeRequest.execute)
+      XCTAssertNotEqual(writeRequest.pageTableEpoch, 0)
+      XCTAssertFalse(executeRequest.write)
+      XCTAssertTrue(executeRequest.execute)
+      XCTAssertEqual(executeRequest.pageTableEpoch, writeRequest.pageTableEpoch)
       XCTAssertNotNil(host.service(pasid: space.pasid, page: 0, .deviceWrite))
       XCTAssertNotNil(host.service(pasid: space.pasid, page: 8, .deviceRead))
       XCTAssertNil(host.service(pasid: space.pasid, page: 8, .both), "a write to a read-only page")
@@ -90,6 +100,8 @@ final class SharedVirtualSpaceTests: XCTestCase {
           memory: host.memory.memory)
       }
       XCTAssertNotNil(map())
+      guard let staleRequest = host.request(pasid: pasid, page: 0, .deviceRead)
+      else { return XCTFail("the live binding did not authenticate a page request") }
 
       host.iommu.stall = .drainingWrites
       XCTAssertFalse(host.retire(&space))
@@ -134,8 +146,57 @@ final class SharedVirtualSpaceTests: XCTestCase {
         return XCTFail("the process could not bind again after retirement")
       }
       XCTAssertEqual(again.pasid, pasid)
-      XCTAssertNotNil(host.service(pasid: pasid, page: 0, .deviceRead))
+      XCTAssertNil(
+        host.table.pointee.service(staleRequest, space: host.user.pointee),
+        "a request of the retired page-table epoch became valid again after rebind")
+      guard let replacement = host.request(pasid: pasid, page: 0, .deviceRead)
+      else { return XCTFail("the replacement binding did not authenticate a page request") }
+      XCTAssertNotEqual(replacement.pageTableEpoch, staleRequest.pageTableEpoch)
+      XCTAssertNotNil(host.table.pointee.service(replacement, space: host.user.pointee))
       XCTAssertTrue(host.retire(&again))
+    }
+  }
+
+  func testBindingAuthenticatesExactLiveLeaseAndConsentBeforeAttach() {
+    withChargedClient { client, _, _ in
+      let host = SharedHost()
+      func refusal(
+        proof: SvaConsentProof, liveLease: GroupLease? = nil,
+        validConsent: SvaConsentProof? = nil
+      ) -> GpuSharedVirtualRefusal? {
+        do {
+          _ = try host.open(
+            client, consent: proof, liveLease: liveLease, validConsent: validConsent)
+          return nil
+        } catch { return error }
+      }
+      func nothingBound(_ message: String) {
+        XCTAssertTrue(host.domain.pointee.isEmpty, message)
+        XCTAssertTrue(host.iommu.attached.isEmpty, message)
+        guard let probe = host.table.pointee.bind(device: sharedGroup, pasid: 1, process: client.id)
+        else { return XCTFail(message) }
+        XCTAssertTrue(host.table.pointee.unbind(probe) { _, _, _ in true })
+      }
+
+      let wrongProcess = host.consent(process: client.id + 1)
+      XCTAssertEqual(refusal(proof: wrongProcess), .invalid)
+      nothingBound("a consent for another process left a binding")
+
+      let foreign = host.consent(process: client.id, group: sharedGroup + 1)
+      XCTAssertEqual(refusal(proof: foreign), .consentOutsideDomain)
+      nothingBound("a consent outside the domain left a binding")
+
+      let staleProof = host.consent(process: client.id)
+      let replacementLease = GroupLease(
+        node: host.lease.node, group: host.lease.group, process: host.lease.process,
+        epoch: host.lease.epoch + 1)
+      XCTAssertEqual(refusal(proof: staleProof, liveLease: replacementLease), .leaseNotLive)
+      nothingBound("a stale lease left a binding")
+
+      let presented = host.consent(process: client.id)
+      let managerCopy = host.consent(process: client.id)
+      XCTAssertEqual(refusal(proof: presented, validConsent: managerCopy), .consentInvalid)
+      nothingBound("a forged consent left a binding")
     }
   }
 
@@ -179,11 +240,27 @@ final class SharedVirtualSpaceTests: XCTestCase {
       XCTAssertTrue(host.table.pointee.unbind(held) { _, _, _ in true })
 
       // Every PASID of the domain is taken.
-      for other in [UInt64(1001), 1002] {
-        XCTAssertNotNil(try? host.domain.pointee.bind(process: other) { _ in true }.get())
+      for other in [UInt64(1001), UInt64(1002)] {
+        XCTAssertTrue(host.occupyDomain(process: other))
       }
       XCTAssertEqual(refusal(), .capacity)
       XCTAssertEqual(refusal(sibling), .capacity)
+      // Even at capacity, consent authority is decided first: a stale lease
+      // or forged consent never degenerates into a capacity answer.
+      let stale = host.consent(process: client.id)
+      let replacementLease = GroupLease(
+        node: host.lease.node, group: host.lease.group, process: host.lease.process,
+        epoch: host.lease.epoch + 1)
+      do {
+        _ = try host.open(client, consent: stale, liveLease: replacementLease)
+        XCTFail("a stale lease was admitted at capacity")
+      } catch { XCTAssertEqual(error, .leaseNotLive) }
+      let presented = host.consent(process: client.id)
+      let managerCopy = host.consent(process: client.id)
+      do {
+        _ = try host.open(client, consent: presented, validConsent: managerCopy)
+        XCTFail("a forged consent was admitted at capacity")
+      } catch { XCTAssertEqual(error, .consentInvalid) }
       XCTAssertNil(host.domain.pointee.binding(forProcess: client.id))
       XCTAssertTrue(host.iommu.steps.isEmpty)
     }
