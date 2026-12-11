@@ -21,6 +21,24 @@ import XCTest
 /// call and device contexts are given is exactly what a kernel gives them:
 /// its `CallMachine` routes a slot's destruction and last close to the
 /// device space. The hardware behind the registry is the `Board`.
+/// The invariant job charge of one host process, consumed from the same
+/// footprint ceiling as any variable memory terms: the backing arrays the
+/// job tree counts as the process's fixed footprint from attachment on
+/// (four thread slots and the handle cells), plus the occupied
+/// member-registry slot's kernel memory (Tarwin §13.13). Scenarios whose
+/// arithmetic exact-fits a job ceiling add this per process to the ceiling
+/// so their variable-term arithmetic is unchanged.
+func fixedJobCharge(handles: Int) -> UInt64 {
+  UInt64(4 * MemoryLayout<ThreadSlot>.stride + handles * MemoryLayout<HandleCell>.stride)
+    + UInt64(MemoryLayout<JobMember>.stride)
+}
+
+/// The variable footprint terms of the host's lifecycle model.
+struct HostFootprintTerms: Equatable {
+  var gpu: UInt64 = 0
+  var memory: UInt64 = 0
+}
+
 final class Host: @unchecked Sendable {
   static let userBase: UInt64 = 0x1_0000
   let words: UnsafeMutablePointer<UInt64>
@@ -54,6 +72,11 @@ final class Host: @unchecked Sendable {
   private(set) var completionThreads: [Int: UInt64] = [:]
   /// The fence-signal trace events the kernel was handed, per fence.
   private(set) var signalEvents: [UInt64: [UInt64]] = [:]
+  /// The lifecycle-model footprint terms of each live process, by process
+  /// koid: tarwin-mm's variable memory term and the GPU term. The immutable
+  /// backing term is recovered from the process key rather than duplicated.
+  private var footprintTerms: [UInt64: HostFootprintTerms] = [:]
+  private let footprintLock = NSLock()
   let threadCount: Int
 
   private let condition = NSCondition()
@@ -292,6 +315,64 @@ final class Host: @unchecked Sendable {
       machine: Machine(host: self, threadSlot: 0, cpuSlot: 0, objectWait: false))!
   }
 
+  /// Publish one changed term in the host's lifecycle model, or change no
+  /// term. The lock is held across the job-tree write so two owners cannot
+  /// publish overlapping totals computed from one another's stale term.
+  private func publishFootprint(
+    of process: UnsafeMutablePointer<ProcessCallState>, gpu: UInt64?, memory: UInt64?
+  ) -> Bool {
+    footprintLock.lock()
+    defer { footprintLock.unlock() }
+    let key = process.pointee.koid
+    var terms = footprintTerms[key] ?? HostFootprintTerms()
+    if let gpu { terms.gpu = gpu }
+    if let memory { terms.memory = memory }
+    let (variable, variableOverflow) = terms.gpu.addingReportingOverflow(terms.memory)
+    let (total, fixedOverflow) = variable.addingReportingOverflow(process.pointee.member.fixedFootprint)
+    guard !variableOverflow, !fixedOverflow,
+      tasks.pointee.setFootprint(of: process, to: total)
+    else { return false }
+    if terms.gpu == 0, terms.memory == 0 {
+      footprintTerms[key] = nil
+    } else {
+      footprintTerms[key] = terms
+    }
+    return true
+  }
+
+  /// The lifecycle model's memory-package term publication used by the
+  /// tests. False means the process is gone or the composed total is over
+  /// its job's ceiling; in either case the previous terms are intact.
+  func setMemoryBytes(of client: UnsafePointer<ObjectHeader>, to bytes: UInt64) -> Bool {
+    guard let process = tasks.pointee.process(of: client) else { return false }
+    return publishFootprint(of: process, gpu: nil, memory: bytes)
+  }
+
+  /// The two variable terms the lifecycle model last published for `client`.
+  func publishedFootprintTerms(of client: UnsafePointer<ObjectHeader>) -> HostFootprintTerms {
+    guard let process = tasks.pointee.process(of: client) else { return HostFootprintTerms() }
+    footprintLock.lock()
+    defer { footprintLock.unlock() }
+    return footprintTerms[process.pointee.koid] ?? HostFootprintTerms()
+  }
+
+  /// The publisher edge `KernelGpuFootprints` uses. The exact GPU term is
+  /// committed only after the composed lifecycle total enters the job tree.
+  func publishGpuFootprint(
+    of process: UnsafeMutablePointer<ProcessCallState>, to bytes: UInt64
+  ) -> DeviceMemoryCharge {
+    if publishFootprint(of: process, gpu: bytes, memory: nil) { return .charged }
+    return tasks.pointee.standing(of: process) == nil ? .clientExiting : .overLimit
+  }
+
+  /// Process teardown drops the model's terms with the member itself; the
+  /// job tree's detach is what removes their bytes from the job.
+  func endFootprintPublication(of process: UnsafeMutablePointer<ProcessCallState>) {
+    footprintLock.lock()
+    footprintTerms[process.pointee.koid] = nil
+    footprintLock.unlock()
+  }
+
   func context(_ process: UnsafeMutablePointer<ProcessCallState>, thread: Int, objectWait: Bool = false)
     -> KernelCallContext<Machine>
   {
@@ -412,7 +493,7 @@ final class Host: @unchecked Sendable {
   }
 
   struct Machine: DoorbellCallMachine, FenceCallMachine, DeviceMemoryCallMachine,
-    AddressReservationCallMachine
+    AddressReservationCallMachine, GpuFootprintPublisher
   {
     let host: Host
     let threadSlot: Int
@@ -565,11 +646,17 @@ final class Host: @unchecked Sendable {
         return word ^ (word >> 31)
       }
     }
-    // The device memory half: the footprints are the kernel's ledger over
-    // the job tree, the board is the address spaces.
+    // The device memory half: the footprint ledger owns the GPU term, the
+    // host's lifecycle model composes it with memory and backing, and the
+    // board is the address spaces.
+    func publishGpuFootprint(
+      of process: UnsafeMutablePointer<ProcessCallState>, to bytes: UInt64
+    ) -> DeviceMemoryCharge {
+      host.publishGpuFootprint(of: process, to: bytes)
+    }
     func chargeDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge {
       if let refusal = host.board.note({ $0.memoryChargeRefusal }) { return refusal }
-      return host.footprints.pointee.charge(client: client, bytes: bytes)
+      return host.footprints.pointee.charge(client: client, bytes: bytes, publisher: self)
     }
     func releaseDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) {
       let held = host.footprints.pointee.gpuBytes(of: client)
@@ -579,7 +666,7 @@ final class Host: @unchecked Sendable {
       {
         XCTAssertGreaterThanOrEqual(held, bytes, "device memory that was never charged was released")
       }
-      host.footprints.pointee.release(client: client, bytes: bytes)
+      host.footprints.pointee.release(client: client, bytes: bytes, publisher: self)
     }
     func mapDeviceMemory(_ mapping: KernelDeviceMemoryMapping, client: UnsafePointer<ObjectHeader>)
       -> DeviceMemoryMapOutcome
@@ -626,6 +713,7 @@ final class Host: @unchecked Sendable {
     func exitCurrentThread(code: Int64) { XCTFail("a device call exited its thread") }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
       host.footprints.pointee.terminated(process.pointee.header)
+      host.endFootprintPublication(of: process)
       _ = KernelGpuLifecycle(
         fences: UnsafePointer(host.fences), memory: UnsafePointer(host.deviceMemory),
         doorbells: UnsafePointer(host.doorbells), addresses: UnsafePointer(host.addresses)

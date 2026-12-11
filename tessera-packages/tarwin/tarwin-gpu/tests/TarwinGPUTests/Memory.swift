@@ -127,28 +127,31 @@ final class MemoryTests: XCTestCase {
       var a = GpuAllocation(id: 5, bytes: 100, backing: .deviceLocal)!
       var b = GpuAllocation(id: 6, bytes: 1, backing: .system)!
       let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      let fixed = client.member.fixedFootprint
       func charge(_ n: UInt64, _ nonGpu: UInt64) -> Bool {
         gpu.charge(
           &a, client: client, name: n, driver: driver.reader, nonGpu: nonGpu, tree: tree,
           retire: retire)
       }
-      XCTAssertFalse(charge(wrong, 0))
+      XCTAssertFalse(charge(wrong, fixed))
       XCTAssertFalse(charge(name, .max))
-      XCTAssertEqual(tree.usage(child)?.footprint, 0)
-      XCTAssertTrue(charge(name, 0))
+      // No charge was published; what the job counts is the immutable fixed
+      // backing the tree charged at attachment.
+      XCTAssertEqual(tree.usage(child)?.footprint, client.member.fixedFootprint)
+      XCTAssertTrue(charge(name, fixed))
       XCTAssertFalse(
         gpu.charge(
-          &b, client: client, name: name, driver: driver.reader, nonGpu: 0, tree: tree,
+          &b, client: client, name: name, driver: driver.reader, nonGpu: fixed, tree: tree,
           retire: retire))
       XCTAssertFalse(
         other.release(
-          &a, nonGpu: 0, tree: tree,
+          &a, nonGpu: fixed, tree: tree,
           isRetired: { _ in
             XCTFail()
             return true
           }))
-      XCTAssertTrue(gpu.release(&a, nonGpu: 0, tree: tree, isRetired: { _ in true }))
-      XCTAssertFalse(charge(name, 0))  // Retired allocation cannot be resurrected.
+      XCTAssertTrue(gpu.release(&a, nonGpu: fixed, tree: tree, isRetired: { _ in true }))
+      XCTAssertFalse(charge(name, fixed))  // Retired allocation cannot be resurrected.
       XCTAssertTrue(driver.close(name, retire: retire))
       guard case .installed(let live) = driver.install(client.header, rights: 0) else {
         return XCTFail()
@@ -156,20 +159,20 @@ final class MemoryTests: XCTestCase {
       XCTAssertNotEqual(live, name)
       XCTAssertFalse(
         gpu.charge(
-          &b, client: client, name: name, driver: driver.reader, nonGpu: 0, tree: tree,
+          &b, client: client, name: name, driver: driver.reader, nonGpu: fixed, tree: tree,
           retire: retire))
       XCTAssertTrue(tree.kill(child))
       XCTAssertFalse(
         gpu.charge(
-          &b, client: client, name: live, driver: driver.reader, nonGpu: 0, tree: tree,
+          &b, client: client, name: live, driver: driver.reader, nonGpu: fixed, tree: tree,
           retire: retire))
       XCTAssertEqual(gpu.count, 0)
-      XCTAssertEqual(tree.usage(tree.root)?.footprint, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, client.member.fixedFootprint)
     }
   }
 
   func testSystemMemoryBindingRequiresChargedExactDmaComposition() {
-    accounting { client, driver, tree, _, _, _ in
+    accounting(footprint: 32768) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -212,9 +215,10 @@ final class MemoryTests: XCTestCase {
       XCTAssertNil(validate(allocation, memoryObject: memory), "uncharged allocation accepted")
       var gpu = GpuFootprint(member: client.member, limit: .max, objectLimit: 2)
       let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      let fixed = client.member.fixedFootprint
       XCTAssertTrue(
         gpu.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: fixed,
           tree: tree, retire: retire))
       guard let binding = validate(allocation, memoryObject: memory) else {
         XCTFail("charged exact DMA composition rejected")
@@ -247,10 +251,10 @@ final class MemoryTests: XCTestCase {
       var local = GpuAllocation(id: 18, bytes: 8192, backing: .deviceLocal)!
       XCTAssertTrue(
         gpu.charge(
-          &local, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &local, client: client, name: name, driver: driver.reader, nonGpu: fixed,
           tree: tree, retire: retire))
       XCTAssertNil(validate(local, memoryObject: memory), "device-local allocation accepted")
-      XCTAssertTrue(gpu.release(&allocation, nonGpu: 0, tree: tree, isRetired: { $0 == 17 }))
+      XCTAssertTrue(gpu.release(&allocation, nonGpu: fixed, tree: tree, isRetired: { $0 == 17 }))
       XCTAssertNil(validate(allocation, memoryObject: memory), "retired allocation accepted")
     }
   }

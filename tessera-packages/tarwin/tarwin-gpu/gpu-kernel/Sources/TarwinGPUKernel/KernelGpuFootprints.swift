@@ -3,58 +3,68 @@ import TarwinCallKernel
 import TarwinObject
 import TarwinSync
 
-/// The ledger's record of one process: the two terms of its footprint.
+/// The ledger's record of one process: the GPU memory charged to it.
 @safe
 public struct GpuFootprintRecord {
   // All under the gate. The address of the process's header; zero when the
   // record is free.
   fileprivate var process: UInt = 0
   fileprivate var gpu: UInt64 = 0
-  fileprivate var memory: UInt64 = 0
   @_semantics("tarwin.context.any")
   public init() {}
 }
 
-/// The two terms of a process's footprint as the ledger holds them.
-public struct GpuFootprintTerms: Equatable, Sendable {
-  /// GPU memory allocated on behalf of the process (Tarwin §22.1 rule 2).
-  public let gpuBytes: UInt64
-  /// What the memory package last reported: resident private memory,
-  /// compressed blocks at stored size and kernel memory (§13.13).
-  public let memoryBytes: UInt64
+/// The composition edge that publishes the GPU term of a process's
+/// footprint.
+///
+/// Tarwin's lifecycle registry is the one writer of the process footprint
+/// (Tarwin §13.13, decision TA-015): it composes the memory package's term,
+/// the immutable per-process backing it charged at admission and every
+/// external term, then publishes that composition to pressure accounting
+/// and the job tree. This protocol is the narrow edge the GPU ledger needs
+/// of that composition. `bytes` is the process's complete GPU term, never a
+/// delta and never the whole external-footprint total when another external
+/// owner exists; the implementation owns the aggregation and serialization
+/// of those external terms.
+///
+/// The ledger calls it under its gate. The implementation must not sleep or
+/// reenter the ledger, and must make refusal atomic: `.charged` means the
+/// exact GPU term was published, while `.overLimit` and `.clientExiting`
+/// mean the previously published term is still intact. A synchronous
+/// allocation can therefore fail at a job memory limit without a transient
+/// over-limit footprint becoming allocation evidence. Lifecycle's external
+/// footprint operation is level-state publication with deferred violation
+/// enforcement, so an implementation used for synchronous allocation owns
+/// the preflight, serialization or compensation needed to preserve this
+/// refusal contract before resolving `process` and publishing the external
+/// term there.
+public protocol GpuFootprintPublisher {
   @_semantics("tarwin.context.any")
-  public init(gpuBytes: UInt64, memoryBytes: UInt64) {
-    self.gpuBytes = gpuBytes
-    self.memoryBytes = memoryBytes
-  }
+  func publishGpuFootprint(
+    of process: UnsafeMutablePointer<ProcessCallState>, to bytes: UInt64
+  ) -> DeviceMemoryCharge
 }
 
-/// The footprint of every process as its job is charged for it (Tarwin
-/// §13.13, §22.1 rule 2): the GPU memory drivers attributed to the process
-/// and the memory package's own term, added and handed to the job tree
-/// through `KernelTaskSpace.setFootprint`, which is where a job's memory
-/// limit is enforced (§11.1).
+/// The GPU memory charged to every process (Tarwin §22.1 rule 2).
 ///
-/// The job tree keeps one number for each process, and two owners change
-/// it: the memory package as pages become resident, compressed or freed,
-/// and device-local memory as a driver describes and releases it. This is
-/// the one writer of that number. Each owner states its own term here and
-/// the sum is set under the ledger's gate, so neither can overwrite the
-/// other's with a sum it computed from a stale reading. It answers
-/// `DeviceMemoryCallMachine.chargeDeviceMemory` and `releaseDeviceMemory`
-/// with `charge` and `release`; the memory package states its term with
-/// `setMemoryBytes` and reads `gpuBytes(of:)` for the GPU component of
-/// `UserAddressSpace.processFootprint`; a kernel's
-/// `CallMachine.terminated(process:)` calls `terminated(_:)`.
+/// This is the fixed, allocation-free owner of the GPU term. It deliberately
+/// does not add the memory package's bytes, fixed process backing or
+/// lifecycle registration storage and does not write a total into the job
+/// tree: lifecycle owns every footprint composition and publication edge
+/// (§13.13, TA-015). Each charge or release computes the complete GPU term
+/// here and publishes it through ``GpuFootprintPublisher`` while the term is
+/// still uncommitted. Only after the publisher answers `.charged` does the
+/// ledger commit the term, so a driver-visible description and the footprint
+/// it is charged to cannot disagree.
 ///
-/// Nothing is allocated. A process's record is found by the address of its
-/// header in an open-addressed table, so every operation costs the same
-/// however many processes have a record, plus the depth of the process's
-/// job for the tree's own walk. A record exists while either term is not
-/// zero.
+/// A process's record is found by the address of its header in an
+/// open-addressed table, so every operation costs the same however many
+/// processes have GPU memory, plus the publisher's own bounded publication
+/// cost. A record exists while the GPU term is not zero.
 ///
 /// Locks, outermost first: the device space's lock (a charge runs under
-/// it), the gate here, the task space's tree lock. Nothing here sleeps.
+/// it), the gate here, the publisher's external-footprint serialization and
+/// the job-tree lock beneath it. Nothing here sleeps.
 @safe
 public struct KernelGpuFootprints: ~Copyable, @unchecked Sendable {
   public let tasks: UnsafeMutablePointer<KernelTaskSpace>
@@ -84,7 +94,7 @@ public struct KernelGpuFootprints: ~Copyable, @unchecked Sendable {
     unsafe storage.initialize(repeating: GpuFootprintRecord())
   }
 
-  /// Processes with a record: a term that is not zero.
+  /// Processes with a record: a GPU term that is not zero.
   public var recordCount: Int {
     @_semantics("tarwin.context.any") get { used.load(ordering: .acquiring) }
   }
@@ -154,52 +164,39 @@ public struct KernelGpuFootprints: ~Copyable, @unchecked Sendable {
     used.subtract(1, ordering: .releasing)
   }
 
-  /// Set the record's terms and the job tree's number for the process, or
-  /// change nothing. Under the gate.
-  // Invariant: `at` is a claimed record's index and `process` one of the
-  // task space's pinned states, kept by the caller's reference.
-  @_semantics("tarwin.context.any")
-  private func settle(
-    _ at: Int, process: UnsafeMutablePointer<ProcessCallState>, gpu: UInt64, memory: UInt64
-  ) -> Bool {
-    let (total, overflow) = gpu.addingReportingOverflow(memory)
-    guard !overflow, unsafe tasks.pointee.setFootprint(of: process, to: total) else {
-      if unsafe records[at].gpu == 0 && records[at].memory == 0 { vacate(at) }
-      return false
-    }
-    unsafe records[at].gpu = gpu
-    unsafe records[at].memory = memory
-    if gpu == 0 && memory == 0 { vacate(at) }
-    return true
-  }
-
-  /// Add `bytes` of GPU memory to the footprint of `client` (Tarwin §22.1
-  /// rule 2), or refuse and change nothing:
+  /// Add `bytes` of GPU memory to the footprint term of `client` (Tarwin
+  /// §22.1 rule 2), or refuse and change nothing:
   /// `DeviceMemoryCallMachine.chargeDeviceMemory`. `overLimit` when the
-  /// client's job or one above it has no room for the bytes (§11.1), or the
-  /// ledger has no record left; `clientExiting` when the client is not a
-  /// process of the task space, is to terminate or has left its job. The
-  /// caller holds a reference to `client`.
+  /// publisher's footprint composition refuses the bytes or the ledger has
+  /// no record left; `clientExiting` when the client is not a process of the
+  /// task space, is to terminate or has left its job. The caller holds a
+  /// reference to `client`.
   // Invariant: `tasks` is the pinned space the initializer was promised;
   // the client's state is kept by the caller's reference.
   @_semantics("tarwin.context.any")
-  public func charge(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge {
+  public func charge<P: GpuFootprintPublisher>(
+    client: UnsafePointer<ObjectHeader>, bytes: UInt64, publisher: P
+  ) -> DeviceMemoryCharge {
     guard let process = unsafe tasks.pointee.process(of: client),
       let standing = unsafe tasks.pointee.standing(of: process), standing.gate != .terminate
     else { return .clientExiting }
+    if bytes == 0 { return .charged }
     gate.lock()
     defer { gate.unlock() }
     guard let at = claim(UInt(bitPattern: client)) else { return .overLimit }
-    let (gpu, overflow) = unsafe records[at].gpu.addingReportingOverflow(bytes)
+    let held = unsafe records[at].gpu
+    let (gpu, overflow) = held.addingReportingOverflow(bytes)
     guard !overflow else {
-      if unsafe records[at].gpu == 0 && records[at].memory == 0 { vacate(at) }
+      if held == 0 { vacate(at) }
       return .overLimit
     }
-    let memory = unsafe records[at].memory
-    if unsafe settle(at, process: process, gpu: gpu, memory: memory) { return .charged }
-    // The tree refuses growth past a limit and anything of a process that
-    // left its job in between.
-    return unsafe tasks.pointee.standing(of: process) == nil ? .clientExiting : .overLimit
+    let answer = unsafe publisher.publishGpuFootprint(of: process, to: gpu)
+    guard answer == .charged else {
+      if held == 0 { vacate(at) }
+      return answer
+    }
+    unsafe records[at].gpu = gpu
+    return .charged
   }
 
   /// Take back what one `charge` of `client` added:
@@ -209,60 +206,40 @@ public struct KernelGpuFootprints: ~Copyable, @unchecked Sendable {
   /// taken. The caller holds a reference to `client`.
   // Invariant: As in `charge`.
   @_semantics("tarwin.context.any")
-  public func release(client: UnsafePointer<ObjectHeader>, bytes: UInt64) {
+  public func release<P: GpuFootprintPublisher>(
+    client: UnsafePointer<ObjectHeader>, bytes: UInt64, publisher: P
+  ) {
+    if bytes == 0 { return }
     guard let process = unsafe tasks.pointee.process(of: client) else { return }
     gate.lock()
     defer { gate.unlock() }
     guard let at = find(UInt(bitPattern: client)) else { return }
     let held = unsafe records[at].gpu
     let gpu = held >= bytes ? held - bytes : 0
-    let memory = unsafe records[at].memory
-    if unsafe !settle(at, process: process, gpu: gpu, memory: memory) {
-      // Only a process that left its job is refused a smaller footprint;
-      // the tree has dropped its number, the ledger drops its terms.
+    switch unsafe publisher.publishGpuFootprint(of: process, to: gpu) {
+    case .charged:
+      unsafe records[at].gpu = gpu
+      if gpu == 0 { vacate(at) }
+    case .clientExiting:
+      // A process that left its job has no footprint owner left to publish
+      // the smaller term to. Teardown removes the whole member charge, so
+      // retaining this record would only preserve bytes nobody can use.
       vacate(at)
+    case .overLimit:
+      // Shrinking a term cannot honestly exceed a footprint limit. Keep the
+      // old term if a composition violates that publisher contract.
+      break
     }
   }
 
-  /// The memory package's term for `client` is now `bytes`: resident
-  /// private memory, compressed blocks at stored size and kernel memory,
-  /// without GPU memory (§13.13). False, with nothing changed, when the
-  /// growth would take the client's job or one above it past its memory
-  /// limit, the client is not a process of the task space or has left its
-  /// job, or the ledger has no record left. The caller holds a reference to
-  /// `client`.
-  // Invariant: As in `charge`.
-  @_semantics("tarwin.context.any")
-  public func setMemoryBytes(of client: UnsafePointer<ObjectHeader>, to bytes: UInt64) -> Bool {
-    guard let process = unsafe tasks.pointee.process(of: client) else { return false }
-    gate.lock()
-    defer { gate.unlock() }
-    guard let at = bytes == 0 ? find(UInt(bitPattern: client)) : claim(UInt(bitPattern: client))
-    else { return bytes == 0 }
-    let gpu = unsafe records[at].gpu
-    return unsafe settle(at, process: process, gpu: gpu, memory: bytes)
-  }
-
-  /// The two terms of `client`'s footprint; both zero for a process with no
-  /// record.
+  /// The GPU memory charged to `client`.
   // Invariant: The record is read under the gate.
   @_semantics("tarwin.context.any")
-  public func terms(of client: UnsafePointer<ObjectHeader>) -> GpuFootprintTerms {
+  public func gpuBytes(of client: UnsafePointer<ObjectHeader>) -> UInt64 {
     gate.lock()
     defer { gate.unlock() }
-    guard let at = find(UInt(bitPattern: client)) else {
-      return GpuFootprintTerms(gpuBytes: 0, memoryBytes: 0)
-    }
-    return unsafe GpuFootprintTerms(gpuBytes: records[at].gpu, memoryBytes: records[at].memory)
-  }
-
-  /// The GPU memory charged to `client`: the GPU component of
-  /// `UserAddressSpace.processFootprint`.
-  // Invariant: `client` is only compared by `terms`; the tuple it returns
-  // copies integers out of the locked record.
-  @_semantics("tarwin.context.any")
-  public func gpuBytes(of client: UnsafePointer<ObjectHeader>) -> UInt64 {
-    unsafe terms(of: client).gpuBytes
+    guard let at = find(UInt(bitPattern: client)) else { return 0 }
+    return unsafe records[at].gpu
   }
 
   /// `client` has terminated (§11.5): its job no longer counts it, and its

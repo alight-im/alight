@@ -23,8 +23,8 @@ private func sharedFixture(
     var allocation = GpuAllocation(id: 31, bytes: 8192, backing: .system)!
     XCTAssertTrue(
       footprint.charge(
-        &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0, tree: tree,
-        retire: retire))
+        &allocation, client: client, name: name, driver: driver.reader,
+        nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
     let ids = KoidSource()
     func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
       let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)

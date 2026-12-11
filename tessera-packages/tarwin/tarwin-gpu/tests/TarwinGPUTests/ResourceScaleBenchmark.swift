@@ -35,7 +35,7 @@ final class GpuResourceScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 80, bytes: 4096, backing: .system)!
       guard footprint.charge(
         &allocation, client: client, name: name, driver: driver.reader,
-        nonGpu: 0, tree: tree, retire: retire)
+        nonGpu: client.member.fixedFootprint, tree: tree, retire: retire)
       else {
         XCTFail("allocation charge rejected")
         return

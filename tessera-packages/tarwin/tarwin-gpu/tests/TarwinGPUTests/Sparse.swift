@@ -91,7 +91,7 @@ final class SparseTests: XCTestCase {
       var allocation = GpuAllocation(id: 31, bytes: 8192, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let headers = objects()
       defer { releaseObjects(headers) }
@@ -274,7 +274,7 @@ final class SparseTests: XCTestCase {
       var allocation = GpuAllocation(id: 41, bytes: 8192, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       guard let aperture = GpuMemoryAperture(
         deviceBase: 0x10_0000, deviceBytes: 0x10_000, cpuBase: 0, cpuBytes: 0,
@@ -338,7 +338,8 @@ final class SparseTests: XCTestCase {
   func testRandomizedBindUnbindChurnMatchesReferenceState() {
     accounting(
       entitlements: TarwinEntitlement.kmetal(0)!,
-      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
+      executableEntitlements: TarwinEntitlement.kmetal(0)!, footprint: 32768) {
+      client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -348,7 +349,7 @@ final class SparseTests: XCTestCase {
       var allocation = GpuAllocation(id: 51, bytes: allocationBytes, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let headers = objects()
       defer { releaseObjects(headers) }

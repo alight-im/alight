@@ -58,7 +58,7 @@ final class GpuResourceTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &allocation, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       contextStorage(1) { contextSlots in
         resourceStorage(2) { resourceSlots in
           guard let context = makeContext(
@@ -170,15 +170,15 @@ final class GpuResourceTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &system, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       XCTAssertTrue(
         footprint.charge(
           &local, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       XCTAssertTrue(
         footprint.charge(
           &firmware, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       contextStorage(3) { contextSlots in
         resourceStorage(2) { resourceSlots in
           guard var contexts = GpuContextRegistry(slots: contextSlots),
@@ -286,7 +286,7 @@ final class GpuResourceTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &allocation, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       contextStorage(1) { contextSlots in
         resourceStorage(2) { resourceSlots in
           let operations = GpuOperationClass.render | GpuOperationClass.videoDecode
@@ -352,7 +352,7 @@ final class GpuResourceTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &allocation, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       contextStorage(1) { contextSlots in
         resourceStorage(1) { resourceSlots in
           guard let context = makeContext(

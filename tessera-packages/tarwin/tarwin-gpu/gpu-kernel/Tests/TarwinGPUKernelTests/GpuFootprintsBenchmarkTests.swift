@@ -3,10 +3,10 @@ import TarwinGPUKernel
 import TarwinObject
 import XCTest
 
-/// A charge finds the process's record by its header's address and hands
-/// the job tree one number; it may not cost more when thousands of other
-/// processes have a footprint (Tarwin §22.1 rule 2: the charge is made on
-/// every allocation a driver attributes).
+/// A charge finds the process's record by its header's address and publishes
+/// its complete GPU term through the lifecycle edge; it may not cost more
+/// when thousands of other processes have GPU memory (Tarwin §22.1 rule 2:
+/// the charge is made on every allocation a driver attributes).
 final class GpuFootprintsBenchmarkTests: XCTestCase {
   private static func nanoseconds() -> UInt64 {
     var ts = timespec()
@@ -21,10 +21,12 @@ final class GpuFootprintsBenchmarkTests: XCTestCase {
   private func measure(population: Int) -> (fresh: Double, standing: Double, memory: Double) {
     let host = Host(slots: 2, processes: population + 4)
     let ledger = host.footprints
+    let machine = host.bootMachine
     for index in 0..<population {
       let header = host.process(handles: 1).pointee.header
-      guard ledger.pointee.charge(client: header, bytes: UInt64(index + 1) * 4096) == .charged,
-        ledger.pointee.setMemoryBytes(of: header, to: 8192)
+      guard ledger.pointee.charge(
+        client: header, bytes: UInt64(index + 1) * 4096, publisher: machine) == .charged,
+        host.setMemoryBytes(of: header, to: 8192)
       else {
         XCTFail("the standing footprint failed")
         return (.infinity, .infinity, .infinity)
@@ -32,32 +34,33 @@ final class GpuFootprintsBenchmarkTests: XCTestCase {
     }
     let fresh = host.process(handles: 1).pointee.header
     let standing = host.process(handles: 1).pointee.header
-    XCTAssertEqual(ledger.pointee.charge(client: standing, bytes: 4096), .charged)
+    XCTAssertEqual(
+      ledger.pointee.charge(client: standing, bytes: 4096, publisher: machine), .charged)
     let batches = 12
     let rounds = 2_000
     var best: (UInt64, UInt64, UInt64) = (.max, .max, .max)
     for _ in 0..<batches {
       var start = Self.nanoseconds()
       for _ in 0..<rounds {
-        guard ledger.pointee.charge(client: fresh, bytes: 4096) == .charged else {
+        guard ledger.pointee.charge(client: fresh, bytes: 4096, publisher: machine) == .charged else {
           XCTFail("the charge failed")
           break
         }
-        ledger.pointee.release(client: fresh, bytes: 4096)
+        ledger.pointee.release(client: fresh, bytes: 4096, publisher: machine)
       }
       best.0 = min(best.0, Self.nanoseconds() - start)
       start = Self.nanoseconds()
       for _ in 0..<rounds {
-        guard ledger.pointee.charge(client: standing, bytes: 4096) == .charged else {
+        guard ledger.pointee.charge(client: standing, bytes: 4096, publisher: machine) == .charged else {
           XCTFail("the charge failed")
           break
         }
-        ledger.pointee.release(client: standing, bytes: 4096)
+        ledger.pointee.release(client: standing, bytes: 4096, publisher: machine)
       }
       best.1 = min(best.1, Self.nanoseconds() - start)
       start = Self.nanoseconds()
       for round in 0..<rounds {
-        guard ledger.pointee.setMemoryBytes(of: standing, to: UInt64(round & 7) * 4096) else {
+        guard host.setMemoryBytes(of: standing, to: UInt64(round & 7) * 4096) else {
           XCTFail("the memory term failed")
           break
         }

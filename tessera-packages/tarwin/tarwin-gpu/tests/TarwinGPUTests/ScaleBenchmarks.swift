@@ -278,7 +278,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 90, bytes: 8192, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let ids = KoidSource()
       func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
@@ -378,7 +378,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 71, bytes: 12_288, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let ids = KoidSource()
       func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
@@ -485,7 +485,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 92, bytes: 4096, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       guard let aperture = GpuMemoryAperture(
         deviceBase: 0x10_0000, deviceBytes: 0x10_0000,
@@ -538,7 +538,8 @@ final class GpuScaleBenchmarkTests: XCTestCase {
   func testSparseBindingLifecycleCostDoesNotGrowAtScale() {
     accounting(
       entitlements: TarwinEntitlement.kmetal(0)!,
-      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
+      executableEntitlements: TarwinEntitlement.kmetal(0)!, footprint: 32768) {
+      client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -548,7 +549,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 93, bytes: allocationBytes, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let ids = KoidSource()
       func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {

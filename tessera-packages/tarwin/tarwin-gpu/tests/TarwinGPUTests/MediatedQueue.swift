@@ -70,7 +70,7 @@ final class MediatedQueueTests: XCTestCase {
         let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
         guard footprint.charge(
           &allocation, client: client, name: processHandle, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire),
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire),
           var queue = GpuMediatedQueue(
             queue: 71, context: proof, allocation: allocation, operation: operation,
             slotBytes: slotBytes, slots: storageBuffer, lengths: lengths,
@@ -116,7 +116,7 @@ final class MediatedQueueTests: XCTestCase {
         let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
         guard footprint.charge(
           &queueAllocation, client: client, name: processHandle, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire)
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire)
         else {
           XCTFail("queue allocation charge rejected")
           return
@@ -326,7 +326,7 @@ final class MediatedQueueTests: XCTestCase {
         let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
         guard footprint.charge(
           &queueAllocation, client: client, name: processHandle, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire)
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire)
         else {
           XCTFail("queue allocation charge rejected")
           return

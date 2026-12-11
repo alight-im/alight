@@ -68,6 +68,14 @@ public enum SemaphoreSignalResult: Equatable {
 /// mask exactly the semaphore state gate; because the embedded wait queue is
 /// private to the semaphore, that one outer gate makes count mutation,
 /// admission, wake transfer and cancellation one serialized edge.
+///
+/// The caller's bounded architecture `pause` shapes only contention on that
+/// short state gate. It never represents permit waiting, which is exact FIFO
+/// admission followed by scheduler parking, never runs on an uncontended gate
+/// fast path and cannot change FIFO grant order because queue mutation still
+/// occurs only inside the gate. Interrupt forms run any lost gate retry inside
+/// the caller's mask, so the closure remains bounded, non-sleeping,
+/// non-faulting and non-allocating fixed work.
 public struct KernelSemaphore: ~Copyable {
   private let gate = KernelSpinLock(class: .semaphoreState)
   private let state: AdvancedPinnedCell<KernelSemaphoreState>
@@ -113,8 +121,11 @@ public struct KernelSemaphore: ~Copyable {
   /// Consume one permit or queue in FIFO order. This operation never blocks
   /// by itself; a `.queued` result is the exact ticket a scheduler parks.
   @_semantics("tarwin.context.any")
-  public borrowing func wait(thread: UInt64, context: UInt64) -> SemaphoreWaitResult {
-    gate.lock()
+  public borrowing func wait(
+    pause: () -> Void = {},
+    thread: UInt64, context: UInt64
+  ) -> SemaphoreWaitResult {
+    gate.lock(pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlock()
     return result
@@ -124,10 +135,11 @@ public struct KernelSemaphore: ~Copyable {
   /// test and, when necessary, the complete FIFO insertion edge.
   @_semantics("tarwin.context.any")
   public borrowing func waitInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> SemaphoreWaitResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -142,8 +154,8 @@ public struct KernelSemaphore: ~Copyable {
 
   /// Consume one permit only if it is immediately available.
   @_semantics("tarwin.context.any")
-  public borrowing func tryWait() -> Bool {
-    gate.lock()
+  public borrowing func tryWait(pause: () -> Void = {}) -> Bool {
+    gate.lock(pause: pause)
     let result = tryWaitCritical()
     gate.unlock()
     return result
@@ -152,9 +164,10 @@ public struct KernelSemaphore: ~Copyable {
   /// Interrupt-safe form of `tryWait`.
   @_semantics("tarwin.context.any")
   public borrowing func tryWaitInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryWaitCritical()
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -199,7 +212,19 @@ public struct KernelSemaphore: ~Copyable {
     count: UInt32 = 1,
     wake: (WaitWake) -> Void = { _ in }
   ) -> SemaphoreSignalResult {
-    gate.lock()
+    signal(pause: {}, count: count, wake: wake)
+  }
+
+  /// Publish `count` permits with the caller's architecture relaxation hint
+  /// shaping contention on the short state gate. The hint never represents
+  /// permit waiting and cannot change FIFO grant order.
+  @_semantics("tarwin.context.any")
+  public borrowing func signal(
+    pause: () -> Void,
+    count: UInt32 = 1,
+    wake: (WaitWake) -> Void = { _ in }
+  ) -> SemaphoreSignalResult {
+    gate.lock(pause: pause)
     let result = signalCritical(count: count, wake: wake)
     gate.unlock()
     return result
@@ -214,7 +239,20 @@ public struct KernelSemaphore: ~Copyable {
     wake: (WaitWake) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> SemaphoreSignalResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    signalInterrupts(
+      pause: {}, count: count, wake: wake, mask: mask, restore: restore)
+  }
+
+  /// Interrupt-safe permit publication with the caller's architecture
+  /// relaxation hint shaping lost state-gate retries inside the mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func signalInterrupts(
+    pause: () -> Void,
+    count: UInt32 = 1,
+    wake: (WaitWake) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> SemaphoreSignalResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = signalCritical(count: count, wake: wake)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -225,8 +263,10 @@ public struct KernelSemaphore: ~Copyable {
   /// stale or its permit had already been granted; exactly-once resolution at
   /// the scheduler boundary treats the latter as acquisition.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: SemaphoreTicket) -> Bool {
-    gate.lock()
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: SemaphoreTicket
+  ) -> Bool {
+    gate.lock(pause: pause)
     let removed = queue.cancel(ticket.wait)
     gate.unlock()
     return removed
@@ -235,10 +275,11 @@ public struct KernelSemaphore: ~Copyable {
   /// Interrupt-safe form of `cancel`.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: SemaphoreTicket,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let removed = queue.cancel(ticket.wait)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return removed

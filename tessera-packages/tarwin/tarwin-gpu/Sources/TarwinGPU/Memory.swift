@@ -226,7 +226,10 @@ extension GpuAllocation {
 /// Embed one ledger in each process payload. Serialize updates with the
 /// job tree and the VM footprint writer. nonGpu is their current synchronized
 /// resident-private + compressed-stored + charged-kernel total for this process,
-/// excluding GPU-backed pages. Never use a user-provided accounting snapshot.
+/// excluding GPU-backed pages. Charged kernel memory includes the member's
+/// immutable fixed backing (Tarwin §13.13): the job tree admitted it as the
+/// initial footprint and every replacement total must continue to carry it.
+/// Never use a user-provided accounting snapshot.
 public struct GpuFootprint: ~Copyable {
   public let member: ProcessKey, limit: UInt64, objectLimit: UInt32
   public private(set) var used: UInt64 = 0, count: UInt32 = 0

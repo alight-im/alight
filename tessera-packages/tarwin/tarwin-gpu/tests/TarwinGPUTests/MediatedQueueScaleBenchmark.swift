@@ -54,7 +54,7 @@ final class GpuMediatedQueueScaleBenchmarkTests: XCTestCase {
         let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
         guard footprint.charge(
           &queueAllocation, client: client, name: processHandle, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire)
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire)
         else {
           XCTFail("queue allocation charge rejected")
           return

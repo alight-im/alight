@@ -59,7 +59,7 @@ private func withAcceleratorScheduler(
     let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
     guard footprint.charge(
       &allocation, client: client, name: processHandle, driver: driver.reader,
-      nonGpu: 0, tree: tree, retire: retire)
+      nonGpu: client.member.fixedFootprint, tree: tree, retire: retire)
     else {
       XCTFail("program allocation charge rejected")
       return

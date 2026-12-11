@@ -70,7 +70,7 @@ final class AddressSpaceTests: XCTestCase {
       var allocation = GpuAllocation(id: 31, bytes: 8192, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let headers = objects()
       defer { release(headers) }
@@ -240,7 +240,7 @@ final class AddressSpaceTests: XCTestCase {
       var allocation = GpuAllocation(id: 32, bytes: 8192, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       guard let aperture = GpuMemoryAperture(
         deviceBase: 0x10_0000, deviceBytes: 0x10_0000,
@@ -320,7 +320,7 @@ final class AddressSpaceTests: XCTestCase {
 
 
   func testRandomizedTranslationChurnMatchesReferenceIntervals() {
-    accounting { client, driver, tree, _, _, _ in
+    accounting(footprint: 32768) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -329,7 +329,7 @@ final class AddressSpaceTests: XCTestCase {
       var allocation = GpuAllocation(id: 40, bytes: 16_384, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       guard let aperture = GpuMemoryAperture(
         deviceBase: 0x20_0000, deviceBytes: 0x4000, pageBytes: 0x1000),

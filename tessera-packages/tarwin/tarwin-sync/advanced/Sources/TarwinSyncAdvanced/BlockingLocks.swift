@@ -1352,7 +1352,8 @@ extension KernelSemaphore {
   private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
     _ result: SemaphoreWaitResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingAcquireEnd {
     switch result {
     case .acquired: return .acquired
@@ -1365,9 +1366,9 @@ extension KernelSemaphore {
         // already removed this ticket before the scheduler made it runnable.
         return .acquired
       case .timeout:
-        return cancel(ticket) ? .timeout : .acquired
+        return cancel(pause: pause, ticket) ? .timeout : .acquired
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .acquired
+        return cancel(pause: pause, ticket) ? .cancelled : .acquired
       }
     }
   }
@@ -1377,6 +1378,7 @@ extension KernelSemaphore {
     _ result: SemaphoreWaitResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingAcquireEnd {
@@ -1389,9 +1391,11 @@ extension KernelSemaphore {
       case .woken:
         return .acquired
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .acquired
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .timeout : .acquired
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .acquired
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .cancelled : .acquired
       }
     }
   }
@@ -1405,11 +1409,13 @@ extension KernelSemaphore {
   public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingAcquireEnd {
-    let result = wait(thread: thread, context: context)
-    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+    let result = wait(pause: pause, thread: thread, context: context)
+    return finishBlockingAdmission(
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `waitBlocking`. Admission and cancellation are
@@ -1418,15 +1424,16 @@ extension KernelSemaphore {
   public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingAcquireEnd {
     let result = waitInterrupts(
-      thread: thread, context: context, mask: mask, restore: restore)
+      pause: pause, thread: thread, context: context, mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -1436,9 +1443,10 @@ extension KernelSemaphore {
   @_semantics("tarwin.context.any")
   public borrowing func signalBlocking<M: WaitQueueBlockingMachine>(
     count: UInt32 = 1,
+    pause: () -> Void = {},
     machine: inout M
   ) -> SemaphoreSignalResult {
-    signal(count: count) { wake in machine.wakeWait(wake) }
+    signal(pause: pause, count: count) { wake in machine.wakeWait(wake) }
   }
 
   /// Interrupt-safe permit publication and scheduler forwarding. Callback
@@ -1447,11 +1455,13 @@ extension KernelSemaphore {
   @_semantics("tarwin.context.any")
   public borrowing func signalBlockingInterrupts<M: WaitQueueBlockingMachine>(
     count: UInt32 = 1,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> SemaphoreSignalResult {
     signalInterrupts(
+      pause: pause,
       count: count,
       wake: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)

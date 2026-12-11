@@ -22,8 +22,8 @@ final class GpuSharedVirtualScaleBenchmarkTests: XCTestCase {
       var allocation = GpuAllocation(id: 31, bytes: total, backing: .system)!
       guard
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0, tree: tree,
-          retire: { _ in })
+          &allocation, client: client, name: name, driver: driver.reader,
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: { _ in })
       else { return XCTFail("charge rejected") }
       let memory = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
       memory.initialize(

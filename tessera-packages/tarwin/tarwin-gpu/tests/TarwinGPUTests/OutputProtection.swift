@@ -29,7 +29,7 @@ func protectedPresentationFixture(
     XCTAssertTrue(
       footprint.charge(
         &allocation, client: client, name: name, driver: driver.reader,
-        nonGpu: 0, tree: tree, retire: retire))
+        nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
     var contextStorage = [GpuContextSlot](repeating: GpuContextSlot(), count: 1)
     var resourceStorage = [GpuResourceSlot](repeating: GpuResourceSlot(), count: 3)
     contextStorage.withUnsafeMutableBufferPointer { contextSlots in

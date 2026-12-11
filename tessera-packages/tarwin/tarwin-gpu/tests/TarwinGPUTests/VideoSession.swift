@@ -165,7 +165,7 @@ final class GpuVideoSessionTests: XCTestCase {
       XCTAssertTrue(
         footprint.charge(
           &allocation, client: client, name: name, driver: driver.reader,
-          nonGpu: 0, tree: tree, retire: retire))
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: retire))
       contextSlots(1) { contextStorage in
         videoSlots(2) { sessionStorage in
           var resourceStorage = [GpuResourceSlot](repeating: GpuResourceSlot(), count: 3)

@@ -50,8 +50,11 @@ public enum DeviceMemoryCharge: Equatable, Sendable {
 /// machine: the client's footprint and the client's address space.
 public protocol DeviceMemoryCallMachine: DeviceCallMachine {
   /// Add `bytes` of GPU memory to the footprint of `client` (Tarwin §22.1
-  /// rule 2, §13.13), or refuse and change nothing. Runs under the device
-  /// lock; it does not sleep and does not reenter the memory space.
+  /// rule 2, §13.13), or refuse and change nothing. In a lifecycle
+  /// composition this is the GPU external term, not a raw write of the whole
+  /// process footprint; `KernelGpuFootprints` and its `GpuFootprintPublisher`
+  /// keep that composition atomic. Runs under the device lock; it does not
+  /// sleep and does not reenter the memory space.
   @_semantics("tarwin.context.any")
   func chargeDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge
   /// Take back what one `chargeDeviceMemory` of `client` added. The process

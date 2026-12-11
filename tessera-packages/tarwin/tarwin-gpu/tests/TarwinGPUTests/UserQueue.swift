@@ -58,7 +58,7 @@ final class UserQueueTests: XCTestCase {
       var allocation = GpuAllocation(id: 31, bytes: 12_288, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let headers = objects()
       defer { release(headers) }
@@ -279,7 +279,7 @@ final class UserQueueTests: XCTestCase {
       var allocation = GpuAllocation(id: 39, bytes: 8192, backing: .deviceLocal)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       guard let aperture = GpuMemoryAperture(
         deviceBase: 0x10_0000, deviceBytes: 0x1_0000, cpuBase: 0x10_0000,
@@ -381,7 +381,7 @@ final class UserQueueTests: XCTestCase {
       var allocation = GpuAllocation(id: 43, bytes: 12_288, backing: .system)!
       XCTAssertTrue(
         footprint.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
           tree: tree, retire: retire))
       let headers = objects()
       defer { release(headers) }

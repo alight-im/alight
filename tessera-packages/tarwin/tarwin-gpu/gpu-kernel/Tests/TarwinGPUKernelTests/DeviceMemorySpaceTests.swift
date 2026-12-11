@@ -244,9 +244,13 @@ final class DeviceMemorySpaceTests: XCTestCase {
   func testAFootprintLimitRefusesTheMemoryAndLeavesNothing() {
     var (host, driver, _, ranges) = rig()
     let client = driver.base.client()
-    // The memory package's term leaves the client's job room for four pages.
+    // The memory package's term leaves the client's job room for exactly
+    // four pages: the driver and client processes' fixed backing and member
+    // slots consume the same ceiling (Tarwin §13.13), so what the term may
+    // not name is the room they take beside it.
+    let fixed = fixedJobCharge(handles: 64) + fixedJobCharge(handles: 4)
     XCTAssertTrue(
-      host.footprints.pointee.setMemoryBytes(of: client.header, to: .max - 4 * registerPage))
+      host.setMemoryBytes(of: client.header, to: .max - 4 * registerPage - fixed))
     _ = driver.described(ranges[1], client.name, 0, 3 * registerPage)
     XCTAssertEqual(
       driver.describe(ranges[1], client.name, 8 * registerPage, 2 * registerPage).status,
