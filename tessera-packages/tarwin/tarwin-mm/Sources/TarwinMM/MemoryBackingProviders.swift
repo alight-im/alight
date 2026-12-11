@@ -45,6 +45,15 @@ public struct MemoryBackingProviders {
   public let pinFilePage: FilePagePin?
   public let unpinFilePage: FilePageUnpin?
   public let upgradeFilePage: FilePageUpgrade?
+  /// Whether user translations of this composition carry machine write
+  /// evidence for writable ordinary data. When true, object fault resolution
+  /// does not conservatively mark file leases or frames dirty merely because
+  /// a write fault resolved: the publication path either reports an untracked
+  /// writable publication itself or leaves first-write evidence to the
+  /// dirty-tracked leaf and the evidence scan. This is a composition-wide
+  /// contract; enabling it without the translation owner's scan would strand
+  /// hardware evidence, so it is deliberately part of the provider wiring.
+  public let writableTranslationsTrackDirty: Bool
   /// Optional serialized accounting consumer. It is invoked only after an
   /// operation that can add, move, restore or drop compressed backing, with
   /// the segment's own maintained totals. Keeping this edge at the provider
@@ -71,6 +80,7 @@ public struct MemoryBackingProviders {
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
+    writableTranslationsTrackDirty: Bool = false,
     compressedPoolAccounting: CompressedPoolAccounting? = nil
   ) {
     // Invariant: the caller keeps this storage allocated while the providers
@@ -106,6 +116,7 @@ public struct MemoryBackingProviders {
     self.pinFilePage = pinFilePage
     self.unpinFilePage = unpinFilePage
     self.upgradeFilePage = upgradeFilePage
+    self.writableTranslationsTrackDirty = writableTranslationsTrackDirty
     self.compressedPoolAccounting = compressedPoolAccounting
   }
 }
@@ -303,7 +314,8 @@ extension MemoryComposition {
       swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
       nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
-      fileReadAhead: fileReadAhead, placement: placement)
+      fileReadAhead: fileReadAhead, placement: placement,
+      writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty)
   }
 
   /// Copy object bytes after validating their logical allocation tags,

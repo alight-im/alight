@@ -6,23 +6,33 @@
   /// x64's user translation for `UserPageTable`: four or five levels of
   /// 4 KiB tables over the lower half, with 2 MiB and (where the processor
   /// has them) 1 GiB pages (Tarwin.md sections 13.1 and 13.2). Every entry
-  /// is the architecture package's own encoding, with accessed set and, on a
-  /// writable leaf, dirty: a leaf is published by the fault that is the
-  /// access, and the memory manager counts a page as written from the
-  /// moment it is published writable, so the processor's locked update of
-  /// those bits on first use would tell it nothing. Later uses are the
-  /// aging scan's evidence: it clears accessed once an epoch and hardware
-  /// sets it again (decision MM-233).
+  /// is the architecture package's own encoding. Untracked writable leaves
+  /// keep the conservative already-dirty form because publication is the last
+  /// certain write observation. With dirty tracking enabled they are instead
+  /// published writable-clean; the processor's locked dirty update is then the
+  /// exact first-write evidence, which the memory manager consumes before it
+  /// re-arms the leaf or withdraws its write authority. Software bit 11 marks
+  /// that ownership: x64 hardware implements the dirty bit for every writable
+  /// leaf, tracked or not, so the mark is what keeps an already-dirty
+  /// conservative leaf from being reinterpreted as exact clean evidence.
+  /// Access aging uses the same scan's accessed bit in either mode (decision
+  /// MM-233).
+  private let x64DirtyTrackingOwnershipBit = UInt64(1) << 11
+
   public struct X64TranslationFormat: TranslationFormat {
     public let la57: Bool
     /// Physical address bits of the machine.
     public let paBits: UInt8
     public let page1GiB: Bool
+    /// Publish writable ordinary data leaves with clean machine dirty
+    /// evidence rather than the conservative already-dirty form.
+    public let dirtyTracking: Bool
 
-    public init(la57: Bool, paBits: UInt8, page1GiB: Bool) {
+    public init(la57: Bool, paBits: UInt8, page1GiB: Bool, dirtyTracking: Bool = false) {
       self.la57 = la57
       self.paBits = paBits
       self.page1GiB = page1GiB
+      self.dirtyTracking = dirtyTracking
     }
 
     public var architecture: MemoryArchitecture { .x64 }
@@ -59,6 +69,34 @@
 
     public func leaf(_ leaf: TranslationLeaf, depth: Int, grouped: Bool) -> UInt64 {
       guard !grouped, !leaf.tagged else { return 0 }
+      let tracked = dirtyTracking && leaf.writable && !leaf.executable
+        && leaf.cachePolicy != .device
+      guard leaf.dirtyState == .untracked || tracked else { return 0 }
+      if tracked {
+        var entry: UInt64
+        switch depth {
+        case 0:
+          entry = x64UserDirtyTrackedPageCached(
+            leaf.physical, paBits: paBits, cachePolicy: leaf.cachePolicy)
+        case 1:
+          entry = x64UserDirtyTrackedLargePageCached(
+            leaf.physical, paBits: paBits, cachePolicy: leaf.cachePolicy, level: .page2MiB)
+        case 2 where page1GiB:
+          entry = x64UserDirtyTrackedLargePageCached(
+            leaf.physical, paBits: paBits, cachePolicy: leaf.cachePolicy, level: .page1GiB)
+        default: return 0
+        }
+        guard entry != 0 else { return 0 }
+        // Bit 11 is x64 software ownership: the leaf's dirty bit is memory
+        // management's exact write evidence. Its absence keeps conservative
+        // untracked writable memory (whose constructor starts dirty) from
+        // being silently reclassified as clean exact evidence later.
+        entry |= x64DirtyTrackingOwnershipBit
+        if leaf.dirtyState == .dirty {
+          entry = x64DirtyAfterWriteEntry(entry, level: UInt8(depth), la57: la57, paBits: paBits)
+        }
+        return entry
+      }
       let entry: UInt64
       switch depth {
       case 0:
@@ -97,10 +135,20 @@
       default: return nil
       }
       let extent = (UInt64(1) << UInt64(12 + 9 * depth)) - 1
+      let writable = entry & 2 != 0
+      let executable = entry >> 63 == 0
+      var dirtyState = TranslationDirtyState.untracked
+      if dirtyTracking && writable && !executable && policy != .device && entry & x64DirtyTrackingOwnershipBit != 0 {
+        switch x64LeafDirtyState(of: entry, level: UInt8(depth), la57: la57, paBits: paBits) {
+        case .writableClean: dirtyState = .clean
+        case .writableDirty: dirtyState = .dirty
+        default: return nil
+        }
+      }
       return (
         TranslationLeaf(
-          physical: entry & 0x000f_ffff_ffff_f000 & ~extent, writable: entry & 2 != 0,
-          executable: entry >> 63 == 0, cachePolicy: policy),
+          physical: entry & 0x000f_ffff_ffff_f000 & ~extent, writable: writable,
+          executable: executable, cachePolicy: policy, dirtyState: dirtyState),
         false
       )
     }
@@ -108,6 +156,19 @@
     public func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x20 != 0 }
 
     public func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x20) }
+
+    public func clearingLeafDirty(_ entry: UInt64, depth: Int) -> UInt64 {
+      guard entry & x64DirtyTrackingOwnershipBit != 0 else { return 0 }
+      return x64DirtyRearmedEntry(entry, level: UInt8(depth), la57: la57, paBits: paBits)
+    }
+
+    public func accessDirtyFaultTransition(
+      _ entry: UInt64, depth: Int, access: PageFaultAccess, cause: PageFaultCause
+    ) -> UInt64 {
+      // The x64 walker performs the locked accessed/dirty update itself; a
+      // valid write never needs a software accounting transition.
+      0
+    }
 
     public func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
       guard depth >= 0, depth < levels else { return true }

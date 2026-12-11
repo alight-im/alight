@@ -926,15 +926,14 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   // MARK: Translations
 
-  /// Collect every live address space's hardware access evidence into the
-  /// object space's frame ages and clear it for the next aging epoch. This
-  /// is the memory lock's composition of `KernelAddressTranslations.collectAccessed`:
-  /// the pressure thread calls it immediately before `MemoryComposition.ageMemoryColdness`,
-  /// so user accesses satisfied entirely by a processor's page-table walk are
-  /// hot evidence rather than indistinguishable from a cold page. False when
-  /// the caller cannot hold the memory lock or any address space's tables
-  /// refuse the scan; the epoch is skipped then rather than aging memory
-  /// blind.
+  /// Collect every live address space's hardware access and write evidence
+  /// into the object space and re-arm it for the next epoch. Access evidence
+  /// feeds frame aging immediately before `MemoryComposition.ageMemoryColdness`;
+  /// write evidence is the same scan's dirty ownership, so a clean tracked
+  /// leaf stays clean while a machine-observed write reaches file writeback
+  /// or frame state before any revocation can erase it. False when the caller
+  /// cannot hold the memory lock or any address space's tables refuse the
+  /// scan; the epoch is skipped then rather than aging memory blind.
   @_semantics("tarwin.context.sleepable")
   public func collectMemoryAccesses<Translations: KernelAddressTranslations>(
     translations: Translations
@@ -950,7 +949,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         gate.unlock()
         probes += 1
         if live {
-          switch translations.collectAccessed(slot: slot, objects: memory.objects, addressSpace: spaces[slot]) {
+          switch translations.collectEvidence(slot: slot, objects: memory.objects, addressSpace: spaces[slot]) {
           case .done, .unchanged:
             break
           case .noMemory, .invalid, .refused:
@@ -1004,6 +1003,14 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     slot: Int, base: UInt64, size: UInt64, revocation: TranslationRevocation, translations: T,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> Bool {
+    if revocation != .execute,
+      !translations.consumeDirtyEvidence(
+        slot: slot, base: base, size: size, objects: unsafe composition.pointee.objects,
+        addressSpace: spaces[slot])
+    {
+      syncTranslationTableMemory(slot: slot, translations: translations)
+      return false
+    }
     let cpu =
       switch revocation {
       case .all: translations.remove(slot: slot, base: base, size: size)
@@ -1120,6 +1127,22 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       guard let providers = unsafe composition.pointee.backingProviders else {
         return fault.origin == .user ? .exception(failure) : .copyFault(failure)
       }
+      // An already-present dirty-tracked leaf explains some architecture
+      // accounting faults without any backing resolution. Consume exactly
+      // that transition first; otherwise resolving the fault would republish
+      // the same clean leaf and the write would fault forever.
+      switch translations.consumeAccessDirtyFault(
+        slot: slot, fault: fault, objects: unsafe composition.pointee.objects,
+        addressSpace: spaces[slot])
+      {
+      case .done:
+        syncTranslationTableMemory(slot: slot, translations: translations)
+        return .resume
+      case .unchanged:
+        break
+      case .noMemory, .invalid, .refused:
+        return .tablesRefused
+      }
       // A write that copies a shared frame gives the page a new frame:
       // every other translation of the page, in this address space and
       // the others, still names the old one and goes first.
@@ -1143,7 +1166,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
-        fileReadAhead: fileReadAhead)
+        fileReadAhead: fileReadAhead,
+        writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty)
       // The fault path resolves through the address-space layer directly, so
       // republish the pool's constant-time absolute accounting here rather
       // than letting restoration be the one compressed-pool mutation the
@@ -1568,7 +1592,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       let authenticated = request.pageTableEpoch != 0
         && table.pageTableEpoch(device: request.device, pasid: request.pasid, process: request.process)
           == request.pageTableEpoch
-      let resolution = unsafe table.serviceFault(
+      var resolution = unsafe table.serviceFault(
         request, userSpace: spaces[slot], space: composition.pointee.objects,
         frameScratch: providers.frameScratch,
         compressedPool: &providers.compressedPool.pointee,
@@ -1577,6 +1601,22 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
         fileReadAhead: fileReadAhead)
+      if resolution.permission == .mapWritable {
+        // This legacy service answers the device context directly rather
+        // than publishing through `UserTranslations.publish`, so the CPU-table
+        // publication path is not there to account the write authority being
+        // granted. Device writes are not guaranteed to update processor leaf
+        // dirty evidence even when an IOMMU walks shared tables; the writable
+        // answer itself is the write observation. The request's translation
+        // grant is one base page, so exactly that logical page is accounted.
+        guard let object,
+          unsafe composition.pointee.objects.noteWrite(object, page: page)
+        else {
+          resolution = .exception
+          unsafe composition.pointee.republishCompressedPoolAccounting()
+          return DeviceFaultServiceAttempt(resolution: resolution, waitForMemory: false)
+        }
+      }
       // Device-fault service uses the same direct address-space backing path
       // as a processor fault. Republish absolute compressed-pool accounting
       // after restoration or copy-on-write materialization, whether or not
@@ -1727,13 +1767,24 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         }
       }
       // No thread of the process runs again: its translations go at once,
-      // so the unmapping below revokes nothing table by table. Devices
-      // bound to the process's tables get the same wholesale invalidation:
-      // a binding still here outlived the orderly retirement of section
-      // 22.1 rule 7, and the frames below are being freed either way, so
-      // no device translation of them may survive. The binding record is
-      // memory's own and goes with them; detaching the PASID itself stays
-      // the device layer's.
+      // so the unmapping below revokes nothing table by table. Dirty-tracked
+      // hardware evidence still belongs to objects that can outlive the
+      // process, however. Consume it before the wholesale teardown; if the
+      // tables are already untrustworthy, conservatively dirty every writable
+      // mapped page rather than letting a shared file object lose a write.
+      if !machine.translations.consumeDirtyEvidence(
+        slot: slot, base: 0, size: UInt64(1) << UInt64(userBits),
+        objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+      {
+        _ = spaces[slot].markWritableMappedPagesDirty(
+          objects: unsafe composition.pointee.objects)
+      }
+      // Devices bound to the process's tables get the same wholesale
+      // invalidation: a binding still here outlived the orderly retirement
+      // of section 22.1 rule 7, and the frames below are being freed either
+      // way, so no device translation of them may survive. The binding
+      // record is memory's own and goes with them; detaching the PASID
+      // itself stays the device layer's.
       machine.translations.addressSpaceEnded(slot: slot)
       syncTranslationTableMemory(slot: slot, translations: machine.translations)
       if let director {

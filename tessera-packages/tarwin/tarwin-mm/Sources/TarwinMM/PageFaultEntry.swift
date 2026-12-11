@@ -253,7 +253,8 @@ extension UserAddressSpace {
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
     fileReadAhead: FileReadAheadContext? = nil,
-    probes: UnsafeMutablePointer<PageFaultProbeCount>? = nil
+    probes: UnsafeMutablePointer<PageFaultProbeCount>? = nil,
+    writableTranslationsTrackDirty: Bool = false
   ) -> PageFaultOutcome {
     unsafe probes?.pointee = PageFaultProbeCount()
     let address = fault.address
@@ -299,7 +300,8 @@ extension UserAddressSpace {
       compressedScratch: compressedScratch, nonceScratch: nonceScratch,
       pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
       upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead,
-      placement: largePagePlacement(info: info, address: address))
+      placement: largePagePlacement(info: info, address: address),
+      writableTranslationsTrackDirty: writableTranslationsTrackDirty)
     guard resolution.permission != .exception else {
       if needsFrame && space.freeOrdinaryPages() == 0 { return .waitForMemory }
       return failed(.backingFailure)

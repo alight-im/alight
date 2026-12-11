@@ -7,6 +7,10 @@ import Testing
 // leaves, in the simplest encoding. The real encodings are tested in
 // `tarwin-mm/ports`; the table rules in `UserPageTableTests`.
 private struct JoinFormat: TranslationFormat {
+  let dirtyTracking: Bool
+
+  init(dirtyTracking: Bool = false) { self.dirtyTracking = dirtyTracking }
+
   var newEntryNeedsInvalidation: Bool { false }
   var architecture: MemoryArchitecture { .rv64 }
   var pageShift: Int { 12 }
@@ -31,23 +35,49 @@ private struct JoinFormat: TranslationFormat {
     if leaf.executable { entry |= 8 }
     if grouped { entry |= 16 }
     if leaf.tagged { entry |= 32 }
-    return entry | UInt64(leaf.cachePolicy.rawValue) << 6 | 0x200
+    entry |= UInt64(leaf.cachePolicy.rawValue) << 6 | 0x200
+    if dirtyTracking && leaf.writable && !leaf.executable && leaf.cachePolicy != .device {
+      entry |= 0x800
+      if leaf.dirtyState == .dirty { entry |= 0x400 }
+    }
+    return entry
   }
   func decode(_ entry: UInt64, depth: Int, index: Int) -> (leaf: TranslationLeaf, grouped: Bool)? {
     guard kind(entry, depth: depth) == .leaf,
       let policy = MemoryCachePolicy(rawValue: UInt8((entry >> 6) & 3))
     else { return nil }
+    var dirtyState = TranslationDirtyState.untracked
+    if dirtyTracking && entry & 0x804 == 0x804 && policy != .device {
+      dirtyState = entry & 0x400 != 0 ? .dirty : .clean
+    }
     return (
       TranslationLeaf(
         physical: entry & ~0xFFF, writable: entry & 4 != 0, executable: entry & 8 != 0,
-        cachePolicy: policy, tagged: entry & 32 != 0), entry & 16 != 0
+        cachePolicy: policy, tagged: entry & 32 != 0, dirtyState: dirtyState), entry & 16 != 0
     )
   }
   func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x200 != 0 }
   func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x200) }
+  func clearingLeafDirty(_ entry: UInt64, depth: Int) -> UInt64 {
+    guard entry & 0xC00 == 0xC00 else { return 0 }
+    return entry & ~UInt64(0x400)
+  }
+  func accessDirtyFaultTransition(
+    _ entry: UInt64, depth: Int, access: PageFaultAccess, cause: PageFaultCause
+  ) -> UInt64 {
+    guard cause == .translation else { return 0 }
+    switch access {
+    case .read: guard entry & 1 != 0 else { return 0 }
+    case .write: guard entry & 4 != 0 else { return 0 }
+    case .execute: guard entry & 8 != 0 else { return 0 }
+    }
+    var updated = entry | 0x200
+    if access == .write { updated |= 0x400 }
+    return updated == entry ? 0 : updated
+  }
 
   func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
-    (old ^ new) & ~UInt64(4 | 8 | 0x200) != 0
+    (old ^ new) & ~UInt64(4 | 8 | 0x200 | 0x400 | 0x800) != 0
   }
 }
 
@@ -175,13 +205,16 @@ private final class JoinWorld {
     largeSlots.deallocate()
   }
 
+  var writableTranslationsTrackDirty = false
+
   func run(
-    tagging: Bool = false,
+    tagging: Bool = false, dirtyTracking: Bool = false,
     _ body: (
       borrowing MemoryObjectSpace, borrowing UserAddressSpace,
       inout UserTranslations<JoinFormat>, inout JoinTables, inout CompressedSegment
     ) -> Void
   ) {
+    writableTranslationsTrackDirty = dirtyTracking
     var tables = JoinTables()
     guard
       let memory = MemoryObjectSpace(
@@ -191,7 +224,8 @@ private final class JoinWorld {
         mappings: mappings, reservations: reservations, index: addressIndex,
         architecture: .rv64, userBits: 47),
       var translations = UserTranslations(
-        format: JoinFormat(), largePages: largeSlots, frameBase: frameBase,
+        format: JoinFormat(dirtyTracking: dirtyTracking), largePages: largeSlots,
+        frameBase: frameBase,
         memoryTagging: tagging, memory: &tables),
       var pool = CompressedSegment(
         identity: 9, storage: poolBytes, slots: poolSlots, shards: poolShards,
@@ -217,7 +251,7 @@ private final class JoinWorld {
       space: memory, frameScratch: scratch, compressedPool: &pool, ledger: &ledger, key: key,
       swapInput: { _ in nil }, compressedScratch: secondScratch, nonceScratch: nonce,
       pinFilePage: { _, _, _, _, _ in FilePageLease(token: 0, physical: 0) },
-      unpinFilePage: { _, _ in })
+      unpinFilePage: { _, _ in }, writableTranslationsTrackDirty: writableTranslationsTrackDirty)
     return translations.settle(outcome, objects: memory, memory: &tables)
   }
 
@@ -662,6 +696,22 @@ private func markAccessed(_ tables: inout JoinTables, physical: UInt64) -> Bool 
   return false
 }
 
+
+/// Set the test format's dirty bit on the leaf that translates `physical`,
+/// as a hardware walker does when a processor writes through it.
+private func markDirty(_ tables: inout JoinTables, physical: UInt64) -> Bool {
+  for table in tables.tables.keys {
+    guard var entries = tables.tables[table] else { continue }
+    for index in entries.indices
+    where entries[index] & 1 != 0 && entries[index] & ~UInt64(0xFFF) == physical {
+      entries[index] |= 0x400
+      tables.tables[table] = entries
+      return true
+    }
+  }
+  return false
+}
+
 @Test func accessAgingSeesUsesSatisfiedByHardwareWalkedTranslations() {
   let world = JoinWorld(frames: 8, objectCount: 2, pageCapacity: 4)
   world.run { memory, user, translations, tables, pool in
@@ -713,5 +763,57 @@ private func markAccessed(_ tables: inout JoinTables, physical: UInt64) -> Bool 
     }
     #expect(candidate.handle == data)
     #expect(candidate.page != 1)
+  }
+}
+
+
+@Test func dirtyTrackedWritesReachTheObjectBeforeWriteRevocation() {
+  let world = JoinWorld(frames: 8, objectCount: 2, pageCapacity: 4)
+  world.run(dirtyTracking: true) { memory, user, translations, tables, pool in
+    guard let data = memory.create(kind: .anonymous, pages: 1),
+      let base = user.map(
+        space: memory, object: data, objectOffset: 0, size: 4096, fixedBase: nil,
+        dynamicBase: joinBase, protection: .readWrite, writeRight: true, executeRight: false)
+    else {
+      Issue.record("setup")
+      return
+    }
+    #expect(world.fault(user, memory, &translations, &tables, &pool, base, .write) == .resume)
+    #expect(translations.lookup(base, memory: &tables)?.leaf.dirtyState == .clean)
+    guard let translation = memory.translationFrame(data, page: 0),
+      case .frame(let position) = translation.location
+    else {
+      Issue.record("resident frame")
+      return
+    }
+    #expect(memory.pageDebugState(data, page: 0)?.dirty == false)
+
+    // On a software-update hart the first write through the clean leaf is
+    // an accounting fault. Consuming it both performs the architectural
+    // transition and transfers the write fact to object ownership.
+    #expect(
+      translations.consumeAccessDirtyFault(
+        PageFault(address: base, access: .write, origin: .user, cause: .translation),
+        objects: memory, addressSpace: user, memory: &tables) == .done)
+    #expect(translations.lookup(base, memory: &tables)?.leaf.dirtyState == .dirty)
+    #expect(memory.pageDebugState(data, page: 0)?.dirty == true)
+
+    // The epoch scan consumes the evidence before re-arming. Object dirty
+    // state is monotone, so the scan does not erase the write fact there.
+    #expect(
+      translations.collectEvidenceFrames(objects: memory, addressSpace: user, memory: &tables)
+        == .done)
+    #expect(translations.lookup(base, memory: &tables)?.leaf.dirtyState == .clean)
+    #expect(memory.pageDebugState(data, page: 0)?.dirty == true)
+
+    // A hardware-update hart sets the same evidence without a fault. Write
+    // revocation consumes it before narrowing the leaf rather than erasing
+    // machine state the object never received.
+    #expect(markDirty(&tables, physical: frameBase + UInt64(position) * 4096))
+    #expect(
+      translations.revoke(
+        .write, of: data, pageRange: 0..<1, objects: memory, addressSpace: user,
+        memory: &tables))
+    #expect(translations.lookup(base, memory: &tables)?.leaf.writable == false)
   }
 }

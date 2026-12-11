@@ -29,7 +29,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads; the trace-aware spawn also creates and initializes each thread's separate ring Memory object and returns its service association |
 | `Time.swift` | Clocks, the time page (`Time.read` of its three clocks never enters the kernel, LT-049), timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
-| `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
+| `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032) and the calling thread's opaque control-block token for user-trace ownership: one ordered instruction or register read in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
 | `Processes.swift`, `Startup.swift`, `RuntimeStartup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, the allocation-free `runtimeStartup` composition and strict direct `StartupTable`, `processArguments` and entitlement-set readback through startup or replacement Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
@@ -48,7 +48,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; paired creation returns the sampling session and its ring Memory handle in the kernel's first/second result order (OB-140); start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place; and `PerformanceSampleRingReader`, the no-trap consuming end of a sampling session's canonical `TPSR` byte ring (OB-136) |
 | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; `ProbeMapLayout`, the kernel-parity fixed-capacity shape, array-element offsets and exact backing/Memory extents of those maps; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
-| `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, counting events it cannot record in the shared header's dropped count where the service reads it; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
+| `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` initializes the ring's canonical shared-memory region (`UserTraceRingLayout`, the `TUTR` version-1 form the trace service validates) and writes the six `Trace` operations as records into it with no kernel entry, refusing an enabled write on another thread before even its timestamp or shape is read and counting in the shared header's dropped count, where the service reads it, only an enabled valid owning-thread event fullness refuses; `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
 | `Diagnostics.swift`, `Exceptions.swift`, `CrashReports.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, the train-private exception-lane control calls and strict borrowing `ExceptionReport` and `CrashReport` decoders (EX-223, EX-226), including the exact-width aarch64, x64 and rv64 register snapshot layouts of LibTessera section 20.2, `System.info` (its device record is `DeviceInfoTopic`, LT-061); the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
 | `KernelLogText.swift` | `Log.kernelText` as the logger service's bounded no-trap composition over the canonical kernel log ring: newest complete lines in dmesg form, exact byte suffixes, malformed-ring refusal and no consumer-tail movement |
 | `Attestation.swift` | Canonical `TAS1` attestation evidence and the application-facing `tessera.security` request protocol (section 25.6): `attestationRequest` sends a bounded fresh challenge over the service channel and returns a strict borrowing statement view of exactly the reply's envelope, with exact allocation-free transcript reconstruction, the borrowing binary-search measurement catalog and the allocation-free policy/transcript validation boundary |
@@ -164,8 +164,11 @@ and thousands of records over wrapped history at the largest capacity.
 reads the record with the trace package's parser (`parseUserTraceRecord`),
 compares it byte for byte with its encoder, refuses the events its shape
 rule refuses and the rings its producer would not make, fills and drains a
-ring over many laps and from a second thread, and shows a disabled category
-read neither the clock nor the ring. The initialized region is read through
+ring over many laps and from a second thread, refuses enabled writes after
+the ring's thread identity stops matching before the clock, malformed input
+or ring is inspected, reports an unavailable Monotonic page without making
+it ring loss, and shows a disabled category read neither the clock nor the
+ring even on a foreign thread. The initialized region is read through
 the trace package's own service end (`UserTraceRingView`): the canonical
 header bytes, the capacity it validates, the head and tail it publishes and
 the shared dropped count it reads are the same words LibTessera writes.
@@ -398,8 +401,9 @@ second thread replaces.
 
 compiles every method of the surface to machine code for the gate a native
 image has (`NativeHardwareGate`), as Embedded Swift with `-no-allocations`.
-It also assembles the counter routine for each target, requires exactly one
-counter instruction in it and links it with the library.
+It also assembles the counter and thread-pointer routines for each target,
+requires exactly one counter instruction in the counter routine and links
+both with the library.
 
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 
@@ -432,7 +436,24 @@ the second draw of a seeded generator enters nothing, and the kernel's final
 account names exactly the two generators. It then reads Version, Machine,
 Backend and Session from the system-information page with no kernel entry;
 the Session identifiers are the object identifiers of the process and job
-handles the kernel itself supplied. It
+handles the kernel itself supplied. It initializes three canonical user
+trace rings in shared memory, publishes one bit in the process-wide enable
+bitmap and writes begin, instant, counter, flow and end records through the
+`ThreadTrace` runtime surface with no kernel entry. Moving the process's
+thread pointer to a second control block makes the writer answer wrong
+thread for enabled events before malformed input is inspected, while a
+disabled write still stops at the bitmap; restoring the owner continues the
+same ring. The kernel half
+independently reads the bitmap's exact bits, the canonical headers and
+every record byte: ordered monotonic instants, exact
+category/name/argument payload layout and zeroed record tails in the first
+ring, sixty-four exact instant records in the second, and the second ring's
+shared dropped count of one after a sixty-fifth enabled event is refused as
+full. In a third ring, sixty-four long records are consumed, slot zero is
+reused by a short record and the kernel requires both the exact overwritten
+record and zeroing of the long payload's stale tail. A disabled category
+leaves no record or drop even when the ring is full, and malformed local
+input enters nothing and is not counted as a lost enabled event. It
 then creates an event and an event pair, signals and waits on them, waits
 through a wait-only duplicate that may not signal, names the event and
 reads the name back with `Object.info`, sees a peer close, and runs
@@ -502,7 +523,8 @@ providers, and the memory providers over the kernel's object space,
 address space and composition (`TarwinMM`). A message crosses between the
 process and the kernel through a kernel copy moved with the unprivileged
 accessors. At the end it compares its own record with
-the process's verdict: the log digest, the clock reads, the handle table
+the process's verdict: the log digest, the clock reads, the exact shared
+trace bitmaps, headers, records and full-ring drop counts, the handle table
 holding only the process's borrowed name for itself, every event, channel,
 port, memory object and job the process made reclaimed, and the number of kernel entries
 equal to the number the process's gate counted. The run passes on

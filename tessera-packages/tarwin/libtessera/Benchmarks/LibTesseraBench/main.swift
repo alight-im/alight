@@ -1692,9 +1692,9 @@ do {
 }
 
 // A trace event goes into the thread's ring with no call: a disabled
-// category is one load from the bitmap, an enabled one a clock read through
-// the time page and one 256-byte record, at the same cost whatever the
-// ring's capacity.
+// category is one load from the bitmap, an enabled one an owner-token
+// comparison, a clock read through the time page and one 256-byte record,
+// at the same cost whatever the ring's capacity.
 do {
   let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
   page.initializeMemory(as: UInt8.self, repeating: 0)
@@ -1717,11 +1717,14 @@ do {
           if let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(bitmap)),
             let time = TimePage(page: UnsafeRawBufferPointer(page)),
             var ring = ThreadTraceRing(
-              region: region, capacity: UInt64(capacity), enables: enables, clock: time)
+              region: region, capacity: UInt64(capacity), thread: 7,
+              enables: enables, clock: time)
           {
             measure("trace event, category disabled (\(capacity) slots)", iterations: iterations) {
               i in
-              if ring.counter(category, name: name, value: Int64(i)) == .stored { decoded &+= 1 }
+              if ring.counter(category, name: name, value: Int64(i), currentThread: 7) == .stored {
+                decoded &+= 1
+              }
             }
             let bit = Int(category.bit(of: enables.bitCount))
             bitmap[bit / 8] |= 1 << UInt8(bit % 8)
@@ -1730,10 +1733,14 @@ do {
               // The trace service stays one record behind.
               tail.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(
                 UInt64(i), ordering: .releasing)
-              if ring.counter(category, name: name, value: Int64(i)) == .stored { decoded &+= 1 }
+              if ring.counter(category, name: name, value: Int64(i), currentThread: 7) == .stored {
+                decoded &+= 1
+              }
             }
             measure("trace ring attach (\(capacity) slots)", iterations: iterations) { _ in
-              if let attached = ThreadTraceRing(attaching: region, enables: enables, clock: time) {
+              if let attached = ThreadTraceRing(
+                attaching: region, thread: 7, enables: enables, clock: time)
+              {
                 decoded &+= attached.produced
               }
             }

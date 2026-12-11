@@ -119,7 +119,7 @@ final class SharedVirtualTests: XCTestCase {
 
   func testADevicePageRequestIsServicedLikeACpuFault() {
     let host = Host()
-    let client = mappedClient(host)
+    var client = mappedClient(host)
     guard let map = client.process.pointee.initialMap else { return XCTFail("no address space") }
     guard bind(host, client) != nil else { return XCTFail("bind") }
     // A read request publishes read-only, as a processor's read fault
@@ -134,6 +134,22 @@ final class SharedVirtualTests: XCTestCase {
     let write = serve(host, device: 9, pasid: 4, process: map,
       address: base, write: true, execute: false)
     XCTAssertEqual(write?.permission, .mapWritable)
+    // A writable device answer grants write authority without a processor
+    // publication or a later kernel observation. The grant itself is write
+    // evidence of exactly the requested base page.
+    let deviceWrittenObject = client.create(pages: 1).first
+    let deviceWrittenBase = base + page
+    XCTAssertEqual(client.map(deviceWrittenObject, pages: 1, at: deviceWrittenBase).status, 0)
+    let deviceWrite = serve(host, device: 9, pasid: 4, process: map,
+      address: deviceWrittenBase, write: true, execute: false)
+    XCTAssertEqual(deviceWrite?.permission, .mapWritable)
+    guard let deviceWritten = host.memory.pointee.mappedPage(at: deviceWrittenBase, in: map)
+    else { return XCTFail("no device-written mapping") }
+    let deviceWriteDirty = host.memory.pointee.serialized {
+      host.composition.pointee.objects.pageDebugState(
+        deviceWritten.object, page: deviceWritten.page)?.dirty
+    } ?? nil
+    XCTAssertEqual(deviceWriteDirty, true)
     let execute = serve(host, device: 9, pasid: 4, process: map,
       address: base, write: false, execute: true)
     XCTAssertEqual(execute?.permission, .exception)

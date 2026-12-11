@@ -497,3 +497,292 @@ private func agreesWithAPageModel<Format: TranslationFormat>(
     Rv64TranslationFormat(sv57: true, svvptc: false, svnapot: false, svpbmt: false),
     kinds: [(.rv64Page2MiB, 2 << 20)], seed: 0x57)
 }
+
+@Test func x64DirtyTrackedLeavesRecordAndRearmWriteEvidence() {
+  let format = X64TranslationFormat(la57: false, paBits: 46, page1GiB: true, dirtyTracking: true)
+  let physical = UInt64(7) << 30
+  for depth in 0...2 {
+    let entry = format.leaf(
+      TranslationLeaf(physical: physical, writable: true, executable: false),
+      depth: depth, grouped: false)
+    #expect(entry != 0)
+    #expect(entry & X64TranslationEvidence.accessedBit != 0)
+    #expect(entry & X64TranslationEvidence.dirtyBit == 0)
+    #expect(entry & 0x800 != 0)
+    #expect(format.decode(entry, depth: depth, index: 0)?.leaf.dirtyState == .clean)
+    #expect(
+      format.accessDirtyFaultTransition(
+        entry, depth: depth, access: .write, cause: .permission) == 0)
+
+    let dirty = x64DirtyAfterWriteEntry(entry, level: UInt8(depth), la57: false, paBits: 46)
+    #expect(format.decode(dirty, depth: depth, index: 0)?.leaf.dirtyState == .dirty)
+    let rearmed = format.clearingLeafDirty(dirty, depth: depth)
+    #expect(rearmed == entry)
+    #expect(format.decode(rearmed, depth: depth, index: 0)?.leaf.dirtyState == .clean)
+  }
+
+  let device = format.leaf(
+    TranslationLeaf(
+      physical: physical, writable: true, executable: false, cachePolicy: .device),
+    depth: 0, grouped: false)
+  #expect(format.decode(device, depth: 0, index: 0)?.leaf.dirtyState == .untracked)
+  let executable = format.leaf(
+    TranslationLeaf(physical: physical, writable: false, executable: true),
+    depth: 0, grouped: false)
+  #expect(format.decode(executable, depth: 0, index: 0)?.leaf.dirtyState == .untracked)
+}
+
+@Test func rv64DirtyTrackedLeavesUseTheArchitecturalFaultTransition() {
+  let format = Rv64TranslationFormat(
+    sv57: false, svvptc: true, svnapot: true, svpbmt: true, dirtyTracking: true)
+  let physical = UInt64(7) << 30
+  for depth in 0...2 {
+    let entry = format.leaf(
+      TranslationLeaf(physical: physical, writable: true, executable: false),
+      depth: depth, grouped: false)
+    #expect(entry != 0)
+    #expect(entry & RvPageTableAccessDirty.accessed != 0)
+    #expect(entry & RvPageTableAccessDirty.dirty == 0)
+    #expect(entry & RvPageTableAccessDirty.dirtyTracked != 0)
+    #expect(format.decode(entry, depth: depth, index: 0)?.leaf.dirtyState == .clean)
+
+    #expect(
+      format.accessDirtyFaultTransition(
+        entry, depth: depth, access: .write, cause: .permission) == 0)
+    let dirty = format.accessDirtyFaultTransition(
+      entry, depth: depth, access: .write, cause: .translation)
+    #expect(dirty != 0)
+    #expect(dirty & RvPageTableAccessDirty.dirty != 0)
+    #expect(format.decode(dirty, depth: depth, index: 0)?.leaf.dirtyState == .dirty)
+    let rearmed = format.clearingLeafDirty(dirty, depth: depth)
+    #expect(rearmed == entry)
+  }
+
+  let executable = format.leaf(
+    TranslationLeaf(physical: physical, writable: false, executable: true),
+    depth: 0, grouped: false)
+  #expect(format.decode(executable, depth: 0, index: 0)?.leaf.dirtyState == .untracked)
+}
+
+@Test func aarch64DirtyTrackedLeavesUseTheDirectPermissionFaultTransition() {
+  let format = Aarch64TranslationFormat(
+    layout: .direct, tagging: true, dirtyTracking: true)
+  #expect(format.dirtyTracking)
+  let physical = UInt64(7) << 30
+  for depth in 0...1 {
+    let entry = format.leaf(
+      TranslationLeaf(physical: physical, writable: true, executable: false),
+      depth: depth, grouped: false)
+    #expect(entry != 0)
+    #expect(format.decode(entry, depth: depth, index: 0)?.leaf.writable == true)
+    #expect(format.decode(entry, depth: depth, index: 0)?.leaf.dirtyState == .clean)
+
+    #expect(
+      format.accessDirtyFaultTransition(
+        entry, depth: depth, access: .write, cause: .translation) == 0)
+    let dirty = format.accessDirtyFaultTransition(
+      entry, depth: depth, access: .write, cause: .permission)
+    #expect(dirty != 0)
+    #expect(format.decode(dirty, depth: depth, index: 0)?.leaf.dirtyState == .dirty)
+    let rearmed = format.clearingLeafDirty(dirty, depth: depth)
+    #expect(rearmed == entry)
+
+    // After an aging scan clears the access flag, a write's first
+    // translation-class accounting fault restores only that flag. Because
+    // the clean DBM form is architecturally AP-read-only, the resumed write
+    // then takes the separate permission fault whose transition is dirty.
+    let aged = format.clearingLeafAccess(entry, depth: depth)
+    #expect(aged != entry)
+    let accessRestored = format.accessDirtyFaultTransition(
+      aged, depth: depth, access: .write, cause: .translation)
+    #expect(accessRestored == entry)
+    #expect(
+      format.accessDirtyFaultTransition(
+        aged, depth: depth, access: .execute, cause: .translation) == 0)
+  }
+
+  let tagged = format.leaf(
+    TranslationLeaf(physical: physical, writable: true, executable: false, tagged: true),
+    depth: 0, grouped: false)
+  #expect(format.decode(tagged, depth: 0, index: 0)?.leaf.dirtyState == .clean)
+
+  let indirect = Aarch64TranslationFormat(
+    layout: .guarded, tagging: false, dirtyTracking: true)
+  #expect(!indirect.dirtyTracking)
+  let untracked = indirect.leaf(
+    TranslationLeaf(physical: physical, writable: true, executable: false),
+    depth: 0, grouped: false)
+  #expect(indirect.decode(untracked, depth: 0, index: 0)?.leaf.dirtyState == .untracked)
+}
+
+private func leafSlot<Format: TranslationFormat>(
+  table: borrowing UserPageTable<Format>, memory: borrowing TableMemory<Format>, address: UInt64
+) -> Slot? {
+  var physical = table.root
+  var depth = table.format.levels - 1
+  while true {
+    let shift = table.format.pageShift + table.format.indexBits * depth
+    let index = Int((address >> UInt64(shift)) & UInt64((1 << table.format.indexBits) - 1))
+    guard let entries = memory.tables[physical] else { return nil }
+    let entry = entries[index]
+    guard table.format.kind(entry, depth: depth) == .table, depth > 0 else {
+      return Slot(table: physical, index: index)
+    }
+    physical = table.format.tablePhysical(entry)
+    depth -= 1
+  }
+}
+
+@Test func dirtyEvidenceScansConsumeBeforeRearmingAndRefuseLoss() {
+  let format = X64TranslationFormat(la57: false, paBits: 46, page1GiB: false, dirtyTracking: true)
+  var memory = TableMemory(format: format)
+  guard var table = UserPageTable(format: format, memory: &memory) else {
+    Issue.record("no dirty-scan root")
+    return
+  }
+  let virtual = UInt64(1) << 40
+  let physical = UInt64(9) << 30
+  #expect(
+    table.publish(
+      virtual: virtual,
+      leaf: TranslationLeaf(physical: physical, writable: true, executable: false),
+      memory: &memory) == .done)
+  guard let slot = leafSlot(table: table, memory: memory, address: virtual) else {
+    Issue.record("no dirty-scan leaf slot")
+    return
+  }
+  let clean = memory.tables[slot.table]![slot.index]
+  #expect(format.decode(clean, depth: 0, index: slot.index)?.leaf.dirtyState == .clean)
+  let dirty = x64DirtyAfterWriteEntry(clean, level: 0, la57: false, paBits: 46)
+  memory.tables[slot.table]![slot.index] = dirty
+
+  var evidence: [(virtual: UInt64, physical: UInt64, size: UInt64, dirty: Bool)] = []
+  #expect(
+    table.collectAccessAndDirtyEvidence(memory: &memory) { virtual, physical, size, _, dirty in
+      evidence.append((virtual, physical, size, dirty))
+      return true
+    } == .done)
+  #expect(evidence.count == 1)
+  #expect(evidence.first?.virtual == virtual)
+  #expect(evidence.first?.physical == physical)
+  #expect(evidence.first?.size == UInt64(1) << 12)
+  #expect(evidence.first?.dirty == true)
+  #expect(memory.tables[slot.table]![slot.index] == format.clearingLeafAccess(clean, depth: 0))
+
+  memory.tables[slot.table]![slot.index] = dirty
+  #expect(
+    table.collectAccessAndDirtyEvidence(memory: &memory) { _, _, _, _, _ in false } == .refused)
+  #expect(memory.tables[slot.table]![slot.index] == dirty)
+
+  var consumed: [(virtual: UInt64, physical: UInt64, size: UInt64)] = []
+  #expect(
+    table.consumeDirtyEvidence(
+      base: virtual, size: UInt64(1) << 12, memory: &memory
+    ) { virtual, physical, size in
+      consumed.append((virtual, physical, size))
+      return true
+    } == .done)
+  #expect(consumed.count == 1)
+  #expect(consumed.first?.virtual == virtual)
+  #expect(memory.tables[slot.table]![slot.index] == clean)
+
+  // The table editor itself fails closed rather than discarding live write
+  // evidence in either write revocation or removal.
+  memory.tables[slot.table]![slot.index] = dirty
+  #expect(
+    table.revokeWrite(base: virtual, size: UInt64(1) << 12, memory: &memory) == .refused)
+  #expect(
+    table.consumeDirtyEvidence(
+      base: virtual, size: UInt64(1) << 12, memory: &memory
+    ) { _, _, _ in true } == .done)
+  #expect(
+    table.revokeWrite(base: virtual, size: UInt64(1) << 12, memory: &memory) == .done)
+  #expect(memory.tables[slot.table]![slot.index] != 0)
+
+  let destroyed = table.destroy(memory: &memory)
+  #expect(destroyed)
+  #expect(memory.violations == [])
+}
+
+@Test func rv64EvidenceScansRearmDirtyBeforeAgingAccess() {
+  let format = Rv64TranslationFormat(
+    sv57: false, svvptc: true, svnapot: false, svpbmt: true, dirtyTracking: true)
+  var memory = TableMemory(format: format)
+  guard var table = UserPageTable(format: format, memory: &memory) else {
+    Issue.record("no rv64 dirty-scan root")
+    return
+  }
+  let virtual = UInt64(1) << 40
+  let physical = UInt64(5) << 30
+  #expect(
+    table.publish(
+      virtual: virtual,
+      leaf: TranslationLeaf(physical: physical, writable: true, executable: false),
+      memory: &memory) == .done)
+  guard let slot = leafSlot(table: table, memory: memory, address: virtual) else {
+    Issue.record("no rv64 dirty-scan leaf slot")
+    return
+  }
+  let clean = memory.tables[slot.table]![slot.index]
+  let dirty = rvDirtyAfterWriteEntry(clean, level: 0, sv57: false)
+  #expect(dirty != 0)
+  memory.tables[slot.table]![slot.index] = dirty
+
+  var sawDirty = false
+  #expect(
+    table.collectAccessAndDirtyEvidence(memory: &memory) { _, _, _, _, dirty in
+      sawDirty = dirty
+      return true
+    } == .done)
+  #expect(sawDirty)
+  let rearmedAndAged = memory.tables[slot.table]![slot.index]
+  #expect(rearmedAndAged & RvPageTableAccessDirty.accessed == 0)
+  #expect(rearmedAndAged & RvPageTableAccessDirty.dirty == 0)
+  #expect(rearmedAndAged & RvPageTableAccessDirty.dirtyTracked != 0)
+
+  // The scan leaves the architectural Svade state machine armed: a read
+  // restores only access evidence, while a write is both access and write
+  // evidence in one accounting transition.
+  let afterRead = format.accessDirtyFaultTransition(
+    rearmedAndAged, depth: 0, access: .read, cause: .translation)
+  #expect(afterRead == clean)
+  let afterWrite = format.accessDirtyFaultTransition(
+    rearmedAndAged, depth: 0, access: .write, cause: .translation)
+  #expect(afterWrite == dirty)
+
+  let destroyed = table.destroy(memory: &memory)
+  #expect(destroyed)
+  #expect(memory.violations == [])
+}
+
+@Test func softwareDirtyFaultTransitionsUpdateLiveLeaves() {
+  let format = Rv64TranslationFormat(
+    sv57: false, svvptc: true, svnapot: false, svpbmt: false, dirtyTracking: true)
+  var memory = TableMemory(format: format)
+  guard var table = UserPageTable(format: format, memory: &memory) else {
+    Issue.record("no accounting-fault root")
+    return
+  }
+  let virtual = UInt64(1) << 40
+  let physical = UInt64(9) << 30
+  #expect(
+    table.publish(
+      virtual: virtual,
+      leaf: TranslationLeaf(physical: physical, writable: true, executable: false),
+      memory: &memory) == .done)
+  guard let slot = leafSlot(table: table, memory: memory, address: virtual) else {
+    Issue.record("no accounting-fault leaf slot")
+    return
+  }
+  #expect(
+    table.consumeAccessDirtyFault(
+      virtual: virtual, access: .read, cause: .translation, memory: &memory) == .unchanged)
+  #expect(
+    table.consumeAccessDirtyFault(
+      virtual: virtual, access: .write, cause: .translation, memory: &memory) == .done)
+  let entry = memory.tables[slot.table]![slot.index]
+  #expect(format.decode(entry, depth: 0, index: slot.index)?.leaf.dirtyState == .dirty)
+  #expect(memory.violations == [])
+  let destroyed = table.destroy(memory: &memory)
+  #expect(destroyed)
+}

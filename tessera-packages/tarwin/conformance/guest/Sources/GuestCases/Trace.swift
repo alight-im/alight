@@ -622,14 +622,14 @@ private struct UserRing: ~Copyable {
   /// A write by `thread` whose category, name and arguments are `category`
   /// bytes, `name` bytes and `arguments` bytes of a pattern.
   mutating func write(
-    thread: UInt64, at instant: UInt64, _ kind: UserTraceKind, value: UInt64 = 0,
-    phase: UInt8 = 0, category: UInt64, name: UInt64, arguments: UInt64 = 0
+    enabled: Bool = true, thread: UInt64, at instant: UInt64, _ kind: UserTraceKind,
+    value: UInt64 = 0, phase: UInt8 = 0, category: UInt64, name: UInt64, arguments: UInt64 = 0
   ) -> UserTraceWriteResult {
     let memory = memory
     let tail = tail
     var published = head
     let result = producer.write(
-      enabled: true, currentThread: thread, { instant }, kind, value, phase,
+      enabled: enabled, currentThread: thread, { instant }, kind, value, phase,
       category, { categoryByte($0) }, name, { nameByte($0) }, arguments, { argumentByte($0) },
       tail: { tail },
       writeByte: { slot, index, byte in
@@ -843,6 +843,13 @@ private func userRing(_ checks: inout Observations, actors: Int) {
   checks.expect(
     filled && overflow == .full && ring.producer.dropped == 1 && ring.head == capacity && kept,
     "a full ring drops the new event, counts it and keeps the oldest unread record")
+  let fullProduced = ring.producer.produced
+  let disabledFull = ring.write(enabled: false, thread: 7, at: 300, .end, category: 1, name: 0)
+  let invalidFull = ring.write(thread: 7, at: 300, .end, category: 1, name: 1)
+  checks.expect(
+    disabledFull == .disabled && invalidFull == .invalid && ring.producer.produced == fullProduced
+      && ring.head == capacity && ring.producer.dropped == 1,
+    "a full ring still counts neither a disabled event nor malformed input as loss")
   ring.tail = capacity &+ 1
   let ahead = ring.write(thread: 7, at: 300, .end, category: 1, name: 0)
   checks.expect(

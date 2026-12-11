@@ -146,6 +146,22 @@ extension KernelMemorySpace {
       guard unsafe composition.pointee.backingProviders != nil else {
         return fault.origin == .user ? .exception(failure) : .copyFault(failure)
       }
+      // Access/dirty accounting is not a backing transaction: the leaf is
+      // already present and writable in capability. Consuming it before the
+      // director prevents a clean dirty-tracked encoding from being planned
+      // and republished unchanged forever.
+      switch translations.consumeAccessDirtyFault(
+        slot: faultSlot, fault: fault, objects: unsafe composition.pointee.objects,
+        addressSpace: spaces[faultSlot])
+      {
+      case .done:
+        syncTranslationTableMemory(slot: faultSlot, translations: translations)
+        return .resume
+      case .unchanged:
+        break
+      case .noMemory, .invalid, .refused:
+        return .tablesRefused
+      }
       let lookup = unsafe virtMemoryFaultLookup(
         at: fault.address, in: spaces[faultSlot], objects: composition.pointee.objects)
       let request = VirtFaultRequest(
@@ -187,6 +203,14 @@ extension KernelMemorySpace {
               case .cpu:
                 guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
                 let size = UInt64(unsafe composition.pointee.objects.pageSize)
+                if scope != .executeConsumers,
+                  !translations.consumeDirtyEvidence(
+                    slot: slot, base: entry.virtualAddress, size: size,
+                    objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+                {
+                  syncTranslationTableMemory(slot: slot, translations: translations)
+                  return false
+                }
                 let done: Bool
                 switch scope {
                 case .allConsumers:
@@ -413,6 +437,14 @@ extension KernelMemorySpace {
               case .cpu:
                 guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
                 let size = UInt64(unsafe composition.pointee.objects.pageSize)
+                if scope != .executeConsumers,
+                  !translations.consumeDirtyEvidence(
+                    slot: slot, base: entry.virtualAddress, size: size,
+                    objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+                {
+                  syncTranslationTableMemory(slot: slot, translations: translations)
+                  return false
+                }
                 let done: Bool
                 switch scope {
                 case .allConsumers:

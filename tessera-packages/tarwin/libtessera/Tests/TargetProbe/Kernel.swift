@@ -1753,6 +1753,276 @@ func processVerdict() -> UInt64 {
 
 let userPassVerdict: UInt64 = 0x5441_5257_494e_4f4b
 
+/// The canonical user-trace wire constants of Tarwin section 28.2, repeated
+/// here rather than imported from LibTessera so the kernel half's comparison
+/// is evidence independent of the implementation the process ran.
+enum ProbeTraceWire {
+  static let magic: UInt32 = 0x5254_5554
+  static let version: UInt16 = 1
+  static let recordBytes = 256
+  static let kindOffset = 1
+  static let categoryCountOffset = 3
+  static let nameCountOffset = 4
+  static let phaseOffset = 5
+  static let argumentCountOffset = 6
+  static let monotonicOffset = 8
+  static let valueOffset = 16
+  static let payloadOffset = 32
+  static let pageBytes: UInt64 = 4096
+  static let headOffset: UInt64 = 64
+  static let tailOffset: UInt64 = 128
+  static let droppedOffset: UInt64 = 192
+  static let recordsOffset: UInt64 = 4096
+}
+
+/// One byte of the process's memory, with an unreadable byte being probe
+/// harness failure rather than trace evidence.
+func traceUserByte(_ address: UInt64) -> UInt8 {
+  guard let byte = unprivileged().loadUserByte(from: address) else {
+    fail("LIBTESSERA-PROBE-FAILED trace memory unreadable\n")
+  }
+  return byte
+}
+
+func traceUser16(_ address: UInt64) -> UInt16 {
+  UInt16(traceUserByte(address)) | UInt16(traceUserByte(address + 1)) << 8
+}
+
+func traceUser32(_ address: UInt64) -> UInt32 {
+  UInt32(traceUserByte(address)) | UInt32(traceUserByte(address + 1)) << 8
+    | UInt32(traceUserByte(address + 2)) << 16 | UInt32(traceUserByte(address + 3)) << 24
+}
+
+func traceUser64(_ bytes: UnsafeRawBufferPointer, _ offset: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<8 { value |= UInt64(bytes[offset + index]) << (index * 8) }
+  return value
+}
+
+func traceUser16(_ bytes: UnsafeRawBufferPointer, _ offset: Int) -> UInt16 {
+  UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
+}
+
+/// Whether the two 64-byte control blocks the process used as owner and
+/// foreign trace identities retain exactly their invariant self pointers.
+func traceThreadControlBlocksValid() -> Bool {
+  let start = imageBase() + Published.traceThreadControlBlockOffset
+  for slot in 0..<2 {
+    let block = start + UInt64(slot * 64)
+    guard let selfPointer = unprivileged().loadUserWord(from: block),
+      selfPointer == block
+    else { return false }
+    for byte in 8..<64 {
+      guard traceUserByte(block + UInt64(byte)) == 0 else { return false }
+    }
+  }
+  return true
+}
+
+/// Whether the bitmap is exactly the probe's publication: every word zero
+/// except the one bit of the enabled category.
+func traceEnableMapValid() -> Bool {
+  let base = imageBase() + Published.traceEnableMapOffset
+  let bit = Script.traceEnableBit()
+  for word in 0..<(Published.traceEnableMapBytes / 8) {
+    guard let value = unprivileged().loadUserWord(from: base + UInt64(word * 8)) else {
+      fail("LIBTESSERA-PROBE-FAILED trace bitmap unreadable\n")
+    }
+    let expected: UInt64 = word == Int(bit >> 6) ? 1 << (bit & 63) : 0
+    guard value == expected else { return false }
+  }
+  return true
+}
+
+/// Whether one canonical record is byte-for-byte the event the process was
+/// scripted to write. `name` and `arguments` supply the expected bytes when
+/// their counts are nonzero; a count of zero compares no bytes of either.
+func traceRecordMatches(
+  ringOffset: UInt64, _ index: UInt64, kind: UInt8, name: StaticString, nameCount: Int,
+  arguments: StaticString, argumentCount: Int, phase: UInt8, value: UInt64,
+  previousTime: inout UInt64
+) -> Bool {
+  let address = imageBase() + ringOffset + ProbeTraceWire.recordsOffset
+    + index * UInt64(ProbeTraceWire.recordBytes)
+  var storage = InlineArray<256, UInt8>(repeating: 0)
+  var loaded = false
+  withUnsafeMutableBytes(of: &storage) { bytes in
+    loaded = unprivileged().loadUserBytes(from: address, into: bytes)
+  }
+  guard loaded else { fail("LIBTESSERA-PROBE-FAILED trace record unreadable\n") }
+  return withUnsafeBytes(of: &storage) { bytes in
+    let record = UnsafeRawBufferPointer(bytes)
+    let category = Script.traceCategory
+    guard record[0] == 1,
+      record[ProbeTraceWire.kindOffset] == kind, record[2] == 0,
+      record[ProbeTraceWire.categoryCountOffset] == UInt8(category.utf8CodeUnitCount),
+      record[ProbeTraceWire.nameCountOffset] == UInt8(nameCount),
+      record[ProbeTraceWire.phaseOffset] == phase,
+      traceUser16(record, ProbeTraceWire.argumentCountOffset) == UInt16(argumentCount),
+      traceUser64(record, 24) == 0
+    else { return false }
+    let time = traceUser64(record, ProbeTraceWire.monotonicOffset)
+    guard time != 0, time >= previousTime else { return false }
+    previousTime = time
+    guard traceUser64(record, ProbeTraceWire.valueOffset) == value else { return false }
+
+    var at = ProbeTraceWire.payloadOffset
+    for index in 0..<category.utf8CodeUnitCount {
+      guard record[at + index] == category.utf8Start[index] else { return false }
+    }
+    at += category.utf8CodeUnitCount
+    for index in 0..<nameCount {
+      guard record[at + index] == name.utf8Start[index] else { return false }
+    }
+    at += nameCount
+    for index in 0..<argumentCount {
+      guard record[at + index] == arguments.utf8Start[index] else { return false }
+    }
+    at += argumentCount
+    for index in at..<ProbeTraceWire.recordBytes where record[index] != 0 { return false }
+    return true
+  }
+}
+
+/// Whether one ring's first page is exactly the canonical header: the fixed
+/// fields named by the format and zero everywhere outside the three counter
+/// words. The counter values themselves are checked separately because the
+/// probe rings expect different histories.
+func traceHeaderValid(_ base: UInt64) -> Bool {
+  guard traceUser32(base) == ProbeTraceWire.magic,
+    traceUser16(base + 4) == ProbeTraceWire.version,
+    traceUser16(base + 6) == UInt16(ProbeTraceWire.recordBytes),
+    traceUser32(base + 8) == UInt32(Published.traceRingCapacity),
+    traceUser32(base + 12) == 0
+  else { return false }
+  for offset in 16..<Int(ProbeTraceWire.pageBytes) {
+    if (64..<72).contains(offset) || (128..<136).contains(offset)
+      || (192..<200).contains(offset)
+    {
+      continue
+    }
+    guard traceUserByte(base + UInt64(offset)) == 0 else { return false }
+  }
+  return true
+}
+
+/// Whether every record slot after `produced` remains the zeroed memory ring
+/// initialization published, with no stale or accidental bytes beyond the
+/// exact records the process wrote.
+func traceUnusedSlotsZero(_ base: UInt64, after produced: UInt64) -> Bool {
+  var slot = produced
+  while slot < Published.traceRingCapacity {
+    let first = base + ProbeTraceWire.recordsOffset + slot * UInt64(ProbeTraceWire.recordBytes)
+    for byte in 0..<ProbeTraceWire.recordBytes {
+      guard traceUserByte(first + UInt64(byte)) == 0 else { return false }
+    }
+    slot += 1
+  }
+  return true
+}
+
+/// Whether the second ring holds exactly capacity instant records and its
+/// shared header counts the one enabled event the full ring could not take.
+func traceFullRingValid() -> Bool {
+  let base = imageBase() + Published.traceFullRingOffset
+  guard traceHeaderValid(base) else { return false }
+  guard let head = unprivileged().loadUserWord(from: base + ProbeTraceWire.headOffset),
+    let tail = unprivileged().loadUserWord(from: base + ProbeTraceWire.tailOffset),
+    let dropped = unprivileged().loadUserWord(from: base + ProbeTraceWire.droppedOffset)
+  else { fail("LIBTESSERA-PROBE-FAILED trace header unreadable\n") }
+  guard head == Published.traceRingCapacity, tail == 0, dropped == 1 else { return false }
+  var previous: UInt64 = 0
+  for index in 0..<Published.traceRingCapacity {
+    guard traceRecordMatches(
+      ringOffset: Published.traceFullRingOffset,
+      index, kind: 3, name: Script.traceInstantName,
+      nameCount: Script.traceInstantName.utf8CodeUnitCount,
+      arguments: Script.traceArguments, argumentCount: 0, phase: 0, value: 0,
+      previousTime: &previous)
+    else { return false }
+  }
+  return true
+}
+
+/// Whether reuse of consumed slot zero overwrote it with exactly the short
+/// instant record while the consumed long records behind it remain byte-exact.
+/// The rewritten slot is last in time even though it is first in memory.
+func traceReuseRingValid() -> Bool {
+  let base = imageBase() + Published.traceReuseRingOffset
+  guard traceHeaderValid(base) else { return false }
+  guard let head = unprivileged().loadUserWord(from: base + ProbeTraceWire.headOffset),
+    let tail = unprivileged().loadUserWord(from: base + ProbeTraceWire.tailOffset),
+    let dropped = unprivileged().loadUserWord(from: base + ProbeTraceWire.droppedOffset)
+  else { fail("LIBTESSERA-PROBE-FAILED trace header unreadable\n") }
+  guard head == Published.traceRingCapacity + 1, tail == Published.traceRingCapacity,
+    dropped == 0
+  else { return false }
+  var previous: UInt64 = 0
+  for index in 1..<Published.traceRingCapacity {
+    guard traceRecordMatches(
+      ringOffset: Published.traceReuseRingOffset,
+      index, kind: 3, name: Script.traceLongInstantName,
+      nameCount: Script.traceLongInstantName.utf8CodeUnitCount,
+      arguments: Script.traceArguments,
+      argumentCount: Script.traceArguments.utf8CodeUnitCount,
+      phase: 0, value: 0, previousTime: &previous)
+    else { return false }
+  }
+  return traceRecordMatches(
+    ringOffset: Published.traceReuseRingOffset,
+    0, kind: 3, name: Script.traceInstantName,
+    nameCount: Script.traceInstantName.utf8CodeUnitCount,
+    arguments: Script.traceArguments, argumentCount: 0, phase: 0, value: 0,
+    previousTime: &previous)
+}
+
+/// Independent kernel evidence of the no-entry trace surface: the bitmap's
+/// exact bits, the canonical header and producer/consumer/dropped words, and
+/// one exact record of each kind in publication order.
+func traceEvidenceValid() -> Bool {
+  guard traceThreadControlBlocksValid(), traceEnableMapValid() else { return false }
+  let base = imageBase() + Published.traceRingOffset
+  guard traceHeaderValid(base) else { return false }
+  guard let head = unprivileged().loadUserWord(from: base + ProbeTraceWire.headOffset),
+    let tail = unprivileged().loadUserWord(from: base + ProbeTraceWire.tailOffset),
+    let dropped = unprivileged().loadUserWord(from: base + ProbeTraceWire.droppedOffset)
+  else { fail("LIBTESSERA-PROBE-FAILED trace header unreadable\n") }
+  guard head == Script.traceEventCount, tail == 0, dropped == 0 else { return false }
+
+  var previous: UInt64 = 0
+  return traceRecordMatches(
+    ringOffset: Published.traceRingOffset,
+    0, kind: 1, name: Script.traceSliceName, nameCount: Script.traceSliceName.utf8CodeUnitCount,
+    arguments: Script.traceArguments, argumentCount: Script.traceArguments.utf8CodeUnitCount,
+    phase: 0, value: 0, previousTime: &previous)
+    && traceRecordMatches(
+      ringOffset: Published.traceRingOffset,
+      1, kind: 3, name: Script.traceInstantName,
+      nameCount: Script.traceInstantName.utf8CodeUnitCount,
+      arguments: Script.traceArguments, argumentCount: 0, phase: 0, value: 0,
+      previousTime: &previous)
+    && traceRecordMatches(
+      ringOffset: Published.traceRingOffset,
+      2, kind: 4, name: Script.traceCounterName,
+      nameCount: Script.traceCounterName.utf8CodeUnitCount,
+      arguments: Script.traceArguments, argumentCount: 0, phase: 0,
+      value: UInt64(bitPattern: Script.traceCounterValue), previousTime: &previous)
+    && traceRecordMatches(
+      ringOffset: Published.traceRingOffset,
+      3, kind: 5, name: Script.traceFlowName,
+      nameCount: Script.traceFlowName.utf8CodeUnitCount,
+      arguments: Script.traceArguments, argumentCount: 0, phase: 1,
+      value: Script.traceFlowId, previousTime: &previous)
+    && traceRecordMatches(
+      ringOffset: Published.traceRingOffset,
+      4, kind: 2, name: Script.traceSliceName, nameCount: 0,
+      arguments: Script.traceArguments, argumentCount: 0, phase: 0, value: 0,
+      previousTime: &previous)
+    && traceUnusedSlotsZero(base, after: Script.traceEventCount)
+    && traceFullRingValid()
+    && traceReuseRingValid()
+}
+
 /// The process ended on a system-call instruction outside LibTessera
 /// (`TARWIN-S0001`), the probe's planned last step. The verdict it left and
 /// the kernel's own record of its calls must agree.
@@ -1860,6 +2130,12 @@ func processTerminatedForOrigin() -> Never {
   guard state.pointee.randomSeeds == Script.randomSeeds else {
     fail("LIBTESSERA-PROBE-FAILED random seeds differ\n")
   }
+  // The no-entry trace surface left exactly the enabled bitmap, canonical
+  // headers, five one-of-each-kind records, the full ring's dropped count
+  // and the reused slot's overwritten bytes the process was scripted to
+  // publish. Wrong-thread, disabled and malformed writes are absent from
+  // those byte-exact counts rather than represented in them.
+  guard traceEvidenceValid() else { fail("LIBTESSERA-PROBE-FAILED trace ring differs\n") }
   finish(passLine.utf8Start, 0)
 }
 

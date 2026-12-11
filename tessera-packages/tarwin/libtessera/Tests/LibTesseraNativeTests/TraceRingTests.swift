@@ -30,15 +30,21 @@ private final class TraceWorld {
   let bitmap: UnsafeMutableRawBufferPointer
   let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
   let counter = SteppedCounter()
+  /// The composition's opaque identity of the thread the writer belongs to.
+  /// Tests move it to stand for the value a foreign thread would supply.
+  let thread = Atomic<UInt64>(0x5448_5244)
 
-  init(capacity: Int = 64, bitmapBytes: Int = 512, publishTime: Bool = true) {
+  init(capacity: Int = 64, bitmapBytes: Int = 4096, publishTime: Bool = true) {
     self.capacity = capacity
     let bytes = Int(LibTesseraNative.UserTraceRingLayout.regionBytes(capacity: UInt64(capacity)) ?? 0)
     region = .allocate(byteCount: bytes, alignment: 4096)
     // The memory a Memory object is recycled from is not zero: initialization
     // must leave none of it behind.
     region.initializeMemory(as: UInt8.self, repeating: 0xff)
-    bitmap = .allocate(byteCount: bitmapBytes, alignment: 8)
+    // The process-wide publication is a Memory page in the real composition;
+    // keeping the model page-aligned lets the high-level thread surface test
+    // exactly the addresses it would discover from a control block.
+    bitmap = .allocate(byteCount: bitmapBytes, alignment: 4096)
     bitmap.initializeMemory(as: UInt8.self, repeating: 0)
     page.initializeMemory(as: UInt8.self, repeating: 0)
     if let writer = TimePageWriter(freshPage: page), publishTime,
@@ -61,7 +67,7 @@ private final class TraceWorld {
   }
 
   func ring(
-    capacity: UInt64? = nil, bytes: Int? = nil,
+    capacity: UInt64? = nil, bytes: Int? = nil, thread: UInt64? = nil,
     in storage: UnsafeMutableRawBufferPointer? = nil
   ) -> Writer? {
     guard let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(bitmap)),
@@ -72,9 +78,9 @@ private final class TraceWorld {
     guard
       let ring = ThreadTraceRing(
         region: sized, capacity: capacity ?? UInt64(self.capacity),
-        enables: enables, clock: clock)
+        thread: thread ?? self.thread.load(ordering: .relaxed), enables: enables, clock: clock)
     else { return nil }
-    return Writer(ring)
+    return Writer(ring, world: self)
   }
 
   /// The trace service starts or stops recording a category: it sets the
@@ -105,22 +111,31 @@ private typealias Bytes = UnsafeRawBufferPointer
 /// The thread's ring, held where a test expectation can name it.
 private final class Writer {
   private var ring: ThreadTraceRing<SteppedCounter>
-  init(_ ring: consuming ThreadTraceRing<SteppedCounter>) { self.ring = ring }
+  private let world: TraceWorld
+  init(_ ring: consuming ThreadTraceRing<SteppedCounter>, world: TraceWorld) {
+    self.ring = ring
+    self.world = world
+  }
+  private var currentThread: UInt64 { world.thread.load(ordering: .relaxed) }
   var produced: UInt64 { ring.produced }
   var dropped: UInt64 { ring.dropped }
   func enabled(_ category: TraceCategory) -> Bool { ring.enabled(category) }
   func begin(_ category: TraceCategory, name: Bytes, arguments: Bytes = Bytes(start: nil, count: 0))
     -> Outcome
-  { ring.begin(category, name: name, arguments: arguments) }
+  { ring.begin(category, name: name, arguments: arguments, currentThread: currentThread) }
   func instant(
     _ category: TraceCategory, name: Bytes, arguments: Bytes = Bytes(start: nil, count: 0)
-  ) -> Outcome { ring.instant(category, name: name, arguments: arguments) }
-  func end(_ category: TraceCategory) -> Outcome { ring.end(category) }
+  ) -> Outcome {
+    ring.instant(category, name: name, arguments: arguments, currentThread: currentThread)
+  }
+  func end(_ category: TraceCategory) -> Outcome {
+    ring.end(category, currentThread: currentThread)
+  }
   func counter(_ category: TraceCategory, name: Bytes, value: Int64) -> Outcome {
-    ring.counter(category, name: name, value: value)
+    ring.counter(category, name: name, value: value, currentThread: currentThread)
   }
   func flow(_ category: TraceCategory, name: Bytes, flowId: UInt64, phase: FlowPhase) -> Outcome {
-    ring.flow(category, name: name, flowId: flowId, phase: phase)
+    ring.flow(category, name: name, flowId: flowId, phase: phase, currentThread: currentThread)
   }
 }
 
@@ -144,9 +159,12 @@ private func bytes<R>(_ text: [UInt8], _ body: (UnsafeRawBufferPointer) -> R) ->
 /// Whether attaching accepts these bytes, without putting a noncopyable ring
 /// through the generic testing macros.
 private func attaches<C: CounterSource>(
-  to region: UnsafeMutableRawBufferPointer, enables: TraceEnableMap, clock: TimePage<C>
+  to region: UnsafeMutableRawBufferPointer, thread: UInt64 = 1,
+  enables: TraceEnableMap, clock: TimePage<C>
 ) -> Bool {
-  guard let ring = ThreadTraceRing(attaching: region, enables: enables, clock: clock) else {
+  guard let ring = ThreadTraceRing(
+    attaching: region, thread: thread, enables: enables, clock: clock)
+  else {
     return false
   }
   _ = consume ring
@@ -154,9 +172,11 @@ private func attaches<C: CounterSource>(
 }
 
 private func attaches<C: CounterSource>(
-  base: UInt64, enables: TraceEnableMap, clock: TimePage<C>
+  base: UInt64, thread: UInt64 = 1, enables: TraceEnableMap, clock: TimePage<C>
 ) -> Bool {
-  guard let ring = ThreadTraceRing(attachingBase: base, enables: enables, clock: clock) else {
+  guard let ring = ThreadTraceRing(
+    attachingBase: base, thread: thread, enables: enables, clock: clock)
+  else {
     return false
   }
   _ = consume ring
@@ -252,6 +272,40 @@ private func reference(
     #expect(last - first.monotonicNanos == 4_000)
   }
 
+  @Test func anEnabledWriteOnAnotherThreadIsRejectedBeforeAnyWork() throws {
+    let world = TraceWorld()
+    world.record("render")
+    guard let ring = world.ring() else {
+      Issue.record("no ring")
+      return
+    }
+    let owner = world.thread.load(ordering: .relaxed)
+    world.thread.store(owner + 1, ordering: .relaxed)
+    let name = Array("frame".utf8)
+    inCategory("render", { category in
+        // Even malformed content is not inspected: the ownership refusal
+        // follows the enabled bit and precedes timestamp, shape and ring work.
+        #expect(bytes(name) { ring.instant(category, name: $0) } == .wrongThread)
+        let empty = Bytes(start: nil, count: 0)
+        #expect(ring.begin(category, name: empty) == .wrongThread)
+        #expect(world.counter.reads.load(ordering: .relaxed) == 0)
+        #expect(
+          world.written == 0 && ring.produced == 0 && ring.dropped == 0
+            && world.serviceDropped == 0)
+        #expect(world.slot(0).allSatisfy { $0 == 0 })
+      })
+    // The ownership test itself is behind the bitmap: a disabled category
+    // remains the zero-work refusal even when the thread token is wrong.
+    inCategory("off", { category in
+        #expect(bytes(name) { ring.instant(category, name: $0) } == .disabled)
+      })
+    world.thread.store(owner, ordering: .relaxed)
+    inCategory("render", { category in
+        #expect(bytes(name) { ring.instant(category, name: $0) } == .stored)
+      })
+    #expect(world.written == 1 && ring.dropped == 0)
+  }
+
   @Test func aDisabledCategoryCostsOneLookAtTheBitmap() throws {
     let world = TraceWorld()
     guard let ring = world.ring() else {
@@ -301,6 +355,21 @@ private func reference(
         }
         let full = world.slot(0)
         #expect(ring.end(category) == .full && ring.end(category) == .full)
+        // Fullness is reached only after the disabled-bit and shape checks:
+        // neither kind of refusal is an enabled event lost to a full ring.
+        let empty = Bytes(start: nil, count: 0)
+        #expect(ring.begin(category, name: empty) == .invalid)
+        inCategory("off") { off in
+          bytes([120]) { name in
+            #expect(ring.instant(off, name: name) == .disabled)
+          }
+        }
+        // Even at the capacity boundary a foreign thread is refused as a
+        // foreign thread rather than as the owner losing an event.
+        let owner = world.thread.load(ordering: .relaxed)
+        world.thread.store(owner + 1, ordering: .relaxed)
+        #expect(ring.end(category) == .wrongThread)
+        world.thread.store(owner, ordering: .relaxed)
         // The drop is counted where the trace service reads it: the shared
         // header, not the thread's own bookkeeping.
         #expect(
@@ -399,8 +468,10 @@ private func reference(
     }
   }
 
-  @Test func withoutATimeAnEventIsCountedAsDropped() throws {
-    // The kernel has not published the page: no instant can be given.
+  @Test func withoutATimeAnEventIsRefusedWithoutRingLoss() throws {
+    // The kernel has not published the page: no instant can be given. The
+    // synchronous refusal is the evidence; the shared count is exactly for
+    // enabled valid events the ring could not take because it was full.
     let world = TraceWorld(publishTime: false)
     world.record("io")
     guard let ring = world.ring() else {
@@ -409,7 +480,7 @@ private func reference(
     }
     inCategory("io", { category in
         #expect(ring.end(category) == .noTime)
-        #expect(ring.dropped == 1 && world.written == 0)
+        #expect(ring.dropped == 0 && world.serviceDropped == 0 && world.written == 0)
       })
   }
 
@@ -469,14 +540,22 @@ private func reference(
     guard let enables = TraceEnableMap(bitmap: UnsafeRawBufferPointer(world.bitmap)),
       let clock = TimePage(page: UnsafeRawBufferPointer(world.page), counter: world.counter),
       var attached = ThreadTraceRing(
-        attaching: world.region, enables: enables, clock: clock)
+        attaching: world.region, thread: world.thread.load(ordering: .relaxed),
+        enables: enables, clock: clock)
     else {
       Issue.record("the initialized ring was not accepted")
       return
     }
     #expect(attached.produced == 1 && attached.capacity == 64)
     inCategory("render", { category in
-        #expect(bytes(name, { attached.counter(category, name: $0, value: 2) }) == .stored)
+        #expect(
+          bytes(
+            name,
+            {
+              attached.counter(
+                category, name: $0, value: 2,
+                currentThread: world.thread.load(ordering: .relaxed))
+            }) == .stored)
       })
     #expect(world.written == 2 && attached.produced == 2)
     let slot = world.slot(1)

@@ -36,15 +36,19 @@ probe_memory_region:
     ret
 #elif defined(__x86_64__)
     .text
-/* void probe_counter_grant(void): CR4.TSD clear, so RDTSC runs in ring 3.
- * CR4.SMAP and CR4.SMEP stay clear with it: the probe machine is one
- * identity-mapped memory without privileged-access isolation, and the
- * kernel reaches the memory-object backing store of the process image's
- * range directly. */
+/* void probe_counter_grant(void): CR4.TSD clear, so RDTSC runs in ring 3,
+ * and CR4.FSGSBASE set, so the process can establish the control block its
+ * trace writer reads back. CR4.SMAP and CR4.SMEP stay clear with them: the
+ * probe machine is one identity-mapped memory without privileged-access
+ * isolation, and the kernel reaches the memory-object backing store of the
+ * process image's range directly. */
     .globl probe_counter_grant
 probe_counter_grant:
     mov %cr4, %rax
     and $~(4 | (1 << 20) | (1 << 21)), %rax
+    /* CR4.FSGSBASE lets the process establish its TCB for the trace-token
+     * probe without adding a thread-control call to this one-thread machine. */
+    or $(1 << 16), %rax
     mov %rax, %cr4
     ret
 /* uint64_t probe_port_in(uint64_t port); void probe_port_out(port, value):

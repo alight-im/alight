@@ -141,21 +141,27 @@ public struct ProtectionKeyAdmission: @unchecked Sendable {
     _ hardware: Hardware
   ) -> ProtectionKeyCPUAdmissionOutcome {
     guard !machineFailed else { return .machineFailed }
-    guard hardware.cpuCount == cpuCount, let cpu = hardware.currentCPU(), cpu >= 0,
-      cpu < cpuCount
-    else {
+    guard hardware.cpuCount == cpuCount else { return .compositionRefused }
+
+    // CPU identity is stable only with interrupts masked. Reading it before
+    // the mask can attribute the claim and postactivation proof to a CPU the
+    // thread has already left, permanently consuming that CPU's exact-once
+    // slot without activating it. Mask first, then use that one stable
+    // identity for the claim, activation and after-proof.
+    let interruptState = hardware.maskInterrupts()
+    guard let cpu = hardware.currentCPU(), cpu >= 0, cpu < cpuCount else {
+      hardware.restoreInterrupts(interruptState)
       return .compositionRefused
     }
     let bit = UInt64(1) << UInt64(cpu % 64)
     let word = unsafe (bitmap + cpu / 64)
     let claimed = unsafe word.pointee.bitwiseOrSeqCst(bit).oldValue & bit != 0
-    guard !claimed else { return .alreadyClaimed }
-
-    let interruptState = hardware.maskInterrupts()
-    var installed = false
-    if hardware.currentCPU() == cpu {
-      installed = hardware.installWritesClosed() && hardware.currentCPU() == cpu
+    guard !claimed else {
+      hardware.restoreInterrupts(interruptState)
+      return .alreadyClaimed
     }
+
+    let installed = hardware.installWritesClosed() && hardware.currentCPU() == cpu
     hardware.restoreInterrupts(interruptState)
 
     guard installed else {

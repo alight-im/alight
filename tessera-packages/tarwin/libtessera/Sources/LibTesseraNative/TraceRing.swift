@@ -184,6 +184,8 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
   private let droppedWord: UnsafeMutablePointer<Atomic<UInt64>>
   private let enables: TraceEnableMap
   private let clock: TimePage<C>
+  /// The composition's opaque identity of the one thread allowed to write.
+  private let thread: UInt64
   /// Events written so far.
   public private(set) var produced: UInt64
 
@@ -194,8 +196,14 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     case stored
     /// The trace service has not made room; the event is counted as dropped.
     case full
-    /// The time page could not give `Monotonic`; counted as dropped.
+    /// The time page could not give `Monotonic`. The event did not reach
+    /// the ring, but only fullness counts in the ring's shared dropped
+    /// count; the synchronous result is the caller's evidence for a retry.
     case noTime
+    /// An enabled write was attempted on a thread other than the ring's
+    /// owner. It is rejected before timestamp, content or ring work and is
+    /// not an event lost to the ring.
+    case wrongThread
     /// The event is not one a record can hold: an empty or overlong name,
     /// or arguments longer than the record has room for.
     case invalid
@@ -203,14 +211,16 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
 
   /// Initialize `region` as this thread's canonical trace ring of
   /// `capacity` records: the kernel has created and mapped the ring's
-  /// Memory object, and this composition is what initializes it. The whole
-  /// region is zeroed before the header is written, so a slot no event has
-  /// reached never shows the trace service what the memory held before.
-  /// Nil when the capacity is not one a ring may have, the region is not
-  /// page-aligned or does not hold the whole ring.
+  /// Memory object, and this composition is what initializes it. `thread`
+  /// is the composition's opaque identity of the only thread whose
+  /// writes the writer may accept. The whole region is zeroed before the
+  /// header is written, so a slot no event has reached never shows the
+  /// trace service what the memory held before. Nil when the capacity is
+  /// not one a ring may have, the region is not page-aligned or does not
+  /// hold the whole ring.
   public init?(
     region: UnsafeMutableRawBufferPointer, capacity: UInt64,
-    enables: TraceEnableMap, clock: TimePage<C>
+    thread: UInt64, enables: TraceEnableMap, clock: TimePage<C>
   ) {
     guard UserTraceRingLayout.initialize(region: region, capacity: capacity),
       let base = region.baseAddress
@@ -230,6 +240,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     droppedWord = dropped
     self.enables = enables
     self.clock = clock
+    self.thread = thread
     produced = 0
   }
 
@@ -241,7 +252,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
   /// the bytes are not a canonical initialized ring or the region is short.
   public init?(
     attaching region: UnsafeMutableRawBufferPointer,
-    enables: TraceEnableMap, clock: TimePage<C>
+    thread: UInt64, enables: TraceEnableMap, clock: TimePage<C>
   ) {
     guard let base = region.baseAddress,
       UInt(bitPattern: base) % UInt(UserTraceRingLayout.pageBytes) == 0,
@@ -265,6 +276,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     droppedWord = dropped
     self.enables = enables
     self.clock = clock
+    self.thread = thread
     produced = head.pointee.load(ordering: .acquiring)
   }
 
@@ -272,10 +284,10 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
   /// whose exact extent is read from the ring's own header. This is the
   /// companion of `threadTraceAddresses()`: the runtime record supplies the
   /// base once at thread start, and the already initialized header supplies
-  /// the capacity. Nil when the base is not page-aligned or its header is
-  /// not canonical.
+  /// the capacity. Nil when the base is not page-aligned, its header is not
+  /// canonical.
   public init?(
-    attachingBase baseAddress: UInt64, enables: TraceEnableMap, clock: TimePage<C>
+    attachingBase baseAddress: UInt64, thread: UInt64, enables: TraceEnableMap, clock: TimePage<C>
   ) {
     guard baseAddress != 0, baseAddress % UserTraceRingLayout.pageBytes == 0,
       let base = UnsafeMutableRawPointer(bitPattern: UInt(baseAddress))
@@ -286,12 +298,12 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     else { return nil }
     self.init(
       attaching: UnsafeMutableRawBufferPointer(start: base, count: Int(bytes)),
-      enables: enables, clock: clock)
+      thread: thread, enables: enables, clock: clock)
   }
 
-  /// Events of enabled categories that were not written: the ring was full
-  /// or the time page could not give the instant. Read from the shared
-  /// header, where the trace service reads it.
+  /// Enabled valid events of the owning thread that were not written
+  /// because the ring was full. Read from the shared header, where the
+  /// trace service reads it.
   public var dropped: UInt64 { droppedWord.pointee.load(ordering: .relaxed) }
 
   /// Count one enabled event that did not reach the ring, in the shared
@@ -309,56 +321,70 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
   @inline(__always)
   public mutating func begin(
     _ category: TraceCategory, name: UnsafeRawBufferPointer,
-    arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
+    arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0),
+    currentThread: UInt64
   ) -> Outcome {
     guard enables.isEnabled(category) else { return .disabled }
-    return write(.begin, category, name: name, arguments: arguments, value: 0, phase: 0)
+    return write(
+      .begin, category, name: name, arguments: arguments, value: 0, phase: 0,
+      currentThread: currentThread)
   }
 
   /// `Trace.end`: closes the innermost open slice of the category.
   @inline(__always)
-  public mutating func end(_ category: TraceCategory) -> Outcome {
+  public mutating func end(_ category: TraceCategory, currentThread: UInt64) -> Outcome {
     guard enables.isEnabled(category) else { return .disabled }
     let none = UnsafeRawBufferPointer(start: nil, count: 0)
-    return write(.end, category, name: none, arguments: none, value: 0, phase: 0)
+    return write(
+      .end, category, name: none, arguments: none, value: 0, phase: 0,
+      currentThread: currentThread)
   }
 
   /// `Trace.instant`.
   @inline(__always)
   public mutating func instant(
     _ category: TraceCategory, name: UnsafeRawBufferPointer,
-    arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
+    arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0),
+    currentThread: UInt64
   ) -> Outcome {
     guard enables.isEnabled(category) else { return .disabled }
-    return write(.instant, category, name: name, arguments: arguments, value: 0, phase: 0)
+    return write(
+      .instant, category, name: name, arguments: arguments, value: 0, phase: 0,
+      currentThread: currentThread)
   }
 
   /// `Trace.counter`.
   @inline(__always)
   public mutating func counter(
-    _ category: TraceCategory, name: UnsafeRawBufferPointer, value: Int64
+    _ category: TraceCategory, name: UnsafeRawBufferPointer, value: Int64,
+    currentThread: UInt64
   ) -> Outcome {
     guard enables.isEnabled(category) else { return .disabled }
     return write(
       .counter, category, name: name, arguments: UnsafeRawBufferPointer(start: nil, count: 0),
-      value: UInt64(bitPattern: value), phase: 0)
+      value: UInt64(bitPattern: value), phase: 0, currentThread: currentThread)
   }
 
   /// `Trace.flow`: links slices across threads and processes by `flowId`.
   @inline(__always)
   public mutating func flow(
-    _ category: TraceCategory, name: UnsafeRawBufferPointer, flowId: UInt64, phase: FlowPhase
+    _ category: TraceCategory, name: UnsafeRawBufferPointer, flowId: UInt64, phase: FlowPhase,
+    currentThread: UInt64
   ) -> Outcome {
     guard enables.isEnabled(category) else { return .disabled }
     return write(
       .flow, category, name: name, arguments: UnsafeRawBufferPointer(start: nil, count: 0),
-      value: flowId, phase: UInt8(phase.rawValue))
+      value: flowId, phase: UInt8(phase.rawValue), currentThread: currentThread)
   }
 
   private mutating func write(
     _ kind: UserTraceRecord.Kind, _ category: TraceCategory, name: UnsafeRawBufferPointer,
-    arguments: UnsafeRawBufferPointer, value: UInt64, phase: UInt8
+    arguments: UnsafeRawBufferPointer, value: UInt64, phase: UInt8, currentThread: UInt64
   ) -> Outcome {
+    // Ownership follows the enabled-bit test exactly: a disabled write is
+    // still one bitmap load, while an enabled foreign-thread write does no
+    // timestamp, content or ring work and is never a dropped event.
+    guard currentThread == thread else { return .wrongThread }
     let nameCount = name.count
     guard nameCount <= UserTraceRecord.maximumName, (nameCount == 0) == (kind == .end),
       wireValidUTF8(name),
@@ -378,10 +404,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
       now = clock.read(.monotonic)
       if now != nil { break }
     }
-    guard let now else {
-      countDropped()
-      return .noTime
-    }
+    guard let now else { return .noTime }
     let start = Int(produced & (capacity - 1)) * UserTraceRecord.byteCount
     let record = UnsafeMutableRawBufferPointer(
       rebasing: slots[start..<start + UserTraceRecord.byteCount])
@@ -428,17 +451,20 @@ public struct ThreadTrace<C: CounterSource>: ~Copyable {
 
   /// Nil when either address is zero or misaligned, the bitmap cannot be a
   /// canonical enable map, or the ring bytes are not an initialized canonical
-  /// ring. `ringBase` and `enableMapBase` normally come once from
-  /// `LibTessera.threadTraceAddresses()`.
+  /// ring, or the calling thread has no Tarwin control block whose address
+  /// can be its ownership token. `ringBase` and `enableMapBase` normally
+  /// come once from `LibTessera.threadTraceAddresses()`.
   public init?(clock: TimePage<C>, ringBase: UInt64, enableMapBase: UInt64) {
-    guard ringBase != 0, enableMapBase != 0,
+    let thread = currentArchitecturalThreadToken()
+    guard thread != 0, ringBase != 0, enableMapBase != 0,
       enableMapBase % UserTraceRingLayout.pageBytes == 0,
       let bitmapBase = UnsafeRawPointer(bitPattern: UInt(enableMapBase))
     else { return nil }
     let bitmap = UnsafeRawBufferPointer(
       start: bitmapBase, count: Int(ThreadTraceConfiguration.enableMapBytes))
     guard let enables = TraceEnableMap(bitmap: bitmap),
-      let ring = ThreadTraceRing(attachingBase: ringBase, enables: enables, clock: clock)
+      let ring = ThreadTraceRing(
+        attachingBase: ringBase, thread: thread, enables: enables, clock: clock)
     else { return nil }
     self.ring = ring
   }
@@ -449,29 +475,37 @@ public struct ThreadTrace<C: CounterSource>: ~Copyable {
     category: TraceCategory, name: UnsafeRawBufferPointer,
     arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
   ) -> ThreadTraceRing<C>.Outcome {
-    ring.begin(category, name: name, arguments: arguments)
+    ring.begin(
+      category, name: name, arguments: arguments,
+      currentThread: currentArchitecturalThreadToken())
   }
 
   public mutating func traceEnd(category: TraceCategory) -> ThreadTraceRing<C>.Outcome {
-    ring.end(category)
+    ring.end(category, currentThread: currentArchitecturalThreadToken())
   }
 
   public mutating func traceInstant(
     category: TraceCategory, name: UnsafeRawBufferPointer,
     arguments: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
   ) -> ThreadTraceRing<C>.Outcome {
-    ring.instant(category, name: name, arguments: arguments)
+    ring.instant(
+      category, name: name, arguments: arguments,
+      currentThread: currentArchitecturalThreadToken())
   }
 
   public mutating func traceCounter(
     category: TraceCategory, name: UnsafeRawBufferPointer, value: Int64
   ) -> ThreadTraceRing<C>.Outcome {
-    ring.counter(category, name: name, value: value)
+    ring.counter(
+      category, name: name, value: value,
+      currentThread: currentArchitecturalThreadToken())
   }
 
   public mutating func traceFlow(
     category: TraceCategory, name: UnsafeRawBufferPointer, flowId: UInt64, phase: FlowPhase
   ) -> ThreadTraceRing<C>.Outcome {
-    ring.flow(category, name: name, flowId: flowId, phase: phase)
+    ring.flow(
+      category, name: name, flowId: flowId, phase: phase,
+      currentThread: currentArchitecturalThreadToken())
   }
 }

@@ -119,6 +119,10 @@ extension Host.Machine: MemoryPressureHost {
 /// present, table, writable, executable, and bit 4 marking a 2 MiB leaf at
 /// depth 1, as x64's large-page bit does.
 struct PlainFormat: TranslationFormat {
+  let dirtyTracking: Bool
+
+  init(dirtyTracking: Bool = false) { self.dirtyTracking = dirtyTracking }
+
   var newEntryNeedsInvalidation: Bool { false }
   var architecture: MemoryArchitecture { .x64 }
   var pageShift: Int { 12 }
@@ -140,30 +144,46 @@ struct PlainFormat: TranslationFormat {
   func leaf(_ leaf: TranslationLeaf, depth: Int, grouped: Bool) -> UInt64 {
     guard !grouped, !leaf.tagged else { return 0 }
     let policy = UInt64(leaf.cachePolicy.rawValue) << 6
+    let tracked = dirtyTracking && leaf.writable && !leaf.executable && leaf.cachePolicy != .device
+    guard leaf.dirtyState == .untracked || tracked else { return 0 }
+    var entry: UInt64
     switch depth {
     case 0:
-      return leaf.physical | 1 | policy | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
+      entry = leaf.physical | 1 | policy | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
     case 1:
       guard leaf.physical & (2 * 1024 * 1024 - 1) == 0 else { return 0 }
-      return leaf.physical | 1 | 0x10 | policy | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+      entry = leaf.physical | 1 | 0x10 | policy | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
         | 0x200
     default: return 0
     }
+    if tracked {
+      entry |= 0x800
+      if leaf.dirtyState == .dirty { entry |= 0x400 }
+    }
+    return entry
   }
   func decode(_ entry: UInt64, depth: Int, index: Int) -> (leaf: TranslationLeaf, grouped: Bool)? {
     guard kind(entry, depth: depth) == .leaf else { return nil }
+    var dirtyState = TranslationDirtyState.untracked
+    if dirtyTracking && entry & 0x804 == 0x804 {
+      dirtyState = entry & 0x400 != 0 ? .dirty : .clean
+    }
     return (
       TranslationLeaf(
         physical: entry & ~0xFFF, writable: entry & 4 != 0, executable: entry & 8 != 0,
         cachePolicy: MemoryCachePolicy(rawValue: UInt8((entry >> 6) & 3)) ?? .writeBack,
-        tagged: false), false
+        tagged: false, dirtyState: dirtyState), false
     )
   }
   func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x200 != 0 }
   func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x200) }
+  func clearingLeafDirty(_ entry: UInt64, depth: Int) -> UInt64 {
+    guard entry & 0xC00 == 0xC00 else { return 0 }
+    return entry & ~UInt64(0x400)
+  }
 
   func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
-    (old ^ new) & ~UInt64(4 | 8 | 0x200) != 0
+    (old ^ new) & ~UInt64(4 | 8 | 0x200 | 0x400 | 0x800) != 0
   }
 }
 
@@ -485,7 +505,8 @@ final class Host: @unchecked Sendable {
     shares: Int = 64, mappingsPerSpace: Int = 16, threads: Int = 8, userWords: Int = 2048,
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
     compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
-    compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil
+    compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil,
+    dirtyTracking: Bool = false
   ) {
     self.filePager = filePager
     tableFrames = TableFrames(frames: tableFrameCount)
@@ -553,10 +574,12 @@ final class Host: @unchecked Sendable {
         internalObjects: slab(MemoryComposition.InternalObject.self, objectCount),
         backingProviders: backingProviders(
           compressedSlots: compressedSlotCount, compressedShards: compressedShardCount,
-          compressedPoolAccounting: compressedPoolAccounting, filePager: filePager)))
+          compressedPoolAccounting: compressedPoolAccounting, filePager: filePager,
+          dirtyTracking: dirtyTracking)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
     translations = HostTranslations(
-      format: PlainFormat(), frameBase: Host.frameBase, records: translationRecords,
+      format: PlainFormat(dirtyTracking: dirtyTracking), frameBase: Host.frameBase,
+      records: translationRecords,
       translations: slab(UserTranslations<PlainFormat>.self, processes),
       tables: slab(HostTables.self, processes))!
     memory.initialize(
@@ -589,7 +612,8 @@ final class Host: @unchecked Sendable {
   /// the production components over host memory.
   private func backingProviders(
     compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int,
-    compressedPoolAccounting: CompressedPoolAccounting?, filePager: TestFilePager?
+    compressedPoolAccounting: CompressedPoolAccounting?, filePager: TestFilePager?,
+    dirtyTracking: Bool
   ) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
@@ -657,7 +681,8 @@ final class Host: @unchecked Sendable {
       },
       matchTable: table.baseAddress!, zstdWorkspace: workspace.baseAddress!,
       pinFilePage: filePager?.pinPage, unpinFilePage: filePager?.unpinPage,
-      upgradeFilePage: filePager?.upgradePage, compressedPoolAccounting: compressedPoolAccounting)
+      upgradeFilePage: filePager?.upgradePage, writableTranslationsTrackDirty: dirtyTracking,
+      compressedPoolAccounting: compressedPoolAccounting)
   }
 
   /// A page fault of a thread of `process`, as its trap handler takes it.

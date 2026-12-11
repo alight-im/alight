@@ -1,7 +1,7 @@
 import Foundation
 import TarwinABI
 import TarwinMM
-import TarwinMemoryKernel
+@testable import TarwinMemoryKernel
 import TarwinSyscall
 import XCTest
 
@@ -40,6 +40,76 @@ final class TranslationTests: XCTestCase {
       return true
     }
     return false
+  }
+
+  /// Set the table format's dirty bit on the leaf that translates
+  /// `physical`, as hardware does when a processor writes through it.
+  private func markDirty(_ host: Host, physical: UInt64) -> Bool {
+    for offset in stride(from: 0, to: host.tableFrames.ram.count, by: 8) {
+      var entry = host.tableFrames.ram.load(fromByteOffset: offset, as: UInt64.self)
+      guard entry & 1 != 0, entry & ~UInt64(0xFFF) == physical, entry & 0x800 != 0
+      else { continue }
+      entry |= 0x400
+      host.tableFrames.ram.storeBytes(of: entry, toByteOffset: offset, as: UInt64.self)
+      return true
+    }
+    return false
+  }
+
+  private func createAnonymousObject(_ host: Host, pages: Int) -> MemoryObjectHandle? {
+    let created: MemoryObjectHandle?? = host.memory.pointee.serialized {
+      host.composition.pointee.objects.create(kind: .anonymous, pages: pages)
+    }
+    return created ?? nil
+  }
+
+  private func mapObjectDirect(
+    _ host: Host, _ client: Client, _ object: MemoryObjectHandle, at address: UInt64,
+    protection: MemoryProtection, writeRight: Bool
+  ) -> Bool {
+    guard let name = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: name)
+    else { return false }
+    let placed: UInt64?? = host.memory.pointee.serialized {
+      host.memory.pointee.withAddressSpace(slot) {
+        $0.map(
+          space: host.composition.pointee.objects, object: object, objectOffset: 0,
+          size: Host.pageSize, fixedBase: nil, dynamicBase: address,
+          protection: protection, writeRight: writeRight, executeRight: false)
+      }
+    }
+    return (placed ?? nil) == address
+  }
+
+  func testDirtyTrackingKeepsResolutionCleanAndCollectsHardwareWriteEvidence() {
+    let host = Host(dirtyTracking: true)
+    let client = Client(host)
+    guard let object = createAnonymousObject(host, pages: 1),
+      mapObjectDirect(host, client, object, at: base, protection: .readWrite, writeRight: true)
+    else {
+      XCTFail("setup")
+      return
+    }
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    guard let leaf = host.translation(client.process, base) else {
+      XCTFail("the fault published nothing")
+      return
+    }
+    // Exact write evidence means resolving the write fault is not itself
+    // proof that the frame has been written.
+    XCTAssertEqual(leaf.dirtyState, .clean)
+    let dirtyBeforeWrite = host.memory.pointee.serialized {
+      host.composition.pointee.objects.pageDebugState(object, page: 0)?.dirty
+    } ?? nil
+    XCTAssertEqual(dirtyBeforeWrite, false)
+
+    XCTAssertTrue(markDirty(host, physical: leaf.physical))
+    XCTAssertTrue(host.memory.pointee.collectMemoryAccesses(translations: host.translations))
+    let dirtyAfterScan = host.memory.pointee.serialized {
+      host.composition.pointee.objects.pageDebugState(object, page: 0)?.dirty
+    } ?? nil
+    XCTAssertEqual(dirtyAfterScan, true)
+    XCTAssertEqual(host.translation(client.process, base)?.dirtyState, .clean)
   }
 
   func testAccessAgingUsesHardwareEvidenceInPublishedTables() {

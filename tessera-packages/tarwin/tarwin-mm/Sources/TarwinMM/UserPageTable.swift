@@ -22,6 +22,21 @@ public enum TranslationEntryKind: UInt8, Equatable, Sendable {
   case leaf = 2
 }
 
+/// Write evidence of one translation grain. `untracked` is the historical
+/// conservative form: memory management accounts a writable publication as
+/// written because the architecture entry cannot distinguish later writes.
+/// `clean` and `dirty` are the two states of a dirty-tracked writable leaf:
+/// publication starts clean, hardware or the architecture's accounting fault
+/// makes the first write dirty, and a memory-management scan consumes dirty
+/// evidence by re-arming the leaf to clean. The state belongs to the whole
+/// leaf's translation grain; a large leaf's dirty evidence is not evidence of
+/// which constituent base page was written.
+public enum TranslationDirtyState: UInt8, Equatable, Sendable {
+  case untracked = 0
+  case clean = 1
+  case dirty = 2
+}
+
 /// What one leaf grants, independent of its size and encoding. `physical`
 /// is the address of the entry's own extent.
 public struct TranslationLeaf: Equatable, Sendable {
@@ -31,16 +46,23 @@ public struct TranslationLeaf: Equatable, Sendable {
   public var cachePolicy: MemoryCachePolicy
   /// The page carries memory tags (§13.11).
   public var tagged: Bool
+  /// Write evidence ownership of this translation. A format whose dirty
+  /// tracking is enabled publishes writable ordinary data leaves in `clean`
+  /// form even when the caller leaves this field `untracked`; explicit state
+  /// is for decoding and reconstructing an existing leaf.
+  public var dirtyState: TranslationDirtyState
 
   public init(
     physical: UInt64, writable: Bool, executable: Bool,
-    cachePolicy: MemoryCachePolicy = .writeBack, tagged: Bool = false
+    cachePolicy: MemoryCachePolicy = .writeBack, tagged: Bool = false,
+    dirtyState: TranslationDirtyState = .untracked
   ) {
     self.physical = physical
     self.writable = writable
     self.executable = executable
     self.cachePolicy = cachePolicy
     self.tagged = tagged
+    self.dirtyState = dirtyState
   }
 }
 
@@ -94,6 +116,38 @@ public protocol TranslationFormat {
   /// bits and the architecture's reserved or implemented bits — is kept.
   /// The result must differ from `entry` whenever `leafAccessed` is true.
   func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64
+  /// Whether this format publishes writable ordinary data leaves in
+  /// dirty-tracked form. This is an encoding-mode fact of the format, never
+  /// silent degradation: a caller can require exact write evidence only when
+  /// it is true. Device memory, executable memory and permission-indirect
+  /// aarch64 tables remain untracked because the architecture has no such
+  /// ordinary-writable encoding for them.
+  var dirtyTracking: Bool { get }
+  /// The same dirty-tracked leaf re-armed clean after memory management has
+  /// consumed its write evidence. Every translation, permission, memory type,
+  /// tag bit, access bit and software bit is preserved. Zero is refusal: an
+  /// untracked leaf must never silently acquire tracking after writes software
+  /// did not observe.
+  func clearingLeafDirty(_ entry: UInt64, depth: Int) -> UInt64
+  /// The exact entry transition represented by an architecture access/dirty
+  /// accounting fault, or zero when `access`/`cause` is not explained by the
+  /// current entry's evidence state alone. x64 has no software transition
+  /// because its walker always updates the bits; aarch64 uses the direct
+  /// dirty-state permission fault; rv64 uses the Svade translation fault whose
+  /// enabled-Svadu form is the same architectural state machine.
+  func accessDirtyFaultTransition(
+    _ entry: UInt64, depth: Int, access: PageFaultAccess, cause: PageFaultCause
+  ) -> UInt64
+}
+
+extension TranslationFormat {
+  /// Formats without a dirty-state encoding are conservatively untracked.
+  /// They must not invent write evidence or an accounting-fault transition.
+  public var dirtyTracking: Bool { false }
+  public func clearingLeafDirty(_ entry: UInt64, depth: Int) -> UInt64 { 0 }
+  public func accessDirtyFaultTransition(
+    _ entry: UInt64, depth: Int, access: PageFaultAccess, cause: PageFaultCause
+  ) -> UInt64 { 0 }
 }
 
 /// The memory behind a translation table. `table` arguments are the
@@ -394,11 +448,49 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
           continue
         }
         if found.entry == new { return .unchanged }
+        // Publication input is owner intent, not evidence of whether writes
+        // already happened. Replacing a leaf whose machine dirty state is
+        // still live would erase that state; the owner must consume it first
+        // (or replay the exact dirty leaf through a split/reconstruction).
+        guard old.leaf.dirtyState != .dirty else { return .refused }
         return replace(
           &memory, table: found.table, index: position, depth: 0, base: base, old: found.entry,
           new: new, oldKind: .leaf) ? .done : .refused
       }
     }
+  }
+
+  /// Consume one architecture access/dirty accounting fault in place.
+  /// `.done` means the entry now contains the exact architectural transition
+  /// and the faulting instruction may be resumed. `.unchanged` means the
+  /// fault is not such an accounting fault — there is no leaf, the entry is
+  /// not in the state the architecture would update, or the access is a real
+  /// permission/translation failure — so the ordinary fault resolver must
+  /// classify it. `.refused` is table corruption or a gated-writer refusal.
+  ///
+  /// The update is deliberately performed before object-fault resolution: a
+  /// dirty-state fault already proves that the mapping and leaf grant the
+  /// write, so resolving backing again could republish the still-clean form
+  /// and make the instruction fault forever. The edit is a live leaf edit
+  /// with the same invalidation discipline as every other rights/evidence
+  /// change.
+  public mutating func consumeAccessDirtyFault<Memory: TranslationTableMemory & ~Copyable>(
+    virtual: UInt64, access: PageFaultAccess, cause: PageFaultCause,
+    memory: inout Memory
+  ) -> TranslationEditResult {
+    lastLoads = 0
+    lastStores = 0
+    guard inUserRange(virtual, pageSize), let found = walk(&memory, virtual),
+      found.kind == .leaf
+    else { return .unchanged }
+    let position = index(virtual, depth: found.depth)
+    let updated = format.accessDirtyFaultTransition(
+      found.entry, depth: found.depth, access: access, cause: cause)
+    guard updated != 0 else { return .unchanged }
+    let base = virtual & ~(span(depth: found.depth) - 1)
+    return replace(
+      &memory, table: found.table, index: position, depth: found.depth, base: base,
+      old: found.entry, new: updated, oldKind: .leaf) ? .done : .refused
   }
 
   /// Add the `depth` tables missing below the invalid entry (`table`,
@@ -649,6 +741,13 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
         outcome = .refused
         break
       }
+      if operation == .remove || operation.write {
+        // Removal and write withdrawal are the edits after which no dirty-
+        // tracked writable encoding remains. The owner must consume dirty
+        // evidence first; this table layer has nowhere to put that fact and
+        // refuses rather than losing a write.
+        guard decoded.leaf.dirtyState != .dirty else { outcome = .refused; break }
+      }
       if operation != .remove {
         let writes = operation.write && decoded.leaf.writable
         let executes = operation.execute && decoded.leaf.executable
@@ -681,7 +780,15 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
       }
       if operation != .remove {
         var leaf = decoded.leaf
-        if operation.write { leaf.writable = false }
+        if operation.write {
+          // Dirty evidence cannot be discarded by a permission edit. The
+          // translation owner must consume and re-arm it first; only a clean
+          // tracked leaf may end its tracking ownership as it becomes
+          // read-only.
+          guard leaf.dirtyState != .dirty else { outcome = .refused; break }
+          leaf.writable = false
+          leaf.dirtyState = .untracked
+        }
         if operation.execute { leaf.executable = false }
         let new = format.leaf(leaf, depth: found.depth, grouped: false)
         guard new != 0 else { outcome = .refused; break }
@@ -875,6 +982,35 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
   public mutating func clearAccessedLeaves<Memory: TranslationTableMemory & ~Copyable>(
     memory: inout Memory, visit: (UInt64, UInt64, UInt64) -> Void
   ) -> TranslationEditResult {
+    scanLeafEvidence(memory: &memory, consumeDirty: false) { virtual, physical, size, accessed, _ in
+      if accessed { visit(virtual, physical, size) }
+      return true
+    }
+  }
+
+  /// Collect access and dirty evidence in one table walk. The visitor receives
+  /// `(virtual, physical, size, accessed, dirty)` for every leaf that carried
+  /// either kind of evidence. `dirty` is the evidence of the whole translation
+  /// grain named by `size`: for a large leaf it means a write somewhere in
+  /// that grain, never which constituent base page was written. The leaf is
+  /// re-armed clean in the same serialized scan, so a later write is observed
+  /// again; an untracked leaf never has its write state inferred.
+  ///
+  /// Access aging may use the narrower `clearAccessedLeaves` without consuming
+  /// dirty evidence. Consumers that need both must use this scan: running the
+  /// two scans separately would cost a second walk and could erase the race
+  /// between evidence collection and re-arming.
+  public mutating func collectAccessAndDirtyEvidence<Memory: TranslationTableMemory & ~Copyable>(
+    memory: inout Memory,
+    visit: (UInt64, UInt64, UInt64, Bool, Bool) -> Bool
+  ) -> TranslationEditResult {
+    scanLeafEvidence(memory: &memory, consumeDirty: true, visit: visit)
+  }
+
+  private mutating func scanLeafEvidence<Memory: TranslationTableMemory & ~Copyable>(
+    memory: inout Memory, consumeDirty: Bool,
+    visit: (UInt64, UInt64, UInt64, Bool, Bool) -> Bool
+  ) -> TranslationEditResult {
     lastLoads = 0
     lastStores = 0
     var tables = InlineArray<5, UInt64>(repeating: 0)
@@ -905,21 +1041,91 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
         bases[level] = entryBase
         next[level] = 0
       case .leaf:
-        guard format.leafAccessed(entry, depth: level) else { continue }
+        let accessed = format.leafAccessed(entry, depth: level)
+        guard accessed || consumeDirty else { continue }
         guard let decoded = format.decode(entry, depth: level, index: position) else {
           return .refused
         }
-        let cleared = format.clearingLeafAccess(entry, depth: level)
-        guard cleared != entry, store(&memory, tables[level], position, level, cleared) else {
+        let dirty = consumeDirty && decoded.leaf.dirtyState == .dirty
+        guard accessed || dirty else { continue }
+        var cleared = entry
+        // Re-arm dirty before access aging clears the access bit: rv64's
+        // architectural re-arm contract requires the accessed-plus-dirty form
+        // a write update produces. Neither operation alters the other's bit.
+        if dirty {
+          let rearmed = format.clearingLeafDirty(cleared, depth: level)
+          guard rearmed != 0, rearmed != cleared else { return .refused }
+          cleared = rearmed
+        }
+        if accessed {
+          let aged = format.clearingLeafAccess(cleared, depth: level)
+          guard aged != cleared else { return .refused }
+          cleared = aged
+        }
+        // Consume the evidence before re-arming it. A consumer refusal leaves
+        // this leaf's dirty state intact; failing after the store would make
+        // the same write invisible to every later epoch.
+        guard visit(entryBase, decoded.leaf.physical, span(depth: level), accessed, dirty),
+          cleared != entry, store(&memory, tables[level], position, level, cleared)
+        else {
           return .refused
         }
         changed = true
-        visit(entryBase, decoded.leaf.physical, span(depth: level))
       }
     }
     guard changed else { return .unchanged }
     memory.invalidate(base: 0, size: UInt64(1) << UInt64(format.userBits), tables: false)
     return .done
+  }
+
+  /// Consume and re-arm dirty evidence of every dirty-tracked leaf whose
+  /// translation intersects `[base, base + size)`. The visitor receives the
+  /// whole leaf grain `(virtual, physical, size)`, not merely the overlap,
+  /// because one large leaf's dirty bit cannot name a constituent base page.
+  /// False from the visitor leaves that leaf's evidence intact and fails the
+  /// scan. Entries outside the range are neither decoded nor changed. This is
+  /// the evidence-consume step required before write authority or the whole
+  /// translation is withdrawn: aarch64 and x64 have no ordinary read-only
+  /// leaf encoding that can carry their live dirty bit onward.
+  public mutating func consumeDirtyEvidence<Memory: TranslationTableMemory & ~Copyable>(
+    base: UInt64, size: UInt64, memory: inout Memory,
+    visit: (UInt64, UInt64, UInt64) -> Bool
+  ) -> TranslationEditResult {
+    lastLoads = 0
+    lastStores = 0
+    guard inUserRange(base, size) else { return .invalid }
+    let end = base + size
+    var address = base
+    var staleBase: UInt64 = 0
+    var staleEnd: UInt64 = 0
+    var outcome = TranslationEditResult.unchanged
+    while address < end {
+      guard let found = walk(&memory, address) else { return .refused }
+      let extent = span(depth: found.depth)
+      let entryBase = address & ~(extent - 1)
+      if found.kind != .leaf {
+        address = entryBase + extent
+        continue
+      }
+      let position = index(address, depth: found.depth)
+      guard let decoded = format.decode(found.entry, depth: found.depth, index: position)
+      else { return .refused }
+      if decoded.leaf.dirtyState == .dirty {
+        let rearmed = format.clearingLeafDirty(found.entry, depth: found.depth)
+        guard rearmed != 0, rearmed != found.entry,
+          visit(entryBase, decoded.leaf.physical, extent),
+          store(&memory, found.table, position, found.depth, rearmed)
+        else { return .refused }
+        if staleEnd == 0 { staleBase = entryBase }
+        staleEnd = entryBase + extent
+        outcome = .done
+      }
+      address = entryBase + extent
+    }
+    if staleEnd != 0 {
+      memory.invalidate(base: staleBase, size: staleEnd - staleBase, tables: false)
+    }
+    return outcome
   }
 
   // MARK: Reading

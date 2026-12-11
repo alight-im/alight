@@ -21,13 +21,18 @@ private final class AdmissionHardware: ProtectionKeyActivationHardware, @uncheck
 
   private var failingCPUs: Set<Int> = []
   private var migrationTargets: [Int: Int] = [:]
+  private var maskMigrationTargets: [Int: Int] = [:]
   private var installedWhileMasked: [Int: Bool] = [:]
 
-  init(cpuCount: Int, failingCPUs: Set<Int> = [], migrationTargets: [Int: Int] = [:]) {
+  init(
+    cpuCount: Int, failingCPUs: Set<Int> = [], migrationTargets: [Int: Int] = [:],
+    maskMigrationTargets: [Int: Int] = [:]
+  ) {
     self.cpuCount = cpuCount
     maskDepths = [Int](repeating: 0, count: cpuCount)
     self.failingCPUs = failingCPUs
     self.migrationTargets = migrationTargets
+    self.maskMigrationTargets = maskMigrationTargets
   }
 
   private static func encodedCPU(_ cpu: Int) -> UnsafeRawPointer? {
@@ -47,8 +52,12 @@ private final class AdmissionHardware: ProtectionKeyActivationHardware, @uncheck
   }
 
   func maskInterrupts() -> UInt64 {
-    guard let cpu = currentCPU() else { return 0 }
+    guard var cpu = currentCPU() else { return 0 }
     lock.lock()
+    if let target = maskMigrationTargets.removeValue(forKey: cpu) {
+      pthread_setspecific(Self.key, Self.encodedCPU(target))
+      cpu = target
+    }
     let before = maskDepths[cpu]
     maskDepths[cpu] = before + 1
     lock.unlock()
@@ -123,12 +132,16 @@ private final class AdmissionFixture {
   private let bitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>
   private let control: UnsafeMutablePointer<KernelAtomicUInt64>
 
-  init?(cpuCount: Int, failingCPUs: Set<Int> = [], migrationTargets: [Int: Int] = [:]) {
+  init?(
+    cpuCount: Int, failingCPUs: Set<Int> = [], migrationTargets: [Int: Int] = [:],
+    maskMigrationTargets: [Int: Int] = [:]
+  ) {
     guard let words = ProtectionKeyAdmission.bitmapWords(cpuCount: cpuCount) else { return nil }
     bitmap = .allocate(capacity: words)
     control = .allocate(capacity: 1)
     hardware = AdmissionHardware(
-      cpuCount: cpuCount, failingCPUs: failingCPUs, migrationTargets: migrationTargets)
+      cpuCount: cpuCount, failingCPUs: failingCPUs, migrationTargets: migrationTargets,
+      maskMigrationTargets: maskMigrationTargets)
     guard let admission = ProtectionKeyAdmission(
       cpuCount: cpuCount, bitmap: bitmap, control: control)
     else {
@@ -147,10 +160,13 @@ private final class AdmissionFixture {
 
 final class ProtectionKeyAdmissionTests: XCTestCase {
   private func makeFixture(
-    cpuCount: Int, failingCPUs: Set<Int> = [], migrationTargets: [Int: Int] = [:]
+    cpuCount: Int, failingCPUs: Set<Int> = [], migrationTargets: [Int: Int] = [:],
+    maskMigrationTargets: [Int: Int] = [:]
   ) throws -> AdmissionFixture {
     try XCTUnwrap(
-      AdmissionFixture(cpuCount: cpuCount, failingCPUs: failingCPUs, migrationTargets: migrationTargets))
+      AdmissionFixture(
+        cpuCount: cpuCount, failingCPUs: failingCPUs, migrationTargets: migrationTargets,
+        maskMigrationTargets: maskMigrationTargets))
   }
 
   func testAdmissionStorageShapeIsExact() throws {
@@ -270,6 +286,21 @@ final class ProtectionKeyAdmissionTests: XCTestCase {
     XCTAssertFalse(fixture.admission.cpuClaimed(0))
     XCTAssertEqual(foreign.installCount(on: 0), 0)
     XCTAssertFalse(fixture.admission.machineAdmitted)
+    XCTAssertFalse(fixture.admission.machineFailed)
+  }
+
+  /// A migration in the small window before masking must not consume the
+  /// old CPU's exact-once claim. The stable post-mask CPU is the one whose
+  /// activation runs and whose proof is counted.
+  func testMigrationImmediatelyBeforeMaskClaimsTheActualCPU() throws {
+    let fixture = try makeFixture(cpuCount: 2, maskMigrationTargets: [0: 1])
+    fixture.hardware.run(cpu: 0) {
+      XCTAssertEqual(fixture.admission.admitCurrentCPU(fixture.hardware), .admitted)
+    }
+    XCTAssertFalse(fixture.admission.cpuClaimed(0))
+    XCTAssertTrue(fixture.admission.cpuClaimed(1))
+    XCTAssertEqual(fixture.hardware.installCount(on: 0), 0)
+    XCTAssertEqual(fixture.hardware.installCount(on: 1), 1)
     XCTAssertFalse(fixture.admission.machineFailed)
   }
 

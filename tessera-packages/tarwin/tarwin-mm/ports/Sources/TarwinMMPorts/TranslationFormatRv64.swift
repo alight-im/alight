@@ -6,13 +6,15 @@
   /// rv64's user translation for `UserPageTable`: Sv48 or Sv57 over the
   /// lower half, 2 MiB and 1 GiB leaves, and Svnapot 64 KiB runs where the
   /// harts have them (Tarwin.md sections 13.1 and 13.2). Every entry is the
-  /// architecture package's own encoding, with accessed set and, on a
-  /// writable leaf, dirty: a hart without hardware updating faults on a
-  /// leaf that has them clear, the fault that publishes a leaf is the
-  /// access, and the memory manager counts a page as written from the
-  /// moment it is published writable. Later uses are the aging scan's
-  /// evidence: it clears accessed once an epoch, and hardware or the
-  /// access-fault republication path sets it again (decision MM-233).
+  /// architecture package's own encoding. Untracked writable leaves keep the
+  /// conservative already-dirty form because publication is the last certain
+  /// write observation. With dirty tracking enabled they instead carry the
+  /// RSW marker, accessed set and dirty clear: a Svade hart reports the first
+  /// write as a page fault whose software transition sets dirty, while an
+  /// Svadu hart updates it in the walker. Either way the memory manager
+  /// consumes exact write evidence before re-arming the leaf or withdrawing
+  /// its write authority. Access aging uses the same scan in either mode
+  /// (decision MM-233).
   public struct Rv64TranslationFormat: TranslationFormat {
     public let sv57: Bool
     /// A valid entry stored over an invalid one is seen without a fence.
@@ -22,12 +24,20 @@
     /// attributes of the physical range are the memory type of every
     /// mapping of it, and the override bits stay zero.
     public let svpbmt: Bool
+    /// Publish writable ordinary data leaves with the RSW dirty-tracking
+    /// marker, accessed set and dirty clear rather than the conservative
+    /// already-dirty form.
+    public let dirtyTracking: Bool
 
-    public init(sv57: Bool, svvptc: Bool, svnapot: Bool, svpbmt: Bool) {
+    public init(
+      sv57: Bool, svvptc: Bool, svnapot: Bool, svpbmt: Bool,
+      dirtyTracking: Bool = false
+    ) {
       self.sv57 = sv57
       self.svvptc = svvptc
       self.svnapot = svnapot
       self.svpbmt = svpbmt
+      self.dirtyTracking = dirtyTracking
     }
 
     public var architecture: MemoryArchitecture { .rv64 }
@@ -66,7 +76,30 @@
     public func leaf(_ leaf: TranslationLeaf, depth: Int, grouped: Bool) -> UInt64 {
       guard !leaf.tagged, !grouped || (depth == 0 && svnapot) else { return 0 }
       let policy = svpbmt ? leaf.cachePolicy : .writeBack
-      let entry: UInt64
+      let tracked = dirtyTracking && leaf.writable && !leaf.executable && policy != .device
+      guard leaf.dirtyState == .untracked || tracked else { return 0 }
+      var entry: UInt64
+      if tracked {
+        switch depth {
+        case 0 where grouped:
+          entry = rvUserDirtyTrackedNapot64KiBPageCached(
+            leaf.physical & ~UInt64(0xffff), cachePolicy: policy, sv57: sv57)
+        case 0:
+          entry = rvUserDirtyTrackedPageCached(leaf.physical, cachePolicy: policy, sv57: sv57)
+        case 1:
+          entry = rvUserDirtyTrackedLargePageCached(
+            leaf.physical, cachePolicy: policy, level: .page2MiB, sv57: sv57)
+        case 2:
+          entry = rvUserDirtyTrackedLargePageCached(
+            leaf.physical, cachePolicy: policy, level: .page1GiB, sv57: sv57)
+        default: return 0
+        }
+        guard entry != 0 else { return 0 }
+        if leaf.dirtyState == .dirty {
+          entry = rvDirtyAfterWriteEntry(entry, level: UInt8(depth), sv57: sv57)
+        }
+        return entry
+      }
       switch depth {
       case 0 where grouped:
         // Every entry of a run holds the run's address; an entry's own page
@@ -107,10 +140,20 @@
       let grouped = entry >> 63 != 0
       var number = (entry >> 10) & ((UInt64(1) << 44) - 1)
       if grouped { number = (number & ~UInt64(0xf)) | UInt64(index & 0xf) }
+      let writable = entry & 4 != 0
+      let executable = entry & 8 != 0
+      var dirtyState = TranslationDirtyState.untracked
+      if dirtyTracking && writable && !executable && policy != .device {
+        switch rvDirtyTrackingState(of: entry, level: UInt8(depth), sv57: sv57) {
+        case .writableClean: dirtyState = .clean
+        case .writableDirty: dirtyState = .dirty
+        default: return nil
+        }
+      }
       return (
         TranslationLeaf(
-          physical: number << 12, writable: entry & 4 != 0, executable: entry & 8 != 0,
-          cachePolicy: policy),
+          physical: number << 12, writable: writable, executable: executable,
+          cachePolicy: policy, dirtyState: dirtyState),
         grouped
       )
     }
@@ -118,6 +161,24 @@
     public func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x40 != 0 }
 
     public func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x40) }
+
+    public func clearingLeafDirty(_ entry: UInt64, depth: Int) -> UInt64 {
+      rvDirtyRearmedEntry(entry, level: UInt8(depth), sv57: sv57)
+    }
+
+    public func accessDirtyFaultTransition(
+      _ entry: UInt64, depth: Int, access: PageFaultAccess, cause: PageFaultCause
+    ) -> UInt64 {
+      let rvAccess: RvMemoryFaultAccess
+      switch access {
+      case .read: rvAccess = .read
+      case .write: rvAccess = .write
+      case .execute: rvAccess = .execute
+      }
+      let rvCause: RvMemoryFaultCause = cause == .translation ? .translation : .permission
+      return rvAccessDirtyFaultTransition(
+        access: rvAccess, cause: rvCause, leaf: entry, level: UInt8(depth), sv57: sv57)
+    }
 
     public func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
       guard depth >= 0, depth < levels else { return true }

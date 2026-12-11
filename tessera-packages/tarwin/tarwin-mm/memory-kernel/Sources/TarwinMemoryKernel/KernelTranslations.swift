@@ -37,12 +37,38 @@ public protocol KernelAddressTranslations {
   func settleReporting(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
   ) -> PageFaultSettlement
+  /// Consume hardware write evidence in `[base, base + size)` before write
+  /// authority or whole translations are withdrawn. True means either no
+  /// evidence existed or the object space now owns every dirty fact that the
+  /// edit could otherwise erase. Implementations without dirty evidence
+  /// trivially succeed.
+  @_semantics("tarwin.context.any")
+  func consumeDirtyEvidence(
+    slot: Int, base: UInt64, size: UInt64, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> Bool
+  /// Consume an architecture access/dirty accounting fault against the
+  /// address space's already-present leaf. `.done` means the exact transition
+  /// is live and the instruction may resume; `.unchanged` means the ordinary
+  /// fault resolver must classify the access.
+  @_semantics("tarwin.context.any")
+  func consumeAccessDirtyFault(
+    slot: Int, fault: PageFault, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult
   /// Collect the access evidence hardware left in the address space's
   /// tables into the object space, clearing it for the next aging epoch.
   /// `.unchanged` is correct where the address space has no processor-walked
   /// tables. `.refused` means the tables cannot be trusted.
   @_semantics("tarwin.context.any")
   func collectAccessed(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult
+  /// Collect access and write evidence in one scan, re-arming dirty-tracked
+  /// leaves only after the object space owns the write fact. Implementations
+  /// without dirty evidence may use the access-only scan exactly.
+  @_semantics("tarwin.context.any")
+  func collectEvidence(
     slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
   ) -> TranslationEditResult
   /// Bytes of page-table storage currently charged to the address space
@@ -58,6 +84,35 @@ public protocol KernelAddressTranslations {
 }
 
 extension KernelAddressTranslations {
+  /// Translation owners without dirty-tracked encodings cannot lose write
+  /// evidence in a permission or removal edit.
+  @_semantics("tarwin.context.any")
+  public func consumeDirtyEvidence(
+    slot: Int, base: UInt64, size: UInt64, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> Bool {
+    true
+  }
+
+  /// Translation owners without access/dirty software accounting have no
+  /// pre-resolver transition to consume.
+  @_semantics("tarwin.context.any")
+  public func consumeAccessDirtyFault(
+    slot: Int, fault: PageFault, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    .unchanged
+  }
+
+  /// The default evidence scan is exactly the access-aging scan: without a
+  /// dirty-tracked encoding there is no additional evidence to consume.
+  @_semantics("tarwin.context.any")
+  public func collectEvidence(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    collectAccessed(slot: slot, objects: objects, addressSpace: addressSpace)
+  }
+
   /// A composition written before scoped execute revocation keeps exact
   /// safety by removing the range instead. It pays one unnecessary fault for
   /// read access it could have preserved, never a stale authority.
@@ -237,6 +292,43 @@ public struct KernelTranslationSpace<
   ) -> TranslationEditResult {
     guard attached(slot) else { return .unchanged }
     return translations[slot].collectAccessedFrames(
+      objects: objects, addressSpace: addressSpace, memory: &tables[slot])
+  }
+
+  /// Consume dirty evidence before a revocation erases it.
+  @_semantics("tarwin.context.any")
+  public func consumeDirtyEvidence(
+    slot: Int, base: UInt64, size: UInt64, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> Bool {
+    guard attached(slot), translations[slot].table.format.dirtyTracking else { return true }
+    let result = translations[slot].consumeDirtyWrites(
+      base: base, size: size, objects: objects, addressSpace: addressSpace,
+      memory: &tables[slot])
+    return result == .done || result == .unchanged
+  }
+
+  /// Consume an architecture access/dirty accounting fault against the
+  /// already-present leaf of the address space.
+  @_semantics("tarwin.context.any")
+  public func consumeAccessDirtyFault(
+    slot: Int, fault: PageFault, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    guard attached(slot) else { return .unchanged }
+    return translations[slot].consumeAccessDirtyFault(
+      fault, objects: objects, addressSpace: addressSpace, memory: &tables[slot])
+  }
+
+  /// Collect hardware access and dirty evidence of the address space's
+  /// tables into object ownership. Dirty evidence is re-armed only after the
+  /// object space accepts it.
+  @_semantics("tarwin.context.any")
+  public func collectEvidence(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    guard attached(slot) else { return .unchanged }
+    return translations[slot].collectEvidenceFrames(
       objects: objects, addressSpace: addressSpace, memory: &tables[slot])
   }
 

@@ -177,6 +177,31 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     case .lease(let leased):
       physical = leased
     }
+    let dirtyTracked = table.format.dirtyTracking && publication.writable
+      && !publication.executable && publication.cachePolicy != .device
+    if publication.writable && !dirtyTracked {
+      // An untracked writable publication is the last point at which the
+      // memory manager can observe the write authority it grants. A large
+      // publication grants that authority to every base page of the extent,
+      // not only the faulting page: after promotion a write there has no
+      // page-granular fault in which it could be noticed. Account the whole
+      // grain before the entry becomes visible; a later refusal then only
+      // leaves conservative dirty facts, never a lost writeback.
+      var firstPage = publication.objectPage
+      var pageCount = 1
+      if let large = publication.largePage, publication.pageBase >= large.base {
+        let offset = publication.pageBase - large.base
+        let offsetPages = Int(offset / pageSize)
+        let grainPages = Int(large.size / pageSize)
+        firstPage -= offsetPages
+        pageCount = grainPages
+      }
+      guard pageCount > 0 else { return (.invalid, false) }
+      for page in firstPage..<(firstPage + pageCount) {
+        guard objects.noteWrite(publication.object, page: page)
+        else { return (.invalid, false) }
+      }
+    }
     let leaf = TranslationLeaf(
       physical: physical, writable: publication.writable, executable: publication.executable,
       cachePolicy: publication.cachePolicy, tagged: memoryTagging && frame.taggable)
@@ -288,7 +313,74 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     return result
   }
 
-  // MARK: Access aging
+  // MARK: Access and write evidence
+
+  /// Consume the architecture's access/dirty accounting fault before the
+  /// ordinary fault resolver runs. `.done` means the leaf now carries the
+  /// architectural post-fault state and the instruction may resume.
+  /// `.unchanged` means this is not explained as an accounting fault and the
+  /// ordinary resolver must classify it. Only after the table accepts the
+  /// architectural transition is a write reported to the object space, so an
+  /// ordinary first write fault is not mistaken for write evidence.
+  public mutating func consumeAccessDirtyFault<Memory: TranslationTableMemory & ~Copyable>(
+    _ fault: PageFault, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace, memory: inout Memory
+  ) -> TranslationEditResult {
+    guard objects.pageSize == Int(pageSize), addressSpace.pageSize == pageSize else {
+      return .invalid
+    }
+    let result = table.consumeAccessDirtyFault(
+      virtual: fault.address, access: fault.access, cause: fault.cause, memory: &memory)
+    guard result == .done, fault.access == .write else { return result }
+    // Only an entry the architecture accepted as a write accounting fault is
+    // write evidence. In particular an ordinary first write fault, a missing
+    // leaf and a real permission failure must not become dirty merely because
+    // the mapping is writable.
+    guard let info = addressSpace.lookup(fault.address, write: true, execute: false),
+      objects.noteWrite(info.object, page: Int(info.objectOffset / pageSize))
+    else { return .refused }
+    return .done
+  }
+
+  /// Collect the hardware access and dirty evidence of the whole address
+  /// space into the object space, re-arming both for the next epoch. Access
+  /// evidence keeps the existing conservative large-translation rule: every
+  /// base page of the translation is touched because the architecture cannot
+  /// say which part was used. Dirty evidence of a large translation is also
+  /// applied to every base page it covers. That is intentionally conservative
+  /// ownership rather than a claim that each page was written: object dirty
+  /// state is monotone writeback safety information, and losing a write would
+  /// be corruption while keeping a clean page dirty costs only writeback or
+  /// reclamation work. Base-page evidence is exact.
+  public mutating func collectEvidenceFrames<Memory: TranslationTableMemory & ~Copyable>(
+    objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace,
+    memory: inout Memory
+  ) -> TranslationEditResult {
+    guard objects.pageSize == Int(pageSize), addressSpace.pageSize == pageSize else {
+      return .invalid
+    }
+    let pageSize = self.pageSize
+    return table.collectAccessAndDirtyEvidence(memory: &memory) {
+      virtual, _, size, accessed, dirty in
+      var address = virtual
+      let end = virtual + size
+      while address < end {
+        if let info = addressSpace.lookup(address, write: false, execute: false) {
+          let page = Int(info.objectOffset / pageSize)
+          if accessed { _ = objects.noteAccess(info.object, page: page) }
+          if dirty {
+            // Dirty evidence is writeback safety evidence, not a heuristic.
+            // It must be owned by the object space before the leaf is re-armed.
+            guard objects.noteWrite(info.object, page: page) else { return false }
+          }
+        } else if dirty {
+          return false
+        }
+        address += pageSize
+      }
+      return true
+    }
+  }
 
   /// Collect the hardware access evidence of the whole address space into
   /// the object space's frame ages, clearing it for the next epoch. The
@@ -319,6 +411,34 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     }
   }
 
+  /// Consume dirty evidence of the translations in `[base, base + size)`
+  /// into the object space before write authority or the whole translation
+  /// is withdrawn. Clean tracked leaves stay clean; this is not a
+  /// conservative dirtying of the range. A large dirty grain conservatively
+  /// dirties every object page it covers because the architecture cannot
+  /// name the written constituent.
+  public mutating func consumeDirtyWrites<Memory: TranslationTableMemory & ~Copyable>(
+    base: UInt64, size: UInt64, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace, memory: inout Memory
+  ) -> TranslationEditResult {
+    guard objects.pageSize == Int(pageSize), addressSpace.pageSize == pageSize else {
+      return .invalid
+    }
+    let pageSize = self.pageSize
+    return table.consumeDirtyEvidence(base: base, size: size, memory: &memory) {
+      virtual, _, grainSize in
+      var address = virtual
+      let end = virtual + grainSize
+      while address < end {
+        guard let info = addressSpace.lookup(address, write: false, execute: false),
+          objects.noteWrite(info.object, page: Int(info.objectOffset / pageSize))
+        else { return false }
+        address += pageSize
+      }
+      return true
+    }
+  }
+
   // MARK: Pages of an object
 
   /// Take away this address space's translations of `pageRange` of
@@ -340,6 +460,22 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
       addressSpace.forEachMapping(
         of: sharer, offset: UInt64(pages.lowerBound) * page, length: UInt64(pages.count) * page
       ) { base, size in
+        var evidenceConsumed = true
+        if revocation != .execute && table.format.dirtyTracking {
+          switch consumeDirtyWrites(
+            base: base, size: size, objects: objects, addressSpace: addressSpace,
+            memory: &memory)
+          {
+          case .done, .unchanged:
+            break
+          case .noMemory, .invalid, .refused:
+            evidenceConsumed = false
+          }
+        }
+        guard evidenceConsumed else {
+          intact = false
+          return
+        }
         let result =
           switch revocation {
           case .all: remove(base: base, size: size, memory: &memory)

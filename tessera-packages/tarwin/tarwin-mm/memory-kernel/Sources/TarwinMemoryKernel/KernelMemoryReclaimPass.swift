@@ -244,6 +244,17 @@ extension KernelMemorySpace {
           switch entry.consumer.kind {
           case .cpu:
             guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
+            // Reclamation removes the whole translation. Consume any exact
+            // write evidence first; dropping the leaf cannot carry that fact
+            // onward to the object whose backing is being compressed, swapped
+            // or evicted.
+            guard translations.consumeDirtyEvidence(
+              slot: slot, base: entry.virtualAddress, size: pageSize,
+              objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+            else {
+              syncTranslationTableMemory(slot: slot, translations: translations)
+              return false
+            }
             let done = translations.remove(
               slot: slot, base: entry.virtualAddress, size: pageSize)
             syncTranslationTableMemory(slot: slot, translations: translations)

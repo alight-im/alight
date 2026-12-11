@@ -125,6 +125,15 @@ public struct VirtTranslationReverseIndex<
   }
 
   @_semantics("tarwin.context.any")
+  public func consumeDirtyEvidence(
+    slot: Int, base: UInt64, size: UInt64, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> Bool {
+    wrapped.consumeDirtyEvidence(
+      slot: slot, base: base, size: size, objects: objects, addressSpace: addressSpace)
+  }
+
+  @_semantics("tarwin.context.any")
   public func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool {
     guard wrapped.revokeWrite(slot: slot, base: base, size: size) else { return false }
     _ = indexes[0].revokePermissionsAll(
@@ -230,10 +239,26 @@ public struct VirtTranslationReverseIndex<
   }
 
   @_semantics("tarwin.context.any")
+  public func consumeAccessDirtyFault(
+    slot: Int, fault: PageFault, objects: borrowing MemoryObjectSpace,
+    addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    wrapped.consumeAccessDirtyFault(
+      slot: slot, fault: fault, objects: objects, addressSpace: addressSpace)
+  }
+
+  @_semantics("tarwin.context.any")
   public func collectAccessed(
     slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
   ) -> TranslationEditResult {
     wrapped.collectAccessed(slot: slot, objects: objects, addressSpace: addressSpace)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func collectEvidence(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    wrapped.collectEvidence(slot: slot, objects: objects, addressSpace: addressSpace)
   }
 
   @_semantics("tarwin.context.any")

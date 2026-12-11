@@ -177,6 +177,34 @@ extension KernelMemorySpace {
             largePage = unsafe spaces[slot].largePageForFault(
               space: composition.pointee.objects, info: info, address: pageBase, probes: nil)
           }
+          // A device write is not guaranteed to update the processor leaf's
+          // access/dirty evidence even when the IOMMU walks the same tables.
+          // Granting a writable PRI/ATS translation is therefore itself the
+          // write observation. CPU publications still use the machine's exact
+          // dirty-tracked first-write evidence where the format has it.
+          if consumer.kind != .cpu && writable {
+            // The shared-table publication may be a large translation. Its
+            // device write authority covers every base page of that grain,
+            // while the fault itself names only one.
+            var firstPage = backing.page
+            var pageCount = 1
+            if let large = largePage, pageBase >= large.base {
+              let pageBytes = UInt64(unsafe composition.pointee.objects.pageSize)
+              firstPage -= Int((pageBase - large.base) / pageBytes)
+              pageCount = Int(large.size / pageBytes)
+            }
+            var devicePage = firstPage
+            let devicePageEnd = firstPage + pageCount
+            while devicePage < devicePageEnd {
+              guard unsafe composition.pointee.objects.noteWrite(object, page: devicePage)
+              else {
+                return director.finishPublication(
+                  transaction, published: false, pageBase: pageBase,
+                  consumer: consumer, permission: publication.permission)
+              }
+              devicePage += 1
+            }
+          }
           let compositionPointer = unsafe composition
           let publishSharedTable = {
             let outcome = PageFaultOutcome.publish(

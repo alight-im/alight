@@ -16,6 +16,7 @@ import TarwinTime
 @_extern(c, "user_report") func report(_ verdict: UInt64)
 @_extern(c, "probe_inherited_job") func inheritedJob() -> UInt64
 @_extern(c, "probe_image_address") func imageAddress() -> UInt64
+@_extern(c, "probe_set_thread_pointer") func setThreadPointer(_ value: UInt64)
 
 /// A failed check leaves its number as the verdict and ends the process the
 /// same way a pass does, so the kernel reports which check it was.
@@ -1314,6 +1315,158 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
   return 0
 }
 
+/// Section 28.2's user trace ring: initialize the canonical shared region,
+/// attach this thread's `ThreadTrace` surface, enable one category in the
+/// shared bitmap and write one event of every record kind without a system
+/// call. A disabled category is one bitmap load, and a malformed begin is
+/// local validation; neither reaches the ring, the dropped count or the
+/// kernel. The kernel half independently reads the same bytes at the end of
+/// the probe.
+func traceChecks(_ kernel: inout Kernel) -> UInt64 {
+  // The writer's ownership token is this thread's control-block address,
+  // read back from the architecture's thread pointer on every enabled event.
+  // Establish the one control block before counting the entries the trace
+  // surface itself must not make. The boot machine starts this process with
+  // no thread pointer because its ordinary system-call probe needs none.
+  let control = imageAddress() + Published.traceThreadControlBlockOffset
+  guard let controlPointer = UnsafeMutableRawPointer(bitPattern: UInt(control))
+  else { return 175 }
+  for index in 0..<64 { controlPointer.storeBytes(of: UInt8(0), toByteOffset: index, as: UInt8.self) }
+  controlPointer.storeBytes(of: control, toByteOffset: 0, as: UInt64.self)
+  setThreadPointer(control)
+
+  let entries = kernel.gate.entries
+  guard let time = TimePage(
+    page: UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(bitPattern: UInt(imageAddress() + Published.timePageOffset)),
+      count: Published.timePageBytes))
+  else { return 160 }
+  guard let mapBase = UnsafeMutableRawPointer(
+    bitPattern: UInt(imageAddress() + Published.traceEnableMapOffset))
+  else { return 176 }
+  let mapWords = mapBase.assumingMemoryBound(to: Atomic<UInt64>.self)
+  for index in 0..<(Published.traceEnableMapBytes / 8) {
+    mapWords.advanced(by: index).initialize(to: Atomic(0))
+  }
+  guard let category = TraceCategory(Script.bytes(Script.traceCategory)),
+    let disabled = TraceCategory(Script.bytes(Script.traceDisabledCategory))
+  else { return 161 }
+  let bit = category.bit(of: UInt64(Published.traceEnableMapBytes * 8))
+  mapWords.advanced(by: Int(bit >> 6)).pointee.store(1 << (bit & 63), ordering: .relaxed)
+
+  let ringBase = imageAddress() + Published.traceRingOffset
+  guard let ringPointer = UnsafeMutableRawPointer(bitPattern: UInt(ringBase)),
+    UserTraceRingLayout.initialize(
+      region: UnsafeMutableRawBufferPointer(
+        start: ringPointer, count: Published.traceRingBytes),
+      capacity: Published.traceRingCapacity),
+    var trace = ThreadTrace(
+      clock: time, ringBase: ringBase,
+      enableMapBase: imageAddress() + Published.traceEnableMapOffset)
+  else { return 162 }
+
+  guard trace.traceEnabled(category: category), !trace.traceEnabled(category: disabled),
+    trace.traceBegin(
+      category: category, name: Script.bytes(Script.traceSliceName),
+      arguments: Script.bytes(Script.traceArguments)) == .stored,
+    trace.traceInstant(category: category, name: Script.bytes(Script.traceInstantName)) == .stored,
+    trace.traceCounter(
+      category: category, name: Script.bytes(Script.traceCounterName),
+      value: Script.traceCounterValue) == .stored,
+    trace.traceFlow(
+      category: category, name: Script.bytes(Script.traceFlowName),
+      flowId: Script.traceFlowId, phase: .step) == .stored,
+    trace.traceEnd(category: category) == .stored
+  else { return 163 }
+  guard trace.traceBegin(category: disabled, name: Script.bytes(Script.traceSliceName)) == .disabled,
+    trace.traceInstant(category: disabled, name: Script.bytes(Script.traceInstantName)) == .disabled
+  else { return 164 }
+  // Moving the thread pointer is what running this writer value on another
+  // thread would mean. An enabled write is refused before even malformed
+  // content is inspected, while a disabled write still stops at the bitmap;
+  // neither reaches the records or drop count the kernel reads below.
+  let foreignControl = control + 64
+  guard let foreignPointer = UnsafeMutableRawPointer(bitPattern: UInt(foreignControl))
+  else { return 177 }
+  for index in 0..<64 { foreignPointer.storeBytes(of: UInt8(0), toByteOffset: index, as: UInt8.self) }
+  foreignPointer.storeBytes(of: foreignControl, toByteOffset: 0, as: UInt64.self)
+  setThreadPointer(foreignControl)
+  let foreignInstant = trace.traceInstant(
+    category: category, name: Script.bytes(Script.traceInstantName))
+  let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+  let foreignInvalid = trace.traceBegin(category: category, name: empty)
+  let foreignDisabled = trace.traceInstant(
+    category: disabled, name: Script.bytes(Script.traceInstantName))
+  setThreadPointer(control)
+  guard foreignInstant == .wrongThread, foreignInvalid == .wrongThread,
+    foreignDisabled == .disabled
+  else { return 174 }
+  guard trace.traceBegin(category: category, name: empty) == .invalid else { return 165 }
+
+  // A second ring is filled exactly to capacity. The next enabled event
+  // cannot be written: the writer reports the full ring and counts that one
+  // lost event in the shared header rather than overwriting history or
+  // entering the kernel.
+  let fullBase = imageAddress() + Published.traceFullRingOffset
+  guard let fullPointer = UnsafeMutableRawPointer(bitPattern: UInt(fullBase)),
+    UserTraceRingLayout.initialize(
+      region: UnsafeMutableRawBufferPointer(
+        start: fullPointer, count: Published.traceRingBytes),
+      capacity: Published.traceRingCapacity),
+    var fullTrace = ThreadTrace(
+      clock: time, ringBase: fullBase,
+      enableMapBase: imageAddress() + Published.traceEnableMapOffset)
+  else { return 166 }
+  for _ in 0..<Int(Published.traceRingCapacity) {
+    guard fullTrace.traceInstant(
+      category: category, name: Script.bytes(Script.traceInstantName)) == .stored
+    else { return 167 }
+  }
+  guard fullTrace.traceInstant(
+    category: category, name: Script.bytes(Script.traceInstantName)) == .full
+  else { return 168 }
+  // A full ring does not change the ordering of the earlier refusals: a
+  // disabled category still stops at the bitmap and malformed content still
+  // fails local validation, so neither is counted as a lost enabled event.
+  guard fullTrace.traceInstant(
+    category: disabled, name: Script.bytes(Script.traceInstantName)) == .disabled,
+    fullTrace.traceBegin(category: category, name: empty) == .invalid
+  else { return 173 }
+
+  // A consumed ring slot is reused. The probe process plays the service for
+  // the tail word because this one-thread machine has no concurrent reader:
+  // after sixty-four long instant records it publishes tail = head, then the
+  // writer reuses slot zero with a short record. The writer must zero what
+  // the long record left after the short payload rather than let stale bytes
+  // reach a later reader. This is shared-memory progress too, not a call.
+  let reuseBase = imageAddress() + Published.traceReuseRingOffset
+  guard let reusePointer = UnsafeMutableRawPointer(bitPattern: UInt(reuseBase)),
+    UserTraceRingLayout.initialize(
+      region: UnsafeMutableRawBufferPointer(
+        start: reusePointer, count: Published.traceRingBytes),
+      capacity: Published.traceRingCapacity),
+    var reuseTrace = ThreadTrace(
+      clock: time, ringBase: reuseBase,
+      enableMapBase: imageAddress() + Published.traceEnableMapOffset)
+  else { return 169 }
+  for _ in 0..<Int(Published.traceRingCapacity) {
+    guard reuseTrace.traceInstant(
+      category: category, name: Script.bytes(Script.traceLongInstantName),
+      arguments: Script.bytes(Script.traceArguments)) == .stored
+    else { return 170 }
+  }
+  guard let reuseTail = UnsafeMutableRawPointer(
+    bitPattern: UInt(reuseBase + UserTraceRingLayout.tailOffset))
+  else { return 171 }
+  reuseTail.assumingMemoryBound(to: Atomic<UInt64>.self).pointee.store(
+    Published.traceRingCapacity, ordering: .releasing)
+  guard reuseTrace.traceInstant(
+    category: category, name: Script.bytes(Script.traceInstantName)) == .stored,
+    kernel.gate.entries == entries
+  else { return 172 }
+  return 0
+}
+
 func probeGenerationPage() -> GenerationPage? {
   GenerationPage(
     page: UnsafeRawBufferPointer(
@@ -1562,6 +1715,12 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   guard failedRandom == 0 else { stop(failedRandom) }
   let failedInformation = systemInformationChecks(&kernel, job: job)
   guard failedInformation == 0 else { stop(failedInformation) }
+
+  // 5c. The no-entry trace surface: the shared bitmap and canonical ring
+  // are user memory, so every enabled event is a local write whose bytes the
+  // kernel half validates after the process ends.
+  let failedTrace = traceChecks(&kernel)
+  guard failedTrace == 0 else { stop(failedTrace) }
 
   // 6. Log.write has seven words: more than six, so LibTessera passes them
   // in the argument block the kernel copies from this process.

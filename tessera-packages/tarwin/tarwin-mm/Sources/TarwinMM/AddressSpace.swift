@@ -1571,6 +1571,27 @@ public struct UserAddressSpace: ~Copyable {
     return changed
   }
 
+  /// Conservatively mark every writable mapped object page as written. This
+  /// is not the normal evidence path: it exists for teardown or another
+  /// operation whose translation-table scan has already failed closed, where
+  /// the alternative would be losing writes a hardware leaf observed but
+  /// software can no longer decode.
+  @discardableResult
+  public borrowing func markWritableMappedPagesDirty(
+    objects: borrowing MemoryObjectSpace
+  ) -> Int {
+    var marked = 0
+    forEachActiveMapping { i in
+      guard mappings[i].protection == .readWrite else { return }
+      let firstPage = Int(mappings[i].objectOffset / pageSize)
+      let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
+      for page in firstPage..<lastPage {
+        if objects.noteWrite(mappings[i].object, page: page) { marked += 1 }
+      }
+    }
+    return marked
+  }
+
   /// The reservation extent containing `address`, for query and release
   /// composition. nil when no active reservation covers it.
   public borrowing func queryReservation(_ address: UInt64) -> (base: UInt64, size: UInt64)? {

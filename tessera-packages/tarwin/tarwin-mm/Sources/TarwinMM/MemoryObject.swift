@@ -3591,6 +3591,29 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Report write evidence hardware or its exact accounting fault observed
+  /// for one logical page. The evidence belongs to the backing owner: a
+  /// writable pager lease becomes dirty so release can never drop writeback,
+  /// while a resident frame carries the object space's ordinary dirty fact.
+  /// False means the logical entry does not currently have writable backing a
+  /// user translation could name; callers must treat that as composition
+  /// corruption rather than discarding the evidence.
+  public borrowing func noteWrite(_ handle: MemoryObjectHandle, page: Int) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return false
+    }
+    guard let location = backingLocation(object, page: page) else { return false }
+    let entry = entries[location.index]
+    if entry.fileLease != 0 {
+      guard entry.leaseWritable else { return false }
+      markFileLeaseDirty(location.index)
+      return true
+    }
+    guard entry.page >= 0 else { return false }
+    pages[entry.page].dirty = true
+    return true
+  }
+
   /// Number of clean unpinned file-cache leases currently eligible for
   /// reclamation. The count is maintained incrementally with lease, dirty and
   /// pin state, so the pressure thread's availability snapshot is constant
@@ -3913,7 +3936,8 @@ public struct MemoryObjectSpace: ~Copyable {
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
     fileReadAhead: FileReadAheadContext? = nil,
-    placement: LargePagePlacement? = nil
+    placement: LargePagePlacement? = nil,
+    writableTranslationsTrackDirty: Bool = false
   ) -> ObjectFaultResolution {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
       let backing = faultBacking(handle, page: page),
@@ -3947,12 +3971,13 @@ public struct MemoryObjectSpace: ~Copyable {
       noteFileFaultAndReadAhead(
         backingObject, page: backingPage, context: fileReadAhead, pinFilePage: pinFilePage,
         unpinFilePage: unpinFilePage)
-      if writable {
+      if writable && !writableTranslationsTrackDirty {
         let index = backingIndex
         if entries[index].fileLease != 0 {
-          // Writable publication means the user may write without another
-          // kernel copy operation. Conservatively carry dirty state from the
-          // write fault itself so lease release can never drop a writeback.
+          // Without machine write evidence, writable publication means the
+          // user may write without another kernel observation. Conservatively
+          // carry dirty state from the write fault itself so lease release
+          // can never drop a writeback.
           markFileLeaseDirty(index)
         } else if entries[index].page >= 0 {
           pages[entries[index].page].dirty = true
@@ -3981,7 +4006,7 @@ public struct MemoryObjectSpace: ~Copyable {
         noteFileFaultAndReadAhead(
           backingObject, page: backingPage, context: fileReadAhead, pinFilePage: pinFilePage,
           unpinFilePage: unpinFilePage)
-        if writable {
+        if writable && !writableTranslationsTrackDirty {
           let current = entries[backingIndex]
           if current.fileLease != 0 {
             markFileLeaseDirty(backingIndex)

@@ -26,7 +26,13 @@ for arch in "$@"; do
             -e 's/<G: NativeGate, /</' -e 's/<G: NativeGate>(/(/' \
             "$source" >"$dir/native/${source##*/}"
     done
-    printf 'import LibTesseraTarwin\npublic typealias G = NativeHardwareGate\n' >"$dir/native/NativeImageGate.swift"
+    {
+        printf 'import LibTesseraTarwin\npublic typealias G = NativeHardwareGate\n'
+        # Generic `ThreadTrace` bodies are not necessarily emitted without a
+        # specialization. This copy-only root makes the thread-token read an
+        # object-level fact the link check below can require.
+        printf 'public func libtesseraEmbeddedThreadTokenCompileCheck() -> UInt64 { currentArchitecturalThreadToken() }\n'
+    } >"$dir/native/NativeImageGate.swift"
     grep -l 'where G == NativeHardwareGate' "$dir/native"/*.swift >/dev/null
     compile -D TARWIN_NATIVE_IMAGE -module-name LibTesseraNative -c "$dir/native"/*.swift \
         -o "$dir/LibTesseraNative.o"
@@ -43,7 +49,9 @@ for arch in "$@"; do
     esac
     test "$("$objdump" -d "$dir/counter.o" | grep -Eic "[[:space:]]$instruction\$")" = 1
     "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_counter$'
+    "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_thread_pointer$'
     "$lld" -r "$dir/LibTesseraNative.o" "$dir/counter.o" -o "$dir/linked.o"
     "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_counter$'
+    "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_thread_pointer$'
     echo "LibTesseraNative: $target compiles as Embedded Swift without allocation"
 done
