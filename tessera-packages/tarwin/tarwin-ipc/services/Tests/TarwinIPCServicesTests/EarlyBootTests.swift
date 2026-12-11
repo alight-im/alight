@@ -100,7 +100,16 @@ final class EarlyBootTests: XCTestCase {
     guard machine.pairs.count == 2, let initPublished = machine.published[machine.pairs[1].peer]
     else { return XCTFail("init's startup missing") }
     XCTAssertEqual(initPublished.handles, [500, registration.endpoint])
-    // The manager's peer end is now init's: exactly-once consumption.
+    // The manager's peer end is now init's: exactly-once consumption. The
+    // boot reference is released only after publication, because a failed
+    // write would have needed that reference for rollback.
+    XCTAssertEqual(machine.releasedConsumed, [registration.endpoint])
+    guard let publishIndex = machine.events.firstIndex(where: {
+      if case .publish(let end, _, _) = $0 { return end == machine.pairs[1].peer }
+      return false
+    }), let releaseIndex = machine.events.firstIndex(of: .releaseConsumed(endpoint: registration.endpoint))
+    else { return XCTFail("publication or consumption release missing") }
+    XCTAssertLessThan(publishIndex, releaseIndex)
     XCTAssertNil(fixture.table.lookupEndpoint(registration.endpoint))
   }
 
@@ -150,6 +159,7 @@ final class EarlyBootTests: XCTestCase {
     XCTAssertEqual(outcome, .resolutionFailed(.missingObject, 0))
     XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
     XCTAssertTrue(machine.published.isEmpty)
+    XCTAssertTrue(machine.releasedConsumed.isEmpty)
     XCTAssertEqual(machine.closed.count, 1)
   }
 
@@ -193,6 +203,7 @@ final class EarlyBootTests: XCTestCase {
     XCTAssertEqual(fixture.table.lookup(name: fixture.names[0])?.endpoint, managerRegistration.endpoint)
     XCTAssertNil(fixture.table.lookup(name: fixture.names[1]))
     XCTAssertNil(machine.published[machine.pairs[1].peer], "the failed write published")
+    XCTAssertTrue(machine.releasedConsumed.isEmpty, "rollback released the reference it restored")
   }
 
   func testChannelExhaustionIsExact() {

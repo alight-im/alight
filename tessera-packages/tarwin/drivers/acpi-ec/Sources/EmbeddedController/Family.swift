@@ -37,7 +37,7 @@ public protocol EmbeddedControllerSMBusEndpoint: Sendable {
   func execute(
     protocol protocolValue: UInt8, address: UInt8, command: UInt8, data: [UInt8]
   ) -> Result<ECSMBusReply, DriverError>
-  func takeAlarm() -> Result<(address: UInt8, data: UInt16)?, DriverError>
+  func takeAlarm() -> Result<(address: UInt8, data: ECSMBusAlarmData)?, DriverError>
 }
 
 extension EmbeddedControllerSMBus: EmbeddedControllerSMBusEndpoint {}

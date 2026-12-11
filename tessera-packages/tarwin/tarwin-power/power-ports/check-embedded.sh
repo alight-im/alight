@@ -3,10 +3,11 @@
 # allocation disabled, for every Tarwin target, against that target's
 # architecture package. The ports are kernel code only, so a hosted build
 # compiles their decisions and not the ports; this does, and assembles the
-# rv64 firmware calls. It does not link or boot a kernel (the idle probes
-# under `tests/` do that on every architecture, `tests/Rv64PerformanceProbe`
-# boots the rv64 CPPC performance boundary, and
-# `tests/Aarch64PerformanceProbe` boots the memory-mapped performance port).
+# rv64 firmware calls. It does not link or boot a kernel (the probes under
+# `tests/` do that on every architecture: `tests/Rv64PerformanceProbe`
+# boots the rv64 CPPC performance boundary, `tests/Aarch64PerformanceProbe`
+# boots the memory-mapped performance port and `tests/X64PerformanceProbe`
+# boots the x64 model-specific-register port).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

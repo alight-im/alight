@@ -56,7 +56,9 @@ public enum LifecycleMemoryFaultTranslation {
       guard !(protectionKeyDenied && pageFault.access == .execute) else { return nil }
       guard !protectionKeyDenied || pageFault.cause == .permission else { return nil }
       if pageFault.origin == .kernelUserCopy {
-        guard copyFixup != 0 else { return nil }
+        // A user-copy access instruction reads or writes data. Its fixup can
+        // never be the resume address of an instruction fetch.
+        guard copyFixup != 0, pageFault.access != .execute else { return nil }
       } else {
         guard copyFixup == 0 else { return nil }
       }
@@ -219,13 +221,20 @@ public enum LifecycleMemoryFaultOutcomeProjection {
       // Demand paging cannot repair a protection-key denial: the translation
       // already allowed the access. A publication or retry outcome means the
       // composition dropped that architectural evidence before entering the
-      // memory owner.
-      guard !fault.protectionKeyDenied else { return .invalidMachineEvidence }
+      // memory owner. Kernel-origin faults never reach resolution at all.
+      guard fault.pageFault.origin != .kernel,
+        !fault.protectionKeyDenied
+      else { return .invalidMachineEvidence }
       return .publish(publication)
     case .waitForMemory:
-      guard !fault.protectionKeyDenied else { return .invalidMachineEvidence }
+      guard fault.pageFault.origin != .kernel,
+        !fault.protectionKeyDenied
+      else { return .invalidMachineEvidence }
       return .waitForMemory
     case .kernelPanic(let panic):
+      // Once contradictory copy-execute input has been refused, only a
+      // kernel-origin fault can reach the memory owner's panic classification.
+      guard fault.pageFault.origin == .kernel else { return .invalidMachineEvidence }
       return .kernelPanic(panic)
     case .copyFault(let exception):
       guard fault.pageFault.origin == .kernelUserCopy,

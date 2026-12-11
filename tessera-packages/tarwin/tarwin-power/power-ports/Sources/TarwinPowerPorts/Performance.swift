@@ -161,6 +161,50 @@ import TarwinPower
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   import TarwinArchX64
 
+  /// The performance-control evidence of the calling CPU, read from its own
+  /// CPUID leaves. Leaves the CPU does not enumerate are zero, so a feature
+  /// bit cannot be manufactured from a missing leaf. GenuineIntel uses the
+  /// Intel leaves, AuthenticAMD and HygonGenuine the extended AMD leaves and
+  /// any other vendor has no admitted performance control.
+  @_semantics("tarwin.context.any")
+  public func x64ProbePerformanceFeatures() -> X64PerformanceFeatures {
+    func leaf(_ number: UInt32) -> (UInt32, UInt32, UInt32, UInt32) {
+      var row = InlineArray<4, UInt32>(repeating: 0)
+      var values = (UInt32(0), UInt32(0), UInt32(0), UInt32(0))
+      withUnsafeMutableBytes(of: &row) { raw in
+        // Invariant: the row is four contiguous aligned UInt32 on this stack
+        // frame, alive for the closure and seen through no other type; the
+        // routine writes exactly those four words, copied out before reuse.
+        let words = unsafe raw.bindMemory(to: UInt32.self)
+        if unsafe x64ReadCPUID(leaf: number, subleaf: 0, into: words) {
+          values = (unsafe words[0], unsafe words[1], unsafe words[2], unsafe words[3])
+        }
+      }
+      return values
+    }
+
+    let leaf0 = leaf(0)
+    var leaf1 = (UInt32(0), UInt32(0), UInt32(0), UInt32(0))
+    var leaf6 = leaf1
+    if leaf0.0 >= 1 { leaf1 = leaf(1) }
+    if leaf0.0 >= 6 { leaf6 = leaf(6) }
+    let extended0 = leaf(0x8000_0000)
+    var power = leaf1
+    var extended = leaf1
+    if extended0.0 >= 0x8000_0007 { power = leaf(0x8000_0007) }
+    if extended0.0 >= 0x8000_0008 { extended = leaf(0x8000_0008) }
+    let genuineIntel = leaf0.1 == 0x756e_6547 && leaf0.3 == 0x4965_6e69
+      && leaf0.2 == 0x6c65_746e
+    let authenticAMD = leaf0.1 == 0x6874_7541 && leaf0.3 == 0x6974_6e65
+      && leaf0.2 == 0x444d_4163
+    let hygon = leaf0.1 == 0x6f67_7948 && leaf0.3 == 0x6e65_476e
+      && leaf0.2 == 0x656e_6975
+    let amd = authenticAMD || hygon
+    return X64PerformanceFeatures(
+      amd: amd, leaf1ECX: genuineIntel ? leaf1.2 : 0, leaf6EAX: genuineIntel ? leaf6.0 : 0,
+      power: amd ? power.3 : 0, extended: amd ? extended.1 : 0)
+  }
+
   /// Turn on, on the calling CPU, the performance control its target's
   /// registers belong to: Enhanced SpeedStep for IA32_PERF_CTL, hardware
   /// states for IA32_HWP_REQUEST, collaborative control for the AMD

@@ -1,11 +1,15 @@
 #!/bin/sh
-# Execute Tarwin's x64 hard-lockup performance-counter source on QEMU. The
-# measured path is the production counter choice and MSR programming: ordinary
-# interrupts stay masked while two counter overflows arrive as NMIs, and the
-# production claim path re-arms the next whole period and reopens the
-# local-APIC performance entry. Hardware virtualization with the host PMU is
+# Execute Tarwin's x64 hard-lockup performance-counter source and profiling
+# overflow router on QEMU. The measured path is the production counter choice,
+# MSR programming and shared performance-interrupt service: ordinary
+# interrupts stay masked while watchdog and sampling overflows arrive as NMIs,
+# the watchdog is claimed first, the profiling counter is restarted with
+# interrupted frame-pointer evidence and the route reopens the local-APIC
+# performance entry once. Hardware virtualization with the host PMU is
 # the positive execution target; a processor model without a usable counter
-# or x2APIC reports NOT RUN rather than failing.
+# or x2APIC reports NOT RUN rather than failing. X64_QEMU names the emulator
+# and EMBEDDED_SWIFTC (or SWIFTC) the swift.org compiler whose freestanding
+# Embedded library Xcode does not carry.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

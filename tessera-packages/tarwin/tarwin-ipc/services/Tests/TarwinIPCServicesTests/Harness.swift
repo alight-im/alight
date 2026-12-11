@@ -19,6 +19,7 @@ final class BootHarness {
     case preflight(UInt64)
     case publish(end: Int, bytes: Int, handles: Int)
     case withdraw(end: Int)
+    case releaseConsumed(endpoint: UInt64)
     case close(end: Int)
   }
 
@@ -27,6 +28,7 @@ final class BootHarness {
   var installed: [Int: UInt64] = [:]
   /// The messages published per end: bytes plus the handles they moved.
   var published: [Int: (bytes: [UInt8], handles: [UInt64])] = [:]
+  var releasedConsumed: [UInt64] = []
   var closed: [Int] = []
   var nextEnd = 1
   var failInstall = false
@@ -101,6 +103,11 @@ extension BootHarness: EarlyBootMachine {
     if failInstall { return false }
     installed[child] = process
     return true
+  }
+
+  func releaseConsumedEndpoint(_ endpoint: UInt64) {
+    events.append(.releaseConsumed(endpoint: endpoint))
+    releasedConsumed.append(endpoint)
   }
 
   func closeKernelEnd(_ end: Int) {

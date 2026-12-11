@@ -8,11 +8,13 @@
  * upper-half address and continues in Probe.swift at its linked address.
  *
  * The trap vector here is the harness's own, not the kernel's trap entry:
- * what the probe proves is the counter, the overflow interrupt and the
- * claim ordering of the hard-lockup source, not trap routing. The vector
- * saves the caller-saved registers, reports the trap to Probe.swift and
- * resumes exactly where the overflow interrupt arrived. The SBI console
- * and reset calls are the harness's reporting path, not kernel
+ * what the probe proves is the counter, the overflow interrupt, profiling
+ * sample capture and the claim ordering of the hard-lockup source, not
+ * trap routing. The vector saves the integer registers in the production
+ * trap-frame layout, reports the trap to Probe.swift and resumes exactly
+ * where the overflow interrupt arrived. The floating-point slots are zero
+ * because this probe is compiled for integer registers only. The SBI
+ * console and reset calls are the harness's reporting path, not kernel
  * functionality.
  */
 .option norelax
@@ -20,7 +22,7 @@
 .equ PROBE_OFFSET, 0xffff800000000000
 .equ MEMORY_BASE, 0x80000000
 .equ STACK_BYTES, 32768
-.equ FRAME_BYTES, 128
+.equ FRAME_BYTES, 576
 
 .section .text.boot,"ax",@progbits
 .balign 4
@@ -72,47 +74,103 @@ high_entry:
    thread of execution. Exceptions are fatal evidence; the counter-overflow
    interrupt is reported to Probe.swift with the interrupt entirely masked
    (the trap clears sstatus.SIE), which is exactly the context a lockup
-   handler claims in. The frame is the caller-saved registers, so
-   probe_trap may use the compiler's ordinary calling convention. */
+   handler claims in. The integer frame uses Rv64TrapLayout's offsets so
+   the performance-overflow router exercises its production frame evidence;
+   the control and scalar extension slots it cannot consume are zero. */
 .balign 4
 probe_vector:
     addi sp, sp, -FRAME_BYTES
+    /* x5 is needed as scratch before the original stack pointer can be
+       written, so save t0 first and never overwrite that slot. */
+    sd t0, 32(sp)
+    addi t0, sp, FRAME_BYTES
+    sd t0, 8(sp)              /* interrupted x2/sp */
     sd ra, 0(sp)
-    sd t0, 8(sp)
-    sd t1, 16(sp)
-    sd t2, 24(sp)
-    sd a0, 32(sp)
-    sd a1, 40(sp)
-    sd a2, 48(sp)
-    sd a3, 56(sp)
-    sd a4, 64(sp)
-    sd a5, 72(sp)
-    sd a6, 80(sp)
-    sd a7, 88(sp)
-    sd t3, 96(sp)
-    sd t4, 104(sp)
-    sd t5, 112(sp)
-    sd t6, 120(sp)
+    sd gp, 16(sp)
+    sd tp, 24(sp)
+    sd t1, 40(sp)
+    sd t2, 48(sp)
+    sd s0, 56(sp)
+    sd s1, 64(sp)
+    sd a0, 72(sp)
+    sd a1, 80(sp)
+    sd a2, 88(sp)
+    sd a3, 96(sp)
+    sd a4, 104(sp)
+    sd a5, 112(sp)
+    sd a6, 120(sp)
+    sd a7, 128(sp)
+    sd s2, 136(sp)
+    sd s3, 144(sp)
+    sd s4, 152(sp)
+    sd s5, 160(sp)
+    sd s6, 168(sp)
+    sd s7, 176(sp)
+    sd s8, 184(sp)
+    sd s9, 192(sp)
+    sd s10, 200(sp)
+    sd s11, 208(sp)
+    sd t3, 216(sp)
+    sd t4, 224(sp)
+    sd t5, 232(sp)
+    sd t6, 240(sp)
+    csrr t0, sepc
+    sd t0, 248(sp)
+    csrr t0, sstatus
+    sd t0, 256(sp)
+    csrr t0, scause
+    sd t0, 264(sp)
+    csrr t0, stval
+    sd t0, 272(sp)
+    /* fcsr, the kernel-entry marker and every floating-point slot are zero:
+       this harness is compiled for integer registers only. */
+    li t0, 280
+1:  add t1, sp, t0
+    sd zero, 0(t1)
+    addi t0, t0, 8
+    li t2, 552
+    blt t0, t2, 1b
+    sd zero, 552(sp)          /* no user SSP in a kernel frame */
+    sd zero, 560(sp)          /* this integer harness has no shadow stack */
+
     csrr a0, scause
     csrr a1, sepc
+    ld a2, 56(sp)             /* interrupted frame pointer */
+    csrr a3, sstatus
+    mv a4, sp                 /* production-layout frame storage */
     call probe_trap
+
     ld ra, 0(sp)
-    ld t0, 8(sp)
-    ld t1, 16(sp)
-    ld t2, 24(sp)
-    ld a0, 32(sp)
-    ld a1, 40(sp)
-    ld a2, 48(sp)
-    ld a3, 56(sp)
-    ld a4, 64(sp)
-    ld a5, 72(sp)
-    ld a6, 80(sp)
-    ld a7, 88(sp)
-    ld t3, 96(sp)
-    ld t4, 104(sp)
-    ld t5, 112(sp)
-    ld t6, 120(sp)
-    addi sp, sp, FRAME_BYTES
+    ld gp, 16(sp)
+    ld tp, 24(sp)
+    ld t0, 32(sp)
+    ld t1, 40(sp)
+    ld t2, 48(sp)
+    ld s0, 56(sp)
+    ld s1, 64(sp)
+    ld a0, 72(sp)
+    ld a1, 80(sp)
+    ld a2, 88(sp)
+    ld a3, 96(sp)
+    ld a4, 104(sp)
+    ld a5, 112(sp)
+    ld a6, 120(sp)
+    ld a7, 128(sp)
+    ld s2, 136(sp)
+    ld s3, 144(sp)
+    ld s4, 152(sp)
+    ld s5, 160(sp)
+    ld s6, 168(sp)
+    ld s7, 176(sp)
+    ld s8, 184(sp)
+    ld s9, 192(sp)
+    ld s10, 200(sp)
+    ld s11, 208(sp)
+    ld t3, 216(sp)
+    ld t4, 224(sp)
+    ld t5, 232(sp)
+    ld t6, 240(sp)
+    ld sp, 8(sp)
     sret
 
 /* A trap before the vector is installed. */
@@ -211,6 +269,8 @@ probe_shutdown:
     ret
 .endm
 address_of probe_words_address, probe_words
+address_of probe_stack_start_address, probe_stack
+address_of probe_stack_end_address, probe_stack_end
 
 .section .rodata,"a",@progbits
 .balign 8
@@ -224,5 +284,6 @@ trap_message: .asciz "TRAP "
 boot_root: .zero 4096
 boot_gigabytes: .zero 4096
 probe_stack: .zero STACK_BYTES
+probe_stack_end:
 .balign 64
-probe_words: .zero 128
+probe_words: .zero 192

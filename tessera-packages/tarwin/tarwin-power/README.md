@@ -504,7 +504,7 @@ The port, `PerformanceRequestPort`, is the architecture's:
 
 | Target | Port | Request goes to |
 | --- | --- | --- |
-| x64 | `X64PerformancePort` (`power-ports`) | IA32_PERF_CTL, IA32_HWP_REQUEST, or the AMD P-state or collaborative request register, when CPUID has it (PW-098). `x64EnablePerformanceControl` turns the control on per CPU. |
+| x64 | `X64PerformancePort` (`power-ports`) | IA32_PERF_CTL, IA32_HWP_REQUEST, or the AMD P-state or collaborative request register, when CPUID has it (PW-098). `x64ProbePerformanceFeatures` reads that CPUID evidence on the kernel target and `x64EnablePerformanceControl` turns the control on per CPU (PW-223). |
 | rv64 | `RvPerformancePort` (`power-ports`) | The SBI CPPC registers `_CPC` names; `rvPerformanceField` probes each (PW-099). |
 | aarch64, and any memory register | `MappedPerformancePort` | A `_CPC` register in system memory or an SCMI fast-channel level word, mapped by the composition (PW-100). |
 
@@ -573,7 +573,16 @@ no SCMI fast channel, so the probe maps ordinary RAM where a kernel would
 map the channel registers and proves the port's real embedded accesses:
 byte, word, double-word and quad-word units, read-merge-write field
 preservation, refusal before a partial write, maximum-before-desired
-ordering, maximum-only operation and whole-register writes.
+ordering, maximum-only operation and whole-register writes. `sh
+power-ports/tests/X64PerformanceProbe/run.sh` boots the production
+`X64PerformancePort` on bare-metal x64 QEMU. CPUID decides which Intel or
+AMD request registers the processor model admits; every admitted register is
+enabled through the port, refuses an over-wide control before changing,
+receives a changed control in exactly its field with surrounding bits
+preserved, and is restored with its enable register where that enablement is
+reversible. A model with no admitted control, or one that enumerates a
+control without implementing its register, is explicit non-evidence rather
+than a passing test (PW-222).
 
 `HostedFrequencyActuator` in `TarwinPowerHosted` is the hosted kernel
 composition's actuator (PW-130). Once the hosted machine's clusters and

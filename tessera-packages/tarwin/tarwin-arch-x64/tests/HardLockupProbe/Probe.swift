@@ -1,13 +1,16 @@
 // A small kernel that takes the x64 hard-lockup counter's overflow as an
 // NMI on one CPU (Tarwin section 30.2 rule 2; decision AX-060).
 //
-// The probe uses the package's production CPUID choice, MSR programming and
-// NMI claim path. It masks ordinary interrupts, arms the counter for a short
-// period and requires two real overflows: the first proves delivery, the
-// second proves `claim` re-armed the counter and reopened the local-APIC
+// The probe uses the package's production CPUID choice, MSR programming,
+// shared performance-interrupt route and sampling-counter ownership path. It
+// masks ordinary interrupts, arms watchdog and profiling counters for short
+// periods and requires two real overflows of each: the first proves delivery,
+// the second proves restart reopened the counter and the local-APIC
 // performance entry. Both events interrupt the spinning kernel with RFLAGS.IF
 // clear, exactly the hard-lockup case a neighbour's maskable timer cannot
-// cover.
+// cover. Profiling overflow evidence is drained in the same NMI generation by
+// the production router, with the interrupted instruction pointer seeding a
+// bounded frame-pointer chain.
 //
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number, printed by Boot.S as two letters ('a' is 0): the high and
@@ -29,6 +32,7 @@ func absent() -> Never {
 @_extern(c, "probe_vector_stubs_address") func vectorStubsAddress() -> UInt64
 @_extern(c, "probe_percpu_address") func perCPUAddress() -> UInt64
 @_extern(c, "probe_exception_stack_top") func exceptionStackTop() -> UInt64
+@_extern(c, "probe_stack_start") func stackStart() -> UInt64
 @_extern(c, "probe_stack_top") func stackTop() -> UInt64
 @_extern(c, "probe_gdt_address") func gdtAddress() -> UInt64
 @_extern(c, "probe_tss_address") func tssAddress() -> UInt64
@@ -59,10 +63,77 @@ func bytes(_ address: UInt64, _ count: Int) -> UnsafeMutableRawBufferPointer {
 // One CPU runs this image; the NMI handler is the only other writer, and the
 // main path reads these only while it is the running thread.
 nonisolated(unsafe) var activeSource: X64HardLockupSource? = nil
+nonisolated(unsafe) var profilingRouter: X64PerformanceCounterOverflowRouter? = nil
+nonisolated(unsafe) var performanceEvidence: X64PerformanceCounterMachineEvidence? = nil
+nonisolated(unsafe) var profilingSlot: UInt64 = 255
 nonisolated(unsafe) var heartbeats: UInt64 = 0
 nonisolated(unsafe) var foreignNMIs: UInt64 = 0
 nonisolated(unsafe) var badFrames: UInt64 = 0
 nonisolated(unsafe) var badEntries: UInt64 = 0
+nonisolated(unsafe) var unexpectedRoutes: UInt64 = 0
+nonisolated(unsafe) var profilingOverflows: UInt64 = 0
+nonisolated(unsafe) var failedRestarts: UInt64 = 0
+nonisolated(unsafe) var samplePC: UInt64 = 0
+nonisolated(unsafe) var acceptedSamples: UInt64 = 0
+nonisolated(unsafe) var completedSampleChains: UInt64 = 0
+nonisolated(unsafe) var sampleEvidenceMismatches: UInt64 = 0
+
+/// Direct memory authority for this probe's ordinary kernel stack. The
+/// walker proves canonical address, alignment and containment before every
+/// read; this harness keeps that stack mapped for the lifetime of service.
+struct ProbeChainMemory: X64CallChainMemory {
+  mutating func readWord(at address: UInt64) -> UInt64? {
+    // Invariant: the bounded walker requests only aligned words inside the
+    // probe stack extent it was constructed over.
+    guard let pointer = unsafe UnsafePointer<UInt64>(bitPattern: UInt(address)) else { return nil }
+    return unsafe pointer.pointee
+  }
+}
+
+/// Interrupt-time sink. A reached consumer is exact evidence even when its
+/// content is wrong; identity, ordinal, seed and termination mismatches are
+/// counted separately so they fail as evidence defects rather than loss.
+struct ProbeSampleSink: X64PerformanceCounterOverflowSampleSink {
+  mutating func consumeOverflowSample(_ sample: X64PerformanceSampleEvidence) -> Bool {
+    acceptedSamples &+= 1
+    var exact = sample.counterSlot == UInt8(profilingSlot)
+      && sample.event == .cycles
+      && sample.scope == .kernel
+      && sample.sampleOrdinal != 0
+      && sample.frameCallChain.count >= 2
+      && sample.frameCallChain[0] == samplePC
+    if sample.frameCallChain.termination == .completed {
+      completedSampleChains &+= 1
+    } else {
+      exact = false
+    }
+    if !exact { sampleEvidenceMismatches &+= 1 }
+    return true
+  }
+}
+
+func noteCounterService(_ summary: X64PerformanceCounterOverflowServiceSummary) {
+  guard profilingSlot < 35 else { fail(0x40) }
+  let bit = UInt64(1) << profilingSlot
+  if summary.restartedBits & bit != 0 { profilingOverflows &+= 1 }
+  if summary.restartFailedBits & bit != 0 { failedRestarts &+= 1 }
+  if (summary.unownedOverflowBits | summary.foreignSessionBits) != 0
+    || (summary.restartedBits | summary.restartFailedBits
+      | summary.acceptedSampleBits | summary.lostSampleBits) & ~bit != 0
+  {
+    unexpectedRoutes &+= 1
+  }
+  if summary.lostSampleBits != 0 { sampleEvidenceMismatches &+= 1 }
+}
+
+func trapOwnership(hardLockupSlot: UInt8) -> X64CounterOverflowOwnership? {
+  var ownership = X64CounterOverflowOwnership()
+  guard profilingSlot < 35,
+    ownership.reserveHardLockup(hardLockupSlot),
+    ownership.acquireProfiling(UInt8(profilingSlot))
+  else { return nil }
+  return ownership
+}
 
 func cpuid(_ leaf: UInt32) -> (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) {
   var words: (eax: UInt32, ebx: UInt32, ecx: UInt32, edx: UInt32) = (0, 0, 0, 0)
@@ -85,30 +156,91 @@ func performanceCounterMSR(_ counter: X64LockupCounter) -> UInt32 {
   }
 }
 
-/// What a kernel's NMI handler does with the hard-lockup source: claim the
-/// overflow, leave a foreign NMI to its other causes and otherwise return to
-/// the interrupted kernel. `claim` reloads the next whole period itself.
+/// What a kernel's NMI handler does with the shared performance interrupt:
+/// validate the interrupted frame, route the one overflow generation through
+/// the production owner, count watchdog evidence and leave foreign NMIs to
+/// their other causes. The watchdog is claimed first while the shared entry
+/// remains masked; profiling bits in the same bitmap are then restarted and
+/// sampled before the route's single reopen decision.
 @_cdecl("tarwin_x64_exception_dispatch")
 func dispatch(_ frame: UInt64, _ vector: UInt64) {
   guard vector == nmiVector else {
     reportUnexpected(vector, load(frame, X64TrapLayout.rip))
     while true {}
   }
-  guard let source = activeSource else { fail(0x20) }
+  guard let source = activeSource,
+    let evidence = performanceEvidence,
+    var router = profilingRouter,
+    let ownership = trapOwnership(hardLockupSlot: source.counter.slot),
+    let route = X64PerformanceInterruptRoute(delivery: .nonMaskable)
+  else { fail(0x20) }
   if load(frame, X64TrapLayout.fromUser) != 0
     || load(frame, X64TrapLayout.rflags) & x64InterruptFlag != 0
   {
     badFrames &+= 1
   }
+  guard let trapFrame = unsafe X64TrapFrame(bytes: bytes(frame, X64TrapLayout.allocationSize))
+  else { fail(0x41) }
+  guard let bounds = X64FrameChainBounds(
+    lowerBound: stackStart(), upperBound: stackTop(), space: .kernel),
+    let walker = X64FramePointerCallChainWalker(bounds: bounds, depth: 16, space: .kernel)
+  else { fail(0x42) }
+
+  samplePC = trapFrame.instructionPointer
   var registers = X64LocalPerformanceRegisters()
-  guard source.claim(&registers) else {
+  var chainMemory = ProbeChainMemory()
+  var sink = ProbeSampleSink()
+  let result: X64SharedPerformanceInterruptResult
+  if X64PerformanceCounterOverflow.hasExplicitStatus(evidence: evidence) {
+    result = route.serviceExplicitOverflowSamples(
+      vector: vector,
+      evidence: evidence,
+      ownership: ownership,
+      counterRouter: &router,
+      hardLockup: source,
+      registers: &registers,
+      frame: trapFrame,
+      walker: walker,
+      memory: &chainMemory,
+      sink: &sink)
+  } else {
+    result = route.serviceAMDInferredOverflowSamples(
+      vector: vector,
+      evidence: evidence,
+      ownership: ownership,
+      counterRouter: &router,
+      hardLockup: source,
+      registers: &registers,
+      frame: trapFrame,
+      walker: walker,
+      memory: &chainMemory,
+      sink: &sink)
+  }
+  profilingRouter = router
+
+  switch result {
+  case .completed(let summary), .foreignSource(let summary):
+    noteCounterService(summary.counterSummary)
+    if summary.machineEvidenceBits != 0 || summary.unattributableHardLockup {
+      unexpectedRoutes &+= 1
+    }
+    if summary.hardLockupClaimed == true { heartbeats &+= 1 }
+    if summary.reenableRequested {
+      if x64MSR(X64X2APICMSR.lvtPerformance) & 0x1_07ff
+        != X64HardLockupSource.performanceEntry
+      {
+        badEntries &+= 1
+      }
+    } else {
+      unexpectedRoutes &+= 1
+    }
+  case .quiescent:
     foreignNMIs &+= 1
-    return
+  case .foreignInterrupt, .deliveryMismatch, .maskFailed,
+    .malformedOverflowWord(_), .ownershipConflict, .hardLockupDeliveryConflict,
+    .sampleCaptureRequired(_), .completionFailed(_):
+    unexpectedRoutes &+= 1
   }
-  if x64MSR(X64X2APICMSR.lvtPerformance) & 0x1_07ff != X64HardLockupSource.performanceEntry {
-    badEntries &+= 1
-  }
-  heartbeats &+= 1
 }
 
 /// No probe step requests thread work.
@@ -205,8 +337,34 @@ func main() -> UInt64 {
   // absent rather than a failure of the production fail-closed arming path.
   _ = x64MaskInterrupts()
   guard !x64InterruptsUnmasked() else { return 0x11 }
-  activeSource = source
   var registers = X64LocalPerformanceRegisters()
+
+  // Discover the same PMU shape the production session layer uses, reserve
+  // the watchdog slot for its lifetime and allocate one other counter for a
+  // kernel-mode CPU-cycles sampler. The allocator's fixed-counter preference
+  // is production behaviour; reservation makes a watchdog overlap impossible.
+  guard let evidence = x64DiscoverPerformanceCounterEvidence(),
+    var allocator = X64PerformanceCounterAllocator(
+      evidence: evidence, reservedSlots: source.counter.bit),
+    let route = X64PerformanceInterruptRoute(delivery: .nonMaskable)
+  else { absent() }
+  var ownership = X64CounterOverflowOwnership()
+  guard ownership.reserveHardLockup(source.counter.slot) else { return 0x36 }
+  guard let slot = allocator.claim(.cycles),
+    let shape = X64PerformanceCounterShape(evidence: evidence, slot: slot),
+    let session = X64PerformanceCounterSession(
+      shape: shape, event: .cycles, scope: .kernel, mode: .sampling(period: period)),
+    ownership.acquireProfiling(slot)
+  else { absent() }
+  var router = X64PerformanceCounterOverflowRouter()
+  guard router.install(session) else { return 0x43 }
+  guard route.installMasked(&registers) else { absent() }
+  guard router.arm(slot: slot, registers: &registers) else { absent() }
+  profilingSlot = UInt64(slot)
+  performanceEvidence = evidence
+  profilingRouter = router
+  activeSource = source
+
   guard source.arm(&registers) else { absent() }
 
   // A hypervisor may accept every control write yet never advance the
@@ -222,17 +380,37 @@ func main() -> UInt64 {
   if heartbeats == 0, x64MSR(counterMSR) == firstCount { absent() }
 
   var spins: UInt64 = 0
-  while heartbeats < 2 {
+  while heartbeats < 2 || acceptedSamples < 2 {
     spins &+= 1
     if spins > patience { return 0x30 }
     x64SpinPause()
   }
+
+  // Quiesce the shared line before either owner stops, then tear the sampler
+  // down through the production stop/removal order. A final read failure is
+  // exact missing accounting evidence, not a zero total the probe may accept.
+  guard route.finishService(reenable: false, registers: &registers) else { return 0x44 }
   source.disarm(&registers)
+  guard var finalRouter = profilingRouter,
+    let stopped = finalRouter.stop(slot: slot, registers: &registers),
+    stopped.verifiedTotal != nil
+  else { return 0x45 }
+  guard case .removed(let removedSession) = finalRouter.removeStopped(slot: slot)
+  else { return 0x46 }
+  guard removedSession.overflows >= 2, removedSession.total >= period else { return 0x47 }
+  guard ownership.releaseProfiling(slot), allocator.release(slot) else { return 0x48 }
+  guard route.finishService(reenable: false, registers: &registers) else { return 0x49 }
+  profilingRouter = finalRouter
 
   guard badFrames == 0 else { return 0x31 }
   guard badEntries == 0 else { return 0x32 }
   guard foreignNMIs == 0 else { return 0x33 }
   guard !source.claim(&registers) else { return 0x34 }
   guard load(perCPU, X64PerCPULayout.exceptionNesting) == 0 else { return 0x35 }
+  guard profilingOverflows >= 2 else { return 0x4a }
+  guard failedRestarts == 0 else { return 0x4b }
+  guard unexpectedRoutes == 0 else { return 0x4c }
+  guard completedSampleChains == acceptedSamples else { return 0x4d }
+  guard sampleEvidenceMismatches == 0 else { return 0x4e }
   return 0
 }

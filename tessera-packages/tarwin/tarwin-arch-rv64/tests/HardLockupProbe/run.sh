@@ -7,9 +7,10 @@
 # machine-mode firmware
 # (Monitor.S, Monitor.swift) answers the SBI calls over the hart's real
 # machine counter registers; the overflow, scountovf and LCOFIP are the
-# hardware's. The profiling half also exercises ownership attribution and
-# the stop, shared acknowledge and restart ordering of
-# `PerformanceCounters.swift`. The hart must implement the counters and
+# hardware's. The profiling half also exercises ownership attribution,
+# interrupt-time frame-pointer sample capture and the stop, shared
+# acknowledge and restart ordering of the CPU-local overflow router in
+# `PerformanceOverflowRouter.swift`. The hart must implement the counters and
 # Sscofpmf, which QEMU
 # has from 8.1; the counter width must admit the probe's period. RV64_QEMU
 # names the emulator to use (default: qemu-system-riscv64 on PATH); one

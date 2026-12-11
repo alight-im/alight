@@ -61,7 +61,7 @@ public struct SimulatedSMBusDevice: Sendable {
       return (ECSMBusStatus.ok, [])
     case 0x09:
       guard let word = words[command] else { return (ECSMBusStatus.deviceError, []) }
-      return (ECSMBusStatus.ok, [UInt8(word), UInt8(word >> 8)])
+      return (ECSMBusStatus.ok, [UInt8(truncatingIfNeeded: word), UInt8(word >> 8)])
     case 0x0a:
       blocks[command] = data
       writtenBlocks.append((command, data))
@@ -73,7 +73,7 @@ public struct SimulatedSMBusDevice: Sendable {
       return (ECSMBusStatus.ok, block)
     case 0x0c:
       guard let word = processWords[command] else { return (ECSMBusStatus.deviceError, []) }
-      return (ECSMBusStatus.ok, [UInt8(word), UInt8(word >> 8)])
+      return (ECSMBusStatus.ok, [UInt8(truncatingIfNeeded: word), UInt8(word >> 8)])
     case 0x0d:
       guard let block = processBlocks[command], !block.isEmpty, block.count <= 31 else {
         return (ECSMBusStatus.deviceError, [])
@@ -352,17 +352,17 @@ public final class SimulatedEmbeddedController: ECPortBackend, ECDelay, ECSMBusC
   }
 
   /// Raises an SMBus alarm on the host at `offset`: the host claims the
-  /// alarm bit, records the unshifted device address and two data bytes,
-  /// and raises the host's query.
-  public func raiseSMBusAlarm(host offset: UInt8, address: UInt8, data: UInt16) {
+  /// alarm bit, records the unshifted device address and the two data bytes
+  /// in the order the alarm message carries them, and raises the host's query.
+  public func raiseSMBusAlarm(host offset: UInt8, address: UInt8, data: ECSMBusAlarmData) {
     precondition(address < 0x80)
     state.withLock { state in
       guard let host = state.smbusHosts[offset] else { return }
       let start = Int(offset)
       state.memory[start + 1] |= 0x40
       state.memory[start + 0x25] = address << 1
-      state.memory[start + 0x26] = UInt8(data)
-      state.memory[start + 0x27] = UInt8(data >> 8)
+      state.memory[start + 0x26] = data.first
+      state.memory[start + 0x27] = data.second
       state.events.append(host.query)
       state.edges += 1
     }

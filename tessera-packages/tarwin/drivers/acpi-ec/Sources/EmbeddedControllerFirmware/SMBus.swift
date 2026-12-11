@@ -24,9 +24,10 @@ extension ACPIPlatform {
 
   /// The `_EC` attributes of the host-controller device at `path`; nil
   /// when firmware does not define `_EC`, defines no integer, or defines a
-  /// value outside the word the specification gives it.
+  /// value outside the word the specification gives it. AML stores the
+  /// three-character object's canonical name as `_EC_`.
   public func smbusAttributes(of path: String) -> ECSMBusAttributes? {
-    let method = path + "._EC"
+    let method = path + "._EC_"
     guard namespace.kind(of: method) != nil,
       case .success(.integer(let value)) = namespace.evaluate(method)
     else { return nil }

@@ -49,7 +49,7 @@ final class ECSMBusCore: EmbeddedControllerSMBusEndpoint {
     }
   }
 
-  func takeAlarm() -> Result<(address: UInt8, data: UInt16)?, DriverError> {
+  func takeAlarm() -> Result<(address: UInt8, data: ECSMBusAlarmData)?, DriverError> {
     state.withLock { state in
       if let error = refusal(state.phase) { return .failure(error) }
       return state.host.takeAlarm()

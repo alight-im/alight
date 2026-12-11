@@ -65,15 +65,28 @@ public struct ECSMBusReply: Equatable, Sendable {
   }
 }
 
+/// The two data bytes of an SMBus alarm in the order the alarm message and
+/// the host's alarm data registers carry them. Their meaning belongs to the
+/// alarming device; the host interface does not define a word order.
+public struct ECSMBusAlarmData: Equatable, Sendable {
+  public let first: UInt8
+  public let second: UInt8
+
+  public init(first: UInt8, second: UInt8) {
+    self.first = first
+    self.second = second
+  }
+}
+
 /// One SMBus alarm after it has been taken from the host that raised it.
 /// `path` is the namespace path of the host-controller device; `address`
 /// is the unshifted seven-bit slave address of the alarming device.
 public struct ECSMBusAlarm: Equatable, Sendable {
   public let path: String
   public let address: UInt8
-  public let data: UInt16
+  public let data: ECSMBusAlarmData
 
-  public init(path: String, address: UInt8, data: UInt16) {
+  public init(path: String, address: UInt8, data: ECSMBusAlarmData) {
     self.path = path
     self.address = address
     self.data = data
@@ -236,7 +249,7 @@ public final class EmbeddedControllerSMBus: Sendable {
   /// clears the alarm bit so the host can receive the next one. Completion
   /// notifications have no alarm bit and answer nil. The returned address is
   /// the unshifted seven-bit address of the device that raised the alarm.
-  public func takeAlarm() -> Result<(address: UInt8, data: UInt16)?, DriverError> {
+  public func takeAlarm() -> Result<(address: UInt8, data: ECSMBusAlarmData)?, DriverError> {
     serialized.withLock { _ in
       let raw: UInt8
       switch register(Register.status) {
@@ -257,7 +270,7 @@ public final class EmbeddedControllerSMBus: Sendable {
       // The specification directs OSPM to write zero after servicing the
       // alarm. Done is completion state, not software-owned alarm state.
       if case .failure(let error) = write(Register.status, [0]) { return .failure(error) }
-      return .success((address, UInt16(bytes[0]) | UInt16(bytes[1]) << 8))
+      return .success((address, ECSMBusAlarmData(first: bytes[0], second: bytes[1])))
     }
   }
 }

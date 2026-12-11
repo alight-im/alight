@@ -161,6 +161,7 @@ probe_write:
 address_of probe_vector_stubs_address, tarwin_x64_vector_stub_base
 address_of probe_percpu_address, probe_percpu
 address_of probe_exception_stack_top, probe_exception_stack_end
+address_of probe_stack_start, probe_stack
 address_of probe_stack_top, probe_stack_end
 address_of probe_gdt_address, probe_gdt
 address_of probe_tss_address, probe_tss

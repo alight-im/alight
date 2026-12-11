@@ -1,6 +1,7 @@
 # Select a clang able to assemble rv64 baremetal objects for every probe in
 # this package. This file is sourced, not executed: it sets `clang` in the
-# caller. RV64_CLANG wins unexamined. Otherwise the first working candidate
+# caller. RV64_CLANG wins unexamined, then the platform harness's
+# TARWIN_EMBEDDED_TOOLCHAIN_CLANG. Otherwise the first working candidate
 # of `clang` on PATH, the host package manager's llvm installation (reported
 # by the package manager itself, never a hard-coded location) and the
 # versioned clang binaries on PATH is used. When none assembles a trivial
@@ -43,6 +44,8 @@ fi
 
 if [ "${RV64_CLANG:-}" ]; then
   clang=$RV64_CLANG
+elif [ "${TARWIN_EMBEDDED_TOOLCHAIN_CLANG:-}" ]; then
+  clang=$TARWIN_EMBEDDED_TOOLCHAIN_CLANG
 elif [ -n "${RV64_COMPILE_REAL_CLANG:-}" ] \
   && [ -x "$RV64_COMPILE_REAL_CLANG" ]; then
   # A probe driver may have installed the compile-queue shims below before
@@ -113,9 +116,9 @@ if [ -z "$rv64_compile_real_clang" ]; then
   rv64_compile_real_clang=$clang
 fi
 RV64_COMPILE_REAL_CLANG=$rv64_compile_real_clang
-RV64_COMPILE_REAL_SWIFT=${RV64_COMPILE_REAL_SWIFT:-$(command -v swift 2>/dev/null || true)}
-RV64_COMPILE_REAL_SWIFTC=${RV64_COMPILE_REAL_SWIFTC:-$(command -v swiftc 2>/dev/null || true)}
-RV64_COMPILE_REAL_LD_LLD=${RV64_COMPILE_REAL_LD_LLD:-$(command -v ld.lld 2>/dev/null || true)}
+RV64_COMPILE_REAL_SWIFT=${RV64_COMPILE_REAL_SWIFT:-${TARWIN_EMBEDDED_TOOLCHAIN_SWIFT:-$(command -v swift 2>/dev/null || true)}}
+RV64_COMPILE_REAL_SWIFTC=${RV64_COMPILE_REAL_SWIFTC:-${TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC:-$(command -v swiftc 2>/dev/null || true)}}
+RV64_COMPILE_REAL_LD_LLD=${RV64_COMPILE_REAL_LD_LLD:-${TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD:-$(command -v ld.lld 2>/dev/null || true)}}
 RV64_COMPILE_REAL_LLVM_NM=${RV64_COMPILE_REAL_LLVM_NM:-$(command -v llvm-nm 2>/dev/null || true)}
 RV64_COMPILE_REAL_LLVM_OBJDUMP=${RV64_COMPILE_REAL_LLVM_OBJDUMP:-$(command -v llvm-objdump 2>/dev/null || true)}
 RV64_COMPILE_REAL_LLVM_OBJCOPY=${RV64_COMPILE_REAL_LLVM_OBJCOPY:-$(command -v llvm-objcopy 2>/dev/null || true)}

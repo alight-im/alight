@@ -65,6 +65,9 @@ final class LifecycleMemoryFaultTranslationTests: XCTestCase {
     XCTAssertNil(memoryFault(access: .execute, shadowStackAccess: true))
     XCTAssertNil(memoryFault(cause: .translation, protectionKeyDenied: true))
     XCTAssertNil(memoryFault(access: .execute, protectionKeyDenied: true))
+    XCTAssertNil(
+      memoryFault(
+        access: .execute, origin: .kernelUserCopy, copyFixup: 0xffff_8000_1234))
     XCTAssertNotNil(memoryFault(origin: .kernelUserCopy, copyFixup: 0xffff_8000_1234))
   }
 
@@ -155,13 +158,16 @@ final class LifecycleMemoryFaultTranslationTests: XCTestCase {
           faulting: lifecycle.mainThread, lifecycle: lifecycle),
         .invalidMachineEvidence)
 
-      let copyExecute = try XCTUnwrap(
-        memoryFault(
-          access: .execute, origin: .kernelUserCopy, copyFixup: 0xffff_8000_1234))
       XCTAssertEqual(
         LifecycleMemoryFaultOutcomeProjection.project(
-          outcome: .copyFault(PageFaultException(kind: .permission, address: 0x6000)),
-          fault: copyExecute,
+          outcome: .kernelPanic(.kernelAddress), fault: userFault,
+          faulting: lifecycle.mainThread, lifecycle: lifecycle),
+        .invalidMachineEvidence)
+
+      let kernelFault = try XCTUnwrap(memoryFault(origin: .kernel))
+      XCTAssertEqual(
+        LifecycleMemoryFaultOutcomeProjection.project(
+          outcome: .waitForMemory, fault: kernelFault,
           faulting: lifecycle.mainThread, lifecycle: lifecycle),
         .invalidMachineEvidence)
 
@@ -220,9 +226,10 @@ final class LifecycleMemoryFaultTranslationTests: XCTestCase {
           outcome: .waitForMemory, fault: fault,
           faulting: lifecycle.mainThread, lifecycle: lifecycle),
         .waitForMemory)
+      let kernelFault = try XCTUnwrap(memoryFault(origin: .kernel))
       XCTAssertEqual(
         LifecycleMemoryFaultOutcomeProjection.project(
-          outcome: .kernelPanic(.kernelAddress), fault: fault,
+          outcome: .kernelPanic(.kernelAddress), fault: kernelFault,
           faulting: lifecycle.mainThread, lifecycle: lifecycle),
         .kernelPanic(.kernelAddress))
     }

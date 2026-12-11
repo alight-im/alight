@@ -70,6 +70,22 @@ public protocol EarlyBootMachine {
   /// failed, the write side of a later failed boot attempt, or the peer
   /// end of a service no other service is wired to hold.
   mutating func closeKernelEnd(_ end: End)
+  /// Release the kernel-held object reference whose capability a published
+  /// startup message has just consumed. `endpoint` is the kernel object
+  /// identifier the wiring resolution consumed and the write carried. This
+  /// is a release of the composition's boot reference, never a close of the
+  /// receiver's endpoint: the message now carries the only live authority,
+  /// and an endpoint never wired into a message is instead closed through
+  /// `closeKernelEnd`.
+  mutating func releaseConsumedEndpoint(_ endpoint: UInt64)
+}
+
+extension EarlyBootMachine {
+  /// A composition that does not hold boot references separately from the
+  /// capabilities it publishes has nothing further to release. Compositions
+  /// that do hold them override this exactly-once consumption edge.
+  @_semantics("tarwin.context.any")
+  public mutating func releaseConsumedEndpoint(_ endpoint: UInt64) {}
 }
 
 public enum EarlyServiceBoot {
@@ -156,6 +172,17 @@ public enum EarlyServiceBoot {
         entries: count)
       machine.closeKernelEnd(pair.peer)
       return .writeFailed(outcome)
+    }
+
+    // Publication is the exact ownership transfer of every service-peer
+    // endpoint the resolution consumed. Release those boot references only
+    // now: before publication rollback must find them kernel-held, while
+    // after publication the channel message is their owner. Kernel-object
+    // entries are not consumed and keep the references boot wiring lent
+    // them.
+    let entries = unsafe services[service].entries
+    for index in 0..<count where unsafe entries[index].kind == .servicePeer {
+      unsafe machine.releaseConsumedEndpoint(handles[index])
     }
 
     let registration = unsafe table.register(

@@ -161,9 +161,9 @@ final class SMBusTests: XCTestCase {
   private func machine(host: Bool = true, query: UInt8 = 0x30) async throws -> Machine {
     let bench = Bench()
     try await bench.start()
-    if host { bench.model.attachSMBusHost(offset: 0x20, query: 0x30) }
+    if host { bench.model.attachSMBusHost(offset: 0x20, query: query) }
     let smbus = EmbeddedControllerSMBus(
-      endpoint: try bench.endpoint, clock: bench.model, offset: 0x20, query: 0x30)
+      endpoint: try bench.endpoint, clock: bench.model, offset: 0x20, query: query)
     return Machine(bench: bench, smbus: smbus)
   }
 
@@ -391,20 +391,22 @@ final class SMBusTests: XCTestCase {
 
   func testAlarmsAreTakenOnceAndClearedForTheNextOne() async throws {
     let machine = try await machine()
-    machine.bench.model.raiseSMBusAlarm(host: 0x20, address: 0x0b, data: 0x1234)
+    machine.bench.model.raiseSMBusAlarm(
+      host: 0x20, address: 0x0b, data: ECSMBusAlarmData(first: 0x34, second: 0x12))
     let first = try XCTUnwrap(try machine.smbus.takeAlarm().get())
     XCTAssertEqual(first.address, 0x0b)
-    XCTAssertEqual(first.data, 0x1234)
+    XCTAssertEqual(first.data, ECSMBusAlarmData(first: 0x34, second: 0x12))
     XCTAssertNil(try machine.smbus.takeAlarm().get())
-    machine.bench.model.raiseSMBusAlarm(host: 0x20, address: 0x09, data: 0xabcd)
+    machine.bench.model.raiseSMBusAlarm(
+      host: 0x20, address: 0x09, data: ECSMBusAlarmData(first: 0xcd, second: 0xab))
     let second = try XCTUnwrap(try machine.smbus.takeAlarm().get())
     XCTAssertEqual(second.address, 0x09)
-    XCTAssertEqual(second.data, 0xabcd)
+    XCTAssertEqual(second.data, ECSMBusAlarmData(first: 0xcd, second: 0xab))
     XCTAssertEqual(machine.bench.model.findings, [])
   }
 
   func testServingAHostQueryTakesItsAlarmAndOmitsCompletionOnlyEvents() async throws {
-    var machine = try await machine(query: 0x31)
+    let machine = try await machine(query: 0x31)
     _ = battery(machine)
     let host = ECRegionHost()
     let platform = try ACPIPlatform.make(
@@ -412,7 +414,8 @@ final class SMBusTests: XCTestCase {
     ).get()
     host.attachSMBus("\\_SB_.EC0_.SMB0", machine.smbus)
 
-    machine.bench.model.raiseSMBusAlarm(host: 0x20, address: 0x0b, data: 0x1234)
+    machine.bench.model.raiseSMBusAlarm(
+      host: 0x20, address: 0x0b, data: ECSMBusAlarmData(first: 0x34, second: 0x12))
     XCTAssertTrue(machine.bench.deliver())
     let alarmed = try platform.serveEmbeddedControllerEvents(
       Laptop.controller, endpoint: try machine.bench.endpoint, regionHost: host
@@ -422,10 +425,12 @@ final class SMBusTests: XCTestCase {
     XCTAssertNil(alarmed[0].outcome)
     XCTAssertEqual(
       alarmed[0].smbusAlarm,
-      ECSMBusAlarm(path: "\\_SB_.EC0_.SMB0", address: 0x0b, data: 0x1234))
+      ECSMBusAlarm(
+        path: "\\_SB_.EC0_.SMB0", address: 0x0b,
+        data: ECSMBusAlarmData(first: 0x34, second: 0x12)))
 
     // Completion of an ordinary transaction uses the same query value but
-    // has no alarm bit and no `_Q30`; serving it consumes the event and
+    // has no alarm bit and no `_Q31`; serving it consumes the event and
     // reports nothing upward.
     _ = try machine.smbus.execute(protocol: 0x07, address: 0x0b, command: 0x09, data: []).get()
     XCTAssertTrue(machine.bench.deliver())
