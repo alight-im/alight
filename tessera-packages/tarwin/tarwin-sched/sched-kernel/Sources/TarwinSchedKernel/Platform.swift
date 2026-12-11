@@ -309,6 +309,18 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func wakeEnergyEvaluation(cpu: Int, demandPpb: UInt32) -> SchedulerWakeEnergyEvaluation?
 
+  /// The same evaluation with the complete effective ceiling of every
+  /// cluster supplied by the scheduler. That ceiling is the lower of the
+  /// platform's dynamic ceiling and any persistent pressure reaction the
+  /// scheduler itself is enforcing. Implementations with normalized
+  /// performance-state tables override this form; the default adapts the
+  /// older hook, which knows only the platform ceiling.
+  @_semantics("tarwin.context.any")
+  static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation?
+
   /// The scheduler has taken `thread` out of its run queues for good. A
   /// composition with WorkInterval objects forwards this to their space's
   /// `threadExited`, so the thread leaves the interval it was in before any
@@ -413,6 +425,14 @@ extension KernelSchedulerPlatform {
   public static func wakeEnergyEvaluation(
     cpu: Int, demandPpb: UInt32
   ) -> SchedulerWakeEnergyEvaluation? { nil }
+
+  @_semantics("tarwin.context.any")
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation? {
+    wakeEnergyEvaluation(cpu: cpu, demandPpb: demandPpb)
+  }
 
   /// No platform may accidentally opt out of job accounting: a composition
   /// that does not implement the transaction cannot admit deadline work.
@@ -570,6 +590,15 @@ public struct KernelSchedulerCluster {
   /// scheduler class. Even an unconstrained frequency is not placement
   /// headroom while section 26.4 is restricting the cluster's work.
   var runtimeCapsActive = false
+  /// The pressure report and final enforcement rung of the last
+  /// pressure-driven thermal reaction, with the ladder and window that gave
+  /// its frequency ceiling. These persist because every later periodic
+  /// frequency pass must remain under the reaction until a newer pressure
+  /// report replaces it; the reaction is not a one-pass event.
+  public internal(set) var thermalMeasuredLevel: ThermalPressureLevel?
+  public internal(set) var thermalEnforcementLevel: ThermalPressureLevel?
+  public internal(set) var thermalLadder: ThermalResponseLadder?
+  public internal(set) var thermalThrottleWindowNS: UInt64 = 0
   /// Passes run, threads periodic balancing moved, and frequency passes.
   public internal(set) var passes: UInt64 = 0
   public internal(set) var balanceMoves: UInt64 = 0

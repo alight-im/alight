@@ -1,6 +1,7 @@
 import Foundation
 import Synchronization
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinSchedKernel
 import TarwinTime
 import XCTest
@@ -16,6 +17,30 @@ private final class WorkIntervalMemberStorage: @unchecked Sendable {
   }
 
   deinit { buffer.deallocate() }
+}
+
+/// The thermal ladder used by the kernel-composed pressure tests. Its
+/// frequency rungs fall between the fixture's operating points where exact
+/// point equality would not prove that the ceiling itself is enforced.
+private func pressureTestLadder() -> ThermalResponseLadder? {
+  ThermalResponseLadder(
+    nominal: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+    fair: ThermalResponseStep(
+      frequencyCeilingPpb: 800_000_000, backgroundCapPpb: 500_000_000),
+    serious: ThermalResponseStep(
+      frequencyCeilingPpb: 500_000_000, backgroundCapPpb: 250_000_000,
+      utilityCapPpb: 500_000_000),
+    critical: ThermalResponseStep(
+      frequencyCeilingPpb: 250_000_000, backgroundCapPpb: 100_000_000,
+      utilityCapPpb: 250_000_000, initiatedCapPpb: 500_000_000))
+}
+
+private func pressureTestPoints() -> [FrequencyPoint] {
+  [
+    FrequencyPoint(hz: 500_000_000, capacity: 300_000_000, energy: 20),
+    FrequencyPoint(hz: 1_000_000_000, capacity: 600_000_000, energy: 45),
+    FrequencyPoint(hz: 2_000_000_000, capacity: 1_000_000_000, energy: 100),
+  ]
 }
 
 /// A minimal platform that relies on the protocol's default deadline
@@ -1296,6 +1321,274 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(seen.recovered)
     XCTAssertTrue(seen.capped)
     XCTAssertTrue(seen.platformEvidence)
+  }
+
+  /// Section 26.4 in the kernel composition: when frequency hardware gives
+  /// no positive enforcement evidence, a pressure report escalates through
+  /// the ladder inside one serialized reaction, asking again at every lower
+  /// frequency ceiling before installing the final rung's class caps. The
+  /// measured pressure remains Fair even though enforcement reaches Critical.
+  func testThermalPressureEscalatesThroughLowerFrequencyCeilingsOnRefusal() {
+    let world = HostWorld(cpus: 1, frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(
+      escalated: Bool, finalCritical: Bool, evidenceAbsent: Bool,
+      criticalCaps: Bool, requests: Bool, recovered: Bool
+    )>((false, false, false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      guard let ladder = pressureTestLadder() else {
+        world.done.signal()
+        return
+      }
+      world.workIntervalDemandPpb = 1_000_000_000
+      world.frequencyHardwareRefusing = true
+      let before = world.frequencyRequests.count
+      let refused = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .fair, ladder: ladder, throttleWindowNS: 1_000_000)
+      // A refused final request arms the ordinary retry pass. Only the first
+      // three writes belong to this serialized escalation; a later retry is
+      // hardware recovery evidence, not another rung of the same report.
+      let requests = Array(world.frequencyRequests.dropFirst(before).prefix(3)).map { $0.hz }
+
+      world.frequencyHardwareRefusing = false
+      let recovered = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .nominal, ladder: ladder, throttleWindowNS: 1_000_000)
+
+      seen.withLock {
+        $0 = (
+          escalated: refused?.reaction.escalated == true,
+          finalCritical: refused?.reaction.measuredLevel == .fair
+            && refused?.reaction.level == .critical,
+          evidenceAbsent: refused?.reaction.frequencyEnforced == false
+            && refused?.frequency.outcome == .refused,
+          criticalCaps: refused?.reaction.throttlePolicy?.initiatedCapPpb != nil,
+          requests: requests == [1_000_000_000, 1_000_000_000, 500_000_000],
+          recovered: recovered?.reaction.level == .nominal
+            && recovered?.reaction.frequencyEnforced == true
+            && recovered?.reaction.throttlePolicy == nil
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.escalated)
+    XCTAssertTrue(result.finalCritical)
+    XCTAssertTrue(result.evidenceAbsent)
+    XCTAssertTrue(result.criticalCaps)
+    XCTAssertTrue(result.requests)
+    XCTAssertTrue(result.recovered)
+  }
+
+  /// The platform's independent dynamic ceiling is intersected with the
+  /// ladder ceiling. When it is lower and accepted frequency evidence is in
+  /// force, the ladder rung itself is enforced and no spurious escalation or
+  /// class restriction follows.
+  func testThermalPressureIntersectsThePlatformCeilingWithoutEscalating() {
+    let world = HostWorld(
+      cpus: 1, policy: KernelSchedulerPolicy(clusterPeriodNS: 1_000_000),
+      frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(
+      levelFair: Bool, ceiling: Bool, enforced: Bool, noEscalation: Bool,
+      frequency: Bool, headroomAbsent: Bool, persistentCeiling: Bool
+    )>((false, false, false, false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      guard let ladder = pressureTestLadder() else {
+        world.done.signal()
+        return
+      }
+      world.workIntervalDemandPpb = 1_000_000_000
+      world.thermalCeilingHz = 500_000_000
+      let step = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .fair, ladder: ladder, throttleWindowNS: 1_000_000)
+
+      // Removing the platform ceiling must not remove the pressure
+      // reaction. With maximum work-interval demand, an unconstrained pass
+      // would choose 2 GHz; the persistent Fair ceiling instead admits at
+      // most the 1 GHz operating point.
+      let beforeReview = world.frequencyRequests.count
+      world.thermalCeilingHz = .max
+      precondition(scheduler.reviewFrequency(clusterOf: 0))
+      let persistent = world.spin(seconds: 5) {
+        world.frequencyRequests.dropFirst(beforeReview).contains { $0.hz == 1_000_000_000 }
+      }
+      let afterReview = Array(world.frequencyRequests.dropFirst(beforeReview)).map { $0.hz }
+
+      seen.withLock {
+        $0 = (
+          levelFair: step?.reaction.level == .fair
+            && step?.reaction.measuredLevel == .fair,
+          ceiling: step?.reaction.frequencyCeilingHz == 1_600_000_000
+            && step?.effectiveFrequencyCeilingHz == 500_000_000,
+          enforced: step?.reaction.frequencyEnforced == true,
+          noEscalation: step?.reaction.escalated == false,
+          frequency: step?.frequency.point == 0,
+          headroomAbsent: scheduler.processorEnvironment(0)?.thermalHeadroom == false,
+          persistentCeiling: persistent && !afterReview.contains(2_000_000_000)
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.levelFair)
+    XCTAssertTrue(result.ceiling)
+    XCTAssertTrue(result.enforced)
+    XCTAssertTrue(result.noEscalation)
+    XCTAssertTrue(result.frequency)
+    XCTAssertTrue(result.headroomAbsent)
+    XCTAssertTrue(result.persistentCeiling)
+  }
+
+  /// Wake-energy placement evaluates the same ceiling the persistent thermal
+  /// reaction enforces. Without the ceiling bridge, frequency would be capped
+  /// at the Fair rung while exact normalized wake cost evidence still used the
+  /// platform's unconstrained ceiling.
+  func testThermalPressureCeilingReachesWakeEnergyEvaluation() {
+    let world = HostWorld(
+      cpus: 1, policy: KernelSchedulerPolicy(clusterPeriodNS: 100_000),
+      frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(step: Bool, woke: Bool, ceilings: [UInt64])>((false, false, []))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      guard let ladder = pressureTestLadder(),
+        world.spawnSuspended(2, qos: SchedClass.normal, { _ in })
+      else {
+        world.done.signal()
+        return
+      }
+      world.workIntervalDemandPpb = 1_000_000_000
+      let step = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .fair, ladder: ladder, throttleWindowNS: 1_000_000)
+      let beforeWake = world.wakeEnergyCeilings.count
+      let woke = scheduler.wake(2)
+      seen.withLock {
+        $0 = (
+          step: step?.reaction.level == .fair
+            && step?.reaction.frequencyCeilingHz == 1_600_000_000,
+          woke: woke,
+          ceilings: Array(world.wakeEnergyCeilings.dropFirst(beforeWake))
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.step)
+    XCTAssertTrue(result.woke)
+    XCTAssertFalse(result.ceilings.isEmpty)
+    XCTAssertTrue(result.ceilings.allSatisfy { $0 == 1_600_000_000 })
+  }
+
+  /// A frequency acceptance whose effective instant is still in the future is
+  /// not positive enforcement evidence yet. The thermal reaction therefore
+  /// leaves the ordinary cluster pass armed, and the pass remains armed across
+  /// a held request until the transition is in force and thermal placement
+  /// headroom can be republished from positive evidence.
+  func testThermalPressureRevisitsAFutureFrequencyTransitionForHeadroom() {
+    let world = HostWorld(
+      cpus: 1, policy: KernelSchedulerPolicy(clusterPeriodNS: 100_000),
+      frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(
+      requested: Bool, initiallyAbsent: Bool, recovered: Bool, fastest: Bool
+    )>((false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      guard let ladder = pressureTestLadder() else {
+        world.done.signal()
+        return
+      }
+      world.workIntervalDemandPpb = 1_000_000_000
+      world.frequencyTransitionLatencyNS = 250_000
+      let step = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .nominal, ladder: ladder, throttleWindowNS: 1_000_000)
+      let initiallyAbsent = step?.reaction.frequencyEnforced == false
+        && scheduler.processorEnvironment(0)?.thermalHeadroom == false
+      let requestedFastest = step.map {
+        if case .requested = $0.frequency.outcome {
+          return $0.frequency.point == pressureTestPoints().count - 1
+        }
+        return false
+      } ?? false
+      let recovered = world.spin(seconds: 5) {
+        scheduler.processorEnvironment(0)?.thermalHeadroom == true
+      }
+
+      seen.withLock {
+        $0 = (
+          requested: requestedFastest,
+          initiallyAbsent: initiallyAbsent,
+          recovered: recovered,
+          fastest: world.frequencyRequests.contains { $0.hz == 2_000_000_000 }
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.requested)
+    XCTAssertTrue(result.initiallyAbsent)
+    XCTAssertTrue(result.recovered)
+    XCTAssertTrue(result.fastest)
+  }
+
+  /// Late positive frequency evidence lifts only the temporary escalation,
+  /// not the measured pressure. Here the Fair frequency request and the
+  /// Critical fallback are both asynchronous: the first reaction must enforce
+  /// Critical work restrictions, but once the fallback point is in force it is
+  /// certified below the Fair ceiling. The next ordinary pass therefore
+  /// restores Fair enforcement and may raise frequency inside that ceiling.
+  func testLateFrequencyEvidenceLiftsThermalPressureEscalation() {
+    let world = HostWorld(
+      cpus: 1, policy: KernelSchedulerPolicy(clusterPeriodNS: 100_000),
+      frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(
+      escalated: Bool, criticalCaps: Bool, initialRequests: Bool,
+      recoveredFrequency: Bool, recoveredEnforcement: Bool, noOvershoot: Bool
+    )>((false, false, false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      guard let ladder = pressureTestLadder() else {
+        world.done.signal()
+        return
+      }
+      world.workIntervalDemandPpb = 1_000_000_000
+      world.frequencyTransitionLatencyNS = 250_000
+      let step = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .fair, ladder: ladder, throttleWindowNS: 1_000_000)
+      let initialRequests = world.frequencyRequests.map { $0.hz }
+      let recoveredFrequency = world.spin(seconds: 5) {
+        scheduler.clusterCounts(of: 0)?.thermalEnforcementLevel == .fair
+          && world.frequencyRequests.filter { $0.hz == 1_000_000_000 }.count >= 2
+      }
+      let recoveredEnforcement = scheduler.clusterCounts(of: 0)?.thermalEnforcementLevel == .fair
+        && scheduler.clusterCounts(of: 0)?.thermalMeasuredLevel == .fair
+      let requests = world.frequencyRequests.map { $0.hz }
+
+      seen.withLock {
+        $0 = (
+          escalated: step?.reaction.measuredLevel == .fair
+            && step?.reaction.level == .critical
+            && step?.reaction.escalated == true
+            && step?.reaction.frequencyEnforced == false,
+          criticalCaps: step?.reaction.throttlePolicy?.initiatedCapPpb != nil,
+          initialRequests: initialRequests == [1_000_000_000, 500_000_000],
+          recoveredFrequency: recoveredFrequency,
+          recoveredEnforcement: recoveredEnforcement,
+          noOvershoot: !requests.contains(2_000_000_000)
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.escalated)
+    XCTAssertTrue(result.criticalCaps)
+    XCTAssertTrue(result.initialRequests)
+    XCTAssertTrue(result.recoveredFrequency)
+    XCTAssertTrue(result.recoveredEnforcement)
+    XCTAssertTrue(result.noOvershoot)
   }
 
   /// Compact cluster identifiers need not appear in numeric processor order:

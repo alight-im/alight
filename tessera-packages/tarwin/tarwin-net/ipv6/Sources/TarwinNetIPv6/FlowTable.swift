@@ -111,6 +111,13 @@ public struct FlowTable {
 
   public var count: Int { Int(words[0]) }
   public var capacity: Int { Int(words[1]) }
+  /// The slot the next successful insertion will use, or nil when full.
+  /// Owners that lend per-slot resources use this to prepare exactly that
+  /// slot; insertion itself remains the only state mutation.
+  public var nextFreeSlot: Int? {
+    guard words[2] != 0 else { return nil }
+    return Int(words[2] - 1)
+  }
   private var indexSlots: Int { Int(words[3]) }
 
   // Invariant for the accessors below: slots are below `capacity` and index

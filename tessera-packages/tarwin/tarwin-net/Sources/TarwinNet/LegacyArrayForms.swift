@@ -3072,6 +3072,14 @@ public final class NdRuntime {
     }
   }
 
+  /// Install non-confirming neighbor evidence for the Ethernet link's
+  /// redirect runtime access. Array API users ordinarily receive this
+  /// through `EthernetLink` rather than calling it directly.
+  @discardableResult
+  func learn(_ ip: NetAddress, mac: LinkAddress, at now: UInt64) -> Bool {
+    core.learn(ip, mac: mac, at: now)
+  }
+
   @discardableResult
   public func startRouterSolicitations(at now: UInt64, delayNs: UInt64 = 0) -> UInt64? {
     core.startRouterSolicitations(at: now, delayNs: delayNs)

@@ -105,6 +105,24 @@ final class ThreadTests: XCTestCase {
     XCTAssertEqual([adjacent.status, exactEnd.status, code(partial)], [0, 0, 1])
   }
 
+  /// Tarwin §11.5: a killed job's lifecycle refusal precedes thread machine
+  /// preparation and is BadState, never the memory charge's OutOfMemory.
+  func testCreateInAKilledJobIsBadStateBeforeMemoryAccounting() {
+    let host = Host(events: 4)
+    let launcher = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: launcher)
+    var jobs = taskCalls(host, launcher)
+    let job = jobs.call(TarwinCall.jobCreate, [root, host.policy()])
+    XCTAssertEqual(job.status, 0)
+    let member = host.process(handles: 8, in: host.object(job.first, of: launcher))
+    var kernel = threadCalls(host, member)
+
+    XCTAssertEqual(jobs.call(TarwinCall.jobKill, [job.first]).status, 0)
+    XCTAssertEqual(code(kernel.call(TarwinCall.threadCreate, launchWords())), 23)
+    XCTAssertTrue(host.threadEvents().prepared.isEmpty)
+    XCTAssertEqual(host.threadSpace.pointee.threadCount, 0)
+  }
+
   /// Tarwin §11.1: the job's thread limit and the process's handle limit
   /// bound Thread.create, and a thread refused after its stacks were made
   /// gives them back.

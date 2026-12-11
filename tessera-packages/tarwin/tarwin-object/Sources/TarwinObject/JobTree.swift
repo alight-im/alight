@@ -215,6 +215,11 @@ public struct JobNode {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, parent: Int? = nil, limits: JobLimits? = nil
   fileprivate var usage = JobUsage(), frozen = false, killed = false
+  /// Exact owner-parent kernel-memory charge admitted for this child object's
+  /// registration. Zero for the kernel-owned root and for empty slots; removal
+  /// reverses this immutable value rather than recomputing layout facts that
+  /// could drift from the admission edge.
+  fileprivate var occupiedMemoryCharge: UInt64 = 0
   // A job becomes terminally dead when it is inside a killed subtree and its
   // own subtree no longer contains a process. This bit makes that transition
   // exactly-once even though death can be reached either by Job.kill on an
@@ -734,19 +739,24 @@ public struct JobTree: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public func create(
-    _ header: borrowing ObjectHeader, under parent: JobKey, policy limits: JobLimits
+    _ header: borrowing ObjectHeader, under parent: JobKey, policy limits: JobLimits,
+    additionalOccupiedBytes: UInt64 = 0
   ) -> JobKey? {
     let id = header.koid
-    guard header.kind == TarwinKind.job, header.ownerJob == parent.id, let ceiling = policy(parent),
+    let (occupiedMemory, occupiedOverflow) = Self.occupiedJobMemory.addingReportingOverflow(
+      additionalOccupiedBytes)
+    guard !occupiedOverflow,
+      header.kind == TarwinKind.job, header.ownerJob == parent.id, let ceiling = policy(parent),
       limits.valid, limits.withinCeiling(ceiling), walk(parent.slot, { !jobs[$0].killed }),
       jobIndexFind(id) == nil,
-      chargeKernelMemory(parent, bytes: Self.occupiedJobMemory)
+      chargeKernelMemory(parent, bytes: occupiedMemory)
     else { return nil }
     guard let i = takeFreeJob() else {
-      _ = unchargeKernelMemory(parent, bytes: Self.occupiedJobMemory)
+      _ = unchargeKernelMemory(parent, bytes: occupiedMemory)
       return nil
     }
     jobs[i].generation += 1
+    jobs[i].occupiedMemoryCharge = occupiedMemory
     jobs[i].id = id
     jobs[i].parent = parent.slot
     jobs[i].limits = limits
@@ -1012,13 +1022,15 @@ public struct JobTree: ~Copyable {
       jobs[job.slot].usage.footprint == 0
     else { return false }
     if let parent = jobs[job.slot].parent {
-      // The child object header and its occupied registry slot were charged
-      // to their owner parent at creation. Release exactly that charge at the
-      // destruction edge before unlinking, even when the parent is killed;
+      // The child object header, its occupied registry slot and every
+      // composition-supplied registration byte were charged to their owner
+      // parent at creation. Release exactly the immutable admission charge at
+      // the destruction edge before unlinking, even when the parent is killed;
       // the tree invariant that a parent with a live child cannot be removed
       // makes the subtraction exact.
+      let occupiedMemory = jobs[job.slot].occupiedMemoryCharge
       _ = walk(parent) {
-        jobs[$0].usage.kernelMemory -= Self.occupiedJobMemory
+        jobs[$0].usage.kernelMemory -= occupiedMemory
         return true
       }
       let previous = jobs[job.slot].prevSibling

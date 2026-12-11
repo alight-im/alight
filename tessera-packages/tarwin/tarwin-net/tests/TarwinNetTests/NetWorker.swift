@@ -1492,35 +1492,7 @@ final class NetWorkerDatagramTests: XCTestCase {
       [.timeout(sequence: sequence!)])
   }
 
-  func testOversizedDatagramSoftwareSplitsWithoutOffload() {
-    let worker = makeWorker()
-    _ = worker.createEndpoint(koid: 45)
-    XCTAssertNil(
-      worker.bindDatagramEndpoint(
-        45, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
-        entitlements: clientBits))
-    let payload = [UInt8](repeating: 7, count: 3000)
-    XCTAssertNil(
-      worker.sendDatagramTo(
-        45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
-        hops: 64, at: 0))
-    let egress = worker.drainDriver()
-    // 3000 payload bytes at 1472 per segment: two full interior segments
-    // and a short final one — each an independently valid wire packet.
-    XCTAssertEqual(egress.count, 3)
-    var reassembled: [UInt8] = []
-    for frame in egress {
-      XCTAssertLessThanOrEqual(frame.bytes.count, 1500)
-      guard case .accepted(let datagram) = decodeUdp(frame.bytes) else {
-        XCTFail("each segment must be valid wire traffic")
-        return
-      }
-      reassembled.append(contentsOf: frame.bytes[datagram.payload..<datagram.payload + datagram.length])
-    }
-    XCTAssertEqual(reassembled, payload)
-  }
-
-  func testOversizedDatagramMergesWithSegmentationOffload() {
+  func testOversizedIPv4DatagramIsRefusedRatherThanSplitIntoDatagrams() {
     let worker = makeWorker()
     worker.pump.udpSegmentationOffload = true
     _ = worker.createEndpoint(koid: 45)
@@ -1528,18 +1500,75 @@ final class NetWorkerDatagramTests: XCTestCase {
       worker.bindDatagramEndpoint(
         45, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
         entitlements: clientBits))
+    let payload = [UInt8](repeating: 7, count: 3000)
+    XCTAssertEqual(
+      worker.sendDatagramTo(
+        45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        hops: 64, at: 0),
+      .invalidTuple)
+    XCTAssertTrue(worker.drainDriver().isEmpty)
+  }
+
+  func testOversizedIPv6DatagramFragmentsAndReassemblesToOneDatagram() throws {
+    let local: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let remote: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+    worker.updateInterfaceAddresses([
+      try XCTUnwrap(InterfaceAddress(family: .v6, bytes: local, prefixLength: 64))
+    ])
+    // Even when UDP segmentation is available it cannot represent one
+    // datagram: the only wire-preserving oversized IPv6 answer is source
+    // fragmentation.
+    worker.pump.udpSegmentationOffload = true
+    worker.pump.udpChecksumOffload = true
+    XCTAssertTrue(worker.createEndpoint(koid: 45, family: 1, proto: 1, dualStack: false))
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        45, process: 7, local: local, port: 5000, packets: 8, bytes: 65536,
+        entitlements: clientBits))
     let payload = [UInt8](repeating: 9, count: 3000)
     XCTAssertNil(
       worker.sendDatagramTo(
-        45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        45, destination: remote, destinationPort: 6000, payload: payload,
         hops: 64, at: 0))
     let egress = worker.drainDriver()
-    // One merged frame: a single large UDP datagram the hardware
-    // re-segments. Its length field covers the whole payload.
-    XCTAssertEqual(egress.count, 1)
-    let frame = egress[0].bytes
-    XCTAssertEqual(frame.count, 3000 + 28)
-    XCTAssertEqual(Int(frame[24]) << 8 | Int(frame[25]), 3000 + 8)
+    guard egress.count == 3 else {
+      return XCTFail("oversized IPv6 datagram emitted \(egress.count) fragments, not 3")
+    }
+    XCTAssertEqual(egress.map(\.bytes.count), [1496, 1496, 160])
+    XCTAssertTrue(egress.allSatisfy { !$0.udpChecksumPartial })
+    let identification = egress.map { frame in Array(frame.bytes[44..<48]) }
+    XCTAssertEqual(identification[0], identification[1])
+    XCTAssertEqual(identification[0], identification[2])
+    for frame in egress {
+      XCTAssertEqual(frame.bytes[6], 44, "every fragment carries a Fragment header")
+      XCTAssertEqual(frame.bytes[40], 17, "the fragmented upper-layer protocol is UDP")
+    }
+    XCTAssertEqual(Int(egress[0].bytes[48]) << 8 | Int(egress[0].bytes[49]), 5000)
+    var reassembler = try XCTUnwrap(IpReassembler())
+    var completed: [UInt8]?
+    for frame in [egress[2], egress[0], egress[1]] {
+      switch reassembler.input(frame.bytes, at: 0) {
+      case .complete(let datagram): completed = datagram
+      case .fragment: break
+      case let other: XCTFail("fragment input failed: \(other)")
+      }
+    }
+    let datagram = try XCTUnwrap(completed)
+    guard case .accepted(let udp) = decodeUdp(datagram) else {
+      return XCTFail("reassembled IPv6 fragments did not form one valid UDP datagram")
+    }
+    XCTAssertEqual(Array(datagram[udp.payload..<udp.payload + udp.length]), payload)
+
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        45, destination: remote, destinationPort: 6000, payload: payload,
+        hops: 64, at: 1))
+    let second = worker.drainDriver()
+    XCTAssertEqual(second.count, 3)
+    XCTAssertNotEqual(
+      Array(second[0].bytes[44..<48]), identification[0],
+      "fragment identifications advance between datagrams to the same peer")
   }
 
   func testUndersizedDatagramUnaffectedBySegmentationOffload() {
@@ -1657,35 +1686,43 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertFalse(worker.deliver(frame(p0, 0x12), queue: 2))
   }
 
-  func testDatagramSoftwareSegmentationUsesWorkerLinkMtu() {
+  func testIPv6SourceFragmentationUsesWorkerLinkMtu() throws {
+    let local: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let remote: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
     let worker = NetWorker(
       capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) }, linkMtu: 1280)
-    _ = worker.createEndpoint(koid: 46)
+    worker.updateInterfaceAddresses([
+      try XCTUnwrap(InterfaceAddress(family: .v6, bytes: local, prefixLength: 64))
+    ])
+    XCTAssertTrue(worker.createEndpoint(koid: 46, family: 1, proto: 1, dualStack: false))
     XCTAssertNil(
       worker.bindDatagramEndpoint(
-        46, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
+        46, process: 7, local: local, port: 5000, packets: 8, bytes: 65536,
         entitlements: clientBits))
     let payload = [UInt8](repeating: 5, count: 1300)
     XCTAssertNil(
       worker.sendDatagramTo(
-        46, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        46, destination: remote, destinationPort: 6000, payload: payload,
         hops: 64, at: 0))
     let egress = worker.drainDriver()
-    // IPv4 overhead is 28 bytes, so a 1280-byte link carries 1252 payload
-    // bytes per segment. A hard-coded 1500-byte MTU would emit one frame.
-    XCTAssertEqual(egress.count, 2)
-    XCTAssertEqual(egress[0].bytes.count, 1280)
-    XCTAssertEqual(egress[1].bytes.count, 28 + 48)
-    var reassembled: [UInt8] = []
+    // A 1280-byte IPv6 fragment carries 1,232 bytes of upper-layer data per
+    // non-atomic full fragment; the first includes the 8-byte UDP header,
+    // leaving 76 payload bytes for the second.
+    XCTAssertEqual(egress.map(\.bytes.count), [1280, 124])
+    var reassembler = try XCTUnwrap(IpReassembler())
+    var completed: [UInt8]?
     for frame in egress {
-      XCTAssertLessThanOrEqual(frame.bytes.count, 1280)
-      guard case .accepted(let datagram) = decodeUdp(frame.bytes) else {
-        XCTFail("each link-MTU segment must be valid wire traffic")
-        return
+      switch reassembler.input(frame.bytes, at: 0) {
+      case .complete(let datagram): completed = datagram
+      case .fragment: break
+      case let other: XCTFail("link-MTU fragment input failed: \(other)")
       }
-      reassembled.append(contentsOf: frame.bytes[datagram.payload..<datagram.payload + datagram.length])
     }
-    XCTAssertEqual(reassembled, payload)
+    let datagram = try XCTUnwrap(completed)
+    guard case .accepted(let udp) = decodeUdp(datagram) else {
+      return XCTFail("link-MTU fragments did not reassemble to valid UDP")
+    }
+    XCTAssertEqual(Array(datagram[udp.payload..<udp.payload + udp.length]), payload)
   }
 
   func testActiveConnectAdvertisesMssFromWorkerLinkMtu() {
@@ -1793,6 +1830,39 @@ final class NetWorkerSignalTests: XCTestCase {
     XCTAssertEqual(reports.first?.1, 3, "datagram input must report readable|writable")
     worker.runPass(at: 2)
     XCTAssertEqual(reports.count, 1, "a quiet pass republished unchanged readiness")
+  }
+
+  func testDirtySignalQueueForgetsDestroyedEndpoints() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    var reports: [(UInt64, UInt32)] = []
+    worker.signalSink = { reports.append(($0, $1)) }
+    for koid in [UInt64(60), 61, 62] {
+      XCTAssertTrue(worker.createEndpoint(koid: koid))
+      XCTAssertNil(
+        worker.bindDatagramEndpoint(
+          koid, process: 7, local: [10, 0, 0, 1], port: UInt16(5000 + koid - 60),
+          packets: 4, bytes: 8192, entitlements: client))
+    }
+    worker.runPass(at: 0)
+    reports.removeAll()
+    func frame(port: UInt16, payload: UInt8) -> [UInt8] {
+      let route = UdpRoute(
+        family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+        sourcePort: 6000, destinationPort: port, hops: 64, mtu: 1500)
+      guard case .packet(let encoded) = udpOutput(route, [payload]) else {
+        XCTFail("no datagram encoded")
+        return []
+      }
+      return encoded
+    }
+    XCTAssertTrue(worker.deliver(frame(port: 5000, payload: 1)))
+    XCTAssertTrue(worker.deliver(frame(port: 5001, payload: 2)))
+    XCTAssertTrue(worker.deliver(frame(port: 5002, payload: 3)))
+    worker.destroyEndpoint(koid: 60)
+    worker.runPass(at: 1)
+    XCTAssertEqual(
+      Set(reports.map { $0.0 }), [61, 62],
+      "destruction removes a queued stale invalidation while both live endpoints report")
   }
 
   func testReadShutdownIsReadableEndOfStreamAndInvalidatesEndpoint() {

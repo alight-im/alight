@@ -83,7 +83,7 @@ final class TypedUTCMachineTransitionPerformanceTests: XCTestCase {
                       centerStorage: centerStorage, identities: identities, wakesSystem: true),
                     var queue = DeepUTCTimerQueue(
                       storage: utcStorage, identity: 444, wakesSystem: true),
-                    let key = lane.registerDeadlineSource(token: 5, domain: .boot)
+                    let key = lane.registerDeadlineSource(token: 444, domain: .boot)
                   else { return XCTFail("typed UTC machine composition refused fixed storage") }
 
                   let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }

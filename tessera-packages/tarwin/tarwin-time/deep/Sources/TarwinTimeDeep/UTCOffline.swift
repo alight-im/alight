@@ -4,9 +4,10 @@ import TarwinTime
 /// CPU during CPU offline. `ready` is the only state in which destructive
 /// export may begin; every other case is pre-mutation refusal evidence.
 public enum DeepUTCOfflineEvacuationPreflight: Equatable, Sendable {
-  /// Both lane registrations are live Boot sources on distinct lanes, the
-  /// output can hold every key remapping and the destination queue can accept
-  /// the complete source occupancy.
+  /// Both lane registrations are live Boot sources on distinct lanes, both
+  /// registrations and queues agree on the exact nonzero queue identities
+  /// they name, the output can hold every key remapping and the destination
+  /// queue can accept the complete source occupancy.
   case ready
   /// Source and destination are the same lane. CPU-offline migration is
   /// ownership transfer between lanes, not copying inside one lane.
@@ -16,6 +17,18 @@ public enum DeepUTCOfflineEvacuationPreflight: Equatable, Sendable {
   /// `destinationKey` is not a live Boot-domain registration of the
   /// destination lane.
   case destinationRegistrationInvalid
+  /// The presented source queue is not the construction identity the plan
+  /// binds. Migration would move another owner's UTC deadlines.
+  case sourceQueueIdentityMismatch
+  /// The presented destination queue is not the construction identity the
+  /// plan binds.
+  case destinationQueueIdentityMismatch
+  /// The source lane registration is live but its token does not name the
+  /// bound source queue, so it is not positive key/queue agreement evidence.
+  case sourceRegistrationTokenMismatch
+  /// The destination lane registration is live but its token does not name
+  /// the bound destination queue.
+  case destinationRegistrationTokenMismatch
   /// Caller output cannot hold evidence for every UTC timer currently owned
   /// by the source queue.
   case outputTooSmall(required: Int, available: Int)
@@ -67,19 +80,32 @@ public enum DeepUTCOfflineEvacuationOutcome: Equatable, Sendable {
 ///
 /// Use the preflight half as the `preflightExternal` evidence of
 /// `deepEvacuateOfflineTimerLane` and the evacuation half inside its
-/// `evacuateExternal` closure. Both halves revalidate registration identity
-/// under the same serialization; a caller must not treat a preflight answer
-/// from outside that serialization as permission to mutate.
+/// `evacuateExternal` closure. Both halves revalidate registration identity,
+/// exact queue identity and positive registration-token agreement under the
+/// same serialization; a caller must not treat a preflight answer from
+/// outside that serialization as permission to mutate.
 public struct DeepUTCOfflineEvacuationPlan: Equatable, Sendable {
   /// Live Boot-domain registration of the source CPU's UTC queue.
   public let sourceKey: DeepDeadlineKey
   /// Live Boot-domain registration of the destination CPU's UTC queue.
   public let destinationKey: DeepDeadlineKey
+  /// Nonzero construction identity of the exact source queue. The source
+  /// registration token must carry the same value.
+  public let sourceQueueIdentity: UInt64
+  /// Nonzero construction identity of the exact destination queue. The
+  /// destination registration token must carry the same value.
+  public let destinationQueueIdentity: UInt64
 
   @_semantics("tarwin.context.any")
-  public init(sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey) {
+  public init?(
+    sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey,
+    sourceQueueIdentity: UInt64, destinationQueueIdentity: UInt64
+  ) {
+    guard sourceQueueIdentity != 0, destinationQueueIdentity != 0 else { return nil }
     self.sourceKey = sourceKey
     self.destinationKey = destinationKey
+    self.sourceQueueIdentity = sourceQueueIdentity
+    self.destinationQueueIdentity = destinationQueueIdentity
   }
 
   /// Prove that the complete UTC ownership transfer can succeed before any
@@ -105,6 +131,18 @@ public struct DeepUTCOfflineEvacuationPlan: Equatable, Sendable {
     }
     guard destinationLane.deadlineSourceDomain(destinationKey) == .boot else {
       return .destinationRegistrationInvalid
+    }
+    guard sourceQueue.queueIdentity == sourceQueueIdentity else {
+      return .sourceQueueIdentityMismatch
+    }
+    guard destinationQueue.queueIdentity == destinationQueueIdentity else {
+      return .destinationQueueIdentityMismatch
+    }
+    guard sourceLane.deadlineSourceToken(sourceKey) == sourceQueueIdentity else {
+      return .sourceRegistrationTokenMismatch
+    }
+    guard destinationLane.deadlineSourceToken(destinationKey) == destinationQueueIdentity else {
+      return .destinationRegistrationTokenMismatch
     }
     let required = sourceQueue.count
     guard output.count >= required else {

@@ -25,8 +25,10 @@ private final class LaneStorage: @unchecked Sendable {
   var lane: UnsafeMutablePointer<DeepTimerLane>
   var utcQueue: UnsafeMutablePointer<DeepUTCTimerQueue>
   var utcSourceKey: DeepDeadlineKey?
+  let utcIdentity: UInt64
 
   init?(laneIdentitiesBase base: UInt64, utcIdentity: UInt64) {
+    self.utcIdentity = utcIdentity
     monotonicSlots = .allocate(capacity: 4)
     bootSlots = .allocate(capacity: 4)
     centerSlots = .allocate(capacity: 4)
@@ -53,7 +55,7 @@ private final class LaneStorage: @unchecked Sendable {
 
   /// Register the queue as the lane's external Boot-domain source once.
   func bindUTCSource() {
-    utcSourceKey = lane.pointee.registerDeadlineSource(token: 71, domain: .boot)
+    utcSourceKey = lane.pointee.registerDeadlineSource(token: utcIdentity, domain: .boot)
   }
 
   /// The external republication a clock transition owes this lane's UTC

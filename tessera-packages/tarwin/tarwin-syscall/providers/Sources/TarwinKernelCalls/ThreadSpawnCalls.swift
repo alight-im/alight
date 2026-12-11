@@ -74,7 +74,7 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
     guard qos <= 5, flags & ~1 == 0 else { return Self.error(1) }
     let nameAddress = fields.nameAddress
     let nameCount = fields.nameCount
-    guard nameCount <= 64,
+    guard nameCount <= 64, nameCount == 0 || nameAddress != 0,
       userBufferInRange(nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var nameStorage = InlineArray<64, UInt8>(repeating: 0)

@@ -6,8 +6,9 @@ import TarwinTime
 /// evidence.
 public enum DeepCPUTimerOfflineEvacuationPreflight: Equatable, Sendable {
   /// Both lane registrations are live Monotonic sources on distinct lanes,
-  /// the output can hold every key remapping and the destination queue can
-  /// accept the complete source occupancy.
+  /// both registrations and queues agree on the exact nonzero queue
+  /// identities they name, the output can hold every key remapping and the
+  /// destination queue can accept the complete source occupancy.
   case ready
   /// Source and destination are the same lane. CPU-offline migration is
   /// ownership transfer between lanes, not copying inside one lane.
@@ -18,6 +19,18 @@ public enum DeepCPUTimerOfflineEvacuationPreflight: Equatable, Sendable {
   /// `destinationKey` is not a live Monotonic-domain registration of the
   /// destination lane.
   case destinationRegistrationInvalid
+  /// The presented source queue is not the construction identity the plan
+  /// binds. Migration would move another owner's consumed-CPU deadlines.
+  case sourceQueueIdentityMismatch
+  /// The presented destination queue is not the construction identity the
+  /// plan binds.
+  case destinationQueueIdentityMismatch
+  /// The source lane registration is live but its token does not name the
+  /// bound source queue, so it is not positive key/queue agreement evidence.
+  case sourceRegistrationTokenMismatch
+  /// The destination lane registration is live but its token does not name
+  /// the bound destination queue.
+  case destinationRegistrationTokenMismatch
   /// Caller output cannot hold evidence for every CPU-time timer currently
   /// owned by the source queue.
   case outputTooSmall(required: Int, available: Int)
@@ -64,6 +77,10 @@ private struct DeepCPUTimerOfflinePreflightInput {
     destinationLane: borrowing DeepTimerLane,
     sourceKey: DeepDeadlineKey,
     destinationKey: DeepDeadlineKey,
+    sourceQueueIdentity: UInt64,
+    destinationQueueIdentity: UInt64,
+    sourceQueueIdentityMatches: Bool,
+    destinationQueueIdentityMatches: Bool,
     outputCount: Int,
     destinationCanAccept: Bool
   ) -> DeepCPUTimerOfflineEvacuationPreflight {
@@ -73,6 +90,14 @@ private struct DeepCPUTimerOfflinePreflightInput {
     }
     guard destinationLane.deadlineSourceDomain(destinationKey) == .monotonic else {
       return .destinationRegistrationInvalid
+    }
+    guard sourceQueueIdentityMatches else { return .sourceQueueIdentityMismatch }
+    guard destinationQueueIdentityMatches else { return .destinationQueueIdentityMismatch }
+    guard sourceLane.deadlineSourceToken(sourceKey) == sourceQueueIdentity else {
+      return .sourceRegistrationTokenMismatch
+    }
+    guard destinationLane.deadlineSourceToken(destinationKey) == destinationQueueIdentity else {
+      return .destinationRegistrationTokenMismatch
     }
     guard outputCount >= sourceCount else {
       return .outputTooSmall(required: sourceCount, available: outputCount)
@@ -90,9 +115,9 @@ private struct DeepCPUTimerOfflinePreflightInput {
 ///
 /// Use the preflight half as the `preflightExternal` evidence of
 /// `deepEvacuateOfflineTimerLane` and the evacuation half inside its
-/// `evacuateExternal` closure. Both halves revalidate registration identity
-/// under the same serialization; a preflight answer sampled outside that
-/// serialization is not permission to mutate.
+/// `evacuateExternal` closure. Both halves revalidate queue identity and
+/// key/queue registration agreement under the same serialization; a preflight
+/// answer sampled outside that serialization is not permission to mutate.
 public struct DeepThreadCPUOfflineEvacuationPlan: Equatable, Sendable {
   /// Live Monotonic-domain registration of the source lane's ThreadCpu
   /// accounting projection.
@@ -100,11 +125,23 @@ public struct DeepThreadCPUOfflineEvacuationPlan: Equatable, Sendable {
   /// Live Monotonic-domain registration of the destination lane's ThreadCpu
   /// accounting projection.
   public let destinationKey: DeepDeadlineKey
+  /// Nonzero construction identity of the exact source queue. The source
+  /// registration token must carry the same value.
+  public let sourceQueueIdentity: UInt64
+  /// Nonzero construction identity of the exact destination queue. The
+  /// destination registration token must carry the same value.
+  public let destinationQueueIdentity: UInt64
 
   @_semantics("tarwin.context.any")
-  public init(sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey) {
+  public init?(
+    sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey,
+    sourceQueueIdentity: UInt64, destinationQueueIdentity: UInt64
+  ) {
+    guard sourceQueueIdentity != 0, destinationQueueIdentity != 0 else { return nil }
     self.sourceKey = sourceKey
     self.destinationKey = destinationKey
+    self.sourceQueueIdentity = sourceQueueIdentity
+    self.destinationQueueIdentity = destinationQueueIdentity
   }
 
   /// Prove that the complete ownership transfer can succeed before any
@@ -125,6 +162,10 @@ public struct DeepThreadCPUOfflineEvacuationPlan: Equatable, Sendable {
       sourceCount: sourceQueue.count,
       sourceLane: sourceLane, destinationLane: destinationLane,
       sourceKey: sourceKey, destinationKey: destinationKey,
+      sourceQueueIdentity: sourceQueueIdentity,
+      destinationQueueIdentity: destinationQueueIdentity,
+      sourceQueueIdentityMatches: sourceQueue.queueIdentity == sourceQueueIdentity,
+      destinationQueueIdentityMatches: destinationQueue.queueIdentity == destinationQueueIdentity,
       outputCount: output.count,
       destinationCanAccept: destinationQueue.canAcceptAllTimersForCPUOffline(
         from: sourceQueue))
@@ -183,11 +224,23 @@ public struct DeepProcessCPUOfflineEvacuationPlan: Equatable, Sendable {
   /// Live Monotonic-domain registration of the destination lane's ProcessCpu
   /// accounting projection.
   public let destinationKey: DeepDeadlineKey
+  /// Nonzero construction identity of the exact source queue. The source
+  /// registration token must carry the same value.
+  public let sourceQueueIdentity: UInt64
+  /// Nonzero construction identity of the exact destination queue. The
+  /// destination registration token must carry the same value.
+  public let destinationQueueIdentity: UInt64
 
   @_semantics("tarwin.context.any")
-  public init(sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey) {
+  public init?(
+    sourceKey: DeepDeadlineKey, destinationKey: DeepDeadlineKey,
+    sourceQueueIdentity: UInt64, destinationQueueIdentity: UInt64
+  ) {
+    guard sourceQueueIdentity != 0, destinationQueueIdentity != 0 else { return nil }
     self.sourceKey = sourceKey
     self.destinationKey = destinationKey
+    self.sourceQueueIdentity = sourceQueueIdentity
+    self.destinationQueueIdentity = destinationQueueIdentity
   }
 
   /// Prove that the complete ownership transfer can succeed before any
@@ -205,6 +258,10 @@ public struct DeepProcessCPUOfflineEvacuationPlan: Equatable, Sendable {
       sourceCount: sourceQueue.count,
       sourceLane: sourceLane, destinationLane: destinationLane,
       sourceKey: sourceKey, destinationKey: destinationKey,
+      sourceQueueIdentity: sourceQueueIdentity,
+      destinationQueueIdentity: destinationQueueIdentity,
+      sourceQueueIdentityMatches: sourceQueue.queueIdentity == sourceQueueIdentity,
+      destinationQueueIdentityMatches: destinationQueue.queueIdentity == destinationQueueIdentity,
       outputCount: output.count,
       destinationCanAccept: destinationQueue.canAcceptAllTimersForCPUOffline(
         from: sourceQueue))

@@ -47,8 +47,9 @@ struct ThreadRegionLayout: Equatable {
   let stackBytes: UInt64
   let controlBytes: UInt64
 
-  /// A zero stack size is `defaultStack`. Both sizes are rounded up to
-  /// pages; the guard is never less than Tarwin §11.3's minimum. Nil when a
+  /// A zero stack size is `defaultStack`; a zero guard size is one page.
+  /// Both sizes are rounded up to pages and the guard is never less than
+  /// Tarwin §11.3's minimum. Nil when a
   /// size cannot be rounded or the three do not fit in the address space
   /// `range` covers.
   @_semantics("tarwin.context.any")
@@ -60,7 +61,8 @@ struct ThreadRegionLayout: Equatable {
       value <= UInt64.max - (page - 1) ? (value + page - 1) & ~(page - 1) : nil
     }
     guard let stack = round(stackSize == 0 ? defaultStack : stackSize), stack != 0,
-      let asked = round(guardSize), let floor = round(ThreadLaunch.minimumGuardBytes)
+      let asked = round(guardSize == 0 ? page : guardSize),
+      let floor = round(ThreadLaunch.minimumGuardBytes)
     else { return nil }
     let lowest = asked > floor ? asked : floor
     let room = range.upperBound - range.lowerBound
@@ -105,9 +107,13 @@ extension KernelTaskContext: ThreadSpawnContext where M: ThreadSpawnMachine {
         ? .unsupported : .notEntitled
     }
     if let refusal { return refusal }
-    guard let threads = unsafe tasks.pointee.threads,
-      let slot = unsafe threads.pointee.mint(for: process)
-    else { return .outOfMemory }
+    guard let threads = unsafe tasks.pointee.threads else { return .outOfMemory }
+    let slot: Int
+    switch unsafe threads.pointee.mint(for: process) {
+    case .minted(let minted): slot = minted
+    case .ownerTerminated: return .badState
+    case .unavailable: return .outOfMemory
+    }
     let header = unsafe threads.pointee.header(slot)
     let koid = unsafe header.pointee.koid
     unsafe header.pointee.setDiagnosticName(name)

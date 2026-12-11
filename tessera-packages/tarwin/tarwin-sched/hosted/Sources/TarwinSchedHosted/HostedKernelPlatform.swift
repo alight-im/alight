@@ -467,6 +467,15 @@ public protocol HostedKernelSchedulerOwner {
   /// unmodelled. Calls under the scheduler lock are proportional to examined
   /// placement classes, never to CPU count.
   static func wakeEnergyEvaluation(cpu: Int, demandPpb: UInt32) -> SchedulerWakeEnergyEvaluation?
+  /// The same evaluation with the complete effective ceiling of every
+  /// cluster supplied by the scheduler, including a persistent pressure
+  /// reaction. Owners with machine-specific normalized evidence override
+  /// this form; the default adapts the older hook exactly as the scheduler
+  /// platform boundary does.
+  static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation?
 
   /// The frequency thermal policy allows a cluster now.
   static func thermalCeilingHz(cluster: UInt32) -> UInt64
@@ -562,6 +571,13 @@ extension HostedKernelSchedulerOwner {
   public static func wakeEnergyEvaluation(
     cpu: Int, demandPpb: UInt32
   ) -> SchedulerWakeEnergyEvaluation? { nil }
+
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation? {
+    wakeEnergyEvaluation(cpu: cpu, demandPpb: demandPpb)
+  }
 
   /// A composition without deep timer lanes keeps the legacy direct-comparator
   /// programming of `KernelSchedulerPlatform`.
@@ -1089,6 +1105,26 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       return exact
     }
     return Owner.wakeEnergyEvaluation(cpu: cpu, demandPpb: demandPpb)
+  }
+
+  /// The hosted normalized tables consume the complete effective ceiling the
+  /// scheduler supplies, including its persistent pressure reaction. The
+  /// owner fallback receives the same ceiling; only an owner that implements
+  /// neither form keeps the older platform-ceiling-only contract.
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation? {
+    if let table = Owner.schedulerTables.wakeEvaluationTable,
+      let exact = table.wakeEvaluation(
+        cpu: cpu, demandPpb: demandPpb,
+        thermalCeilingHzForCluster: thermalCeilingHzForCluster)
+    {
+      return exact
+    }
+    return Owner.wakeEnergyEvaluation(
+      cpu: cpu, demandPpb: demandPpb,
+      thermalCeilingHzForCluster: thermalCeilingHzForCluster)
   }
 
   public static func workIntervalThreadExited(_ thread: UInt64) {

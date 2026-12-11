@@ -1,4 +1,5 @@
 import TarwinArchHostedMachine
+import TarwinPower
 import TarwinSched
 import TarwinSchedEnergy
 import TarwinSchedKernel
@@ -928,6 +929,35 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNil(evacuated.1.firstFailure)
     XCTAssertEqual(evacuated.2, 1)
     XCTAssertEqual(evacuated.3, 1)
+  }
+
+  /// The hosted bridge does not merely convert numbers: it is the power
+  /// evaluation boundary into the kernel scheduler. A nominally cool but
+  /// incomplete evaluation must reach that scheduler as Critical, with the
+  /// critical ladder's runtime caps, rather than as the stale band the value
+  /// happens to carry.
+  func testIncompleteEvaluationReachesTheKernelBridgeAsCritical() throws {
+    typealias Composition = HostedKernelSchedulerComposition<HostedKernelPlatformOwner>
+    let fixture = HostedKernelPlatformOwner.fixture
+    let clocks = UnsafePointer(fixture.clockStorage)
+    let composition = try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 1,
+      features: [.max, .max], efficiency: [false, false], clocks: clocks))
+    let limits = try XCTUnwrap(ClusterThermalLimits(
+      nominalHz: 1_200, fairHz: 900, seriousHz: 600, criticalHz: 300,
+      windowNs: 1_000, utilityBackgroundNs: 250, userInitiatedNs: 500))
+    let evaluation = ThermalZoneEvaluation(
+      band: .nominal, zoneCount: 1, skinZoneCount: 0, staleCount: 1, complete: false)
+
+    let step = try XCTUnwrap(fixture.machine.run(cpu: 0) {
+      try XCTUnwrap(composition.scheduler.applyHostedThermalPressure(
+        cluster: 0, evaluation: evaluation, limits: limits))
+    })
+    XCTAssertEqual(step.reaction.measuredLevel, .critical)
+    XCTAssertEqual(step.reaction.level, .critical)
+    XCTAssertEqual(step.reaction.throttlePolicy?.backgroundCapPpb, 250_000_000)
+    XCTAssertEqual(step.reaction.throttlePolicy?.utilityCapPpb, 250_000_000)
+    XCTAssertEqual(step.reaction.throttlePolicy?.initiatedCapPpb, 500_000_000)
   }
 
   /// The composed hosted machine installs the scheduler-native process-energy

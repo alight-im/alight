@@ -246,6 +246,65 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     @_semantics("tarwin.context.any") get { liveProcesses.load(ordering: .acquiring) }
   }
 
+  /// Fixed task-space registration storage occupied by one process object:
+  /// its object header, parallel process slot and call state, and the member-
+  /// directory entry that resolves the job-tree membership back to that state.
+  /// The process's thread/handle backing arrays have image-dependent widths
+  /// and are added by `ProcessExecution`; this constant term is supplied there
+  /// so admission charges the complete fixed registration footprint atomically
+  /// (Tarwin §13.13).
+  private static var occupiedProcessRegistrationMemory: UInt64 {
+    @_semantics("tarwin.context.any")
+    get {
+      UInt64(
+        MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+          + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    }
+  }
+
+  /// Create an object header whose complete fixed memory charge has already
+  /// been admitted by its owning job and every ancestor. A terminating owner
+  /// is distinguished from memory or identity exhaustion before charging is
+  /// attempted: a killed job refuses new kernel memory for lifecycle reasons,
+  /// and answering that refusal as out-of-memory would invert the task-state
+  /// error the caller is required to see. The caller owns the unpublished
+  /// object reference and must reverse the charge through
+  /// `reclaimObjectMemory` only after the final object-reference transition,
+  /// either immediately for an unpublished rollback or at the storage-
+  /// reclamation edge for a published object (Tarwin §§9.1, 9.3, 13.13).
+  // Invariant: `additionalBytes` is the exact fixed storage beside the header
+  // that exists for the object's lifetime; the tree lock serializes the
+  // lifecycle check, accounting admission and rollback inside one edge.
+  @_semantics("tarwin.context.any")
+  func createAccountedObjectHeader(
+    for process: ProcessKey, ownerJob: UInt64, kind: UInt32, maximumRights: UInt64,
+    additionalBytes: UInt64, ownerTerminated: inout Bool
+  ) -> ObjectHeader? {
+    treeLock.lock()
+    defer { treeLock.unlock() }
+    ownerTerminated = tree.returnGate(process) == .terminate
+    guard !ownerTerminated else { return nil }
+    return unsafe ObjectLifetime.createAccountedHeader(
+      source: space.pointee.koids.pointee, tree: tree, ownerJob: ownerJob, kind: kind,
+      maximumRights: maximumRights, additionalBytes: additionalBytes)
+  }
+
+  /// Reverse the exact memory charge carried by a released object header.
+  /// Job removal is refused while the charge stands, so the owner key still
+  /// resolves here in every non-corrupt kernel. The result is evidence for
+  /// diagnostics; object memory accounting has no retryable failure.
+  // Invariant: `header` is pinned storage whose final object reference has
+  // already been released; the tree lock is the mutation-serialization edge
+  // `ObjectLifetime.reclaimMemory` requires.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  func reclaimObjectMemory(of header: borrowing ObjectHeader) -> ObjectMemoryReclamation {
+    treeLock.lock()
+    let result = ObjectLifetime.reclaimMemory(of: header, in: tree)
+    treeLock.unlock()
+    return result
+  }
+
   // MARK: Pools
 
   @_semantics("tarwin.context.any")
@@ -528,7 +587,8 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
           let execution = unsafe ProcessExecution(
             header: UnsafePointer(processHeaders.address(slot)), job: key, tree: tree,
             slots: threads, cells: cells, salt: salt, initialMap: initialMap,
-            executableEntitlements: executableEntitlements)
+            executableEntitlements: executableEntitlements,
+            registrationFootprint: Self.occupiedProcessRegistrationMemory)
         {
           directory.ofMember[execution.member.index] = slot
           unsafe directory.states.initialize(

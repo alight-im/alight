@@ -22,6 +22,11 @@ public protocol JobControlContext {
   /// with unmint.
   mutating func mintJob(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>?
   mutating func unmint(_ header: UnsafePointer<ObjectHeader>)
+  /// Fixed job-registration storage outside the object layer's own `JobNode`
+  /// and header: the implementation's parallel job slot and node-to-slot
+  /// directory entry. It is charged atomically with registration and reversed
+  /// at job destruction. Compositions without such storage use zero.
+  var additionalOccupiedJobMemory: UInt64 { get }
   var userRange: Range<UInt64> { get }
   /// Fault-recoverable copy of user memory, before acquiring locks.
   mutating func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool
@@ -105,6 +110,10 @@ private struct JobPolicyWire {
 
 private enum JobControlOutcome {
   case ok, loose, failed, noSlots, installed(UInt64)
+}
+
+extension JobControlContext {
+  public var additionalOccupiedJobMemory: UInt64 { 0 }
 }
 
 public struct JobControlCalls<C: JobControlContext>: CallProvider {
@@ -208,12 +217,14 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     // and published under them, and a full handle table or job registry rolls
     // the mint back.
     guard let header = unsafe context.mintJob(ownerJob: ownerJob) else { return jobError(30) }
+    let additionalOccupiedBytes = context.additionalOccupiedJobMemory
     let outcome = unsafe context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, table, _ in
       guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
         return JobControlOutcome.loose
       }
       guard let child = unsafe tree.create(
-        header.pointee, under: key, policy: wire.limits(inheriting: ceiling, creating: true))
+        header.pointee, under: key, policy: wire.limits(inheriting: ceiling, creating: true),
+        additionalOccupiedBytes: additionalOccupiedBytes)
       else { return .noSlots }
       switch unsafe table.install(header, rights: TarwinRights.defaultCreated) {
       case .installed(let name): return .installed(name)

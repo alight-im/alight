@@ -158,7 +158,7 @@ private func withEpochUTCComposition<Result>(
     return try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
       guard var queue = DeepUTCTimerQueue(
         storage: utcStorage, identity: 444, wakesSystem: true),
-        let key = lane.registerDeadlineSource(token: 5, domain: .boot)
+        let key = lane.registerDeadlineSource(token: 444, domain: .boot)
       else { throw EpochFixtureFailure() }
       return try body(&clock, &lane, &queue, key, &hardware)
     }

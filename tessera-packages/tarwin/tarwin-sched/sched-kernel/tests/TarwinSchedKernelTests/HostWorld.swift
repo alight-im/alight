@@ -80,6 +80,7 @@ final class HostWorld: @unchecked Sendable {
   typealias Scheduler = KernelScheduler<HostPlatform>
 
   let cpus: Int
+  let cpuClusters: [UInt32]
   let threadLimit: Int
   let jobs: [UInt64: UInt64]
   let jobParents: [UInt64: UInt64]
@@ -107,6 +108,8 @@ final class HostWorld: @unchecked Sendable {
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var idleEvents: [(cpu: Int, prepared: Bool)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
+  private var refusesFrequencyRequests = false
+  private var frequencyLatency = UInt64(0)
   private var pendingFrequencyWrites: [[UInt64]]
   private var frequencyWrites: [(cpu: Int, hz: UInt64)] = []
   private var ceiling = UInt64.max
@@ -114,6 +117,7 @@ final class HostWorld: @unchecked Sendable {
   private var intervalExits: [UInt64] = []
   private var vectorEnables: [(unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8)] = []
   private var measures: [SchedulerMeasure] = []
+  private var wakeCeilings: [UInt64] = []
   private var switches: [(from: UInt64, to: UInt64, cpu: Int)] = []
   private var enabledVectorUnits = UInt8.max
 
@@ -299,6 +303,42 @@ final class HostWorld: @unchecked Sendable {
     defer { power.unlock() }
     return requests
   }
+  /// Whether the frequency hardware model refuses every new request. The
+  /// request is still recorded: refusal is hardware evidence, not a missing
+  /// scheduler write.
+  var frequencyHardwareRefusing: Bool {
+    get {
+      power.lock()
+      defer { power.unlock() }
+      return refusesFrequencyRequests
+    }
+    set {
+      power.lock()
+      refusesFrequencyRequests = newValue
+      power.unlock()
+    }
+  }
+  /// The frequency transition latency the hardware model reports for an
+  /// accepted request. Zero is the synchronous model most tests use.
+  var frequencyTransitionLatencyNS: UInt64 {
+    get {
+      power.lock()
+      defer { power.unlock() }
+      return frequencyLatency
+    }
+    set {
+      power.lock()
+      frequencyLatency = newValue
+      power.unlock()
+    }
+  }
+  /// The effective time an accepted request reports, saturating only when
+  /// nanosecond time itself cannot represent the hardware's answer.
+  func frequencyEffectiveAt(now: UInt64) -> UInt64 {
+    let latency = frequencyTransitionLatencyNS
+    let (effective, overflow) = now.addingReportingOverflow(latency)
+    return overflow ? .max : effective
+  }
   func noteRequest(cluster: UInt32, hz: UInt64) {
     power.lock()
     requests.append((cluster, hz))
@@ -349,6 +389,21 @@ final class HostWorld: @unchecked Sendable {
     frequencyWrites.append((cpu, hz))
     power.unlock()
   }
+  /// The complete ceilings wake-energy evaluation was asked to use, in
+  /// invocation order. The host platform has no normalized performance-state
+  /// table; recording the input is what proves the scheduler computed the
+  /// effective ceiling before the evaluation.
+  var wakeEnergyCeilings: [UInt64] {
+    power.lock()
+    defer { power.unlock() }
+    return wakeCeilings
+  }
+  func noteWakeEnergyCeiling(_ ceiling: UInt64) {
+    power.lock()
+    wakeCeilings.append(ceiling)
+    power.unlock()
+  }
+
   var thermalCeilingHz: UInt64 {
     get {
       power.lock()
@@ -393,6 +448,7 @@ final class HostWorld: @unchecked Sendable {
     jobLimits: [UInt64: UInt64] = [:]
   ) {
     self.cpus = cpus
+    cpuClusters = (0..<cpus).map { clusters?[$0] ?? 0 }
     self.threadLimit = threadLimit
     self.jobs = jobs
     self.jobParents = jobParents
@@ -712,6 +768,16 @@ enum HostPlatform: KernelSchedulerPlatform {
     HostContext.current.world.thermalCeilingHz
   }
 
+  static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation? {
+    let world = HostContext.current.world
+    let cluster = cpu >= 0 && cpu < world.cpuClusters.count ? world.cpuClusters[cpu] : 0
+    world.noteWakeEnergyCeiling(thermalCeilingHzForCluster(cluster))
+    return nil
+  }
+
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 {
     HostContext.current.world.workIntervalDemandPpb
   }
@@ -719,11 +785,12 @@ enum HostPlatform: KernelSchedulerPlatform {
   static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
     let context = HostContext.current
     context.world.noteRequest(cluster: cluster, hz: hz)
+    guard !context.world.frequencyHardwareRefusing else { return nil }
     // This host model accepts the write synchronously on the requesting
     // CPU. Exact hardware evidence is therefore pending for that CPU even
     // though the coordinated cluster may deliver the frequency later.
     context.world.setPendingFrequencyWrite(on: context.cpu, hz: hz)
-    return now
+    return context.world.frequencyEffectiveAt(now: now)
   }
 
   static func applyPendingFrequency(on cpu: Int) -> UInt64? {

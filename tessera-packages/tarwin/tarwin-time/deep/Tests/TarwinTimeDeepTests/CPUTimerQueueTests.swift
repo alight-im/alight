@@ -122,10 +122,58 @@ final class DeepCPUTimerQueueTests: XCTestCase {
             storage: timers(2), identity: 604, thread: 55),
           var destinationQueue = DeepThreadCPUTimerQueue(
             storage: timers(5), identity: 614, thread: 55),
-          let sourceKey = sourceLane.registerDeadlineSource(token: 605, domain: .monotonic),
-          let destinationKey = destinationLane.registerDeadlineSource(token: 615, domain: .monotonic)
+          let sourceKey = sourceLane.registerDeadlineSource(token: 604, domain: .monotonic),
+          let destinationKey = destinationLane.registerDeadlineSource(token: 614, domain: .monotonic)
         else {
           XCTFail("ThreadCpu migration composition refused valid fixed storage")
+          throw XCTSkip("migration composition construction failed")
+        }
+        return try body(
+          &sourceLane, &sourceQueue, sourceKey,
+          &destinationLane, &destinationQueue, destinationKey)
+      }
+    }
+  }
+
+  private func withProcessMigrationComposition<Result>(
+    capacity: Int = 4,
+    _ body: (
+      inout DeepTimerLane, inout DeepProcessCPUTimerQueue, DeepDeadlineKey,
+      inout DeepTimerLane, inout DeepProcessCPUTimerQueue, DeepDeadlineKey
+    ) throws -> Result
+  ) throws -> Result {
+    var timerSlots = Array(repeating: TimerSlot(), count: capacity * 6)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 8)
+    return try timerSlots.withUnsafeMutableBufferPointer { allTimers in
+      try centerSlots.withUnsafeMutableBufferPointer { allCenters in
+        guard let timerBase = allTimers.baseAddress, let centerBase = allCenters.baseAddress else {
+          XCTFail("fixed storage allocation failed")
+          throw XCTSkip("fixed storage allocation failed")
+        }
+        func timers(_ region: Int) -> UnsafeMutableBufferPointer<TimerSlot> {
+          UnsafeMutableBufferPointer(start: timerBase + region * capacity, count: capacity)
+        }
+        func centers(_ region: Int) -> UnsafeMutableBufferPointer<DeepDeadlineSlot> {
+          UnsafeMutableBufferPointer(start: centerBase + region * 4, count: 4)
+        }
+        guard let sourceIDs = DeepTimerLaneIdentities(
+          monotonicQueue: 621, bootQueue: 622, center: 623),
+          let destinationIDs = DeepTimerLaneIdentities(
+            monotonicQueue: 631, bootQueue: 632, center: 633),
+          var sourceLane = DeepTimerLane(
+            monotonicStorage: timers(0), bootStorage: timers(1),
+            centerStorage: centers(0), identities: sourceIDs, wakesSystem: false),
+          var destinationLane = DeepTimerLane(
+            monotonicStorage: timers(3), bootStorage: timers(4),
+            centerStorage: centers(1), identities: destinationIDs, wakesSystem: false),
+          var sourceQueue = DeepProcessCPUTimerQueue(
+            storage: timers(2), identity: 624, process: 77),
+          var destinationQueue = DeepProcessCPUTimerQueue(
+            storage: timers(5), identity: 634, process: 77),
+          let sourceKey = sourceLane.registerDeadlineSource(token: 624, domain: .monotonic),
+          let destinationKey = destinationLane.registerDeadlineSource(token: 634, domain: .monotonic)
+        else {
+          XCTFail("ProcessCpu migration composition refused valid fixed storage")
           throw XCTSkip("migration composition construction failed")
         }
         return try body(
@@ -399,6 +447,87 @@ final class DeepCPUTimerQueueTests: XCTestCase {
       XCTAssertNil(batch.destinationNeed)
       XCTAssertEqual(sourceQueue.count, 1)
       XCTAssertEqual(destinationQueue.count, 0)
+    }
+  }
+
+  func testMigrationRejectsRegistrationTokenMismatchBeforeAnyExport() throws {
+    try withThreadMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 200, consumedCPUTime: 0, at: now, tolerance: .strict, cookie: 1))
+      let wrongSource = try XCTUnwrap(
+        sourceLane.registerDeadlineSource(token: 999, domain: .monotonic))
+      let wrongDestination = try XCTUnwrap(
+        destinationLane.registerDeadlineSource(token: 999, domain: .monotonic))
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let sourceMismatch = destinationQueue.migrateTimersAndRemoteNeed(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: wrongSource,
+        into: &destinationLane, key: destinationKey,
+        consumedCPUTime: 0, at: now, clock: clock, counter: 0, output: entries)
+      let destinationMismatch = destinationQueue.migrateTimersAndRemoteNeed(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: wrongDestination,
+        consumedCPUTime: 0, at: now, clock: clock, counter: 0, output: entries)
+
+      for result in [sourceMismatch, destinationMismatch] {
+        XCTAssertEqual(
+          result.batch, DeepCPUTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+        XCTAssertNil(result.sourceNeed)
+        XCTAssertNil(result.destinationNeed)
+      }
+      XCTAssertEqual(sourceQueue.count, 1)
+      XCTAssertEqual(destinationQueue.count, 0)
+    }
+  }
+
+  func testProcessMigrationRequiresQueueRegistrationIdentityAndMovesExactOwnership() throws {
+    try withProcessMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let sample = ProcessCPUAccountingSample(nanoseconds: 200, activeConsumers: 2)
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 500, sample: sample, at: now, tolerance: .strict, cookie: 1))
+      let wrongSource = try XCTUnwrap(
+        sourceLane.registerDeadlineSource(token: 999, domain: .monotonic))
+      let wrongDestination = try XCTUnwrap(
+        destinationLane.registerDeadlineSource(token: 999, domain: .monotonic))
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let sourceMismatch = destinationQueue.migrateTimersAndRemoteNeed(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: wrongSource,
+        into: &destinationLane, key: destinationKey,
+        sample: sample, at: now, clock: clock, counter: 0, output: entries)
+      let destinationMismatch = destinationQueue.migrateTimersAndRemoteNeed(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: wrongDestination,
+        sample: sample, at: now, clock: clock, counter: 0, output: entries)
+      XCTAssertEqual(
+        sourceMismatch.batch, DeepCPUTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+      XCTAssertEqual(
+        destinationMismatch.batch, DeepCPUTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+      XCTAssertEqual(sourceQueue.count, 1)
+      XCTAssertEqual(destinationQueue.count, 0)
+
+      let migrated = destinationQueue.migrateTimersAndRemoteNeed(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: destinationKey,
+        sample: sample, at: now, clock: clock, counter: 0, output: entries)
+
+      XCTAssertEqual(
+        migrated.batch, DeepCPUTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+      XCTAssertNotNil(migrated.sourceNeed)
+      XCTAssertNotNil(migrated.destinationNeed)
+      XCTAssertEqual(entries[0].cookie, 1)
+      XCTAssertEqual(sourceQueue.count, 0)
+      XCTAssertEqual(destinationQueue.count, 1)
     }
   }
 

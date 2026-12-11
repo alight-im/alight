@@ -32,6 +32,11 @@ public struct NetEgress: Equatable {
   /// Zero means unmarked. The mark is kernel policy metadata, not wire bytes
   /// or driver-ring offload state; tunnel handoff preserves it exactly.
   public let packetMark: UInt64
+  /// When set, the UDP checksum field is only the pseudo-header seed owed
+  /// to checksum hardware. Software-fragmented datagrams always carry the
+  /// complete checksum: their non-first fragments contain no UDP header for
+  /// hardware to find, so no checksum offload may touch any fragment.
+  public let udpChecksumPartial: Bool
   /// When set, `bytes` is the IP and TCP headers only and this range of a
   /// pinned source is the payload that follows them (§21.2).
   public let payloadReference: TcpReference?
@@ -44,10 +49,11 @@ public struct NetEgress: Equatable {
   public init(
     connection: UInt64, bytes: [UInt8], notBefore: UInt64, flow: UInt64, background: Bool,
     tcpSegmentSize: UInt32 = 0, packetMark: UInt64 = 0, payloadReference: TcpReference? = nil,
-    referenceChecksumPartial: Bool = false
+    referenceChecksumPartial: Bool = false, udpChecksumPartial: Bool = false
   ) {
     self.payloadReference = payloadReference
     self.referenceChecksumPartial = referenceChecksumPartial
+    self.udpChecksumPartial = udpChecksumPartial
     self.connection = connection
     self.bytes = bytes
     self.notBefore = notBefore
@@ -149,14 +155,19 @@ public final class NetPump {
   /// copy-slot capacity so a superframe cannot become unpublishable after
   /// the transport accepted it.
   public var tcpSegmentationFrameBytes = 0
-  /// Interface segmentation-offload consumption: when set, an oversized
-  /// datagram is emitted as one merged frame and the hardware re-segments
-  /// it; when clear, the software train fallback emits per-segment wire
-  /// packets instead. Composition sets this once per worker generation.
+  /// Interface UDP-segmentation capability for explicit datagram trains.
+  /// It is never a substitute for IP fragmentation of one endpoint datagram:
+  /// segmentation creates independent UDP datagrams and would change the
+  /// send's endpoint semantics. Composition sets this once per worker
+  /// generation.
   public var udpSegmentationOffload = false
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
   private var reassembler: IpReassembler
+  /// Monotonic IPv6 fragment identification stream. One stream for every
+  /// destination is stronger than the RFC 8200 per-(source,destination)
+  /// uniqueness requirement; composition entropy chooses its starting point.
+  private var ipv6FragmentIdentification: UInt32 = 0
   /// IGMP/MLD host state per interface, keyed by interface number. Created
   /// lazily on first join; reports and leaves emit paced like all egress.
   private struct MembershipKey: Hashable {
@@ -388,6 +399,9 @@ public final class NetPump {
     self.transitionStore = transitionStore
     transitions = transitionStore.log
     reassembler = IpReassembler(key: demuxKey)!
+    let foldedEntropy = demuxKey.0 ^ (demuxKey.1 &* 0x9e37_79b9_7f4a_7c15)
+    ipv6FragmentIdentification = UInt32(
+      truncatingIfNeeded: foldedEntropy ^ (foldedEntropy >> 32))
     guard let loopbackStore = LoopbackQueueStore(
       packets: loopbackPackets, byteCapacity: loopbackBytes)
     else { preconditionFailure("loopback reinjection memory does not format") }
@@ -1891,50 +1905,70 @@ public final class NetPump {
     let now = max(now, departure)
     let overhead = route.family == .v4 ? 28 : 48
     if payload.count + overhead > Int(route.mtu), !payload.isEmpty {
-      // Oversize datagram: hardware re-segmentation when the interface
-      // completes it, per-segment wire packets otherwise. Either way the
-      // datagram is carried — UDP semantics bound sends only at the
-      // 65507-byte protocol limit, not at the link MTU.
-      if udpSegmentationOffload {
-        return sendDatagramMerged(route, payload, overhead: overhead, at: now,
-          background: background, publish: publish)
-      }
-      let segmentSize = Int(route.mtu) - overhead
-      guard case .packets(let packets) = udpSegmentedOutput(route, payload, segmentSize: segmentSize)
+      // A UDP send is one datagram. UDP segmentation cannot carry it: its
+      // wire result is several independent datagrams, so using it here would
+      // change endpoint semantics. IPv4 headers emitted by this stack carry
+      // Don't Fragment, leaving refusal as the only honest IPv4 answer.
+      // IPv6 fragments at the source as RFC 8200 requires; every fragment
+      // carries pieces of the same UDP datagram and reassembles to one
+      // endpoint delivery.
+      guard route.family == .v6, let packets = fragmentedDatagrams(route, payload)
       else { return .tooLarge }
-      for bytes in packets { publishDatagram(route, bytes, at: now, background: background, publish: publish) }
-      // The result carries the final segment as proof of encoding: the
-      // callers contract uses the packet case only as a validity signal.
+      for bytes in packets {
+        publishDatagram(
+          route, bytes, at: now, background: background, checksumPartial: false,
+          publish: publish)
+      }
+      // The result carries the final fragment as proof of encoding: the
+      // caller's contract uses the packet case only as a validity signal.
       return .packet(packets[packets.count - 1])
     }
     let result = udpOutput(route, payload, checksumOffload: udpChecksumOffload)
     guard case .packet(let bytes) = result else { return result }
-    publishDatagram(route, bytes, at: now, background: background, publish: publish)
+    publishDatagram(
+      route, bytes, at: now, background: background, checksumPartial: udpChecksumOffload,
+      publish: publish)
     return .packet(bytes)
   }
 
-  /// One merged frame for hardware re-segmentation: a single large UDP
-  /// datagram whose length field covers the whole payload. The frame is
-  /// not yet valid wire traffic — it exceeds the link MTU by design — and
-  /// becomes valid only when the hardware emits per-segment packets. The
-  /// TX ring entry carries the segmentation bit and segment size so the
-  /// driver knows how to split it.
-  private func sendDatagramMerged(
-    _ route: UdpRoute, _ payload: [UInt8], overhead: Int, at now: UInt64,
-    background: Bool, publish: (NetEgress) -> Bool
-  ) -> OutputResult {
-    var mergedRoute = route
-    // The route MTU is a wire limit; a merged frame exists precisely
-    // because hardware restores that limit downstream. The 65507-byte
-    // protocol bound still applies inside udpOutput.
-    mergedRoute = UdpRoute(
+  /// Encode one oversized IPv6 UDP datagram, then divide exactly that wire
+  /// datagram with the RFC 8200/7112 fragmentation planner. The checksum is
+  /// always completed in software before division: checksum offload cannot
+  /// finish a datagram after its UDP header exists only in the first
+  /// fragment. `nil` is an encoding/path refusal, never a partial emission.
+  private func fragmentedDatagrams(_ route: UdpRoute, _ payload: [UInt8]) -> [[UInt8]]? {
+    guard route.mtu >= 1280 else { return nil }
+    let unfragmentedRoute = UdpRoute(
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
-      hops: route.hops, mtu: 65535 + UInt32(overhead), dscp: route.dscp)
-    let result = udpOutput(mergedRoute, payload, checksumOffload: udpChecksumOffload)
-    guard case .packet(let bytes) = result else { return result }
-    publishDatagram(route, bytes, at: now, background: background, publish: publish)
-    return .packet(bytes)
+      hops: route.hops, mtu: UInt32.max, dscp: route.dscp)
+    guard case .packet(let datagram) = udpOutput(
+      unfragmentedRoute, payload, checksumOffload: false)
+    else { return nil }
+    ipv6FragmentIdentification &+= 1
+    let identification = ipv6FragmentIdentification
+    guard
+      let plan = datagram.withPacketBytes({
+        IPv6FragmentationPlan(
+          packet: $0, identification: identification, mtu: Int(route.mtu))
+      })
+    else { return nil }
+    var packets: [[UInt8]] = []
+    packets.reserveCapacity(plan.fragmentCount)
+    for index in 0..<plan.fragmentCount {
+      var bytes = [UInt8](repeating: 0, count: plan.mtu)
+      let written: Int? = bytes.withUnsafeMutableBytes { raw in
+        var writer = PacketWriter(raw)
+        let wrote = datagram.withPacketBytes {
+          plan.write(fragment: index, from: $0, into: &writer)
+        }
+        return wrote ? writer.count : nil
+      }
+      guard let written else { return nil }
+      bytes.removeSubrange(written...)
+      packets.append(bytes)
+    }
+    return packets
   }
 
   /// How far past the clock a sender's transmit time may lie (NET-047). A
@@ -1959,7 +1993,7 @@ public final class NetPump {
 
   private func publishDatagram(
     _ route: UdpRoute, _ bytes: [UInt8], at now: UInt64, background: Bool,
-    publish: (NetEgress) -> Bool
+    checksumPartial: Bool = false, publish: (NetEgress) -> Bool
   ) {
     let flow = flowKey(
       family: route.family, source: route.source, destination: route.destination,
@@ -1970,7 +2004,9 @@ public final class NetPump {
     // datagrams are unreliable by contract and the caller cannot act on the
     // loss, so the encoded packet stands as the result either way.
     _ = publish(
-      NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
+      NetEgress(
+        connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background,
+        udpChecksumPartial: checksumPartial))
   }
 
   /// Segmented UDP egress for payloads beyond one MTU: the software

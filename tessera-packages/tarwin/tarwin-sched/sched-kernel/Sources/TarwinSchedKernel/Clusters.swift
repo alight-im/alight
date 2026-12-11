@@ -1,5 +1,6 @@
 import KCore
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinTime
 
 // The periodic work of a cluster (Tarwin.md sections 12.7 rule 1 and 12.8):
@@ -53,12 +54,120 @@ public struct KernelThermalReactionStep: Equatable, Sendable {
   }
 }
 
+/// What one pressure-driven thermal reaction did in the kernel scheduler.
+/// `reaction` is the final enforcement state: `measuredLevel` remains the
+/// pressure the power/thermal composer reported while `level` may have
+/// escalated because positive frequency enforcement evidence was absent.
+/// `effectiveFrequencyCeilingHz` is the ceiling the frequency pass actually
+/// used, the lower of the reaction ceiling and the platform's independent
+/// ceiling. The runtime caps are installed after the final frequency pass,
+/// inside the same scheduler-lock serialization.
+public struct KernelThermalPressureStep: Equatable, Sendable {
+  public let reaction: ClusterThermalReaction
+  public let effectiveFrequencyCeilingHz: UInt64
+  public let frequency: ClusterFrequencyStep
+  public let throttle: SchedulerClusterThrottleStep
+
+  @_semantics("tarwin.context.any")
+  public init(
+    reaction: ClusterThermalReaction, effectiveFrequencyCeilingHz: UInt64,
+    frequency: ClusterFrequencyStep, throttle: SchedulerClusterThrottleStep
+  ) {
+    self.reaction = reaction
+    self.effectiveFrequencyCeilingHz = effectiveFrequencyCeilingHz
+    self.frequency = frequency
+    self.throttle = throttle
+  }
+}
+
 extension KernelScheduler {
   // Invariant: The storage and the indices are as this file's header
   // states, used under the scheduler lock.
   @_semantics("tarwin.context.any")
   func clusterRecord(of cpu: Int) -> UnsafeMutablePointer<KernelSchedulerCluster> {
     unsafe clusters + processor(cpu).pointee.cluster
+  }
+
+  /// Strongest frequency named by one operating-point table. The ladder's
+  /// fractions are of the machine's fastest point, not of any storage order.
+  // Invariant: `points` is read only at indices of its own `indices`.
+  @_semantics("tarwin.context.any")
+  func maximumFrequencyHz(of points: UnsafeBufferPointer<FrequencyPoint>) -> UInt64 {
+    var maximum = UInt64(0)
+    let pointCount = points.count
+    for index in 0..<pointCount {
+      maximum = max(maximum, unsafe points[index].hz)
+    }
+    return maximum
+  }
+
+  /// The ceiling the cluster's persistent pressure reaction still imposes
+  /// on the table, or nil when no pressure-driven reaction is active. The
+  /// ladder is a fraction of the strongest coordinated frequency rather than
+  /// a fixed firmware hertz value, so replacement operating-point firmware
+  /// changes the scale to which the unchanged reaction applies.
+  // Invariant: as this file's header; `points` is read only at its own
+  // indices and the ladder was validated at construction.
+  @_semantics("tarwin.context.any")
+  func thermalPressureCeilingHz(
+    _ cluster: UnsafeMutablePointer<KernelSchedulerCluster>,
+    points: UnsafeBufferPointer<FrequencyPoint>
+  ) -> UInt64? {
+    guard let level = unsafe cluster.pointee.thermalEnforcementLevel,
+      let ladder = unsafe cluster.pointee.thermalLadder,
+      unsafe cluster.pointee.thermalThrottleWindowNS != 0
+    else { return nil }
+    let maximum = unsafe maximumFrequencyHz(of: points)
+    guard maximum != 0 else { return nil }
+    return clusterThermalReaction(
+      level: level, ladder: ladder, maximumFrequencyHz: maximum,
+      windowNS: unsafe cluster.pointee.thermalThrottleWindowNS)?.frequencyCeilingHz
+  }
+
+  /// Combine the platform's independent dynamic ceiling with the persistent
+  /// pressure reaction. Both are mandatory machine evidence; the lower one
+  /// governs the frequency pass.
+  // Invariant: as `thermalPressureCeilingHz`.
+  @_semantics("tarwin.context.any")
+  func effectiveThermalCeilingHz(
+    _ cluster: UnsafeMutablePointer<KernelSchedulerCluster>,
+    points: UnsafeBufferPointer<FrequencyPoint>, platformCeilingHz: UInt64
+  ) -> UInt64 {
+    guard let pressure = unsafe thermalPressureCeilingHz(cluster, points: points)
+    else { return platformCeilingHz }
+    return min(platformCeilingHz, pressure)
+  }
+
+  /// The complete ceiling a wake-energy evaluation must use for `cluster`.
+  /// The platform ceiling remains authoritative on its own outside the
+  /// composed clusters or when no operating-point table exists; inside the
+  /// scheduler's frequency machine it is intersected with the persistent
+  /// pressure reaction by `effectiveThermalCeilingHz`.
+  // Invariant: as this file's header; `cluster` is checked before the
+  // cluster record is indexed.
+  @_semantics("tarwin.context.any")
+  func wakeThermalCeilingHz(cluster: UInt32) -> UInt64 {
+    let platform = Platform.thermalCeilingHz(cluster: cluster)
+    guard cluster < UInt32(clusterCount) else { return platform }
+    let record = unsafe clusters + Int(cluster)
+    guard unsafe record.pointee.id == cluster,
+      unsafe record.pointee.thermalLadder != nil,
+      let domain = Platform.frequencyDomain(cluster: cluster)
+    else { return platform }
+    return unsafe effectiveThermalCeilingHz(
+      record, points: domain.points, platformCeilingHz: platform)
+  }
+
+  /// Evaluate one CPU's exact wake-energy evidence under the same effective
+  /// thermal ceiling the frequency machine enforces. Without this bridge a
+  /// persistent pressure reaction would lower frequency while wake placement
+  /// still costed the uncapped performance states.
+  // Invariant: as this file's header; called only under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  func wakeEnergyEvaluation(cpu: Int, demandPpb: UInt32) -> SchedulerWakeEnergyEvaluation? {
+    Platform.wakeEnergyEvaluation(
+      cpu: cpu, demandPpb: demandPpb,
+      thermalCeilingHzForCluster: { cluster in wakeThermalCeilingHz(cluster: cluster) })
   }
 
   /// Publish the cluster's exact placement headroom to every member CPU.
@@ -203,9 +312,13 @@ extension KernelScheduler {
     if unsafe cluster.pointee.governed {
       frequencyDomain = Platform.frequencyDomain(cluster: id)
       if let domain = frequencyDomain {
+        unsafe refreshThermalPressureEnforcement(
+          cluster, id: id, points: domain.points, now: now, from: cpu)
         unsafe publishThermalHeadroom(
           cluster, points: domain.points, now: now,
-          ceiling: Platform.thermalCeilingHz(cluster: id))
+          ceiling: effectiveThermalCeilingHz(
+            cluster, points: domain.points,
+            platformCeilingHz: Platform.thermalCeilingHz(cluster: id)))
       } else {
         unsafe cluster.pointee.governed = false
         unsafe cluster.pointee.frequencyDue = false
@@ -217,7 +330,7 @@ extension KernelScheduler {
     let outcome = unsafe coordinator.pointee.balanceCluster(
       id, now: now, environments: environmentBuffer, ledger: &ledger.pointee,
       placement: { thread, _ in Platform.placement(of: thread) },
-      energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
+      energyEvaluation: { cpu, demand in wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
     if case .migrated(let thread, let from, let to, _) = outcome {
       setResident(thread, to)
@@ -229,7 +342,9 @@ extension KernelScheduler {
     // Section 12.7 rule 1: the cluster's frequency.
     guard unsafe cluster.pointee.governed, let domain = frequencyDomain else { return }
     unsafe cluster.pointee.frequencyPasses &+= 1
-    let ceiling = Platform.thermalCeilingHz(cluster: id)
+    let ceiling = unsafe effectiveThermalCeilingHz(
+      cluster, points: domain.points,
+      platformCeilingHz: Platform.thermalCeilingHz(cluster: id))
     let intervals = Platform.workIntervalDemandPpb(cluster: id, at: now)
     let before = unsafe cluster.pointee.frequency.governor.utilization.ppb
     var hardware = PlatformFrequencyHardware<Platform>()
@@ -244,6 +359,7 @@ extension KernelScheduler {
     // execution to the old control point.
     applyFrequencyBoundaries(on: cpu)
     unsafe publishThermalHeadroom(cluster, points: domain.points, now: now, ceiling: ceiling)
+    let frequencyTransitionPending = unsafe cluster.pointee.frequency.effectiveAt > now
     let atRest: Bool
     switch step.outcome {
     case .requested, .refused:
@@ -269,10 +385,11 @@ extension KernelScheduler {
           demandPpb: frequencyDemandPpb(
             decayedUtilizationPpb: UInt32(limit), qosBoostPpb: boost, workIntervalPpb: intervals),
           thermalCeilingHz: ceiling)
-        atRest = heading == step.point
+        atRest = heading == step.point && !frequencyTransitionPending
       } else {
-        // The governor took no measurement; the next change asks again.
-        atRest = true
+        // The governor took no measurement; the next change asks again, but
+        // an accepted transition still owes one pass at which it is in force.
+        atRest = !frequencyTransitionPending
       }
     }
     unsafe cluster.pointee.frequencyDue = !atRest
@@ -283,13 +400,92 @@ extension KernelScheduler {
     }
   }
 
+  /// Arm the ordinary cluster pass after a thermal frequency write whose
+  /// evidence is not final. A refusal is still owed the request; an accepted
+  /// request may become effective only after `now`, so one later pass is
+  /// needed both to retry/refine the governor and to republish placement
+  /// headroom from positive in-force evidence. `armClusterPass` keeps the
+  /// pass on the cluster's ordinary bounded carrier rather than adding a
+  /// thermal tick of its own.
+  // Invariant: as this file's header; `record` is the validated compact
+  // cluster record and `cpu` is the caller's processor.
+  @_semantics("tarwin.context.any")
+  func armThermalFrequencyFollowUp(
+    _ record: UnsafeMutablePointer<KernelSchedulerCluster>,
+    after step: ClusterFrequencyStep, now: UInt64, from cpu: Int
+  ) {
+    switch step.outcome {
+    case .requested, .refused:
+      unsafe record.pointee.frequencyDue = true
+      unsafe armClusterPass(record, now: now, from: cpu)
+    case .held, .noPoint:
+      break
+    }
+  }
+
+  /// Lift a pressure escalation after the frequency evidence that was missing
+  /// arrives late. The measured pressure and ladder do not change: only the
+  /// temporary stricter enforcement rung is reconsidered. Positive recovery
+  /// evidence is an accepted operating point already in force at or below the
+  /// measured rung's effective ceiling. A point slower than that ceiling is
+  /// sufficient — the escalation existed only because the measured frequency
+  /// step itself was uncertified, and once any certified in-force point is
+  /// inside it the less disruptive frequency protection is again doing its
+  /// work. The frequency pass immediately after this lift may raise the
+  /// operating point inside the same ceiling.
+  ///
+  /// The lift is deliberately serialized before balancing: no migration in
+  /// this pass sees the older, stricter class restriction as fresh placement
+  /// evidence. If the throttle installation itself is invalid the enforcement
+  /// state is left unchanged rather than publishing frequency recovery without
+  /// its class half.
+  // Invariant: as this file's header; `record` is the validated compact
+  // cluster record and `points` is its current operating-point table.
+  @_semantics("tarwin.context.any")
+  func refreshThermalPressureEnforcement(
+    _ record: UnsafeMutablePointer<KernelSchedulerCluster>, id: UInt32,
+    points: UnsafeBufferPointer<FrequencyPoint>, now: UInt64, from cpu: Int
+  ) {
+    guard let measured = unsafe record.pointee.thermalMeasuredLevel,
+      let enforcement = unsafe record.pointee.thermalEnforcementLevel,
+      enforcement != measured,
+      let ladder = unsafe record.pointee.thermalLadder,
+      unsafe record.pointee.thermalThrottleWindowNS != 0
+    else { return }
+    let maximum = unsafe maximumFrequencyHz(of: points)
+    guard maximum != 0,
+      let reaction = clusterThermalReaction(
+        level: measured, ladder: ladder, maximumFrequencyHz: maximum,
+        windowNS: unsafe record.pointee.thermalThrottleWindowNS,
+        measuredLevel: measured)
+    else { return }
+    let ceiling = min(
+      Platform.thermalCeilingHz(cluster: id), reaction.frequencyCeilingHz)
+    guard let point = unsafe record.pointee.frequency.requestedPoint,
+      point >= 0, point < points.count,
+      unsafe record.pointee.frequency.effectiveAt <= now,
+      unsafe points[point].hz <= ceiling
+    else { return }
+    guard
+      unsafe coordinator.pointee.applyThermalThrottle(
+        cluster: id, policy: reaction.throttlePolicy, now: now,
+        reschedule: { target in notify(target, from: cpu) }) != nil
+    else { return }
+    unsafe record.pointee.thermalEnforcementLevel = measured
+    unsafe record.pointee.runtimeCapsActive = reaction.throttlePolicy.map {
+      $0.backgroundCapPpb != nil || $0.utilityCapPpb != nil || $0.initiatedCapPpb != nil
+    } ?? false
+  }
+
   /// Apply one thermal-pressure reaction to a whole cluster. The platform
   /// must already have moved its thermal ceiling before calling this: the
-  /// frequency pass below reads that ceiling and asks the hardware first,
-  /// exactly as section 26.4 orders the protection, and the class runtime
-  /// caps are installed second. Both halves are inside one scheduler-lock
-  /// serialization. A hardware refusal arms the cluster's ordinary periodic
-  /// pass for another attempt; it never suppresses the class restrictions.
+  /// frequency pass below reads the lower of that ceiling and any persistent
+  /// pressure-driven reaction ceiling, asks the hardware first, exactly as
+  /// section 26.4 orders the protection, and installs the class runtime caps
+  /// second. Both halves are inside one scheduler-lock
+  /// serialization. A hardware refusal or accepted future transition arms
+  /// the cluster's ordinary periodic pass for its later evidence; neither
+  /// suppresses the class restrictions.
   ///
   /// Nil means no such compact cluster or an invalid policy, with nothing
   /// changed. A nil frequency step in the result means the platform does not
@@ -317,7 +513,9 @@ extension KernelScheduler {
     var reactionCeiling = UInt64(0)
     if let domain = Platform.frequencyDomain(cluster: cluster) {
       unsafe record.pointee.governed = true
-      let ceiling = Platform.thermalCeilingHz(cluster: cluster)
+      let ceiling = unsafe effectiveThermalCeilingHz(
+        record, points: domain.points,
+        platformCeilingHz: Platform.thermalCeilingHz(cluster: cluster))
       unsafe reactionPoints = unsafe domain.points
       reactionCeiling = ceiling
       let intervals = Platform.workIntervalDemandPpb(cluster: cluster, at: now)
@@ -330,10 +528,7 @@ extension KernelScheduler {
       applyFrequencyBoundaries(on: cpu)
       frequencyStep = step
       unsafe record.pointee.frequencyPasses &+= 1
-      if step.outcome == .refused {
-        unsafe record.pointee.frequencyDue = true
-        unsafe armClusterPass(record, now: now, from: cpu)
-      }
+      unsafe armThermalFrequencyFollowUp(record, after: step, now: now, from: cpu)
     }
 
     guard
@@ -352,6 +547,147 @@ extension KernelScheduler {
     settle(cpu)
     leave(mask)
     return KernelThermalReactionStep(frequency: frequencyStep, throttle: throttleStep)
+  }
+
+  /// Apply the thermal response ladder of one pressure report to a whole
+  /// cluster. This is the kernel composition of section 26.4's ordered
+  /// protection: frequency is asked first; when there is no positive evidence
+  /// that a point inside the rung's ceiling is already in force, enforcement
+  /// moves immediately to the next rung, asks again at its lower ceiling, and
+  /// only then installs that final rung's class runtime caps. Fair, Serious
+  /// and Critical are at most one bounded frequency pass each; Nominal and
+  /// Critical never escalate further. The measured level remains the report
+  /// itself, so recovery is evaluated from the machine's newer pressure, not
+  /// from the temporary enforcement level.
+  ///
+  /// The platform's independent ceiling remains absolute: each pass uses the
+  /// lower of the ladder ceiling and `Platform.thermalCeilingHz`, and
+  /// enforcement evidence is judged against that same effective ceiling. A
+  /// lower platform ceiling can therefore satisfy the ladder, but a point
+  /// above the effective ceiling is never positive evidence merely because it
+  /// remains below the ladder's own fraction.
+  ///
+  /// Nil means no such compact cluster, no validated operating-point table,
+  /// or an invalid throttle installation, with no runtime-cap change. This
+  /// entry point is intentionally frequency-domain specific: a composition
+  /// with no operating points can still use `applyThermalReaction` when its
+  /// only enforceable half is class restriction.
+  // Invariant: as this file's header; the compact cluster identifier is
+  // checked before the cluster record is indexed. Every bounded pass uses
+  // the scheduler's validated cluster chain and sample storage, and the
+  // escalation loop is bounded by the four ladder rungs.
+  @_semantics("tarwin.context.any")
+  public func applyThermalPressure(
+    cluster: UInt32, pressure: ThermalPressureLevel, ladder: ThermalResponseLadder,
+    throttleWindowNS: UInt64
+  ) -> KernelThermalPressureStep? {
+    guard cluster < UInt32(clusterCount), throttleWindowNS != 0 else { return nil }
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    let record = unsafe clusters + Int(cluster)
+    guard unsafe record.pointee.id == cluster,
+      let domain = Platform.frequencyDomain(cluster: cluster)
+    else {
+      leave(mask)
+      return nil
+    }
+
+    // The ladder fraction is of the strongest frequency the table offers,
+    // not of the first or last storage position. Scanning the cluster-local
+    // table keeps malformed ordering from silently inverting the ceiling.
+    var usablePoints = false
+    let pointCount = unsafe domain.points.count
+    for index in 0..<pointCount {
+      let point = unsafe domain.points[index]
+      if point.hz != 0, point.capacity != 0 { usablePoints = true }
+    }
+    let maximumFrequencyHz = unsafe maximumFrequencyHz(of: domain.points)
+    guard usablePoints, maximumFrequencyHz != 0 else {
+      leave(mask)
+      return nil
+    }
+
+    unsafe record.pointee.governed = true
+    var enforcement = pressure
+    var finalReaction: ClusterThermalReaction?
+    var finalStep: ClusterFrequencyStep?
+    var finalCeiling = UInt64(0)
+    let intervals = Platform.workIntervalDemandPpb(cluster: cluster, at: now)
+
+    while true {
+      guard let reaction = clusterThermalReaction(
+        level: enforcement, ladder: ladder, maximumFrequencyHz: maximumFrequencyHz,
+        windowNS: throttleWindowNS, measuredLevel: pressure)
+      else {
+        leave(mask)
+        return nil
+      }
+      let platformCeiling = Platform.thermalCeilingHz(cluster: cluster)
+      // During this replacing reaction the rung being evaluated is the
+      // pressure ceiling; persistent state still names the previous rung
+      // and is intentionally not consulted here.
+      let effectiveCeiling = min(reaction.frequencyCeilingHz, platformCeiling)
+      var hardware = PlatformFrequencyHardware<Platform>()
+      let step = unsafe coordinator.pointee.runClusterFrequencyPass(
+        cluster: cluster, now: now,
+        utilizationSamples: UnsafeMutableBufferPointer(start: utilizationSamples, count: cpuCount),
+        workIntervalPpb: intervals, points: domain.points, thermalCeilingHz: effectiveCeiling,
+        boostPolicy: domain.boost, control: &record.pointee.frequency, hardware: &hardware)
+      // As in the periodic pass, drain write-observing boundary evidence
+      // before a thread can resume under this reaction.
+      applyFrequencyBoundaries(on: cpu)
+      unsafe record.pointee.frequencyPasses &+= 1
+
+      var enforced = false
+      if let point = unsafe record.pointee.frequency.requestedPoint,
+        point >= 0, point < pointCount,
+        unsafe record.pointee.frequency.effectiveAt <= now
+      {
+        enforced = unsafe domain.points[point].hz <= effectiveCeiling
+      }
+      finalReaction = reaction.withFrequencyEnforcement(enforced)
+      finalStep = step
+      finalCeiling = effectiveCeiling
+
+      if enforced || enforcement == .nominal || enforcement == .critical { break }
+      let next = thermalNextEnforcementPressure(after: enforcement)
+      guard next != enforcement else { break }
+      enforcement = next
+    }
+
+    guard let reaction = finalReaction, let frequencyStep = finalStep else {
+      leave(mask)
+      return nil
+    }
+    unsafe armThermalFrequencyFollowUp(record, after: frequencyStep, now: now, from: cpu)
+    unsafe record.pointee.thermalMeasuredLevel = pressure
+    unsafe record.pointee.thermalEnforcementLevel = reaction.level
+    unsafe record.pointee.thermalLadder = ladder
+    unsafe record.pointee.thermalThrottleWindowNS = throttleWindowNS
+
+    guard
+      let throttleStep = unsafe coordinator.pointee.applyThermalThrottle(
+        cluster: cluster, policy: reaction.throttlePolicy, now: now,
+        reschedule: { target in notify(target, from: cpu) })
+    else {
+      leave(mask)
+      return nil
+    }
+    unsafe record.pointee.runtimeCapsActive = reaction.throttlePolicy.map {
+      $0.backgroundCapPpb != nil || $0.utilityCapPpb != nil || $0.initiatedCapPpb != nil
+    } ?? false
+    // The reaction value returned to the caller reports enforcement of the
+    // ladder ceiling. Placement headroom is stricter: it is positive only
+    // when the whole operating range is available and no runtime cap is
+    // active, which `publishThermalHeadroom` evaluates independently.
+    unsafe publishThermalHeadroom(
+      record, points: domain.points, now: now, ceiling: finalCeiling)
+    settle(cpu)
+    leave(mask)
+    return KernelThermalPressureStep(
+      reaction: reaction, effectiveFrequencyCeilingHz: finalCeiling,
+      frequency: frequencyStep, throttle: throttleStep)
   }
 
   /// The platform says that what the frequency of a processor's cluster
@@ -375,7 +711,9 @@ extension KernelScheduler {
     if let domain = Platform.frequencyDomain(cluster: id) {
       unsafe publishThermalHeadroom(
         cluster, points: domain.points, now: now,
-        ceiling: Platform.thermalCeilingHz(cluster: id))
+        ceiling: effectiveThermalCeilingHz(
+          cluster, points: domain.points,
+          platformCeilingHz: Platform.thermalCeilingHz(cluster: id)))
     } else {
       unsafe publishThermalHeadroom(cluster, points: nil, now: now, ceiling: 0)
     }

@@ -228,7 +228,11 @@ public struct ProcessExecution: ~Copyable {
   /// randomization, so new compositions use this entropy-taking form. Malformed
   /// process backing consumes no entropy; unavailable entropy fails the whole
   /// creation closed before a process or handle table exists rather than
-  /// substituting predictable namespace bits.
+  /// substituting predictable namespace bits. `registrationFootprint` is the
+  /// composition's complete fixed task-registration memory for this process,
+  /// in bytes; it is charged with the backing arrays as one immutable process
+  /// footprint term. Object-layer harnesses that have no such registry use the
+  /// zero default.
   // Invariant: Every object header this function is handed or holds is pinned
   // by its caller (a counted reference, the table's writer lock or the read
   // epoch), so it is alive while read here, and all of its mutable state is
@@ -239,7 +243,8 @@ public struct ProcessExecution: ~Copyable {
   public init?<Source: HandleSaltEntropySource>(
     header: UnsafePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree,
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
-    entropy: inout Source, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
+    entropy: inout Source, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0,
+    registrationFootprint: UInt64 = 0
   ) {
     guard unsafe Self.backingShapeValid(
       initialMap: initialMap, job: job, tree: tree, slots: slots, cells: cells),
@@ -247,7 +252,8 @@ public struct ProcessExecution: ~Copyable {
     else { return nil }
     unsafe self.init(
       header: header, job: job, tree: tree, slots: slots, cells: cells,
-      salt: salt, initialMap: initialMap, executableEntitlements: executableEntitlements)
+      salt: salt, initialMap: initialMap, executableEntitlements: executableEntitlements,
+      registrationFootprint: registrationFootprint)
   }
 
   /// Low-level construction with an externally selected salt. This form is
@@ -255,7 +261,8 @@ public struct ProcessExecution: ~Copyable {
   /// must reproduce exact handle values; production process creation uses the
   /// entropy-taking initializer above. Callers must never pass a counter,
   /// process identifier or another predictable byte here as a substitute for
-  /// Tarwin §9.3's random process namespace.
+  /// Tarwin §9.3's random process namespace. `registrationFootprint` has the
+  /// same complete fixed-registration meaning as in the production initializer.
   // Invariant: Every object header this function is handed or holds is pinned
   // by its caller (a counted reference, the table's writer lock or the read
   // epoch), so it is alive while read here, and all of its mutable state is
@@ -266,7 +273,8 @@ public struct ProcessExecution: ~Copyable {
   public init?(
     header: UnsafePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree,
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
-    salt: UInt8, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
+    salt: UInt8, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0,
+    registrationFootprint: UInt64 = 0
   ) {
     guard unsafe Self.backingShapeValid(
       initialMap: initialMap, job: job, tree: tree, slots: slots, cells: cells)
@@ -278,15 +286,24 @@ public struct ProcessExecution: ~Copyable {
     // rollback has no way to deliver that Dead transition. Constructing the
     // table first leaves nothing failable after attach, so the tree never
     // sees the population of a process that does not exist.
-    guard let table = unsafe HandleTable(storage: cells, salt: salt) else { return nil }
     // The complete preallocated per-process backing arrays are resident for
     // exactly the process's lifetime, whether or not every slot is occupied.
-    // They are process footprint rather than movable object memory; the tree
-    // charges them atomically with membership so creation can never publish a
-    // process whose fixed kernel storage is unaccounted (Tarwin §13.13).
-    let backingFootprint =
-      UInt64(slots.count) * UInt64(MemoryLayout<ThreadSlot>.stride)
-      + UInt64(cells.count) * UInt64(MemoryLayout<HandleCell>.stride)
+    // `registrationFootprint` is the composition's exact fixed task-space
+    // registration term (object header, process slot/state and directory
+    // entry where those exist); both are process footprint rather than
+    // movable object memory. Computing the total before constructing the
+    // handle table means arithmetic exhaustion cannot leave initialized
+    // backing behind for a process that never existed (Tarwin §13.13).
+    let (slotBytes, slotOverflow) = UInt64(slots.count).multipliedReportingOverflow(
+      by: UInt64(MemoryLayout<ThreadSlot>.stride))
+    let (cellBytes, cellOverflow) = UInt64(cells.count).multipliedReportingOverflow(
+      by: UInt64(MemoryLayout<HandleCell>.stride))
+    let (arrayBytes, arrayOverflow) = slotBytes.addingReportingOverflow(cellBytes)
+    let (backingFootprint, backingOverflow) = arrayBytes.addingReportingOverflow(
+      registrationFootprint)
+    guard !slotOverflow, !cellOverflow, !arrayOverflow, !backingOverflow,
+      let table = unsafe HandleTable(storage: cells, salt: salt)
+    else { return nil }
     guard
       let member = unsafe tree.attach(
         header.pointee, to: job, fixedFootprint: backingFootprint)

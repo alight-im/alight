@@ -95,7 +95,7 @@ extension KernelScheduler {
       jobUsedPpb: facts.jobUsedPpb, jobLimitPpb: facts.jobLimitPpb,
       entitled: facts.entitled, environments: environmentBuffer,
       ledger: &ledger.pointee, owedAt: owedAt,
-      energyEvaluation: { cpu, demand in Platform.wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
+      energyEvaluation: { cpu, demand in wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
     return unsafe finishWakeLocked(outcome, record: record, from: here)
   }

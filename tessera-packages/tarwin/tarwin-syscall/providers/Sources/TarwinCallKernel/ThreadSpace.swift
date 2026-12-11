@@ -16,6 +16,13 @@ public struct ThreadPoolSlot: ~Copyable {
   public init() {}
 }
 
+/// The result of minting one unpublished thread object.
+enum ThreadMintOutcome {
+  case minted(Int)
+  case ownerTerminated
+  case unavailable
+}
+
 /// What `CallMachine.prepareThread` found.
 public enum ThreadPreparation: Equatable {
   case ready
@@ -85,6 +92,16 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
     @_semantics("tarwin.context.any") get { live.load(ordering: .acquiring) }
   }
 
+  /// Fixed storage beside one thread object's header: its pool slot and the
+  /// pinned execution record created with it. The object header itself is
+  /// added by `ObjectLifetime.createAccountedHeader`; together they are the
+  /// complete memory an admitted thread object charges to its owning job for
+  /// exactly the object's lifetime (Tarwin §§9.1, 11.3, 13.13).
+  private static var accountedThreadObjectBytes: UInt64 {
+    @_semantics("tarwin.context.any")
+    get { UInt64(MemoryLayout<ThreadPoolSlot>.stride + MemoryLayout<ThreadExecution>.stride) }
+  }
+
   @_semantics("tarwin.context.any")
   private func take() -> Int? {
     gate.lock()
@@ -117,23 +134,33 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
   }
 
   /// A fresh thread object of `process`, with its record, admitted nowhere
-  /// and named by no handle. The caller owns its one reference. Nil when
-  /// the pool or the koids are exhausted.
+  /// and named by no handle. The caller owns its one reference in `.minted`.
+  /// `.ownerTerminated` means the process's job subtree already refuses new
+  /// execution for lifecycle reasons; `.unavailable` is fixed pool, koid or
+  /// memory-capacity exhaustion.
   // Invariant: `space` is the pinned object space the initializer was given;
   // `process` is a pinned process state the caller keeps alive. The slot is
   // this caller's alone until it publishes the header.
   @_semantics("tarwin.context.any")
-  func mint(for process: UnsafeMutablePointer<ProcessCallState>) -> Int? {
+  func mint(for process: UnsafeMutablePointer<ProcessCallState>) -> ThreadMintOutcome {
     // A pool that is empty may only be waiting for readers to leave.
-    guard let slot = unsafe take() ?? space.pointee.afterReaders({ take() }) else { return nil }
+    guard let slot = unsafe take() ?? space.pointee.afterReaders({ take() }) else {
+      return .unavailable
+    }
     live.wrappingAdd(1, ordering: .relaxed)
+    guard let tasks = unsafe space.pointee.tasks else {
+      free(slot)
+      return .unavailable
+    }
+    var ownerTerminated = false
     guard
-      let header = unsafe ObjectHeader(
-        source: space.pointee.koids.pointee, ownerJob: process.pointee.job,
-        kind: TarwinKind.thread, maximumRights: TarwinRights.defaultCreated)
+      let header = unsafe tasks.pointee.createAccountedObjectHeader(
+        for: process.pointee.member, ownerJob: process.pointee.job, kind: TarwinKind.thread,
+        maximumRights: TarwinRights.defaultCreated,
+        additionalBytes: Self.accountedThreadObjectBytes, ownerTerminated: &ownerTerminated)
     else {
       free(slot)
-      return nil
+      return ownerTerminated ? .ownerTerminated : .unavailable
     }
     headers.initialize(slot, to: header)
     guard
@@ -141,19 +168,31 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
         header: UnsafePointer(headers.address(slot)), process: process.pointee.member,
         job: process.pointee.jobKey)
     else {
-      free(slot)
-      return nil
+      discardUnpublished(slot)
+      return .unavailable
     }
     records.initialize(slot, to: record)
-    return slot
+    return .minted(slot)
+  }
+
+  /// Release an unpublished thread object's creator reference and reverse its
+  /// accounted memory immediately: no lookup or epoch reader can have seen it.
+  // Invariant: `slot` was minted and its header initialized; it has never been
+  // published to a handle, process registry or object index.
+  @_semantics("tarwin.context.any")
+  private func discardUnpublished(_ slot: Int) {
+    guard headers[slot].release() == .destroy else { return }
+    if let tasks = unsafe space.pointee.tasks {
+      unsafe tasks.pointee.reclaimObjectMemory(of: headers[slot])
+    }
+    free(slot)
   }
 
   /// A minted thread that nothing else has seen goes straight back to the
   /// pool: no lookup can hold it.
   @_semantics("tarwin.context.any")
   func unmint(_ slot: Int) {
-    guard headers[slot].release() == .destroy else { return }
-    free(slot)
+    discardUnpublished(slot)
   }
 
   /// Whether `header` is one of the space's thread objects.
@@ -192,6 +231,14 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
   @_semantics("tarwin.context.any")
   func reclaimed(_ node: UnsafeRawPointer) {
     guard let slot = unsafe slots.slot(of: node) else { return }
+    // The final object-reference transition happened before retirement, and
+    // this is the exact storage-reclamation edge after every handle reader
+    // has left. Reversing the charge here is exactly once: the header's
+    // reclamation bit is its own evidence even if the slot cannot yet be
+    // reused for another reason.
+    if let tasks = unsafe space.pointee.tasks {
+      unsafe tasks.pointee.reclaimObjectMemory(of: headers[slot])
+    }
     free(slot)
   }
 }
@@ -215,10 +262,12 @@ extension KernelTaskContext: ThreadCreationContext {
   // was promised; the thread space is the one bound to `tasks`. The minted
   // header and record are this call's until the handle is installed.
   public mutating func createThread(_ launch: ThreadLaunch) -> ThreadCreateOutcome {
-    guard let threads = unsafe tasks.pointee.threads,
-      let slot = unsafe threads.pointee.mint(for: process)
-    else { return .outOfMemory }
-    return admit(slot, launch: launch, qos: nil, handle: true, start: false)
+    guard let threads = unsafe tasks.pointee.threads else { return .outOfMemory }
+    switch unsafe threads.pointee.mint(for: process) {
+    case .minted(let slot): return admit(slot, launch: launch, qos: nil, handle: true, start: false)
+    case .ownerTerminated: return .badState
+    case .unavailable: return .outOfMemory
+    }
   }
 
   /// Give the minted thread in `slot` its stacks and machine context, admit

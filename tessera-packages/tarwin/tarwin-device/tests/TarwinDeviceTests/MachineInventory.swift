@@ -1526,16 +1526,16 @@ final class MachineInventoryTests: XCTestCase {
     }
     let inventory = try enumerateMachine(
       firmware: described.map { MachineFirmwareDevice(acpi: $0) }, hosts: [bridge],
-      routing: [root.node.firmwareLocation: MachinePciRouting(acpi: table)], access: &sim, stableIdentity: identities())
+      routing: [root.firmwareLocation: MachinePciRouting(acpi: table)], access: &sim, stableIdentity: identities())
 
     func firmware(_ path: String) -> HardwareDevice? {
       described.first { $0.path == acpiText(path) }.flatMap {
-        inventory.device(.firmware($0.node.firmwareLocation))
+        inventory.device(.firmware($0.firmwareLocation))
       }
     }
     let nic = pci(UInt16(bridge.firstBus), 3, 1, segment: bridge.segment)
     let function = try XCTUnwrap(inventory.device(nic))
-    XCTAssertEqual(function.parent, .firmware(root.node.firmwareLocation))
+    XCTAssertEqual(function.parent, .firmware(root.firmwareLocation))
     XCTAssertNil(firmware("\\_SB_.PCI0.NIC0"), "a companion is its function")
     XCTAssertNotNil(inventory.companions[nic])
     let nicDescription = try XCTUnwrap(described.first { $0.path == acpiText("\\_SB_.PCI0.NIC0") })
@@ -1557,7 +1557,7 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(listed.group)
     // A platform device keeps its memory, interrupts and exact match evidence.
     let timerDescription = try XCTUnwrap(described.first { $0.path == acpiText("\\_SB_.HPET") })
-    let timerLocation = DeviceLocation.firmware(timerDescription.node.firmwareLocation)
+    let timerLocation = DeviceLocation.firmware(timerDescription.firmwareLocation)
     XCTAssertEqual(
       inventory.matchEvidence[timerLocation],
       .acpi(

@@ -120,7 +120,9 @@ final class TaskInfoTests: XCTestCase {
     // baseline is the launcher's backing and member slot, which no call in
     // this test resizes away.
     let memberBytes = UInt64(MemoryLayout<JobMember>.stride)
-    let jobBytes = UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride)
+    let jobBytes = UInt64(
+      MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride
+        + MemoryLayout<JobSlot>.stride + MemoryLayout<Int>.stride)
     XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
     let rootBaseline = word(host, 32)
     let outer = tasks.call(TarwinCall.jobCreate, [root, host.policy(footprint: 64 << 20)])
@@ -133,6 +135,18 @@ final class TaskInfoTests: XCTestCase {
     let nested = host.process(handles: 4, in: innerObject)
     let nestedThread = host.thread(in: nested)
     let directThread = host.thread(in: direct)
+
+    // Before any memory-manager resize, admission itself has charged the
+    // complete fixed process registration: header, task-space slot/state,
+    // member-directory entry and the exact preallocated thread/handle arrays.
+    let registrationBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+        + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    let backingBytes = UInt64(
+      4 * MemoryLayout<ThreadSlot>.stride + 4 * MemoryLayout<HandleCell>.stride)
+    let initialProcessBytes = registrationBytes + backingBytes
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [outer.first, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), 2 * initialProcessBytes + 2 * memberBytes + jobBytes)
 
     XCTAssertTrue(host.tasks.pointee.setFootprint(of: direct, to: 10 << 20))
     XCTAssertTrue(host.tasks.pointee.setFootprint(of: nested, to: 30 << 20))
@@ -182,6 +196,91 @@ final class TaskInfoTests: XCTestCase {
     XCTAssertEqual(word(host, 32), jobBytes)
     XCTAssertNotEqual(half(host, 24), active)
     XCTAssertNotEqual(half(host, 24), killing)
+  }
+
+  /// A central thread object charges its exact fixed storage — header, pool
+  /// slot and execution record — to the owning job while it exists, and the
+  /// storage-reclamation edge after the final close returns exactly that
+  /// charge once (Tarwin §§9.1, 9.3, 11.3, 13.13).
+  func testThreadObjectMemoryIsChargedAndReclaimedExactly() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: process)
+    var kernel = info(host, process)
+    let topic = UInt64(TarwinKind.job)
+    var threads = threadCalls(host, process)
+    var objects = calls(host, process)
+    // A second thread keeps the process alive after the measured thread has
+    // stopped, so the measured handle can be closed explicitly rather than by
+    // process termination. Its object is part of the baseline.
+    let keeper = threads.call(TarwinCall.threadCreate, launchWords())
+    XCTAssertEqual(keeper.status, 0)
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    let baseline = word(host, 32)
+    let threadObjectBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ThreadPoolSlot>.stride
+        + MemoryLayout<ThreadExecution>.stride)
+
+    let made = threads.call(TarwinCall.threadCreate, launchWords())
+    XCTAssertEqual(made.status, 0)
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + threadObjectBytes)
+
+    // A refusal after minting but before publication reverses the object
+    // charge immediately: nothing was ever visible to a handle reader.
+    host.stacksExhausted = true
+    XCTAssertEqual(code(threads.call(TarwinCall.threadCreate, launchWords())), 30)
+    host.stacksExhausted = false
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + threadObjectBytes)
+
+    let thread = host.object(made.first, of: process).pointee.koid
+    XCTAssertEqual(code(threads.call(TarwinCall.threadStart, [made.first])), 0)
+    XCTAssertTrue(
+      host.tasks.pointee.threadStopped(thread, of: process, code: 0, machine: host.machine(0)))
+    XCTAssertEqual(code(objects.call(TarwinCall.handleClose, [made.first])), 0)
+    // Final close retires the object, but charged storage remains owned until
+    // handle-read epochs drain; only storage reclamation reverses it.
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + threadObjectBytes)
+    host.settleEpoch()
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline)
+  }
+
+  /// The same fixed thread-object charge consumes the job memory ceiling
+  /// exactly: one byte of insufficient combined resident memory refuses
+  /// creation before machine stack preparation, while the exact byte admits
+  /// the object. The process's fixed registration and backing footprint are
+  /// part of that combined ceiling evidence.
+  func testThreadObjectMemoryConsumesTheJobMemoryCeilingExactly() {
+    let registrationBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+        + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    let processFootprint = registrationBytes + UInt64(
+      4 * MemoryLayout<ThreadSlot>.stride + 16 * MemoryLayout<HandleCell>.stride)
+    let memberBytes = UInt64(MemoryLayout<JobMember>.stride)
+    let threadObjectBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ThreadPoolSlot>.stride
+        + MemoryLayout<ThreadExecution>.stride)
+    let residentWithoutThread = processFootprint + memberBytes
+
+    var narrow = Host.wide
+    narrow.footprint = residentWithoutThread + threadObjectBytes - 1
+    let refusedHost = Host(events: 4, rootLimits: narrow)
+    let refusedProcess = refusedHost.process(handles: 16)
+    var refusedCalls = threadCalls(refusedHost, refusedProcess)
+    XCTAssertEqual(code(refusedCalls.call(TarwinCall.threadCreate, launchWords())), 30)
+    XCTAssertTrue(refusedHost.threadEvents().prepared.isEmpty)
+    XCTAssertEqual(refusedHost.threadSpace.pointee.threadCount, 0)
+
+    var exact = Host.wide
+    exact.footprint = residentWithoutThread + threadObjectBytes
+    let exactHost = Host(events: 4, rootLimits: exact)
+    let exactProcess = exactHost.process(handles: 16)
+    var exactCalls = threadCalls(exactHost, exactProcess)
+    XCTAssertEqual(code(exactCalls.call(TarwinCall.threadCreate, launchWords())), 0)
+    XCTAssertEqual(exactHost.threadSpace.pointee.threadCount, 1)
   }
 
   /// A thread's record names the thread and its process, follows its state

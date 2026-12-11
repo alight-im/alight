@@ -490,9 +490,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineUTCQueueBox(
             storage: destinationStorage, identity: 102))
           let sourceUTCKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 71, domain: .boot))
+            token: 101, domain: .boot))
           let destinationUTCKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 72, domain: .boot))
+            token: 102, domain: .boot))
           let clocks = try kernelClocks(from: clock)
           let utcKey = try XCTUnwrap(sourceBox.queue.arm(
             deadlineUTC: 10_150, clock: clocks, counter: 0,
@@ -500,8 +500,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           XCTAssertTrue(sourceBox.queue.publish(
             into: &source, key: sourceUTCKey, clock: clocks, counter: 0))
 
-          let plan = DeepUTCOfflineEvacuationPlan(
-            sourceKey: sourceUTCKey, destinationKey: destinationUTCKey)
+          let plan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+            sourceKey: sourceUTCKey, destinationKey: destinationUTCKey,
+            sourceQueueIdentity: 101, destinationQueueIdentity: 102))
           let proof = try quiesceProof(
             cpu: 0, admission: admission, lane: &source, hardware: &sourceHardware)
           var evacuationOutcome: DeepUTCOfflineEvacuationOutcome?
@@ -576,9 +577,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineUTCQueueBox(
             storage: destinationStorage, identity: 102))
           let sourceUTCKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 71, domain: .boot))
+            token: 101, domain: .boot))
           let destinationUTCKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 72, domain: .boot))
+            token: 102, domain: .boot))
           let clocks = try kernelClocks(from: clock)
           _ = try XCTUnwrap(sourceBox.queue.arm(
             deadlineUTC: 10_150, clock: clocks, counter: 0,
@@ -589,8 +590,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           _ = try XCTUnwrap(destinationBox.queue.arm(
             deadlineUTC: 10_250, clock: clocks, counter: 0,
             tolerance: .strict, cookie: 910))
-          let plan = DeepUTCOfflineEvacuationPlan(
-            sourceKey: sourceUTCKey, destinationKey: destinationUTCKey)
+          let plan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+            sourceKey: sourceUTCKey, destinationKey: destinationUTCKey,
+            sourceQueueIdentity: 101, destinationQueueIdentity: 102))
 
           allocateUTCMigrationEntries(1) { shortEntries in
             let preflight = unsafe plan.preflight(
@@ -628,9 +630,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineProcessQueueBox(
             storage: destinationStorage, identity: 302, process: 601))
           let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 89, domain: .monotonic))
+            token: 301, domain: .monotonic))
           let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 90, domain: .monotonic))
+            token: 302, domain: .monotonic))
           let clocks = try kernelClocks(from: clock)
           let now = try XCTUnwrap(clocks.read(counter: 0))
           let initial = ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 2)
@@ -640,8 +642,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           XCTAssertTrue(sourceBox.queue.publishAccounting(
             into: &source, key: sourceKey, sample: initial, at: now))
 
-          let plan = DeepProcessCPUOfflineEvacuationPlan(
-            sourceKey: sourceKey, destinationKey: destinationKey)
+          let plan = try XCTUnwrap(DeepProcessCPUOfflineEvacuationPlan(
+            sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 301, destinationQueueIdentity: 302))
           let proof = try quiesceProof(
             cpu: 0, admission: admission, lane: &source, hardware: &sourceHardware)
           var evacuationOutcome: DeepCPUTimerOfflineEvacuationOutcome?
@@ -713,9 +716,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineThreadQueueBox(
             storage: destinationStorage, identity: 202, thread: 501))
           let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 81, domain: .monotonic))
+            token: 201, domain: .monotonic))
           let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 82, domain: .monotonic))
+            token: 202, domain: .monotonic))
           let clocks = try kernelClocks(from: clock)
           let now = try XCTUnwrap(clocks.read(counter: 0))
           let armed = try XCTUnwrap(sourceBox.queue.arm(
@@ -724,8 +727,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           XCTAssertTrue(sourceBox.queue.publishAccounting(
             into: &source, key: sourceKey, consumedCPUTime: 100, at: now))
 
-          let plan = DeepThreadCPUOfflineEvacuationPlan(
-            sourceKey: sourceKey, destinationKey: destinationKey)
+          let plan = try XCTUnwrap(DeepThreadCPUOfflineEvacuationPlan(
+            sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 201, destinationQueueIdentity: 202))
           let proof = try quiesceProof(
             cpu: 0, admission: admission, lane: &source, hardware: &sourceHardware)
           var evacuationOutcome: DeepCPUTimerOfflineEvacuationOutcome?
@@ -798,9 +802,9 @@ final class DeepCPUOfflineTests: XCTestCase {
           let destinationBox = try XCTUnwrap(CPUOfflineProcessQueueBox(
             storage: destinationStorage, identity: 302, process: 602))
           let sourceKey = try XCTUnwrap(source.registerDeadlineSource(
-            token: 83, domain: .monotonic))
+            token: 301, domain: .monotonic))
           let destinationKey = try XCTUnwrap(destination.registerDeadlineSource(
-            token: 84, domain: .monotonic))
+            token: 302, domain: .monotonic))
           let clocks = try kernelClocks(from: clock)
           let now = try XCTUnwrap(clocks.read(counter: 0))
           let sample = ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1)
@@ -811,8 +815,9 @@ final class DeepCPUOfflineTests: XCTestCase {
             deadline: 160, sample: sample, at: now,
             tolerance: .strict, cookie: 802))
 
-          let plan = DeepProcessCPUOfflineEvacuationPlan(
-            sourceKey: sourceKey, destinationKey: destinationKey)
+          let plan = try XCTUnwrap(DeepProcessCPUOfflineEvacuationPlan(
+            sourceKey: sourceKey, destinationKey: destinationKey,
+            sourceQueueIdentity: 301, destinationQueueIdentity: 302))
           allocateCPUTimerMigrationEntries(1) { shortEntries in
             XCTAssertEqual(
               unsafe plan.preflight(
@@ -835,6 +840,96 @@ final class DeepCPUOfflineTests: XCTestCase {
           XCTAssertEqual(destinationBox.queue.count, 0)
           XCTAssertEqual(source.deadlineSourceDomain(sourceKey), .monotonic)
           XCTAssertEqual(destination.deadlineSourceDomain(destinationKey), .monotonic)
+        }
+      }
+    }
+  }
+
+  /// CPU-time CPU-offline preflight also distinguishes the exact queue object
+  /// from the live registration token that names it. A same-clock registration
+  /// alone is not ownership-transfer evidence for consumed-CPU deadlines.
+  func testCPUTimerOfflinePreflightRejectsQueueAndTokenIdentityMismatch() throws {
+    try withOfflineMachine { _, source, destination, _, _, _ in
+      var threadSourceSlots = Array(repeating: TimerSlot(), count: 1)
+      var threadDestinationSlots = Array(repeating: TimerSlot(), count: 1)
+      var processSourceSlots = Array(repeating: TimerSlot(), count: 1)
+      var processDestinationSlots = Array(repeating: TimerSlot(), count: 1)
+      try threadSourceSlots.withUnsafeMutableBufferPointer { threadSourceStorage in
+        try threadDestinationSlots.withUnsafeMutableBufferPointer { threadDestinationStorage in
+          try processSourceSlots.withUnsafeMutableBufferPointer { processSourceStorage in
+            try processDestinationSlots.withUnsafeMutableBufferPointer { processDestinationStorage in
+              let threadSourceBox = try XCTUnwrap(CPUOfflineThreadQueueBox(
+                storage: threadSourceStorage, identity: 201, thread: 501))
+              let threadDestinationBox = try XCTUnwrap(CPUOfflineThreadQueueBox(
+                storage: threadDestinationStorage, identity: 202, thread: 501))
+              let processSourceBox = try XCTUnwrap(CPUOfflineProcessQueueBox(
+                storage: processSourceStorage, identity: 301, process: 601))
+              let processDestinationBox = try XCTUnwrap(CPUOfflineProcessQueueBox(
+                storage: processDestinationStorage, identity: 302, process: 601))
+              let threadSourceKey = try XCTUnwrap(source.registerDeadlineSource(
+                token: 999, domain: .monotonic))
+              let threadDestinationKey = try XCTUnwrap(destination.registerDeadlineSource(
+                token: 202, domain: .monotonic))
+              let processSourceKey = try XCTUnwrap(source.registerDeadlineSource(
+                token: 301, domain: .monotonic))
+              let processDestinationKey = try XCTUnwrap(destination.registerDeadlineSource(
+                token: 999, domain: .monotonic))
+
+              let threadPlan = try XCTUnwrap(DeepThreadCPUOfflineEvacuationPlan(
+                sourceKey: threadSourceKey, destinationKey: threadDestinationKey,
+                sourceQueueIdentity: 201, destinationQueueIdentity: 202))
+              let wrongThreadPlan = try XCTUnwrap(DeepThreadCPUOfflineEvacuationPlan(
+                sourceKey: threadSourceKey, destinationKey: threadDestinationKey,
+                sourceQueueIdentity: 998, destinationQueueIdentity: 202))
+              let processPlan = try XCTUnwrap(DeepProcessCPUOfflineEvacuationPlan(
+                sourceKey: processSourceKey, destinationKey: processDestinationKey,
+                sourceQueueIdentity: 301, destinationQueueIdentity: 302))
+              let wrongProcessPlan = try XCTUnwrap(DeepProcessCPUOfflineEvacuationPlan(
+                sourceKey: processSourceKey, destinationKey: processDestinationKey,
+                sourceQueueIdentity: 301, destinationQueueIdentity: 998))
+              XCTAssertNil(DeepThreadCPUOfflineEvacuationPlan(
+                sourceKey: threadSourceKey, destinationKey: threadDestinationKey,
+                sourceQueueIdentity: 0, destinationQueueIdentity: 202))
+              XCTAssertNil(DeepProcessCPUOfflineEvacuationPlan(
+                sourceKey: processSourceKey, destinationKey: processDestinationKey,
+                sourceQueueIdentity: 301, destinationQueueIdentity: 0))
+
+              allocateCPUTimerMigrationEntries(1) { entries in
+                XCTAssertEqual(
+                  unsafe threadPlan.preflight(
+                    sourceQueue: threadSourceBox.queue,
+                    destinationQueue: threadDestinationBox.queue,
+                    sourceLane: source, destinationLane: destination,
+                    output: entries),
+                  .sourceRegistrationTokenMismatch)
+                XCTAssertEqual(
+                  unsafe wrongThreadPlan.preflight(
+                    sourceQueue: threadSourceBox.queue,
+                    destinationQueue: threadDestinationBox.queue,
+                    sourceLane: source, destinationLane: destination,
+                    output: entries),
+                  .sourceQueueIdentityMismatch)
+                XCTAssertEqual(
+                  unsafe processPlan.preflight(
+                    sourceQueue: processSourceBox.queue,
+                    destinationQueue: processDestinationBox.queue,
+                    sourceLane: source, destinationLane: destination,
+                    output: entries),
+                  .destinationRegistrationTokenMismatch)
+                XCTAssertEqual(
+                  unsafe wrongProcessPlan.preflight(
+                    sourceQueue: processSourceBox.queue,
+                    destinationQueue: processDestinationBox.queue,
+                    sourceLane: source, destinationLane: destination,
+                    output: entries),
+                  .destinationQueueIdentityMismatch)
+              }
+              XCTAssertEqual(threadSourceBox.queue.count, 0)
+              XCTAssertEqual(threadDestinationBox.queue.count, 0)
+              XCTAssertEqual(processSourceBox.queue.count, 0)
+              XCTAssertEqual(processDestinationBox.queue.count, 0)
+            }
+          }
         }
       }
     }

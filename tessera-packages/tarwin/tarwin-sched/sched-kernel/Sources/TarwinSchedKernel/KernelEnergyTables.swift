@@ -126,4 +126,18 @@ extension KernelEnergyAwareSchedulerPlatform {
       thermalCeilingHz(cluster: cluster)
     }
   }
+
+  /// The scheduler-pressure-aware form. The supplied ceiling is already the
+  /// intersection of the platform ceiling and the persistent scheduler
+  /// reaction, so the pinned table evaluates exactly the machine state the
+  /// frequency pass enforces.
+  @_semantics("tarwin.context.any")
+  public static func wakeEnergyEvaluation(
+    cpu: Int, demandPpb: UInt32,
+    thermalCeilingHzForCluster: (UInt32) -> UInt64
+  ) -> SchedulerWakeEnergyEvaluation? {
+    energyTables.wakeEvaluation(
+      cpu: cpu, demandPpb: demandPpb,
+      thermalCeilingHz: thermalCeilingHzForCluster)
+  }
 }

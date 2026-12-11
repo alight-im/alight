@@ -9,7 +9,9 @@ final class IpReassemblyTests: XCTestCase {
       source: v6 ? [0x20, 1] + Array(repeating: 0, count: 13) + [1] : [192, 0, 2, 1],
       destination: v6 ? [0x20, 1] + Array(repeating: 0, count: 13) + [2] : [192, 0, 2, 2],
       sourcePort: 1234, destinationPort: 5678, hops: 64, mtu: 1500)
-    guard case .packet(let packet) = udpOutput(route, (0..<payloadSize).map { UInt8($0) }) else {
+    guard case .packet(let packet) = udpOutput(
+      route, (0..<payloadSize).map { UInt8(truncatingIfNeeded: $0) })
+    else {
       fatalError()
     }
     return (route, packet)
@@ -71,21 +73,28 @@ final class IpReassemblyTests: XCTestCase {
   }
 
   private func fragment6(_ packet: [UInt8], sizes: [Int], id: UInt32 = 0x12345678) -> [[UInt8]] {
+    // RFC 8200's fragmentable part begins after the UDP header. The first
+    // fragment carries that upper-layer header outside the fragmentable
+    // bytes, as RFC 7112 requires; offsets in later fragments are relative
+    // to the UDP payload alone.
+    let fragmentable = Array(packet[48...])
     var out: [[UInt8]] = []
     var offset = 0
     for (i, size) in sizes.enumerated() {
       let last = i == sizes.count - 1
-      let end = last ? packet.count - 40 : offset + size
+      let end = last ? fragmentable.count : offset + size
+      let upperHeader = i == 0 ? Array(packet[40..<48]) : []
       var f = Array(packet[0..<40])
       f[6] = 44
-      putWord(&f, 4, UInt32(8 + end - offset))
+      putWord(&f, 4, UInt32(8 + upperHeader.count + end - offset))
       f.append(17)
       f.append(0)
       let field = UInt32((offset / 8) << 3) | (last ? 0 : 1)
       f.append(UInt8(field >> 8))
       f.append(UInt8(field))
       for shift in [24, 16, 8, 0] { f.append(UInt8(truncatingIfNeeded: id >> shift)) }
-      f.append(contentsOf: packet[40 + offset..<40 + end])
+      f.append(contentsOf: upperHeader)
+      f.append(contentsOf: fragmentable[offset..<end])
       out.append(f)
       offset = end
     }
@@ -177,8 +186,8 @@ final class IpReassemblyTests: XCTestCase {
     XCTAssertEqual(r.input(fragments[0], at: 10), .complete(packet))
   }
 
-  func testIpv6SkippableOptionExtensionSurvivesFragmentReassembly() {
-    let (_, udp) = route(true, 40)
+  func testIpv6SkippableOptionExtensionSurvivesFragmentReassembly() throws {
+    let (_, udp) = route(true, 1300)
     var expected = Array(udp[0..<40])
     expected[6] = 60
     putWord(&expected, 4, UInt32(8 + udp.count - 40))
@@ -187,21 +196,26 @@ final class IpReassemblyTests: XCTestCase {
     // skips the unknown option rather than rejecting the datagram.
     expected += [17, 0, 5, 2, 0xaa, 0xbb, 0, 0]
     expected += udp[40..<udp.count]
-    var first = Array(expected[0..<48])
-    first[40] = 44
-    putWord(&first, 4, UInt32(16 + 32))
-    first.append(contentsOf: [17, 0, 0, 1, 0x12, 0x34, 0x56, 0x78])
-    first.append(contentsOf: expected[48..<80])
-    var last = Array(expected[0..<48])
-    last[40] = 44
-    putWord(&last, 4, UInt32(16 + expected.count - 80))
-    last.append(contentsOf: [17, 0, 0, 0x20, 0x12, 0x34, 0x56, 0x78])
-    last.append(contentsOf: expected[80..<expected.count])
+    let plan = try XCTUnwrap(expected.withPacketBytes {
+      IPv6FragmentationPlan(packet: $0, identification: 0x1234_5678, mtu: 1280)
+    })
+    XCTAssertEqual(plan.fragmentCount, 2)
+    func write(_ index: Int) -> [UInt8] {
+      var storage = [UInt8](repeating: 0, count: 1500)
+      return expected.withPacketBytes { packet in
+        storage.withUnsafeMutableBytes { raw in
+          var writer = PacketWriter(raw)
+          XCTAssertTrue(plan.write(fragment: index, from: packet, into: &writer))
+          return Array(raw.prefix(writer.count))
+        }
+      }
+    }
+    let fragments = [write(0), write(1)]
     var r = IpReassembler()!
-    XCTAssertEqual(r.input(last, at: 0), .fragment)
-    XCTAssertEqual(r.input(first, at: 0), .complete(expected))
+    XCTAssertEqual(r.input(fragments[1], at: 0), .fragment)
+    XCTAssertEqual(r.input(fragments[0], at: 0), .complete(expected))
     guard case .accepted(let d) = decodeUdp(expected) else { return XCTFail() }
-    XCTAssertEqual(d.length, 40)
+    XCTAssertEqual(d.length, 1300)
   }
 
   func testIpv6RejectsReservedAndDifferentOverlap() {

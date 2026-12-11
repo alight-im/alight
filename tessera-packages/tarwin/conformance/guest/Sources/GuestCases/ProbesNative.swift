@@ -1981,23 +1981,60 @@ private func signedNative(_ checks: inout Observations) {
   checks.expect(verdict == noVerdict, "the admitted signed probe returns its source's verdict")
 
   let array = maps.arrayBytes
-  let arrayMatches =
-    array.loadUnaligned(fromByteOffset: 0, as: UInt64.self) == 480
-    && array.loadUnaligned(fromByteOffset: 8 &* 8, as: UInt64.self) == 360
-    && array.loadUnaligned(fromByteOffset: 9 &* 8, as: UInt64.self) == 361
-    && array.loadUnaligned(fromByteOffset: 63 &* 8, as: UInt64.self) == 360
+  var arrayMatches = true
+  var element: UInt64 = 0
+  while element < signedArrayShape.capacity {
+    // The fixture's two hundred array stores visit elements 0...7 four times
+    // and the rest three times; the keyed tail adds one at element 9.
+    let expected: UInt64 = (element < 8 ? 480 : 360) &+ (element == 9 ? 1 : 0)
+    if array.loadUnaligned(fromByteOffset: Int(element) &* 8, as: UInt64.self) != expected {
+      arrayMatches = false
+    }
+    element &+= 1
+  }
   checks.expect(arrayMatches, "the signed probe's array stores exactly what its source stores")
 
+  var presentEntries = 0
+  var hashExactly = true
+  var hashSlot: UInt64 = 0
+  while hashSlot < signedHashShape.capacity {
+    let entry = Int(hashSlot) &* Int(ProbeHashMap.entryBytes)
+    let state = maps.hashBytes[entry]
+    let key = maps.hashBytes.loadUnaligned(fromByteOffset: entry &+ 8, as: UInt64.self)
+    let value = maps.hashBytes.loadUnaligned(fromByteOffset: entry &+ 16, as: UInt64.self)
+    if state == 1 && key == 9 && value == 120 {
+      presentEntries &+= 1
+    } else if state != 0 {
+      hashExactly = false
+    }
+    var zero = 1
+    while zero < 8 {
+      if maps.hashBytes[entry &+ zero] != 0 { hashExactly = false }
+      zero &+= 1
+    }
+    hashSlot &+= 1
+  }
+  hashExactly = hashExactly && presentEntries == 1
   var hashMatches = false
   if var frame = ProbeHelperFrame(hook: .tracepoint, cpu: 0, maps: maps.bound) {
     hashMatches = frame.hashLookup(2, 9, UInt64.max) == 120 && !frame.faulted
   }
-  checks.expect(hashMatches, "the signed probe's hash insert is visible through the helper")
+  checks.expect(
+    hashExactly && hashMatches,
+    "the signed probe's hash table holds exactly its insert, visible through the helper")
+  var unusedRingSlotsZero = true
+  var ringSlot: UInt64 = 1
+  while ringSlot < signedRingShape.capacity {
+    if maps.ringWord(slot: ringSlot, word: 0) != 0
+      || maps.ringWord(slot: ringSlot, word: 1) != 0
+    { unusedRingSlotsZero = false }
+    ringSlot &+= 1
+  }
   checks.expect(
     maps.ring.pointee.head == 1 && maps.head.pointee.load(ordering: .acquiring) == 1
       && maps.ring.pointee.dropped == 0
       && maps.ringWord(slot: 0, word: 0) == 9
-      && maps.ringWord(slot: 0, word: 1) == 120,
+      && maps.ringWord(slot: 0, word: 1) == 120 && unusedRingSlotsZero,
     "the signed probe publishes exactly its source's ring record")
   checks.expect(maps.guardsIntact, "the signed probe wrote no byte outside its maps")
 }

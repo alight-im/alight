@@ -452,7 +452,10 @@ public final class NetWorker {
     return NetEgress(
       connection: egress.connection, bytes: egress.bytes, notBefore: egress.notBefore,
       flow: egress.flow, background: egress.background,
-      tcpSegmentSize: egress.tcpSegmentSize, packetMark: mark)
+      tcpSegmentSize: egress.tcpSegmentSize, packetMark: mark,
+      payloadReference: egress.payloadReference,
+      referenceChecksumPartial: egress.referenceChecksumPartial,
+      udpChecksumPartial: egress.udpChecksumPartial)
   }
 
   /// Capture one egress into a live tunnel endpoint. This is the shared
@@ -475,7 +478,8 @@ public final class NetWorker {
       batch = segments.map {
         NetEgress(
           connection: egress.connection, bytes: $0, notBefore: egress.notBefore,
-          flow: egress.flow, background: egress.background, packetMark: egress.packetMark)
+          flow: egress.flow, background: egress.background, packetMark: egress.packetMark,
+          udpChecksumPartial: egress.udpChecksumPartial)
       }
     }
     guard tunnels[koid]?.canEnqueueAll(batch) == true else { return .backpressure }
@@ -490,7 +494,7 @@ public final class NetWorker {
         tunnels[koid]?.enqueue(
           packet,
           finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
-          finishUdpChecksum: checksumSeed && pump.udpChecksumOffload) == true
+          finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && packet.udpChecksumPartial) == true
       else { return .backpressure }
     }
     markSignalDirty(koid)
@@ -2595,9 +2599,9 @@ public final class NetWorker {
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
       mtu: linkMtu, dscp: endpointOptions(koid).dscp ?? 0)
-    // Oversize datagrams use the existing copy-mode segmentation path. Make
-    // that decision before the payload checksum scan: fallback must not pay
-    // one in-place pass and then one copy pass for the same bytes.
+    // Oversize datagrams use the copy-mode IP-fragmentation/refusal path.
+    // Make that decision before the payload checksum scan: fallback must
+    // not pay one in-place pass and then one copy pass for the same bytes.
     guard frameBytes <= Int(route.mtu) else { return .unavailable }
     // VPN selection owns every egress path, not only copy-mode publishEgress.
     // A referenced scatter train cannot be handed to the tunnel ring as one
@@ -2621,7 +2625,7 @@ public final class NetWorker {
     case .invalid:
       return .failed(.invalidTuple)
     case .tooLarge:
-      // Oversize datagrams use the existing copy-mode segmentation path.
+      // Oversize datagrams use the copy-mode IP-fragmentation/refusal path.
       return .unavailable
     case .header(let encoded):
       header = encoded
@@ -3639,11 +3643,13 @@ public final class NetWorker {
         segmentSize = egress.tcpSegmentSize
       }
       if proto == 17 {
-        if checksumSeed, pump.udpChecksumOffload { offloads |= 1 }
-        // Segmentation marking is exact for the same reason as checksum:
-        // only the merged-encode path produces a UDP frame beyond the link
-        // MTU in this composition, and it exists only when the interface
-        // re-segments in hardware. Software-split trains never exceed it.
+        if checksumSeed, pump.udpChecksumOffload, egress.udpChecksumPartial { offloads |= 1 }
+        // UDP segmentation is explicit train composition, never the fate of
+        // one oversized endpoint datagram. Copy-mode endpoint egress is at
+        // most the MTU after IPv6 source fragmentation or is refused for
+        // Don't-Fragment IPv4, so no automatic segmentation mark is needed
+        // here. The branch remains the exact guard for a deliberately
+        // merged train submitted through the segmentation API.
         let mtu = Int(linkMtu)
         let overhead = v4 ? 28 : 48
         if pump.udpSegmentationOffload, egress.bytes.count > mtu, mtu > overhead {

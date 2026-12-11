@@ -219,6 +219,15 @@ public struct NeighborRuntime {
     return next == .max ? nil : next
   }
 
+  /// Install non-confirming link-address evidence, such as an ICMPv6
+  /// Redirect target link-layer option. The mapping enters NUD as STALE;
+  /// only wire confirmation or upper-layer forward progress proves
+  /// reachability.
+  @discardableResult
+  public func learn(_ ip: NetAddress, mac: LinkAddress, at now: UInt64) -> Bool {
+    cache.learn(ip, mac: mac, now: now)
+  }
+
   /// Upper-layer forward progress for one resolved next hop. TCP (or any
   /// protocol with end-to-end acknowledgement advancement) calls this when
   /// its peer proves bidirectional progress; wire solicitations remain the

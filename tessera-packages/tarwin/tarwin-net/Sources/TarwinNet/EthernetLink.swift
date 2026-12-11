@@ -18,6 +18,11 @@ public protocol EthernetLinkRuntimes {
   ) -> UInt64?
   mutating func firstRouterRuntime(_ index: Int, at now: UInt64) -> NetAddress?
   func confirmRuntime(_ index: Int, _ ip: NetAddress, at now: UInt64) -> Bool
+  /// Install non-confirming link-address evidence such as an ICMPv6
+  /// Redirect target link-layer option. The evidence enters NUD as STALE.
+  mutating func learnRuntime(
+    _ index: Int, _ ip: NetAddress, mac: LinkAddress, at now: UInt64
+  ) -> Bool
 }
 
 /// One frame offered synchronously to the transmit closure. The byte view
@@ -112,11 +117,15 @@ public struct EthernetLinkCore {
   public let hopLimit: Int
   public let holdNs: UInt64
   public let packetSlotBytes: Int
+  /// Exact IPv6 destinations for which ICMPv6 Redirects override ordinary
+  /// next-hop selection. This is fixed link memory, evicted oldest first.
+  public let redirectLimit: Int
 
   private let words: UnsafeMutableBufferPointer<UInt64>
   private let bytes: UnsafeMutableRawBufferPointer
   private let routes: EthernetRouteTable
   private let hopIndex: FlowTable
+  private let redirects: IPv6RedirectCache
 
   /// Largest ordinary non-jumbogram IP packet: 65535 payload bytes plus
   /// the IPv6 fixed header. IPv4's own maximum is smaller.
@@ -141,29 +150,38 @@ public struct EthernetLinkCore {
   private static let hwFailedCount = 10
   private static let hwDroppedFrames = 13
   private static let hwDroppedPackets = 14
+  private static let hwRedirectLimit = 15
 
   private static func flowWords(hopLimit: Int) -> Int? {
     FlowTable.storageWords(capacity: hopLimit)
   }
 
-  private static func parts(hopLimit: Int, heldLimit: Int) -> (
-    flow: Int, hops: Int, packets: Int, errors: Int, failed: Int, total: Int
+  private static func redirectOffset(hopLimit: Int, heldLimit: Int) -> Int? {
+    guard let flow = flowWords(hopLimit: hopLimit) else { return nil }
+    return header + flow + hopLimit * hopWords + heldLimit * packetWords + heldLimit
+      + hopLimit * failedWords
+  }
+
+  private static func parts(hopLimit: Int, heldLimit: Int, redirectLimit: Int) -> (
+    flow: Int, hops: Int, packets: Int, errors: Int, failed: Int, redirect: Int, total: Int
   )? {
     guard hopLimit > 0, hopLimit <= capacityLimit, heldLimit > 0, heldLimit <= capacityLimit,
-      let flow = flowWords(hopLimit: hopLimit)
+      redirectLimit > 0, redirectLimit <= IPv6RedirectCache.capacityBound,
+      let flow = flowWords(hopLimit: hopLimit),
+      let redirectWords = IPv6RedirectCache.storageWords(capacity: redirectLimit),
+      let redirect = redirectOffset(hopLimit: hopLimit, heldLimit: heldLimit)
     else { return nil }
     let hops = hopLimit * hopWords
     let packets = heldLimit * packetWords
     let errors = heldLimit
-    let failed = hopLimit * failedWords
-    let total = header + flow + hops + packets + errors + failed
+    let total = redirect + redirectWords
     return (flow, header + flow, header + flow + hops, header + flow + hops + packets,
-      header + flow + hops + packets + errors, total)
+      header + flow + hops + packets + errors, redirect, total)
   }
 
   /// Words of control storage for one link.
-  public static func storageWords(hopLimit: Int, heldLimit: Int) -> Int? {
-    parts(hopLimit: hopLimit, heldLimit: heldLimit)?.total
+  public static func storageWords(hopLimit: Int, heldLimit: Int, redirectLimit: Int = 64) -> Int? {
+    parts(hopLimit: hopLimit, heldLimit: heldLimit, redirectLimit: redirectLimit)?.total
   }
 
   /// Bytes of packet, error and scratch storage for one link.
@@ -186,13 +204,14 @@ public struct EthernetLinkCore {
   private var packetsAt: Int { hopsAt + hopLimit * Self.hopWords }
   private var errorLengthsAt: Int { packetsAt + heldLimit * Self.packetWords }
   private var failedAt: Int { errorLengthsAt + heldLimit }
+  private var redirectsAt: Int { failedAt + hopLimit * Self.failedWords }
   private var hopFlowWords: Int { Self.flowWords(hopLimit: hopLimit) ?? 0 }
 
   /// Format owner storage as an empty link. `pendingKey` keys the exact
   /// next-hop index and must come from composition entropy in production.
   public init?(
     mac: LinkAddress, vlan: UInt16? = nil, priority: UInt8 = 0, vlanOffload: Bool = false,
-    heldPerHop: Int = 3, heldLimit: Int = 256, hopLimit: Int = 64,
+    heldPerHop: Int = 3, heldLimit: Int = 256, hopLimit: Int = 64, redirectLimit: Int = 64,
     holdNs: UInt64 = 3_000_000_000, packetSlotBytes: Int = EthernetLinkCore.maximumPacketBytes,
     routes: EthernetRouteTable, pendingKey: (UInt64, UInt64),
     words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer
@@ -200,7 +219,8 @@ public struct EthernetLinkCore {
     guard mac.isUnicast, (vlan == nil || (1...4094).contains(vlan ?? 0)), priority < 8,
       heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0,
       vlan != nil || priority == 0,
-      let wordCount = Self.storageWords(hopLimit: hopLimit, heldLimit: heldLimit),
+      let wordCount = Self.storageWords(
+        hopLimit: hopLimit, heldLimit: heldLimit, redirectLimit: redirectLimit),
       words.count >= wordCount,
       let byteCount = Self.storageBytes(
         hopLimit: hopLimit, heldLimit: heldLimit, packetSlotBytes: packetSlotBytes),
@@ -208,7 +228,13 @@ public struct EthernetLinkCore {
       let flowBytes = Self.flowWords(hopLimit: hopLimit),
       let hopIndex = FlowTable(
         formatting: UnsafeMutableBufferPointer(rebasing: words[Self.header..<Self.header + flowBytes]),
-        capacity: hopLimit, key: pendingKey)
+        capacity: hopLimit, key: pendingKey),
+      let redirectAt = Self.redirectOffset(hopLimit: hopLimit, heldLimit: heldLimit),
+      let redirectWords = IPv6RedirectCache.storageWords(capacity: redirectLimit),
+      let redirectCache = IPv6RedirectCache(
+        formatting: UnsafeMutableBufferPointer(
+          rebasing: words[redirectAt..<redirectAt + redirectWords]),
+        capacity: redirectLimit, key: pendingKey)
     else { return nil }
     self.mac = mac
     self.vlan = vlan
@@ -219,14 +245,17 @@ public struct EthernetLinkCore {
     self.hopLimit = hopLimit
     self.holdNs = holdNs
     self.packetSlotBytes = packetSlotBytes
+    self.redirectLimit = redirectLimit
     self.words = words
     self.bytes = bytes
     self.routes = routes
     self.hopIndex = hopIndex
+    redirects = redirectCache
     for index in 0..<Self.header { words[index] = 0 }
     words[Self.hwHopLimit] = UInt64(hopLimit)
     words[Self.hwHeldLimit] = UInt64(heldLimit)
     words[Self.hwPacketSlotBytes] = UInt64(packetSlotBytes)
+    words[Self.hwRedirectLimit] = UInt64(redirectLimit)
     for slot in 0..<heldLimit {
       setPacket(slot, field: 0, value: slot + 1 < heldLimit ? UInt64(slot + 2) : 0)
     }
@@ -244,10 +273,12 @@ public struct EthernetLinkCore {
     let hopLimit = Int(words[Self.hwHopLimit])
     let heldLimit = Int(words[Self.hwHeldLimit])
     let packetSlotBytes = Int(words[Self.hwPacketSlotBytes])
+    let redirectLimit = Int(words[Self.hwRedirectLimit])
     guard mac.isUnicast, (vlan == nil || (1...4094).contains(vlan ?? 0)), priority < 8,
       heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0,
       vlan != nil || priority == 0,
-      let wordCount = Self.storageWords(hopLimit: hopLimit, heldLimit: heldLimit),
+      let wordCount = Self.storageWords(
+        hopLimit: hopLimit, heldLimit: heldLimit, redirectLimit: redirectLimit),
       words.count >= wordCount,
       let byteCount = Self.storageBytes(
         hopLimit: hopLimit, heldLimit: heldLimit, packetSlotBytes: packetSlotBytes),
@@ -255,7 +286,12 @@ public struct EthernetLinkCore {
       let flowBytes = Self.flowWords(hopLimit: hopLimit),
       let hopIndex = FlowTable(
         attaching: UnsafeMutableBufferPointer(
-          rebasing: words[Self.header..<Self.header + flowBytes]))
+          rebasing: words[Self.header..<Self.header + flowBytes])),
+      let redirectAt = Self.redirectOffset(hopLimit: hopLimit, heldLimit: heldLimit),
+      let redirectWords = IPv6RedirectCache.storageWords(capacity: redirectLimit),
+      let redirectCache = IPv6RedirectCache(
+        attaching: UnsafeMutableBufferPointer(
+          rebasing: words[redirectAt..<redirectAt + redirectWords]))
     else { return nil }
     self.mac = mac
     self.vlan = vlan
@@ -266,10 +302,12 @@ public struct EthernetLinkCore {
     self.hopLimit = hopLimit
     self.holdNs = holdNs
     self.packetSlotBytes = packetSlotBytes
+    self.redirectLimit = redirectLimit
     self.words = words
     self.bytes = bytes
     self.routes = routes
     self.hopIndex = hopIndex
+    redirects = redirectCache
   }
 
   public var droppedFrames: UInt64 { words[Self.hwDroppedFrames] }
@@ -543,6 +581,10 @@ public struct EthernetLinkCore {
       return .none
     }
     if destination.isMulticast { return .group(multicastMac(destination)) }
+    // RFC 4861 redirects are exact-destination host facts. They take
+    // precedence over the ordinary on-link/default-router choice but never
+    // widen into prefix or multicast routing.
+    if let redirect = redirects.lookup(destination) { return .neighbor(redirect.target) }
     if destination.isLinkLocalV6 { return .neighbor(destination) }
     if onLinkLength(destination) != nil { return .neighbor(destination) }
     if let gateway = routes.gateway(.v6) { return .neighbor(gateway) }
@@ -669,6 +711,32 @@ public struct EthernetLinkCore {
     ethernetFrameView(frame, offloads: offloads, vlanTag: vlanTag)?.vlan
   }
 
+  /// Validate and install one ICMPv6 Redirect frame. RFC 4861 accepts a
+  /// redirect only from the first hop the destination is currently using;
+  /// the cache remains exact-destination state and never becomes a prefix
+  /// route. A target link-layer option is resolution evidence for the
+  /// target, but enters NUD as STALE rather than reachability proof.
+  private func inputRedirect<R: EthernetLinkRuntimes>(
+    _ frame: PacketBytes, at now: UInt64, runtimes: inout R
+  ) -> Bool {
+    guard let redirect = parseIPv6Redirect(frame) else { return false }
+    let current = hop(
+      source: redirect.destination, destination: redirect.destination, at: now,
+      runtimes: &runtimes)
+    guard case .neighbor(let firstHop) = current, firstHop == redirect.source else {
+      return false
+    }
+    guard redirects.install(
+      destination: redirect.destination, target: redirect.target, targetLink: redirect.targetLink)
+    else { return false }
+    if let targetLink = redirect.targetLink,
+      let runtime = runtimeForSource(redirect.destination, runtimes: runtimes)
+    {
+      _ = runtimes.learnRuntime(runtime, redirect.target, mac: targetLink, at: now)
+    }
+    return true
+  }
+
   /// Receive one Ethernet frame. Runtime control traffic is consumed in
   /// place; IP payloads are views of the caller's frame, or of the fixed
   /// input scratch when a tag had to be removed. They remain valid until
@@ -741,16 +809,20 @@ public struct EthernetLinkCore {
       guard linkFrame.count >= 14 + total else { return drop(.malformed) }
       if linkFrame[20] == 58, linkFrame.count > 54, (133...137).contains(linkFrame[54]) {
         var consumed = false
-        var index = 0
-        while index < runtimes.runtimeCount {
-          if runtimes.runtimeAddress(at: index)?.count == 16,
-            runtimes.inputRuntime(index, frame: linkFrame, at: now, emit: {
-              emitControl($0, emit: emit)
-            })
-          {
-            consumed = true
+        if linkFrame[54] == 137 {
+          consumed = inputRedirect(linkFrame, at: now, runtimes: &runtimes)
+        } else {
+          var index = 0
+          while index < runtimes.runtimeCount {
+            if runtimes.runtimeAddress(at: index)?.count == 16,
+              runtimes.inputRuntime(index, frame: linkFrame, at: now, emit: {
+                emitControl($0, emit: emit)
+              })
+            {
+              consumed = true
+            }
+            index += 1
           }
-          index += 1
         }
         if consumed {
           flush(at: now, runtimes: &runtimes, emit: emit)

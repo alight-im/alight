@@ -214,7 +214,12 @@ extension KernelTaskContext: ProcessCreationContext where M: ProcessLaunchMachin
     }
 
     // The main thread, admitted and not started.
-    guard let slot = unsafe threads.pointee.mint(for: child) else { return failed(.outOfMemory) }
+    let slot: Int
+    switch unsafe threads.pointee.mint(for: child) {
+    case .minted(let minted): slot = minted
+    case .ownerTerminated: return failed(.badState)
+    case .unavailable: return failed(.outOfMemory)
+    }
     let thread = unsafe threads.pointee.header(slot)
     let record = unsafe threads.pointee.record(slot)
     unsafe record.pointee.armLaunch(image.launch)

@@ -117,7 +117,7 @@ final class DeepClockTransitionTests: XCTestCase {
                 centerStorage: centerStorage, identities: identities, wakesSystem: true),
               var queue = DeepUTCTimerQueue(
                 storage: utcStorage, identity: 444, wakesSystem: true),
-              let key = lane.registerDeadlineSource(token: 5, domain: .boot)
+              let key = lane.registerDeadlineSource(token: 444, domain: .boot)
             else {
               XCTFail("typed UTC clock composition refused valid fixed storage")
               throw XCTSkip("composition construction failed")
@@ -498,7 +498,7 @@ final class DeepClockTransitionTests: XCTestCase {
         _ = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
             tolerance: .strict, cookie: 9))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 55, domain: .boot))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
         XCTAssertEqual(
           lane.replanComparator(clock: clocks, hardware: &hardware),
@@ -541,7 +541,7 @@ final class DeepClockTransitionTests: XCTestCase {
         _ = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
             tolerance: .strict, cookie: 9))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 55, domain: .boot))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
         XCTAssertEqual(
           lane.replanComparator(clock: clocks, hardware: &hardware),
@@ -590,7 +590,7 @@ final class DeepClockTransitionTests: XCTestCase {
         _ = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
             tolerance: .strict, cookie: 9))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 55, domain: .boot))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
         recorder.events.removeAll()
 
@@ -634,7 +634,7 @@ final class DeepClockTransitionTests: XCTestCase {
         _ = try XCTUnwrap(
           queue.arm(deadlineUTC: 11_000, clock: clocks, counter: 0,
             tolerance: .strict, cookie: 9))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 55, domain: .boot))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clocks, counter: 0))
         XCTAssertEqual(
           deepSuspendClockAndLane(

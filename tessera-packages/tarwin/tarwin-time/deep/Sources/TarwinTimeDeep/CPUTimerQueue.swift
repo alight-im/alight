@@ -84,6 +84,9 @@ struct DeepCPUTimerQueueCore: ~Copyable {
   var count: Int { timers.count }
 
   @_semantics("tarwin.context.any")
+  var queueIdentity: UInt64 { timers.queueIdentity }
+
+  @_semantics("tarwin.context.any")
   func canAcceptAllTimersForCPUOffline(
     from source: borrowing DeepCPUTimerQueueCore
   ) -> Bool {
@@ -240,6 +243,12 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public var count: Int { core.count }
+
+  /// The nonzero construction identity of this exact queue. CPU-offline
+  /// ownership-transfer bindings use it as positive evidence that the queue
+  /// they move is the queue their lane registration names.
+  @_semantics("tarwin.context.any")
+  public var queueIdentity: UInt64 { core.queueIdentity }
 
   /// Whether this queue can accept the complete live occupancy of `source`
   /// for CPU offline before any destructive export begins. The underlying
@@ -532,7 +541,8 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
 
   /// Move one bounded batch and republish source and destination projections
   /// using the same accounting snapshot. Both lane keys are validated before
-  /// the first destructive export.
+  /// the first destructive export, and each live registration token must be
+  /// the nonzero construction identity of the exact queue it names.
   // Invariant: the lanes are distinct, pinned and serialized with the queues.
   @_semantics("tarwin.context.any")
   @unsafe public mutating func migrateTimersAndPublish(
@@ -543,7 +553,9 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>
   ) -> DeepCPUTimerMigrationBatch {
     guard sourceLane.deadlineSourceDomain(sourceKey) == .monotonic,
-      destinationLane.deadlineSourceDomain(destinationKey) == .monotonic
+      destinationLane.deadlineSourceDomain(destinationKey) == .monotonic,
+      sourceLane.deadlineSourceToken(sourceKey) == source.queueIdentity,
+      destinationLane.deadlineSourceToken(destinationKey) == queueIdentity
     else {
       return DeepCPUTimerMigrationBatch(moved: 0, remaining: source.count, refused: true)
     }
@@ -899,6 +911,12 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
   @_semantics("tarwin.context.any")
   public var count: Int { core.count }
 
+  /// The nonzero construction identity of this exact queue. CPU-offline
+  /// ownership-transfer bindings use it as positive evidence that the queue
+  /// they move is the queue their lane registration names.
+  @_semantics("tarwin.context.any")
+  public var queueIdentity: UInt64 { core.queueIdentity }
+
   /// Whether this queue can accept the complete live occupancy of `source`
   /// for CPU offline before any destructive export begins. The underlying
   /// queue evidence includes the same measured process clock, free slots and
@@ -1161,7 +1179,9 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>
   ) -> DeepCPUTimerMigrationBatch {
     guard sourceLane.deadlineSourceDomain(sourceKey) == .monotonic,
-      destinationLane.deadlineSourceDomain(destinationKey) == .monotonic
+      destinationLane.deadlineSourceDomain(destinationKey) == .monotonic,
+      sourceLane.deadlineSourceToken(sourceKey) == source.queueIdentity,
+      destinationLane.deadlineSourceToken(destinationKey) == queueIdentity
     else {
       return DeepCPUTimerMigrationBatch(moved: 0, remaining: source.count, refused: true)
     }

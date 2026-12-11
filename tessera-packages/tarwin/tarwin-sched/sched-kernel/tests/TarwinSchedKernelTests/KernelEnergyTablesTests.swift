@@ -184,6 +184,17 @@ final class KernelEnergyTablesTests: XCTestCase {
     XCTAssertEqual(evaluation?.meetsDemand, true)
     XCTAssertEqual(evaluation?.machineCapacityPpb, 700_000_000)
     XCTAssertEqual(evaluation?.energyCost, 8)
+
+    // The pressure-aware hook must consume the scheduler's effective ceiling
+    // rather than rediscovering only the platform ceiling. At 1 GHz this same
+    // demand no longer fits and the selected machine capacity is the lower
+    // state's exact 200 parts per billion.
+    let capped = EnergyPlatformWitness.wakeEnergyEvaluation(
+      cpu: 0, demandPpb: 500_000_000,
+      thermalCeilingHzForCluster: { _ in 1_000_000_000 })
+    XCTAssertEqual(capped?.meetsDemand, false)
+    XCTAssertEqual(capped?.machineCapacityPpb, 200_000_000)
+    XCTAssertEqual(capped?.energyCost, 10)
   }
 
 }

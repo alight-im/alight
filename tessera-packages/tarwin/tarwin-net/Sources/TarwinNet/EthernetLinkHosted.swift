@@ -141,6 +141,11 @@ public final class EthernetLink {
     func confirmRuntime(_ index: Int, _ ip: NetAddress, at now: UInt64) -> Bool {
       owner.runtimes[index].confirmReachability(ip.bytes, at: now)
     }
+    mutating func learnRuntime(
+      _ index: Int, _ ip: NetAddress, mac: LinkAddress, at now: UInt64
+    ) -> Bool {
+      owner.runtimes[index].learn(ip, mac: mac, at: now)
+    }
   }
 
   private func withRuntimes<R>(_ body: (inout RuntimeAccess) -> R) -> R {
@@ -157,6 +162,7 @@ public final class EthernetLink {
     mac: [UInt8], vlan: UInt16? = nil, priority: UInt8 = 0, vlanOffload: Bool = false,
     heldPerHop: Int = 3, heldLimit: Int = 256, hopLimit: Int = 64,
     holdNs: UInt64 = 3_000_000_000, runtimeLimit: Int = 16, prefixLimit: Int = 64,
+    redirectLimit: Int = 64,
     routeKey: (UInt64, UInt64) = (0, 0), pendingKey: (UInt64, UInt64) = (0, 0)
   ) {
     guard unicastMac(mac), let station = LinkAddress(mac),
@@ -164,7 +170,8 @@ public final class EthernetLink {
       heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0,
       runtimeLimit > 0, prefixLimit > 0, vlan != nil || priority == 0,
       let routeCount = EthernetRouteTable.storageWords(capacity: prefixLimit),
-      let wordCount = EthernetLinkCore.storageWords(hopLimit: hopLimit, heldLimit: heldLimit),
+      let wordCount = EthernetLinkCore.storageWords(
+        hopLimit: hopLimit, heldLimit: heldLimit, redirectLimit: redirectLimit),
       let byteCount = EthernetLinkCore.storageBytes(
         hopLimit: hopLimit, heldLimit: heldLimit,
         packetSlotBytes: EthernetLinkCore.maximumPacketBytes)
@@ -184,7 +191,8 @@ public final class EthernetLink {
     let byteStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 8)
     guard let core = EthernetLinkCore(
       mac: station, vlan: vlan, priority: priority, vlanOffload: vlanOffload,
-      heldPerHop: heldPerHop, heldLimit: heldLimit, hopLimit: hopLimit, holdNs: holdNs,
+      heldPerHop: heldPerHop, heldLimit: heldLimit, hopLimit: hopLimit,
+      redirectLimit: redirectLimit, holdNs: holdNs,
       packetSlotBytes: EthernetLinkCore.maximumPacketBytes, routes: routes,
       pendingKey: pendingKey, words: wordStorage, bytes: byteStorage)
     else {

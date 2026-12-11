@@ -111,7 +111,7 @@ final class DeepUTCQueueTests: XCTestCase {
         XCTAssertEqual(lane.deadlineSourceDomain(wrong), .monotonic)
         XCTAssertFalse(queue.publish(into: &lane, key: wrong, clock: clock, counter: 0))
 
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 9, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         XCTAssertEqual(lane.deadlineSourceDomain(source), .boot)
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clock, counter: 0))
 
@@ -127,6 +127,24 @@ final class DeepUTCQueueTests: XCTestCase {
           lane.nextDeadline(at: now),
           DeepNextDeadline(
             source: source, domain: .boot, windowEnd: 5_100, boot: 5_100, due: false))
+      }
+    }
+  }
+
+  /// A live Boot registration is not projection evidence for this queue
+  /// unless its token is the queue's construction identity. Publication
+  /// fails closed before another owner's registration can carry this
+  /// queue's Boot window.
+  func testPublicationRejectsRegistrationTokenMismatch() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 3))
+        let wrongOwner = try XCTUnwrap(lane.registerDeadlineSource(token: 7, domain: .boot))
+        XCTAssertFalse(queue.publish(into: &lane, key: wrongOwner, clock: clock, counter: 0))
       }
     }
   }
@@ -200,7 +218,7 @@ final class DeepUTCQueueTests: XCTestCase {
         _ = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
             tolerance: .strict, cookie: 19))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 12, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clock, counter: 0))
 
         var hardware = UTCFakeHardware()
@@ -497,6 +515,39 @@ final class DeepUTCQueueTests: XCTestCase {
     }
   }
 
+  /// A live registration whose token does not name the exact UTC queue is
+  /// not ownership evidence. The composed migration refuses before export,
+  /// leaving the source timer under its original queue even though both
+  /// registrations are Boot-domain sources.
+  func testUTCMigrationRejectsRegistrationTokenMismatchBeforeAnyExport() throws {
+    try withQueue(identity: 71) { sourceQueue in
+      try withQueue(identity: 72) { destinationQueue in
+        try withLane(identityBase: 11) { sourceLane in
+          try withLane(identityBase: 44) { destinationLane in
+            let clock = try XCTUnwrap(SystemClocks(
+              frequency: 1_000_000_000, counter: 0, utc: 10_000))
+            _ = try XCTUnwrap(
+              sourceQueue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+                tolerance: .strict, cookie: 29))
+            let wrongSource = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 7, domain: .boot))
+            let destinationRegistration = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+
+            let batch = unsafe destinationQueue.migrateTimersAndPublish(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: wrongSource,
+              into: &destinationLane, key: destinationRegistration,
+              clock: clock, counter: 0, output: entries)
+            XCTAssertEqual(batch, DeepUTCTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+          }
+        }
+      }
+    }
+  }
+
   /// Foreign-CPU UTC migration is bulk queue movement plus two fixed-center
   /// evidence samples. At full-queue scale those samples must not introduce a
   /// scan of unrelated lane state; each measured round moves 1,024 exact UTC
@@ -622,8 +673,13 @@ final class DeepUTCQueueTests: XCTestCase {
                 withUnsafeMutablePointer(to: &sourceLane) { sourceLanePointer in
                   withUnsafeMutablePointer(to: &destinationLane) { destinationLanePointer in
                     measure {
-                      let forwardPlan = DeepUTCOfflineEvacuationPlan(
-                        sourceKey: sourceKey, destinationKey: destinationKey)
+                      guard let forwardPlan = DeepUTCOfflineEvacuationPlan(
+                        sourceKey: sourceKey, destinationKey: destinationKey,
+                        sourceQueueIdentity: 71, destinationQueueIdentity: 72)
+                      else {
+                        XCTFail("valid UTC queue identities refused an evacuation plan")
+                        return
+                      }
                       let forwardPreflight = unsafe forwardPlan.preflight(
                         sourceQueue: sourceQueuePointer.pointee,
                         destinationQueue: destinationQueuePointer.pointee,
@@ -650,8 +706,13 @@ final class DeepUTCQueueTests: XCTestCase {
                         XCTFail("source lane could not register the returning queue")
                         return
                       }
-                      let backwardPlan = DeepUTCOfflineEvacuationPlan(
-                        sourceKey: destinationKey, destinationKey: returningSourceKey)
+                      guard let backwardPlan = DeepUTCOfflineEvacuationPlan(
+                        sourceKey: destinationKey, destinationKey: returningSourceKey,
+                        sourceQueueIdentity: 72, destinationQueueIdentity: 71)
+                      else {
+                        XCTFail("valid UTC queue identities refused a return evacuation plan")
+                        return
+                      }
                       let backwardPreflight = unsafe backwardPlan.preflight(
                         sourceQueue: destinationQueuePointer.pointee,
                         destinationQueue: sourceQueuePointer.pointee,
@@ -693,6 +754,84 @@ final class DeepUTCQueueTests: XCTestCase {
     }
   }
 
+  /// CPU-offline evacuation is ownership transfer, so live Boot-domain
+  /// registrations are not enough: preflight distinguishes a wrong presented
+  /// queue from a registration whose token does not name the bound queue,
+  /// and zero cannot be a queue identity.
+  func testUTCOfflinePreflightRequiresExactQueueAndTokenIdentity() throws {
+    try withQueue(identity: 71) { sourceQueue in
+      try withQueue(identity: 72) { destinationQueue in
+        try withLane(identityBase: 11) { sourceLane in
+          try withLane(identityBase: 44) { destinationLane in
+            let sourceRegistration = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 71, domain: .boot))
+            let destinationRegistration = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            let wrongSourceRegistration = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 7, domain: .boot))
+            let wrongDestinationRegistration = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 8, domain: .boot))
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+
+            XCTAssertNil(DeepUTCOfflineEvacuationPlan(
+              sourceKey: sourceRegistration, destinationKey: destinationRegistration,
+              sourceQueueIdentity: 0, destinationQueueIdentity: 72))
+            let plan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+              sourceKey: sourceRegistration, destinationKey: destinationRegistration,
+              sourceQueueIdentity: 71, destinationQueueIdentity: 72))
+            XCTAssertEqual(
+              unsafe plan.preflight(
+                sourceQueue: sourceQueue, destinationQueue: destinationQueue,
+                sourceLane: sourceLane, destinationLane: destinationLane,
+                output: entries),
+              .ready)
+
+            let wrongQueuePlan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+              sourceKey: sourceRegistration, destinationKey: destinationRegistration,
+              sourceQueueIdentity: 70, destinationQueueIdentity: 72))
+            XCTAssertEqual(
+              unsafe wrongQueuePlan.preflight(
+                sourceQueue: sourceQueue, destinationQueue: destinationQueue,
+                sourceLane: sourceLane, destinationLane: destinationLane,
+                output: entries),
+              .sourceQueueIdentityMismatch)
+
+            let wrongDestinationPlan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+              sourceKey: sourceRegistration, destinationKey: destinationRegistration,
+              sourceQueueIdentity: 71, destinationQueueIdentity: 70))
+            XCTAssertEqual(
+              unsafe wrongDestinationPlan.preflight(
+                sourceQueue: sourceQueue, destinationQueue: destinationQueue,
+                sourceLane: sourceLane, destinationLane: destinationLane,
+                output: entries),
+              .destinationQueueIdentityMismatch)
+
+            let wrongSourceTokenPlan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+              sourceKey: wrongSourceRegistration, destinationKey: destinationRegistration,
+              sourceQueueIdentity: 71, destinationQueueIdentity: 72))
+            XCTAssertEqual(
+              unsafe wrongSourceTokenPlan.preflight(
+                sourceQueue: sourceQueue, destinationQueue: destinationQueue,
+                sourceLane: sourceLane, destinationLane: destinationLane,
+                output: entries),
+              .sourceRegistrationTokenMismatch)
+
+            let wrongDestinationTokenPlan = try XCTUnwrap(DeepUTCOfflineEvacuationPlan(
+              sourceKey: sourceRegistration, destinationKey: wrongDestinationRegistration,
+              sourceQueueIdentity: 71, destinationQueueIdentity: 72))
+            XCTAssertEqual(
+              unsafe wrongDestinationTokenPlan.preflight(
+                sourceQueue: sourceQueue, destinationQueue: destinationQueue,
+                sourceLane: sourceLane, destinationLane: destinationLane,
+                output: entries),
+              .destinationRegistrationTokenMismatch)
+          }
+        }
+      }
+    }
+  }
+
   /// A remote UTC arm publishes its Boot projection and returns the exact
   /// owner-kick evidence from the same serialized center state.
   func testUTCRemoteArmPublishesProjectedKickEvidence() throws {
@@ -707,7 +846,7 @@ final class DeepUTCQueueTests: XCTestCase {
         XCTAssertEqual(
           lane.replanComparator(clock: clock, hardware: &hardware),
           .armed(counter: 1_000, changed: true, uncertain: false))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 40, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
 
         let result = queue.armAndRemoteNeed(
           into: &lane, key: source, deadlineUTC: 10_500, clock: clock, counter: 0,
@@ -734,7 +873,7 @@ final class DeepUTCQueueTests: XCTestCase {
       try withLane { lane in
         let clock = try XCTUnwrap(SystemClocks(
           frequency: 1_000_000_000, counter: 0, utc: 10_000))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 41, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         let armed = queue.armAndRemoteNeed(
           into: &lane, key: source, deadlineUTC: 11_000, clock: clock, counter: 0,
           tolerance: .strict, cookie: 42)
@@ -817,7 +956,7 @@ final class DeepUTCQueueTests: XCTestCase {
       try withLane { lane in
         var clock = try XCTUnwrap(SystemClocks(
           frequency: 1_000_000_000, counter: 0, utc: 10_000))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 43, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         let timer = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_500, clock: clock, counter: 0,
             tolerance: .strict, cookie: 45))
@@ -853,7 +992,7 @@ final class DeepUTCQueueTests: XCTestCase {
           if i == 0 { markedTimer = key }
         }
         let timer = try XCTUnwrap(markedTimer)
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 44, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         var marked = false
         var failed = false
         let expected = DeepRemoteComparatorAction.program(counter: 10_000)
@@ -913,7 +1052,7 @@ final class DeepUTCQueueTests: XCTestCase {
         _ = try XCTUnwrap(
           queue.armPeriodic(firstUTC: 10_001, period: 1, clock: clock, counter: 0,
             tolerance: .strict, cookie: 31))
-        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 13, domain: .boot))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         XCTAssertTrue(queue.publish(into: &lane, key: source, clock: clock, counter: 0))
         var expirations = Array(repeating:
           TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false), count: 1)

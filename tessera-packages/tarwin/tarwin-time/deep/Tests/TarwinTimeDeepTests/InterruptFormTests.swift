@@ -282,7 +282,7 @@ final class DeepTimerInterruptFormTests: XCTestCase {
         let recorder = InterruptRecorder()
         var hardware = RecordingHardware(recorder: recorder)
         let clock = try utcClock()
-        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 5, domain: .boot))
+        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         let result = queue.armAndReplanInterrupts(
           into: &lane, key: key, deadlineUTC: 10_100, clock: clock, counter: 0,
           hardware: &hardware, tolerance: .strict, cookie: 8,
@@ -317,7 +317,7 @@ final class DeepTimerInterruptFormTests: XCTestCase {
         let recorder = InterruptRecorder()
         var hardware = RecordingHardware(recorder: recorder)
         let clock = try utcClock()
-        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 7, domain: .boot))
+        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         let earliest = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
             tolerance: .strict, cookie: 1))
@@ -341,7 +341,7 @@ final class DeepTimerInterruptFormTests: XCTestCase {
         let recorder = InterruptRecorder()
         var hardware = RecordingHardware(recorder: recorder)
         let clock = try utcClock()
-        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 8, domain: .boot))
+        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         let armed = try XCTUnwrap(
           queue.armAndReplan(
             into: &lane, key: key, deadlineUTC: 10_500, clock: clock, counter: 0,
@@ -364,7 +364,7 @@ final class DeepTimerInterruptFormTests: XCTestCase {
         let recorder = InterruptRecorder()
         var hardware = RecordingHardware(recorder: recorder)
         let clock = try utcClock()
-        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 10, domain: .boot))
+        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
         let live = try XCTUnwrap(
           queue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
             tolerance: .strict, cookie: 6))

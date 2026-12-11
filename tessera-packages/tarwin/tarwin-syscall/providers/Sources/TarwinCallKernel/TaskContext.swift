@@ -149,6 +149,10 @@ extension KernelTaskContext: ProcessControlContext {
 }
 
 extension KernelTaskContext: JobControlContext {
+  public var additionalOccupiedJobMemory: UInt64 {
+    UInt64(MemoryLayout<JobSlot>.stride + MemoryLayout<Int>.stride)
+  }
+
   public var userRange: Range<UInt64> { machine.userRange }
 
   // Invariant: `destination` is the provider's kernel scratch; the user address

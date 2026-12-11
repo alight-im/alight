@@ -1,6 +1,6 @@
 import Foundation
 import TarwinABI
-import TarwinCallKernel
+@testable import TarwinCallKernel
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
@@ -113,6 +113,21 @@ final class ThreadSpawnTests: XCTestCase {
     XCTAssertEqual(host.threadSpace.pointee.threadCount, 2)
   }
 
+  /// LibTessera 7.1: a zero guard selector means one architectural page
+  /// before Tarwin §11.3's architecture-independent 64 KiB floor is applied.
+  func testAZeroGuardSelectsOnePageBeforeTheIndependentFloor() {
+    let largePage: UInt64 = 1 << 20
+    let large = ThreadRegionLayout(
+      stackSize: 1 << 20, guardSize: 0, page: largePage, defaultStack: 512 * 1024,
+      range: 0..<(8 << 20))
+    XCTAssertEqual(large?.guardBytes, largePage)
+
+    let small = ThreadRegionLayout(
+      stackSize: 1 << 20, guardSize: 0, page: 4096, defaultStack: 512 * 1024,
+      range: 0..<(8 << 20))
+    XCTAssertEqual(small?.guardBytes, ThreadLaunch.minimumGuardBytes)
+  }
+
   /// LibTessera 7.1: a detached thread has no handle; it is the process's
   /// until it stops, and the process ends with its last thread.
   func testADetachedThreadHasNoHandle() {
@@ -221,6 +236,25 @@ final class ThreadSpawnTests: XCTestCase {
     XCTAssertTrue(host.regionEvents().released.isEmpty)
   }
 
+  /// Tarwin §11.5: a job already told to terminate admits no new thread. Its
+  /// memory charge is refused for the same lifecycle reason, so the answer
+  /// remains BadState rather than becoming OutOfMemory before admission.
+  func testSpawnInAKilledJobIsBadStateBeforeMemoryAccounting() {
+    let host = Host(events: 4)
+    let launcher = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: launcher)
+    var jobs = taskCalls(host, launcher)
+    let job = jobs.call(TarwinCall.jobCreate, [root, host.policy()])
+    XCTAssertEqual(job.status, 0)
+    let member = host.process(handles: 8, in: host.object(job.first, of: launcher))
+    var kernel = spawnCalls(host, member)
+
+    XCTAssertEqual(jobs.call(TarwinCall.jobKill, [job.first]).status, 0)
+    XCTAssertEqual(code(kernel.call(TarwinCall.threadSpawn, host.spawnWords())), 23)
+    XCTAssertTrue(host.regionEvents().live.isEmpty)
+    XCTAssertEqual(host.threadSpace.pointee.threadCount, 0)
+  }
+
   /// Tarwin §10.3: options and a name the caller cannot read are refused.
   func testUnreadableOptionsAreRefused() {
     let host = Host(events: 4)
@@ -229,6 +263,8 @@ final class ThreadSpawnTests: XCTestCase {
     XCTAssertEqual(code(kernel.call(TarwinCall.threadSpawn, [0x40_0000, 0, 0x5000_0000])), 1)
     var words = host.spawnWords(name: "n")
     host.words[3] = 0x5000_0000
+    XCTAssertEqual(code(kernel.call(TarwinCall.threadSpawn, words)), 1)
+    host.words[3] = 0
     XCTAssertEqual(code(kernel.call(TarwinCall.threadSpawn, words)), 1)
     words = host.spawnWords()
     words[0] = 0

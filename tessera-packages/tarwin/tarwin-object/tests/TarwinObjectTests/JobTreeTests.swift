@@ -782,6 +782,33 @@ final class JobTreeTests: XCTestCase {
       UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride))
   }
 
+  /// Composition-owned registration storage joins the child-job charge at the
+  /// same atomic admission edge, is remembered exactly rather than recomputed,
+  /// and returns only inside removal; arithmetic that cannot represent the
+  /// whole charge admits neither the job nor any bytes.
+  func testCompositionJobRegistrationBytesAreChargedAndReversedExactly() {
+    graph { tree, ids in
+      let additional: UInt64 = 104
+      let before = tree.usage(tree.root)!.kernelMemory
+      let child = tree.create(
+        header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling,
+        additionalOccupiedBytes: additional)!
+      let occupied = UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride)
+        + additional
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, before + occupied)
+
+      let unrepresentable = header(ids, tree.root, TarwinKind.job)
+      XCTAssertNil(
+        tree.create(
+          unrepresentable, under: tree.root, policy: ceiling,
+          additionalOccupiedBytes: .max))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, before + occupied)
+
+      XCTAssertTrue(tree.remove(child))
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, before)
+    }
+  }
+
   /// Accounted object construction carries the complete fixed memory charge
   /// in the object header, charges the owning job and every ancestor before
   /// identity issuance, refuses reclamation while references remain and

@@ -91,6 +91,26 @@ public struct DeepUTCTimerQueue: ~Copyable {
   @_semantics("tarwin.context.any")
   public var count: Int { timers.count }
 
+  /// The nonzero queue identity fixed at construction. Migration and
+  /// CPU-offline compositions use it as positive ownership evidence when a
+  /// registration claims to name this exact queue rather than merely a Boot
+  /// source with the same projection meaning.
+  @_semantics("tarwin.context.any")
+  public var queueIdentity: UInt64 { timers.queueIdentity }
+
+  /// Whether `key` is positive evidence that this lane registration names
+  /// this exact queue: live Boot-domain projection meaning plus the queue's
+  /// nonzero construction identity as the registration token. The center
+  /// key's owner/generation remains reuse protection; token equality is the
+  /// key/queue agreement evidence.
+  @_semantics("tarwin.context.any")
+  private func ownsProjectionRegistration(
+    _ key: DeepDeadlineKey, in lane: borrowing DeepTimerLane
+  ) -> Bool {
+    lane.deadlineSourceDomain(key) == .boot
+      && lane.deadlineSourceToken(key) == queueIdentity
+  }
+
   /// Visit each live UTC timer cookie exactly once in heap order. The audit
   /// touches only the active heap prefix, never empty pinned backing capacity;
   /// heap order is evidence layout, not a firing-order guarantee.
@@ -123,17 +143,18 @@ public struct DeepUTCTimerQueue: ~Copyable {
     return deepTimerLanePublication(plan, domain: .boot, at: now)
   }
 
-  /// Publish the current projection into a lane's center. `key` must be the
-  /// owner's Boot-domain registration for this queue. The boolean is the
-  /// center key validation result; publication conversion itself is carried
-  /// in the value sent to the center.
+  /// Publish the current projection into a lane's center. `key` must be a
+  /// live Boot-domain registration whose token is this queue's nonzero
+  /// construction identity: center key validation and positive key/queue
+  /// agreement together. Publication conversion itself is carried in the
+  /// value sent to the center.
   @_semantics("tarwin.context.any")
   @discardableResult
   public func publish(
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     clock: SystemClocks, counter: UInt64
   ) -> Bool {
-    guard lane.deadlineSourceDomain(key) == .boot else { return false }
+    guard ownsProjectionRegistration(key, in: lane) else { return false }
     return lane.publishDeadlineSource(key, publication: publication(clock: clock, counter: counter))
   }
 
@@ -151,7 +172,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
   /// publication has already become process-visible. The refresh uses the
   /// time page owner's kernel snapshot, republishes the UTC projection before
   /// the one comparator repair and reports false publication evidence when
-  /// `key` is not this lane's live Boot registration.
+  /// `key` is not this lane's live identity-carrying Boot registration.
   @available(macOS 15, *)
   @_semantics("tarwin.context.any")
   public func refreshLaneAfterClockPublication<Hardware: DeepDeadlineTimerHardware>(
@@ -922,11 +943,13 @@ public struct DeepUTCTimerQueue: ~Copyable {
 
   /// Move one bounded batch and republish both queue projections through
   /// their owning lanes before returning. Both registrations must be live
-  /// Boot-domain sources. They are validated before any destructive export;
-  /// after that validation the serialized republication cannot fail. This
-  /// method does not write either architectural comparator: a live source CPU
-  /// remains responsible for its own compare, while the destination uses the
-  /// mutation-and-replan form on its owning CPU.
+  /// Boot-domain sources, and each live registration token must be the
+  /// nonzero construction identity of the exact queue it names. They are
+  /// validated before any destructive export; after that validation the
+  /// serialized republication cannot fail. This method does not write either
+  /// architectural comparator: a live source CPU remains responsible for its
+  /// own compare, while the destination uses the mutation-and-replan form on
+  /// its owning CPU.
   // Invariant: as `migrateTimers`; the two lanes are distinct, pinned and
   // serialized with the two queues.
   @_semantics("tarwin.context.any")
@@ -938,7 +961,9 @@ public struct DeepUTCTimerQueue: ~Copyable {
     output: UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>
   ) -> DeepUTCTimerMigrationBatch {
     guard sourceLane.deadlineSourceDomain(sourceKey) == .boot,
-      destinationLane.deadlineSourceDomain(destinationKey) == .boot
+      destinationLane.deadlineSourceDomain(destinationKey) == .boot,
+      sourceLane.deadlineSourceToken(sourceKey) == source.queueIdentity,
+      destinationLane.deadlineSourceToken(destinationKey) == queueIdentity
     else {
       return DeepUTCTimerMigrationBatch(moved: 0, remaining: source.count, refused: true)
     }
@@ -1034,8 +1059,9 @@ public struct DeepUTCTimerQueue: ~Copyable {
   /// queue's registration as the root source, this method drains and
   /// republishes, and the lane's finish pass then programs exactly one
   /// comparator from all post-drain evidence. Nil means `key` is not a live
-  /// Boot registration of the lane; in that case nothing is drained because
-  /// the composition cannot represent the batch's effect on the comparator.
+  /// identity-carrying Boot registration of the lane; in that case nothing
+  /// is drained because the composition cannot represent the batch's effect
+  /// on the comparator.
   /// After validation the publish itself cannot fail under the lane
   /// serialization required by this package.
   // Invariant: writes only below `output.count` through the parent queue;
@@ -1046,7 +1072,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     output: UnsafeMutableBufferPointer<TimerExpiration>
   ) -> Int? {
-    guard lane.deadlineSourceDomain(key) == .boot else { return nil }
+    guard ownsProjectionRegistration(key, in: lane) else { return nil }
     let drained = unsafe takeExpirationBatch(clock: clock, counter: counter, into: output)
     if drained != 0 {
       _ = publish(into: &lane, key: key, clock: clock, counter: counter)
@@ -1062,22 +1088,23 @@ public struct DeepUTCTimerQueue: ~Copyable {
   // one that now does. These forms make the queue mutation, the projection
   // publication and the comparator replanning the one serialized operation
   // the lane already requires of its own queues. The registration is
-  // validated as a live Boot-domain source before any mutation, so a
-  // wrong-lane or reused key fails closed with the queue untouched; after
-  // that validation the serialized publication itself cannot fail.
+  // validated as a live Boot-domain source whose token is this queue's
+  // construction identity before any mutation, so a wrong-lane, wrong-queue
+  // or reused key fails closed with the queue untouched; after that
+  // validation the serialized publication itself cannot fail.
 
   /// Arm a one-shot wall-clock timer, republish its projected Boot window
   /// and reprogram the owning CPU's comparator in the one serialized
   /// operation. `comparator` is nil exactly when nothing changed: the key
-  /// is not a live Boot registration of the lane, or UTC is unavailable, or
-  /// the queue is full.
+  /// is not positive key/queue evidence for this queue, or UTC is
+  /// unavailable, or the queue is full.
   @_semantics("tarwin.context.any")
   public mutating func armAndReplan<Hardware: DeepDeadlineTimerHardware>(
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
   ) -> DeepTimerReplanResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .boot,
+    guard ownsProjectionRegistration(key, in: lane),
       let armed = arm(
         deadlineUTC: deadlineUTC, clock: clock, counter: counter,
         tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
@@ -1097,7 +1124,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
     cookie: UInt64, wakeSource: Bool? = nil
   ) -> DeepTimerReplanResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .boot,
+    guard ownsProjectionRegistration(key, in: lane),
       let armed = armPeriodic(
         firstUTC: firstUTC, period: period, clock: clock, counter: counter,
         tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
@@ -1118,7 +1145,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
     wakeSource: Bool? = nil
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot,
+    guard ownsProjectionRegistration(key, in: lane),
       rearm(
         timer, deadlineUTC: deadlineUTC, clock: clock, counter: counter,
         tolerance: tolerance, slack: slack, wakeSource: wakeSource)
@@ -1138,7 +1165,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot,
+    guard ownsProjectionRegistration(key, in: lane),
       rearmPeriodic(
         timer, firstUTC: firstUTC, period: period, clock: clock, counter: counter,
         tolerance: tolerance, slack: slack, wakeSource: wakeSource)
@@ -1158,7 +1185,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     _ timer: TimerKey, clock: SystemClocks, counter: UInt64, hardware: inout Hardware
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot, cancel(timer)
+    guard ownsProjectionRegistration(key, in: lane), cancel(timer)
     else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
     let replanned = lane.publishDeadlineSourceAndReplan(
       key, publication: publication(clock: clock, counter: counter),
@@ -1174,8 +1201,8 @@ public struct DeepUTCTimerQueue: ~Copyable {
   // atomic mutation/projection/evidence edge as a local mutation: dropping
   // the serialization before sampling `deepRemoteComparatorNeed` can make
   // the kick describe a center another mutation has already replaced. These
-  // forms validate the Boot registration before touching the queue, publish
-  // the exact post-mutation UTC projection and return the owner-kick
+  // forms validate the identity-carrying Boot registration before touching
+  // the queue, publish the exact post-mutation UTC projection and return the owner-kick
   // evidence from that same serialized lane state. The caller must already
   // serialize this queue together with the lane: the lane lock alone does
   // not exclude a drain, rearm or migration of the separate UTC queue. The
@@ -1204,7 +1231,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64,
     wakeSource: Bool? = nil
   ) -> DeepTimerRemoteResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .boot else {
+    guard ownsProjectionRegistration(key, in: lane) else {
       return DeepTimerRemoteResult(mutation: nil, need: nil)
     }
     let armed = arm(
@@ -1224,7 +1251,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64,
     wakeSource: Bool? = nil
   ) -> DeepTimerRemoteResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .boot else {
+    guard ownsProjectionRegistration(key, in: lane) else {
       return DeepTimerRemoteResult(mutation: nil, need: nil)
     }
     let armed = armPeriodic(
@@ -1243,7 +1270,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     _ timer: TimerKey, deadlineUTC: UInt64, clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot else {
+    guard ownsProjectionRegistration(key, in: lane) else {
       return DeepTimerRemoteResult(mutation: false, need: nil)
     }
     let changed = rearm(
@@ -1264,7 +1291,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64, tolerance: TimerTolerance,
     slack: UInt64? = nil, wakeSource: Bool? = nil
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot else {
+    guard ownsProjectionRegistration(key, in: lane) else {
       return DeepTimerRemoteResult(mutation: false, need: nil)
     }
     let changed = rearmPeriodic(
@@ -1283,7 +1310,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     _ timer: TimerKey, clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot else {
+    guard ownsProjectionRegistration(key, in: lane) else {
       return DeepTimerRemoteResult(mutation: false, need: nil)
     }
     let changed = cancel(timer)
@@ -1301,7 +1328,7 @@ public struct DeepUTCTimerQueue: ~Copyable {
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     _ timer: TimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .boot else {
+    guard ownsProjectionRegistration(key, in: lane) else {
       return DeepTimerRemoteResult(mutation: false, need: nil)
     }
     let changed = setWakeSource(timer, marked)

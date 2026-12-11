@@ -9,9 +9,17 @@ import XCTest
 private struct RefusableHardware: SchedulerFrequencyHardware {
   var hosted: HostedFrequencyHardware
   var refusing = false
+  /// When set, requests above this frequency are refused even though lower
+  /// ones are accepted, as hardware that cannot complete a large transition
+  /// but can still reach a conservative point does.
+  var acceptingAtMost: UInt64?
+  var requests: [(cluster: UInt32, hz: UInt64)] = []
 
   mutating func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
-    refusing ? nil : hosted.requestFrequency(cluster: cluster, hz: hz, now: now)
+    requests.append((cluster, hz))
+    if refusing { return nil }
+    if let acceptingAtMost, hz > acceptingAtMost { return nil }
+    return hosted.requestFrequency(cluster: cluster, hz: hz, now: now)
   }
 }
 
@@ -203,6 +211,49 @@ final class ThermalFrequencyTests: XCTestCase {
     XCTAssertEqual(restricted(silent), [true, true, true, false])
     XCTAssertEqual(pass(at: 40_000).band, .nominal)
     XCTAssertEqual(machine.frequency(ofCPU: 4), 3_200)
+  }
+
+  /// Frequency escalation is not only a class-cap escalation: when the
+  /// hardware refuses the measured band's higher ceiling but accepts the
+  /// next rung's lower one, the same serialized pass asks again at the lower
+  /// frequency before installing that rung's work restrictions.
+  func testEscalationRetriesFrequencyAtTheLowerCeiling() throws {
+    let machine = try machine()
+    let queues = HostedRunQueues(machine: machine)
+    let table = try XCTUnwrap(machine.schedulerNormalizedFrequencyPoints(cluster: 1))
+    let boost = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+    let limits = try XCTUnwrap(ClusterThermalLimits(
+      nominalHz: 3_200, fairHz: 2_400, seriousHz: 1_600, criticalHz: 800, windowNs: 10_000_000,
+      utilityBackgroundNs: 1_000_000, userInitiatedNs: 5_000_000))
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 8)
+    var thermal = ClusterThermalFrequency(limits: limits, now: machine.counter())
+    var hardware = RefusableHardware(hosted: HostedFrequencyHardware(machine: machine))
+    hardware.acceptingAtMost = 800
+    machine.advanceCounter(by: 1_000_000)
+    let now = machine.counter()
+    let evaluation = ThermalZoneEvaluation(
+      band: .serious, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: true)
+
+    let step = samples.withUnsafeMutableBufferPointer { samples in
+      table.withUnsafeBufferPointer { points in
+        queues.withCoordinator { coordinator in
+          thermal.pass(
+            coordinator: coordinator, cluster: 1, now: now, evaluation: evaluation,
+            utilizationSamples: samples, workIntervalPpb: 1_000_000_000, points: points,
+            boostPolicy: boost, hardware: &hardware, reschedule: { _ in })
+        }
+      }
+    }
+    machine.advanceCounter(by: 500)
+
+    XCTAssertEqual(step.band, .serious)
+    XCTAssertEqual(step.enforcementBand, .critical)
+    XCTAssertEqual(step.ceilingHz, 800)
+    XCTAssertTrue(step.ceilingKept)
+    XCTAssertEqual(hardware.requests.map { $0.hz }, [1_600, 800])
+    XCTAssertEqual(machine.frequency(ofCPU: 4), 800)
+    XCTAssertNotNil(step.throttle.initiatedCapPpb)
   }
 
   /// The cost of one thermal pass of a four-CPU cluster with every CPU of

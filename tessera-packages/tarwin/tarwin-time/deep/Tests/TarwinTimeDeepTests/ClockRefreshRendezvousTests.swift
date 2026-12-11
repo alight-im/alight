@@ -476,7 +476,7 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
           _ = try XCTUnwrap(
             queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
               tolerance: .strict, cookie: 9))
-          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 9, domain: .boot))
+          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 55, domain: .boot))
           XCTAssertTrue(queue.publish(into: &remoteLane, key: source, clock: clocks, counter: 0))
 
           let targets = [0, 2]
@@ -538,7 +538,7 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
           _ = try XCTUnwrap(
             queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
               tolerance: .strict, cookie: 9))
-          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 9, domain: .boot))
+          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 55, domain: .boot))
           XCTAssertTrue(queue.publish(into: &remoteLane, key: source, clock: clocks, counter: 0))
 
           let targets = [0, 2]
@@ -865,7 +865,7 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
           _ = try XCTUnwrap(
             queue.arm(deadlineUTC: 10_100, clock: clocks, counter: 0,
               tolerance: .strict, cookie: 19))
-          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 9, domain: .boot))
+          let source = try XCTUnwrap(remoteLane.registerDeadlineSource(token: 77, domain: .boot))
           XCTAssertTrue(queue.publish(into: &remoteLane, key: source, clock: clocks, counter: 0))
           _ = try XCTUnwrap(
             queue.refreshLaneAfterClockPublication(

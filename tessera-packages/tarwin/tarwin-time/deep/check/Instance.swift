@@ -527,7 +527,7 @@ public func checkDeepTimerLaneInterruptInstance(
     mask: mask, restore: restore)
   if armed.mutation != nil { seen += 2 }
   if armed.comparator != nil { seen += 4 }
-  if let key = lane.registerDeadlineSource(token: 5, domain: .boot) {
+  if let key = lane.registerDeadlineSource(token: 4, domain: .boot) {
     let utc = queue.armAndReplanInterrupts(
       into: &lane, key: key, deadlineUTC: 2_000, clock: clock, counter: 0,
       hardware: &hardware, tolerance: .strict, cookie: 8,
@@ -650,7 +650,7 @@ public func checkUTCClockTransitionInstance(
       monotonicStorage: monotonicSlots, bootStorage: bootSlots,
       centerStorage: centerSlots, identities: identities, wakesSystem: true),
     var queue = unsafe DeepUTCTimerQueue(storage: utcSlots, identity: 104, wakesSystem: true),
-    let key = lane.registerDeadlineSource(token: 5, domain: .boot),
+    let key = lane.registerDeadlineSource(token: 104, domain: .boot),
     let admission = unsafe DeepMachineClockAdmission(
       storage: admissionSlots, frequency: 1_000_000_000, bootCPU: 0),
     let rendezvous = DeepClockRefreshRendezvous(
@@ -1235,12 +1235,12 @@ public func checkCPUOfflineExternalAdapterInstance(
     let now = clocks.read(counter: 0)
   else { return 0 }
 
-  guard let threadSourceKey = sourceLane.registerDeadlineSource(token: 401, domain: .monotonic),
+  guard let threadSourceKey = sourceLane.registerDeadlineSource(token: 301, domain: .monotonic),
     let threadDestinationKey = destinationLane.registerDeadlineSource(
-      token: 402, domain: .monotonic),
-    let processSourceKey = sourceLane.registerDeadlineSource(token: 403, domain: .monotonic),
+      token: 302, domain: .monotonic),
+    let processSourceKey = sourceLane.registerDeadlineSource(token: 303, domain: .monotonic),
     let processDestinationKey = destinationLane.registerDeadlineSource(
-      token: 404, domain: .monotonic),
+      token: 304, domain: .monotonic),
     let systemSourceKey = sourceLane.registerDeadlineSource(token: 305, domain: .monotonic),
     let systemDestinationKey = destinationLane.registerDeadlineSource(
       token: 306, domain: .monotonic),
@@ -1266,8 +1266,10 @@ public func checkCPUOfflineExternalAdapterInstance(
   {
     seen &+= 256
   }
-  let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
-    sourceKey: threadSourceKey, destinationKey: threadDestinationKey)
+  guard let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
+    sourceKey: threadSourceKey, destinationKey: threadDestinationKey,
+    sourceQueueIdentity: 301, destinationQueueIdentity: 302)
+  else { return 0 }
   if unsafe threadPlan.preflight(
     sourceQueue: threadSource, destinationQueue: threadDestination,
     sourceLane: sourceLane, destinationLane: destinationLane,
@@ -1284,8 +1286,10 @@ public func checkCPUOfflineExternalAdapterInstance(
     seen &+= 4
   }
 
-  let processPlan = DeepProcessCPUOfflineEvacuationPlan(
-    sourceKey: processSourceKey, destinationKey: processDestinationKey)
+  guard let processPlan = DeepProcessCPUOfflineEvacuationPlan(
+    sourceKey: processSourceKey, destinationKey: processDestinationKey,
+    sourceQueueIdentity: 303, destinationQueueIdentity: 304)
+  else { return 0 }
   if unsafe processPlan.preflight(
     sourceQueue: processSource, destinationQueue: processDestination,
     sourceLane: sourceLane, destinationLane: destinationLane,
