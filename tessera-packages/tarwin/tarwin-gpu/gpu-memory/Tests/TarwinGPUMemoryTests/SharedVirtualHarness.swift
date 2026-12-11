@@ -10,14 +10,16 @@ let sharedBase = UInt64(1) << 42
 
 /// An IOMMU that records what it was asked and can refuse or stall.
 struct TestIommu: GpuSharedVirtualHardware {
+  var group = sharedGroup
   var attached: [UInt32: UInt64] = [:]
   var steps: [SvaStep] = []
   var invalidated: [(base: UInt64, size: UInt64)] = []
   var refuseAttach = false
+  var refuseInvalidate = false
   var stall: SvaStep? = nil
 
   mutating func attach(group: UInt64, pasid: UInt32, process: UInt64) -> Bool {
-    guard !refuseAttach, group == sharedGroup else { return false }
+    guard !refuseAttach, group == self.group else { return false }
     attached[pasid] = process
     return true
   }
@@ -30,7 +32,7 @@ struct TestIommu: GpuSharedVirtualHardware {
   }
 
   mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
-    guard group == sharedGroup, attached[pasid] != nil, size != 0 else { return false }
+    guard !refuseInvalidate, group == self.group, attached[pasid] != nil, size != 0 else { return false }
     invalidated.append((base: base, size: size))
     return true
   }

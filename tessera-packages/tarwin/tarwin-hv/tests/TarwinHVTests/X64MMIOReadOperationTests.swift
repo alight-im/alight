@@ -525,3 +525,178 @@ private func x64MemoryModify(
     x64MemoryModify([0x01, 0x03], qualification: 0x43, registers: [0: 1]))
   #expect(access.width == 4 && access.readExit().write == false)
 }
+
+@Test func x64MemorySourceImulWritesTruncatedProductAndExactOverflowFlags() throws {
+  // imul eax, [rbx] (0f af /r). The register operand is both source and
+  // destination, captured once at fault time.
+  let access = try #require(
+    x64Compare([0x0f, 0xaf, 0x03], registers: [0: 0xffff_ffff_0000_0004]))
+  #expect(access.kind == .imul && access.width == 4 && access.register == 0)
+  #expect(access.instructionLength == 3)
+  // 4 * -3 is -12, exactly representable: CF and OF clear, and the
+  // thirty-two-bit writeback zeroes the upper half of RAX.
+  var written: UInt64 = 0xffff
+  let flags = access.completeLoad(0xffff_fffd, flags: 2 | 1 | 0x800) { index, word in
+    #expect(index == 0)
+    written = word
+  }
+  #expect(written == 0xffff_fff4)
+  // Undefined status flags preserve the completion image; CF and OF clear.
+  #expect(flags == 2)
+
+  // The same multiply one wider than the signed range sets CF and OF
+  // together: 0x10000 * 0x10000 is 2^32, outside signed thirty-two bits.
+  let overflow = try #require(
+    x64Compare([0x0f, 0xaf, 0x03], registers: [0: 0x1_0000]))
+  #expect(overflow.completeLoad(0x1_0000, flags: 2) == 2 | 1 | 0x800)
+}
+
+@Test func x64MemorySourceImulDecodesImmediateFormsExactly() throws {
+  // imul eax, [rbx], imm8 (6b /r ib). The immediate sign-extends: -1 times
+  // memory five is negative five.
+  let shortImmediate = try #require(
+    x64Compare([0x6b, 0x03, 0xff], registers: [0: 0xffff]))
+  #expect(shortImmediate.kind == .imul && shortImmediate.width == 4)
+  #expect(shortImmediate.instructionLength == 3)
+  var written: UInt64 = 0
+  _ = shortImmediate.completeLoad(5, flags: 2) { _, word in written = word }
+  #expect(written == 0xffff_fffb)
+
+  // imul eax, [rbx], imm32 (69 /r id).
+  let wideImmediate = try #require(x64Compare([0x69, 0x03, 0xe8, 0x03, 0, 0]))
+  #expect(wideImmediate.kind == .imul && wideImmediate.width == 4)
+  #expect(wideImmediate.instructionLength == 6)
+  // 1000 * 1000 does fit signed thirty-two bits.
+  #expect(wideImmediate.completeLoad(1000, flags: 2) == 2)
+
+  // The sixty-four-bit two-operand form multiplies full width; a product
+  // outside signed sixty-four bits sets CF/OF while the truncated low half
+  // is still the architectural result.
+  let wide = try #require(
+    x64Compare([0x48, 0x0f, 0xaf, 0x03], registers: [0: 0x1_0000_0000]))
+  #expect(wide.width == 8)
+  var wideWritten: UInt64 = 1
+  let wideFlags = wide.completeLoad(0x1_0000_0000, flags: 2) { _, word in wideWritten = word }
+  #expect(wideWritten == 0)
+  #expect(wideFlags == 2 | 1 | 0x800)
+
+  // IMUL never writes memory, so write-fault evidence cannot decode.
+  #expect(x64Compare([0x0f, 0xaf, 0x03], qualification: 0x42) == nil)
+  #expect(x64Compare([0x6b, 0x03, 0x01], qualification: 0x42) == nil)
+}
+
+@Test func x64MemoryDestinationShiftsComposeOrderedEffectsAndExactFlags() throws {
+  // shl dword [rbx], 1 (d1 /4). 0x40000000 << 1 sets SF and even low-byte
+  // parity; CF is the shifted-out zero and count-one OF is MSB XOR CF.
+  var shift = try #require(x64MemoryModify([0xd1, 0x23]))
+  #expect(shift.kind == .shl && shift.width == 4 && shift.instructionLength == 2)
+  #expect(!shift.readExit().write)
+  shift.completeRead(0x4000_0000, flags: 2)
+  #expect(shift.writeExit()?.data == 0x8000_0000)
+  #expect(shift.finish() == 0x886)
+
+  // shr dword [rbx], 1. Count-one OF is the original MSB.
+  var right = try #require(x64MemoryModify([0xd1, 0x2b]))
+  #expect(right.kind == .shr && right.width == 4)
+  right.completeRead(0x8000_0000, flags: 2)
+  #expect(right.writeExit()?.data == 0x4000_0000)
+  #expect(right.finish() == 2 | 0x800 | 4)
+
+  // sar dword [rbx], 1 replicates the sign bit and clears count-one OF.
+  var arithmetic = try #require(x64MemoryModify([0xd1, 0x3b]))
+  #expect(arithmetic.kind == .sar && arithmetic.width == 4)
+  arithmetic.completeRead(0x8000_0001, flags: 2)
+  #expect(arithmetic.writeExit()?.data == 0xc000_0000)
+  // CF received the shifted-out one; SF set, low byte zero parity even.
+  #expect(arithmetic.finish() == 2 | 1 | 4 | 0x80)
+}
+
+@Test func x64MemoryDestinationShiftCountsCaptureImmediateConstantAndCL() throws {
+  // shl byte [rbx], imm8 (c0 /4 ib). The count is unsigned immediate data.
+  var immediate = try #require(x64MemoryModify([0xc0, 0x23, 0x04]))
+  #expect(immediate.kind == .shl && immediate.width == 1 && immediate.instructionLength == 3)
+  immediate.completeRead(0x11, flags: 2)
+  #expect(immediate.writeExit()?.data == 0x10)
+  // 0x11 shifted left four times pushes the high nibble out one bit at a
+  // time; the last bit out is one, and the result has odd low parity.
+  #expect(immediate.finish() == 2 | 1)
+
+  // shr dword [rbx], cl (d3 /5) captures CL once at fault time: RCX is
+  // architectural register one.
+  var counted = try #require(x64MemoryModify([0xd3, 0x2b], registers: [1: 4]))
+  #expect(counted.kind == .shr && counted.width == 4)
+  counted.completeRead(0x8f, flags: 2)
+  #expect(counted.writeExit()?.data == 8)
+  // Every iteration shifts a one out of the low end, so CF is set; eight
+  // has odd low-byte parity and clears PF.
+  #expect(counted.finish() == 2 | 1)
+
+  // A masked count of zero performs no rotation and touches no flag, but
+  // the memory effects of the instruction still complete in order.
+  var zero = try #require(x64MemoryModify([0xc1, 0x23, 0x00], registers: [1: 0]))
+  #expect(zero.kind == .shl && zero.width == 4)
+  zero.completeRead(5, flags: 2 | 1 | 0x800)
+  #expect(zero.writeExit()?.data == 5)
+  #expect(zero.finish() == 2 | 1 | 0x800)
+}
+
+@Test func x64MemoryDestinationRotatesComposeExactCarryAndOverflow() throws {
+  // rol byte [rbx], 1. The top bit rotates to the bottom and into CF.
+  var rotateLeft = try #require(x64MemoryModify([0xc0, 0x03, 0x01]))
+  #expect(rotateLeft.kind == .rol && rotateLeft.width == 1)
+  rotateLeft.completeRead(0x81, flags: 2)
+  #expect(rotateLeft.writeExit()?.data == 3)
+  // CF is the result's low bit; count-one OF is MSB XOR CF, here zero XOR
+  // one. Rotates never publish SF, ZF or PF.
+  #expect(rotateLeft.finish() == 2 | 1 | 0x800)
+
+  // rcr dword [rbx], 1 with incoming carry: the carry enters the top bit.
+  // Count-one OF is architectural over the ORIGINAL destination and carry,
+  // fixed before the rotation runs.
+  var rotateCarryRight = try #require(x64MemoryModify([0xd1, 0x1b], flags: 3))
+  #expect(rotateCarryRight.kind == .rcr && rotateCarryRight.width == 4)
+  rotateCarryRight.completeRead(0, flags: 3)
+  #expect(rotateCarryRight.writeExit()?.data == 0x8000_0000)
+  // CF consumed the original zero low bit; OF is original-MSB zero XOR
+  // original-carry one.
+  #expect(rotateCarryRight.finish() == 2 | 0x800)
+
+  // rcl dword [rbx], 1 rotates the original MSB into CF while the incoming
+  // zero carry enters at the bottom; count-one OF uses the FINAL carry.
+  var rotateCarryLeft = try #require(x64MemoryModify([0xd1, 0x13], flags: 2))
+  #expect(rotateCarryLeft.kind == .rcl && rotateCarryLeft.width == 4)
+  rotateCarryLeft.completeRead(0x8000_0000, flags: 2)
+  #expect(rotateCarryLeft.writeExit()?.data == 0)
+  #expect(rotateCarryLeft.finish() == 2 | 1 | 0x800)
+
+  // ror byte [rbx], 1: the low bit rotates to the top and into CF.
+  var rotateRight = try #require(x64MemoryModify([0xc0, 0x0b, 0x01]))
+  #expect(rotateRight.kind == .ror && rotateRight.width == 1)
+  rotateRight.completeRead(3, flags: 2)
+  #expect(rotateRight.writeExit()?.data == 0x81)
+  // CF is the result's top bit; count-one OF XORs the two top result bits.
+  #expect(rotateRight.finish() == 2 | 1 | 0x800)
+}
+
+@Test func x64MemoryDestinationShiftRefusalsAndWidthsAreExact() throws {
+  // Digit six has no architectural definition in group two.
+  #expect(x64MemoryModify([0xd1, 0x33]) == nil)
+  // LOCK makes the shift architecturally undefined, and two exits cannot be
+  // atomic regardless.
+  #expect(x64MemoryModify([0xf0, 0xd1, 0x23]) == nil)
+  // Read-only evidence contradicts a memory-destination access.
+  #expect(x64MemoryModify([0xd1, 0x23], qualification: 0x41) == nil)
+  // A register-destination instruction cannot be the memory fault.
+  #expect(x64MemoryModify([0xd1, 0xe3]) == nil)
+
+  // The operand-size prefix selects the sixteen-bit form exactly.
+  let word = try #require(x64MemoryModify([0x66, 0xd1, 0x23]))
+  #expect(word.kind == .shl && word.width == 2 && word.instructionLength == 3)
+
+  // REX.W selects the sixty-four-bit form, whose count mask is six bits.
+  var wide = try #require(x64MemoryModify([0x48, 0xd1, 0x23]))
+  #expect(wide.width == 8)
+  wide.completeRead(0x4000_0000_0000_0000, flags: 2)
+  #expect(wide.writeExit()?.data == 0x8000_0000_0000_0000)
+  #expect(wide.finish() == 0x886)
+}

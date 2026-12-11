@@ -122,6 +122,10 @@ private func control() -> ArmVirtualGICVMControl {
     group1Enabled: true, group0Enabled: false)
   #expect(common.effectiveBinaryPoint1 == 7)
 
+  // A VEOIM-set value emitted by the constructor decodes back exactly; bit
+  // nine is architectural control, not reserved evidence. Bits five and the
+  // upper machine lane remain malformed.
+  #expect(ArmVirtualGICVMControl(rawValue: vmcr.rawValue) == vmcr)
   #expect(ArmVirtualGICVMControl(rawValue: 1 << 5) == nil)
   #expect(ArmVirtualGICVMControl(rawValue: 1 << 32) == nil)
 }

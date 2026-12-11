@@ -12,14 +12,22 @@
 /// 0x32/0x33 in the seven ALU families, CMP's register/memory forms
 /// 0x38...0x3b, CMP's immediate forms 0x80, 0x81 and 0x83 with opcode
 /// digit seven, the TEST register and immediate forms 0x84/0x85 and
-/// 0xf6/0xf7 digit zero, and the read-only BT forms 0x0f a3 and 0x0f ba
-/// digit four. It does not collapse memory-destination read-modify-write
-/// instructions into this read-only shape.
+/// 0xf6/0xf7 digit zero, the read-only BT forms 0x0f a3 and 0x0f ba
+/// digit four, and the truncated signed multiply forms IMUL register,memory
+/// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b). It does not
+/// collapse memory-destination read-modify-write instructions into this
+/// read-only shape. The one-operand multiplication and division digits of
+/// 0xf6/0xf7 are not represented: MUL and the one-operand IMUL write the
+/// double-width DX:AX register pair rather than one target, and DIV/IDIV can
+/// raise a fault that depends on the device bytes themselves, which a load
+/// completion cannot become.
 public enum X64MMIOArithmeticKind {
   case add, or, adc, sbb, and, sub, xor, cmp
   case test, bt
   case inc, dec, not, neg
   case bts, btr, btc
+  case imul
+  case rol, ror, rcl, rcr, shl, shr, sar
 }
 
 public struct X64MMIOReadOperation {
@@ -196,6 +204,8 @@ public struct X64MMIOReadOperation {
         writesRegister = false
         usesRegisterOperand = false
         requiredDigit = 4
+      case 0xaf:
+        operation = .imul
       default:
         return nil
       }
@@ -215,6 +225,9 @@ public struct X64MMIOReadOperation {
       case 0x3a, 0x3b:
         operation = .cmp
         writesRegister = false
+      case 0x69, 0x6b:
+        operation = .imul
+        usesRegisterOperand = false
       case 0x80, 0x81, 0x83:
         operation = .cmp
         memoryIsLeft = true
@@ -308,7 +321,7 @@ public struct X64MMIOReadOperation {
     if !usesRegisterOperand {
       let immediateBytes: UInt64
       switch opcode {
-      case 0x80, 0x83, 0xf6, 0xba:
+      case 0x80, 0x83, 0xf6, 0xba, 0x6b:
         immediateBytes = 1
       default:
         immediateBytes = accessWidth == 2 ? 2 : 4
@@ -407,6 +420,165 @@ public struct X64MMIOReadOperation {
     var overflow = false
     var auxiliary: UInt64 = 0
 
+    if kind == .imul {
+      // The truncated signed multiply. Its result is the low half of the
+      // exact signed product; CF and OF agree, set exactly when the exact
+      // product does not fit the width's signed range. SF, ZF, AF and PF are
+      // architecturally undefined: as with the logical operations' AF this
+      // composition deterministically preserves the completion image rather
+      // than inventing data-dependent values.
+      let carryAndOverflow = UInt64(1) | UInt64(1) << 11
+      func signExtendedOperand(_ value: UInt64) -> Int64 {
+        if width == 8 { return Int64(bitPattern: value) }
+        var wide = value & mask
+        if wide & sign != 0 { wide |= ~mask }
+        return Int64(bitPattern: wide)
+      }
+      let multiplicand = signExtendedOperand(left)
+      let multiplier = signExtendedOperand(right)
+      let truncated: UInt64
+      let fits: Bool
+      if width == 8 {
+        let product = multiplicand.multipliedFullWidth(by: multiplier)
+        truncated = product.low
+        fits = product.high == Int64(bitPattern: product.low) >> 63
+      } else {
+        // Widths of four bytes or less multiply exactly in sixty-four bits.
+        let product = multiplicand &* multiplier
+        truncated = UInt64(bitPattern: product) & mask
+        fits = signExtendedOperand(truncated) == product
+      }
+      var next = flags & ~carryAndOverflow
+      if !fits { next |= carryAndOverflow }
+      return (truncated, next)
+    }
+
+    switch kind {
+    case .rol, .ror, .rcl, .rcr, .shl, .shr, .sar:
+      // Rotate and shift arithmetic over the faulting memory cell. `right`
+      // is the unmasked count captured at fault time; the architectural mask
+      // is six bits only for a sixty-four-bit operand. A masked count of
+      // zero performs no rotation and updates no flags, though the memory
+      // effects of the instruction still complete. Where the architecture
+      // leaves CF or OF undefined the composition publishes the exact
+      // iterative evidence of the operation pseudocode for CF and preserves
+      // the completion image's OF rather than inventing data-dependent
+      // values, the same determinism contract as AF elsewhere here.
+      let bits = width * 8
+      let countMask: UInt64 = width == 8 ? 63 : 31
+      let count = right & countMask
+      if count == 0 { return (left, flags) }
+      var value = left
+      var carry = inputFlags & 1 != 0
+      switch kind {
+      case .rol:
+        let turns = count % bits
+        if turns != 0 {
+          value = ((left << turns) | (left >> (bits - turns))) & mask
+        }
+        carry = value & 1 != 0
+      case .ror:
+        let turns = count % bits
+        if turns != 0 {
+          value = ((left >> turns) | (left << (bits - turns))) & mask
+        }
+        carry = value & sign != 0
+      case .rcl:
+        var turns = count % (bits + 1)
+        var rotating = left
+        var throughCarry = inputFlags & 1 != 0
+        while turns != 0 {
+          let out = rotating & sign != 0
+          rotating = ((rotating << 1) & mask) | (throughCarry ? 1 : 0)
+          throughCarry = out
+          turns -= 1
+        }
+        value = rotating
+        carry = throughCarry
+      case .rcr:
+        var turns = count % (bits + 1)
+        var rotating = left
+        var throughCarry = inputFlags & 1 != 0
+        while turns != 0 {
+          let out = rotating & 1 != 0
+          rotating = (rotating >> 1) | (throughCarry ? sign : 0)
+          throughCarry = out
+          turns -= 1
+        }
+        value = rotating
+        carry = throughCarry
+      case .shl:
+        var remaining = count
+        var shifted = left
+        var lastOut = inputFlags & 1 != 0
+        while remaining != 0 {
+          lastOut = shifted & sign != 0
+          shifted = (shifted << 1) & mask
+          remaining -= 1
+        }
+        value = shifted
+        carry = lastOut
+      case .shr:
+        var remaining = count
+        var shifted = left
+        var lastOut = inputFlags & 1 != 0
+        while remaining != 0 {
+          lastOut = shifted & 1 != 0
+          shifted >>= 1
+          remaining -= 1
+        }
+        value = shifted
+        carry = lastOut
+      case .sar:
+        var remaining = count
+        var shifted = left
+        var lastOut = inputFlags & 1 != 0
+        while remaining != 0 {
+          lastOut = shifted & 1 != 0
+          shifted = (shifted >> 1) | (shifted & sign)
+          remaining -= 1
+        }
+        value = shifted
+        carry = lastOut
+      default:
+        value = left
+      }
+      var next = carry ? flags | 1 : flags & ~UInt64(1)
+      if kind == .shl || kind == .shr || kind == .sar {
+        // AF is undefined for the shifts; preserve the input bit. SF, ZF
+        // and PF follow the architectural result.
+        next = (next & ~(UInt64(1) << 4)) | (inputFlags & (UInt64(1) << 4))
+        Self.applySZP(value, width: width, flags: &next)
+      }
+      if count == 1 {
+        next &= ~(UInt64(1) << 11)
+        let overflowed: Bool
+        switch kind {
+        case .shl, .rol, .rcl:
+          // MSB of the result XOR the carry after the rotation.
+          overflowed = (value & sign != 0) != carry
+        case .shr:
+          // MSB of the original operand.
+          overflowed = left & sign != 0
+        case .sar:
+          overflowed = false
+        case .ror:
+          // The two most significant bits of the result differ.
+          overflowed = (value & sign != 0) != (value & (sign >> 1) != 0)
+        case .rcr:
+          // MSB of the original operand XOR the original carry input: the
+          // architecture fixes this bit before the rotation runs.
+          overflowed = (left & sign != 0) != (inputFlags & 1 != 0)
+        default:
+          overflowed = false
+        }
+        if overflowed { next |= UInt64(1) << 11 }
+      }
+      return (value, next)
+    default:
+      break
+    }
+
     switch kind {
     case .add, .adc:
       let carryIn: UInt64 = kind == .adc ? inputFlags & 1 : 0
@@ -468,6 +640,10 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
+    case .imul, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar:
+      // These operations evaluate and publish in their own exact clauses
+      // above and never reach the shared integer publication.
+      result = left
     }
 
     // NOT is the one operation here with no flag result at all. For the bit
@@ -535,8 +711,9 @@ public struct X64MMIOReadOperation {
 /// write completion retires the instruction.
 ///
 /// The decoder covers ADD/OR/ADC/SBB/AND/SUB/XOR memory,register forms,
-/// their group-one immediate forms, the unary INC/DEC/NOT/NEG groups and
-/// the BTS/BTR/BTC memory bit-string forms. LOCK is deliberately refused:
+/// their group-one immediate forms, the unary INC/DEC/NOT/NEG groups, the
+/// BTS/BTR/BTC memory bit-string forms and the group-two ROL/ROR/RCL/RCR/
+/// SHL/SHR/SAR shift and rotate forms. LOCK is deliberately refused:
 /// two exits preserve effect order but cannot
 /// provide the atomicity the prefix requires against another processor
 /// accessing the same device. A locked instruction remains on the
@@ -668,6 +845,7 @@ public struct X64MMIOMemoryModifyOperation {
     var usesRegisterOperand = true
     var immediateGroup = false
     var unaryGroup = false
+    var shiftGroup = false
     var operation: X64MMIOArithmeticKind
     if opcodeEscape {
       switch opcode {
@@ -698,6 +876,13 @@ public struct X64MMIOMemoryModifyOperation {
         usesRegisterOperand = false
         unaryGroup = true
         operation = .inc
+      case 0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3:
+        // Group-two memory shift and rotate forms. The count is an
+        // immediate byte, the constant one or CL; it is not a register
+        // operand of the ModRM digit and is resolved after validation.
+        usesRegisterOperand = false
+        shiftGroup = true
+        operation = .shl
       default:
         return nil
       }
@@ -763,6 +948,21 @@ public struct X64MMIOMemoryModifyOperation {
           return nil
         }
       }
+    } else if shiftGroup {
+      switch digit {
+      case 0: operation = .rol
+      case 1: operation = .ror
+      case 2: operation = .rcl
+      case 3: operation = .rcr
+      case 4: operation = .shl
+      case 5: operation = .shr
+      case 7: operation = .sar
+      default:
+        // Digit six has no architectural definition. What hardware makes
+        // of it is not evidence this composition may extend, so it remains
+        // on the architectural escape path.
+        return nil
+      }
     } else if unaryGroup {
       switch opcode {
       case 0xfe, 0xff:
@@ -815,11 +1015,12 @@ public struct X64MMIOMemoryModifyOperation {
     }
     guard skipBytes(displacement) else { return nil }
 
+    let shiftImmediate = shiftGroup && (opcode == 0xc0 || opcode == 0xc1)
     var immediateOperand: UInt64 = 0
-    if immediateGroup {
+    if immediateGroup || shiftImmediate {
       let immediateBytes: UInt64
       switch opcode {
-      case 0x80, 0x83, 0xba:
+      case 0x80, 0x83, 0xba, 0xc0, 0xc1:
         immediateBytes = 1
       default:
         immediateBytes = accessWidth == 2 ? 2 : 4
@@ -847,8 +1048,14 @@ public struct X64MMIOMemoryModifyOperation {
     if usesRegisterOperand {
       let raw = readGPR(registerIndex)
       operand = accessWidth == 1 && byteLane != 0 ? (raw >> 8) & 0xff : raw & X64MMIOReadOperation.mask(accessWidth)
-    } else if immediateGroup {
+    } else if immediateGroup || shiftImmediate {
       operand = immediateOperand
+    } else if shiftGroup {
+      // The by-one forms carry their constant count; the CL forms capture
+      // the low byte of RCX at fault time exactly like any other non-memory
+      // operand, so a machine-owner register rewrite cannot become a second
+      // count fetch of the pending instruction.
+      operand = opcode == 0xd0 || opcode == 0xd1 ? 1 : readGPR(1) & 0xff
     } else {
       operand = 0
     }

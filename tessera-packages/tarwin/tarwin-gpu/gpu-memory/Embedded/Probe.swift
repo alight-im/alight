@@ -1,4 +1,5 @@
 import TarwinCallKernel
+import TarwinDevice
 import TarwinGPUDonation
 import TarwinGPUKernel
 import TarwinGPUMemory
@@ -29,6 +30,14 @@ struct ProbeWord: PinnedWaitWord {
   func load() -> UInt64? { nil }
 }
 
+struct ProbeIommu: GpuSharedVirtualHardware {
+  mutating func attach(group: UInt64, pasid: UInt32, process: UInt64) -> Bool { true }
+  mutating func retire(_ step: SvaStep, group: UInt64, pasid: UInt32) -> SvaCompletion { .complete }
+  mutating func invalidateRange(group: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool {
+    group != 0 && pasid != 0 && size != 0
+  }
+}
+
 struct ProbeScheduler: DonationScheduler {
   let lent: UnsafeMutablePointer<UInt8>
   // Invariant: `lent` is the caller's pinned cell.
@@ -42,7 +51,7 @@ struct ProbeScheduler: DonationScheduler {
 /// A concrete call machine whose unrelated hooks are inert. The probe never
 /// runs; its purpose is to make the compiler specialize the production
 /// `GpuFenceServiceMachine` witnesses for a concrete composition.
-struct ProbeMachine: GpuFenceServiceMachine {
+struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine {
   typealias Copy = ProbeCopy
   typealias Word = ProbeWord
   typealias GpuFenceScheduler = ProbeScheduler
@@ -52,6 +61,7 @@ struct ProbeMachine: GpuFenceServiceMachine {
   let scheduler: ProbeScheduler
   let graph: UnsafePointer<WaitDonation>
   let memory: UnsafePointer<MemoryComposition>
+  let invalidation: GpuSharedVirtualInvalidation
 
   var copy: ProbeCopy { ProbeCopy() }
   var userRange: Range<UInt64> { 0..<1 }
@@ -63,6 +73,7 @@ struct ProbeMachine: GpuFenceServiceMachine {
   var gpuFenceScheduler: ProbeScheduler { scheduler }
   var gpuFenceWordPins: FenceWordPins { pins }
   var gpuFenceWorkerThread: UInt64 { 1 }
+  var gpuSharedVirtualInvalidation: GpuSharedVirtualInvalidation { invalidation }
 
   // Invariant: `graph` is pinned initialized storage for the machine's life.
   func withGpuFenceWaitDonation<R>(_ body: (borrowing WaitDonation) -> R) -> R {
@@ -111,13 +122,26 @@ public func probe(
   memory: UnsafePointer<MemoryComposition>,
   donation: FenceDonation,
   pins: FenceWordPins,
+  entries: UnsafeMutableBufferPointer<GpuSharedVirtualInvalidationEntry>,
+  iommu: UnsafeMutablePointer<ProbeIommu>,
   object: UnsafePointer<ObjectHeader>,
   lent: UnsafeMutablePointer<UInt8>
 ) -> UInt32 {
+  let invalidation = GpuSharedVirtualInvalidation(entries: entries)
   let machine = ProbeMachine(
     donation: donation, pins: pins, scheduler: ProbeScheduler(lent: lent),
-    graph: graph, memory: memory)
+    graph: graph, memory: memory, invalidation: invalidation)
   var status = machine.completionThread(group: 7, register: true)
+  let invalidate: GpuSharedVirtualInvalidate = { raw, group, pasid, base, size in
+    unsafe raw.assumingMemoryBound(to: ProbeIommu.self).pointee.invalidateRange(
+      group: group, pasid: pasid, base: base, size: size)
+  }
+  if !invalidation.register(
+    group: 7, context: UnsafeMutableRawPointer(iommu), invalidate: invalidate)
+  { status &+= 1 }
+  if !machine.invalidateDeviceTranslations(device: 7, pasid: 1, base: 0, size: 4096) {
+    status &+= 2
+  }
   machine.donate(fence: 9, group: 7, priority: 5)
   _ = machine.gpuFenceLendingScheduler.baseClass(of: 1)
   machine.gpuFenceLendingScheduler.lend(1, class: nil)

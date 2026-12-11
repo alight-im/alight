@@ -137,6 +137,15 @@ public struct MachineIommuAttachmentSet {
           admit(.deviceTree(controllerNode: controllerNode), requester: streamId)
         case .iortStream(let unit, let streamId):
           admit(.iort(unit: unit), requester: streamId)
+        case .iortPlatformStreams(let streams):
+          // A platform device may generate any stream of its component, so
+          // every one is a requester the unit must translate before the
+          // slot is enabled. An empty expansion is affirmative evidence of
+          // no translated DMA: the device cannot be attached.
+          if streams.isEmpty { missing.append(member) }
+          for stream in streams {
+            admit(.iort(unit: stream.unit), requester: stream.streamId)
+          }
         case .vtdRequester(let unit, let requester):
           admit(.vtd(unit: unit), requester: UInt32(requester))
         case .ivrsDeviceIndex(let unit, let deviceIndex):

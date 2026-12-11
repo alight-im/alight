@@ -186,7 +186,7 @@ public struct ArmVirtualGICVMControl: Equatable, Sendable {
   /// by the hypervisor.
   @_semantics("tarwin.context.any")
   public init?(rawValue: UInt64) {
-    guard rawValue >> 32 == 0, rawValue & 0x0003_ffe0 == 0 else { return nil }
+    guard rawValue >> 32 == 0, rawValue & 0x0003_fde0 == 0 else { return nil }
     self.rawValue = rawValue
   }
 

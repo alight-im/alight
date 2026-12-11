@@ -3,7 +3,7 @@ import TarwinDevice
 /// The aligned end of a range `invalidateRange` may spend granules on, or
 /// nil when its shape cannot be a memory-revocation range.
 @inline(__always)
-private func sharedVirtualRangeEnd(base: UInt64, size: UInt64) -> UInt64? {
+func sharedVirtualRangeEnd(base: UInt64, size: UInt64) -> UInt64? {
   guard size != 0, base & 4095 == 0, size & 4095 == 0, base <= UInt64.max - size else { return nil }
   return base + size
 }

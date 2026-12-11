@@ -1111,6 +1111,208 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(try XCTUnwrap(inventory.device(pci(0, 0))).group)
   }
 
+  // MARK: ACPI IORT named-component platform coverage
+
+  /// One host whose IORT carries the given nodes beside one SMMUv3 unit,
+  /// with the unit's table-relative start reported to the test.
+  private func iortPlatformHost(
+    _ make: ([Int]) -> [[UInt8]], unit: inout UInt64
+  ) -> MachinePciHost {
+    var offset = UInt64(0)
+    let host = iortHost { starts in
+      offset = UInt64(starts[0])
+      return make(starts)
+    }
+    unit = offset
+    return host
+  }
+
+  /// A platform device whose namespace path matches a named component byte
+  /// for byte is covered by the component's complete output streams, and
+  /// the attachment composition attaches exactly those requesters at the
+  /// translating unit.
+  func testIortNamedComponentStreamsCoverThePlatformDevice() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortNamedComponent(
+          name: "\\_SB_.ETH0",
+          mappings: [
+            iortMapping(0, 4, 0x8000, starts[0]),
+            iortMapping(4, 2, 0x9000, starts[0]),
+          ]),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let device = firmwareDevice(50, nil, "\\_SB_.ETH0", memory: [DeviceRange(base: 0xa000_0000, length: 0x1000)])
+    let inventory = try enumerateMachine(
+      firmware: [device], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.iommuTranslations[.firmware(50)],
+      .iortPlatformStreams([
+        MachineIortPlatformStream(unit: unit, streamId: 0x8000),
+        MachineIortPlatformStream(unit: unit, streamId: 0x8001),
+        MachineIortPlatformStream(unit: unit, streamId: 0x8002),
+        MachineIortPlatformStream(unit: unit, streamId: 0x8003),
+        MachineIortPlatformStream(unit: unit, streamId: 0x9000),
+        MachineIortPlatformStream(unit: unit, streamId: 0x9001),
+      ]))
+    let published = try XCTUnwrap(inventory.device(.firmware(50)))
+    let group = try XCTUnwrap(published.group)
+    guard case .attach(let plan) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("covered platform device has no attachment plan") }
+    XCTAssertEqual(plan.unit, .iort(unit: unit))
+    XCTAssertEqual(plan.requesters, [0x8000, 0x8001, 0x8002, 0x8003, 0x9000, 0x9001])
+  }
+
+  /// Byte-exact association: a device whose path differs in one byte is not
+  /// the component's device, however similar the names look.
+  func testIortNamedComponentAssociationIsByteExact() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortNamedComponent(
+          name: "\\_SB_.ETH0", mappings: [iortMapping(0, 1, 0x8000, starts[0])]),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [firmwareDevice(50, nil, "\\_SB_.ETH1")], hosts: [host], access: &sim,
+      stableIdentity: identities())
+    XCTAssertNil(inventory.iommuTranslations[.firmware(50)])
+  }
+
+  /// Two platform devices firmware delivers as one stream of one unit are
+  /// inseparable: either may generate the transaction, so the translation
+  /// unit cannot tell their DMA apart.
+  func testIortPlatformDevicesSharingAStreamAreInseparable() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortNamedComponent(
+          name: "\\_SB_.DMA0", mappings: [iortMapping(0, 1, 0x8000, starts[0])]),
+        iortNamedComponent(
+          name: "\\_SB_.DMA1", mappings: [iortMapping(0, 1, 0x8000, starts[0])]),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [
+        firmwareDevice(50, nil, "\\_SB_.DMA0"),
+        firmwareDevice(51, nil, "\\_SB_.DMA1"),
+      ], hosts: [host], access: &sim, stableIdentity: identities())
+    let first = try XCTUnwrap(inventory.device(.firmware(50)))
+    let second = try XCTUnwrap(inventory.device(.firmware(51)))
+    XCTAssertNotNil(first.group)
+    XCTAssertEqual(first.group, second.group)
+  }
+
+  /// A component with no DMA rows is affirmative evidence the device has no
+  /// translated DMA: the exact empty coverage is published, and the
+  /// attachment composition refuses the device rather than guessing streams.
+  func testIortNamedComponentWithoutRowsCannotAttach() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortNamedComponent(name: "\\_SB_.SPI0"),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [firmwareDevice(50, nil, "\\_SB_.SPI0")], hosts: [host], access: &sim,
+      stableIdentity: identities())
+    XCTAssertEqual(inventory.iommuTranslations[.firmware(50)], .iortPlatformStreams([]))
+    let published = try XCTUnwrap(inventory.device(.firmware(50)))
+    let group = try XCTUnwrap(published.group)
+    guard case .refuse(let refusal) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("rowless platform device must not attach") }
+    XCTAssertEqual(refusal.missingTranslations, [.firmware(50)])
+  }
+
+  /// Overlapping rows malformed the component alone: its device is
+  /// uncovered, while a well-formed sibling component still covers its own.
+  func testIortMalformedNamedComponentUncoversOnlyItsOwnDevice() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortNamedComponent(
+          name: "\\_SB_.BAD0",
+          mappings: [
+            iortMapping(0, 4, 0x8000, starts[0]),
+            iortMapping(2, 4, 0x9000, starts[0]),
+          ]),
+        iortNamedComponent(
+          name: "\\_SB_.OK0", mappings: [iortMapping(0, 1, 0x8000, starts[0])]),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [
+        firmwareDevice(50, nil, "\\_SB_.BAD0"),
+        firmwareDevice(51, nil, "\\_SB_.OK0"),
+      ], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertNil(try XCTUnwrap(inventory.device(.firmware(50))).group)
+    XCTAssertNotNil(try XCTUnwrap(inventory.device(.firmware(51))).group)
+  }
+
+  /// A row covering more identifiers than the expansion bound cannot be
+  /// partial coverage: the device publishes no translation evidence at all.
+  func testIortNamedComponentPastTheStreamBoundIsUncovered() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortNamedComponent(
+          name: "\\_SB_.WIDE",
+          mappings: [
+            iortMapping(0, UInt64(maximumMachineIortPlatformStreams) + 1, 0, starts[0])
+          ]),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [firmwareDevice(50, nil, "\\_SB_.WIDE")], hosts: [host], access: &sim,
+      stableIdentity: identities())
+    XCTAssertNil(inventory.iommuTranslations[.firmware(50)])
+    XCTAssertNil(try XCTUnwrap(inventory.device(.firmware(50))).group)
+  }
+
+  /// Streams of distinct units are never aliases, so a platform device
+  /// whose rows terminate at two units is a mixed-unit refusal exactly as
+  /// the device-tree mixed evidence is.
+  func testIortPlatformDeviceSpanningTwoUnitsIsRefused() throws {
+    var unit = UInt64(0)
+    let host = iortPlatformHost({ starts in
+      [
+        iortSmmuv3(),
+        iortSmmuv3(base: 0x0000_0002_b402_0000),
+        iortNamedComponent(
+          name: "\\_SB_.MIXD",
+          mappings: [
+            iortMapping(0, 1, 0x8000, starts[0]),
+            iortMapping(1, 1, 0x8000, starts[1]),
+          ]),
+      ]
+    }, unit: &unit)
+    var sim = SimMachine()
+    let inventory = try enumerateMachine(
+      firmware: [firmwareDevice(50, nil, "\\_SB_.MIXD")], hosts: [host], access: &sim,
+      stableIdentity: identities())
+    let published = try XCTUnwrap(inventory.device(.firmware(50)))
+    let group = try XCTUnwrap(published.group)
+    guard case .refuse(let refusal) = MachineIommuAttachmentSet(inventory: inventory)
+      .decision(forGroup: group)
+    else { return XCTFail("mixed-unit platform device must not attach") }
+    XCTAssertTrue(refusal.mixedUnits)
+  }
+
   // MARK: ACPI DMAR coverage composition
 
   /// One segment-zero host carrying the machine's validated DMAR as its

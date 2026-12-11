@@ -613,8 +613,64 @@ public enum MachineIommuTranslation: Equatable, Sendable {
   case deviceTreeStream(controllerNode: UInt64, streamId: UInt32)
   case deviceTreeSpecifiers([FirmwareIommuSpecifier])
   case iortStream(unit: UInt64, streamId: UInt32)
+  case iortPlatformStreams([MachineIortPlatformStream])
   case vtdRequester(unit: UInt64, requester: UInt16)
   case ivrsDeviceIndex(unit: UInt64, deviceIndex: UInt16)
+}
+
+/// One output stream an IORT named component may generate: the
+/// table-relative unit and the exact stream identifier the unit programs
+/// for the platform device's DMA. Platform bindings cannot name which
+/// device-local input identifier a transaction used, so enumeration
+/// attaches the complete output evidence of the component's validated DMA
+/// rows rather than one translated input.
+public struct MachineIortPlatformStream: Equatable, Hashable, Sendable {
+  public let unit: UInt64
+  public let streamId: UInt32
+
+  public init(unit: UInt64, streamId: UInt32) {
+    self.unit = unit
+    self.streamId = streamId
+  }
+}
+
+/// The most output streams enumeration expands for one IORT named
+/// component. Real platform devices carry a handful of rows; this separate
+/// bound keeps one bloated table row from sizing kernel memory beyond a
+/// dense machine's plausible stream population. A component whose rows
+/// would expand past it publishes no translation evidence at all, because
+/// partial stream coverage would grant fewer requesters than the device
+/// can use.
+public let maximumMachineIortPlatformStreams = 4096
+
+/// The sorted, duplicate-free output streams of one validated IORT named
+/// component, or nil when the component is malformed or would expand past
+/// the expansion bound. A usable component with no DMA rows expands to an
+/// empty list: affirmative firmware evidence that the device has no
+/// translated DMA, exactly as a decoded empty device-tree specifier list
+/// is. Coincident output streams of disjoint input rows are one stream:
+/// they are the same transaction identity at the same unit.
+func machineIortPlatformStreams(_ component: FirmwareIortNamedComponent)
+  -> [MachineIortPlatformStream]?
+{
+  guard !component.malformed else { return nil }
+  var total: UInt64 = 0
+  for row in component.rows {
+    total += row.single ? 1 : UInt64(row.idCount)
+    guard total <= UInt64(maximumMachineIortPlatformStreams) else { return nil }
+  }
+  var streams = Set<MachineIortPlatformStream>()
+  for row in component.rows {
+    let count: UInt32 = row.single ? 1 : row.idCount
+    for displacement in 0..<count {
+      streams.insert(
+        MachineIortPlatformStream(unit: row.unit, streamId: row.outputBase &+ displacement))
+    }
+  }
+  return streams.sorted {
+    if $0.unit != $1.unit { return $0.unit < $1.unit }
+    return $0.streamId < $1.streamId
+  }
 }
 
 public struct MachineInventory: Equatable {
@@ -1052,6 +1108,51 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     }
   }
 
+  // IORT named components are the ACPI platform-device form of the same
+  // per-device evidence: the component's object name is the device's
+  // canonical namespace path byte for byte, and a platform binding cannot
+  // name which device-local input identifier a transaction used, so the
+  // complete validated output streams of the component are the device's
+  // coverage. One machine carries one IORT, carried here by every host the
+  // table covers; the first host's copy is the same validated evidence.
+  // Objects accompanying a PCI function are not platform devices and never
+  // match. A malformed component, one covering nothing and one expanding
+  // past the stream bound all publish no translation evidence, so the
+  // attachment composition refuses the device rather than granting fewer
+  // requesters than it can use.
+  var iortStreams: [Int: [MachineIortPlatformStream]] = [:]
+  var malformedIortStreams = Set<Int>()
+  var firstIortTable: FirmwareIortSet?
+  for host in hosts {
+    if case .iort(let table) = host.iommu {
+      firstIortTable = table
+      break
+    }
+  }
+  if let table = firstIortTable {
+    // The set's own index excludes malformed components so consumers never
+    // attach partial evidence; enumeration instead needs the distinction,
+    // because malformed evidence of coverage is a stricter refusal than no
+    // evidence at all. Names are unique table-wide, so one exact pass
+    // indexes every component, malformed or not.
+    var componentByName: [[UInt8]: FirmwareIortNamedComponent] = [:]
+    componentByName.reserveCapacity(table.namedComponents.count)
+    for component in table.namedComponents where !component.objectName.isEmpty {
+      componentByName[component.objectName] = component
+    }
+    for (index, device) in firmware.enumerated() {
+      guard !absent[index], companionOf[index] == nil,
+        let component = componentByName[device.path]
+      else { continue }
+      guard let streams = machineIortPlatformStreams(component) else {
+        malformedIortStreams.insert(index)
+        continue
+      }
+      iortStreams[index] = streams
+      iommuTranslations[.firmware(device.id)] = .iortPlatformStreams(streams)
+    }
+  }
+
   var unionParent = Array(firmware.indices)
   func unionFind(_ index: Int) -> Int {
     if unionParent[index] == index { return index }
@@ -1089,6 +1190,20 @@ public func enumerateMachine<A: PciEnumerationAccess>(
         unionDevices(first, index)
       } else {
         firstStreamDevice[key] = index
+      }
+    }
+  }
+  // Two platform devices firmware delivers as one stream of one unit are
+  // inseparable however the rest of their evidence looks, exactly as for
+  // device-tree specifiers: either may generate the transaction, so the
+  // translation unit cannot tell their DMA apart.
+  var firstIortStreamDevice: [MachineIortPlatformStream: Int] = [:]
+  for (index, streams) in iortStreams.sorted(by: { $0.key < $1.key }) {
+    for stream in streams {
+      if let first = firstIortStreamDevice[stream] {
+        unionDevices(first, index)
+      } else {
+        firstIortStreamDevice[stream] = index
       }
     }
   }
@@ -1132,7 +1247,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     let usable = !device.kernelOwned && !device.unusable
     if device.kernelOwned { kernelRanges.append(contentsOf: device.memory) }
     var group: UInt64?
-    if usable && !malformedSpecifiers.contains(index) {
+    if usable && !malformedSpecifiers.contains(index) && !malformedIortStreams.contains(index) {
       let root = unionFind(index)
       if let existing = componentGroup[root] {
         group = existing
