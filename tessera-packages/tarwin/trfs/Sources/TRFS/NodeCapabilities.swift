@@ -779,8 +779,8 @@ public struct TrfsNamespace {
     return .success(count)
   }
 
-  /// File.allocate: preallocate, punch a hole, or zero a range. The operation
-  /// requires Write because it mutates allocation or data even when EOF does
+  /// File.allocate: preallocate, punch a hole, or zero a nonzero range. The
+  /// operation requires Write because it mutates allocation or data even when EOF does
   /// not move. The namespace boundary rejects ranges beyond the composing
   /// maximum file size before any page can be published.
   // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
@@ -791,13 +791,11 @@ public struct TrfsNamespace {
   ) -> TrfsNamespaceError? {
     if let error = valid(file: file) { return error }
     guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
-    guard options & ~TrfsAllocateOptions.mask == 0,
+    guard length != 0, options & ~TrfsAllocateOptions.mask == 0,
       options & TrfsAllocateOptions.punchHole == 0
         || options & TrfsAllocateOptions.zeroRange == 0
     else { return .invalidArgument }
-    if length != 0 {
-      guard length <= UInt64.max - offset, offset + length <= limit else { return .outOfRange }
-    }
+    guard length <= UInt64.max - offset, offset + length <= limit else { return .outOfRange }
     return unsafe TrfsFileData.allocate(
       volume: &volumeIO, file: file.object, offset: offset, length: length,
       options: options, mergePage: mergePage)

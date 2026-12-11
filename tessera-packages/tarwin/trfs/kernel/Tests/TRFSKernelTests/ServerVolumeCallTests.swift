@@ -468,9 +468,12 @@ final class ServerVolumeCallTests: XCTestCase {
     // The server saw the request once per call, with the wire's encoding.
     XCTAssertEqual(server.seen.filter { $0.op == .allocate }.count, 3)
     XCTAssertEqual(server.seen.last { $0.op == .allocate }?.inputBytes, 12)
-    // Both hole and zero in one call is invalid; a read-only handle is
-    // refused before anything is submitted.
+    // Both hole and zero in one call and an empty range are invalid; a
+    // read-only handle is refused before anything is submitted.
+    let allocationsBefore = server.seen.filter { $0.op == .allocate }.count
     XCTAssertNotEqual(c.submit(TarwinCall.fileAllocate, [file, 0, 1, 3]).error, 0)
+    XCTAssertNotEqual(c.submit(TarwinCall.fileAllocate, [file, 0, 0, 0]).error, 0)
+    XCTAssertEqual(server.seen.filter { $0.op == .allocate }.count, allocationsBefore)
     let reader = open(&c, lookup(&c, root, "data").result0, mode: TrfsOpenMode.read).result0
     XCTAssertNotEqual(refusal(&c, TarwinCall.fileAllocate, [reader, 0, 1, 0]), 0)
   }

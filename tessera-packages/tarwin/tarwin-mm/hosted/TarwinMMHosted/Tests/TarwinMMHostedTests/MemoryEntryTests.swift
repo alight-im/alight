@@ -1,8 +1,60 @@
-#if os(macOS)
-import Darwin
 import Testing
 import TarwinMMHosted
 
+#if os(macOS)
+import Darwin
+#endif
+
+@Test func positivePartialAnonymousRequestsRoundToWholeZeroedPages() throws {
+  let oneByte = try HostedMemoryEntry.anonymous(size: 1)
+  #expect(oneByte.size == hostedPageSize)
+  let oneByteMapping = try oneByte.mapLocally(protection: [.read, .write])
+  let oneByteBase = try #require(UnsafeRawPointer(bitPattern: UInt(oneByteMapping.address)))
+  #expect(UnsafeRawBufferPointer(start: oneByteBase, count: Int(oneByte.size)).allSatisfy { $0 == 0 })
+
+  let pastOnePage = try HostedMemoryEntry.anonymous(size: hostedPageSize + 1)
+  #expect(pastOnePage.size == 2 * hostedPageSize)
+  let pastOnePageMapping = try pastOnePage.mapLocally(protection: [.read, .write])
+  let pastOnePageBase = try #require(UnsafeRawPointer(bitPattern: UInt(pastOnePageMapping.address)))
+  #expect(
+    UnsafeRawBufferPointer(start: pastOnePageBase, count: Int(pastOnePage.size)).allSatisfy {
+      $0 == 0
+    })
+
+  let exact = try HostedMemoryEntry.anonymous(size: hostedPageSize)
+  #expect(exact.size == hostedPageSize)
+  let purgeable = try HostedPurgeableMemory(size: 1)
+  #expect(purgeable.entry.size == hostedPageSize)
+}
+
+@Test func anonymousRejectsEmptyAndUnroundableSizes() {
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try HostedMemoryEntry.anonymous(size: 0)
+  }
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try HostedMemoryEntry.anonymous(size: UInt64.max)
+  }
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try HostedMemoryEntry.anonymous(size: UInt64.max - hostedPageSize + 2)
+  }
+}
+
+@Test func restrictedViewsRequireWholeNonEmptyPages() throws {
+  let entry = try HostedMemoryEntry.anonymous(size: 2 * hostedPageSize)
+  let tail = try entry.restricted(to: .read, offset: hostedPageSize, size: hostedPageSize)
+  #expect(tail.size == hostedPageSize)
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try entry.restricted(to: .read, offset: 0, size: 0)
+  }
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try entry.restricted(to: .read, offset: 0, size: 1)
+  }
+  #expect(throws: HostedMemoryError.invalidRange) {
+    try entry.restricted(to: .read, offset: hostedPageSize / 2, size: hostedPageSize)
+  }
+}
+
+#if os(macOS)
 @Test func restrictedEntryUsesSamePagesWithoutGrantingWrite() throws {
   let entry = try HostedMemoryEntry.anonymous(size: hostedPageSize)
   let writer = try entry.mapLocally(protection: [.read, .write])

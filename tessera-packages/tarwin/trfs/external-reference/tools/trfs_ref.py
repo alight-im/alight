@@ -128,6 +128,13 @@ def anchors(image):
         found.append((generation, tail, parse_ref(sector, 32)))
     if not found:
         raise Damage("no valid anchor")
+    if len(found) == 2:
+        first, second = sorted(found)
+        if second[1] < first[1]:
+            # The first-unused sector is append-only evidence.  A newer
+            # generation must never move it backward, even though branch
+            # rollback may select an older head at the same high-water mark.
+            raise Damage("newer anchor moves the high-water mark backward")
     return max(found, key=lambda a: a[0])
 
 
@@ -180,7 +187,11 @@ def parse_record(image, index, sector, before):
             raise Damage(f"record {index}: malformed page mapping")
         image.deref(blob, before=index, what=f"record {index} page", use="file page")
     elif tag == 4:
-        if value != 0 or subtype != 0 or name_length != 0 or not empty_ref(blob):
+        # A barrier key is one past the greatest page index whose byte offset
+        # is representable in the format's 64-bit byte positions.  Beyond
+        # that the key cannot mean a page boundary TRFS can address.
+        if (value != 0 or subtype != 0 or name_length != 0 or not empty_ref(blob)
+                or key > MASK64 // SECTOR + 1):
             raise Damage(f"record {index}: malformed truncate barrier")
     else:
         if subtype != 0 or name_length != 0 or not empty_ref(blob):

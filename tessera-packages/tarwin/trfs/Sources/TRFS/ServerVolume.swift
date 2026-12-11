@@ -711,8 +711,8 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     }
   }
 
-  /// Preallocate, punch a hole in or zero `length` bytes of the file `node`
-  /// at `offset` (Appendix A.5, decision ST-084): the input share is the
+  /// Preallocate, punch a hole in or zero nonzero `length` bytes of the file
+  /// `node` at `offset` (Appendix A.5, decision ST-084): the input share is the
   /// length and the options of LibTessera's `AllocateOptions`. A server
   /// whose backing file system cannot perform the option answers
   /// unsupported.

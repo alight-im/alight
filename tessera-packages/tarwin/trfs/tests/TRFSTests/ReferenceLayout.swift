@@ -112,6 +112,21 @@ final class ReferenceLayoutTests: XCTestCase {
     return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
   }
 
+  /// A minimal chain volume whose head is one truncate barrier at `key`.
+  private func syntheticTruncateImage(key: UInt64) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 4)
+    let inode = record(object: 2, key: 0, value: 0, tag: 2, subtype: 1)
+    sectors[2] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let head = record(
+      object: 2, key: key, value: 0, tag: 4, subtype: 0,
+      previous: (2, inodeDigest))
+    sectors[3] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 3, tail: 4, sectors: 4, head: (3, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
   /// A minimal chain volume with sector 4 reserved as the file's extent.
   /// `pageSector` chooses whether its one file page is independent data
   /// (sector 3) or reuse inside that extent (sector 4).
@@ -489,5 +504,70 @@ final class ReferenceLayoutTests: XCTestCase {
     XCTAssertNotEqual(
       refused.0, 0,
       "a valid writer's move check can never publish a directory parent cycle")
+  }
+
+  func testPythonFormatReferenceRejectsABackwardHighWaterMark() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-high-water-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let base = syntheticChainImage(pageSector: 3)
+
+    func imageWithNewerAnchor(tail: UInt64) -> Data {
+      var image = base.image
+      let newer = anchor(generation: 4, tail: tail, sectors: 6, head: (4, base.root))
+      image.replaceSubrange(0..<4096, with: newer)
+      return image
+    }
+
+    let controlURL = temporary.appendingPathComponent("control.img")
+    try imageWithNewerAnchor(tail: 6).write(to: controlURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: controlURL, expect: expectURL, root: hex(base.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let backwardURL = temporary.appendingPathComponent("backward.img")
+    try imageWithNewerAnchor(tail: 5).write(to: backwardURL)
+    let refused = try runChecker(
+      python: python, script: script, image: backwardURL, expect: expectURL, root: hex(base.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "a newer anchor must not move the append-only high-water mark backward")
+  }
+
+  func testPythonFormatReferenceRejectsAnUnrepresentableTruncateBarrier() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-truncate-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let boundary = UInt64.max / 4096 + 1
+
+    let control = syntheticTruncateImage(key: boundary)
+    let controlURL = temporary.appendingPathComponent("control.img")
+    try control.image.write(to: controlURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: controlURL, expect: expectURL, root: hex(control.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let malformed = syntheticTruncateImage(key: boundary + 1)
+    let malformedURL = temporary.appendingPathComponent("malformed.img")
+    try malformed.image.write(to: malformedURL)
+    let refused = try runChecker(
+      python: python, script: script, image: malformedURL, expect: expectURL, root: hex(malformed.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "a truncate barrier beyond every representable page boundary must be damage")
   }
 }

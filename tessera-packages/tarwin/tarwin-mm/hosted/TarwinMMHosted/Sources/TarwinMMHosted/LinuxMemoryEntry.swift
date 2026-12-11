@@ -112,13 +112,17 @@ public final class HostedMemoryEntry {
     self.objectOffset = objectOffset
   }
 
+  /// Anonymous zero-filled backing of at least `size` bytes. Positive
+  /// partial-page requests round up to whole hosted pages; the entry's size is
+  /// that rounded page extent, whose bytes are all initially zero. Zero and
+  /// requests whose rounding overflows remain invalid.
   public static func anonymous(size: UInt64, purgeable: Bool = false) throws -> HostedMemoryEntry {
-    guard size > 0, size % hostedPageSize == 0, size <= UInt64(Int.max) else {
+    guard let rounded = hostedAnonymousMemorySize(size), rounded <= UInt64(Int.max) else {
       throw HostedMemoryError.invalidRange
     }
     let rw: HostedProtection = [.read, .write]
-    let object = try Identity(size: size, protection: rw)
-    let entry = HostedMemoryEntry(size: size, protection: rw, object: object, objectOffset: 0)
+    let object = try Identity(size: rounded, protection: rw)
+    let entry = HostedMemoryEntry(size: rounded, protection: rw, object: object, objectOffset: 0)
     if purgeable {
       entry.object.purgeable = try HostedPurgeableState(mapping: entry.mapLocally(protection: rw))
     }
@@ -130,7 +134,9 @@ public final class HostedMemoryEntry {
   }
 
   public func restricted(to protection: HostedProtection, offset: UInt64, size: UInt64) throws -> HostedMemoryEntry {
-    guard offset % hostedPageSize == 0, offset <= self.size, size <= self.size - offset else {
+    guard offset % hostedPageSize == 0, offset <= self.size, size != 0,
+      size % hostedPageSize == 0, size <= self.size - offset
+    else {
       throw HostedMemoryError.invalidRange
     }
     guard protection.isValid, !protection.isEmpty, protection.isSubset(of: self.protection) else {

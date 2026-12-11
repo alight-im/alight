@@ -105,7 +105,8 @@ extension Host.Machine: MemoryPressureHost {
   }
   func reclamationWaitInterrupted() -> Bool { host.pressureLog.interrupted }
   func collectMemoryAccesses() -> Bool {
-    host.memory.pointee.collectMemoryAccesses(translations: host.translations)
+    guard host.memoryAccessCollectionSucceeds else { return false }
+    return host.memory.pointee.collectMemoryAccesses(translations: host.translations)
   }
   func panicOnlySystemCriticalProcessesRemain() -> Never {
     fatalError("only system-critical processes remain")
@@ -295,6 +296,10 @@ final class Host: @unchecked Sendable {
   let pressureLog = PressureLog()
   var entitlements: UInt64 = 0
   var entropySeeded = true
+  /// Whether the machine's translation scan reports access evidence to the
+  /// memory owner. Tests flip it to prove that a transient scan refusal
+  /// blocks only aging epochs, never unrelated reclamation between epochs.
+  var memoryAccessCollectionSucceeds = true
   /// The fixture's process-wide answer to active user memory tagging. The
   /// copy primitive below ignores the logical tag bits just as tagged-memory
   /// hardware does for address translation, while the memory owner validates

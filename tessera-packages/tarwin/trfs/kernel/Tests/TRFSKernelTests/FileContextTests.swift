@@ -383,6 +383,7 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(read(&c, copy, 64, at: 0).1, Array("the quick".utf8) + [0, 0, 0])
     XCTAssertEqual(c.submit(TarwinCall.fileAllocate, [copy, 4, 5, 2]).error, 0)
     XCTAssertEqual(read(&c, copy, 9, at: 0).1, Array("the ".utf8) + [0, 0, 0, 0, 0])
+    XCTAssertNotEqual(c.submit(TarwinCall.fileAllocate, [copy, 4, 0, 2]).error, 0)
     // A read-only File changes nothing.
     let reader = open(&c, lookup(&c, root, "c").result0, mode: 1).result0
     XCTAssertEqual(c.call(TarwinCall.fileResize, [reader, 0, c.port, 1]).status, status(4))

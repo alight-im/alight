@@ -58,8 +58,9 @@ public protocol WritableVolume: AnyObject {
   func listXattr(_ id: UInt64) throws -> [[UInt8]]
   /// Removes one extended attribute.
   func removeXattr(_ id: UInt64, name: [UInt8]) throws
-  /// Preallocates, punches or zeroes `length` bytes at `offset` without
-  /// changing the file's length. The options are LibTessera's allocate bits.
+  /// Preallocates, punches or zeroes nonzero `length` bytes at `offset`
+  /// without changing the file's length. The options are LibTessera's
+  /// allocate bits.
   func allocate(_ id: UInt64, at offset: UInt64, length: UInt64, options: UInt32) throws
   /// Makes the contents of regular file `destination` the contents of
   /// regular file `source`, sharing backing underneath the server where the

@@ -112,9 +112,9 @@ public enum TrfsFileData {
     return total
   }
 
-  /// Allocate, punch or zero one byte range without changing EOF. TRFS v1
-  /// has no interior extent deletion or space reclamation, so punch-hole and
-  /// zero-range both publish canonical zero pages over the live byte range;
+  /// Allocate, punch or zero one nonzero byte range without changing EOF.
+  /// TRFS v1 has no interior extent deletion or space reclamation, so
+  /// punch-hole and zero-range both publish canonical zero pages over the live byte range;
   /// preallocation publishes full zero pages only for holes. Existing nonzero
   /// data is never rewritten by preallocation. Each allocate operation is one
   /// anchor transaction, however many holes or pages it covers.
@@ -127,10 +127,9 @@ public enum TrfsFileData {
       options & ~TrfsAllocateOptions.mask == 0,
       options & TrfsAllocateOptions.punchHole == 0
         || options & TrfsAllocateOptions.zeroRange == 0,
-      length == 0 || length <= UInt64.max - offset,
+      length != 0, length <= UInt64.max - offset,
       let root = volume.snapshot, let size = volume.length(file, in: root)
     else { return false }
-    if length == 0 { return true }
     volume.beginMutation()
     let end = offset + length
     if options == 0 {

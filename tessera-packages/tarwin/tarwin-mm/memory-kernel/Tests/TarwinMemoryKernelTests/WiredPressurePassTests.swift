@@ -172,6 +172,141 @@ final class WiredPressurePassTests: XCTestCase {
     XCTAssertEqual(client.read(object, offset: 0, count: 512), compressibleWords(0x5150))
   }
 
+  /// Volatile memory is the ladder's first means in the wired composition:
+  /// the pass discards the object-granular backing before compression, the
+  /// directed translation is withdrawn first, and a later read materializes
+  /// zeroes rather than the discarded bytes.
+  func testWiredPassPurgesVolatileMemoryBeforeCompression() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    let watermarks = ReclaimWatermarks(critical: 8, warning: 16, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1, options: MemoryCallConstants.optionDiscardable).first
+    XCTAssertEqual(client.write(object, offset: 0, compressibleWords(0x51a0)), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(directed(host, client, base, .write, director: ownership.directorPointer.pointee), .resume)
+    XCTAssertNotNil(host.translation(client.process, base))
+
+    let step = pressure.step()
+
+    XCTAssertEqual(step.pressure.work, .reclaimed(.purgeVolatile))
+    guard let pass = step.measuredPass else { return XCTFail("no measured pass evidence") }
+    XCTAssertEqual(pass.purged, 1)
+    XCTAssertEqual(pass.compressed, 0)
+    XCTAssertNil(host.translation(client.process, base))
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), [UInt64](repeating: 0, count: 512))
+  }
+
+  /// A scan refusal is not a memory-production outage. Once the pass clock is
+  /// between aging epochs, the same step can still purge volatile memory: no
+  /// aging occurs in that pass, so missing access evidence cannot make hot
+  /// memory cold by mistake.
+  func testAccessCollectionFailureDoesNotStopReclaimBetweenAgingEpochs() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    // Relaxed memory ages every fourth pass. The first successful step opens
+    // the initial epoch; the second step is between epochs.
+    let watermarks = ReclaimWatermarks(critical: 1, warning: 2, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    XCTAssertEqual(pressure.step().measuredPass?.ranAgingEpoch, true)
+
+    var client = Client(host)
+    let object = client.create(pages: 1, options: MemoryCallConstants.optionDiscardable).first
+    XCTAssertEqual(client.write(object, offset: 0, compressibleWords(0x51b0)), 0)
+    host.memoryAccessCollectionSucceeds = false
+
+    let step = pressure.step()
+
+    guard let pass = step.measuredPass else { return XCTFail("between-epoch pass refused") }
+    XCTAssertFalse(pass.ranAgingEpoch)
+    XCTAssertEqual(pass.purged, 1)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), [UInt64](repeating: 0, count: 512))
+  }
+
+  /// When the clock itself would open an epoch, the same scan refusal stops
+  /// the pass before memory ownership changes. The clock does not advance
+  /// behind the refused epoch and the next successful collection retries it.
+  func testAccessCollectionFailureBlocksAnAgingEpochBeforeMutation() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    let watermarks = ReclaimWatermarks(critical: 1, warning: 2, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1, options: MemoryCallConstants.optionDiscardable).first
+    let original = compressibleWords(0x51d0)
+    XCTAssertEqual(client.write(object, offset: 0, original), 0)
+    host.memoryAccessCollectionSucceeds = false
+
+    let refused = pressure.step()
+
+    XCTAssertNil(refused.measuredPass)
+    XCTAssertEqual(ownership.statePointer.pointee.clock.epoch, 0)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
+
+    host.memoryAccessCollectionSucceeds = true
+    let retried = pressure.step()
+    XCTAssertEqual(retried.measuredPass?.ranAgingEpoch, true)
+    XCTAssertEqual(retried.measuredPass?.purged, 1)
+  }
+
+  /// Compressed memory that keeps cooling reaches the swap rung in victim
+  /// order. The aging epochs are the pass clock's own, the ciphertext write
+  /// revokes backing before ownership moves, and reading the object later
+  /// restores exactly the bytes that were written out.
+  func testWiredPassSwapsColdestCompressedMemoryAndRestoresExactBytes() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    // Every pass is critical on this tiny machine, so the pass clock opens an
+    // aging epoch every step and the compressed block reaches the coldest
+    // threshold deterministically.
+    let watermarks = ReclaimWatermarks(critical: 32, warning: 64, target: 128)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1, device: .laptop,
+      compressionColdness: 128, recompressionColdness: 3, swapColdness: 3,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    let original = compressibleWords(0x51c0)
+    XCTAssertEqual(client.write(object, offset: 0, original), 0)
+
+    var compressed = false
+    var swapped = false
+    for _ in 0..<10 {
+      let pass = pressure.step().measuredPass
+      compressed = compressed || pass?.compressed == 1
+      if pass?.swapped == 1 {
+        swapped = true
+        break
+      }
+    }
+
+    XCTAssertTrue(compressed)
+    XCTAssertTrue(swapped)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
+  }
+
   /// A machine with no reclaim candidacy at all is genuine exhaustion: the
   /// measured pass produces nothing, the availability re-read finds every
   /// rung empty and the service escalates to jetsam rather than reporting a

@@ -926,17 +926,17 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       let thresholds = ColdnessThresholds(cold: compressionColdThreshold, coldest: swapColdThreshold)
     {
       // Access evidence must be inside the memory owner before the pass's
-      // aging join reads it: a failed collection skips the whole pass rather
-      // than letting one epoch age hot memory blind. Skipping is never
-      // reclamation exhaustion, so jetsam cannot escalate on a collection
-      // failure.
+      // aging join reads it. The pass itself compares the collection result
+      // with its clock inside the memory serialization: an epoch that would
+      // age blind is refused before mutation, while a pass between epochs
+      // still reclaims because no aging can occur in it. A refused epoch is
+      // never reclamation exhaustion, so jetsam cannot escalate on a
+      // collection failure.
       let collected = unsafe memory.pointee.serialized { host.collectMemoryAccesses() } ?? false
-      if !collected {
-        unsafe state.pointee.measuredPass = nil
-        unsafe state.pointee.measuredMechanism = nil
-      } else if let pass = unsafe memory.pointee.virtPressureMaintenancePass(
+      if let pass = unsafe memory.pointee.virtPressureMaintenancePass(
         ownership: ownership.pointee, watermarks: watermarks,
         swapEnabled: swapAllowed(device), thresholds: thresholds,
+        agingEvidenceCollected: collected,
         translations: host.translations,
         invalidateDevice: { device, pasid, base, size in
           host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)

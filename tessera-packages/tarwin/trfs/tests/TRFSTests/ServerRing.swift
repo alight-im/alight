@@ -49,8 +49,9 @@ final class ServerRingTests: XCTestCase {
     let none = VolumeNode(volume: 0, node: 0)
     let inputShare = FsShare(volume: 10, id: 7, backing: 88, offset: 0, length: 64, writable: false)
     let outputShare = FsShare(volume: 10, id: 8, backing: 99, offset: 0, length: 64, writable: true)
+    let allocationShare = FsShare(volume: 10, id: 9, backing: 77, offset: 0, length: 12, writable: false)
     let shares: (UInt64) -> FsShare? = {
-      $0 == 7 ? inputShare : $0 == 8 ? outputShare : nil
+      $0 == 7 ? inputShare : $0 == 8 ? outputShare : $0 == 9 ? allocationShare : nil
     }
     var publications = 0
     let post: (FsRecord) -> Bool = { _ in
@@ -61,11 +62,16 @@ final class ServerRingTests: XCTestCase {
     XCTAssertFalse(c.begin(.read, root, none, 0, 7, 64, 8, 64, shares, post))
     XCTAssertFalse(c.begin(.write, root, none, 0, 7, 64, 8, 64, shares, post))
     XCTAssertFalse(c.begin(.lookup, root, none, 0, 0, 0, 8, 64, shares, post))
+    XCTAssertFalse(c.begin(.rename, root, root, 0, 7, 64, 0, 0, shares, post))
+    XCTAssertFalse(c.begin(.allocate, root, none, 0, 7, 64, 0, 0, shares, post))
     XCTAssertEqual(publications, 0)
     XCTAssertEqual(c.live, 0)
-    XCTAssertTrue(c.begin(.read, root, none, 0, 0, 0, 8, 64, shares, post))
+    XCTAssertTrue(c.begin(.allocate, root, none, 0, 9, 12, 0, 0, shares, post))
     XCTAssertEqual(publications, 1)
-    XCTAssertTrue(c.finish(2, 1, 3, { _ in true }))
+    XCTAssertTrue(c.finish(2, 1, 0, { _ in true }))
+    XCTAssertTrue(c.begin(.read, root, none, 0, 0, 0, 8, 64, shares, post))
+    XCTAssertEqual(publications, 2)
+    XCTAssertTrue(c.finish(2, 2, 3, { _ in true }))
   }
 
   func testWriteCompletionCountIsBoundedByInputShare() {

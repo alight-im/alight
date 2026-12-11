@@ -259,6 +259,8 @@ final class FileDataTests: XCTestCase {
       volume: &v, file: file, offset: 0, length: 1,
       options: TrfsAllocateOptions.punchHole | TrfsAllocateOptions.zeroRange,
       mergePage: merge))
+    XCTAssertFalse(TrfsFileData.allocate(
+      volume: &v, file: file, offset: 0, length: 0, options: 0, mergePage: merge))
   }
 
   func testPreallocatePublishesZeroPagesWithoutMovingEndOfFile() throws {

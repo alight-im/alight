@@ -134,6 +134,19 @@ public struct KernelMemoryMeasuredPassReport: Equatable, Sendable {
   }
 }
 
+/// Whether the next advance of `clock` at this free-page count opens an
+/// aging epoch. `AgingClock` keeps its started bit private, but epoch zero is
+/// exact evidence for it: the first advance is the only one that does not use
+/// the phase cadence and it raises the epoch to one before returning, so no
+/// started clock can still report epoch zero.
+private func virtPressurePassOpensAgingEpoch(
+  clock: AgingClock, freePages: UInt64, watermarks: ReclaimWatermarks
+) -> Bool {
+  if clock.epoch == 0 { return true }
+  let stride = epochStride(freePages: freePages, watermarks: watermarks)
+  return clock.phase == UInt8.max || clock.phase + 1 >= stride
+}
+
 extension KernelMemorySpace {
   /// Execute one measured pressure-maintenance pass over this memory space
   /// (Tarwin section 13.10.3, decision RC-023): pass-count aging, exact
@@ -158,8 +171,17 @@ extension KernelMemorySpace {
   /// evidence is the memory owner's own count rather than a stale reading
   /// taken outside the lock.
   ///
-  /// Nil means the composition owns no backing or the caller is not a thread
-  /// that may sleep; neither is reclamation exhaustion.
+  /// `agingEvidenceCollected` is the pressure thread's proof that
+  /// processor-walked access bits reached the memory owner before this pass.
+  /// When it is false and the pass clock would open an aging epoch, the pass
+  /// is refused before mutation rather than aging hot memory blind. When the
+  /// clock is between epochs no aging can occur, so reclamation and
+  /// maintenance still run: losing access evidence for that turn must not
+  /// make every means of memory production unavailable under pressure.
+  ///
+  /// Nil means the composition owns no backing, the caller is not a thread
+  /// that may sleep, or missing access evidence blocked an aging epoch;
+  /// none of those is reclamation exhaustion.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised, under the memory lock; `ownership` storage is the caller's for
   // the life of the kernel by its own contract.
@@ -169,16 +191,24 @@ extension KernelMemorySpace {
     watermarks: ReclaimWatermarks,
     swapEnabled: Bool,
     thresholds: ColdnessThresholds,
+    agingEvidenceCollected: Bool = true,
     translations: T,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> VirtPressureMaintenanceReport? {
     let report: VirtPressureMaintenanceReport?? = serialized {
       guard let providers = unsafe composition.pointee.backingProviders else { return nil }
+      let freePages = compositionFreeOrdinaryPages()
+      if !agingEvidenceCollected,
+        virtPressurePassOpensAgingEpoch(
+          clock: unsafe ownership.state.pointee.clock, freePages: freePages, watermarks: watermarks)
+      {
+        return nil
+      }
       let pageSize = UInt64(unsafe composition.pointee.objects.pageSize)
       var cursor = VirtTranslationRevocationCursor()
       let executed = unsafe executeVirtPressureMaintenancePass(
         state: &ownership.state.pointee,
-        freePages: compositionFreeOrdinaryPages(),
+        freePages: freePages,
         watermarks: watermarks,
         swapEnabled: swapEnabled,
         space: unsafe composition.pointee.objects,

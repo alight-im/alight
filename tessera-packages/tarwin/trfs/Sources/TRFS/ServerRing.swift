@@ -122,15 +122,9 @@ public struct FsChannel: ~Copyable {
     let prospective = FsRecord(
       op: op, id: last &+ 1, node: primary.node, other: secondary.node,
       offset: offset, input: input, output: output, inputBytes: inBytes, outputBytes: outBytes)
-    guard fsRequestShapeValid(prospective),
-      (input == 0) == (inBytes == 0),
-      (output == 0) == (outBytes == 0),
-      input == 0 || input != output
-    else { return false }
-    if op == .read && outBytes > 0 && UInt64(outBytes - 1) > .max - offset { return false }
-    if op == .write && inBytes > 0 && offset != .max && UInt64(inBytes - 1) > .max - offset {
-      return false
-    }
+    // Channel admission uses the same operation validity rule as wire decode;
+    // the checks below add only kernel share ownership and conflict rules.
+    guard fsRequestValid(prospective) else { return false }
     func checked(_ id: UInt64, _ len: UInt32, _ writable: Bool) -> FsShare? {
       guard id != 0, let s = resolveShare(id), s.id == id, s.volume == volume, s.backing != 0,
         s.writable == writable, s.length == len, len != 0, UInt64(len - 1) <= .max - s.offset

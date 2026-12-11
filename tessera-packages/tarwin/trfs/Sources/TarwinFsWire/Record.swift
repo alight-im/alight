@@ -108,6 +108,26 @@ public func fsRequestShapeValid(_ record: FsRecord) -> Bool {
     && shareAllowed(shape.output, record.output, record.outputBytes)
 }
 
+/// True when one already-decoded request is a valid A.5 operation shape.
+/// In addition to share direction and range checks, operation-specific wire
+/// facts are part of validity: a rename carries a defined mode in `offset`,
+/// and `allocate` carries exactly its twelve-byte length/options input.
+public func fsRequestValid(_ record: FsRecord) -> Bool {
+  guard record.id != 0, record.node != 0,
+    (record.other != 0) == (record.op == .rename || record.op == .link || record.op == .clone),
+    (record.input == 0) == (record.inputBytes == 0),
+    (record.output == 0) == (record.outputBytes == 0),
+    record.input == 0 || record.input != record.output,
+    record.op != .read || record.outputBytes == 0
+      || UInt64(record.outputBytes - 1) <= .max - record.offset,
+    record.op != .write || record.inputBytes == 0 || record.offset == .max
+      || UInt64(record.inputBytes - 1) <= .max - record.offset,
+    record.op != .rename || FsRenameMode(rawValue: record.offset) != nil,
+    record.op != .allocate || record.inputBytes == 12
+  else { return false }
+  return fsRequestShapeValid(record)
+}
+
 /// The mode of a `rename` request, carried in its offset (Appendix A.5):
 /// no-replace fails when the destination exists, replace displaces an
 /// existing destination file or symbolic link atomically, and exchange
@@ -171,6 +191,10 @@ extension FsRecord {
     r.words[15] = outputBytes
     return r
   }
+  /// Decode one canonical request record. In addition to share direction and
+  /// range checks, operation-specific wire facts are part of the record's
+  /// validity: a rename carries a defined mode in `offset`, and `allocate`
+  /// carries exactly its twelve-byte length/options input.
   public init?(record r: borrowing RingRecord) {
     guard r.words[0] & 0xffff == 1, r.words[1] == 0,
       let op = FsOp(rawValue: UInt16(r.words[0] >> 16))
@@ -184,15 +208,10 @@ extension FsRecord {
     let out = get(r, 12)
     let n = r.words[14]
     let m = r.words[15]
-    guard id != 0, node != 0, (other != 0) == (op == .rename || op == .link || op == .clone),
-      (input == 0) == (n == 0), (out == 0) == (m == 0), input == 0 || input != out,
-      op != .read || m == 0 || UInt64(m - 1) <= .max - off,
-      op != .write || n == 0 || off == .max || UInt64(n - 1) <= .max - off
-    else { return nil }
     self.init(
       op: op, id: id, node: node, other: other, offset: off, input: input, output: out,
       inputBytes: n, outputBytes: m)
-    guard fsRequestShapeValid(self) else { return nil }
+    guard fsRequestValid(self) else { return nil }
   }
 }
 

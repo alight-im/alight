@@ -143,15 +143,17 @@ final class FsRingSessionTests: XCTestCase {
     }
   }
   func testRecordCodecRejectsInvalidRangesAndReservedWords() {
-    for raw: UInt16 in 1...20 {
+    for raw: UInt16 in 1...22 {
       let op = TRFS.FsOp(rawValue: raw)!
       let shape = TarwinFsWire.fsOperationShape(op)
       let input: UInt64 = shape.input == .forbidden ? 0 : 4
       let output: UInt64 = shape.output == .forbidden ? 0 : 5
       let p = TRFS.FsRecord(
-        op: op, id: 1, node: 2, other: op == .rename || op == .link ? 3 : 0, offset: 0,
+        op: op, id: 1, node: 2, other: op == .rename || op == .link || op == .clone ? 3 : 0,
+        offset: op == .rename ? TarwinFsWire.FsRenameMode.noReplace.rawValue : 0,
         input: input, output: output,
-        inputBytes: input == 0 ? 0 : 1, outputBytes: output == 0 ? 0 : 1)
+        inputBytes: input == 0 ? 0 : op == .allocate ? 12 : 1,
+        outputBytes: output == 0 ? 0 : 1)
       XCTAssertEqual(TRFS.FsRecord(record: p.record()), p)
       var r = p.record()
       r.words[1] = 1
@@ -161,6 +163,14 @@ final class FsRingSessionTests: XCTestCase {
       op: .flush, id: 1, node: 2, other: 0, offset: 0, input: 0, output: 5,
       inputBytes: 0, outputBytes: 1)
     XCTAssertNil(TRFS.FsRecord(record: wrongDirection.record()))
+    let invalidRename = TRFS.FsRecord(
+      op: .rename, id: 1, node: 2, other: 3, offset: 0, input: 4, output: 0,
+      inputBytes: 1, outputBytes: 0)
+    XCTAssertNil(TRFS.FsRecord(record: invalidRename.record()))
+    let shortAllocate = TRFS.FsRecord(
+      op: .allocate, id: 1, node: 2, other: 0, offset: 0, input: 4, output: 0,
+      inputBytes: 11, outputBytes: 0)
+    XCTAssertNil(TRFS.FsRecord(record: shortAllocate.record()))
     let p = TRFS.FsRecord(
       op: .read, id: 1, node: 2, other: 0, offset: .max, input: 0, output: 1, inputBytes: 0,
       outputBytes: 2)

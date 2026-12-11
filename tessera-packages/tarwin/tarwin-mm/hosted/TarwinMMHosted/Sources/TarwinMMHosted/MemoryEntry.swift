@@ -68,10 +68,15 @@ public final class HostedMemoryEntry {
 
   deinit { mach_port_deallocate(mach_task_self_, port) }
 
+  /// Anonymous zero-filled backing of at least `size` bytes. Positive
+  /// partial-page requests round up to whole hosted pages; the entry's size is
+  /// that rounded page extent, whose bytes are all initially zero. Zero and
+  /// requests whose rounding overflows remain invalid.
   public static func anonymous(size: UInt64, purgeable: Bool = false) throws -> HostedMemoryEntry {
+    guard let rounded = hostedAnonymousMemorySize(size) else { throw HostedMemoryError.invalidRange }
     let rw: HostedProtection = [.read, .write]
     let flags = MAP_MEM_NAMED_CREATE | (purgeable ? MAP_MEM_PURGABLE : 0)
-    let entry = try make(size: size, offset: 0, protection: rw, flags: flags, parent: 0)
+    let entry = try make(size: rounded, offset: 0, protection: rw, flags: flags, parent: 0)
     if purgeable {
       entry.object.purgeable = try HostedPurgeableState(mapping: entry.mapLocally(protection: rw))
     }
@@ -85,7 +90,9 @@ public final class HostedMemoryEntry {
   public func restricted(
     to protection: HostedProtection, offset: UInt64, size: UInt64
   ) throws -> HostedMemoryEntry {
-    guard offset % hostedPageSize == 0, offset <= self.size, size <= self.size - offset else {
+    guard offset % hostedPageSize == 0, offset <= self.size, size != 0,
+      size % hostedPageSize == 0, size <= self.size - offset
+    else {
       throw HostedMemoryError.invalidRange
     }
     guard protection.isSubset(of: self.protection) else { throw HostedMemoryError.invalidProtection }
