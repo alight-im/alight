@@ -19,6 +19,10 @@ struct Counted: ACPIDeviceMethods {
     counter.value.add(1, ordering: .relaxed)
     return inner.evaluate(method, arguments)
   }
+  func evaluateObjects(_ method: String, _ arguments: [ACPIObject]) -> Result<ACPIObject, DriverError> {
+    counter.value.add(1, ordering: .relaxed)
+    return inner.evaluateObjects(method, arguments)
+  }
 }
 
 /// Control methods a test writes out, for what no well-formed firmware
@@ -26,10 +30,18 @@ struct Counted: ACPIDeviceMethods {
 final class Scripted: ACPIDeviceMethods, @unchecked Sendable {
   var objects: [String: Result<ACPIObject, DriverError>]
   var calls: [(method: String, arguments: [UInt64])] = []
+  var objectCalls: [(method: String, arguments: [ACPIObject])] = []
+  var sequence: [String] = []
   init(_ objects: [String: Result<ACPIObject, DriverError>]) { self.objects = objects }
   func defines(_ method: String) -> Bool { objects[method] != nil }
   func evaluate(_ method: String, _ arguments: [UInt64]) -> Result<ACPIObject, DriverError> {
+    sequence.append(method)
     calls.append((method, arguments))
+    return objects[method] ?? .failure(.unsupported(method))
+  }
+  func evaluateObjects(_ method: String, _ arguments: [ACPIObject]) -> Result<ACPIObject, DriverError> {
+    sequence.append(method)
+    objectCalls.append((method, arguments))
     return objects[method] ?? .failure(.unsupported(method))
   }
 }

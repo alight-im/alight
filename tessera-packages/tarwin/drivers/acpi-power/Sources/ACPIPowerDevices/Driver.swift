@@ -115,5 +115,7 @@ public final class ACPIPowerDriver<Unit: ACPIPowerUnit>: Driver {
 
 public typealias ACPIBatteryDriver = ACPIPowerDriver<ACPIBattery>
 public typealias ACPIAdapterDriver = ACPIPowerDriver<ACPIAdapter>
+public typealias ACPIPowerMeterDriver = ACPIPowerDriver<ACPIPowerMeter>
+public typealias ACPIWirelessPowerCalibrationDriver = ACPIPowerDriver<ACPIWirelessPowerCalibration>
 public typealias ACPILidDriver = ACPIPowerDriver<ACPILid>
 public typealias ACPIButtonDriver = ACPIPowerDriver<ACPIButton>

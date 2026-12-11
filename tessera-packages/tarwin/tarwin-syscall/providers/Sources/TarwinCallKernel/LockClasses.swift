@@ -43,4 +43,9 @@ extension LockClass {
   public static var callCrashReports: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(30) }
   }
+  /// `ChannelCaptureSpace.leaseLock`: a leaf held only to take or release
+  /// one calling-context scratch lease.
+  public static var callChannelCapture: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(31) }
+  }
 }

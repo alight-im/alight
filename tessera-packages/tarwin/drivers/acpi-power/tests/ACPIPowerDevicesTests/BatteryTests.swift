@@ -38,7 +38,16 @@ final class BatteryTests: XCTestCase {
 
     let information = try XCTUnwrap(try battery.information().get())
     XCTAssertEqual(information.unit, .energy)
+    XCTAssertEqual(information.revision, 0)
     XCTAssertTrue(information.rechargeable)
+    XCTAssertEqual(information.capacityGranularity1, 10)
+    XCTAssertEqual(information.capacityGranularity2, 10)
+    XCTAssertEqual(information.measurementAccuracy, 95000)
+    XCTAssertEqual(information.maximumSamplingMilliseconds, 1000)
+    XCTAssertEqual(information.minimumSamplingMilliseconds, 250)
+    XCTAssertEqual(information.maximumAveragingMilliseconds, 60000)
+    XCTAssertEqual(information.minimumAveragingMilliseconds, 1000)
+    XCTAssertNil(information.swappingCapability)
     // Firmware pads its strings.
     XCTAssertEqual(information.model, "TW-4S1P")
     XCTAssertEqual(information.serial, "000117")
@@ -103,6 +112,13 @@ final class BatteryTests: XCTestCase {
     reading = try battery.refresh().get().reading
     XCTAssertEqual(reading.state, .notCharging)
     XCTAssertEqual(reading.percent, 80)
+    XCTAssertFalse(reading.chargeLimiting)
+
+    // ACPI's bit 3 says firmware itself is holding the battery there.
+    machine[.state] = 8
+    reading = try battery.refresh().get().reading
+    XCTAssertEqual(reading.state, .notCharging)
+    XCTAssertTrue(reading.chargeLimiting)
 
     machine[.state] = 5
     machine[.remaining] = 1000
@@ -112,7 +128,8 @@ final class BatteryTests: XCTestCase {
 
     // Firmware that claims both at once has said nothing.
     machine[.state] = 3
-    XCTAssertEqual(try battery.refresh().get().reading.state, .unknown)
+    XCTAssertThrowsError(try battery.refresh().get())
+    XCTAssertEqual(try battery.reading().get().reading.state, .unknown)
   }
 
   func testWhatFirmwareDoesNotKnowIsNotInvented() async throws {
@@ -250,6 +267,20 @@ final class BatteryTests: XCTestCase {
     try machine.raise(.batteryStatus)
     reading = try battery.reading().get().reading
     XCTAssertEqual(reading.percent, 75)
+
+    // Reserved `_BST` state bits are malformed too, not harmless truthy
+    // state. The battery recovers when firmware answers exactly again.
+    machine[.state] = 0x10
+    XCTAssertThrowsError(try battery.refresh().get())
+    machine[.state] = 1
+    XCTAssertEqual(try battery.refresh().get().reading.percent, 75)
+
+    // Quantities above the defined positive range are malformed too; only
+    // exactly all ones is ACPI's unknown marker.
+    machine[.remaining] = 0x8000_0000
+    XCTAssertThrowsError(try battery.refresh().get())
+    machine[.remaining] = 22500
+    XCTAssertEqual(try battery.refresh().get().reading.percent, 75)
   }
 
   func testTheOlderInformationMethodStandsInForABrokenExtendedOne() async throws {

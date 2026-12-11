@@ -15,13 +15,15 @@ import TarwinSyscall
 /// mutable user alias ever reaches the channel or table machinery; the body
 /// is invoked with immutable slices of the kernel scratch only.
 ///
-/// Sizing is the composition's admission decision. A composition that wires
-/// copy-on-write page transfers captures only payloads below the 16 KiB
-/// copy-on-write floor, because larger aligned payloads never reach the copy
-/// path; one without them must hold the full 64 KiB wire maximum and the 64
-/// handle names of the largest message or refuse those messages. A span the
-/// scratch cannot hold is a capture refusal: the message is not written and
-/// no handle it names is consumed, exactly as if the memory did not exist.
+/// Sizing is the composition's admission decision. Copy-on-write transfer
+/// does not remove the copy-path worst case: a payload larger than the 16
+/// KiB floor still copies when its user address is not page-aligned. A
+/// composition that admits the whole wire surface therefore holds the full
+/// 64 KiB payload maximum and the 64 handle names of the largest message in
+/// every slot; one that chooses less refuses the messages its scratch cannot
+/// hold. A span the scratch cannot hold is a capture refusal: the message is
+/// not written and no handle it names is consumed, exactly as if the memory
+/// did not exist.
 ///
 /// The fault order is the protocol's: names first, and a name fault or an
 /// unsuitable span returns nil before the body runs. A payload fault after

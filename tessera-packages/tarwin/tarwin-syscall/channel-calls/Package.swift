@@ -19,6 +19,7 @@ let package = Package(
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(name: "TarwinChannelCallTests", dependencies: [

@@ -10,7 +10,7 @@ import XCTest
 /// succeed, everything outside it faults, and the word and block hooks
 /// exercise the fallback composition over the byte primitives exactly as a
 /// correctness-first architecture port would.
-private final class UserMemory: UserCopyPrimitive {
+final class UserMemory: UserCopyPrimitive {
   let memory: UnsafeMutableRawBufferPointer
   var base: UInt64
   var reads = 0
@@ -41,7 +41,7 @@ private final class UserMemory: UserCopyPrimitive {
   func address(of index: Int) -> UInt64 { base + UInt64(index) }
 }
 
-private final class CaptureFixture {
+final class CaptureFixture {
   let user = UserMemory(byteCount: 128 * 1024, base: 0x1_0000)
   let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 64)
   let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 * 1024, alignment: 8)
@@ -60,7 +60,7 @@ private final class CaptureFixture {
   }
 }
 
-private final class WritePair {
+final class WritePair {
   let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 2)
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
@@ -123,7 +123,7 @@ private final class WritePair {
 
 extension WritePair: ChannelNamespace {}
 
-private struct WriteEvents: HandleRetirement {
+struct WriteEvents: HandleRetirement {
   var removed: [UInt64] = []
   mutating func invalidate(_ name: UInt64) { removed.append(name) }
   func retire(_ header: UnsafePointer<ObjectHeader>) { XCTFail("fixture holds a reference") }

@@ -750,11 +750,17 @@ final class NetPumpUdpTests: XCTestCase {
 
   func testFixedObjectRegistriesAcceptEveryConnectionAndListenerSlot() {
     let pump = NetPump(capacity: 2, listenerCapacity: 1)
-    let listener = TcpListener(
-      serverEntitled: true, local: [192, 0, 2, 2], port: 8081, interface: 7, epoch: 9,
-      backlog: 1, receiveBytes: 64)!
-    XCTAssertNotEqual(pump.addListener(listener), 0)
-    let first = pump.add(connection())!
+    let listenerId = pump.addListener(
+      TcpListener(
+        serverEntitled: true, local: [192, 0, 2, 2], port: 8081, interface: 7, epoch: 9,
+        backlog: 1, receiveBytes: 64)!)
+    XCTAssertNotEqual(listenerId, 0)
+    let firstPath = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let firstConnection = TcpConnection(
+      path: firstPath, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
+    let first = pump.add(firstConnection)!
     let secondPath = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8145, remotePort: 80,
       mtu: 1500)!

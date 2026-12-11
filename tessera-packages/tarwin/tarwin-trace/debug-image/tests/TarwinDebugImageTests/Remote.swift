@@ -44,6 +44,74 @@ func packetReaderDecodesBinaryEscapesWhileCheckummingTransmittedBytes() {
 }
 
 @Test
+func overlongPacketsAreRejectedOnceAtTheirOwnChecksumAndResynchronise() {
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var writes: UInt64 = 0
+  let save: (UInt64, UInt8) -> Void = { index, value in
+    #expect(index < 4096)
+    scratch[Int(index)] = value
+    writes += 1
+  }
+
+  // Exactly 4,096 decoded bytes remain a packet: the limit is scratch
+  // capacity, not one fewer byte.
+  var reader = PacketReader()
+  var action = RxAction.more
+  for byte in framedTransmittedPayload([UInt8](repeating: 65, count: 4096)) {
+    action = reader.receive(byte, save)
+  }
+  #expect(action == .packet)
+  #expect(reader.length == 4096)
+  #expect(writes == 4096)
+
+  // A 4,097-byte packet with a correct wire checksum is nevertheless one
+  // rejected packet. Its bytes after capacity must not become protocol input,
+  // and the next well-formed packet starts exactly after its own checksum.
+  reader = PacketReader()
+  writes = 0
+  var rejections: UInt64 = 0
+  var packets: UInt64 = 0
+  for byte in framedTransmittedPayload([UInt8](repeating: 65, count: 4097)) {
+    switch reader.receive(byte, save) {
+    case .reject: rejections += 1
+    case .packet: packets += 1
+    case .more, .ack: break
+    }
+  }
+  #expect(rejections == 1)
+  #expect(packets == 0)
+  #expect(writes == 4096)
+
+  action = .more
+  for byte in framedTransmittedPayload([103]) {
+    action = reader.receive(byte, save)
+  }
+  #expect(action == .packet)
+  #expect(reader.length == 1)
+
+  // Escape expansion does not hide the boundary: a decoded byte beyond
+  // capacity is discarded, while both transmitted escape bytes remain in the
+  // checksum that keeps the rejection tied to the overlong packet's end.
+  reader = PacketReader()
+  writes = 0
+  rejections = 0
+  var escapedPayload = [UInt8](repeating: 65, count: 4095)
+  escapedPayload += [125, 66 ^ 0x20, 125, 67 ^ 0x20]
+  for byte in framedTransmittedPayload(escapedPayload) {
+    if reader.receive(byte, save) == .reject { rejections += 1 }
+  }
+  #expect(rejections == 1)
+  #expect(writes == 4096)
+  #expect(scratch[4095] == 66)
+
+  action = .more
+  for byte in framedTransmittedPayload([103]) {
+    action = reader.receive(byte, save)
+  }
+  #expect(action == .packet)
+}
+
+@Test
 func checksumAndAllCpuStopGateRegisterReplies() {
   var reader = PacketReader()
   let bad: [UInt8] = [36, 103, 35, 48]

@@ -32,9 +32,26 @@ public protocol ACPIDeviceMethods: Sendable {
   /// Evaluates `method` with integer arguments. A method firmware does not
   /// define fails with `unsupported`.
   func evaluate(_ method: String, _ arguments: [UInt64]) -> Result<ACPIObject, DriverError>
+  /// Evaluates `method` with ACPI objects as arguments. Implementations of
+  /// the original integer-only interface use the default, which rejects
+  /// anything but integers; namespace implementations override it so that
+  /// buffer-bearing methods such as `_OSC` can be evaluated exactly.
+  func evaluateObjects(_ method: String, _ arguments: [ACPIObject]) -> Result<ACPIObject, DriverError>
 }
 
 extension ACPIDeviceMethods {
+  public func evaluateObjects(_ method: String, _ arguments: [ACPIObject]) -> Result<ACPIObject, DriverError> {
+    var integers: [UInt64] = []
+    integers.reserveCapacity(arguments.count)
+    for argument in arguments {
+      guard case .integer(let value) = argument else {
+        return .failure(.unsupported("firmware access does not carry object arguments"))
+      }
+      integers.append(value)
+    }
+    return evaluate(method, integers)
+  }
+
   /// The integer `method` returns; anything else is not an answer.
   public func integer(_ method: String, _ arguments: [UInt64] = []) throws(DriverError) -> UInt64 {
     switch evaluate(method, arguments) {

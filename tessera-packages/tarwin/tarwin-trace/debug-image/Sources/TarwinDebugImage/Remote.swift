@@ -13,9 +13,16 @@ func nibble(_ b: UInt8) -> UInt64 {
 func digit(_ n: UInt64) -> UInt8 { return UInt8(n < 10 ? n + 48 : n + 87) }
 public struct PacketReader {
   public internal(set) var state: RxState = .idle
+  /// Decoded payload bytes in scratch, saturated at the fixed 4,096-byte
+  /// capacity once an overlong packet has been encountered. `length` is
+  /// packet evidence only when the closing checksum returns `.packet`.
   public internal(set) var length: UInt64 = 0
   public internal(set) var checksum: UInt64 = 0
   public internal(set) var high: UInt64 = 0
+  /// Whether any decoded payload byte did not fit scratch. The wire frame is
+  /// still consumed through its closing checksum so its rejection is exactly
+  /// once and cannot desynchronise the byte stream.
+  private var overflowed = false
 
   public init() {}
 
@@ -23,6 +30,7 @@ public struct PacketReader {
     if b == 36 && state != .escape {
       length = 0
       checksum = 0
+      overflowed = false
       state = .data
       return .more
     }
@@ -38,30 +46,34 @@ public struct PacketReader {
         state = .escape
         return .more
       }
-      if length >= 4096 {
-        state = .idle
-        return .reject
-      }
-      save(length, b)
-      length += 1
       checksum = (checksum + UInt64(b)) & 255
+      if length >= 4096 {
+        // Keep consuming the same wire packet. Rejecting here would make its
+        // remaining payload bytes look like new protocol input and could even
+        // manufacture a later packet out of the damage.
+        overflowed = true
+      } else {
+        save(length, b)
+        length += 1
+      }
 
     case .escape:
       state = .data
-      if length >= 4096 {
-        state = .idle
-        return .reject
-      }
       // The RSP checksum covers the two transmitted bytes, while packet
       // scratch receives the single decoded byte they represent.
       checksum = (checksum + UInt64(b)) & 255
-      save(length, b ^ 0x20)
-      length += 1
+      if length >= 4096 {
+        overflowed = true
+      } else {
+        save(length, b ^ 0x20)
+        length += 1
+      }
 
     case .checkHigh:
       high = nibble(b)
       if high > 15 {
         state = .idle
+        overflowed = false
         return .reject
       }
       state = .checkLow
@@ -69,7 +81,10 @@ public struct PacketReader {
     case .checkLow:
       state = .idle
       let low = nibble(b)
-      if low < 16 && high * 16 + low == checksum { return .packet }
+      let wellFormed = low < 16 && high * 16 + low == checksum
+      let overlong = overflowed
+      overflowed = false
+      if wellFormed && !overlong { return .packet }
       return .reject
     }
     return .more

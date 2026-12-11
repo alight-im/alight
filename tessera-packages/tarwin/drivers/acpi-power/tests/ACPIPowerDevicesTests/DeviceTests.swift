@@ -5,13 +5,14 @@ import PlatformDevices
 import TarwinDeviceKit
 import XCTest
 
-/// The adapter, lid and button drivers on the laptop's firmware, and how
-/// the four drivers are matched to its nodes.
+/// The power-device drivers on the laptop's firmware, and how the six
+/// drivers are matched to its nodes.
 final class DeviceTests: XCTestCase {
   func testEachPowerDeviceIsMatchedByTheDriverForIt() async throws {
     let machine = try Machine()
     let entries = [
       ACPIBatteryDriver.manifestEntry, ACPIAdapterDriver.manifestEntry,
+      ACPIPowerMeterDriver.manifestEntry, ACPIWirelessPowerCalibrationDriver.manifestEntry,
       ACPILidDriver.manifestEntry, ACPIButtonDriver.manifestEntry,
     ]
     var drivers: [String: [String]] = [:]
@@ -33,6 +34,10 @@ final class DeviceTests: XCTestCase {
     // Each offers the family its endpoint is registered under.
     XCTAssertEqual(ACPIBatteryDriver.manifestEntry.familiesOffered, [BatteryFamily.familyName])
     XCTAssertEqual(ACPIAdapterDriver.manifestEntry.familiesOffered, [ChargerFamily.familyName])
+    XCTAssertEqual(ACPIPowerMeterDriver.manifestEntry.familiesOffered, [PowerMeterFamily.familyName])
+    XCTAssertEqual(
+      ACPIWirelessPowerCalibrationDriver.manifestEntry.familiesOffered,
+      [WirelessPowerCalibrationFamily.familyName])
     XCTAssertEqual(ACPILidDriver.manifestEntry.familiesOffered, [SwitchSensorFamily.familyName])
     XCTAssertEqual(ACPIButtonDriver.manifestEntry.familiesOffered, [InputFamily.familyName])
   }

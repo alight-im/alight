@@ -52,10 +52,39 @@ public struct ACPINamespaceMethods: ACPIDeviceMethods, @unchecked Sendable {
   }
 
   public func evaluate(_ method: String, _ arguments: [UInt64]) -> Result<ACPIObject, DriverError> {
+    evaluateObjects(method, arguments.map { .integer($0) })
+  }
+
+  public func evaluateObjects(_ method: String, _ arguments: [ACPIObject]) -> Result<ACPIObject, DriverError> {
     guard let full = object(method), namespace.kind(of: full) != nil else {
       return .failure(.unsupported("firmware does not define \(method)"))
     }
-    switch namespace.evaluate(full, arguments: arguments.map { .integer($0) }) {
+    func aml(_ object: ACPIObject) -> AMLValue? {
+      switch object {
+      case .integer(let number): return .integer(number)
+      case .text(let characters): return .string(characters)
+      case .buffer(let bytes): return .buffer(bytes)
+      case .package(let elements):
+        var converted: [AMLValue] = []
+        converted.reserveCapacity(elements.count)
+        for element in elements {
+          guard let convertedElement = aml(element) else { return nil }
+          converted.append(convertedElement)
+        }
+        return .package(converted)
+      case .reference(let path): return .reference(.name(path))
+      case .none: return nil
+      }
+    }
+    var converted: [AMLValue] = []
+    converted.reserveCapacity(arguments.count)
+    for argument in arguments {
+      guard let value = aml(argument) else {
+        return .failure(.invalidRequest("nothing is not an AML method argument"))
+      }
+      converted.append(value)
+    }
+    switch namespace.evaluate(full, arguments: converted) {
     case .success(let value): return .success(ACPIObject(value))
     case .failure(.regionRefused(let region)):
       // The hardware behind the method (an embedded controller, usually)
@@ -74,12 +103,13 @@ extension ACPIPlatform {
   }
 
   /// The standard power devices firmware describes: batteries, power
-  /// adapters, lids, and power and sleep buttons.
+  /// adapters, power meters, wireless power calibration devices, lids, and
+  /// power and sleep buttons.
   public var powerDevices: [PlatformNode] {
     var seen: Set<String> = []
     var found: [PlatformNode] = []
-    for identity in ACPIBattery.identities + ACPIAdapter.identities + ACPILid.identities
-      + ACPIButton.identities
+    for identity in ACPIBattery.identities + ACPIAdapter.identities + ACPIPowerMeter.identities
+      + ACPIWirelessPowerCalibration.identities + ACPILid.identities + ACPIButton.identities
     {
       for node in inventory.nodes(answeringTo: identity) where seen.insert(node.path).inserted {
         found.append(node)
