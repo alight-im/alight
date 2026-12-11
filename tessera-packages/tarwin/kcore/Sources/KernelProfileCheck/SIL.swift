@@ -124,6 +124,19 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
     merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
     return merged
   }
+  // A shapeless opaque value can stand for an aggregate of the same type when
+  // construction or a call result was not understood. Merging it directly
+  // with an exact aggregate would otherwise erase every positional positive
+  // alternative. Lift only a scalar without positive provenance into the
+  // aggregate shape; a scalar that does carry positive provenance is evidence
+  // of an inconsistent or unsupported construction and continues to collapse
+  // the merge.
+  if left.elements != nil, right.elements == nil, !silValueHasPositiveProvenance(right) {
+    return mergedSILValue(left, opaqueSILValue(matching: left))
+  }
+  if right.elements != nil, left.elements == nil, !silValueHasPositiveProvenance(left) {
+    return mergedSILValue(opaqueSILValue(matching: right), right)
+  }
   guard left.elements == nil, right.elements == nil else {
     return SILValue(origin: .unknown, noEscape: left.noEscape && right.noEscape)
   }
@@ -161,6 +174,37 @@ func silValueHasProvenance(_ value: SILValue) -> Bool {
   return value.elements?.contains(where: silValueHasProvenance) ?? false
 }
 
+/// Whether dataflow has a positive body or capture alternative rather than
+/// only fail-closed unknown evidence. Shape lifting uses this narrower test:
+/// an unknown-only scalar may denote an aggregate whose construction was not
+/// understood, while positive scalar provenance cannot be redistributed over
+/// aggregate elements without inventing evidence.
+func silValueHasPositiveProvenance(_ value: SILValue) -> Bool {
+  if value.origin != .unknown || value.indirectOrigin != nil || !value.captures.isEmpty {
+    return true
+  }
+  if let origins = value.possibleOrigins, origins.contains(where: { $0 != .unknown }) {
+    return true
+  }
+  return value.elements?.contains(where: silValueHasPositiveProvenance) ?? false
+}
+
+/// An unknown value constrained to the aggregate shape of `value`. Memory
+/// locations have a fixed type, so an opaque write through an alias cannot
+/// turn a tuple slot into a scalar; representing it as a shapeless scalar
+/// would make the merge drop exact positional alternatives that may still be
+/// the value on another control-flow path. The unknown value itself carries
+/// no positive provenance, but it keeps the positions at which such
+/// provenance can be merged.
+func opaqueSILValue(matching value: SILValue) -> SILValue {
+  var opaque = SILValue(origin: .unknown, noEscape: value.noEscape)
+  opaque.isFunctionValue = value.isFunctionValue
+  if let elements = value.elements {
+    opaque.elements = elements.map { opaqueSILValue(matching: $0) }
+  }
+  return opaque
+}
+
 /// Merge a provenance-bearing store into the facts that may already reach a
 /// later load. The memory dataflow does not know whether two instructions in
 /// different basic blocks both execute, so replacement would only be exact with
@@ -174,8 +218,7 @@ func mergedSILMemoryStore(_ existing: SILMemoryContent, source: SILValue) -> SIL
     return .value(mergedSILValue(old, source))
   case .unknown:
     guard silValueHasProvenance(source) else { return .unknown }
-    var opaque = SILValue(origin: .unknown, noEscape: source.noEscape)
-    opaque.isFunctionValue = source.isFunctionValue
+    let opaque = opaqueSILValue(matching: source)
     return .value(mergedSILValue(opaque, source))
   }
 }
@@ -692,6 +735,7 @@ struct SILParser {
     }
 
     var solvedBlockParameters: [Int: SILValue] = [:]
+    var solvedBlockMemory: [Int: SILMemoryLocation] = [:]
     if !branchInputs.isEmpty {
       for parameterID in branchInputs.keys {
         var bottom = SILValue(
@@ -706,13 +750,36 @@ struct SILParser {
         var probe = SILFunction(
           symbol: symbol, name: name, attributes: attributes, semantics: semantics,
           position: position, hasBody: true)
-        var probeMemoryBases: [Int: SILMemoryLocation] = [:]
+        var probeMemoryBases = solvedBlockMemory
         var probeMemoryContents: [SILMemoryLocation: SILMemoryContent] = [:]
         var probeBorrowTargets: [SILMemoryLocation: SILMemoryLocation] = [:]
         var probeConflictedBorrowTargets: Set<SILMemoryLocation> = []
+        var probeInputMemory: [Int: [SILMemoryLocation?]] = [:]
         for lineIndex in (start + 1)..<bodyEnd {
           let text = lines[lineIndex].trimmed
           if text.isEmpty || text.hasPrefix("//") || text.hasPrefix("bb") { continue }
+          let opcode = SILParser.opcode(in: text)
+          // Address identity is edge evidence. Capture it where the branch
+          // passes the argument: allocation aliases are lifetime state, so the
+          // map left over after linearly interpreting later blocks is not
+          // evidence about the state at this edge.
+          if opcode == "br" || opcode == "cond_br" {
+            for destination in SILParser.branchDestinations(in: text) {
+              guard let parameters = blockParameters[destination.label] else { continue }
+              for (position, argument) in destination.arguments.enumerated()
+              where position < parameters.count {
+                probeInputMemory[parameters[position].id, default: []].append(
+                  probeMemoryBases[argument])
+              }
+            }
+          } else if opcode == "switch_enum" {
+            for destination in SILParser.enumPayloadDestinations(in: text) {
+              guard let parameters = blockParameters[destination] else { continue }
+              for parameter in parameters {
+                probeInputMemory[parameter.id, default: []].append(nil)
+              }
+            }
+          }
           instruction(
             text, into: &probe, values: &probeValues, memoryBases: &probeMemoryBases,
             memoryContents: &probeMemoryContents, borrowTargets: &probeBorrowTargets,
@@ -720,14 +787,20 @@ struct SILParser {
         }
 
         unstable = false
+        var nextMemory: [Int: SILMemoryLocation] = [:]
         for parameterID in branchInputs.keys.sorted() {
           var merged: SILValue?
-          for branchInput in branchInputs[parameterID] ?? [] {
+          var exactMemory: SILMemoryLocation?
+          var allInputsSameMemory = true
+          let inputs = branchInputs[parameterID] ?? []
+          let inputMemory = probeInputMemory[parameterID] ?? []
+          for (inputIndex, branchInput) in inputs.enumerated() {
             let input: SILValue
             switch branchInput {
             case .value(let inputID):
               input = probeValues[inputID] ?? SILValue(origin: .unknown, noEscape: false)
             case .enumPayload(let sourceID, let position, let count):
+              // An enum payload edge is value handoff, not an address phi.
               if let elements = probeValues[sourceID]?.elements, elements.count == 1 {
                 let payload = elements[0]
                 if count > 1 {
@@ -743,7 +816,18 @@ struct SILParser {
                 input = SILValue(origin: .unknown, noEscape: false)
               }
             }
+            if inputMemory.count == inputs.count, inputIndex < inputMemory.count,
+              let memory = inputMemory[inputIndex],
+              exactMemory == nil || exactMemory == memory
+            {
+              exactMemory = memory
+            } else {
+              allInputsSameMemory = false
+            }
             merged = merged.map { mergedSILBranchInput($0, input) } ?? input
+          }
+          if allInputsSameMemory, let exactMemory {
+            nextMemory[parameterID] = exactMemory
           }
           var next = merged ?? SILValue(origin: .unknown, noEscape: false)
           next.noEscape = next.noEscape || (nonEntryParameterNoEscape[parameterID] ?? false)
@@ -752,13 +836,19 @@ struct SILParser {
             unstable = true
           }
         }
+        if nextMemory != solvedBlockMemory {
+          solvedBlockMemory = nextMemory
+          unstable = true
+        }
         if !unstable { break }
       }
       if unstable {
         // The lattice of possible origins is finite, so reaching the bound
         // means cyclic provenance did not stabilize. Keep every alternative
         // already found beside explicit opaque evidence rather than trusting
-        // a partly solved cycle.
+        // a partly solved cycle. Address identity is different: joining two
+        // distinct cells must not invent aliases, so the memory facts already
+        // proven exact remain the only ones used.
         for parameterID in branchInputs.keys.sorted() {
           guard let current = solvedBlockParameters[parameterID] else { continue }
           var opaque = SILValue(origin: .unknown, noEscape: current.noEscape)
@@ -830,6 +920,9 @@ struct SILParser {
               ?? SILValue(origin: .unknown, noEscape: parameter.noEscape)
             value.noEscape = value.noEscape || parameter.noEscape
             values[parameter.id] = value
+            if let memory = solvedBlockMemory[parameter.id] {
+              memoryBases[parameter.id] = memory
+            }
           }
         }
         continue
@@ -1116,13 +1209,14 @@ struct SILParser {
   }
 
   /// Opcodes whose use of a memory operand is either the local access the
-  /// dataflow understands or a non-escaping projection/debug use. Every other
-  /// use of a local address invalidates the slot's provenance: the parser can
-  /// no longer prove that nothing writes through the escaped address.
+  /// dataflow understands, control-flow handoff inside the same body or a
+  /// non-escaping projection/debug use. Every other use of a local address
+  /// invalidates the slot's provenance: the parser can no longer prove that
+  /// nothing writes through the escaped address.
   static func isLocalMemoryAccessOpcode(_ opcode: String) -> Bool {
     switch opcode {
     case "alloc_stack", "alloc_box", "project_box", "store", "store_borrow", "assign", "load",
-      "load_borrow", "copy_addr", "explicit_copy_addr", "begin_access", "end_access",
+      "load_borrow", "copy_addr", "explicit_copy_addr", "br", "cond_br", "begin_access", "end_access",
       "begin_unpaired_access",
       "end_unpaired_access", "destroy_addr", "dealloc_stack", "unchecked_addr_cast",
       "copy_value", "begin_borrow", "end_borrow", "move_value", "mark_dependence",
@@ -1356,9 +1450,7 @@ struct SILParser {
       case .uninitialized, .unknown:
         return .unknown
       case .value(let value):
-        var opaque = SILValue(origin: .unknown, noEscape: value.noEscape)
-        opaque.isFunctionValue = value.isFunctionValue
-        return .value(mergedSILValue(value, opaque))
+        return .value(mergedSILValue(value, opaqueSILValue(matching: value)))
       }
     }
 
@@ -1366,9 +1458,17 @@ struct SILParser {
       memoryContents[location] = opaqueMemoryContent(memoryContents[location] ?? .uninitialized)
     }
 
+    /// Invalidate every exact fact in an allocation whose address escaped or
+    /// whose storage can be written through a dynamic projection. The opaque
+    /// write is always a possibility, but it is not proof that the old exact
+    /// value is gone: control flow may bypass the write, or the write may
+    /// choose a different element of the indexed storage. Positive origins
+    /// therefore remain bounded alternatives beside the unknown one.
     func invalidateMemory(root: Int) {
       for location in Array(memoryContents.keys) where location.root == root {
-        memoryContents[location] = .unknown
+        if let content = memoryContents[location] {
+          memoryContents[location] = opaqueMemoryContent(content)
+        }
       }
       // An escaped borrow cell may be reinitialized through the escape. Its
       // old target is never evidence again; because the dataflow does not
@@ -1377,6 +1477,27 @@ struct SILParser {
       for location in Array(borrowTargets.keys) where location.root == root {
         borrowTargets.removeValue(forKey: location)
         conflictedBorrowTargets.insert(location)
+      }
+    }
+
+    /// Prepare a payload cell for an in-place enum or existential
+    /// initialization. On the control-flow path that executes the instruction
+    /// the cell becomes uninitialized; on a path that bypasses it an older
+    /// payload may still be present. Preserve that older payload as an opaque
+    /// alternative rather than overwriting it with unconditional
+    /// uninitialized evidence. Truly fresh storage remains uninitialized, so
+    /// the first exact payload store still reconstructs cleanly.
+    func prepareUninitializedMemory(at location: SILMemoryLocation) {
+      if let content = memoryContents[location] {
+        if case .uninitialized = content {
+          memoryContents[location] = .uninitialized
+        } else {
+          memoryContents[location] = opaqueMemoryContent(content)
+        }
+      } else if let stored = storedValue(at: location) {
+        memoryContents[location] = opaqueMemoryContent(.value(stored))
+      } else {
+        memoryContents[location] = .uninitialized
       }
     }
 
@@ -1505,7 +1626,15 @@ struct SILParser {
         {
           continue
         }
-        mergeOpaqueMemory(at: location)
+        // A partial store into uninitialized aggregate storage does not give
+        // the aggregate a defined unknown value: the unwritten parts are still
+        // uninitialized. Keeping that fact distinct is what lets the later
+        // completing store or enum-tag injection seed the aggregate exactly.
+        // Once any value may be present, the overwrite is an opaque
+        // alternative beside it because this store may not dominate the use.
+        if memoryContents[location] != .uninitialized {
+          mergeOpaqueMemory(at: location)
+        }
       }
       seedMemory(at: destination, source: source)
     }
@@ -1513,6 +1642,15 @@ struct SILParser {
     /// Destroy only the addressed object. Exact projections keep sibling
     /// fields live; ancestors are overlapped by the destruction and therefore
     /// lose exact whole-aggregate provenance.
+    ///
+    /// The event stream does not prove that a destruction dominates a later
+    /// reinitialization on every control-flow path. Positive provenance is
+    /// therefore never retired by destruction: it becomes an opaque
+    /// alternative, so a bypassing control-flow edge cannot launder the old
+    /// value behind the exact value stored after the destroy. Uninitialized
+    /// memory has no value that can survive on such an edge and remains
+    /// uninitialized, keeping first construction of enums and existentials
+    /// exact.
     func destroyMemory(at location: SILMemoryLocation) {
       // Destruction through a dynamic element projection may overlap any
       // element. It is not destruction of the allocation root, but no exact
@@ -1521,13 +1659,25 @@ struct SILParser {
         invalidateMemory(root: location.root)
         return
       }
+      func destroyedContent(_ content: SILMemoryContent) -> SILMemoryContent {
+        switch content {
+        case .uninitialized:
+          return .uninitialized
+        case .value, .unknown:
+          return opaqueMemoryContent(content)
+        }
+      }
       removeBorrowState(inside: location)
       for child in Array(memoryContents.keys)
       where child.root == location.root && child != location && location.contains(child)
       {
-        memoryContents.removeValue(forKey: child)
+        if let content = memoryContents[child] {
+          memoryContents[child] = destroyedContent(content)
+        }
       }
-      memoryContents[location] = .uninitialized
+      if let content = memoryContents[location] {
+        memoryContents[location] = destroyedContent(content)
+      }
       for ancestor in Array(memoryContents.keys)
       where ancestor.root == location.root && ancestor != location && ancestor.contains(location)
       {
@@ -2213,15 +2363,16 @@ struct SILParser {
       define(SILValue(origin: .unknown, noEscape: false))
     case "init_existential_addr":
       // The concrete value of an opaque existential is one exact child cell
-      // of the container. The preparation write starts with uninitialized
-      // payload storage; the store or copy that completes the container then
-      // writes through the returned projection.
+      // of the container. Preparation destroys the value on paths that execute
+      // it, while preserving any payload that can bypass the preparation as an
+      // alternative; the store or copy that completes the container then writes
+      // through the returned projection.
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
         destroyMemory(at: base)
         let payload = base.projected(0)
-        memoryContents[payload] = .uninitialized
+        prepareUninitializedMemory(at: payload)
         for result in results { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
@@ -2270,17 +2421,17 @@ struct SILParser {
     case "init_enum_data_addr":
       // The result is the exact address of the payload storage inside the
       // enum allocation: a static child projection, exactly as a stored
-      // struct field is. Initializing payload storage is only defined on an
-      // enum whose previous contents are gone, so every fact the allocation
-      // carried is destruction evidence rather than a value the new payload
-      // could still hold. The payload slot itself starts uninitialized; the
+      // struct field is. Initializing payload storage destroys the previous
+      // enum contents on paths that execute it. Because the event stream does
+      // not prove that this preparation dominates a later use, the payload
+      // preparation preserves a bypassed older payload as an alternative; the
       // store that necessarily follows writes through the projected address.
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
         destroyMemory(at: base)
         let payload = base.projected(0)
-        memoryContents[payload] = .uninitialized
+        prepareUninitializedMemory(at: payload)
         for result in results { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
