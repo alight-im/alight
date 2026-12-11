@@ -57,8 +57,9 @@ _start:
     str x10, [x9, #16]
     str x0, [x9, #24]
     /* GCS is optional.  Record whether the machine implements it and, when
-     * it does, the control state the entered kernel inherited: the reserved
-     * trampoline must have left both controls clear before its first call. */
+     * it does, the control and pointer state the entered kernel inherited:
+     * the reserved trampoline must have left both controls closed and all
+     * three memory cursors empty before its first call. */
     mrs x10, id_aa64pfr1_el1
     ubfx x10, x10, #44, #4
     str x10, [x9, #32]
@@ -67,6 +68,12 @@ _start:
     str x11, [x9, #40]
     mrs x11, s3_0_c2_c5_2         /* GCSCRE0_EL1 */
     str x11, [x9, #48]
+    mrs x11, s3_4_c2_c5_1         /* GCSPR_EL2 */
+    str x11, [x9, #1536]
+    mrs x11, s3_5_c2_c5_1         /* GCSPR_EL12: dormant non-host state */
+    str x11, [x9, #1544]
+    mrs x11, s3_3_c2_c5_1         /* GCSPR_EL0 */
+    str x11, [x9, #1552]
 1:  mrs x10, pan                  /* privileged-access state at entry */
     str x10, [x9, #56]
     mrs x10, ssbs                 /* speculative-store-bypass state at entry */
@@ -1149,7 +1156,21 @@ function probe_enter_trampoline
     msr sctlr_el2, x15
     isb
 1:  msr ssbs, #0
-    /* Positive hypervisor-control residue: a nonzero stage-two input/control
+    /* Positive guarded-control-stack pointer residue.  The probe never opens
+     * GCS execution here, so no cursor can be consumed in the few scalar
+     * instructions before the trampoline; their aligned nonzero values prove
+     * the copied page erased dormant memory identity rather than observing
+     * reset state.  A machine without FEAT_GCS leaves architectural zero
+     * padding because the register encodings do not exist. */
+    mrs x15, id_aa64pfr1_el1
+    ubfx x15, x15, #44, #4          /* GCS */
+    cbz x15, 2f
+    mov x15, #0x5150                /* nonzero and eight-byte aligned */
+    msr s3_4_c2_c5_1, x15           /* GCSPR_EL2 */
+    msr s3_5_c2_c5_1, x15           /* GCSPR_EL12: dormant non-host state */
+    msr s3_3_c2_c5_1, x15           /* GCSPR_EL0 */
+    isb
+2:  /* Positive hypervisor-control residue: a nonzero stage-two input/control
      * word, root/VMID and baseline trap controls.  HCR_EL2.VM is clear in
      * the few instructions before the trampoline, so these words cannot run
      * a guest here; their nonzero entry samples prove dormant machine

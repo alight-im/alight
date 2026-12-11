@@ -175,6 +175,24 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// aarch64 guarded-control-stack pointer neutrality is a fixed three-word
+// first-instruction sample. The proof is independent of the depth or memory
+// contents of any control stack the replaced kernel used.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline GCS-pointer residue, \(samples) samples",
+    units: samples * 3, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0, gcsprEL1: 0, gcsprEL0: 0) {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // aarch64 countdown-timer neutrality is a fixed four-register sample: the
 // hypervisor and architectural physical/virtual timer controls the entered
 // kernel checks before trusting its first unmasked interrupt window.

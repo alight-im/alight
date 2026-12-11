@@ -43,6 +43,32 @@ public enum SoftRebootTrampolineEntryControl {
     return sctlrEL2 & controls == 0 && pan == 0 && tco == 0 && gcscrEL2 == 0 && gcscre0EL1 == 0
   }
 
+  /// aarch64: whether inherited guarded-control-stack pointer state is
+  /// neutral.
+  ///
+  /// `gcsprEL2` is the EL2 guarded-control-stack pointer, `gcsprEL1` the
+  /// dormant non-host kernel-half pointer and `gcsprEL0` the lower-exception
+  /// pointer at the entered kernel's first instruction where FEAT_GCS is
+  /// implemented; each is zero padding where the feature is absent. All three
+  /// implemented words must be exactly zero. Closing GCSCR_EL2 and GCSCRE0_EL1
+  /// makes the pointers inert, but does not erase the memory cursors
+  /// themselves: a later enable would otherwise resume pushing, popping or
+  /// comparing control-flow entries at addresses chosen by the kernel being
+  /// replaced. The dormant EL1 word is machine composition exactly like the
+  /// dormant non-host counter control of the same regime and is sampled
+  /// through its EL12 alias because VHE redirects the plain EL1 encoding in
+  /// the host. The stopped user thread's EL0 pointer is residue of that
+  /// thread rather than initial state of the entered system. EL3 is outside
+  /// this handoff because its monitor state is not writable by the EL2 kernel
+  /// being replaced. Zero is the fail-closed handoff rather than a fabricated
+  /// valid stack; the entered kernel publishes its own kernel and exception
+  /// control-stack storage before enabling the mechanism.
+  public static func aarch64GCSPointerNeutral(
+    gcsprEL2: UInt64, gcsprEL1: UInt64, gcsprEL0: UInt64
+  ) -> Bool {
+    gcsprEL2 == 0 && gcsprEL1 == 0 && gcsprEL0 == 0
+  }
+
   /// aarch64: whether inherited speculative-store-bypass control is fail
   /// closed.
   ///

@@ -146,6 +146,12 @@ public struct RVGuestConfiguration: Sendable {
   /// optional vector-crypto closure is not offered; the length is host
   /// evidence fixed at machine creation rather than a guest-selectable mode.
   public var vectorUnit: RVVectorUnitConfiguration
+  /// True only when machine composition proved by exact readback that every
+  /// processor accepts the optional PMLEN=16 pointer-mask mode for this
+  /// machine. The RVA23 minimum selectable modes, disabled and PMLEN=7, need
+  /// no such optional evidence because Ssnpm is part of the admitted rv64
+  /// host profile.
+  public var pointerMask16: Bool
   /// True when G-stage translations are tagged with VMIDs. Entry is then
   /// possible only through the allocator-taking `run` overload; the older
   /// overload fails closed rather than inventing a machine-wide translation
@@ -155,7 +161,7 @@ public struct RVGuestConfiguration: Sendable {
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, timeHz: UInt64,
     timeDelta: UInt64, clockOrigin: UInt64, features: RVGuestFeatures = .all,
-    vectorUnit: RVVectorUnitConfiguration, vmid: Bool = false
+    vectorUnit: RVVectorUnitConfiguration, pointerMask16: Bool = false, vmid: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -165,6 +171,7 @@ public struct RVGuestConfiguration: Sendable {
     self.clockOrigin = clockOrigin
     self.features = features
     self.vectorUnit = vectorUnit
+    self.pointerMask16 = pointerMask16
     self.vmid = vmid
   }
 }
@@ -347,13 +354,17 @@ public struct RVGuestCpu {
 
   // MARK: Stopped context transfer (register sets 4 and 6)
 
-  /// True when `words` is an extended image this vCPU can install. Sstc is
-  /// mandatory in Tarwin's rv64 guest profile; pointer masking remains
-  /// machine evidence and is not currently exposed through the feature word.
+  /// True when `words` is an extended image this vCPU can install. Sstc and
+  /// Ssnpm are mandatory in Tarwin's admitted rv64 host profile, so the
+  /// disabled and seven-bit pointer-mask modes are part of the machine's
+  /// baseline rather than optional feature-word bits. The wider sixteen-bit
+  /// mode remains separate machine readback evidence because RVA23 does not
+  /// require it.
   public func validExtended(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
     RVExtendedRegisters.valid(
       words, physicalBits: configuration.physicalBits,
-      sv57: configuration.features.contains(.sv57), stimecmp: true, pmm: false)
+      sv57: configuration.features.contains(.sv57), stimecmp: true, pmm: true,
+      pmm16: configuration.pointerMask16)
   }
 
   /// Capture register set four. The processor supplies the architectural

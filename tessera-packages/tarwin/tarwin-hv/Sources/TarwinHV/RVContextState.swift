@@ -42,6 +42,48 @@ import TarwinSyscall
 // machine-fixed vector length with vtype, vl, vstart and vcsr validated
 // against the machine's element-width evidence.
 
+/// Field constants of the rv64 supervisor environment-configuration word
+/// carried in register set four. These are the user-visible controls of
+/// `senvcfg`; the additional access/dirty-update, page-based-memory-type,
+/// timer and double-trap controls of `menvcfg`/`henvcfg` are hypervisor or
+/// machine policy and are not guest migration data here.
+public enum RVEnvironmentConfiguration {
+  public static let fiom: UInt64 = 1 << 0
+  public static let landingPadEnable: UInt64 = 1 << 2
+  public static let shadowStackEnable: UInt64 = 1 << 3
+  public static let cacheBlockInvalidateMask: UInt64 = 3 << 4
+  public static let cacheBlockCleanFlushEnable: UInt64 = 1 << 6
+  public static let cacheBlockZeroEnable: UInt64 = 1 << 7
+  public static let pointerMaskMask: UInt64 = 3 << 32
+
+  /// Every architectural field `senvcfg` can carry in Tarwin's rv64 guest
+  /// profile. Bit one is reserved; it is deliberately absent even though it
+  /// lies between FIOM and the control-flow-enable bits.
+  public static let definedMask: UInt64 = fiom | landingPadEnable | shadowStackEnable
+    | cacheBlockInvalidateMask | cacheBlockCleanFlushEnable | cacheBlockZeroEnable
+    | pointerMaskMask
+
+  /// The two-bit CBIE field: zero disables invalidate instructions, one
+  /// exposes them as clean/flush operations, three exposes invalidate, and
+  /// two is reserved by the architecture.
+  public static func validCacheBlockInvalidateEncoding(_ value: UInt64) -> Bool {
+    (value & cacheBlockInvalidateMask) != (UInt64(2) << 4)
+  }
+
+  /// The two-bit PMM encoding: zero is disabled, two is PMLEN=7, three is
+  /// PMLEN=16, and one is reserved. `pmm` is machine evidence that Ssnpm is
+  /// exposed to this guest at all; `pmm16` is separate readback evidence for
+  /// the wider architectural length, which the RVA23 minimum does not supply.
+  public static func valid(_ value: UInt64, pmm: Bool, pmm16: Bool = false) -> Bool {
+    guard value & ~definedMask == 0, validCacheBlockInvalidateEncoding(value) else {
+      return false
+    }
+    let pointerMask = (value & pointerMaskMask) >> 32
+    guard pointerMask != 1, pmm || pointerMask == 0 else { return false }
+    return pointerMask != 3 || pmm16
+  }
+}
+
 /// The rv64 extended register file of one stopped vCPU (register set 4).
 public enum RVExtendedRegisters {
   public static let wordCount = 16
@@ -70,10 +112,11 @@ public enum RVExtendedRegisters {
   /// `sv57` whether the machine's feature set offers five-level translation
   /// (conservatively absent when the caller does not supply the fact),
   /// `stimecmp` whether the machine exposes Sstc, `pmm` whether it exposes
-  /// pointer masking (Ssnpm) to the guest.
+  /// pointer masking (Ssnpm) to the guest, and `pmm16` whether exact machine
+  /// readback evidence also offers the optional PMLEN=16 mode.
   public static func valid(
     _ state: UnsafeBufferPointer<UInt64>, physicalBits: UInt8, sv57: Bool = false,
-    stimecmp: Bool, pmm: Bool
+    stimecmp: Bool, pmm: Bool, pmm16: Bool = false
   ) -> Bool {
     guard state.count == wordCount, physicalBits >= 32, physicalBits <= 57 else { return false }
     // vsstatus: defined writable or constant fields only, XS clear (the
@@ -109,10 +152,13 @@ public enum RVExtendedRegisters {
     // vstimecmp is architectural state only when the machine has Sstc.
     guard stimecmp || state[timecmp] == 0 else { return false }
     // scounteren: CY/TM/IR and the HPM counter enables, all in the low
-    // word. senvcfg: FIOM, CBIE, CBCFE, CBZE, and PMM only with evidence.
+    // word. senvcfg is exact architectural control state: reserved bit one,
+    // reserved CBIE encoding two and reserved PMM encoding one are never
+    // machine-produced restore data, while PMLEN=16 needs evidence beyond
+    // the mandatory selectable disabled/seven-bit pair.
     guard state[counteren] >> 32 == 0 else { return false }
-    let envcfgMask: UInt64 = 0xff | (pmm ? 3 << 32 : 0)
-    guard state[envcfg] & ~envcfgMask == 0 else { return false }
+    guard RVEnvironmentConfiguration.valid(state[envcfg], pmm: pmm, pmm16: pmm16)
+    else { return false }
     // The migration encoding of the STA record uses bit zero as enable;
     // an enabled record is naturally aligned and inside the machine.
     let steal = state[stealTime]

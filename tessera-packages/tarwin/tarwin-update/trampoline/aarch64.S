@@ -326,12 +326,31 @@ tarwin_soft_reboot_trampoline:
      * them off and installs its own keys before any other kernel code.  GCS
      * is optional: where ID_AA64PFR1_EL1.GCS (bits [47:44]) exists, turn off
      * the EL2 and EL0 controls before the first call of the new entry shim,
-     * which must not push onto the old kernel's guarded control stack. */
+     * which must not push onto the old kernel's guarded control stack.  The
+     * pointer registers are then erased as well.  Closing the controls makes
+     * them inert but does not erase the memory cursors: a later enable would
+     * otherwise resume pushing, popping or comparing entries at addresses
+     * chosen by the kernel being replaced.  GCSPR_EL1 is the dormant
+     * non-host kernel half of the same machine composition, reached through
+     * its EL12 alias because VHE redirects the plain EL1 encoding in the
+     * host; GCSPR_EL0 is the stopped user thread's half rather than initial
+     * state of the entered system, and EL3 is outside this handoff because
+     * monitor state is not writable by the EL2 kernel being replaced.  Once
+     * no new push or exception-entry effect can be created, the dedicated GCS
+     * barrier completes the old mechanism's memory effects before any cursor
+     * is overwritten.  Zero is the fail-closed handoff rather than a fabricated
+     * valid stack; the entered kernel publishes its own kernel and exception
+     * control-stack storage before enabling the mechanism. */
     mrs x4, id_aa64pfr1_el1
     ubfx x4, x4, #44, #4
     cbz x4, 3f
     msr s3_4_c2_c5_0, xzr         /* GCSCR_EL2 */
     msr s3_0_c2_c5_2, xzr         /* GCSCRE0_EL1 */
+    isb
+    .inst 0xd503227f              /* gcsb dsync: complete old control-stack effects */
+    msr s3_4_c2_c5_1, xzr         /* GCSPR_EL2 */
+    msr s3_5_c2_c5_1, xzr         /* GCSPR_EL12: the dormant non-host register */
+    msr s3_3_c2_c5_1, xzr         /* GCSPR_EL0 */
     isb
 3:  /* PAN is the same class of inherited security control: section 6.7 has
      * the entered kernel enable it in its own order, before any other kernel

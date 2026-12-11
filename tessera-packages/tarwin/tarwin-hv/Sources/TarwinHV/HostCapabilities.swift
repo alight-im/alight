@@ -48,13 +48,19 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
   /// state width, not an optional operation a narrower machine-wide claim can
   /// emulate.
   public let rv64VectorUnit: RVVectorUnitConfiguration?
+  /// Exact readback evidence that this rv64 processor accepts the optional
+  /// PMLEN=16 guest pointer-mask mode. False is the safe absence of evidence;
+  /// unlike the fixed vector width, refusing the wider mode is a complete
+  /// machine-wide answer because the RVA23 baseline still exposes disabled
+  /// and PMLEN=7 exactly.
+  public let rv64PointerMask16: Bool
 
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool,
     nested: Bool, confidential: Bool, nestedConfidentialIsolation: Bool,
     addressBits: UInt64, cpuFeatures: UInt64,
     nestedArchitecture: NestedArchitecture? = nil,
-    rv64VectorUnit: RVVectorUnitConfiguration? = nil
+    rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64PointerMask16: Bool = false
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -66,6 +72,7 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
     self.rv64VectorUnit = rv64VectorUnit
+    self.rv64PointerMask16 = rv64PointerMask16
   }
 }
 
@@ -86,6 +93,10 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
 ///   on every processor. Its width is the width of architectural state that
 ///   migrates with the vCPU, so heterogeneous evidence has no weaker safe
 ///   machine-wide value to expose.
+/// - `rv64PointerMask16` is conjunction evidence. PMLEN=16 is optional
+///   architectural behavior rather than state width, so a machine that cannot
+///   prove it everywhere simply does not expose that mode; the mandatory
+///   disabled and PMLEN=7 modes remain exact.
 /// - `nestedConfidential` is the combination's isolation evidence, itself
 ///   conjuncted, and only when both modes survive their own intersections;
 ///   independent support for an unusable combination is not a capability.
@@ -116,6 +127,7 @@ public func composeGuestCapabilities(
   var cpuFeatures = first.cpuFeatures
   let vectorUnit = first.rv64VectorUnit
   var vectorUnitUniform = true
+  var pointerMask16 = first.rv64PointerMask16
   var index = 1
   while index < processors.count {
     let processor = processors[index]
@@ -132,6 +144,7 @@ public func composeGuestCapabilities(
     addressBits = processor.addressBits < addressBits ? processor.addressBits : addressBits
     cpuFeatures &= processor.cpuFeatures
     vectorUnitUniform = vectorUnitUniform && processor.rv64VectorUnit == vectorUnit
+    pointerMask16 = pointerMask16 && processor.rv64PointerMask16
     index += 1
   }
   let machineNestedArchitecture = nested && nestedArchitectureConsistent
@@ -144,5 +157,6 @@ public func composeGuestCapabilities(
     nestedConfidential: isolation && nested && confidential,
     addressBits: addressBits, cpuFeatures: cpuFeatures,
     nestedArchitecture: machineNestedArchitecture,
-    rv64VectorUnit: vectorUnitUniform ? vectorUnit : nil)
+    rv64VectorUnit: vectorUnitUniform ? vectorUnit : nil,
+    rv64PointerMask16: pointerMask16)
 }

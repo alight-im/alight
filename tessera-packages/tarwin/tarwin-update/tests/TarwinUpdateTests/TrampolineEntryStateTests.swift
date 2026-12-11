@@ -32,6 +32,16 @@ import Testing
         sctlrEL2: 0, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 1 << 63))
   }
 
+  /// Every aarch64 guarded-control-stack pointer is independently
+  /// observable: one surviving memory cursor makes the handoff non-neutral.
+  @Test func aarch64GCSPointerNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0, gcsprEL1: 0, gcsprEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0x1000, gcsprEL1: 0, gcsprEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0, gcsprEL1: 0x1800, gcsprEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0, gcsprEL1: 0, gcsprEL0: 0x2000))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0x1000, gcsprEL1: 0x1800, gcsprEL0: 0x2000))
+  }
+
   /// aarch64 speculative-store-bypass neutrality has fail-closed polarity:
   /// both the live PSTATE control and the exception-entry default must be set.
   @Test func aarch64SpeculationControlNeutralStateIsExact() {

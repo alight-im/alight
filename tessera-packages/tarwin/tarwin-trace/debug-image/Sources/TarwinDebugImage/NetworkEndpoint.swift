@@ -529,14 +529,12 @@ public struct DebugNetworkEndpoint: ~Copyable {
     guard tcp.flags & DebugTCPFlag.ack != 0 else { return }
     // A zero-window probe is retransmitted to learn whether the peer can
     // accept its sequence-consuming byte or FIN; a duplicate ACK at its first
-    // sequence number is the expected live refusal, not silence or loss.
-    // Refreshing the deadline and starting a new silence streak keeps
-    // recovery bounded while preventing a responsive zero-window peer from
-    // exhausting loss retries.
+    // sequence number is the expected live refusal, not silence or loss. The
+    // acknowledgement starts a new silence streak, but it is not an emission
+    // and therefore does not move the probe's retransmission deadline.
     if inFlightZeroWindowProbe, acknowledgementState == .duplicate,
       tcp.acknowledgement == inFlightStart
     {
-      inFlightAt = now
       inFlightRetries = 0
     }
     // A FIN-completing acknowledgement may itself carry the peer's remaining

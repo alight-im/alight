@@ -1784,9 +1784,9 @@ func networkEndpointPeerWindowBoundsAndRestartsOutput() {
   harness.receive(
     peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.ack, window: 0),
     now: 100)
-  harness.poll(now: 299)
+  harness.poll(now: 199)
   #expect(harness.emitted.count == 3)
-  harness.poll(now: 300)
+  harness.poll(now: 200)
   #expect(harness.emitted.count == 4)
   guard let retransmittedProbe = parseEndpointFrame(harness.emitted[3]) else {
     Issue.record("retransmitted zero-window probe did not parse")
@@ -1797,7 +1797,7 @@ func networkEndpointPeerWindowBoundsAndRestartsOutput() {
 
   harness.receive(
     peerTCPFrame(sequence: 1002, acknowledgement: 5004, flags: DebugTCPFlag.ack, window: 2),
-    now: 300)
+    now: 200)
   #expect(harness.emitted.count == 5)
   guard let restarted = parseEndpointFrame(harness.emitted[4]) else {
     Issue.record("window-opened reply did not parse")
@@ -1828,9 +1828,9 @@ func networkEndpointZeroWindowFINProbePersistsUntilAccepted() {
   harness.receive(
     peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0),
     now: 100)
-  harness.poll(now: 299)
+  harness.poll(now: 199)
   #expect(harness.emitted.count == 1)
-  harness.poll(now: 300)
+  harness.poll(now: 200)
   #expect(harness.emitted.count == 2)
   guard let retransmittedFIN = parseEndpointFrame(harness.emitted[1]) else {
     Issue.record("retransmitted FIN probe did not parse")
@@ -1841,7 +1841,7 @@ func networkEndpointZeroWindowFINProbePersistsUntilAccepted() {
 
   harness.receive(
     peerTCPFrame(sequence: 1001, acknowledgement: 5002, flags: DebugTCPFlag.ack, window: 0),
-    now: 300)
+    now: 200)
   #expect(harness.endpoint.phase == .listen)
 }
 

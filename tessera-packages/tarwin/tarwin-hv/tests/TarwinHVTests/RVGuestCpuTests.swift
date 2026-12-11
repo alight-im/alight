@@ -87,7 +87,7 @@ private func put32(_ instruction: UInt32, at pc: UInt64, into processor: inout T
 
 private func fixture(
   vmid: Bool = false, physicalBits: UInt8 = 48, features: RVGuestFeatures = .all,
-  vectorVlenb: Int = 16, vectorElen: UInt64 = 64
+  vectorVlenb: Int = 16, vectorElen: UInt64 = 64, pointerMask16: Bool = false
 ) -> (
   cpu: RVGuestCpu, processor: TestRVProcessor, file: GuestInterruptFile,
   registers: UnsafeMutablePointer<UInt64>
@@ -97,7 +97,8 @@ private func fixture(
   let vectorUnit = RVVectorUnitConfiguration(vlenb: vectorVlenb, elen: vectorElen)!
   let configuration = RVGuestConfiguration(
     index: 0, cpuCount: 2, physicalBits: physicalBits, timeHz: 1_000_000_000,
-    timeDelta: 0, clockOrigin: 0, features: features, vectorUnit: vectorUnit, vmid: vmid)
+    timeDelta: 0, clockOrigin: 0, features: features, vectorUnit: vectorUnit,
+    pointerMask16: pointerMask16, vmid: vmid)
   let cpu = RVGuestCpu(configuration: configuration, registers: registers)!
   let processor = TestRVProcessor()
   let file = GuestInterruptFile(lastID: 2047)!
@@ -641,6 +642,41 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
   #expect((processor.fields[RVHypervisorField.vsstatus] ?? 0) == (extendedStatus | UInt64(1) << 8))
   #expect(cpu.pstate == (extendedStatus | 1 << 8) & UInt64(1 << 8))
+}
+
+@Test func rvMigrationAdmitsBaselinePointerMaskingOnlyWithExactEvidence() {
+  var (cpu, processor, _, registers) = fixture()
+  defer { registers.deallocate() }
+  var image = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  image.withUnsafeMutableBufferPointer { RVExtendedRegisters.reset(into: $0) }
+
+  // Ssnpm's mandatory selectable modes are part of the admitted rv64 host
+  // profile: disabled is the reset form and PMLEN=7 is restorable without an
+  // optional feature bit.
+  #expect(cpu.validExtended(image.withUnsafeBufferPointer { $0 }))
+  image[RVExtendedRegisters.envcfg] = 2 << 32
+  #expect(cpu.validExtended(image.withUnsafeBufferPointer { $0 }))
+  #expect(image.withUnsafeBufferPointer { cpu.loadExtended(&processor, from: $0) })
+  var captured = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  #expect(captured.withUnsafeMutableBufferPointer { cpu.captureExtended(&processor, into: $0) })
+  #expect(captured[RVExtendedRegisters.envcfg] == UInt64(2) << 32)
+
+  // Encoding one is reserved. PMLEN=16 is architectural but optional, so a
+  // machine without exact readback evidence cannot claim it as restorable
+  // state even though it is a valid two-bit encoding. Refusing it is atomic:
+  // the previously installed seven-bit state survives unchanged.
+  image[RVExtendedRegisters.envcfg] = 1 << 32
+  #expect(!cpu.validExtended(image.withUnsafeBufferPointer { $0 }))
+  #expect(!image.withUnsafeBufferPointer { cpu.loadExtended(&processor, from: $0) })
+  var afterRefusal = [UInt64](repeating: 0, count: RVExtendedRegisters.wordCount)
+  #expect(afterRefusal.withUnsafeMutableBufferPointer { cpu.captureExtended(&processor, into: $0) })
+  #expect(afterRefusal == captured)
+  image[RVExtendedRegisters.envcfg] = 3 << 32
+  #expect(!cpu.validExtended(image.withUnsafeBufferPointer { $0 }))
+
+  let (wideCPU, _, _, wideRegisters) = fixture(pointerMask16: true)
+  defer { wideRegisters.deallocate() }
+  #expect(wideCPU.validExtended(image.withUnsafeBufferPointer { $0 }))
 }
 
 @Test func rvSv57MigrationStateRequiresTheMachineFeatureEvenOnA57BitMachine() {

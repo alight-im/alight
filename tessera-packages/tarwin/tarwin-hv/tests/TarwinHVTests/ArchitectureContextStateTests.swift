@@ -19,11 +19,11 @@ private func validArm(
 
 private func validRV(
   _ storage: [UInt64], physicalBits: UInt8 = 40, sv57: Bool = false, stimecmp: Bool = true,
-  pmm: Bool = false
+  pmm: Bool = false, pmm16: Bool = false
 ) -> Bool {
   storage.withUnsafeBufferPointer {
     RVExtendedRegisters.valid(
-      $0, physicalBits: physicalBits, sv57: sv57, stimecmp: stimecmp, pmm: pmm)
+      $0, physicalBits: physicalBits, sv57: sv57, stimecmp: stimecmp, pmm: pmm, pmm16: pmm16)
   }
 }
 
@@ -212,12 +212,41 @@ private func validRV(
   #expect(!validRV(storage))
   storage[RVExtendedRegisters.ie] = (1 << 1) | (1 << 5) | (1 << 9)
   #expect(validRV(storage))
-  // senvcfg pointer masking exists only with the evidence.
-  storage[RVExtendedRegisters.envcfg] = 3 << 32
+  // senvcfg pointer masking exists only with the evidence. PMLEN=7 is the
+  // mandatory selectable mode; PMLEN=16 additionally needs exact machine
+  // evidence, and encoding one is reserved rather than a narrower mask.
+  storage[RVExtendedRegisters.envcfg] = 2 << 32
   #expect(!validRV(storage))
   #expect(validRV(storage, pmm: true))
-  storage[RVExtendedRegisters.envcfg] = 1 << 8
+  storage[RVExtendedRegisters.envcfg] = 1 << 32
   #expect(!validRV(storage, pmm: true))
+  storage[RVExtendedRegisters.envcfg] = 3 << 32
+  #expect(!validRV(storage, pmm: true))
+  #expect(validRV(storage, pmm: true, pmm16: true))
+  storage[RVExtendedRegisters.envcfg] = 1 << 8
+  #expect(!validRV(storage, pmm: true, pmm16: true))
+}
+
+@Test func rvEnvironmentConfigurationValidationIsExact() {
+  var storage = words(RVExtendedRegisters.wordCount)
+  storage[RVExtendedRegisters.status] = 2 << 32
+
+  // Every defined low control is restorable: FIOM, the control-flow enables,
+  // the defined CBIE encodings, CBCFE and CBZE.
+  for value: UInt64 in [1, 1 << 2, 1 << 3, 1 << 4, 3 << 4, 1 << 6, 1 << 7] {
+    storage[RVExtendedRegisters.envcfg] = value
+    #expect(validRV(storage, pmm: true))
+  }
+  storage[RVExtendedRegisters.envcfg] = 1 | (1 << 2) | (1 << 3) | (3 << 4) | (1 << 6) | (1 << 7)
+  #expect(validRV(storage, pmm: true))
+
+  // Bit one is reserved even though it lies inside the old byte-wide mask;
+  // CBIE encoding two and every bit above the defined low fields have no
+  // architectural meaning to restore.
+  for value: UInt64 in [1 << 1, 2 << 4, 1 << 8, 1 << 34, 1 << 63] {
+    storage[RVExtendedRegisters.envcfg] = value
+    #expect(!validRV(storage, pmm: true, pmm16: true))
+  }
 }
 
 // MARK: - rv64 set 6

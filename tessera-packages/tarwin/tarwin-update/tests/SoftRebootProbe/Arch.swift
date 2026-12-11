@@ -102,6 +102,14 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64Neutral(
         sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
         gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
+      // GCSPR_EL2, GCSPR_EL1 and GCSPR_EL0 are dormant memory cursors rather
+      // than ordinary integer state. The old kernel poisons all three where
+      // FEAT_GCS exists; zero at entry proves the copied trampoline erased the
+      // cursor file after closing the controls rather than inheriting reset
+      // state.
+      && SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(
+        gcsprEL2: probe_evidence(192), gcsprEL1: probe_evidence(193),
+        gcsprEL0: probe_evidence(194))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
       // Speculative-store-bypass control is fail-closed residue of the
       // opposite polarity from the ordinary enables: current SSBS and the
