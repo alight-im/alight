@@ -160,6 +160,13 @@ public protocol MemoryPressureMachine: ~Copyable {
   /// One bounded reclamation step in the §13.10 order (the memory
   /// composition's `reclaimStep`). nil: backing ownership is not wired.
   mutating func reclaim() -> ReclaimMechanism?
+  /// Whether the non-exhausted mechanism returned by `reclaim` actually
+  /// produced backing in this step. The memory composition's legacy step only
+  /// returns a mechanism after production, so the default is true. A measured
+  /// pressure pass can instead name a rung whose candidates are present but
+  /// pinned, sealed or revocation-blocked; that is means evidence for a later
+  /// retry, never proof that memory was freed.
+  mutating func reclaimProduced(_ mechanism: ReclaimMechanism) -> Bool
   /// Send the System channel event `memoryPressure` with this level to the
   /// process (§13.10 rule 2). false when the event could not be queued.
   mutating func deliver(_ state: MemoryPressureState, to koid: UInt64) -> Bool
@@ -181,11 +188,25 @@ public protocol MemoryPressureMachine: ~Copyable {
   mutating func panicMisconfigured() -> Never
 }
 
+extension MemoryPressureMachine {
+  /// Legacy reclamation ports report a non-exhausted mechanism only after
+  /// that mechanism produced backing. Compositions with richer measured-pass
+  /// evidence override this with the pass's exact production count.
+  public mutating func reclaimProduced(_ mechanism: ReclaimMechanism) -> Bool { true }
+}
+
 /// What one step of the pressure thread did besides signalling.
 public enum MemoryPressureWork: Equatable, Sendable {
   /// No pressure and no waiting allocation.
   case none
   case reclaimed(ReclaimMechanism)
+  /// The named rung still has memory it can reclaim, but every candidate the
+  /// bounded pass could select was pinned, sealed or revocation-blocked. No
+  /// backing was produced: this is neither reclamation exhaustion nor freed
+  /// memory. The thread may park because its parking contract includes the
+  /// composition's period for a new reading; the next pass retries the rung
+  /// rather than escalating past memory that still exists.
+  case reclamationRetry(ReclaimMechanism)
   /// Jetsam terminated a process and recorded the event.
   case terminated(koid: UInt64, serial: UInt64)
   /// The selected victim had already exited; its memory is free.
@@ -214,7 +235,8 @@ public struct MemoryPressureStepReport: Equatable, Sendable {
   public var freed: Bool {
     switch work {
     case .reclaimed, .terminated, .victimAlreadyGone: return true
-    case .none, .nothingToFree, .reclamationUnavailable, .eventLedgerFull, .misconfigured:
+    case .none, .reclamationRetry, .nothingToFree, .reclamationUnavailable, .eventLedgerFull,
+      .misconfigured:
       return false
     }
   }
@@ -275,7 +297,8 @@ public struct MemoryPressureService: ~Copyable {
     if level != .normal || waiting {
       if let mechanism = machine.reclaim() {
         if mechanism != .exhausted {
-          work = .reclaimed(mechanism)
+          work = machine.reclaimProduced(mechanism)
+            ? .reclaimed(mechanism) : .reclamationRetry(mechanism)
         } else if free > thresholds.critical {
           work = .nothingToFree
         } else {
@@ -297,7 +320,16 @@ public struct MemoryPressureService: ~Copyable {
     }
 
     let report = MemoryPressureStepReport(state: level, signal: signal, work: work)
-    if waiting || report.freed {
+    // A blocked rung has no terminal answer for its waiters: calling it
+    // freed would retry against memory that was never produced, while
+    // answering nothing-to-free would fail a Sleepable allocation even
+    // though reclaimable memory still exists. The ticket remains open and a
+    // later periodic or state-change wake retries the rung. Every other
+    // step outcome is terminal evidence for the requests that began before
+    // it, exactly as the ticket protocol requires.
+    var blockedRetry = false
+    if case .reclamationRetry = work { blockedRetry = true }
+    if (waiting && !blockedRetry) || report.freed {
       machine.answerReclamation(through: requests, freed: report.freed)
       if requests > answeredRequests { answeredRequests = requests }
     }

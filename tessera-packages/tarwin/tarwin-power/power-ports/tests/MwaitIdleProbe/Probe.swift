@@ -7,19 +7,22 @@
 // processor model needs MWAIT to take it. The probe checks that:
 //
 // - a wake block that is misplaced, misaligned or short is not accepted;
-// - the port refuses nothing it cannot enter, rejects firmware, port-read
-//   and unenumerated MONITOR/MWAIT states, and waits for nothing with
-//   interrupts unmasked;
-// - a wake word that moved on before the wait ends the pass without
-//   waiting;
+// - the port refuses nothing it cannot enter, rejects firmware,
+//   unenumerated MONITOR/MWAIT states and port reads it was not given,
+//   and waits for nothing with interrupts unmasked;
+// - an admitted processor-control port read leaves its ending timer
+//   interrupt pending for the caller rather than taking it, with and
+//   without the settle read and buffer overwrite;
+// - a wake word that moved on before an MWAIT or port-read wait ends the
+//   pass without waiting;
 // - architectural and table-described MWAIT entries end with the timer
 //   interrupt. On a processor without the interrupt-break extension the
 //   handler runs before the port returns; with it the handler stays
 //   pending until the caller unmasks, as the port's delivery decision
 //   requires;
 // - the idle entry path (`CPUIdleStateSet.enterIdle`) withdraws the state
-//   the CPU cannot enter, tries the table-described MWAIT state and counts
-//   every stay;
+//   the CPU cannot enter, enters the table-described port-read and MWAIT
+//   states and counts every stay;
 // - the registers a caller holds across a call survive each wait.
 //
 // QEMU's emulated CPU enumerates the interrupt-break extension but raises
@@ -62,6 +65,11 @@ let spuriousVector: UInt8 = 0xff
 /// Timer counts until the wake, at the timer's undivided rate: long against
 /// the instructions between arming it and waiting.
 let period: UInt64 = 20_000_000
+/// Ports whose reads do nothing on a PC, standing in for a
+/// processor-control port and its settle register. QEMU has no port that
+/// stops the CPU, so their machine evidence is everything around the stop.
+let quietPort: UInt16 = 0x80
+let quietSettlePort: UInt16 = 0x81
 
 // One CPU runs this image; the handler is the only other writer.
 nonisolated(unsafe) var ticks: UInt64 = 0
@@ -126,6 +134,40 @@ func finishTimer(before: UInt64, capabilities: X64MonitorWaitCapabilities) -> Bo
   }
 }
 
+/// Take one timer interrupt the processor-control read left pending and
+/// mask interrupts again. Returns whether exactly that interrupt arrived.
+func takePendingTimer(before: UInt64) -> Bool {
+  x64UnmaskInterrupts()
+  let taken = spinUntil(1_000_000, { ticks == before + 1 })
+  _ = x64MaskInterrupts()
+  return taken && ticks == before + 1
+}
+
+/// One admitted processor-control port read with the timer interrupt
+/// already pending. Returns a failure offset, or 0. The read itself cannot
+/// take the interrupt: unlike MWAIT's taken-interrupt delivery, a CPU held
+/// by the chipset runs again with RFLAGS.IF still clear.
+func portRead(
+  _ capabilities: X64MonitorWaitCapabilities, _ word: X64IdleWakeWord,
+  wake: X64IdleInterruptWake, settle: UInt16?, clearBuffers: Bool
+) -> UInt64 {
+  guard let policy = X64PortReadIdle(settlePort: settle) else { return 1 }
+  let before = ticks
+  startTimer()
+  guard spinUntil(2_000_000_000, { timerIsDue() }) else { return 2 }
+  guard !x64InterruptsUnmasked(),
+    let port = X64IdlePort(
+      capabilities: capabilities, word: word, expected: word.load(),
+      clearBuffers: clearBuffers, portReads: policy, wake: wake),
+    port.admits(.portRead(quietPort)),
+    port.enter(.portRead(quietPort)) == .stayed(contextLost: false)
+  else { return 3 }
+  guard !x64InterruptsUnmasked(), ticks == before, timerIsDue(), !wake.needsInterrupt
+  else { return 4 }
+  guard takePendingTimer(before: before) else { return 5 }
+  return 0
+}
+
 /// One entry through the production port that the timer ends. Returns a
 /// failure offset, or 0.
 func timedWait(
@@ -154,14 +196,17 @@ func timedWait(
 }
 
 /// The idle entry path over the port: a CPU whose firmware tables list the
-/// architectural state, an MWAIT state and a deeper MWAIT state this CPU
-/// does not enumerate.
-func entryPath(_ capabilities: X64MonitorWaitCapabilities, _ word: X64IdleWakeWord) -> UInt64 {
+/// architectural state, an MWAIT state, a processor-control port-read state
+/// and a deeper MWAIT state this CPU does not enumerate.
+func entryPath(
+  _ capabilities: X64MonitorWaitCapabilities, _ word: X64IdleWakeWord,
+  wake: X64IdleInterruptWake, readPolicy: X64PortReadIdle
+) -> UInt64 {
   // Invariant: Boot.S reserves 4096 zeroed writable bytes, 64-byte aligned,
   // at the tables address; the four quarters used here do not overlap and
-  // the guard proves three states fit in the first.
+  // the guard proves four states fit in the first.
   let base = UInt(tablesAddress())
-  guard MemoryLayout<CPUIdleState>.stride * 3 <= 1024,
+  guard MemoryLayout<CPUIdleState>.stride * 4 <= 1024,
     MemoryLayout<CPUIdleRange>.stride <= 1024,
     let stateMemory = unsafe UnsafeMutableRawPointer(bitPattern: base),
     let architectural = CPUIdleState(
@@ -170,25 +215,29 @@ func entryPath(_ capabilities: X64MonitorWaitCapabilities, _ word: X64IdleWakeWo
     let monitorWait = CPUIdleState(
       cState: .monitorWait(0), type: 2, latencyUS: 20, residencyFactor: 2,
       timerAlwaysRuns: true),
+    let controlRead = CPUIdleState(
+      cState: .portRead(quietPort), type: 2, latencyUS: 40, residencyFactor: 2,
+      timerAlwaysRuns: true),
     let unenumerated = CPUIdleState(
       cState: .monitorWait(0xff), type: 3, latencyUS: 400, residencyFactor: 2,
       timerAlwaysRuns: true),
-    let range = CPUIdleRange(start: 0, count: 3)
+    let range = CPUIdleRange(start: 0, count: 4)
   else { return 0x70 }
-  let states = unsafe stateMemory.bindMemory(to: CPUIdleState.self, capacity: 3)
+  let states = unsafe stateMemory.bindMemory(to: CPUIdleState.self, capacity: 4)
   unsafe states.initialize(to: architectural)
   unsafe (states + 1).initialize(to: monitorWait)
-  unsafe (states + 2).initialize(to: unenumerated)
+  unsafe (states + 2).initialize(to: controlRead)
+  unsafe (states + 3).initialize(to: unenumerated)
   let ranges = unsafe (stateMemory + 1024).bindMemory(to: CPUIdleRange.self, capacity: 1)
   unsafe ranges.initialize(to: range)
   guard
     let set = unsafe CPUIdleStateSet(
-      states: UnsafeBufferPointer(start: states, count: 3),
+      states: UnsafeBufferPointer(start: states, count: 4),
       ranges: UnsafeBufferPointer(start: ranges, count: 1)),
-    let bookBytes = IdleResidencyBook.byteCount(cpuCount: 1, widestCount: 3), bookBytes <= 1024,
+    let bookBytes = IdleResidencyBook.byteCount(cpuCount: 1, widestCount: 4), bookBytes <= 1024,
     let book = unsafe IdleResidencyBook(
       initializing: UnsafeMutableRawBufferPointer(start: stateMemory + 2048, count: 1024),
-      cpuCount: 1, widestCount: 3),
+      cpuCount: 1, widestCount: 4),
     let withdrawals = unsafe IdleStateWithdrawals(
       initializing: UnsafeMutableRawBufferPointer(start: stateMemory + 3072, count: 1024),
       cpuCount: 1)
@@ -197,14 +246,35 @@ func entryPath(_ capabilities: X64MonitorWaitCapabilities, _ word: X64IdleWakeWo
   // Boot: the unenumerated deep state goes before any idle pass finds out.
   guard
     let boot = X64IdlePort(
-      capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false),
+      capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false,
+      portReads: readPolicy, wake: wake),
     set.withdrawUnenterable(cpu: 0, port: boot, withdrawals: withdrawals) == 1,
-    withdrawals.isWithdrawn(cpu: 0, state: 2), !withdrawals.isWithdrawn(cpu: 0, state: 1)
+    withdrawals.isWithdrawn(cpu: 0, state: 3), !withdrawals.isWithdrawn(cpu: 0, state: 2),
+    !withdrawals.isWithdrawn(cpu: 0, state: 1)
   else { return 0x72 }
 
-  // The governor asks for the deepest state: the table's MWAIT entry is
-  // what the CPU enters, and every spuriously ended wait is counted too.
-  let before = ticks
+  // The governor can choose the port-read state directly. Its interrupt is
+  // already pending, the production path returns with it still untaken and
+  // the stay is counted against state two.
+  var before = ticks
+  startTimer()
+  guard spinUntil(2_000_000_000, { timerIsDue() }) else { return 0x73 }
+  guard
+    let controlPort = X64IdlePort(
+      capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false,
+      portReads: readPolicy, wake: wake),
+    let controlEntered = set.enterIdle(
+      cpu: 0, index: 2, port: controlPort, book: book, withdrawals: withdrawals, bootNow: now),
+    controlEntered.state == 2, controlEntered.stay == .stayed(contextLost: false),
+    !controlEntered.waitedInstead, !controlEntered.withdrew,
+    ticks == before, timerIsDue(), takePendingTimer(before: before)
+  else { return 0x74 }
+
+  // A later firmware revision withdraws the port-read state. The governor's
+  // deepest request then falls to the table's MWAIT entry, and every
+  // spuriously ended wait is counted too.
+  guard withdrawals.withdraw(cpu: 0, state: 2) else { return 0x75 }
+  before = ticks
   startTimer()
   var passes: UInt64 = 0
   while !timerIsDue() {
@@ -212,23 +282,24 @@ func entryPath(_ capabilities: X64MonitorWaitCapabilities, _ word: X64IdleWakeWo
       let port = X64IdlePort(
         capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false),
       let entered = set.enterIdle(
-        cpu: 0, index: 2, port: port, book: book, withdrawals: withdrawals, bootNow: now),
+        cpu: 0, index: 3, port: port, book: book, withdrawals: withdrawals, bootNow: now),
       entered.state == 1, entered.stay == .stayed(contextLost: false),
       !entered.waitedInstead, !entered.withdrew
-    else { return 0x73 }
+    else { return 0x76 }
     passes += 1
-    if passes > 1_000 { return 0x74 }
+    if passes > 1_000 { return 0x77 }
   }
-  guard finishTimer(before: before, capabilities: capabilities) else { return 0x75 }
+  guard finishTimer(before: before, capabilities: capabilities) else { return 0x78 }
 
-  // Each stay was counted against the MWAIT state the CPU was in; the
-  // withdrawn deep state has none.
+  // Each stay was counted against the state the CPU was in; the withdrawn
+  // deep state has none and the port-read state has exactly its one entry.
   guard let shallow = book.residency(cpu: 0, state: 0),
     let waited = book.residency(cpu: 0, state: 1),
-    let never = book.residency(cpu: 0, state: 2),
-    shallow.entries == 0, waited.entries == passes, never.entries == 0,
+    let held = book.residency(cpu: 0, state: 2),
+    let never = book.residency(cpu: 0, state: 3),
+    shallow.entries == 0, waited.entries == passes, held.entries == 1, never.entries == 0,
     !x64InterruptsUnmasked()
-  else { return 0x76 }
+  else { return 0x79 }
   return 0
 }
 
@@ -338,6 +409,16 @@ func main() -> UInt64 {
   store(block, 0, 0x55)
   guard let word = wakeWord(block, blockBytes), word.load() == 0 else { return 0x0b }
 
+  // Bytes 256...319 are outside every monitored block this probe admits
+  // (`blockBytes` is at most 256) and hold the separate interrupt-wake
+  // control that a processor-control port read needs: advancing the MWAIT
+  // word cannot wake a CPU stopped by the chipset.
+  guard let interruptWakeStorage = unsafe UnsafeMutableRawPointer(bitPattern: UInt(block + 256)),
+    unsafe X64IdleInterruptWake(storage: interruptWakeStorage + 1, bytes: 64) == nil,
+    unsafe X64IdleInterruptWake(storage: interruptWakeStorage, bytes: 8) == nil,
+    let interruptWake = unsafe X64IdleInterruptWake(storage: interruptWakeStorage, bytes: 64)
+  else { return 0x31 }
+
   guard
     let open = X64IdlePort(
       capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false),
@@ -349,13 +430,38 @@ func main() -> UInt64 {
     open.enter(.monitorWait(0xff)) == .rejected
   else { return 0x0c }
 
+  // The board's port-read policy and the interrupt wake are both required.
+  // A settle read overlapping the state read is no state at all.
+  guard let readPolicy = X64PortReadIdle(settlePort: nil),
+    X64PortReadIdle(settlePort: 0) == nil,
+    let overlappingPolicy = X64PortReadIdle(settlePort: quietPort),
+    let readPort = X64IdlePort(
+      capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false,
+      portReads: readPolicy, wake: interruptWake),
+    readPort.admits(.portRead(quietPort)),
+    let noWake = X64IdlePort(
+      capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false,
+      portReads: readPolicy),
+    !noWake.admits(.portRead(quietPort)),
+    noWake.enter(.portRead(quietPort)) == .rejected,
+    let overlapping = X64IdlePort(
+      capabilities: capabilities, word: word, expected: word.load(), clearBuffers: false,
+      portReads: overlappingPolicy, wake: interruptWake),
+    !overlapping.admits(.portRead(quietPort)),
+    overlapping.enter(.portRead(quietPort)) == .rejected,
+    !readPort.admits(.portRead(0)), readPort.enter(.portRead(0)) == .rejected
+  else { return 0x32 }
+
   // With interrupts unmasked nothing waits. No timer is running: a wait
   // here would never end.
   x64UnmaskInterrupts()
   let openArchitectural = open.enter(.architectural)
   let openMonitorWait = open.enter(.monitorWait(0))
+  let openRead = readPort.enter(.portRead(quietPort))
   _ = x64MaskInterrupts()
-  guard openArchitectural == .woken, openMonitorWait == .refused, ticks == 0 else { return 0x0d }
+  guard openArchitectural == .woken, openMonitorWait == .refused, openRead == .refused,
+    ticks == 0
+  else { return 0x0d }
 
   // A wake sent after the idle loop looked: no wait in either kind of
   // MWAIT entry, and no interrupt is due.
@@ -364,7 +470,11 @@ func main() -> UInt64 {
   guard
     let late = X64IdlePort(
       capabilities: capabilities, word: word, expected: seen, clearBuffers: false),
+    let lateRead = X64IdlePort(
+      capabilities: capabilities, word: word, expected: seen, clearBuffers: false,
+      portReads: readPolicy, wake: interruptWake),
     late.enter(.architectural) == .woken, late.enter(.monitorWait(0)) == .woken,
+    lateRead.enter(.portRead(quietPort)) == .woken,
     ticks == 0, !x64InterruptsUnmasked()
   else { return 0x0f }
 
@@ -380,7 +490,21 @@ func main() -> UInt64 {
     capabilities, word, entry: .architectural, clearBuffers: true)
   guard result == 0 else { return 0x20 + result }
 
-  result = entryPath(capabilities, word)
+  // Processor-control reads through the same production port. QEMU returns
+  // from the quiet port at once; the machine evidence is the exact entry,
+  // interrupt-pending and settle/buffer behavior around where the chipset
+  // would stop the CPU.
+  result = portRead(
+    capabilities, word, wake: interruptWake, settle: nil, clearBuffers: false)
+  guard result == 0 else { return 0x40 + result }
+  result = portRead(
+    capabilities, word, wake: interruptWake, settle: quietSettlePort, clearBuffers: false)
+  guard result == 0 else { return 0x48 + result }
+  result = portRead(
+    capabilities, word, wake: interruptWake, settle: quietSettlePort, clearBuffers: true)
+  guard result == 0 else { return 0x50 + result }
+
+  result = entryPath(capabilities, word, wake: interruptWake, readPolicy: readPolicy)
   guard result == 0 else { return result }
   stopTimer()
   guard load(perCPU, X64PerCPULayout.exceptionNesting) == 0 else { return 0x30 }

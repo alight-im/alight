@@ -41,13 +41,22 @@ struct SILValue: Equatable {
   /// a function conversion or a partial application creates a value whose
   /// context the section 8.1 rule cannot know at its use.
   var isFunctionValue = false
-  /// Function and value captures of a partial application, in the operand
-  /// order printed by the instruction. Those operands saturate the callee's
-  /// trailing parameters. Reabstraction thunks make the captured closure the
-  /// only place where the body that will run can still be named; keeping the
-  /// capture with the SSA value lets the context check follow it without
-  /// guessing through the compiler-generated thunk's parameter.
+  /// Function and value captures of a partial application, in the order the
+  /// resulting object saturates its root callee's trailing parameters. The
+  /// operands printed by one instruction are the leading part of that suffix
+  /// when the instruction partially applies an object that already carries
+  /// captures. Reabstraction thunks make the captured closure the only place
+  /// where the body that will run can still be named; keeping the capture with
+  /// the SSA value lets the context check follow it without guessing through
+  /// the compiler-generated thunk's parameter.
   var captures: [SILValue] = []
+  /// Whether control flow merged capture suffixes whose lengths disagree. The
+  /// flattened array still keeps every trailing capture conservatively for
+  /// provenance traversal, but such a merge has no single exact arity at which
+  /// explicit operands and captures can be assigned root-callee positions.
+  /// Positional users of the suffix therefore treat it as unanalyzed evidence
+  /// rather than shifting a capture to a parameter it never occupied.
+  var captureSuffixIsAmbiguous = false
   /// Positional elements when the value is an exactly constructed tuple or
   /// struct. Nil means a scalar (or an aggregate whose construction is not
   /// understood); an empty array is the empty tuple. Element provenance is as
@@ -101,6 +110,7 @@ struct SILValue: Equatable {
   static func == (left: SILValue, right: SILValue) -> Bool {
     left.origin == right.origin && left.noEscape == right.noEscape
       && left.isFunctionValue == right.isFunctionValue && left.captures == right.captures
+      && left.captureSuffixIsAmbiguous == right.captureSuffixIsAmbiguous
       && left.elements == right.elements
       && left.isDeclaredNonEscapingParameter == right.isDeclaredNonEscapingParameter
       && left.indirectOrigin == right.indirectOrigin
@@ -114,10 +124,10 @@ struct SILValue: Equatable {
 /// The result is exact when both inputs have the same aggregate shape: each
 /// element is merged only with the element at its own position. For scalar
 /// function values the origins form a bounded union; unknown remains part of
-/// that union, so uses of it continue to fail closed. Captures are unioned
-/// rather than correlated to one alternative, which is conservative: a body
-/// may be checked for a capture only the other alternative carries, but no
-/// capture that can execute is omitted.
+/// that union, so uses of it continue to fail closed. Capture suffixes merge
+/// from their trailing ends: equal-length suffixes correlate capture position
+/// exactly, while unequal lengths keep every capture conservatively and mark
+/// the suffix ambiguous so positional users do not invent arity.
 func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   if left == right { return left }
 
@@ -126,7 +136,10 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   {
     var merged = left
     merged.elements = zip(leftElements, rightElements).map { mergedSILValue($0, $1) }
-    merged.captures = mergedSILCaptures(left.captures, right.captures)
+    let captureSuffix = mergedSILCaptureSuffix(left.captures, right.captures)
+    merged.captures = captureSuffix.captures
+    merged.captureSuffixIsAmbiguous = captureSuffix.ambiguous
+      || left.captureSuffixIsAmbiguous || right.captureSuffixIsAmbiguous
     merged.isDeclaredNonEscapingParameter = false
     merged.indirectOrigin = nil
     merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
@@ -161,7 +174,10 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   merged.possibleOrigins = origins
   merged.noEscape = left.noEscape && right.noEscape
   merged.isFunctionValue = left.isFunctionValue || right.isFunctionValue
-  merged.captures = mergedSILCaptures(left.captures, right.captures)
+  let captureSuffix = mergedSILCaptureSuffix(left.captures, right.captures)
+  merged.captures = captureSuffix.captures
+  merged.captureSuffixIsAmbiguous = captureSuffix.ambiguous
+    || left.captureSuffixIsAmbiguous || right.captureSuffixIsAmbiguous
   merged.isDeclaredNonEscapingParameter = false
   merged.indirectOrigin = nil
   merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
@@ -170,10 +186,34 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   return merged
 }
 
-private func mergedSILCaptures(_ left: [SILValue], _ right: [SILValue]) -> [SILValue] {
-  var captures = left
-  for capture in right where !captures.contains(capture) { captures.append(capture) }
-  return captures
+/// Merge two trailing capture suffixes from the ends inward. Equal-length
+/// suffixes are the ordinary SSA case and merge position by position. A
+/// length mismatch cannot be represented as one exact application arity: the
+/// wider suffix is still retained so capture provenance remains conservative,
+/// while the ambiguity bit prevents positional analysis from inventing a
+/// correlation between explicit operands and root parameters.
+private func mergedSILCaptureSuffix(
+  _ left: [SILValue], _ right: [SILValue]
+) -> (captures: [SILValue], ambiguous: Bool) {
+  if left.count == right.count {
+    return (zip(left, right).map { pair in mergedSILValue(pair.0, pair.1) }, false)
+  }
+  let count = max(left.count, right.count)
+  var captures: [SILValue] = []
+  captures.reserveCapacity(count)
+  for position in 0..<count {
+    let leftIndex = position - (count - left.count)
+    let rightIndex = position - (count - right.count)
+    switch (leftIndex >= 0 ? left[leftIndex] : nil, rightIndex >= 0 ? right[rightIndex] : nil) {
+    case let (leftCapture?, rightCapture?):
+      captures.append(mergedSILValue(leftCapture, rightCapture))
+    case let (capture?, nil), let (nil, capture?):
+      captures.append(capture)
+    case (nil, nil):
+      captures.append(SILValue(origin: .unknown, noEscape: false))
+    }
+  }
+  return (captures, true)
 }
 
 /// Whether dataflow knows anything about a value beyond its type. Scalar
@@ -1430,6 +1470,7 @@ struct SILParser {
       indirect.indirectOrigin = callee.origin
       indirect.possibleOrigins = callee.possibleOrigins ?? [callee.origin]
       indirect.captures = callee.captures
+      indirect.captureSuffixIsAmbiguous = callee.captureSuffixIsAmbiguous
       indirect.elements = callee.elements
       indirect.parameterPositions = callee.parameterPositions
       return indirect
@@ -2287,9 +2328,16 @@ struct SILParser {
       // reabstraction thunk captures the closure it will reinvoke.
       var open = typeStart
       while open > opcodeEnd, text.bytes[open - 1] != 0x28 { open -= 1 }
-      value.captures = SILParser.valueIDs(in: text, from: open, to: typeStart).map {
+      let priorCaptures = value.captures
+      let newCaptures = SILParser.valueIDs(in: text, from: open, to: typeStart).map {
         values[$0] ?? SILValue(origin: .unknown, noEscape: false)
       }
+      // A partial application of an already partial object saturates the
+      // next trailing parameters before the ones the object already carried:
+      // binding `f(a,b,c)` at `c` and then at `b` leaves the root captures
+      // `(b,c)`. Keeping only the second instruction's operand would lose
+      // the first capture's body provenance entirely.
+      value.captures = newCaptures + priorCaptures
       value.isFunctionValue = true
       // The partial application is a new compiler-formed function object,
       // not representationally the parameter itself. Even when it captures a

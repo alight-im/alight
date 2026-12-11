@@ -515,6 +515,54 @@ final class WiredPressurePassTests: XCTestCase {
     XCTAssertEqual(pager.byte(object: 77, at: 0), 0x6d)
   }
 
+  /// A pinned volatile object is present-but-blocked means, not exhausted
+  /// memory. At critical pressure the measured pass reports the purge rung
+  /// as a retry rather than production or exhaustion: no process is jetsam
+  /// terminated while backing the rung may still reclaim remains pinned.
+  func testWiredPassReportsPinnedVolatileMemoryAsBlockedRetry() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    let watermarks = ReclaimWatermarks(critical: 8, warning: 16, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 1 << 19, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    _ = pressure.value.admit(koid: 91, band: 1, bytes: 4096)!
+    let created: MemoryObjectHandle?? = host.memory.pointee.serialized {
+      host.composition.pointee.objects.create(kind: .anonymous, pages: 1)
+    }
+    guard let object = created ?? nil else { return XCTFail("anonymous object") }
+    let input = [UInt8](repeating: 0x53, count: 4096)
+    let prepared: Bool?? = input.withUnsafeBytes { bytes in
+      host.memory.pointee.serialized {
+        guard host.composition.pointee.objects.markPurgeable(object, volatile: true) == true else {
+          return false
+        }
+        return host.composition.pointee.writeObject(object, offset: 0, from: bytes)
+      }
+    }
+    XCTAssertEqual(prepared ?? nil, true)
+    XCTAssertTrue(
+      host.memory.pointee.pinObject(
+        object, pageRange: 0..<1, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        }))
+
+    let step = pressure.step()
+
+    XCTAssertEqual(step.pressure.work, .reclamationRetry(.purgeVolatile))
+    guard let pass = step.measuredPass else { return XCTFail("no measured pass evidence") }
+    XCTAssertEqual(pass.produced, 0)
+    XCTAssertEqual(pass.purged, 0)
+    XCTAssertTrue(host.pressureLog.terminated.isEmpty)
+    XCTAssertEqual(readObjectByte(host, object, offset: 0), 0x53)
+  }
+
   /// The pass-count aging cadence is the pass clock's own in the wired
   /// composition: the first pass opens an epoch, relaxed memory ages every
   /// fourth pass, and the legacy aging notices cannot inject epochs beside it.

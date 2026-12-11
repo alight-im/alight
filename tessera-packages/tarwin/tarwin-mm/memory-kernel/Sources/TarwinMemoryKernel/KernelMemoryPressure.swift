@@ -121,11 +121,13 @@ public struct KernelMemoryPressureState: ~Copyable {
   /// the same step. nil in a step means the pass did not run, which is never
   /// reclamation exhaustion.
   var measuredPass: KernelMemoryMeasuredPassReport?
-  /// The mechanism the service is told this step's pass produced: the first
+  /// The mechanism the service is told this step's pass selected: the first
   /// productive rung in cost order when memory was freed, the first rung
   /// that still has candidates when production was blocked rather than
   /// absent (retried, never escalated past, decision RC-013), or `.exhausted`
-  /// exactly when no rung can produce memory.
+  /// exactly when no rung can produce memory. `measuredPass.produced` is the
+  /// separate production evidence; the mechanism alone never conflates those
+  /// two meanings at the service boundary.
   var measuredMechanism: ReclaimMechanism?
 
   /// `victimSlots` holds one slot for each process record handed to
@@ -1235,6 +1237,22 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     return free ?? .max
   }
 
+  /// Exact production evidence for the mechanism `reclaim` just reported in
+  /// this pressure-thread turn. The legacy object-space step returns a
+  /// non-exhausted mechanism only when that mechanism produced backing. The
+  /// measured virt pass can instead report the first candidate-bearing rung
+  /// after bounded work produced nothing (RC-013 means evidence); that
+  /// distinction must reach the pressure service because retryable means is
+  /// neither freed memory nor exhaustion.
+  // Invariant: `state` is the pinned caller-owned pressure state the
+  // initializer was promised, read only inside the pressure thread's turn.
+  @_semantics("tarwin.context.any")
+  fileprivate func reclaimProduced(_ mechanism: ReclaimMechanism) -> Bool {
+    guard unsafe reclaimOwnership != nil && agingWatermarks != nil else { return true }
+    guard mechanism != .exhausted, let pass = unsafe state.pointee.measuredPass else { return false }
+    return pass.produced != 0
+  }
+
   // Invariant: As for `freeMemory`.
   @_semantics("tarwin.context.sleepable")
   fileprivate func reclaim<Host: MemoryPressureHost>(host: Host) -> ReclaimMechanism?
@@ -1285,6 +1303,9 @@ where Host.MemoryLock == Lock {
   // step made this machine and outlives it.
   mutating func freeMemory() -> UInt64 { unsafe pressure.pointee.freeMemory() }
   mutating func reclaim() -> ReclaimMechanism? { unsafe pressure.pointee.reclaim(host: host) }
+  mutating func reclaimProduced(_ mechanism: ReclaimMechanism) -> Bool {
+    unsafe pressure.pointee.reclaimProduced(mechanism)
+  }
   mutating func deliver(_ state: MemoryPressureState, to koid: UInt64) -> Bool {
     host.deliverMemoryPressure(state, toProcess: koid)
   }

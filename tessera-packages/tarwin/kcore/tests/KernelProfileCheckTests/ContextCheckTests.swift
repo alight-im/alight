@@ -718,6 +718,45 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     ])
 }
 
+/// Partially applying an already partial object prepends the new trailing
+/// binding instead of replacing the older capture suffix. The recursion
+/// graph must still bind the closure captured by the first instruction at
+/// the root callee's trailing parameter; dropping it when the second
+/// `partial_apply` forms would hide the cycle.
+@Test func nestedPartialApplicationsPreserveTheCaptureSuffix() {
+  let sil = """
+    sil_stage raw
+
+    // recurse(), loc "n.swift":1:6, scope 1
+    sil [ossa] @$s1N8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1N8recursetyyF : $@convention(thin) () -> (), loc "n.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "n.swift":2:9, scope 1
+      %2 = function_ref @$s1N7adapteryySi_SiyycXEtF : $@convention(thin) (Int, Int, @guaranteed @callee_guaranteed () -> ()) -> (), loc "n.swift":3:9, scope 1
+      %3 = partial_apply [callee_guaranteed] %2(%1) : $@convention(thin) (Int, Int, @guaranteed @callee_guaranteed () -> ()) -> (), loc "n.swift":3:9, scope 1
+      %4 = integer_literal $Builtin.Int64, 7, loc "n.swift":3:24, scope 1
+      %5 = partial_apply [callee_guaranteed] %3(%4) : $@convention(thin) (Int, Int) -> (), loc "n.swift":3:26, scope 1
+      %6 = integer_literal $Builtin.Int64, 8, loc "n.swift":3:31, scope 1
+      %7 = apply %5(%6) : $@callee_guaranteed (Int) -> (), loc "n.swift":3:33, scope 1
+      %8 = tuple (), loc "n.swift":4:1, scope 1
+      return %8, loc "n.swift":4:1, scope 1
+    } // end sil function '$s1N8recursetyyF'
+
+    // adapter(_:_:_:), loc "n.swift":6:6, scope 2
+    sil hidden [ossa] @$s1N7adapteryySi_SiyycXEtF : $@convention(thin) (Int, Int, @guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : Int, %1 : Int, %2 : @guaranteed $@callee_guaranteed () -> ()):
+      %3 = apply %2() : $@callee_guaranteed () -> (), loc "n.swift":7:3, scope 2
+      %4 = tuple (), loc "n.swift":8:1, scope 2
+      return %4, loc "n.swift":8:1, scope 2
+    } // end sil function '$s1N7adapteryySi_SiyycXEtF'
+    """
+  #expect(
+    recursionDiagnostics(in: sil, module: "N") == [
+      "n.swift:1:6: error: TARWIN-K0002: 'recurse()' is on a call cycle through 2 functions without a stated depth bound",
+      "n.swift:6:6: error: TARWIN-K0002: 'adapter(_:_:_:)' is on a call cycle through 2 functions without a stated depth bound",
+    ])
+}
+
 /// A parameter can itself be the routing callee. Once the closed-world
 /// binding proves which body that parameter is, the arguments of its
 /// application bind into that body and continue through the same fixed point.
@@ -884,6 +923,31 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     """
   #expect(
     recursionDiagnostics(in: opaque, module: "H") == [
+      "h.swift:1:6: error: TARWIN-K0002: 'recurse()' is recursive without a stated depth bound"
+    ])
+
+  // A capture is an input of the same opaque application. The declaration
+  // may invoke it exactly as it may invoke an explicit operand, so the
+  // fail-closed edge survives formation as a partial application.
+  let opaqueCapture = """
+    sil_stage raw
+
+    // recurse(), loc "h.swift":1:6, scope 1
+    sil [ossa] @$s1H8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1H8recursetyyF : $@convention(thin) () -> (), loc "h.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "h.swift":2:9, scope 1
+      %2 = function_ref @$s1O6opaquelyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %3 = partial_apply [callee_guaranteed] %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %4 = apply %3() : $@callee_guaranteed () -> (), loc "h.swift":3:9, scope 1
+      %5 = tuple (), loc "h.swift":4:1, scope 1
+      return %5, loc "h.swift":4:1, scope 1
+    } // end sil function '$s1H8recursetyyF'
+
+    sil hidden_external [ossa] @$s1O6opaquelyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> ()
+    """
+  #expect(
+    recursionDiagnostics(in: opaqueCapture, module: "H") == [
       "h.swift:1:6: error: TARWIN-K0002: 'recurse()' is recursive without a stated depth bound"
     ])
 }
@@ -1582,6 +1646,130 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     \(restore())
     """)) == [
       "h.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+}
+
+/// A capture follows the same positional rule as an explicit helper operand.
+/// When the partially applied helper is statically available, merely carrying
+/// the vector closure in its trailing capture is inert; invoking exactly that
+/// capture position is execution at the partial application's call edge.
+@Test func floatingPointPartialCapturesFollowTheirInvokedPositions() {
+  let straightLineApplication = """
+    %20 = function_ref @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> (), loc "pc.swift":3:3, scope 2
+    %21 = thin_to_thick_function %20 to $@callee_guaranteed () -> (), loc "pc.swift":3:4, scope 2
+    %22 = function_ref @$s1F6helperyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "pc.swift":4:3, scope 2
+    %23 = partial_apply [callee_guaranteed] %22(%21) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "pc.swift":4:4, scope 2
+    %24 = apply %23() : $@callee_guaranteed () -> (), loc "pc.swift":5:3, scope 2
+    %25 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "pc.swift":6:3, scope 2
+    %26 = apply %25() : $@convention(thin) () -> (), loc "pc.swift":6:3, scope 2
+    %27 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "pc.swift":7:3, scope 2
+    %28 = apply %27() : $@convention(thin) () -> (), loc "pc.swift":7:3, scope 2
+    """
+
+  func module(helperBody: String, bracketedBody: String) -> String {
+    """
+    sil_stage raw
+
+    // save(), loc "pc.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "pc.swift":1:20, scope 1
+      return %0, loc "pc.swift":1:20, scope 1
+    } // end sil function '$s1F4saveyyF'
+
+    // restore(), loc "pc.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "pc.swift":1:20, scope 1
+      return %0, loc "pc.swift":1:20, scope 1
+    } // end sil function '$s1F7restoreyyF'
+
+    // closure #1 in bracketed(), loc "pc.swift":10:9, scope 3
+    sil private [ossa] @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> () {
+    bb0:
+      %40 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "pc.swift":10:16, scope 3
+      %41 = tuple (), loc "pc.swift":11:3, scope 3
+      return %41, loc "pc.swift":11:3, scope 3
+    } // end sil function '$s1F9bracketedyyXEfU_'
+
+    // closure #2 in bracketed(), loc "pc.swift":11:9, scope 4
+    sil private [ossa] @$s1F9bracketedyyXEfU0_ : $@convention(thin) () -> () {
+    bb0:
+      %45 = tuple (), loc "pc.swift":11:16, scope 4
+      return %45, loc "pc.swift":11:16, scope 4
+    } // end sil function '$s1F9bracketedyyXEfU0_'
+
+    // helper(_:), loc "pc.swift":12:6, scope 4
+    sil hidden [ossa] @$s1F6helperyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+    \(helperBody)
+    } // end sil function '$s1F6helperyyyyXEF'
+
+    // bracketed(), loc "pc.swift":2:6, scope 2
+    sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+    bb0:
+    \(bracketedBody)
+      %29 = tuple (), loc "pc.swift":8:1, scope 2
+      return %29, loc "pc.swift":8:1, scope 2
+    } // end sil function '$s1F9bracketedyyF'
+    """
+  }
+
+  func diagnostics(of sil: String) -> [String] {
+    var program = SILProgram()
+    program.add(sil: sil)
+    return KernelContextChecker(program: program, modules: ["F"])
+      .floatingPointDiagnostics().map(\.rendered)
+  }
+
+  let inactiveHelper = """
+    %50 = tuple (), loc "pc.swift":13:3, scope 4
+    return %50, loc "pc.swift":13:3, scope 4
+    """
+  let invokingHelper = """
+    %50 = apply %0() : $@callee_guaranteed () -> (), loc "pc.swift":13:3, scope 4
+    %51 = tuple (), loc "pc.swift":14:3, scope 4
+    return %51, loc "pc.swift":14:3, scope 4
+    """
+
+  #expect(
+    diagnostics(of: module(helperBody: inactiveHelper, bracketedBody: straightLineApplication)).isEmpty)
+  #expect(
+    diagnostics(of: module(helperBody: invokingHelper, bracketedBody: straightLineApplication)) == [
+      "pc.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // Control-flow merging correlates equal-length capture suffixes by their
+  // trailing position rather than concatenating them. If the merge counted
+  // both one-capture alternatives as a two-capture object, arity analysis
+  // would fail closed and even this inert helper would look like vector use.
+  let mergedApplication = """
+    %1 = integer_literal $Builtin.Int1, 1, loc "pc.swift":3:3, scope 2
+    cond_br %1, bb1, bb2, loc "pc.swift":3:5, scope 2
+    bb1:
+    %20 = function_ref @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> (), loc "pc.swift":4:3, scope 2
+    %21 = thin_to_thick_function %20 to $@callee_guaranteed () -> (), loc "pc.swift":4:4, scope 2
+    %22 = function_ref @$s1F6helperyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "pc.swift":4:5, scope 2
+    %23 = partial_apply [callee_guaranteed] %22(%21) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "pc.swift":4:6, scope 2
+    br bb3(%23 : $@callee_guaranteed () -> ()), loc "pc.swift":4:7, scope 2
+    bb2:
+    %30 = function_ref @$s1F9bracketedyyXEfU0_ : $@convention(thin) () -> (), loc "pc.swift":5:3, scope 2
+    %31 = thin_to_thick_function %30 to $@callee_guaranteed () -> (), loc "pc.swift":5:4, scope 2
+    %32 = function_ref @$s1F6helperyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "pc.swift":5:5, scope 2
+    %33 = partial_apply [callee_guaranteed] %32(%31) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "pc.swift":5:6, scope 2
+    br bb3(%33 : $@callee_guaranteed () -> ()), loc "pc.swift":5:7, scope 2
+    bb3(%40 : $@callee_guaranteed () -> ()):
+    %41 = apply %40() : $@callee_guaranteed () -> (), loc "pc.swift":6:3, scope 2
+    %25 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "pc.swift":7:3, scope 2
+    %26 = apply %25() : $@convention(thin) () -> (), loc "pc.swift":7:3, scope 2
+    %27 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "pc.swift":8:3, scope 2
+    %28 = apply %27() : $@convention(thin) () -> (), loc "pc.swift":8:3, scope 2
+    """
+  #expect(
+    diagnostics(of: module(helperBody: inactiveHelper, bracketedBody: mergedApplication)).isEmpty)
+  #expect(
+    diagnostics(of: module(helperBody: invokingHelper, bracketedBody: mergedApplication)) == [
+      "pc.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
     ])
 }
 
@@ -2542,6 +2730,67 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
   #expect(
     check(sil) == [
       "g.swift:8:16: error: TARWIN-K0001: 'closure #1 in caller()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// Nested partial application composes rather than replaces captures. Here
+/// the sleeping closure is captured first and an integer is captured second;
+/// both are needed to saturate the reabstraction thunk's trailing parameter
+/// list. If the second instruction replaced the capture list, the closure
+/// passed to `run` would lose its body provenance.
+@Test func nestedReabstractionCapturesKeepClosureProvenance() {
+  let sil = """
+    // sleeps(), loc "np.swift":1:6, scope 1
+    sil hidden [ossa] @$s2NP6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "np.swift":1:20, scope 1
+      return %0, loc "np.swift":1:20, scope 1
+    } // end sil function '$s2NP6sleepsyyF'
+
+    // run(_:), loc "np.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s2NP3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "np.swift":4:3, scope 2
+      %2 = tuple (), loc "np.swift":5:1, scope 2
+      return %2, loc "np.swift":5:1, scope 2
+    } // end sil function '$s2NP3runyyyyXEF'
+
+    // caller(), loc "np.swift":7:6, scope 3
+    sil hidden [ossa] @$s2NP6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s2NP6calleryyFyyXEfU_ : $@convention(thin) () -> (), loc "np.swift":8:14, scope 3
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "np.swift":8:14, scope 3
+      %2 = convert_escape_to_noescape [not_guaranteed] %1 to $@noescape @callee_guaranteed () -> (), loc "np.swift":8:14, scope 3
+      %3 = function_ref @$s2NP5thunkySi_ySayXEtF : $@convention(thin) (Int, @guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "np.swift":8:14, scope 3
+      %4 = partial_apply [callee_guaranteed] %3(%2) : $@convention(thin) (Int, @guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "np.swift":8:14, scope 3
+      %5 = integer_literal $Builtin.Int64, 7, loc "np.swift":8:15, scope 3
+      %6 = partial_apply [callee_guaranteed] %4(%5) : $@convention(thin) (Int) -> (), loc "np.swift":8:16, scope 3
+      %7 = convert_escape_to_noescape [not_guaranteed] %6 to $@noescape @callee_guaranteed () -> (), loc "np.swift":8:17, scope 3
+      %8 = function_ref @$s2NP3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "np.swift":8:3, scope 3
+      %9 = apply %8(%7) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "np.swift":8:3, scope 3
+      %10 = tuple (), loc "np.swift":9:1, scope 3
+      return %10, loc "np.swift":9:1, scope 3
+    } // end sil function '$s2NP6calleryyF'
+
+    // thunk for @callee_guaranteed () -> (), loc "np.swift":8:14, scope 4
+    sil shared [transparent] [serialized] [reabstraction_thunk] [ossa] @$s2NP5thunkySi_ySayXEtF : $@convention(thin) (Int, @guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : Int, %1 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %2 = apply %1() : $@noescape @callee_guaranteed () -> (), loc "np.swift":8:14, scope 4
+      %3 = tuple (), loc "np.swift":8:14, scope 4
+      return %3, loc "np.swift":8:14, scope 4
+    } // end sil function '$s2NP5thunkySi_ySayXEtF'
+
+    // closure #1 in caller(), loc "np.swift":8:14, scope 5
+    sil private [ossa] @$s2NP6calleryyFyyXEfU_ : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s2NP6sleepsyyF : $@convention(thin) () -> (), loc "np.swift":8:16, scope 5
+      %1 = apply %0() : $@convention(thin) () -> (), loc "np.swift":8:16, scope 5
+      return %1, loc "np.swift":8:25, scope 5
+    } // end sil function '$s2NP6calleryyFyyXEfU_'
+    """
+  #expect(
+    check(sil) == [
+      "np.swift:8:16: error: TARWIN-K0001: 'closure #1 in caller()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
     ])
 }
 

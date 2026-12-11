@@ -9,6 +9,7 @@ private struct ScriptedMachine: MemoryPressureMachine, ReclamationWaitMachine {
   /// Mechanisms the next reclaim calls return; exhausted once empty.
   var reclaimable: [ReclaimMechanism] = []
   var reclaimWired = true
+  var reclaimProduces = true
   var bytesPerReclaim: UInt64 = 0
   var refuseDeliveryTo: UInt64 = 0
   var goneBeforeTermination: Set<UInt64> = []
@@ -34,6 +35,7 @@ private struct ScriptedMachine: MemoryPressureMachine, ReclamationWaitMachine {
     free += bytesPerReclaim
     return reclaimable.removeFirst()
   }
+  mutating func reclaimProduced(_ mechanism: ReclaimMechanism) -> Bool { reclaimProduces }
   mutating func deliver(_ state: MemoryPressureState, to koid: UInt64) -> Bool {
     guard koid != refuseDeliveryTo else { return false }
     delivered.append((koid, state))
@@ -222,6 +224,40 @@ private let thresholds = MemoryPressureThresholds(warning: 1000, critical: 200, 
     #expect(after.rests)
     #expect(machine.terminated == [9, 8, 11])
     #expect(victims.liveCount() == 1)
+  }
+}
+
+/// RC-013 means evidence is exact: a rung whose candidates were all blocked
+/// is retried rather than escalated past, but it is not memory production.
+/// The pressure thread neither jetsams nor wakes a sleeping allocation with
+/// either a false freed retry or a false nothing-to-free failure. When the
+/// same rung later produces, the original ticket receives the freed retry.
+@Test func pressureThreadKeepsWaitingThroughBlockedReclaimUntilProduction() {
+  withPressureState(processes: [(koid: 7, band: 0, bytes: 100)]) { victims, events in
+    var service = MemoryPressureService(thresholds: thresholds)
+    var machine = ScriptedMachine(free: 10)
+    machine.reclaimable = [.compress]
+    machine.reclaimProduces = false
+    let mark = machine.tickets.mark()
+    let ticket = machine.tickets.request(since: mark)
+
+    let blocked = service.step(machine: &machine, victims: &victims, events: &events)
+
+    #expect(blocked.work == .reclamationRetry(.compress))
+    #expect(blocked.rests)
+    #expect(machine.terminated.isEmpty)
+    #expect(machine.tickets.outcome(ticket) == nil)
+    #expect(machine.wakes == 0)
+
+    machine.reclaimable = [.compress]
+    machine.reclaimProduces = true
+    machine.bytesPerReclaim = 20
+    let produced = service.step(machine: &machine, victims: &victims, events: &events)
+
+    #expect(produced.work == .reclaimed(.compress))
+    #expect(machine.tickets.outcome(ticket) == .freed)
+    #expect(machine.wakes == 1)
+    #expect(machine.terminated.isEmpty)
   }
 }
 

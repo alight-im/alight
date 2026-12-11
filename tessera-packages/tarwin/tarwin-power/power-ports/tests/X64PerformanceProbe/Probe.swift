@@ -2,10 +2,13 @@
 // CPUID decides which model-specific registers the processor model admits;
 // each admitted register is written through the production port, read back
 // exactly and restored. A value too wide for the field must be refused
-// before the register changes. A processor model with none of the admitted
-// controls, or with a control the machine model enumerates but does not
-// implement, reports ABSENT rather than failing: QEMU exposes no performance
-// control on several of its CPU models.
+// before the register changes. Hardware-controlled performance states also
+// run as the collaborative target the port really composes: desired and
+// maximum fields of one register are one exact write, and a maximum-only
+// target caps the register without replacing the desired field. A processor
+// model with none of the admitted controls, or with a control the machine
+// model enumerates but does not implement, reports ABSENT rather than
+// failing: QEMU exposes no performance control on several of its CPU models.
 //
 // Failure numbers are printed by Boot.S as two letters ('a' is 0): the high
 // and low four bits of the number.
@@ -92,6 +95,81 @@ private func exercise(
   return 0
 }
 
+/// Exercise IA32_HWP_REQUEST as the collaborative target machine firmware
+/// describes: desired performance at bits 16...23 and maximum performance
+/// at bits 8...15 of the same register. Returns zero on success, 0xff when
+/// the machine model does not implement the register, and otherwise a
+/// failure number.
+private func exerciseCombinedHardwareStates(
+  features: X64PerformanceFeatures,
+  targetMemory: UnsafeMutablePointer<X64PerformanceTarget>,
+  targets: UnsafeBufferPointer<X64PerformanceTarget>
+) -> UInt64 {
+  let msr = x64HardwareRequestMSR
+  guard
+    let desired = X64PerformanceField(
+      fixed(msr, width: 8, offset: 16), features: features),
+    let maximum = X64PerformanceField(
+      fixed(msr, width: 8, offset: 8), features: features),
+    let desiredMask = desired.register.fieldMask,
+    let maximumMask = maximum.register.fieldMask
+  else { return 4 }
+  unsafe targetMemory.pointee = X64PerformanceTarget(desired: desired, maximum: maximum)
+  let target = X64PerformanceTarget(desired: desired, maximum: maximum)
+  let port = X64PerformancePort(targets: targets)
+  guard port.drives(cpu: 0), !port.drives(cpu: 1), !port.drives(cpu: -1),
+    !port.request(0, cpu: 1), !port.request(0, cpu: -1)
+  else { return 5 }
+  guard x64EnablePerformanceControl(target) else { return 0xff }
+
+  let before = x64MSR(msr)
+  let desiredShift = UInt64(desired.register.bitOffset)
+  let maximumShift = UInt64(maximum.register.bitOffset)
+  let oldDesired = (before & desiredMask) >> desiredShift
+  let oldMaximum = (before & maximumMask) >> maximumShift
+  var control = (oldDesired + 1) & 0xff
+  if control == oldMaximum { control = (control + 1) & 0xff }
+
+  // First prove the machine model can make both fields visible in a direct
+  // architectural write. The value differs from both old fields, so a
+  // read-back of the old register cannot masquerade as a successful write.
+  guard
+    let directMaximum = maximum.register.merging(control, into: before),
+    let direct = desired.register.merging(control, into: directMaximum)
+  else { return 6 }
+  x64WriteMSR(msr, direct)
+  guard x64MSR(msr) == direct else {
+    x64WriteMSR(msr, before)
+    return 0xff
+  }
+  x64WriteMSR(msr, before)
+  guard x64MSR(msr) == before else { return 7 }
+
+  // Width validation covers both fields before the one collaborative write.
+  guard !port.request(0x100, cpu: 0), x64MSR(msr) == before else { return 8 }
+
+  guard port.request(control, cpu: 0) else { return 9 }
+  guard
+    let mergedMaximum = maximum.register.merging(control, into: before),
+    let expected = desired.register.merging(control, into: mergedMaximum),
+    x64MSR(msr) == expected
+  else { return 10 }
+
+  // A maximum-only target is driven too: the cap changes while the desired
+  // field and every unrelated bit keep their collaborative values.
+  let cap = control ^ 0x80
+  unsafe targetMemory.pointee = X64PerformanceTarget(desired: nil, maximum: maximum)
+  let maximumOnlyPort = X64PerformancePort(targets: targets)
+  guard maximumOnlyPort.drives(cpu: 0), maximumOnlyPort.request(cap, cpu: 0),
+    let expectedCap = maximum.register.merging(cap, into: expected),
+    x64MSR(msr) == expectedCap
+  else { return 11 }
+
+  x64WriteMSR(msr, before)
+  guard x64MSR(msr) == before else { return 12 }
+  return 0
+}
+
 @_cdecl("probe_main")
 public func probeMain() -> UInt64 {
   guard let scratch = unsafe UnsafeMutableRawPointer(bitPattern: UInt(scratchAddress())),
@@ -127,6 +205,11 @@ public func probeMain() -> UInt64 {
     if result != 0xff {
       guard result == 0 else { return 0x30 + result }
       exercised += 1
+      let combined = exerciseCombinedHardwareStates(
+        features: features, targetMemory: targetMemory, targets: targets)
+      if combined != 0xff {
+        guard combined == 0 else { return 0x60 + combined }
+      }
     }
   }
   if features.amdStates {

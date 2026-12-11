@@ -462,7 +462,17 @@ override the compiler's sibling tools. QEMU has no processor-control port
 that stops its CPU, so the probe shows everything around such a read and not
 the stop itself. `sh tests/MwaitIdleProbe/run.sh` boots a small x64 kernel
 on QEMU that enters architectural and table-described MONITOR/MWAIT states
-through `X64IdlePort` and the idle entry path. Where hardware virtualization
+through `X64IdlePort` and the idle entry path. The same probe gives the port
+a validated `X64PortReadIdle` and its separate `X64IdleInterruptWake`, proves
+that port reads are absent without either piece or with an overlapping settle
+read, proves that an already advanced MWAIT word ends the pass before the
+read, and executes quiet-port reads with and without the settle read and
+buffer overwrite. The idle entry path also enters a table-described port-read
+state, counts that one stay, and then falls to the table's MWAIT state when
+the port-read and deeper unenumerated states are withdrawn. As on the Halt
+machine those reads return at once under QEMU, so their evidence is the
+production entry, accounting and timer interrupt left pending for the caller,
+not the chipset stop. Where hardware virtualization
 passes through a host CPU with the interrupt-break extension the port holds
 the timer interrupt pending until the caller unmasks; QEMU's emulation cannot
 execute that form, so there the same port is run with the taken-interrupt
@@ -587,7 +597,11 @@ AMD request registers the processor model admits; every admitted register is
 enabled through the port, refuses an over-wide control before changing,
 receives a changed control in exactly its field with surrounding bits
 preserved, and is restored with its enable register where that enablement is
-reversible. A model with no admitted control, or one that enumerates a
+reversible. When the model implements IA32_HWP_REQUEST the probe also runs
+the collaborative desired-plus-maximum target through the production port:
+both fields change in one exact write after width validation, and a
+maximum-only target then changes the cap without replacing the desired field
+(PW-234). A model with no admitted control, or one that enumerates a
 control without implementing its register, is explicit non-evidence rather
 than a passing test (PW-222).
 

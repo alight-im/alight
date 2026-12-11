@@ -4,12 +4,10 @@ import TarwinTaskTransport
 
 extension HostedAddressSpace {
   public func resumeAfterFileFault(_ exception: HostException) throws -> HostExceptionDisposition? {
-    guard exception.kind == .badAccess,
-      exception.code == UInt64(KERN_INVALID_ADDRESS) || exception.code == UInt64(KERN_PROTECTION_FAILURE),
-      exception.pc != exception.faultAddress
-    else { return nil }
-    guard try fault(address: exception.faultAddress, access: .read) == .mapped else { return nil }
-    return .resume(exception.state)
+    try resumeAfterFileFaultEvidence(
+      kind: exception.kind, code: exception.code, faultAddress: exception.faultAddress,
+      pc: exception.pc, state: exception.state, invalidAddress: UInt64(KERN_INVALID_ADDRESS),
+      protectionFailure: UInt64(KERN_PROTECTION_FAILURE))
   }
 }
 #endif

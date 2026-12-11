@@ -1081,6 +1081,32 @@ public struct KernelContextChecker {
     return result
   }
 
+  /// Exact positional inputs an application of `callee` gives one resolved
+  /// root body. Explicit operands fill the remaining leading positions while
+  /// the flattened capture suffix fills trailing positions. Correct SIL
+  /// saturates every entry parameter exactly once; anything else is no shape
+  /// the checker may guess about, so the caller treats nil as unanalyzed
+  /// evidence rather than dropping part of the input list.
+  private func positionalApplicationInputs(
+    callee: SILValue,
+    arguments: [SILValue],
+    entryParameterCount: Int
+  ) -> [(position: Int, value: SILValue)]? {
+    guard !callee.captureSuffixIsAmbiguous,
+      callee.captures.count <= entryParameterCount,
+      arguments.count + callee.captures.count == entryParameterCount
+    else { return nil }
+    var inputs: [(position: Int, value: SILValue)] = []
+    for (position, argument) in arguments.enumerated() {
+      inputs.append((position: position, value: argument))
+    }
+    let firstCapturePosition = entryParameterCount - callee.captures.count
+    for (index, capture) in callee.captures.enumerated() {
+      inputs.append((position: firstCapturePosition + index, value: capture))
+    }
+    return inputs
+  }
+
   /// Least fixed point of the function bodies each entry parameter may
   /// representationally be. Ordinary call edges bind arguments exactly by
   /// position. Captures of a partial application are seeded against the root
@@ -1201,30 +1227,64 @@ public struct KernelContextChecker {
   /// Least fixed point of the entry parameters each function may invoke in
   /// its dynamic extent. A direct use is an application whose callee carries
   /// the parameter's positional provenance. Forwarding edges are exact by
-  /// argument position: when caller parameter `q` is passed as callee
-  /// parameter `i`, every use of `i` in the callee is a use of `q` in the
-  /// caller. Reverse edges keep propagation proportional to the printed
-  /// higher-order call graph rather than quadratic in module size.
+  /// input position: when caller parameter `q` is passed as callee parameter
+  /// `i`, every use of `i` in the callee is a use of `q` in the caller. The
+  /// inputs of a partial application are its remaining explicit operands plus
+  /// its flattened trailing capture suffix; a capture merely carried into a
+  /// known inactive callee is not use, while an unknown callee remains
+  /// fail-closed evidence because nothing proves which input it invokes.
+  /// Reverse edges keep propagation proportional to the printed higher-order
+  /// call graph rather than quadratic in module size.
   private func invokedParameterPositions() -> [String: Set<Int>] {
     var used: [String: Set<Int>] = [:]
     var edges: Set<ParameterForwardEdge> = []
-    for (symbol, function) in program.functions where function.hasBody {
-      for case .apply(let callee, let arguments, _) in function.events {
-        for position in Self.transitiveParameterPositions(of: callee) {
+
+    func markTransitiveInputsAsUsed(
+      _ values: [SILValue],
+      ofSymbol symbol: String,
+      into used: inout [String: Set<Int>]
+    ) {
+      for value in values {
+        for position in Self.transitiveParameterPositions(of: value) {
           used[symbol, default: []].insert(position)
         }
-        for target in applicationTargetSymbols(of: callee, in: function) {
-          guard let targetFunction = program.functions[target] else { continue }
-          for (position, argument) in arguments.enumerated()
-          where position < targetFunction.entryParameters.count {
-            for callerPosition in Self.transitiveParameterPositions(of: argument) {
+      }
+    }
+
+    for (symbol, function) in program.functions where function.hasBody {
+      for case .apply(let callee, let arguments, _) in function.events {
+        let targets = rootApplicationTargetSymbols(of: callee, in: function)
+        if targets.isEmpty {
+          // The object being applied may itself be an entry parameter. Even
+          // when it is not, an opaque callee may invoke any function value it
+          // carries or receives; nothing narrower is proven.
+          markTransitiveInputsAsUsed([callee] + arguments, ofSymbol: symbol, into: &used)
+          continue
+        }
+
+        for position in callee.parameterPositions {
+          used[symbol, default: []].insert(position)
+        }
+        var unanalyzedInputs: [SILValue] = []
+        for target in targets {
+          guard let targetFunction = program.functions[target], targetFunction.hasBody,
+            let inputs = positionalApplicationInputs(
+              callee: callee, arguments: arguments,
+              entryParameterCount: targetFunction.entryParameters.count)
+          else {
+            unanalyzedInputs = arguments + callee.captures
+            continue
+          }
+          for input in inputs {
+            for callerPosition in Self.transitiveParameterPositions(of: input.value) {
               edges.insert(
                 ParameterForwardEdge(
                   caller: symbol, callerPosition: callerPosition,
-                  callee: target, calleePosition: position))
+                  callee: target, calleePosition: input.position))
             }
           }
         }
+        markTransitiveInputsAsUsed(unanalyzedInputs, ofSymbol: symbol, into: &used)
       }
     }
 
@@ -1263,23 +1323,25 @@ public struct KernelContextChecker {
     func carriesVectorClosure(_ value: SILValue) -> Bool {
       Self.applicationFunctionTargets(of: value).contains(where: { closures.contains($0) })
     }
-    let targets = applicationTargetSymbols(of: callee, in: function)
-    if targets.isEmpty { return arguments.contains(where: carriesVectorClosure) }
+    let targets = rootApplicationTargetSymbols(of: callee, in: function)
+    let unpositionedInputs = arguments + callee.captures
+    if targets.isEmpty { return unpositionedInputs.contains(where: carriesVectorClosure) }
     var unanalyzedTarget = false
     for target in targets {
       guard let targetFunction = program.functions[target], targetFunction.hasBody,
-        targetFunction.entryParameters.count >= arguments.count
+        let inputs = positionalApplicationInputs(
+          callee: callee, arguments: arguments,
+          entryParameterCount: targetFunction.entryParameters.count)
       else {
         unanalyzedTarget = true
         continue
       }
       let invoked = invokedParameters[target] ?? []
-      for (position, argument) in arguments.enumerated()
-      where position < targetFunction.entryParameters.count && invoked.contains(position) {
-        if carriesVectorClosure(argument) { return true }
+      for input in inputs where invoked.contains(input.position) {
+        if carriesVectorClosure(input.value) { return true }
       }
     }
-    return unanalyzedTarget && arguments.contains(where: carriesVectorClosure)
+    return unanalyzedTarget && unpositionedInputs.contains(where: carriesVectorClosure)
   }
 
   /// Closures whose execution can use floating-point or vector state. The
@@ -1301,30 +1363,31 @@ public struct KernelContextChecker {
         case .floatingPoint:
           direct = true
         case .apply(let callee, let arguments, _):
-          for target in Self.applicationFunctionTargets(of: callee) {
+          let targets = rootApplicationTargetSymbols(of: callee, in: function)
+          for target in targets {
             dependents[target, default: []].insert(symbol)
           }
-          let targets = applicationTargetSymbols(of: callee, in: function)
           var unanalyzedTarget = targets.isEmpty
           for target in targets {
             guard let targetFunction = program.functions[target], targetFunction.hasBody,
-              targetFunction.entryParameters.count >= arguments.count
+              let inputs = positionalApplicationInputs(
+                callee: callee, arguments: arguments,
+                entryParameterCount: targetFunction.entryParameters.count)
             else {
               unanalyzedTarget = true
               continue
             }
             let invoked = invokedParameters[target] ?? []
-            for (position, argument) in arguments.enumerated()
-            where position < targetFunction.entryParameters.count && invoked.contains(position) {
-              for dependency in Self.applicationFunctionTargets(of: argument)
+            for input in inputs where invoked.contains(input.position) {
+              for dependency in Self.applicationFunctionTargets(of: input.value)
               where dependency != symbol {
                 dependents[dependency, default: []].insert(symbol)
               }
             }
           }
           if unanalyzedTarget {
-            for argument in arguments {
-              for dependency in Self.applicationFunctionTargets(of: argument)
+            for input in arguments + callee.captures {
+              for dependency in Self.applicationFunctionTargets(of: input)
               where dependency != symbol {
                 dependents[dependency, default: []].insert(symbol)
               }
@@ -1394,7 +1457,9 @@ public struct KernelContextChecker {
       case .reference:
         return state
       case .apply(let callee, let arguments, _):
-        if Self.applicationFunctionTargets(of: callee).contains(where: { floatingPointClosures.contains($0) })
+        if rootApplicationTargetSymbols(of: callee, in: function).contains(where: {
+          floatingPointClosures.contains($0)
+        })
           || applicationPassesFloatingPointClosure(
             callee: callee, arguments: arguments, in: function,
             closures: floatingPointClosures, invokedParameters: invokedParameters)
@@ -1686,21 +1751,23 @@ public struct KernelContextChecker {
 
             // A target whose body or parameter shape cannot be read may still
             // invoke a function value handed to it. In that case keep the
-            // positive targets carried by the arguments as fail-closed edges
-            // of this body. When the target can be read, no shortcut is
-            // needed: the exact edge appears inside that target through the
-            // positional binding fixed point above.
+            // positive targets carried by explicit operands and captures as
+            // fail-closed edges of this body. When the target can be read, no
+            // shortcut is needed: the exact edge appears inside that target
+            // through the positional binding fixed point above.
             for target in targets {
               guard let targetFunction = program.functions[target], targetFunction.hasBody,
-                targetFunction.entryParameters.count >= arguments.count
+                positionalApplicationInputs(
+                  callee: callee, arguments: arguments,
+                  entryParameterCount: targetFunction.entryParameters.count) != nil
               else {
                 unanalyzedTarget = true
                 continue
               }
             }
             if unanalyzedTarget {
-              for argument in arguments {
-                for dependency in applicationTargetSymbols(of: argument, in: bodyFunction)
+              for input in arguments + callee.captures {
+                for dependency in applicationTargetSymbols(of: input, in: bodyFunction)
                 where targetSeen.insert(dependency).inserted {
                   targets.append(dependency)
                 }

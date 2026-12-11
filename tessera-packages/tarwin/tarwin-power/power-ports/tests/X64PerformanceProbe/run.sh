@@ -1,9 +1,10 @@
 #!/bin/sh
 # Execute the x64 performance-request port on QEMU: CPUID admission of the
 # port's model-specific registers, refusal before a partial write, exact
-# read-modify-write of an admitted control and restoration of the machine's
-# request and enable registers. `X64_QEMU` names the emulator,
-# `X64_PERFORMANCE_ACCEL` its accelerator and `X64_PERFORMANCE_CPU` its
+# read-modify-write of an admitted control, the one-write desired/maximum
+# collaborative form of IA32_HWP_REQUEST, maximum-only capping and
+# restoration of the machine's request and enable registers. `X64_QEMU` names
+# the emulator, `X64_PERFORMANCE_ACCEL` its accelerator and `X64_PERFORMANCE_CPU` its
 # processor model; the default asks QEMU's most complete TCG model for
 # Enhanced SpeedStep. A model without an admitted performance control is
 # explicit non-evidence, not a failure.
@@ -44,4 +45,4 @@ if grep -Fx 'X64-PERFORMANCE-PORT-ABSENT' "$out/uart" >/dev/null; then
 fi
 grep -Fx 'X64-PERFORMANCE-PORT' "$out/uart" >/dev/null
 
-echo "x64 performance port: MSR admission, width refusal, exact field writes and restoration passed"
+echo "x64 performance port: MSR admission, width refusal, exact field writes, collaborative maximum capping and restoration passed"

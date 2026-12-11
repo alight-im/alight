@@ -1,9 +1,12 @@
 #!/bin/sh
 # Execute the x64 MONITOR/MWAIT power idle port on QEMU: admission and
-# refusal decisions, a wake sent before the wait, waits that the local APIC
-# timer ends through the production `X64IdlePort`, and the idle entry path
-# over a firmware state table, with the registers a caller holds kept
-# across each wait.
+# refusal decisions, a wake sent before the wait, MWAIT and
+# processor-control port-read waits through the production `X64IdlePort`,
+# and the idle entry path over a firmware state table, with the registers a
+# caller holds kept across each wait. QEMU has no processor-control port
+# that stops the CPU, so the quiet-port reads prove the production entry,
+# settle-read, interrupt-pending and buffer-overwrite behavior around that
+# stop rather than the stop itself.
 #
 # A host CPU that has MONITOR, under hardware virtualization with the
 # instructions passed through (`-overcommit cpu-pm=on`), runs the port with
@@ -58,7 +61,7 @@ fi
 grep -Fx 'X64-MWAIT-IDLE-PORT' "$out/uart" >/dev/null
 
 if [ -n "$held" ]; then
-  echo "x64 MWAIT idle port: admission, early wake, taken and held-pending waits, and the entry path passed"
+  echo "x64 MWAIT idle port: admission, early wake, taken and held-pending waits, port-read entry and the entry path passed"
 else
-  echo "x64 MWAIT idle port: admission, early wake, taken-interrupt waits and the entry path passed; held-pending delivery NOT RUN (no host CPU with MONITOR)"
+  echo "x64 MWAIT idle port: admission, early wake, taken-interrupt waits, port-read entry and the entry path passed; held-pending delivery NOT RUN (no host CPU with MONITOR)"
 fi

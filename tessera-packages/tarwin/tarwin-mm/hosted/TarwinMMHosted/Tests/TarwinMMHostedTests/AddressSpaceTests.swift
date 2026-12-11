@@ -1,5 +1,11 @@
+#if os(macOS)
+import Darwin
+#else
+import TarwinTaskTransport
+#endif
+import TarwinArchHosted
 import Testing
-import TarwinMMHosted
+@testable import TarwinMMHosted
 
 private enum TransportError: Error { case unavailable }
 
@@ -192,6 +198,54 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(reads == 1)
   #expect(task.commands.first?.entry !== clean.entry)
   #expect(task.commands.first?.protection == rw)
+}
+
+@Test func hostedWriteFaultUpgradesTheSharedFilePageOnItsSecondFault() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    buffer.initializeMemory(as: UInt8.self, repeating: 31)
+    return buffer.count
+  }
+  let rw: HostedProtection = [.read, .write]
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  let state = HostExceptionState(pc: page + 0x100, sp: 0, x: [UInt64](repeating: 0, count: 29))
+  // Hosted exception evidence does not say whether the data access read or
+  // wrote. The first fault populates the shared clean file-cache page.
+  guard case .resume? = try space.resumeAfterFileFaultEvidence(
+    kind: .badAccess, code: UInt64(KERN_PROTECTION_FAILURE), faultAddress: page,
+    pc: page + 0x100, state: state, invalidAddress: UInt64(KERN_INVALID_ADDRESS),
+    protectionFailure: UInt64(KERN_PROTECTION_FAILURE))
+  else {
+    Issue.record("first file fault did not resume")
+    return
+  }
+  let clean = try #require(task.commands.first { $0.address == page })
+  #expect(clean.protection == .read)
+
+  // When the original access was a store it faults again immediately. A
+  // protection fault on a page already readable cannot have been a read, so
+  // this second fault is the copy-on-write upgrade edge.
+  guard case .resume? = try space.resumeAfterFileFaultEvidence(
+    kind: .badAccess, code: UInt64(KERN_PROTECTION_FAILURE), faultAddress: page,
+    pc: page + 0x100, state: state, invalidAddress: UInt64(KERN_INVALID_ADDRESS),
+    protectionFailure: UInt64(KERN_PROTECTION_FAILURE))
+  else {
+    Issue.record("write re-fault did not resume")
+    return
+  }
+  let privateCopy = try #require(task.commands.first { $0.address == page })
+  #expect(privateCopy.protection == rw)
+  #expect(privateCopy.entry !== clean.entry)
+
+  let cleanMemory = try clean.entry.mapLocally(protection: .read)
+  let privateMemory = try privateCopy.entry.mapLocally(protection: rw)
+  let cleanPointer = try #require(UnsafeRawPointer(bitPattern: UInt(cleanMemory.address)))
+  let privatePointer = try #require(UnsafeMutableRawPointer(bitPattern: UInt(privateMemory.address)))
+  try [UInt8(77)].withUnsafeBytes { try privateMemory.write($0) }
+  #expect(privatePointer.load(as: UInt8.self) == 77)
+  #expect(cleanPointer.load(as: UInt8.self) == 31)
 }
 
 @Test func writableFileCleanReadIsReclaimableBeforeWriteUpgrade() throws {
