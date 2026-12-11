@@ -52,8 +52,9 @@ func traceRecordingOverlappingStopsWithdrawOnlyLastReferences() {
     let secondStopped = control.stop(secondToken, gate: gate)
     let kernelStillEnabled = gate.enabled(.contextSwitch)
     let userStillEnabled = control.userCategoryEnabled(hash: 17)
-    #expect(beforeFirstStop && firstStopped && afterFirstStop && secondStopped
-      && !kernelStillEnabled && !userStillEnabled)
+    let stopsExact = beforeFirstStop && firstStopped && afterFirstStop && secondStopped
+      && !kernelStillEnabled && !userStillEnabled
+    #expect(stopsExact)
   }
 }
 

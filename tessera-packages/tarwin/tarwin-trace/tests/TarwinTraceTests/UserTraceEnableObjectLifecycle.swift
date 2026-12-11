@@ -173,7 +173,6 @@ private func processFailure(
   let world = EnableLifecycleWorld()
   var lifecycle = world.makeLifecycle()
   let box = try #require(EnableObjectSpaceBox(entries: 2))
-  let space = box.space
   guard let installation = installEnableService(world, &lifecycle) else {
     Issue.record("enable service installation refused")
     return
@@ -189,15 +188,15 @@ private func processFailure(
   #expect(writerEnabled)
 
   let key = UserTraceProcessKey(slot: 1, koid: 91)
-  guard case .success(let processInstallation) = lifecycle.publishProcess(key, space: space) else {
+  guard case .success(let processInstallation) = lifecycle.publishProcess(key, space: box.space) else {
     Issue.record("process enable association refused")
     return
   }
   #expect(processInstallation.token.process == key.koid)
   #expect(processInstallation.memoryObject == installation.memoryObject)
   #expect(processInstallation.reader() != nil)
-  #expect(space.activeCount == 1)
-  guard let association = space.association(process: key),
+  #expect(box.space.activeCount == 1)
+  guard let association = box.space.association(process: key),
     let mapping = UserTraceEnableObjectMapping(
       mapping: association.mapping, bitmapBytes: association.bitmapBytes),
     let reader = UserTraceEnableReader(bitmap: UnsafeRawBufferPointer(mapping.bitmap))
@@ -208,14 +207,14 @@ private func processFailure(
   #expect(association.memoryObject == installation.memoryObject)
   #expect(reader.enabled(hash: 77))
 
-  guard let teardown = lifecycle.withdrawProcess(key, space: space) else {
+  guard let teardown = lifecycle.withdrawProcess(key, space: box.space) else {
     Issue.record("process enable withdrawal missing")
     return
   }
   #expect(teardown.process == key.koid)
   #expect(teardown.memoryObject == installation.memoryObject)
-  #expect(space.activeCount == 0)
-  let closed = lifecycle.close(space: space)
+  #expect(box.space.activeCount == 0)
+  let closed = lifecycle.close(space: box.space)
   #expect(closed)
   #expect(world.events == [
     "create", "service-map-zero", "process-map", "process-unmap",
@@ -251,14 +250,13 @@ private func processFailure(
     let world = EnableLifecycleWorld()
     var lifecycle = world.makeLifecycle()
     let box = try #require(EnableObjectSpaceBox(entries: 1))
-    let space = box.space
     #expect(installEnableService(world, &lifecycle) != nil)
     world.failProcessMap = true
     let result = lifecycle.publishProcess(
-      UserTraceProcessKey(slot: 0, koid: 44), space: space)
+      UserTraceProcessKey(slot: 0, koid: 44), space: box.space)
     #expect(processFailure(result, .processMappingUnavailable))
-    #expect(space.activeCount == 0)
-    let closed = lifecycle.close(space: space)
+    #expect(box.space.activeCount == 0)
+    let closed = lifecycle.close(space: box.space)
     #expect(closed)
     #expect(world.events == [
       "create", "service-map-zero", "process-map", "service-unmap", "release",
@@ -269,14 +267,13 @@ private func processFailure(
     let world = EnableLifecycleWorld()
     var lifecycle = world.makeLifecycle()
     let box = try #require(EnableObjectSpaceBox(entries: 1))
-    let space = box.space
     #expect(installEnableService(world, &lifecycle) != nil)
     world.corruptProcessMap = true
     let result = lifecycle.publishProcess(
-      UserTraceProcessKey(slot: 0, koid: 44), space: space)
+      UserTraceProcessKey(slot: 0, koid: 44), space: box.space)
     #expect(processFailure(result, .invalidProcessMapping))
-    #expect(space.activeCount == 0)
-    let closed = lifecycle.close(space: space)
+    #expect(box.space.activeCount == 0)
+    let closed = lifecycle.close(space: box.space)
     #expect(closed)
     #expect(world.events == [
       "create", "service-map-zero", "process-map", "process-unmap",
@@ -289,44 +286,43 @@ private func processFailure(
   let world = EnableLifecycleWorld()
   var lifecycle = world.makeLifecycle()
   let box = try #require(EnableObjectSpaceBox(entries: 1))
-  let space = box.space
   guard installEnableService(world, &lifecycle) != nil else {
     Issue.record("enable service installation refused")
     return
   }
 
   guard case .success(let first) = lifecycle.publishProcess(
-    UserTraceProcessKey(slot: 0, koid: 10), space: space)
+    UserTraceProcessKey(slot: 0, koid: 10), space: box.space)
   else {
     Issue.record("first process association refused")
     return
   }
   let duplicate = lifecycle.publishProcess(
-    UserTraceProcessKey(slot: 0, koid: 11), space: space)
+    UserTraceProcessKey(slot: 0, koid: 11), space: box.space)
   #expect(processFailure(duplicate, .associationUnavailable))
-  #expect(space.activeCount == 1)
-  let closeWithProcess = lifecycle.close(space: space)
+  #expect(box.space.activeCount == 1)
+  let closeWithProcess = lifecycle.close(space: box.space)
   #expect(!closeWithProcess)
 
-  let firstWithdrawn = lifecycle.withdrawProcess(first.token, space: space) != nil
+  let firstWithdrawn = lifecycle.withdrawProcess(first.token, space: box.space) != nil
   #expect(firstWithdrawn)
-  #expect(space.activeCount == 0)
+  #expect(box.space.activeCount == 0)
   guard case .success(let replacement) = lifecycle.publishProcess(
-    UserTraceProcessKey(slot: 0, koid: 11), space: space)
+    UserTraceProcessKey(slot: 0, koid: 11), space: box.space)
   else {
     Issue.record("replacement process association refused")
     return
   }
   #expect(replacement.token.generation != first.token.generation)
-  let staleTokenWithdrawn = lifecycle.withdrawProcess(first.token, space: space) != nil
+  let staleTokenWithdrawn = lifecycle.withdrawProcess(first.token, space: box.space) != nil
   #expect(!staleTokenWithdrawn)
   let staleProcessWithdrawn = lifecycle.withdrawProcess(
-    UserTraceProcessKey(slot: 0, koid: 10), space: space) != nil
+    UserTraceProcessKey(slot: 0, koid: 10), space: box.space) != nil
   #expect(!staleProcessWithdrawn)
-  #expect(space.activeCount == 1)
-  let replacementWithdrawn = lifecycle.withdrawProcess(replacement.token, space: space) != nil
+  #expect(box.space.activeCount == 1)
+  let replacementWithdrawn = lifecycle.withdrawProcess(replacement.token, space: box.space) != nil
   #expect(replacementWithdrawn)
-  let closed = lifecycle.close(space: space)
+  let closed = lifecycle.close(space: box.space)
   #expect(closed)
   #expect(world.liveObjectCount == 0)
 }
@@ -335,7 +331,6 @@ private func processFailure(
   let world = EnableLifecycleWorld()
   var lifecycle = world.makeLifecycle()
   let box = try #require(EnableObjectSpaceBox(entries: 1))
-  let space = box.space
   guard let installation = installEnableService(world, &lifecycle) else {
     Issue.record("enable service installation refused")
     return
@@ -347,8 +342,8 @@ private func processFailure(
   #expect(writerEnabled)
 
   let key = UserTraceProcessKey(slot: 0, koid: 88)
-  guard case .success = lifecycle.publishProcess(key, space: space),
-    let association = space.association(process: key),
+  guard case .success = lifecycle.publishProcess(key, space: box.space),
+    let association = box.space.association(process: key),
     let mapping = UserTraceEnableObjectMapping(
       mapping: association.mapping, bitmapBytes: association.bitmapBytes),
     let reader = UserTraceEnableReader(bitmap: UnsafeRawBufferPointer(mapping.bitmap))
@@ -358,9 +353,9 @@ private func processFailure(
   }
   #expect(reader.enabled(hash: 1234))
   #expect(!mapping.zeroed)
-  let withdrawn = lifecycle.withdrawProcess(key, space: space) != nil
+  let withdrawn = lifecycle.withdrawProcess(key, space: box.space) != nil
   #expect(withdrawn)
-  let closed = lifecycle.close(space: space)
+  let closed = lifecycle.close(space: box.space)
   #expect(closed)
 }
 
@@ -368,7 +363,6 @@ private func processFailure(
   let world = EnableLifecycleWorld()
   var lifecycle = world.makeLifecycle()
   let box = try #require(EnableObjectSpaceBox(entries: 1))
-  let space = box.space
   guard let installation = installEnableService(world, &lifecycle) else {
     Issue.record("enable service installation refused")
     return
@@ -397,8 +391,8 @@ private func processFailure(
         Issue.record("user-category recording refused")
         return
       }
-      guard case .success = lifecycle.publishProcess(key, space: space),
-        let association = space.association(process: key),
+      guard case .success = lifecycle.publishProcess(key, space: box.space),
+        let association = box.space.association(process: key),
         let mapping = UserTraceEnableObjectMapping(
           mapping: association.mapping, bitmapBytes: association.bitmapBytes),
         let reader = UserTraceEnableReader(bitmap: UnsafeRawBufferPointer(mapping.bitmap))
@@ -412,9 +406,9 @@ private func processFailure(
       #expect(!reader.enabled(hash: 77))
     }
   }
-  let withdrawn = lifecycle.withdrawProcess(key, space: space) != nil
+  let withdrawn = lifecycle.withdrawProcess(key, space: box.space) != nil
   #expect(withdrawn)
-  let closed = lifecycle.close(space: space)
+  let closed = lifecycle.close(space: box.space)
   #expect(closed)
 }
 
@@ -430,15 +424,14 @@ private func processFailure(
       Issue.record("enable association space was refused")
       return .infinity
     }
-    let space = box.space
     guard installEnableService(world, &lifecycle) != nil else { return .infinity }
     var process: UInt64 = 1_000
     func operation() -> Bool {
       process &+= 1
       let key = UserTraceProcessKey(slot: 0, koid: process)
-      guard case .success(let processInstallation) = lifecycle.publishProcess(key, space: space)
+      guard case .success(let processInstallation) = lifecycle.publishProcess(key, space: box.space)
       else { return false }
-      return lifecycle.withdrawProcess(processInstallation.token, space: space) != nil
+      return lifecycle.withdrawProcess(processInstallation.token, space: box.space) != nil
     }
     for _ in 0..<history {
       guard operation() else { return .infinity }
@@ -452,7 +445,7 @@ private func processFailure(
       }
       best = min(best, enableLifecycleBenchmarkNanoseconds() - start)
     }
-    let closed = lifecycle.close(space: space)
+    let closed = lifecycle.close(space: box.space)
     #expect(closed)
     #expect(world.liveObjectCount == 0)
     return Double(best) / Double(batch)

@@ -140,11 +140,10 @@ private final class LifecycleSpaceBox {
 @Test func userTraceLifecycleInstallsMapsPublishesProducesAndWithdrawsExactlyOnce() throws {
   let world = UserTraceLifecycleWorld()
   let box = try #require(LifecycleSpaceBox(entries: 2))
-  let space = box.space
   let key = UserTraceThreadKey(slot: 1, koid: 91)
 
   let installed = world.lifecycle.install(
-    thread: key, process: 17, ownerJob: 71, capacity: 64, space: space)
+    thread: key, process: 17, ownerJob: 71, capacity: 64, space: box.space)
   guard case .success(let installation) = installed else {
     Issue.record("canonical lifecycle installation refused")
     return
@@ -152,8 +151,8 @@ private final class LifecycleSpaceBox {
   #expect(installation.memoryObject != 0)
   #expect(world.ownerJobs == [71])
   #expect(world.events == ["create", "process-map-canonical", "service-map-canonical"])
-  #expect(space.activeCount == 1)
-  guard let association = space.association(thread: key) else {
+  #expect(box.space.activeCount == 1)
+  guard let association = box.space.association(thread: key) else {
     Issue.record("published lifecycle association missing")
     return
   }
@@ -175,7 +174,7 @@ private final class LifecycleSpaceBox {
   #expect(serviceView.head() == 1)
 
   guard let teardown = world.lifecycle.withdraw(
-    installation.token, space: space)
+    installation.token, space: box.space)
   else {
     Issue.record("lifecycle withdrawal missing")
     return
@@ -186,8 +185,8 @@ private final class LifecycleSpaceBox {
     "service-unmap", "process-unmap", "release",
   ])
   #expect(world.liveObjectCount == 0)
-  #expect(space.activeCount == 0)
-  let repeatedWithdrawal = world.lifecycle.withdraw(installation.token, space: space)
+  #expect(box.space.activeCount == 0)
+  let repeatedWithdrawal = world.lifecycle.withdraw(installation.token, space: box.space)
   #expect(repeatedWithdrawal == nil)
 }
 
@@ -199,23 +198,22 @@ private final class LifecycleSpaceBox {
     let world = UserTraceLifecycleWorld()
     configure(world)
     guard let box = LifecycleSpaceBox(entries: 1) else { return (nil, [], -1) }
-    let space = box.space
     var firstToken: UserTraceRingObjectToken?
     if occupyingSpace {
       guard case .success(let first) = world.lifecycle.install(
         thread: UserTraceThreadKey(slot: 0, koid: 31), process: 7,
-        ownerJob: 70, capacity: 64, space: space)
+        ownerJob: 70, capacity: 64, space: box.space)
       else { return (nil, [], -1) }
       firstToken = first.token
       world.events.removeAll()
     }
     let result = world.lifecycle.install(
       thread: UserTraceThreadKey(slot: 0, koid: occupyingSpace ? 32 : 31),
-      process: 7, ownerJob: 70, capacity: 64, space: space)
+      process: 7, ownerJob: 70, capacity: 64, space: box.space)
     var error: UserTraceRingObjectInstallError?
     if case .failure(let actual) = result { error = actual }
     if let firstToken {
-      let firstWithdrawal = world.lifecycle.withdraw(firstToken, space: space)
+      let firstWithdrawal = world.lifecycle.withdraw(firstToken, space: box.space)
       #expect(firstWithdrawal != nil)
     }
     return (error, world.events, world.liveObjectCount)
@@ -298,15 +296,14 @@ private final class LifecycleSpaceBox {
       Issue.record("lifecycle association space was refused")
       return .infinity
     }
-    let space = box.space
     var thread: UInt64 = 1_000
     func operation() -> Bool {
       thread &+= 1
       let key = UserTraceThreadKey(slot: 0, koid: thread)
       guard case .success(let installation) = world.lifecycle.install(
-        thread: key, process: 9, ownerJob: 90, capacity: 64, space: space)
+        thread: key, process: 9, ownerJob: 90, capacity: 64, space: box.space)
       else { return false }
-      return world.lifecycle.withdraw(installation.token, space: space) != nil
+      return world.lifecycle.withdraw(installation.token, space: box.space) != nil
     }
     for _ in 0..<history {
       guard operation() else { return .infinity }

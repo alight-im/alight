@@ -94,7 +94,7 @@ private func withBenchmarkEnableReader<R>(
   func cost(entries: Int, history: Int) throws -> Double {
     guard let measured = withBenchmarkObjectSpace(entries: entries, { space -> Double in
       var thread: UInt64 = 100
-      func operation() -> Bool {
+      func operation(space: borrowing UserTraceRingObjectSpace) -> Bool {
         guard let allocation = BenchmarkRingAllocation() else { return false }
         thread &+= 1
         guard let token = space.publish(
@@ -106,14 +106,14 @@ private func withBenchmarkEnableReader<R>(
         return true
       }
       for _ in 0..<history {
-        guard operation() else { return .infinity }
+        guard operation(space: space) else { return .infinity }
       }
       let batch = 256
       var best = UInt64.max
       for _ in 0..<4 {
         let start = userTraceObjectBenchmarkNanoseconds()
         for _ in 0..<batch {
-          guard operation() else { return .infinity }
+          guard operation(space: space) else { return .infinity }
         }
         best = min(best, userTraceObjectBenchmarkNanoseconds() - start)
       }
