@@ -187,6 +187,55 @@ private func x64Compare(
   #expect(xorFlags == 0x96)
 }
 
+@Test func x64MemorySourceTestWritesOnlyExactLogicalFlags() throws {
+  // test [rbx], eax: TEST is AND's flag operation without its register or
+  // memory destination.
+  let access = try #require(
+    x64Compare([0x85, 0x03], flags: 2 | 1 | 0x10 | 0x800, registers: [0: 0xf0]))
+  #expect(access.kind == .test && access.width == 4)
+  #expect(access.exit().registerIndex == x64MMIONoTargetRegister)
+  let flags = access.completeLoad(0xcc, flags: 2 | 1 | 0x10 | 0x800) { _, _ in
+    Issue.record("TEST must not write a register")
+  }
+  #expect(flags == 0x16)
+
+  // test word [rbx], 0x00f0 (F7 /0): the immediate form is the same single
+  // memory read, with the operand-size prefix part of its exact length.
+  let immediate = try #require(
+    x64Compare([0x66, 0xf7, 0x03, 0xf0, 0x00]))
+  #expect(immediate.kind == .test && immediate.width == 2)
+  #expect(immediate.instructionLength == 5)
+  #expect(immediate.completeLoad(0x0f, flags: 2) == 2 | 0x40 | 4)
+}
+
+@Test func x64MemorySourceBitTestUsesTheFaultedBitStringUnit() throws {
+  // bt [rbx], rax with REX.W. A bit index outside the qword width selected
+  // the faulted qword through the effective address; inside that unit the
+  // architectural index is the low six bits, so seventy selects bit six.
+  let access = try #require(
+    x64Compare([0x48, 0x0f, 0xa3, 0x03], registers: [0: 70]))
+  #expect(access.kind == .bt && access.width == 8 && access.instructionLength == 4)
+  #expect(access.exit().registerIndex == x64MMIONoTargetRegister)
+  // CF is the selected bit. The remaining flags are architecturally
+  // undefined and this composition preserves the completion image exactly.
+  #expect(access.completeLoad(0x40, flags: 2) == 3)
+  #expect(access.completeLoad(0, flags: 3) == 2)
+
+  // bt word [rbx], 3 (0f ba /4): digit four and the imm8 are exact opcode
+  // bytes, not a register operand.
+  let immediate = try #require(
+    x64Compare([0x66, 0x0f, 0xba, 0x23, 0x03]))
+  #expect(immediate.kind == .bt && immediate.width == 2)
+  #expect(immediate.instructionLength == 5)
+  #expect(immediate.completeLoad(8, flags: 2) == 3)
+  #expect(immediate.completeLoad(0xfff7, flags: 2) == 2)
+
+  // Digit five is BTS, a memory read-modify-write operation outside this
+  // read-only representation; a repeated escape is malformed.
+  #expect(x64Compare([0x0f, 0xba, 0x2b, 0x03]) == nil)
+  #expect(x64Compare([0x0f, 0x0f, 0xa3, 0x03]) == nil)
+}
+
 @Test func x64MemorySourceOperationsRefuseWriteFaultsAndMemoryDestinationForms() throws {
   // These are read-only memory-source operations. The same ALU opcode
   // family's memory-destination encodings are read-modify-write and remain
@@ -352,6 +401,71 @@ private func x64MemoryModify(
   not.completeRead(0x0f, flags: 2 | 1 | 0x800)
   #expect(not.writeExit()?.data == 0xf0)
   #expect(not.finish() == 2 | 1 | 0x800)
+}
+
+@Test func x64MemoryDestinationBitOperationsExposeOrderedReadAndWrite() throws {
+  // bts [rbx], rax with REX.W. As for BT, seventy selects bit six inside
+  // the faulted qword because the bit-string displacement is already part
+  // of the architectural fault address.
+  var set = try #require(
+    x64MemoryModify([0x48, 0x0f, 0xab, 0x03], registers: [0: 70]))
+  #expect(set.kind == .bts && set.width == 8 && set.instructionLength == 4)
+  #expect(set.readExit().write == false)
+  set.completeRead(0, flags: 2 | 0x80)
+  #expect(set.writeExit()?.data == 0x40)
+  // The old bit was clear, so CF clears; unrelated undefined flags remain
+  // the completion image rather than invented status arithmetic.
+  #expect(set.finish() == 2 | 0x80)
+
+  // btr [rbx], rax clears a set bit and carries the old one out.
+  var reset = try #require(
+    x64MemoryModify([0x48, 0x0f, 0xb3, 0x03], registers: [0: 6]))
+  #expect(reset.kind == .btr && reset.width == 8)
+  reset.completeRead(0x40, flags: 2)
+  #expect(reset.writeExit()?.data == 0)
+  #expect(reset.finish() == 3)
+
+  // btc [rbx], rax complements the selected bit. Its read and write remain
+  // separately visible device effects even when the result equals the old
+  // memory image.
+  var complement = try #require(
+    x64MemoryModify([0x48, 0x0f, 0xbb, 0x03], registers: [0: 6]))
+  #expect(complement.kind == .btc && complement.width == 8)
+  complement.completeRead(0x40, flags: 2)
+  #expect(complement.writeExit()?.data == 0)
+  #expect(complement.finish() == 3)
+}
+
+@Test func x64MemoryDestinationBitImmediateFormsDecodeDigitsExactly() throws {
+  // bts word [rbx], 3 (0f ba /5 ib). The operand-size prefix governs the
+  // width of the bit-string unit even though the bit index is one byte.
+  var set = try #require(
+    x64MemoryModify([0x66, 0x0f, 0xba, 0x2b, 0x03]))
+  #expect(set.kind == .bts && set.width == 2 && set.instructionLength == 5)
+  set.completeRead(0, flags: 3)
+  #expect(set.writeExit()?.data == 8)
+  #expect(set.finish() == 2)
+
+  var reset = try #require(
+    x64MemoryModify([0x66, 0x0f, 0xba, 0x33, 0x03]))
+  #expect(reset.kind == .btr && reset.width == 2)
+  reset.completeRead(8, flags: 2)
+  #expect(reset.writeExit()?.data == 0)
+  #expect(reset.finish() == 3)
+
+  var complement = try #require(
+    x64MemoryModify([0x66, 0x0f, 0xba, 0x3b, 0x03]))
+  #expect(complement.kind == .btc && complement.width == 2)
+  complement.completeRead(0, flags: 3)
+  #expect(complement.writeExit()?.data == 8)
+  #expect(complement.finish() == 2)
+
+  // Digit four is read-only BT; digits zero through three are not bit-string
+  // operations. LOCK remains refused because independent exits cannot be
+  // atomic against another device accessor.
+  #expect(x64MemoryModify([0x0f, 0xba, 0x23, 0x03]) == nil)
+  #expect(x64MemoryModify([0x0f, 0xba, 0x03, 0x03]) == nil)
+  #expect(x64MemoryModify([0xf0, 0x0f, 0xab, 0x03]) == nil)
 }
 
 @Test func x64MemoryDestinationConsumesModRMAddressingBytesExactly() throws {

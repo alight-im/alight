@@ -10,12 +10,16 @@
 ///
 /// The decoder accepts the memory-source integer forms 0x02/0x03 through
 /// 0x32/0x33 in the seven ALU families, CMP's register/memory forms
-/// 0x38...0x3b and CMP's immediate forms 0x80, 0x81 and 0x83 with opcode
-/// digit seven. It does not collapse memory-destination read-modify-write
+/// 0x38...0x3b, CMP's immediate forms 0x80, 0x81 and 0x83 with opcode
+/// digit seven, the TEST register and immediate forms 0x84/0x85 and
+/// 0xf6/0xf7 digit zero, and the read-only BT forms 0x0f a3 and 0x0f ba
+/// digit four. It does not collapse memory-destination read-modify-write
 /// instructions into this read-only shape.
 public enum X64MMIOArithmeticKind {
   case add, or, adc, sbb, and, sub, xor, cmp
+  case test, bt
   case inc, dec, not, neg
+  case bts, btr, btc
 }
 
 public struct X64MMIOReadOperation {
@@ -103,11 +107,18 @@ public struct X64MMIOReadOperation {
     var rexPresent = false
     var rexW = false
     var rexR = false
+    var opcodeEscape = false
     var opcode: UInt8 = 0
     var haveOpcode = false
 
     while !haveOpcode {
       guard let byte = nextByte() else { return nil }
+      // No legacy prefix may intervene between 0x0f and its opcode byte.
+      if opcodeEscape {
+        opcode = byte
+        haveOpcode = true
+        continue
+      }
       switch byte {
       case 0xf0:
         // LOCK is undefined for CMP and for every memory-source register
@@ -142,8 +153,15 @@ public struct X64MMIOReadOperation {
         rexW = byte & 8 != 0
         rexR = byte & 4 != 0
       default:
-        opcode = byte
-        haveOpcode = true
+        // 0x0f introduces a two-byte opcode. A second escape byte is never
+        // part of the integer encodings represented here.
+        if byte == 0x0f {
+          guard !opcodeEscape else { return nil }
+          opcodeEscape = true
+        } else {
+          opcode = byte
+          haveOpcode = true
+        }
       }
       if byteOffset > 15 { return nil }
     }
@@ -161,43 +179,70 @@ public struct X64MMIOReadOperation {
     var accessWidth: UInt64 = 0
     var memoryIsLeft = false
     var usesRegisterOperand = true
-    var requiresCompareDigit = false
+    var requiredDigit: UInt64?
     var byteRegisterOperand = false
     var writesRegister = true
     let operation: X64MMIOArithmeticKind
 
-    switch opcode {
-    case 0x02, 0x03: operation = .add
-    case 0x0a, 0x0b: operation = .or
-    case 0x12, 0x13: operation = .adc
-    case 0x1a, 0x1b: operation = .sbb
-    case 0x22, 0x23: operation = .and
-    case 0x2a, 0x2b: operation = .sub
-    case 0x32, 0x33: operation = .xor
-    case 0x38, 0x39:
-      operation = .cmp
-      memoryIsLeft = true
-      writesRegister = false
-    case 0x3a, 0x3b:
-      operation = .cmp
-      writesRegister = false
-    case 0x80, 0x81, 0x83:
-      operation = .cmp
-      memoryIsLeft = true
-      writesRegister = false
-      usesRegisterOperand = false
-      requiresCompareDigit = true
-    default:
-      return nil
+    if opcodeEscape {
+      switch opcode {
+      case 0xa3:
+        operation = .bt
+        memoryIsLeft = true
+        writesRegister = false
+      case 0xba:
+        operation = .bt
+        memoryIsLeft = true
+        writesRegister = false
+        usesRegisterOperand = false
+        requiredDigit = 4
+      default:
+        return nil
+      }
+    } else {
+      switch opcode {
+      case 0x02, 0x03: operation = .add
+      case 0x0a, 0x0b: operation = .or
+      case 0x12, 0x13: operation = .adc
+      case 0x1a, 0x1b: operation = .sbb
+      case 0x22, 0x23: operation = .and
+      case 0x2a, 0x2b: operation = .sub
+      case 0x32, 0x33: operation = .xor
+      case 0x38, 0x39:
+        operation = .cmp
+        memoryIsLeft = true
+        writesRegister = false
+      case 0x3a, 0x3b:
+        operation = .cmp
+        writesRegister = false
+      case 0x80, 0x81, 0x83:
+        operation = .cmp
+        memoryIsLeft = true
+        writesRegister = false
+        usesRegisterOperand = false
+        requiredDigit = 7
+      case 0x84, 0x85:
+        operation = .test
+        memoryIsLeft = true
+        writesRegister = false
+      case 0xf6, 0xf7:
+        operation = .test
+        memoryIsLeft = true
+        writesRegister = false
+        usesRegisterOperand = false
+        requiredDigit = 0
+      default:
+        return nil
+      }
     }
 
     switch opcode {
-    case 0x80:
+    case 0x80, 0xf6:
       accessWidth = 1
-    case 0x81, 0x83:
+    case 0x81, 0x83, 0xf7:
       accessWidth = operandWidth
     default:
-      accessWidth = (opcode & 1) == 0 ? 1 : operandWidth
+      accessWidth = opcodeEscape ? operandWidth : ((opcode & 1) == 0 ? 1 : operandWidth)
     }
     byteRegisterOperand = accessWidth == 1
 
@@ -207,10 +252,11 @@ public struct X64MMIOReadOperation {
     let digit = UInt64((modrm >> 3) & 7)
     var registerIndex: UInt64 = 0
     var byteLane: UInt64 = 0
-    if requiresCompareDigit {
-      // Digits zero through six are ADD/OR/ADC/SBB/AND/SUB/XOR memory
-      // read-modify-write instructions, never this read-only shape.
-      guard digit == 7 else { return nil }
+    if let requiredDigit {
+      // Other digits of these groups are either memory read-modify-write
+      // instructions or operations with additional register effects, never
+      // this read-only shape.
+      guard digit == requiredDigit else { return nil }
     } else {
       if byteRegisterOperand {
         if rexPresent {
@@ -262,7 +308,7 @@ public struct X64MMIOReadOperation {
     if !usesRegisterOperand {
       let immediateBytes: UInt64
       switch opcode {
-      case 0x80, 0x83:
+      case 0x80, 0x83, 0xf6, 0xba:
         immediateBytes = 1
       default:
         immediateBytes = accessWidth == 2 ? 2 : 4
@@ -401,32 +447,56 @@ public struct X64MMIOReadOperation {
       auxiliary = (left ^ result) & 0x10
     case .not:
       result = ~left & mask
-    case .and:
+    case .and, .test:
       result = left & right
     case .or:
       result = left | right
     case .xor:
       result = left ^ right
+    case .bt, .bts, .btr, .btc:
+      // The memory access is the bit-string unit hardware faulted on. Its
+      // address already includes the bit-index displacement, so the index
+      // inside this unit is the low log2(width-in-bits) part of the operand.
+      let bitWidth = width * 8
+      let bit = right & (bitWidth - 1)
+      let selected = left & (UInt64(1) << bit) != 0
+      switch kind {
+      case .bt: result = left
+      case .bts: result = left | (UInt64(1) << bit)
+      case .btr: result = left & ~(UInt64(1) << bit)
+      case .btc: result = left ^ (UInt64(1) << bit)
+      default: result = left
+      }
+      carryOut = selected
     }
 
-    // NOT is the one operation here with no flag result at all: every bit of
-    // the incoming image remains architectural state after its write.
-    var next = kind == .not ? flags : flags & ~statusMask
+    // NOT is the one operation here with no flag result at all. For the bit
+    // operations CF is the only defined flag result; the architecture leaves
+    // the other status bits undefined, so this composition deterministically
+    // preserves the completion image rather than inventing data-dependent
+    // values. All other operations publish their defined status flags.
+    var next: UInt64
     switch kind {
-    case .add, .adc, .cmp, .sub, .sbb, .inc, .dec, .neg:
-      if carryOut { next |= 1 }
-      if auxiliary != 0 { next |= UInt64(1) << 4 }
-      if overflow { next |= UInt64(1) << 11 }
-    case .and, .or, .xor:
-      // AF is architecturally undefined for the logical operations. This
-      // composition deterministically preserves the stopped bit rather than
-      // inventing a data-dependent one; CF and OF remain architecturally
-      // clear because they were cleared above.
-      next |= inputFlags & (UInt64(1) << 4)
     case .not:
-      break
-    }
-    if kind != .not {
+      next = flags
+    case .bt, .bts, .btr, .btc:
+      next = carryOut ? flags | 1 : flags & ~UInt64(1)
+    default:
+      next = flags & ~statusMask
+      switch kind {
+      case .add, .adc, .cmp, .sub, .sbb, .inc, .dec, .neg:
+        if carryOut { next |= 1 }
+        if auxiliary != 0 { next |= UInt64(1) << 4 }
+        if overflow { next |= UInt64(1) << 11 }
+      case .and, .test, .or, .xor:
+        // AF is architecturally undefined for the logical operations. This
+        // composition deterministically preserves the stopped bit rather than
+        // inventing a data-dependent one; CF and OF remain architecturally
+        // clear because they were cleared above.
+        next |= inputFlags & (UInt64(1) << 4)
+      default:
+        break
+      }
       Self.applySZP(result, width: width, flags: &next)
     }
     return (result, next)
@@ -465,8 +535,9 @@ public struct X64MMIOReadOperation {
 /// write completion retires the instruction.
 ///
 /// The decoder covers ADD/OR/ADC/SBB/AND/SUB/XOR memory,register forms,
-/// their group-one immediate forms and the unary INC/DEC/NOT/NEG groups.
-/// LOCK is deliberately refused: two exits preserve effect order but cannot
+/// their group-one immediate forms, the unary INC/DEC/NOT/NEG groups and
+/// the BTS/BTR/BTC memory bit-string forms. LOCK is deliberately refused:
+/// two exits preserve effect order but cannot
 /// provide the atomicity the prefix requires against another processor
 /// accessing the same device. A locked instruction remains on the
 /// architectural escape path rather than being emulated with a weaker
@@ -530,11 +601,18 @@ public struct X64MMIOMemoryModifyOperation {
     var rexPresent = false
     var rexW = false
     var rexR = false
+    var opcodeEscape = false
     var opcode: UInt8 = 0
     var haveOpcode = false
 
     while !haveOpcode {
       guard let byte = nextByte() else { return nil }
+      // No legacy prefix may intervene between 0x0f and its opcode byte.
+      if opcodeEscape {
+        opcode = byte
+        haveOpcode = true
+        continue
+      }
       switch byte {
       case 0xf0:
         // LOCK is architectural for these memory-destination forms, unlike
@@ -564,8 +642,15 @@ public struct X64MMIOMemoryModifyOperation {
         rexW = byte & 8 != 0
         rexR = byte & 4 != 0
       default:
-        opcode = byte
-        haveOpcode = true
+        // 0x0f introduces a two-byte opcode. A second escape byte is never
+        // part of the integer encodings represented here.
+        if byte == 0x0f {
+          guard !opcodeEscape else { return nil }
+          opcodeEscape = true
+        } else {
+          opcode = byte
+          haveOpcode = true
+        }
       }
       if byteOffset > 15 { return nil }
     }
@@ -584,34 +669,52 @@ public struct X64MMIOMemoryModifyOperation {
     var immediateGroup = false
     var unaryGroup = false
     var operation: X64MMIOArithmeticKind
-    switch opcode {
-    case 0x00, 0x01: operation = .add
-    case 0x08, 0x09: operation = .or
-    case 0x10, 0x11: operation = .adc
-    case 0x18, 0x19: operation = .sbb
-    case 0x20, 0x21: operation = .and
-    case 0x28, 0x29: operation = .sub
-    case 0x30, 0x31: operation = .xor
-    case 0x80, 0x81, 0x83:
-      usesRegisterOperand = false
-      immediateGroup = true
-      operation = .add
-    case 0xfe, 0xff, 0xf6, 0xf7:
-      usesRegisterOperand = false
-      unaryGroup = true
-      operation = .inc
-    default:
-      return nil
+    if opcodeEscape {
+      switch opcode {
+      case 0xab: operation = .bts
+      case 0xb3: operation = .btr
+      case 0xbb: operation = .btc
+      case 0xba:
+        usesRegisterOperand = false
+        immediateGroup = true
+        operation = .bts
+      default:
+        return nil
+      }
+    } else {
+      switch opcode {
+      case 0x00, 0x01: operation = .add
+      case 0x08, 0x09: operation = .or
+      case 0x10, 0x11: operation = .adc
+      case 0x18, 0x19: operation = .sbb
+      case 0x20, 0x21: operation = .and
+      case 0x28, 0x29: operation = .sub
+      case 0x30, 0x31: operation = .xor
+      case 0x80, 0x81, 0x83:
+        usesRegisterOperand = false
+        immediateGroup = true
+        operation = .add
+      case 0xfe, 0xff, 0xf6, 0xf7:
+        usesRegisterOperand = false
+        unaryGroup = true
+        operation = .inc
+      default:
+        return nil
+      }
     }
 
     let accessWidth: UInt64
-    switch opcode {
-    case 0x80, 0xfe, 0xf6:
-      accessWidth = 1
-    case 0x81, 0x83, 0xff, 0xf7:
+    if opcodeEscape {
       accessWidth = operandWidth
-    default:
-      accessWidth = (opcode & 1) == 0 ? 1 : operandWidth
+    } else {
+      switch opcode {
+      case 0x80, 0xfe, 0xf6:
+        accessWidth = 1
+      case 0x81, 0x83, 0xff, 0xf7:
+        accessWidth = operandWidth
+      default:
+        accessWidth = (opcode & 1) == 0 ? 1 : operandWidth
+      }
     }
     let byteRegisterOperand = accessWidth == 1
 
@@ -635,18 +738,30 @@ public struct X64MMIOMemoryModifyOperation {
         registerIndex = digit + (rexPresent && rexR ? 8 : 0)
       }
     } else if immediateGroup {
-      switch digit {
-      case 0: operation = .add
-      case 1: operation = .or
-      case 2: operation = .adc
-      case 3: operation = .sbb
-      case 4: operation = .and
-      case 5: operation = .sub
-      case 6: operation = .xor
-      default:
-        // Digit seven is CMP: architectural read-only arithmetic represented
-        // by X64MMIOReadOperation rather than a memory write.
-        return nil
+      if opcodeEscape {
+        switch digit {
+        case 5: operation = .bts
+        case 6: operation = .btr
+        case 7: operation = .btc
+        default:
+          // Digit four is BT: architectural read-only arithmetic represented
+          // by X64MMIOReadOperation rather than a memory write.
+          return nil
+        }
+      } else {
+        switch digit {
+        case 0: operation = .add
+        case 1: operation = .or
+        case 2: operation = .adc
+        case 3: operation = .sbb
+        case 4: operation = .and
+        case 5: operation = .sub
+        case 6: operation = .xor
+        default:
+          // Digit seven is CMP: architectural read-only arithmetic represented
+          // by X64MMIOReadOperation rather than a memory write.
+          return nil
+        }
       }
     } else if unaryGroup {
       switch opcode {
@@ -704,7 +819,7 @@ public struct X64MMIOMemoryModifyOperation {
     if immediateGroup {
       let immediateBytes: UInt64
       switch opcode {
-      case 0x80, 0x83:
+      case 0x80, 0x83, 0xba:
         immediateBytes = 1
       default:
         immediateBytes = accessWidth == 2 ? 2 : 4
