@@ -7,15 +7,19 @@ import TarwinBoot
 /// `masks` has one bitmask per hierarchy level. The property is a sequence
 /// of same-length subgroups; a subgroup matches when its bitwise AND with
 /// the machine mask is nonzero at every level, and the point matches when
-/// any subgroup does. Nil means the platform supplied no positive hierarchy
-/// depth, too few masks or a depth that does not divide the cell count. The
-/// helper is module-internal because the platform-defined hierarchy depth is
-/// meaningful only as input to the two operating-point evidence types.
+/// any subgroup does. The binding gives a subgroup at most four hierarchy
+/// levels and the property at most 32 subgroups. Nil means the platform
+/// supplied no positive hierarchy depth, more than four levels, too few
+/// masks, a depth that does not divide the cell count or a grouping with too
+/// many subgroups. The helper is module-internal because the
+/// platform-defined hierarchy depth is meaningful only as input to the two
+/// operating-point evidence types.
 func operatingPointSupportsHardware<Tree: ByteSource>(
   _ tree: Tree, offset: UInt64, cellCount: UInt32,
   masks: UnsafeBufferPointer<UInt32>, levels: Int
 ) -> Bool? {
-  guard levels > 0, masks.count >= levels, Int(cellCount) % levels == 0
+  guard levels > 0, levels <= 4, masks.count >= levels, Int(cellCount) % levels == 0,
+    Int(cellCount) / levels <= 32
   else { return nil }
   var subgroup = 0
   let subgroupCount = Int(cellCount) / levels

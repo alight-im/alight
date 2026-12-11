@@ -20,10 +20,18 @@ import TarwinBoot
 /// disabled. Frequency and bandwidth bytes remain in the tree:
 /// `frequencyOffset` is the first byte of `opp-hz` and `frequencyCount` its
 /// number of 64-bit entries, while the bandwidth positions and counts are the
-/// exact 32-bit entries of `opp-peak-kBps` and `opp-avg-kBps`. A point is
-/// malformed when it carries no performance identity (`opp-hz`, `opp-level`
-/// or `opp-peak-kBps`), when average bandwidth exists without peak bandwidth,
-/// or when the two bandwidth arrays do not cover the same number of paths.
+/// exact 32-bit entries of `opp-peak-kBps` and `opp-avg-kBps`. The electrical
+/// positions and counts are likewise the exact flattened cells of
+/// `opp-microvolt`, `opp-microamp` and `opp-microwatt`; regulator grouping is
+/// resolved only when composition supplies the machine's supply count.
+/// `clock-latency-ns`, `turbo-mode` and `opp-suspend` remain exact transition
+/// evidence rather than a programming policy, and `tableShared` is the
+/// containing table's exact `opp-shared` evidence. A point is malformed when it
+/// carries no performance identity (`opp-hz`,
+/// `opp-level` or `opp-peak-kBps`), when average bandwidth exists without
+/// peak bandwidth, when the two bandwidth arrays do not cover the same number
+/// of paths, or when electrical evidence repeats or exceeds the binding's
+/// regulator cardinality.
 public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
   public let tableNameOffset: UInt64
   public let tableNameLength: UInt64
@@ -33,6 +41,35 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
   public let frequencyOffset: UInt64
   public let frequencyCount: UInt32
   public let performanceLevel: UInt32?
+  /// Absolute byte offset of the first 32-bit `opp-microvolt` cell in the
+  /// immutable tree; zero when the point does not state the property.
+  public let voltageOffset: UInt64
+  /// Number of 32-bit `opp-microvolt` cells, zero when absent. The flattened
+  /// property does not preserve whether firmware intended one target per
+  /// supply or target/minimum/maximum triplets, so that grouping is resolved
+  /// only when composition supplies the regulator count.
+  public let voltageCount: UInt32
+  /// Absolute byte offset of the first 32-bit `opp-microamp` cell in the
+  /// immutable tree; zero when the point does not state the property.
+  public let currentOffset: UInt64
+  /// Number of 32-bit `opp-microamp` cells, zero when absent. Zero remains
+  /// the binding's explicit not-required marker rather than a missing value.
+  public let currentCount: UInt32
+  /// Absolute byte offset of the first 32-bit `opp-microwatt` cell in the
+  /// immutable tree; zero when the point does not state the property.
+  public let powerOffset: UInt64
+  /// Number of 32-bit `opp-microwatt` cells, zero when absent. Zero remains
+  /// the binding's explicit not-required marker rather than a missing value.
+  public let powerCount: UInt32
+  /// `clock-latency-ns`; zero when absent.
+  public let transitionLatencyNS: UInt32
+  /// `turbo-mode`: a point above what the device sustains.
+  public let turbo: Bool
+  /// `opp-suspend`: a point firmware wants in force across a suspend.
+  public let suspend: Bool
+  /// `opp-shared` on the containing table: its users share clock hardware and
+  /// a performance write must be coordinated across them.
+  public let tableShared: Bool
   public let supportedHardwareOffset: UInt64
   public let supportedHardwareCount: UInt32
   public let peakBandwidthOffset: UInt64
@@ -45,7 +82,11 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
     tableNameOffset: UInt64, tableNameLength: UInt64,
     nodeNameOffset: UInt64, nodeNameLength: UInt64,
     handle: UInt32, frequencyOffset: UInt64, frequencyCount: UInt32,
-    performanceLevel: UInt32?, supportedHardwareOffset: UInt64 = 0,
+    performanceLevel: UInt32?, voltageOffset: UInt64 = 0, voltageCount: UInt32 = 0,
+    currentOffset: UInt64 = 0, currentCount: UInt32 = 0,
+    powerOffset: UInt64 = 0, powerCount: UInt32 = 0,
+    transitionLatencyNS: UInt32 = 0, turbo: Bool = false, suspend: Bool = false,
+    tableShared: Bool = false, supportedHardwareOffset: UInt64 = 0,
     supportedHardwareCount: UInt32 = 0, peakBandwidthOffset: UInt64 = 0,
     peakBandwidthCount: UInt32 = 0, averageBandwidthOffset: UInt64 = 0,
     averageBandwidthCount: UInt32 = 0, enabled: Bool
@@ -58,6 +99,16 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
     self.frequencyOffset = frequencyOffset
     self.frequencyCount = frequencyCount
     self.performanceLevel = performanceLevel
+    self.voltageOffset = voltageOffset
+    self.voltageCount = voltageCount
+    self.currentOffset = currentOffset
+    self.currentCount = currentCount
+    self.powerOffset = powerOffset
+    self.powerCount = powerCount
+    self.transitionLatencyNS = transitionLatencyNS
+    self.turbo = turbo
+    self.suspend = suspend
+    self.tableShared = tableShared
     self.supportedHardwareOffset = supportedHardwareOffset
     self.supportedHardwareCount = supportedHardwareCount
     self.peakBandwidthOffset = peakBandwidthOffset
@@ -84,6 +135,85 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
     return UInt64(treeCell(tree, at: at)) << 32 | UInt64(treeCell(tree, at: at + 4))
   }
 
+  /// Voltage cell `index` of `opp-microvolt`, or nil when out of range.
+  public func voltageCell<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> UInt32? {
+    guard index < voltageCount else { return nil }
+    return treeCell(tree, at: voltageOffset + UInt64(index) * 4)
+  }
+
+  /// The voltage evidence of one supply, once composition has supplied the
+  /// number of regulators the property covers.
+  ///
+  /// When the cell count equals `supplyCount`, each cell is that supply's
+  /// target and the programmable bounds are the target itself. When it equals
+  /// three times `supplyCount`, each supply has target, minimum and maximum
+  /// cells in supply order. Every other shape is ambiguous firmware evidence
+  /// and returns nil. A triplet whose target lies outside its bounds, or any
+  /// zero selected voltage, also returns nil rather than inventing a safe
+  /// regulator request.
+  public func voltage<Tree: ByteSource>(
+    _ tree: Tree, supply: Int, supplyCount: Int
+  ) -> (target: UInt32, minimum: UInt32, maximum: UInt32)? {
+    guard supplyCount > 0, supply >= 0, supply < supplyCount else { return nil }
+    let cells = Int(voltageCount)
+    if cells == supplyCount {
+      guard let target = voltageCell(tree, at: UInt32(supply)), target != 0 else { return nil }
+      return (target, target, target)
+    }
+    let (tripleCells, overflow) = supplyCount.multipliedReportingOverflow(by: 3)
+    guard !overflow, tripleCells <= Int(UInt32.max), cells == tripleCells else { return nil }
+    let base = UInt32(supply * 3)
+    guard let target = voltageCell(tree, at: base),
+      let minimum = voltageCell(tree, at: base + 1),
+      let maximum = voltageCell(tree, at: base + 2),
+      target != 0, minimum != 0, maximum != 0,
+      minimum <= target, target <= maximum
+    else { return nil }
+    return (target, minimum, maximum)
+  }
+
+  /// Current cell `index` of `opp-microamp`, or nil when out of range.
+  public func currentCell<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> UInt32? {
+    guard index < currentCount else { return nil }
+    return treeCell(tree, at: currentOffset + UInt64(index) * 4)
+  }
+
+  /// The exact `opp-microamp` value of one supply once composition has
+  /// supplied the number of regulators the property covers. Zero is
+  /// meaningful evidence: firmware uses it for a regulator whose current need
+  /// not be programmed. Nil means the property is absent, its cardinality
+  /// does not match the machine's supplies, or the supply index is outside
+  /// that cardinality.
+  public func currentMicroamps<Tree: ByteSource>(
+    _ tree: Tree, supply: Int, supplyCount: Int
+  ) -> UInt32? {
+    guard supplyCount > 0, supply >= 0, supply < supplyCount,
+      Int(currentCount) == supplyCount
+    else { return nil }
+    return currentCell(tree, at: UInt32(supply))
+  }
+
+  /// Power cell `index` of `opp-microwatt`, or nil when out of range.
+  public func powerCell<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> UInt32? {
+    guard index < powerCount else { return nil }
+    return treeCell(tree, at: powerOffset + UInt64(index) * 4)
+  }
+
+  /// The exact `opp-microwatt` value of one supply once composition has
+  /// supplied the number of regulators the property covers. Zero is
+  /// meaningful evidence: firmware uses it for a regulator whose power need
+  /// not be reported. Nil means the property is absent, its cardinality does
+  /// not match the machine's supplies, or the supply index is outside that
+  /// cardinality.
+  public func powerMicrowatts<Tree: ByteSource>(
+    _ tree: Tree, supply: Int, supplyCount: Int
+  ) -> UInt32? {
+    guard supplyCount > 0, supply >= 0, supply < supplyCount,
+      Int(powerCount) == supplyCount
+    else { return nil }
+    return powerCell(tree, at: UInt32(supply))
+  }
+
   /// Hardware bitfield entry `index` of `opp-supported-hw`, or nil when out of range.
   public func supportedHardwareCell<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> UInt32? {
     guard index < supportedHardwareCount else { return nil }
@@ -96,8 +226,10 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
   /// sequence of same-length subgroups; a subgroup matches when its bitwise
   /// AND with the machine mask is nonzero at every level, and the point
   /// matches when any subgroup does. A point without `opp-supported-hw` is
-  /// unrestricted and returns true. Nil means the caller supplied no levels
-  /// or a hierarchy depth that does not divide the validated cell count.
+  /// unrestricted and returns true. Nil means the caller supplied no levels,
+  /// more than the binding's four hierarchy levels, a hierarchy depth that
+  /// does not divide the validated cell count, or a grouping with more than
+  /// the binding's 32 subgroups.
   /// Composition must treat an unmatched point as unavailable even though
   /// `enabled` remains exact firmware status evidence.
   public func supportsHardware<Tree: ByteSource>(
@@ -198,9 +330,11 @@ public enum DeviceTreeOperatingPointDependencyFailure: UInt8, Equatable, Sendabl
   /// structural property such as `status` or `compatible`.
   case malformedTree = 1
   /// An operating-point table or point repeats or misshapes `opp-hz`,
-  /// `opp-level`, `opp-supported-hw`, `opp-peak-kBps`, `opp-avg-kBps`,
-  /// `phandle` or `required-opps`, nests a table in a table, or two enabled
-  /// or disabled point nodes carry one nonzero phandle.
+  /// `opp-level`, `opp-microvolt`, `opp-microamp`, `opp-microwatt`,
+  /// `clock-latency-ns`, `turbo-mode`, `opp-suspend`, `opp-shared`,
+  /// `opp-supported-hw`, `opp-peak-kBps`, `opp-avg-kBps`, `phandle` or
+  /// `required-opps`, nests a table in a table, or two enabled or disabled
+  /// point nodes carry one nonzero phandle.
   case malformedPoint = 2
   /// An enabled source names no valid enabled target, names a target in its
   /// own table, repeats a target table in one property, or uses an invalid
@@ -224,6 +358,9 @@ public struct DeviceTreeOperatingPointScanFrame {
   var sawStatus = false
   var isTable = false
   var sawCompatible = false
+  var shared = false
+  var sawShared = false
+  var badShared = false
   var handle: UInt32?
   var sawPhandle = false
   var sawLinuxPhandle = false
@@ -232,6 +369,21 @@ public struct DeviceTreeOperatingPointScanFrame {
   var sawFrequency = false
   var performanceLevel: UInt32?
   var sawPerformanceLevel = false
+  var voltageOffset: UInt64 = 0
+  var voltageCount: UInt32 = 0
+  var sawVoltage = false
+  var currentOffset: UInt64 = 0
+  var currentCount: UInt32 = 0
+  var sawCurrent = false
+  var powerOffset: UInt64 = 0
+  var powerCount: UInt32 = 0
+  var sawPower = false
+  var transitionLatencyNS: UInt32 = 0
+  var sawLatency = false
+  var turbo = false
+  var sawTurbo = false
+  var suspend = false
+  var sawSuspend = false
   var supportedHardwareOffset: UInt64 = 0
   var supportedHardwareCount: UInt32 = 0
   var sawSupportedHardware = false
@@ -412,6 +564,15 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
           return .failure(.malformedTree)
         }
         scratchNodes[depth - 1].isTable = holdsTable
+      } else if named("opp-shared") {
+        // The boolean is presence-only. Whether repetition or a value is
+        // malformed is decided when the node proves to be an OPP table;
+        // outside one the name is implementation-specific evidence.
+        scratchNodes[depth - 1].badShared =
+          scratchNodes[depth - 1].badShared || scratchNodes[depth - 1].sawShared
+          || item.valueLength != 0
+        scratchNodes[depth - 1].sawShared = true
+        scratchNodes[depth - 1].shared = true
       }
       guard point else { continue }
 
@@ -433,7 +594,7 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
         scratchNodes[depth - 1].handle = value
       } else if named("opp-hz") {
         guard !scratchNodes[depth - 1].sawFrequency,
-          item.valueLength != 0, item.valueLength % 8 == 0
+          item.valueLength != 0, item.valueLength % 8 == 0, item.valueLength / 8 <= 32
         else { return .failure(.malformedPoint) }
         scratchNodes[depth - 1].sawFrequency = true
         scratchNodes[depth - 1].frequencyOffset = item.valueAt
@@ -444,9 +605,59 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
         }
         scratchNodes[depth - 1].sawPerformanceLevel = true
         scratchNodes[depth - 1].performanceLevel = treeCell(tree, at: item.valueAt)
+      } else if named("opp-microvolt") {
+        // The binding allows at most eight regulators, each a target or a
+        // three-cell target/minimum/maximum group. Zero cells are exact
+        // evidence here; resolution against the machine's supply count
+        // decides whether they can become a regulator request.
+        let voltageCells = item.valueLength / 4
+        guard !scratchNodes[depth - 1].sawVoltage,
+          item.valueLength != 0, item.valueLength % 4 == 0,
+          voltageCells <= 8 || (voltageCells % 3 == 0 && voltageCells <= 24)
+        else { return .failure(.malformedPoint) }
+        scratchNodes[depth - 1].sawVoltage = true
+        scratchNodes[depth - 1].voltageOffset = item.valueAt
+        scratchNodes[depth - 1].voltageCount = UInt32(voltageCells)
+      } else if named("opp-microamp") {
+        // One current entry for each of at most eight regulators. Zero
+        // entries are exact evidence and are not rejected.
+        guard !scratchNodes[depth - 1].sawCurrent,
+          item.valueLength != 0, item.valueLength % 4 == 0, item.valueLength / 4 <= 8
+        else { return .failure(.malformedPoint) }
+        scratchNodes[depth - 1].sawCurrent = true
+        scratchNodes[depth - 1].currentOffset = item.valueAt
+        scratchNodes[depth - 1].currentCount = UInt32(item.valueLength / 4)
+      } else if named("opp-microwatt") {
+        // One power entry for each of at most eight regulators. Zero entries
+        // are exact not-required evidence and are not rejected.
+        guard !scratchNodes[depth - 1].sawPower,
+          item.valueLength != 0, item.valueLength % 4 == 0, item.valueLength / 4 <= 8
+        else { return .failure(.malformedPoint) }
+        scratchNodes[depth - 1].sawPower = true
+        scratchNodes[depth - 1].powerOffset = item.valueAt
+        scratchNodes[depth - 1].powerCount = UInt32(item.valueLength / 4)
+      } else if named("clock-latency-ns") {
+        guard !scratchNodes[depth - 1].sawLatency, let value = treeOneCell(tree, item)
+        else { return .failure(.malformedPoint) }
+        scratchNodes[depth - 1].sawLatency = true
+        scratchNodes[depth - 1].transitionLatencyNS = value
+      } else if named("turbo-mode") {
+        // The boolean is presence-only; a repeated or valued property is
+        // malformed in an operating-point node.
+        guard !scratchNodes[depth - 1].sawTurbo, item.valueLength == 0
+        else { return .failure(.malformedPoint) }
+        scratchNodes[depth - 1].sawTurbo = true
+        scratchNodes[depth - 1].turbo = true
+      } else if named("opp-suspend") {
+        guard !scratchNodes[depth - 1].sawSuspend, item.valueLength == 0
+        else { return .failure(.malformedPoint) }
+        scratchNodes[depth - 1].sawSuspend = true
+        scratchNodes[depth - 1].suspend = true
       } else if named("opp-supported-hw") {
+        // Thirty-two subgroups of at most four levels are 128 flattened
+        // cells; the angular-bracket grouping itself is not preserved.
         guard !scratchNodes[depth - 1].sawSupportedHardware,
-          item.valueLength != 0, item.valueLength % 4 == 0, item.valueLength / 4 <= 32
+          item.valueLength != 0, item.valueLength % 4 == 0, item.valueLength / 4 <= 128
         else { return .failure(.malformedPoint) }
         scratchNodes[depth - 1].sawSupportedHardware = true
         scratchNodes[depth - 1].supportedHardwareOffset = item.valueAt
@@ -480,6 +691,7 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
       let frame = scratchNodes[depth - 1]
       let table = point ? scratchNodes[depth - 2] : DeviceTreeOperatingPointScanFrame()
       depth -= 1
+      if frame.isTable, frame.badShared { return .failure(.malformedPoint) }
       guard point else { continue }
       guard !frame.isTable,
         frame.sawFrequency || frame.sawPerformanceLevel || frame.sawPeakBandwidth,
@@ -501,6 +713,16 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
             frequencyOffset: frame.frequencyOffset,
             frequencyCount: frame.frequencyCount,
             performanceLevel: frame.performanceLevel,
+            voltageOffset: frame.voltageOffset,
+            voltageCount: frame.voltageCount,
+            currentOffset: frame.currentOffset,
+            currentCount: frame.currentCount,
+            powerOffset: frame.powerOffset,
+            powerCount: frame.powerCount,
+            transitionLatencyNS: frame.transitionLatencyNS,
+            turbo: frame.turbo,
+            suspend: frame.suspend,
+            tableShared: table.shared,
             supportedHardwareOffset: frame.supportedHardwareOffset,
             supportedHardwareCount: frame.supportedHardwareCount,
             peakBandwidthOffset: frame.peakBandwidthOffset,

@@ -9,14 +9,14 @@ public struct Measurement256: Equatable, Sendable {
   }
 }
 
-public enum KernelKeyKind {
+public enum KernelKeyKind: Equatable, Sendable {
   case hardwareRoot
   case sealedBoot
   case user
   case filesystem
 }
 
-public enum KernelKeyState: Equatable {
+public enum KernelKeyState: Equatable, Sendable {
   case ready
   case sealed
   case locked

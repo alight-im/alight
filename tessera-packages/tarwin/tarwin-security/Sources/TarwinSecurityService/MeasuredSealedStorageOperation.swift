@@ -44,7 +44,7 @@ public struct SecurityServiceMeasuredSealedStorageRequest {
   }
 }
 
-private func measuredSealedStorageUse(
+func measuredSealedStorageUse(
   _ operation: SecurityServiceMeasuredSealedStorageOperation
 ) -> KernelKeyUse {
   switch operation {
@@ -53,24 +53,26 @@ private func measuredSealedStorageUse(
   }
 }
 
-private func measuredSealedStorageCanonicalShape(
-  _ request: SecurityServiceMeasuredSealedStorageRequest,
+func measuredSealedStorageCanonicalShape(
+  operation: SecurityServiceMeasuredSealedStorageOperation,
+  input: UnsafeRawBufferPointer,
+  output: UnsafeMutableRawBufferPointer,
   keyring: borrowing KernelKeyring
 ) -> Bool {
-  guard outputDisjoint(from: request.input, into: request.output),
-    keyring.storageIsDisjoint(from: request.input),
+  guard outputDisjoint(from: input, into: output),
+    keyring.storageIsDisjoint(from: input),
     keyring.storageIsDisjoint(
       from: UnsafeRawBufferPointer(
-        start: request.output.baseAddress, count: request.output.count))
+        start: output.baseAddress, count: output.count))
   else { return false }
 
-  switch request.operation {
+  switch operation {
   case .seal:
     guard let total = sealedStorageByteCount(
-      payloadBytes: request.input.count,
+      payloadBytes: input.count,
       contextBytes: bootMeasurementSealingContextBytes)
     else { return false }
-    return request.output.count == total
+    return output.count == total
   case .open:
     // The payload length is authenticated envelope data. The canonical
     // parser is the only correct judge of the exact output length; the
@@ -78,6 +80,15 @@ private func measuredSealedStorageCanonicalShape(
     // that parser runs.
     return true
   }
+}
+
+func measuredSealedStorageCanonicalShape(
+  _ request: SecurityServiceMeasuredSealedStorageRequest,
+  keyring: borrowing KernelKeyring
+) -> Bool {
+  measuredSealedStorageCanonicalShape(
+    operation: request.operation, input: request.input,
+    output: request.output, keyring: keyring)
 }
 
 /// Perform one copied boot-measurement-bound sealed-storage operation.
@@ -150,4 +161,67 @@ public func performSecurityServiceMeasuredSealedStorageOperation(
       sealed: request.input, into: request.output)
       ? nil : .operationFailed
   }
+}
+
+/// Perform one boot-measurement-bound sealed-storage operation named by
+/// key-object custody rather than by a caller-assembled backend capability.
+///
+/// The order matches the generic object-first key operation plane. Direct
+/// service authority is proved first and the complete memory shape second,
+/// so neither malformed memory nor an unauthorized caller can be used as a
+/// key-existence oracle. The object reference and narrowed rights are then
+/// resolved through the fixed key-object table for exactly `.seal` or
+/// `.open`; the lower measured-storage plane repeats canonical admission
+/// immediately before consuming randomness or output. `measurements` remains
+/// trusted security-service state, never client request bytes.
+///
+/// The object's provenance kind is deliberately not reinterpreted here. This
+/// operation binds data to the running boot state; it is not the hardware
+/// unseal proof that creates a `.sealedBoot` key. Any otherwise valid
+/// sealing-key object whose narrowed rights admit the operation may use it,
+/// while hardware-sealed keys still enter readiness only through their root-
+/// of-trust custody boundary. Nil means success and every failure writes no
+/// caller-visible output byte.
+public func performSecurityServiceMeasuredSealedStorageObjectOperation(
+  keyring: borrowing KernelKeyring,
+  objects: borrowing KernelKeyObjectTable,
+  objectReference: UInt64,
+  rights: UInt64,
+  operation: SecurityServiceMeasuredSealedStorageOperation,
+  input: UnsafeRawBufferPointer,
+  output: UnsafeMutableRawBufferPointer,
+  measurements: BootMeasurements,
+  securityResourceAuthorized: Bool,
+  caller: SecurityOperationCaller,
+  random: (UnsafeMutableRawBufferPointer) -> Bool
+) -> SecurityServiceKeyOperationFailure? {
+  if let failure = securityOperationServiceAdmissionFailure(
+    admitSecurityOperation(
+      .sealedStorage,
+      securityResourceAuthorized: securityResourceAuthorized,
+      caller: caller))
+  {
+    return failure
+  }
+  guard measuredSealedStorageCanonicalShape(
+    operation: operation, input: input, output: output, keyring: keyring)
+  else { return .malformedRequest }
+  let use = measuredSealedStorageUse(operation)
+  if let failure = securityOperationAdmissionFailure(
+    objects.admission(
+      objectReference: objectReference, rights: rights,
+      use: use, keyring: keyring))
+  {
+    return failure
+  }
+  guard
+    let capability = objects.capability(
+      objectReference: objectReference, rights: rights, keyring: keyring)
+  else { return .operationFailed }
+  let request = SecurityServiceMeasuredSealedStorageRequest(
+    operation: operation, key: capability, input: input, output: output)
+  return performSecurityServiceMeasuredSealedStorageOperation(
+    keyring: keyring, request: request, measurements: measurements,
+    securityResourceAuthorized: securityResourceAuthorized,
+    caller: caller, random: random)
 }

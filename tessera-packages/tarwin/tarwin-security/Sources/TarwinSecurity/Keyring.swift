@@ -495,6 +495,13 @@ public struct KernelKeyring: ~Copyable {
     return KeyringKeyClass(rawValue: slots[index].keyClass)
   }
 
+  /// The validated backing index of a live or locked key. This is module
+  /// internal because it is storage layout evidence for fixed reverse-owner
+  /// tables, never authority or a second reference encoding.
+  func backingIndex(of key: UInt64) -> Int? {
+    index(of: key)
+  }
+
   /// Whether `key` names a key that operations currently work on.
   public func usable(_ key: UInt64) -> Bool {
     guard let index = index(of: key) else { return false }

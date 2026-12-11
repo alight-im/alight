@@ -294,6 +294,102 @@ public func unsealSecureElementMeasuredKeyObject<R: SecureElementRegisters>(
   return key
 }
 
+/// The result of exactly-once secure-element unseal into fixed key-object
+/// custody.
+public enum SecureElementMeasuredKeyObjectUnsealResult: Equatable, Sendable {
+  /// The slot was unsealed exactly once, bound to device-destruction
+  /// inventory and installed under this generation-checked key-object
+  /// reference. No raw keyring reference left the composition.
+  case installed(objectReference: UInt64)
+  /// The requested object provenance or maximum key-type rights are not a
+  /// valid `.sealedBoot` object shape for `keyClass`. No mailbox command was
+  /// sent.
+  case malformedCustodyRequest
+  /// The fixed object table has no free object row. No mailbox command was
+  /// sent.
+  case objectTableFull
+  /// The keyring has no free backend slot. No mailbox command was sent.
+  case keyringFull
+  /// The inventory reference does not name a live unbound association for
+  /// this slot. No mailbox command was sent.
+  case invalidBinding
+  /// The underlying exactly-once unseal did not install a key. Its precise
+  /// geometry, policy, transport, lock or keyring outcome is preserved.
+  case unsealIncomplete(SecureElementKeyUnsealResult)
+  /// The keyring install succeeded but the prevalidated inventory bind did
+  /// not. The new keyring copy was destroyed immediately. This is defensive
+  /// evidence of a violated single-threaded custody invariant.
+  case inventoryBindFailed
+  /// The prevalidated object mint unexpectedly failed after keyring
+  /// installation. The backend copy was destroyed immediately rather than
+  /// escaping as unowned custody.
+  case objectInstallFailed
+}
+
+/// Unseal one measurement-sealed secure-element key directly into the fixed
+/// key-object table as one hardware-custody boundary.
+///
+/// This is the object-first form of
+/// `unsealSecureElementMeasuredKeyObject`. Before the first mailbox command,
+/// the composition proves that the fixed table can represent exactly one
+/// `.sealedBoot` object for `keyClass` with `maximumTypeRights` bound to
+/// `bootMeasurements`, and that the keyring has a backend slot available.
+/// It then uses the inventory-bound exactly-once unseal composition: the
+/// inventory reference and slot match are proved before extraction, the
+/// hardware slot is locked before keyring installation and the destruction
+/// association is bound before success. Only after that lower custody edge
+/// is closed does this function install the object table row and return its
+/// generation-checked object reference.
+///
+/// `bootMeasurements` is trusted composition state naming the measured boot
+/// whose secure-element policy admitted extraction; it is never decoded
+/// from client bytes here. The hardware remains the root of measurement
+/// enforcement. The object row is provenance evidence for later custody,
+/// not a second measurement proof. A defensive object-install failure after
+/// keyring installation destroys the backend copy immediately; the inventory
+/// association remains evidence that the still-nonvolatile secure-element
+/// slot belongs to device destruction, with its keyring copy absent.
+public func unsealSecureElementMeasuredKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, description: SecureElementDescription,
+  slot: UInt32, keyClass: KeyringKeyClass, keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  scratch: UnsafeMutableRawBufferPointer, inventory: inout SecureElementKeyInventory,
+  bindingReference: UInt64, maximumTypeRights: UInt64,
+  sealedTo bootMeasurements: BootMeasurements
+) -> SecureElementMeasuredKeyObjectUnsealResult {
+  guard objects.installationShapeValid(
+    kind: .sealedBoot, keyClass: keyClass,
+    maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
+  else {
+    return objects.liveCount >= objects.capacity
+      ? .objectTableFull : .malformedCustodyRequest
+  }
+  guard keyring.liveCount < keyring.capacity else { return .keyringFull }
+  let unsealed = unsealSecureElementKeyIntoKeyringAndInventory(
+    secureElement: &secureElement, description: description, slot: slot,
+    keyClass: keyClass, keyring: &keyring, scratch: scratch,
+    inventory: &inventory, bindingReference: bindingReference)
+  switch unsealed {
+  case .installed(let keyringReference):
+    guard
+      let objectReference = objects.install(
+        kind: .sealedBoot, backendReference: keyringReference,
+        maximumTypeRights: maximumTypeRights, keyring: keyring,
+        sealedTo: bootMeasurements)
+    else {
+      _ = keyring.destroy(keyringReference)
+      return .objectInstallFailed
+    }
+    return .installed(objectReference: objectReference)
+  case .invalidBinding:
+    return .invalidBinding
+  case .unsealIncomplete(let incomplete):
+    return .unsealIncomplete(incomplete)
+  case .inventoryBindFailed:
+    return .inventoryBindFailed
+  }
+}
+
 /// Accounting evidence from one pass over the secure-element destruction
 /// inventory.
 ///

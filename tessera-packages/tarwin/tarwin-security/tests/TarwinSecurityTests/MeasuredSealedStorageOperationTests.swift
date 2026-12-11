@@ -10,14 +10,29 @@ import XCTest
 
 private final class MeasuredSealedServiceFixture {
   let storage: UnsafeMutableBufferPointer<KeyringSlot>
+  let referenceStorage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>
+  let objectStorage: UnsafeMutableBufferPointer<KernelKeyObjectSlot>
+  let ownerStorage: UnsafeMutableBufferPointer<KernelKeyObjectBackendOwner>
   var keyring: KernelKeyring
+  var objects: KernelKeyObjectTable
 
   init(capacity: Int = 8) {
     storage = .allocate(capacity: capacity + 1)
+    referenceStorage = .allocate(capacity: capacity + 1)
+    objectStorage = .allocate(capacity: capacity + 1)
+    ownerStorage = .allocate(capacity: capacity + 1)
     keyring = KernelKeyring(storage: storage)!
+    objects = KernelKeyObjectTable(
+      referenceStorage: referenceStorage, objectStorage: objectStorage,
+      backendOwnerStorage: ownerStorage, keyringCapacity: capacity)!
   }
 
-  deinit { storage.deallocate() }
+  deinit {
+    storage.deallocate()
+    referenceStorage.deallocate()
+    objectStorage.deallocate()
+    ownerStorage.deallocate()
+  }
 
   func install(_ seed: UInt8, as keyClass: KeyringKeyClass = .sealing) -> UInt64 {
     var material = [UInt8](repeating: seed, count: keyClass.byteCount)
@@ -141,6 +156,85 @@ final class MeasuredSealedStorageOperationTests: XCTestCase {
     XCTAssertNil(opened.failure)
     XCTAssertEqual(opened.output, plaintext)
     XCTAssertEqual(random.calls, 1, "opening consumes no machine randomness")
+  }
+
+  func testObjectFirstSealAndOpenResolveKeyObjectWithoutExposingBackend() throws {
+    let fixture = MeasuredSealedServiceFixture()
+    let backend = fixture.install(0x3e)
+    let state = measuredServiceState(21)
+    let object = try XCTUnwrap(fixture.objects.install(
+      kind: .sealedBoot, backendReference: backend,
+      maximumTypeRights: KernelKeyRights.seal | KernelKeyRights.open,
+      keyring: fixture.keyring, sealedTo: state))
+    let plaintext = [UInt8]("object measurement escrow".utf8)
+    let random = MeasuredSealedRandom()
+    let sealedCount = try XCTUnwrap(sealedStorageByteCount(
+      payloadBytes: plaintext.count, contextBytes: bootMeasurementSealingContextBytes))
+    var sealed = [UInt8](repeating: 0xcc, count: sealedCount)
+
+    let sealFailure = plaintext.withUnsafeBytes { input in
+      sealed.withUnsafeMutableBytes { output in
+        performSecurityServiceMeasuredSealedStorageObjectOperation(
+          keyring: fixture.keyring, objects: fixture.objects,
+          objectReference: object,
+          rights: KernelKeyRights.seal | KernelKeyRights.open,
+          operation: .seal, input: input, output: output,
+          measurements: state,
+          securityResourceAuthorized: true, caller: .securityService,
+          random: random.fill)
+      }
+    }
+    XCTAssertNil(sealFailure)
+    XCTAssertEqual(random.calls, 1)
+    XCTAssertEqual(fixture.objects.liveCount, 1)
+
+    var opened = [UInt8](repeating: 0xaa, count: plaintext.count)
+    let openFailure = sealed.withUnsafeBytes { input in
+      opened.withUnsafeMutableBytes { output in
+        performSecurityServiceMeasuredSealedStorageObjectOperation(
+          keyring: fixture.keyring, objects: fixture.objects,
+          objectReference: object,
+          rights: KernelKeyRights.seal | KernelKeyRights.open,
+          operation: .open, input: input, output: output,
+          measurements: state,
+          securityResourceAuthorized: true, caller: .securityService,
+          random: random.fill)
+      }
+    }
+    XCTAssertNil(openFailure)
+    XCTAssertEqual(opened, plaintext)
+    XCTAssertEqual(random.calls, 1, "opening consumes no machine randomness")
+
+    var wrongOpened = [UInt8](repeating: 0xaa, count: plaintext.count)
+    let wrongFailure = sealed.withUnsafeBytes { input in
+      wrongOpened.withUnsafeMutableBytes { output in
+        performSecurityServiceMeasuredSealedStorageObjectOperation(
+          keyring: fixture.keyring, objects: fixture.objects,
+          objectReference: object,
+          rights: KernelKeyRights.seal | KernelKeyRights.open,
+          operation: .open, input: input, output: output,
+          measurements: measuredServiceState(31),
+          securityResourceAuthorized: true, caller: .securityService,
+          random: random.fill)
+      }
+    }
+    XCTAssertEqual(wrongFailure, .operationFailed)
+    XCTAssertEqual(wrongOpened, [UInt8](repeating: 0xaa, count: plaintext.count))
+
+    let insufficient = plaintext.withUnsafeBytes { input in
+      sealed.withUnsafeMutableBytes { output in
+        performSecurityServiceMeasuredSealedStorageObjectOperation(
+          keyring: fixture.keyring, objects: fixture.objects,
+          objectReference: object,
+          rights: KernelKeyRights.open,
+          operation: .seal, input: input, output: output,
+          measurements: state,
+          securityResourceAuthorized: true, caller: .securityService,
+          random: random.fill)
+      }
+    }
+    XCTAssertEqual(insufficient, .insufficientRights)
+    XCTAssertEqual(random.calls, 1, "insufficient object rights are proved before the nonce draw")
   }
 
   func testZeroLengthPlaintextRoundTripsAsACompleteEnvelope() {

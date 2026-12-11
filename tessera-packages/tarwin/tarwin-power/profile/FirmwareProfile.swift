@@ -67,6 +67,11 @@ public func firmwareProfile(
       deviceTreeSchedulerPowerStates(
         UnsafeBufferPointer(start: energyPoints, count: read.energyPointCount),
         into: UnsafeMutableBufferPointer(start: schedulerStates, count: energyCount)) ?? 0
+    if deviceTreeSuspendOperatingPoint(
+      UnsafeBufferPointer(start: points, count: read.pointCount)) != nil
+    {
+      total += 1
+    }
     total +=
       deviceTreeSupportedOperatingPointEnergyModel(
         tree,
@@ -105,6 +110,16 @@ public func firmwareProfile(
       total += formed.clusterCount + formed.controlPointCount
     }
     if cpuPoints[0].firmwareCapacity != nil { total += 1 }
+    if read.pointCount != 0 {
+      total += Int(points[0].voltageCell(tree, at: 0) ?? 0)
+      total += Int(points[0].currentCell(tree, at: 0) ?? 0)
+      total += Int(points[0].currentMicroamps(tree, supply: 0, supplyCount: 1) ?? 0)
+      total += Int(points[0].powerCell(tree, at: 0) ?? 0)
+      total += Int(points[0].powerMicrowatts(tree, supply: 0, supplyCount: 1) ?? 0)
+      if let voltage = points[0].voltage(tree, supply: 0, supplyCount: 1) {
+        total += Int(voltage.target)
+      }
+    }
   }
   if case .success(let form) = deviceTreeMachineForm(tree), form.isHandheld { total += 1 }
   if case .success(let form) = fixedAcpiMachineForm(tree), form.isMobile { total += 1 }
@@ -313,8 +328,8 @@ public func firmwareThermalCoolingProfile(
 }
 
 // Instantiates the operating-point dependency reader, including its exact
-// immutable frequency and interconnect-bandwidth row access, in the object
-// check. The caller pins point rows, output edges, validation scratch and
+// immutable frequency, electrical and interconnect-bandwidth row access, in
+// the object check. The caller pins point rows, output edges, validation scratch and
 // node-depth storage so Embedded compilation covers the complete no-allocation
 // scan, binary-search target resolution and atomic publication path.
 public func firmwareOperatingPointDependencyProfile(
@@ -336,6 +351,16 @@ public func firmwareOperatingPointDependencyProfile(
     if tables.pointCount != 0 {
       total += Int(points[0].peakBandwidthKBps(tree, at: 0) ?? 0)
       total += Int(points[0].averageBandwidthKBps(tree, at: 0) ?? 0)
+      total += Int(points[0].voltageCell(tree, at: 0) ?? 0)
+      total += Int(points[0].currentMicroamps(tree, supply: 0, supplyCount: 1) ?? 0)
+      total += Int(points[0].powerMicrowatts(tree, supply: 0, supplyCount: 1) ?? 0)
+      if let voltage = points[0].voltage(tree, supply: 0, supplyCount: 1) {
+        total += Int(voltage.target)
+      }
+      total += Int(points[0].transitionLatencyNS)
+      if points[0].turbo { total += 1 }
+      if points[0].suspend { total += 1 }
+      if points[0].tableShared { total += 1 }
     }
     return total
   }

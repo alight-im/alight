@@ -98,7 +98,7 @@ private func lifecycleCapabilityFailure(
   }
 }
 
-private func lifecycleServiceAdmissionFailure(
+func lifecycleServiceAdmissionFailure(
   _ admission: SecurityOperationAdmission
 ) -> SecurityServiceKeyOperationFailure? {
   switch admission {

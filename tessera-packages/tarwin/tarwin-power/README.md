@@ -151,21 +151,44 @@ On a devicetree machine `deviceTreeOperatingPoints` (product
 `operating-points-v2`, `dynamic-power-coefficient` and `capacity-dmips-mhz`
 into pinned storage: the tables with their points ascending in frequency,
 one `DeviceTreeCPUOperatingPoints` per kernel CPU, and the `energyPoints` and
-`energyRanges` that `CPUEnergyModelSet` takes as they are (PW-072). A point's
+`energyRanges` that `CPUEnergyModelSet` takes as they are (PW-072). `opp-hz`
+is bounded to the binding's 32 clock entries, with the first rate used as the
+CPU frequency (PW-215). A point's
 power is its `opp-microwatt`, otherwise coefficient × V² × f; a point with
 neither is left out of the model, so time at its frequency is unmodelled
-(PW-073). Malformed tables refuse the read with a
-`DeviceTreeOperatingPointFailure` (PW-074). For the scheduler,
-`firmwareCapacity` gives each CPU's capacity evidence and
-`deviceTreeSchedulerPowerStates` its firmware power states (PW-075). A point
-that also states `opp-level` carries that firmware performance level, and
+(PW-073). The point row also preserves the immutable position and count of
+every `opp-microvolt` cell. `voltageCell` reads one exact cell and
+`voltage(supply:supplyCount:)` resolves the flattened payload only after the
+composition supplies the regulator count: one cell per supply means fixed
+targets, while three cells per supply means target/minimum/maximum triplets
+in supply order. Ambiguous cardinalities and inverted or zero selected ranges
+return nil rather than becoming a regulator request. The immutable position
+and count of `opp-microamp` and `opp-microwatt` are likewise exact, with zero
+preserved as the binding's not-required marker and cardinality resolved
+against the same composition-supplied supply count. Per-supply power remains
+available beside the summed `statedMicrowatts` used by the energy model; an
+all-zero power property is valid redundant evidence and supplies no stated
+power rather than being malformed. The energy model keeps PW-073's narrower
+one-supply voltage-target rule (PW-213).
+Malformed tables refuse the read with a `DeviceTreeOperatingPointFailure`
+(PW-074). For the scheduler, `firmwareCapacity` gives each CPU's capacity
+evidence and `deviceTreeSchedulerPowerStates` its firmware power states
+(PW-075). A point that also states `opp-level` carries that firmware
+performance level. Several points may state `opp-suspend`;
+`deviceTreeSuspendOperatingPoint` applies the binding's highest-frequency
+selection without allocation (PW-216). `opp-shared` is exact presence-only
+boolean evidence, with a valued or repeated property malformed (PW-217).
 `deviceTreeFrequencyControlPoints` turns one CPU's ascending points into the
 actuator's `FrequencyControlPoint` table without inventing a control value
 (PW-158). Exact `opp-supported-hw` cells remain available in every decoded
 point; `deviceTreeCopySupportedOperatingPoints` compacts the slice available
 to one hardware variant under the binding's per-level subgroup mask rule, and
 `deviceTreeOperatingPointEnergy` converts such an ascending slice with the
-same stated/dynamic power arithmetic as the boot decoder (PW-209). On a tree
+same stated/dynamic power arithmetic as the boot decoder (PW-209). The
+binding's complete flattened matrix shape is preserved: as many as 32
+subgroups of as many as four levels, or 128 cells, while evaluation refuses
+a hierarchy deeper than four or a grouping with more than 32 subgroups
+because those shapes are not representable (PW-214). On a tree
 that uses the property, the boot decoder's complete energy output is evidence
 about every firmware point rather than the chargeable model of one silicon
 variant. `deviceTreeSupportedOperatingPointEnergyModel` performs that
@@ -824,15 +847,29 @@ missing/unknown endpoints, malformed shapes, failure atomicity and
 `deviceTreeOperatingPointDependencies` reads the OPP namespace's other power
 relationship: the `required-opps` links inside operating-point nodes. It
 preserves every point's immutable table/node identity, phandle, exact
-`opp-hz` entry bytes, optional `opp-level`, exact `opp-supported-hw`
+`opp-hz` entry bytes bounded to the binding's 32 clock entries (PW-215),
+optional `opp-level`, exact flattened `opp-microvolt`, `opp-microamp` and
+`opp-microwatt` supply cells (PW-218), exact `opp-supported-hw`
 subgroups and exact `opp-peak-kBps` / `opp-avg-kBps` interconnect
 bandwidth arrays. Frequency, level or peak bandwidth is the point's
 performance identity; average bandwidth without peak, mismatched bandwidth
-cardinalities and overlong arrays are malformed (PW-192). Hardware
+cardinalities and overlong arrays are malformed (PW-192). Voltage grouping
+is resolved only after composition supplies the regulator count: one cell
+per supply is a fixed target and three cells per supply are target,
+minimum and maximum in supply order. Ambiguous cardinalities, zero selected
+voltages and inverted ranges return nil rather than a regulator request,
+while zero current and power entries remain the binding's explicit
+not-required markers. `clock-latency-ns`, `turbo-mode` and `opp-suspend`
+remain exact transition evidence, and each row carries its table's
+`opp-shared` coordination evidence. The booleans are presence-only and a
+valued or repeated form is malformed (PW-219). Hardware
 filtering implements the binding's subgroup semantics directly: a subgroup
 matches only when every hierarchy level shares a nonzero bit with the
 machine mask, any matching subgroup enables the point, and unrestricted
-points match (PW-193). The decoder then reports each dependency
+points match (PW-193). The same complete flattened cardinality applies here:
+32 subgroups of at most four levels are 128 cells; a hierarchy deeper
+than four or a grouping with more than 32 subgroups is outside the binding
+(PW-214). The decoder then reports each dependency
 with source and target identity, target phandle, property ordinal and
 immutable reference-cell offset. Forward references resolve because the
 whole point namespace is collected and handle-sorted before validation;

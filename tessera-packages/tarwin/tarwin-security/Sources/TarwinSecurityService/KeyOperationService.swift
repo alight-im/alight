@@ -66,6 +66,10 @@ public enum SecurityServiceKeyOperationFailure: Equatable, Sendable {
   /// A lifecycle operation that must create keyring custody found no free
   /// non-sacrificial slot. This is reported before entropy is consumed.
   case keyringFull
+  /// An object-first lifecycle operation that must create key-object payload
+  /// custody found the fixed object table full. This is reported before
+  /// entropy or a keyring slot is consumed.
+  case objectTableFull
   /// A target key lifecycle transition did not carry the provider's generic
   /// Manage evidence.
   case missingManageRight
@@ -188,13 +192,18 @@ private func securityOperationFixedOutputCount(
 }
 
 func securityOperationCanonicalShape(
-  _ request: SecurityServiceKeyOperationRequest, keyring: borrowing KernelKeyring
+  operation: SecurityServiceKeyOperation,
+  input: UnsafeRawBufferPointer,
+  context: UnsafeRawBufferPointer,
+  output: UnsafeMutableRawBufferPointer,
+  work: UnsafeMutableBufferPointer<Int32>?,
+  keyring: borrowing KernelKeyring
 ) -> Bool {
   let usesMLDSAWork: Bool
   let requiredWorkWords: Int
   let contextAllowed: Bool
   let inputUsed: Bool
-  switch request.operation {
+  switch operation {
   case .authenticate, .signEd25519:
     usesMLDSAWork = false
     requiredWorkWords = 0
@@ -227,36 +236,44 @@ func securityOperationCanonicalShape(
     inputUsed = true
   }
 
-  guard inputUsed || request.input.isEmpty else { return false }
-  guard contextAllowed || request.context.isEmpty else { return false }
-  if request.operation == .verifyAuthentication, request.context.count != 32 { return false }
-  if request.operation == .signMLDSA65, request.context.count > 255 { return false }
+  guard inputUsed || input.isEmpty else { return false }
+  guard contextAllowed || context.isEmpty else { return false }
+  if operation == .verifyAuthentication, context.count != 32 { return false }
+  if operation == .signMLDSA65, context.count > 255 { return false }
   if usesMLDSAWork {
-    guard let work = request.work, work.count >= requiredWorkWords else { return false }
-    guard securityOperationWorkDisjoint(work, from: request.input),
-      securityOperationWorkDisjoint(work, from: request.context),
+    guard let work = work, work.count >= requiredWorkWords else { return false }
+    guard securityOperationWorkDisjoint(work, from: input),
+      securityOperationWorkDisjoint(work, from: context),
       securityOperationWorkDisjoint(
-        work, from: UnsafeRawBufferPointer(start: request.output.baseAddress, count: request.output.count)),
+        work, from: UnsafeRawBufferPointer(start: output.baseAddress, count: output.count)),
       keyring.storageIsDisjoint(fromWork: work)
     else { return false }
-  } else if let work = request.work, work.count != 0 {
+  } else if let work = work, work.count != 0 {
     return false
   }
 
   if let outputCount = securityOperationFixedOutputCount(
-    operation: request.operation, inputBytes: request.input.count,
-    contextBytes: request.context.count)
+    operation: operation, inputBytes: input.count,
+    contextBytes: context.count)
   {
-    guard request.output.count == outputCount else { return false }
-  } else if request.operation == .seal {
+    guard output.count == outputCount else { return false }
+  } else if operation == .seal {
     return false
   }
-  return outputDisjoint(from: request.input, into: request.output)
-    && outputDisjoint(from: request.context, into: request.output)
-    && keyring.storageIsDisjoint(from: request.input)
-    && keyring.storageIsDisjoint(from: request.context)
+  return outputDisjoint(from: input, into: output)
+    && outputDisjoint(from: context, into: output)
+    && keyring.storageIsDisjoint(from: input)
+    && keyring.storageIsDisjoint(from: context)
     && keyring.storageIsDisjoint(
-      from: UnsafeRawBufferPointer(start: request.output.baseAddress, count: request.output.count))
+      from: UnsafeRawBufferPointer(start: output.baseAddress, count: output.count))
+}
+
+func securityOperationCanonicalShape(
+  _ request: SecurityServiceKeyOperationRequest, keyring: borrowing KernelKeyring
+) -> Bool {
+  securityOperationCanonicalShape(
+    operation: request.operation, input: request.input, context: request.context,
+    output: request.output, work: request.work, keyring: keyring)
 }
 
 /// Perform one copied key operation through the security service.

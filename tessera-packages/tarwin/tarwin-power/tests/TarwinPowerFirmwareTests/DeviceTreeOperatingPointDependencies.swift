@@ -59,10 +59,12 @@ private func operatingPoint(
 }
 
 private func operatingPointTable(
-  _ name: String, _ points: [TreeNode], status: String? = nil
+  _ name: String, _ points: [TreeNode], status: String? = nil,
+  extra: [(String, TreeNode.Value)] = []
 ) -> TreeNode {
   var properties: [(String, TreeNode.Value)] = [("compatible", .text("operating-points-v2"))]
   if let status { properties.append(("status", .text(status))) }
+  properties.append(contentsOf: extra)
   return TreeNode(name, properties, points)
 }
 
@@ -152,6 +154,211 @@ final class DeviceTreeOperatingPointDependencyTests: XCTestCase {
     XCTAssertEqual(fabric.averageBandwidthKBps(blob, at: 1), 200_000)
   }
 
+  func testElectricalEvidencePreservesSupplyCellsAndRanges() throws {
+    let tree = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "device-fixed", handle: 1, frequencyHz: 100_000_000,
+              extra: [
+                ("opp-microvolt", .cells([600_000])),
+                ("opp-microamp", .cells([8_000])),
+                ("opp-microwatt", .cells([20_000])),
+                ("clock-latency-ns", .cells([4_000])),
+                ("turbo-mode", .empty),
+                ("opp-suspend", .empty),
+              ]),
+            operatingPoint(
+              "device-dual", handle: 2, frequencyHz: 200_000_000,
+              extra: [
+                ("opp-microvolt", .cells([800_000, 900_000])),
+                ("opp-microamp", .cells([12_000, 0])),
+                ("opp-microwatt", .cells([30_000, 0])),
+              ]),
+            operatingPoint(
+              "device-ranged", handle: 3, frequencyHz: 300_000_000,
+              extra: [("opp-microvolt", .cells([1_000_000, 900_000, 1_100_000]))]),
+            operatingPoint(
+              "device-inverted", handle: 4, frequencyHz: 400_000_000,
+              extra: [("opp-microvolt", .cells([1_000_000, 1_100_000, 900_000]))]),
+          ])
+      ])
+    let blob = flatten(tree)
+    let decoded = try decodeOperatingPointDependencies(tree).get()
+    XCTAssertEqual(decoded.tables.pointCount, 4)
+
+    let fixed = decoded.points[0]
+    XCTAssertEqual(fixed.voltageCount, 1)
+    XCTAssertEqual(fixed.voltageCell(blob, at: 0), 600_000)
+    XCTAssertNil(fixed.voltageCell(blob, at: 1))
+    let fixedVoltage = fixed.voltage(blob, supply: 0, supplyCount: 1)
+    XCTAssertEqual(fixedVoltage?.target, 600_000)
+    XCTAssertEqual(fixedVoltage?.minimum, 600_000)
+    XCTAssertEqual(fixedVoltage?.maximum, 600_000)
+    XCTAssertEqual(fixed.currentMicroamps(blob, supply: 0, supplyCount: 1), 8_000)
+    XCTAssertEqual(fixed.powerMicrowatts(blob, supply: 0, supplyCount: 1), 20_000)
+    XCTAssertEqual(fixed.transitionLatencyNS, 4_000)
+    XCTAssertTrue(fixed.turbo)
+    XCTAssertTrue(fixed.suspend)
+
+    let dual = decoded.points[1]
+    XCTAssertEqual(dual.transitionLatencyNS, 0)
+    XCTAssertFalse(dual.turbo)
+    XCTAssertFalse(dual.suspend)
+    XCTAssertEqual(dual.voltageCount, 2)
+    XCTAssertNil(dual.voltage(blob, supply: 0, supplyCount: 1))
+    XCTAssertEqual(dual.voltage(blob, supply: 0, supplyCount: 2)?.target, 800_000)
+    XCTAssertEqual(dual.voltage(blob, supply: 1, supplyCount: 2)?.target, 900_000)
+    XCTAssertEqual(dual.currentMicroamps(blob, supply: 0, supplyCount: 2), 12_000)
+    // Zero is the binding's explicit regulator-current-not-required marker.
+    XCTAssertEqual(dual.currentMicroamps(blob, supply: 1, supplyCount: 2), 0)
+    XCTAssertEqual(dual.powerMicrowatts(blob, supply: 0, supplyCount: 2), 30_000)
+    XCTAssertEqual(dual.powerMicrowatts(blob, supply: 1, supplyCount: 2), 0)
+    XCTAssertNil(dual.currentMicroamps(blob, supply: 0, supplyCount: 1))
+    XCTAssertNil(dual.powerMicrowatts(blob, supply: 0, supplyCount: 1))
+
+    let ranged = decoded.points[2]
+    let triplet = ranged.voltage(blob, supply: 0, supplyCount: 1)
+    XCTAssertEqual(ranged.voltageCount, 3)
+    XCTAssertEqual(triplet?.target, 1_000_000)
+    XCTAssertEqual(triplet?.minimum, 900_000)
+    XCTAssertEqual(triplet?.maximum, 1_100_000)
+
+    // Range consistency is enforced once composition supplies the grouping;
+    // the immutable cells remain readable either way.
+    let inverted = decoded.points[3]
+    XCTAssertNil(inverted.voltage(blob, supply: 0, supplyCount: 1))
+    XCTAssertEqual(inverted.voltageCell(blob, at: 0), 1_000_000)
+    XCTAssertEqual(inverted.voltageCell(blob, at: 2), 900_000)
+  }
+
+  func testTableSharingIsExactPresenceOnlyEvidence() throws {
+    let shared = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "shared-opp-table",
+          [operatingPoint("shared-point", handle: 1, frequencyHz: 1_000)],
+          extra: [("opp-shared", .empty)]),
+        operatingPointTable(
+          "independent-opp-table",
+          [operatingPoint("independent-point", handle: 2, frequencyHz: 2_000)]),
+      ])
+    let decoded = try decodeOperatingPointDependencies(shared).get()
+    XCTAssertEqual(decoded.points.map(\.tableShared), [true, false])
+
+    let malformedShared: [[(String, TreeNode.Value)]] = [
+      [("opp-shared", .cells([1]))],
+      [("opp-shared", .empty), ("opp-shared", .empty)],
+    ]
+    for properties in malformedShared {
+      let malformed = TreeNode(
+        "", [],
+        [
+          operatingPointTable(
+            "bad-opp-table",
+            [operatingPoint("bad-point", handle: 1, frequencyHz: 1_000)],
+            extra: properties)
+        ])
+      XCTAssertEqual(decodeOperatingPointDependencies(malformed).failure, .malformedPoint)
+    }
+
+    let outsideTable = TreeNode(
+      "", [],
+      [
+        TreeNode("implementation", [("opp-shared", .cells([1]))]),
+        operatingPointTable(
+          "good-opp-table",
+          [operatingPoint("good-point", handle: 1, frequencyHz: 1_000)]),
+      ])
+    XCTAssertNoThrow(try decodeOperatingPointDependencies(outsideTable).get())
+  }
+
+  func testMalformedElectricalEvidenceIsRejected() {
+    func refusal(_ properties: [(String, TreeNode.Value)]) -> DeviceTreeOperatingPointDependencyFailure? {
+      let tree = TreeNode(
+        "", [],
+        [
+          operatingPointTable(
+            "device-opp-table",
+            [operatingPoint("bad", handle: 1, frequencyHz: 1_000, extra: properties)])
+        ])
+      return decodeOperatingPointDependencies(tree).failure
+    }
+
+    XCTAssertEqual(refusal([("opp-microvolt", .cells([]))]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-microvolt", .bytes([1, 2]))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microvolt", .cells(Array(repeating: 1_000_000, count: 10)))]),
+      .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microvolt", .cells(Array(repeating: 1_000_000, count: 25)))]),
+      .malformedPoint)
+    XCTAssertEqual(
+      refusal([
+        ("opp-microvolt", .cells([1_000_000])), ("opp-microvolt", .cells([1_000_000])),
+      ]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-microamp", .cells([]))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microamp", .cells(Array(repeating: 1_000, count: 9)))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([
+        ("opp-microamp", .cells([1_000])), ("opp-microamp", .cells([1_000])),
+      ]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-microwatt", .cells([]))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microwatt", .cells(Array(repeating: 1_000, count: 9)))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([
+        ("opp-microwatt", .cells([1_000])), ("opp-microwatt", .cells([1_000])),
+      ]), .malformedPoint)
+    XCTAssertEqual(refusal([("clock-latency-ns", .cells([]))]), .malformedPoint)
+    XCTAssertEqual(refusal([("clock-latency-ns", .cells([1, 2]))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([
+        ("clock-latency-ns", .cells([1])), ("clock-latency-ns", .cells([1])),
+      ]), .malformedPoint)
+    XCTAssertEqual(refusal([("turbo-mode", .cells([1]))]), .malformedPoint)
+    XCTAssertEqual(refusal([("turbo-mode", .empty), ("turbo-mode", .empty)]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-suspend", .cells([1]))]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-suspend", .empty), ("opp-suspend", .empty)]), .malformedPoint)
+  }
+
+  func testFrequencyCardinalityBoundary() throws {
+    let wide = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "wide", handle: 1,
+              extra: [("opp-hz", .cells(Array(repeating: 1, count: 64)))])
+          ])
+      ])
+    let wideBlob = flatten(wide)
+    let decoded = try decodeOperatingPointDependencies(wide).get()
+    XCTAssertEqual(decoded.points[0].frequencyCount, 32)
+    XCTAssertEqual(decoded.points[0].frequencyHz(wideBlob, at: 31), 0x1_0000_0001)
+    XCTAssertNil(decoded.points[0].frequencyHz(wideBlob, at: 32))
+
+    let tooWide = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "bad", handle: 1,
+              extra: [("opp-hz", .cells(Array(repeating: 1, count: 66)))])
+          ])
+      ])
+    XCTAssertEqual(decodeOperatingPointDependencies(tooWide).failure, .malformedPoint)
+  }
+
   func testSupportedHardwareSubgroupsMatchByHierarchy() throws {
     let tree = TreeNode(
       "", [],
@@ -181,6 +388,43 @@ final class DeviceTreeOperatingPointDependencyTests: XCTestCase {
     masks[0] = 4
     masks.withUnsafeBufferPointer { mask in
       XCTAssertEqual(point.supportsHardware(blob, masks: mask, levels: 2), false)
+    }
+  }
+
+  func testSupportedHardwareAcceptsTheBindingsFlattenedSubgroupCapacity() throws {
+    let tree = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "wide", handle: 1, frequencyHz: 1_000,
+              extra: [("opp-supported-hw", .cells(Array(repeating: 1, count: 33)))]),
+            operatingPoint(
+              "widest", handle: 2, frequencyHz: 2_000,
+              extra: [("opp-supported-hw", .cells(Array(repeating: 1, count: 128)))]),
+            operatingPoint(
+              "five-level-shape", handle: 3, frequencyHz: 3_000,
+              extra: [("opp-supported-hw", .cells(Array(repeating: 1, count: 5)))]),
+          ])
+      ])
+    let blob = flatten(tree)
+    let decoded = try decodeOperatingPointDependencies(tree).get()
+    XCTAssertEqual(decoded.points.map(\.supportedHardwareCount), [33, 128, 5])
+    XCTAssertEqual(decoded.points[0].supportedHardwareCell(blob, at: 32), 1)
+    XCTAssertEqual(decoded.points[1].supportedHardwareCell(blob, at: 127), 1)
+    [UInt32(1), 1, 1].withUnsafeBufferPointer { masks in
+      XCTAssertEqual(decoded.points[0].supportsHardware(blob, masks: masks, levels: 3), true)
+    }
+    [UInt32(1), 1, 1, 1].withUnsafeBufferPointer { masks in
+      XCTAssertEqual(decoded.points[1].supportsHardware(blob, masks: masks, levels: 4), true)
+    }
+    [UInt32(1)].withUnsafeBufferPointer { masks in
+      XCTAssertNil(decoded.points[1].supportsHardware(blob, masks: masks, levels: 1))
+    }
+    [UInt32(1), 1, 1, 1, 1].withUnsafeBufferPointer { masks in
+      XCTAssertNil(decoded.points[2].supportsHardware(blob, masks: masks, levels: 5))
     }
   }
 
@@ -258,6 +502,19 @@ final class DeviceTreeOperatingPointDependencyTests: XCTestCase {
           ])
       ])
     XCTAssertEqual(decodeOperatingPointDependencies(badHardwareShape).failure, .malformedPoint)
+
+    let tooMuchHardware = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "bad", handle: 1, frequencyHz: 1_000,
+              extra: [("opp-supported-hw", .cells(Array(repeating: 1, count: 129)))])
+          ])
+      ])
+    XCTAssertEqual(decodeOperatingPointDependencies(tooMuchHardware).failure, .malformedPoint)
   }
 
   func testHandlelessSourceCanDependOnNamedTarget() throws {

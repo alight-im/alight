@@ -174,6 +174,89 @@ public func installSecureElementRootKeyObject<R: SecureElementRegisters>(
   return key
 }
 
+/// The result of installing a hardware-root-derived key directly into fixed
+/// object custody.
+public enum SecureElementRootKeyObjectTableInstallResult: Equatable, Sendable {
+  /// Derivation, keyring installation and object installation completed.
+  /// The associated value is the generation-checked key-object reference;
+  /// no raw keyring reference left the composition.
+  case installed(objectReference: UInt64)
+  /// Transfer memory is not isolated or the requested maximum rights are
+  /// not valid nonexportable `.hardwareRoot` object rights for the class.
+  /// No mailbox command was sent.
+  case malformedCustodyRequest
+  /// The fixed object table has no free object row. No mailbox command was
+  /// sent.
+  case objectTableFull
+  /// The keyring has no free backend slot. No mailbox command was sent.
+  case keyringFull
+  /// The secure element or the keyring did not install the derived key.
+  /// The lower transfer boundary erased scratch and installed no partial
+  /// key.
+  case keyInstallFailed
+  /// The prevalidated object mint unexpectedly failed after keyring
+  /// installation. The backend copy was destroyed immediately rather than
+  /// escaping as unowned custody.
+  case objectInstallFailed
+}
+
+/// Derive one hardware-root key directly into the fixed key-object table.
+///
+/// This is the object-first form of `installSecureElementRootKeyObject` for
+/// kernels whose persistent key custody is the fixed table rather than a
+/// caller-held object value. Transfer memory shape is validated before the
+/// first mailbox command. The composition then proves that a nonexportable
+/// `.hardwareRoot` object with `maximumTypeRights` can be installed for
+/// `keyClass` and that the keyring has backend capacity, so table or keyring
+/// fullness cannot be discovered only after secure-element derivation. The
+/// lower root-key boundary still performs canonical purpose-separated
+/// derivation, erases transfer scratch on every entered path and installs no
+/// partial storage pair. Success installs exactly one object table row and
+/// returns only its generation-checked object reference.
+///
+/// `context` remains trusted kernel derivation context. The hardware root
+/// and compound device identifier never leave the secure element, and this
+/// boundary does not reinterpret either one. A defensive object-install
+/// failure after keyring installation destroys the backend copy immediately;
+/// no raw backend authority escapes the composition on any path.
+public func installSecureElementRootKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  keyClass: KeyringKeyClass, context: UnsafeRawBufferPointer,
+  scratch: UnsafeMutableRawBufferPointer, maximumTypeRights: UInt64
+) -> SecureElementRootKeyObjectTableInstallResult {
+  let needed = keyClass.byteCount
+  guard scratch.count >= needed, let scratchBase = scratch.baseAddress
+  else { return .malformedCustodyRequest }
+  let secret = UnsafeMutableRawBufferPointer(start: scratchBase, count: needed)
+  guard keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(secret)),
+    keyring.storageIsDisjoint(from: context),
+    outputDisjoint(from: context, into: secret)
+  else { return .malformedCustodyRequest }
+  guard objects.installationShapeValid(
+    kind: .hardwareRoot, keyClass: keyClass,
+    maximumTypeRights: maximumTypeRights)
+  else {
+    return objects.liveCount >= objects.capacity
+      ? .objectTableFull : .malformedCustodyRequest
+  }
+  guard keyring.liveCount < keyring.capacity else { return .keyringFull }
+  guard
+    let backendReference = installSecureElementRootKey(
+      secureElement: &secureElement, keyring: &keyring, keyClass: keyClass,
+      context: context, scratch: scratch)
+  else { return .keyInstallFailed }
+  guard
+    let objectReference = objects.install(
+      kind: .hardwareRoot, backendReference: backendReference,
+      maximumTypeRights: maximumTypeRights, keyring: keyring)
+  else {
+    _ = keyring.destroy(backendReference)
+    return .objectInstallFailed
+  }
+  return .installed(objectReference: objectReference)
+}
+
 /// Derive a filesystem volume's AES-256-XTS pair directly from the secure
 /// element's hardware root and install it in the kernel keyring.
 ///
