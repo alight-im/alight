@@ -21,10 +21,12 @@ public protocol RegisterCallContext {
   /// offered here.
   func offersRegisterSet(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool
   /// The exact word count of an offered architecture-specific context set
-  /// (sets four through six), or nil when this backing does not offer it.
-  /// The default is the x64 layout. rv64 interrupt files use the same set
-  /// selector with the IMSIC state width; the backing's answer must agree
-  /// with `offersRegisterSet` and its transfer implementation.
+  /// (x64 sets four through six, rv64 sets four through seven), or nil when
+  /// this backing does not offer it. The default is the x64 layout. rv64
+  /// interrupt files use selector five with the IMSIC state width and the
+  /// vector unit uses selector seven with the machine's length evidence;
+  /// the backing's answer must agree with `offersRegisterSet` and its
+  /// transfer implementation.
   func registerSetWordCount(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Int?
   /// Hold the same lock as run's begin/finish transitions for the entire body.
   mutating func withStateLocked(
@@ -43,15 +45,18 @@ public protocol RegisterCallContext {
     _ cpu: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
   ) -> HvError
-  /// The same lock, for x64 register sets 4, 5 and 6 (the complete context,
-  /// HV-028). `pin` holds the set's whole word count. The implementation,
+  /// The same lock, for architecture context sets at and above selector 4
+  /// (x64 sets 4, 5 and 6 are HV-028; rv64 additionally has the
+  /// length-variable vector-unit set 7). `pin` holds the set's whole word
+  /// count. The implementation,
   /// with the lock held: refuses a running vCPU and one whose exit is still
   /// owed its completion as `.busy`; for a read brings its state up to date
   /// and copies it to the caller; for a write copies the caller's words
   /// into storage of its own first, then validates that copy
   /// (`X64ExtendedRegisters.valid`, `X64LocalApicRegisters.restore`,
-  /// `X64VectorState.valid`) and installs it or returns `.invalid` with
-  /// nothing changed. The default refuses the sets: other architectures,
+  /// `X64VectorState.valid`, `RVVectorUnitState.valid`) and installs it or
+  /// returns `.invalid` with nothing changed. The default refuses the sets:
+  /// other architectures,
   /// or a backing without them.
   mutating func transferContextState(
     _ cpu: UnsafePointer<ObjectHeader>, set: UInt64, write: Bool, pin: Pin
@@ -91,7 +96,9 @@ extension RegisterCallContext {
 /// Set 0 is the integer bank, set 1 the program state (pc, flags), set 2 the
 /// stopped exit's completion value, set 3 the x64 system state
 /// (`GuestRegisterSet`), sets 4 to 6 the rest of an x64 vCPU's context
-/// (extended state, local APIC, vector state).
+/// (extended state, local APIC, vector state) and the architecture context
+/// surfaces other ISAs expose through the same selectors. rv64 set 7 is the
+/// machine-length vector-unit surface.
 public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
   public var context: C
   public init(_ context: C) { self.context = context }
@@ -153,7 +160,8 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
     case GuestRegisterSet.program: n = GuestRegisterSet.programWordCount
     case GuestRegisterSet.completion: n = GuestRegisterSet.completionWordCount
     case GuestRegisterSet.system: n = X64SystemRegisters.wordCount
-    case GuestRegisterSet.extended, GuestRegisterSet.interruptController, GuestRegisterSet.vector:
+    case GuestRegisterSet.extended, GuestRegisterSet.interruptController, GuestRegisterSet.vector,
+      GuestRegisterSet.vectorUnit:
       guard let count = context.registerSetWordCount(cpu, set: set) else { return error(10) }
       n = count
     default: return error(10)

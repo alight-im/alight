@@ -23,3 +23,27 @@ public enum EmbeddedControllerFamily: DeviceKitFamilyType {
   public typealias Implementation = any EmbeddedControllerEndpoint
   public typealias Client = any EmbeddedControllerEndpoint
 }
+
+/// The SMBus host-controller endpoint a child `ACPI0001`/`ACPI0005` node
+/// offers to the process that serves firmware's SMBus operation regions.
+/// It is deliberately the host-controller interface, not general access to
+/// the bus: protocol, address, command and data are exactly those of the
+/// ACPI register interface, so the host keeps its firmware-defined access
+/// restrictions.
+public protocol EmbeddedControllerSMBusEndpoint: Sendable {
+  /// The embedded-controller query value the host raises for completion and
+  /// alarm events, the low byte of its `_EC` value.
+  var query: UInt8 { get }
+  func execute(
+    protocol protocolValue: UInt8, address: UInt8, command: UInt8, data: [UInt8]
+  ) -> Result<ECSMBusReply, DriverError>
+  func takeAlarm() -> Result<(address: UInt8, data: UInt16)?, DriverError>
+}
+
+extension EmbeddedControllerSMBus: EmbeddedControllerSMBusEndpoint {}
+
+public enum EmbeddedControllerSMBusFamily: DeviceKitFamilyType {
+  public static let familyName = "EmbeddedControllerSMBus"
+  public typealias Implementation = any EmbeddedControllerSMBusEndpoint
+  public typealias Client = any EmbeddedControllerSMBusEndpoint
+}

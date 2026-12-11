@@ -1,7 +1,7 @@
 // §23.3 rv64 vector-unit state of one stopped vCPU: the length-variable
-// surface `RVContextState` reserves for a machine created with the vector
-// extension. Set 6 carries only the scalar floating-point file; the vector
-// unit's architectural size is fixed per machine rather than per
+// surface every rv64 machine has because rv64.base contains RVV. Set 6
+// carries only the scalar floating-point file; the vector unit's
+// architectural size is fixed per machine rather than per
 // architecture, so this surface is parameterized by the machine's vector
 // length instead of holding one compile-time word count like the x64
 // XSAVE image.
@@ -9,19 +9,19 @@
 // The machine composition fixes `vlenb` (VLEN/8) at creation from host
 // evidence and never changes it: a snapshot restores onto a machine of the
 // same vector length, because vector register contents have no meaning
-// across widths. The zvk closure (`RVGuestFeatures.vectorCrypto`) requires
-// VLEN of at least 128 bits for its 128-bit block groups, so 16 bytes is
-// the smallest length this state exists for; 8,192 bytes is the
-// architecture's largest VLEN encoding. Within those bounds the length is
-// any power of two, matching every implementation the extension defines.
+// across widths. The vector architecture bounds VLEN only by ELEN below
+// and 65,536 bits above, so this surface accepts any nonzero power-of-two
+// length up to 8,192 bytes; the element-width evidence then supplies the
+// architectural VLEN >= ELEN constraint.
 //
 // Wire layout, in words, for a machine of `vlenb` bytes per vector
 // register:
 //
-//   words 0 ..< vlenb*4     v0...v31 in register order, each register in
-//                           vlenb/8 words with its lanes little-endian
-//                           (lane byte zero of the architectural register
-//                           is the low byte of its first word)
+//   words 0 ..< vlenb*4     v0...v31 in register order as one little-endian
+//                           byte stream packed into words (lane byte zero of
+//                           each architectural register precedes its next
+//                           byte; registers narrower than one word share a
+//                           word with their neighbours)
 //   word  vlenb*4           vtype, the architectural encoding: vill in
 //                           bit 63, vma in bit 7, vta in bit 6, vsew in
 //                           bits 5...3, vlmul in bits 2...0
@@ -38,26 +38,55 @@
 // answered with vill cannot be restored as the valid form it claims, a vl
 // above the encoding's VLMAX is not a state vsetvl produces, and reserved
 // bits have no meaning to preserve.
+extension GuestRegisterSet {
+  /// rv64 only: the length-variable vector-unit state. rv64.base includes
+  /// RVV, so this surface exists independently of the optional vector-crypto
+  /// closure. Sets 4, 5 and 6 remain the extended, interrupt-file and scalar
+  /// floating-point surfaces. The word count of this set is machine
+  /// evidence rather than an architecture constant, so
+  /// the backing answers it through `registerSetWordCount` before any
+  /// caller buffer is validated.
+  public static let vectorUnit: UInt64 = 7
+}
+
+/// Machine-fixed vector-unit evidence of one rv64 guest. `vlenb` is the
+/// implementation's VLEN/8 and `elen` its widest supported element width.
+/// Both are host facts fixed at machine creation: migration cannot widen or
+/// narrow them without changing the meaning of every register lane.
+public struct RVVectorUnitConfiguration: Equatable, Sendable {
+  public let vlenb: Int
+  public let elen: UInt64
+
+  public init?(vlenb: Int, elen: UInt64) {
+    guard RVVectorUnitState.validVlenb(vlenb), elen >= 8, elen <= 64,
+      elen & (elen - 1) == 0, UInt64(vlenb) * 8 >= elen
+    else { return nil }
+    self.vlenb = vlenb
+    self.elen = elen
+  }
+}
+
 public enum RVVectorUnitState {
   /// Control words after the register lanes: vtype, vl, vstart, vcsr.
   public static let controlWords = 4
-  /// Smallest vector length in bytes this state exists for: the zvk
-  /// closure's 128-bit block group floor.
-  public static let minimumVlenb = 16
+  /// Smallest nonzero vector length encoding in bytes. The effective floor
+  /// of a real machine is higher whenever ELEN requires it.
+  public static let minimumVlenb = 1
   /// The architecture's largest VLEN encoding, 65,536 bits, in bytes.
   public static let maximumVlenb = 8192
 
-  /// True when `vlenb` is one machine-fixed vector length: a power of two
-  /// inside the closure's bounds. The bounds are exact rather than policy:
-  /// below 128 bits the vector-crypto closure this state belongs to has no
-  /// defined block groups, and above 65,536 bits no architectural encoding
-  /// exists.
+  /// True when `vlenb` is one machine-fixed vector length encoding: a
+  /// nonzero power of two no wider than the architecture's 65,536-bit cap.
+  /// This deliberately does not impose a profile floor: VLEN >= ELEN is the
+  /// architectural constraint and ELEN is machine evidence validated with
+  /// each image.
   public static func validVlenb(_ vlenb: Int) -> Bool {
     vlenb >= minimumVlenb && vlenb <= maximumVlenb && vlenb & (vlenb - 1) == 0
   }
 
   /// The surface's exact word count for one machine's vector length.
-  /// Each register occupies vlenb/8 words and there are 32 of them.
+  /// Thirty-two registers of vlenb bytes each are 32*vlenb bytes, or
+  /// vlenb*4 little-endian words, before the control words.
   public static func wordCount(vlenb: Int) -> Int? {
     guard validVlenb(vlenb) else { return nil }
     return vlenb * 4 + controlWords
@@ -68,22 +97,35 @@ public enum RVVectorUnitState {
     vlenb * 4
   }
 
-  /// The state after power-on or reset: every register lane zero, no
-  /// vector state configured. A machine that has never run a vector
-  /// instruction reads the architectural reset form: vill set, so no
-  /// vector instruction state is live, vl and vstart zero, round-to-
-  /// nearest-even with no accrued saturation.
+  /// The state after power-on or reset: every register lane zero, vl and
+  /// vstart zero, round-to-nearest-even with no accrued saturation. vtype is
+  /// zero, the valid e8m1 tail/mask-undisturbed form used by Tarwin's rv64
+  /// guest machine context, so the initial state is executable rather than
+  /// an illegal-setting special case.
   public static func reset(into words: UnsafeMutableBufferPointer<UInt64>, vlenb: Int) {
-    precondition(validVlenb(vlenb), "reset vector length outside the closure's bounds")
+    precondition(validVlenb(vlenb), "reset vector length outside the architecture's bounds")
     precondition(words.count == vlenb * 4 + controlWords)
     for index in words.indices { words[index] = 0 }
-    words[vlenb * 4] = 1 << 63
+  }
+
+  /// The base-two LMUL exponent of one vlmul encoding, or nil for the
+  /// reserved encoding 4. Encodings 0...3 are multipliers 1, 2, 4 and 8;
+  /// 5, 6 and 7 are 1/8, 1/4 and 1/2.
+  static func lmulExponent(_ bits: UInt64) -> Int? {
+    switch bits {
+    case 0: return 0
+    case 1: return 1
+    case 2: return 2
+    case 3: return 3
+    case 5: return -3
+    case 6: return -2
+    case 7: return -1
+    default: return nil
+    }
   }
 
   /// The fixed-point LMUL of one vlmul encoding as (numerator,
-  /// denominator), or nil for the reserved encoding 4. Encodings 0...3
-  /// are integer multipliers 1, 2, 4 and 8; 5, 6 and 7 are the fractional
-  /// multipliers 1/8, 1/4 and 1/2.
+  /// denominator), or nil for the reserved encoding 4.
   static func lmul(_ bits: UInt64) -> (num: UInt64, den: UInt64)? {
     switch bits {
     case 0: return (1, 1)
@@ -113,10 +155,9 @@ public enum RVVectorUnitState {
 
   /// True when `state` is one restorable image of a machine of `vlenb`
   /// bytes per vector register whose host evidence offers element widths
-  /// up to `elen` bits. `elen` is machine evidence, not restore data: the
-  /// zvk closure's element widths never exceed 64, but the surface does
-  /// not bake the host profile in because a wider machine restores the
-  /// same encodings exactly.
+  /// up to `elen` bits. `elen` is machine evidence, not restore data:
+  /// Tarwin's rv64 vector evidence admits the architectural power-of-two
+  /// widths 8 through 64 bits.
   ///
   /// The exact rules:
   ///
@@ -124,22 +165,21 @@ public enum RVVectorUnitState {
   ///   zero, and vl is zero because a vtype the machine cannot honour
   ///   carries no vector length. Anything else claims meaning the machine
   ///   never produced.
-  /// - vill clear: bits 62...8 are zero, the vlmul encoding is not the
-  ///   reserved value 4, SEW (8 << vsew) is within the machine's element
-  ///   width evidence, and the encoding's VLMAX is nonzero — a narrower
-  ///   combination is one hardware answers with vill, so the valid form
-  ///   here would be invented state. vl is then within VLMAX and vstart
-  ///   is inside the one envelope every element width shares: an element
-  ///   index below vlenb, the capacity of the narrowest SEW. vstart
-  ///   couples to the interrupted instruction's own width, which a
-  ///   snapshot does not carry; the envelope never admits an index no
-  ///   instruction of the machine could reach.
+  /// - vill clear: bits 62...8 are zero, SEW is one of the four defined
+  ///   encodings (8, 16, 32 or 64 bits), the vlmul encoding is not the
+  ///   reserved value 4, and SEW is no wider than LMUL times ELEN — the
+  ///   architectural constraint that makes a fractional register group
+  ///   unable to hold even one element illegal independently of VLEN.
+  ///   The encoding's VLMAX must also be nonzero. vl is then within
+  ///   VLMAX and vstart below VLMAX, the only element indexes the
+  ///   current configuration can architecturally produce.
   /// - vcsr carries only its three defined bits: vxsat in bit 0 and the
   ///   two vxrm rounding-mode bits. Every other bit is reserved.
   public static func valid(
     _ state: UnsafeBufferPointer<UInt64>, vlenb: Int, elen: UInt64
   ) -> Bool {
-    guard validVlenb(vlenb), elen != 0, elen & (elen - 1) == 0, elen >= 8,
+    guard validVlenb(vlenb), elen >= 8, elen <= 64, elen & (elen - 1) == 0,
+      UInt64(vlenb) * 8 >= elen,
       state.count == vlenb * 4 + controlWords
     else { return false }
     let base = vlenb * 4
@@ -151,12 +191,15 @@ public enum RVVectorUnitState {
     if vtype >> 63 != 0 {
       return vtype == UInt64(1) << 63 && vl == 0 && vstart == 0
     }
-    guard vtype & UInt64(0x7fff_ffff_ffff_ff00) == 0 else { return false }
+    guard vtype >> 8 == 0 else { return false }
     let vsew = vtype >> 3 & 7
     let lmulBits = vtype & 7
-    guard lmul(lmulBits) != nil, UInt64(8) << vsew <= elen else { return false }
+    guard vsew <= 3, let exponent = lmulExponent(lmulBits) else { return false }
+    let sewLog2 = 3 + Int(vsew)
+    let elenLog2 = elen.trailingZeroBitCount
+    guard sewLog2 <= elenLog2 + exponent else { return false }
     let maximum = vlmax(vlenb: vlenb, vsew: vsew, lmulBits: lmulBits)
     guard maximum != 0, vl <= maximum else { return false }
-    return vstart < UInt64(vlenb)
+    return vstart < maximum
   }
 }

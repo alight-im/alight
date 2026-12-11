@@ -100,6 +100,27 @@ public protocol RVProcessor {
   /// the stopped image is always the architectural register contents.
   mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
   mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool
+  /// Capture or install the length-variable vector-unit image of register
+  /// set seven. `vlenb` is machine evidence supplied by the caller and
+  /// `words.count` is its exact `RVVectorUnitState` word count; register
+  /// bytes use that surface's little-endian packed lane order. Lazy vector
+  /// state is internal to the implementation; the stopped image is always
+  /// the architectural register contents. The defaults refuse the surface:
+  /// every rv64 machine needs a processor port that implements both
+  /// directions before its complete stopped state can be captured.
+  mutating func captureVectorUnit(
+    into words: UnsafeMutableBufferPointer<UInt64>, vlenb: Int
+  ) -> Bool
+  mutating func loadVectorUnit(from words: UnsafeBufferPointer<UInt64>, vlenb: Int) -> Bool
+}
+
+extension RVProcessor {
+  public mutating func captureVectorUnit(
+    into words: UnsafeMutableBufferPointer<UInt64>, vlenb: Int
+  ) -> Bool { false }
+  public mutating func loadVectorUnit(from words: UnsafeBufferPointer<UInt64>, vlenb: Int) -> Bool {
+    false
+  }
 }
 
 /// Immutable machine facts of one rv64 virtual CPU.
@@ -120,6 +141,11 @@ public struct RVGuestConfiguration: Sendable {
   public var clockOrigin: UInt64
   /// The instruction-set groups the machine was created with.
   public var features: RVGuestFeatures
+  /// Machine-fixed vector-unit evidence. rv64.base includes RVV, so every
+  /// rv64 guest has this length-variable register state even when the
+  /// optional vector-crypto closure is not offered; the length is host
+  /// evidence fixed at machine creation rather than a guest-selectable mode.
+  public var vectorUnit: RVVectorUnitConfiguration
   /// True when G-stage translations are tagged with VMIDs. Entry is then
   /// possible only through the allocator-taking `run` overload; the older
   /// overload fails closed rather than inventing a machine-wide translation
@@ -129,7 +155,7 @@ public struct RVGuestConfiguration: Sendable {
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, timeHz: UInt64,
     timeDelta: UInt64, clockOrigin: UInt64, features: RVGuestFeatures = .all,
-    vmid: Bool = false
+    vectorUnit: RVVectorUnitConfiguration, vmid: Bool = false
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -138,6 +164,7 @@ public struct RVGuestConfiguration: Sendable {
     self.timeDelta = timeDelta
     self.clockOrigin = clockOrigin
     self.features = features
+    self.vectorUnit = vectorUnit
     self.vmid = vmid
   }
 }
@@ -392,6 +419,38 @@ public struct RVGuestCpu {
     precondition(words.count == RVVectorState.wordCount)
     guard !completion.owed, !failed, RVVectorState.valid(words) else { return false }
     return p.loadVector(from: words)
+  }
+
+  /// True when `words` is a vector-unit image this vCPU can install. The
+  /// machine's length and element-width evidence come from creation, never
+  /// from the migration stream.
+  public func validVectorUnit(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
+    let unit = configuration.vectorUnit
+    return RVVectorUnitState.valid(words, vlenb: unit.vlenb, elen: unit.elen)
+  }
+
+  /// Capture register set seven, the length-variable vector-unit state.
+  public mutating func captureVectorUnit<P: RVProcessor>(
+    _ p: inout P, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    let unit = configuration.vectorUnit
+    guard let count = RVVectorUnitState.wordCount(vlenb: unit.vlenb) else { return false }
+    precondition(words.count == count)
+    return !completion.owed && !failed && p.captureVectorUnit(into: words, vlenb: unit.vlenb)
+  }
+
+  /// Install a validated vector-unit image atomically at the processor
+  /// boundary. Validation is repeated here because direct kernel callers
+  /// share the syscall contract: false changes no architectural state.
+  @discardableResult
+  public mutating func loadVectorUnit<P: RVProcessor>(
+    _ p: inout P, from words: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    let unit = configuration.vectorUnit
+    guard let count = RVVectorUnitState.wordCount(vlenb: unit.vlenb) else { return false }
+    precondition(words.count == count)
+    guard !completion.owed, !failed, validVectorUnit(words) else { return false }
+    return p.loadVectorUnit(from: words, vlenb: unit.vlenb)
   }
 
   /// Resume the stolen-time account from the guest record the restored state

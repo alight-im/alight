@@ -21,6 +21,9 @@ public final class ECRegionHost: AMLHost {
   private let inner: any AMLHost
   /// Controllers by namespace path, longest path first.
   private var controllers: [(path: String, endpoint: any EmbeddedControllerEndpoint)] = []
+  /// SMBus host controllers by namespace path, longest path first. Kept
+  /// internal to this module so the SMBus implementation can attach them.
+  var smbuses: [(path: String, smbus: any EmbeddedControllerSMBusEndpoint)] = []
 
   public init(inner: any AMLHost = AMLIsolatedHost()) { self.inner = inner }
 
@@ -86,7 +89,12 @@ public final class ECRegionHost: AMLHost {
       region: region, connection: connection, first: first, count: count, value: value)
   }
   public func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool {
-    inner.transact(transaction, buffer: &buffer)
+    guard transaction.space == AMLSpace.smBus else {
+      return inner.transact(transaction, buffer: &buffer)
+    }
+    guard let smbus = smbuses.first(where: { transaction.region.hasPrefix($0.path + ".") })?.smbus
+    else { return inner.transact(transaction, buffer: &buffer) }
+    return smbus.transact(transaction, buffer: &buffer)
   }
 }
 

@@ -202,8 +202,9 @@ import Testing
 
 // The package-local probe gate is the same complete compile evidence, not a
 // stale partial shell duplicate. It builds the portable tool once in private
-// scratch storage, and both that build and the embedded compiler invocations
-// inside the tool are admitted by the machine-wide queue.
+// scratch storage, both that build and the embedded compiler invocations
+// inside the tool are admitted by the machine-wide queue, and independent
+// target evidence is not hidden by the first module failure.
 @Test func probeEmbeddedCompileGateRunsCompleteQueuedTool() throws {
   let conformance = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()  // AcceptanceTests
@@ -230,6 +231,8 @@ import Testing
   #expect(tool.contains("swiftq is required for Swift compile invocations"))
   #expect(tool.contains("\"run\", compiler.path"))
   #expect(tool.contains("runQueuedCompiler"))
+  #expect(tool.contains("failures.append(\"\\(target):\\(module.name)\")"))
+  #expect(tool.contains("freestanding compile failed for"))
   #expect(!tool.contains("process.executableURL = compiler"))
   for module in [
     "TarwinProbeSecurity", "TarwinProbeEntries", "TarwinProbeKernel", "TarwinProbeVerified",

@@ -89,7 +89,8 @@ public struct RVGuestFeatures: OptionSet, Equatable, Sendable {
   /// Zkr architectural entropy exposed to the guest.
   public static let hardwareEntropy = Self(rawValue: 1 << 2)
   /// The complete rv64.zvk vector-crypto closure over the mandatory vector
-  /// extension, with its vector register state.
+  /// extension. The vector register state itself belongs to mandatory RVV
+  /// and is present whether or not this optional crypto group is offered.
   public static let vectorCrypto = Self(rawValue: 1 << 3)
   /// Svvptc coherent page-table update visibility.
   public static let svvptc = Self(rawValue: 1 << 4)

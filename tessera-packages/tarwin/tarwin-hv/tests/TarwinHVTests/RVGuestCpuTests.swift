@@ -60,6 +60,18 @@ private struct TestRVProcessor: RVProcessor {
     for index in words.indices { fields[UInt32(0x2000 + index)] = words[index] }
     return true
   }
+
+  mutating func captureVectorUnit(
+    into words: UnsafeMutableBufferPointer<UInt64>, vlenb: Int
+  ) -> Bool {
+    for index in words.indices { words[index] = fields[UInt32(0x3000 + index)] ?? 0 }
+    return true
+  }
+
+  mutating func loadVectorUnit(from words: UnsafeBufferPointer<UInt64>, vlenb: Int) -> Bool {
+    for index in words.indices { fields[UInt32(0x3000 + index)] = words[index] }
+    return true
+  }
 }
 
 private func csrInstruction(_ csr: UInt64, kind: UInt64, rd: UInt64, source: UInt64) -> UInt32 {
@@ -74,16 +86,18 @@ private func put32(_ instruction: UInt32, at pc: UInt64, into processor: inout T
 }
 
 private func fixture(
-  vmid: Bool = false, physicalBits: UInt8 = 48, features: RVGuestFeatures = .all
+  vmid: Bool = false, physicalBits: UInt8 = 48, features: RVGuestFeatures = .all,
+  vectorVlenb: Int = 16, vectorElen: UInt64 = 64
 ) -> (
   cpu: RVGuestCpu, processor: TestRVProcessor, file: GuestInterruptFile,
   registers: UnsafeMutablePointer<UInt64>
 ) {
   let registers = UnsafeMutablePointer<UInt64>.allocate(capacity: RVGuestCpu.registerWords)
   registers.initialize(repeating: 0, count: RVGuestCpu.registerWords)
+  let vectorUnit = RVVectorUnitConfiguration(vlenb: vectorVlenb, elen: vectorElen)!
   let configuration = RVGuestConfiguration(
     index: 0, cpuCount: 2, physicalBits: physicalBits, timeHz: 1_000_000_000,
-    timeDelta: 0, clockOrigin: 0, features: features, vmid: vmid)
+    timeDelta: 0, clockOrigin: 0, features: features, vectorUnit: vectorUnit, vmid: vmid)
   let cpu = RVGuestCpu(configuration: configuration, registers: registers)!
   let processor = TestRVProcessor()
   let file = GuestInterruptFile(lastID: 2047)!
@@ -643,4 +657,58 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   defer { withFeature.registers.deallocate() }
   #expect(image.withUnsafeBufferPointer { withFeature.cpu.validExtended($0) })
   #expect(image.withUnsafeBufferPointer { withFeature.cpu.loadExtended(&withFeature.processor, from: $0) })
+}
+
+@Test func rvVectorUnitContextRoundTripsAndRejectsMalformedStateAtomically() {
+  var (cpu, processor, _, registers) = fixture(vectorVlenb: 16)
+  defer { registers.deallocate() }
+  let count = RVVectorUnitState.wordCount(vlenb: 16) ?? 0
+  var image = [UInt64](repeating: 0, count: count)
+  image.withUnsafeMutableBufferPointer { RVVectorUnitState.reset(into: $0, vlenb: 16) }
+  image[0] = 0x0123_4567_89ab_cdef
+  image[1] = 0xfedc_ba98_7654_3210
+  let control = 16 * 4
+  image[control] = 0  // SEW 8, LMUL 1: VLMAX is sixteen elements.
+  image[control + 1] = 16
+  image[control + 2] = 3
+  image[control + 3] = 7
+
+  #expect(image.withUnsafeBufferPointer { cpu.validVectorUnit($0) })
+  #expect(image.withUnsafeBufferPointer { cpu.loadVectorUnit(&processor, from: $0) })
+  var captured = [UInt64](repeating: 0, count: count)
+  #expect(captured.withUnsafeMutableBufferPointer { cpu.captureVectorUnit(&processor, into: $0) })
+  #expect(captured == image)
+
+  var malformed = image
+  malformed[control] = 4  // The reserved vlmul encoding.
+  #expect(!malformed.withUnsafeBufferPointer { cpu.validVectorUnit($0) })
+  #expect(!malformed.withUnsafeBufferPointer { cpu.loadVectorUnit(&processor, from: $0) })
+  var after = [UInt64](repeating: 0, count: count)
+  #expect(after.withUnsafeMutableBufferPointer { cpu.captureVectorUnit(&processor, into: $0) })
+  #expect(after == image)
+}
+
+@Test func rvVectorUnitContextFollowsMachineLengthEvidenceNotTheCryptoBit() {
+  let count = RVVectorUnitState.wordCount(vlenb: 16) ?? 0
+  var reset = [UInt64](repeating: 0, count: count)
+  reset.withUnsafeMutableBufferPointer { RVVectorUnitState.reset(into: $0, vlenb: 16) }
+
+  // Vector crypto is only the optional zvk closure. RVV itself is part of
+  // rv64.base, so a machine created without the crypto bit still owns and
+  // transfers the same vector-unit state.
+  var withoutCrypto = fixture(features: RVGuestFeatures.all.subtracting(.vectorCrypto))
+  defer { withoutCrypto.registers.deallocate() }
+  #expect(reset.withUnsafeBufferPointer { withoutCrypto.cpu.validVectorUnit($0) })
+  #expect(reset.withUnsafeBufferPointer {
+    withoutCrypto.cpu.loadVectorUnit(&withoutCrypto.processor, from: $0)
+  })
+  #expect(reset.withUnsafeMutableBufferPointer {
+    withoutCrypto.cpu.captureVectorUnit(&withoutCrypto.processor, into: $0)
+  })
+
+  // The vector length is machine evidence, not a caller-selectable encoding:
+  // the same words are not a complete image on a wider machine.
+  let wider = fixture(vectorVlenb: 32)
+  defer { wider.registers.deallocate() }
+  #expect(!reset.withUnsafeBufferPointer { wider.cpu.validVectorUnit($0) })
 }

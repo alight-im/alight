@@ -8,6 +8,9 @@ import Foundation
 /// every emitted `.swiftmodule` is private to the temporary target directory.
 /// Every compiler invocation is submitted through the machine-wide Swift
 /// queue, while this driver itself remains serial in dependency order.
+/// Independent targets are attempted even after another target fails; the
+/// final diagnostic names every exact `target:module` failure rather than
+/// hiding later evidence behind the first refusal.
 @main
 enum TarwinProbeEmbeddedCheck {
   struct Module {
@@ -102,7 +105,7 @@ enum TarwinProbeEmbeddedCheck {
   /// without the freestanding standard libraries—rather than evidence about
   /// the probe composition. The gate still fails closed, but the diagnostic
   /// names the harness deficiency instead of falsely blaming `TarwinABI`.
-  static func preflight(target: String, temporary: URL, compiler: URL, queue: URL) throws {
+  static func preflight(target: String, temporary: URL, compiler: URL, queue: URL) throws -> Bool {
     let source = temporary.appendingPathComponent("embedded-preflight-\(target).swift")
     try Data().write(to: source)
     defer { try? FileManager.default.removeItem(at: source) }
@@ -111,14 +114,18 @@ enum TarwinProbeEmbeddedCheck {
       compiler: compiler, queue: queue,
       arguments: ["-target", target, "-parse-as-library"]
         + embeddedArguments + ["-typecheck", source.path])
-    guard status == 0 else {
-      fail("swiftc cannot compile empty Embedded Swift for \(target); use a toolchain with the freestanding standard libraries")
+    if status != 0 {
+      FileHandle.standardError.write(Data(
+        "tarwin-probe-embedded-check: swiftc cannot compile empty Embedded Swift for \(target); use a toolchain with the freestanding standard libraries\n"
+          .utf8))
+      return false
     }
+    return true
   }
 
   static func compile(
     _ module: Module, target: String, root: URL, objects: URL, compiler: URL, queue: URL
-  ) throws {
+  ) throws -> Bool {
     let manager = FileManager.default
     let sourceDirectory = root.appendingPathComponent(module.path, isDirectory: true)
     let sources = try manager.contentsOfDirectory(
@@ -139,9 +146,7 @@ enum TarwinProbeEmbeddedCheck {
       "-o", objects.appendingPathComponent("\(module.name).o").path,
     ]
     let status = try runQueuedCompiler(compiler: compiler, queue: queue, arguments: arguments)
-    guard status == 0 else {
-      fail("\(module.name) did not compile for \(target)")
-    }
+    return status == 0
   }
 
   static func main() throws {
@@ -166,14 +171,32 @@ enum TarwinProbeEmbeddedCheck {
     try manager.createDirectory(at: temporary, withIntermediateDirectories: false)
     defer { try? manager.removeItem(at: temporary) }
 
+    var failures: [String] = []
     for target in targets {
-      try preflight(target: target, temporary: temporary, compiler: compiler, queue: queue)
       let objects = temporary.appendingPathComponent(target, isDirectory: true)
       try manager.createDirectory(at: objects, withIntermediateDirectories: false)
-      for module in modules {
-        try compile(module, target: target, root: root, objects: objects, compiler: compiler, queue: queue)
+      guard try preflight(target: target, temporary: temporary, compiler: compiler, queue: queue)
+      else {
+        failures.append("\(target):embedded-preflight")
+        continue
       }
-      print("Compiled TarwinProbeKernel and TarwinProbeVerified: \(target)")
+      var targetFailed = false
+      for module in modules {
+        let compiled = try compile(
+          module, target: target, root: root, objects: objects, compiler: compiler, queue: queue)
+        if compiled { continue }
+        targetFailed = true
+        failures.append("\(target):\(module.name)")
+      }
+      if !targetFailed {
+        print("Compiled TarwinProbeKernel and TarwinProbeVerified: \(target)")
+      }
+    }
+    if !failures.isEmpty {
+      FileHandle.standardError.write(Data(
+        "tarwin-probe-embedded-check: freestanding compile failed for \(failures.joined(separator: " "))\n"
+          .utf8))
+      exit(1)
     }
   }
 }

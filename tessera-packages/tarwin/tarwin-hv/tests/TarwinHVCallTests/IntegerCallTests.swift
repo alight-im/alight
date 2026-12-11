@@ -836,3 +836,42 @@ private func writeContext(
     }
   }
 }
+
+@Test func rv64VectorUnitSetTransfersMachineLengthStateAtomically() throws {
+  let vlenb = 16
+  let count = try #require(RVVectorUnitState.wordCount(vlenb: vlenb))
+  withFixture(.rv64, userWords: count) { p, name, _ in
+    call(get, name, &p, selector: GuestRegisterSet.vectorUnit, count: UInt64(count), error: 10)
+
+    var backing = [UInt64](repeating: 0xaaaa, count: count)
+    backing.withUnsafeMutableBufferPointer { storage in
+      p.context.rvVectorUnit = storage.baseAddress
+      RVVectorUnitState.reset(into: storage, vlenb: vlenb)
+
+      call(get, name, &p, selector: GuestRegisterSet.vectorUnit, count: UInt64(count))
+      #expect(p.context.memory[0] == 0)
+      #expect(p.context.memory[vlenb * 4] == 0)
+      #expect(p.context.memory[vlenb * 4 + 3] == 0)
+
+      var image = [UInt64](repeating: 0, count: count)
+      image[0] = 0x0123_4567_89ab_cdef
+      image[count - 5] = 0xfedc_ba98_7654_3210
+      let control = vlenb * 4
+      image[control] = 0  // SEW 8, LMUL 1: VLMAX is sixteen elements.
+      image[control + 1] = 16
+      image[control + 2] = 2
+      image[control + 3] = 7
+      for index in image.indices { p.context.memory[index] = image[index] }
+      call(set, name, &p, selector: GuestRegisterSet.vectorUnit, count: UInt64(count))
+      #expect(Array(storage) == image)
+
+      var malformed = image
+      malformed[control] = 4  // Reserved vlmul.
+      for index in image.indices { p.context.memory[index] = malformed[index] }
+      call(set, name, &p, selector: GuestRegisterSet.vectorUnit, count: UInt64(count), error: 1)
+      #expect(Array(storage) == image)
+
+      call(get, name, &p, selector: GuestRegisterSet.vectorUnit, count: UInt64(count - 1), error: 1)
+    }
+  }
+}

@@ -12,11 +12,12 @@ private func validUnitState(
   words.withUnsafeBufferPointer { RVVectorUnitState.valid($0, vlenb: vlenb, elen: elen) }
 }
 
-@Test func rvVectorUnitLengthAdmissionIsTheClosureBoundsPowerOfTwo() {
+@Test func rvVectorUnitLengthAdmissionIsTheArchitectureBoundsPowerOfTwo() {
+  #expect(RVVectorUnitState.validVlenb(1))
+  #expect(RVVectorUnitState.validVlenb(4))
   #expect(RVVectorUnitState.validVlenb(16))
   #expect(RVVectorUnitState.validVlenb(128))
   #expect(RVVectorUnitState.validVlenb(8192))
-  #expect(!RVVectorUnitState.validVlenb(8))
   #expect(!RVVectorUnitState.validVlenb(15))
   #expect(!RVVectorUnitState.validVlenb(24))
   #expect(!RVVectorUnitState.validVlenb(16384))
@@ -25,7 +26,9 @@ private func validUnitState(
 
 @Test func rvVectorUnitWordCountFollowsTheMachineVectorLength() {
   // 16 bytes per register: 32 registers in two words each, then the four
-  // control words.
+  // control words. At one byte per register the 32 register bytes pack into
+  // four words before the same control words.
+  #expect(RVVectorUnitState.wordCount(vlenb: 1) == 8)
   #expect(RVVectorUnitState.wordCount(vlenb: 16) == 68)
   #expect(RVVectorUnitState.wordCount(vlenb: 64) == 260)
   #expect(RVVectorUnitState.wordCount(vlenb: 8192) == 32772)
@@ -36,9 +39,9 @@ private func validUnitState(
   for vlenb in [16, 32, 64, 256] {
     var words = unitStateWords(vlenb)
     words.withUnsafeMutableBufferPointer { RVVectorUnitState.reset(into: $0, vlenb: vlenb) }
-    // Everything zero except the canonical vill-only vtype.
+    // Everything zero: the valid e8m1 reset form, not an illegal vtype.
     for index in 0..<(vlenb * 4) { #expect(words[index] == 0) }
-    #expect(words[vlenb * 4] == UInt64(1) << 63)
+    #expect(words[vlenb * 4] == 0)
     #expect(words[vlenb * 4 + 1] == 0)
     #expect(words[vlenb * 4 + 2] == 0)
     #expect(words[vlenb * 4 + 3] == 0)
@@ -57,7 +60,7 @@ private func validUnitState(
   words[vlenb * 4 + 1] = 17
   #expect(!validUnitState(words, vlenb: vlenb))
 
-  // LMUL 8 quadruples... scales VLMAX to 128 elements.
+  // LMUL 8 scales VLMAX to 128 elements.
   words[vlenb * 4] = 3
   words[vlenb * 4 + 1] = 128
   #expect(validUnitState(words, vlenb: vlenb))
@@ -85,8 +88,8 @@ private func validUnitState(
   #expect(!validUnitState(words, vlenb: vlenb, elen: 32))
   #expect(validUnitState(words, vlenb: vlenb, elen: 64))
 
-  // A fractional combination below one element of capacity: at SEW 64 the
-  // 128-bit register holds two elements, so LMUL 1/4 halves that to zero.
+  // SEW 64 at LMUL 1/4 violates the architectural group capacity rule:
+  // the widest element is wider than LMUL times ELEN.
   words[vlenb * 4] = (3 << 3) | 6
   #expect(!validUnitState(words, vlenb: vlenb))
 
@@ -117,7 +120,7 @@ private func validUnitState(
   #expect(!validUnitState(words, vlenb: vlenb))
 }
 
-@Test func rvVectorUnitVstartEnvelopeIsTheNarrowestElementCapacity() {
+@Test func rvVectorUnitVstartStaysWithinTheSelectedElementCapacity() {
   let vlenb = 16
   var words = unitStateWords(vlenb)
   words[vlenb * 4] = 0  // SEW 8, LMUL 1
@@ -151,4 +154,66 @@ private func validUnitState(
   #expect(!validUnitState(short, vlenb: vlenb))
   #expect(!validUnitState(unitStateWords(32), vlenb: vlenb))
   #expect(!validUnitState(words, vlenb: 24))
+}
+
+@Test func rvVectorUnitConfigurationIsValidatedMachineEvidence() {
+  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 64) != nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 8192, elen: 8) != nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 1, elen: 8) != nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 4, elen: 64) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 24, elen: 64) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 0) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 4) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 24) == nil)
+  #expect(RVVectorUnitConfiguration(vlenb: 16, elen: 128) == nil)
+}
+
+@Test func rvVectorUnitAppliesTheArchitecturalSEWLMULElementRelation() {
+  // A wide register file does not rescue a fractional group that cannot
+  // hold one element of the selected width: at VLEN 1024, e64m1/8 has a
+  // nonzero VLMAX but violates SEW <= LMUL * ELEN.
+  let vlenb = 128
+  var words = unitStateWords(vlenb)
+  let control = vlenb * 4
+  words[control] = (3 << 3) | 5
+  words[control + 1] = 1
+  #expect(!validUnitState(words, vlenb: vlenb, elen: 64))
+
+  // Encodings above SEW 64 are reserved regardless of element evidence.
+  words[control] = 4 << 3
+  #expect(!validUnitState(words, vlenb: vlenb, elen: 64))
+}
+
+@Test func rvVectorUnitVstartIsBelowTheExactCurrentVLMAX() {
+  let vlenb = 16
+  var words = unitStateWords(vlenb)
+  let control = vlenb * 4
+  words[control] = 2 << 3  // SEW 32, LMUL 1: VLMAX is four elements.
+  words[control + 2] = 3
+  #expect(validUnitState(words, vlenb: vlenb))
+  words[control + 2] = 4
+  #expect(!validUnitState(words, vlenb: vlenb))
+}
+
+@Test func rvVectorUnitSubwordLengthsValidateAgainstElementEvidence() {
+  // One-byte registers with ELEN 8: SEW 8 at LMUL 1 has exactly one element
+  // of VLMAX. The register bytes share the leading words with their neighbours.
+  var tiny = unitStateWords(1)
+  tiny.withUnsafeMutableBufferPointer { RVVectorUnitState.reset(into: $0, vlenb: 1) }
+  #expect(validUnitState(tiny, vlenb: 1, elen: 8))
+  let tinyControl = 4
+  tiny[tinyControl] = 0
+  tiny[tinyControl + 1] = 1
+  #expect(validUnitState(tiny, vlenb: 1, elen: 8))
+  tiny[tinyControl + 1] = 2
+  #expect(!validUnitState(tiny, vlenb: 1, elen: 8))
+
+  // VLEN >= ELEN is architectural machine evidence: four-byte registers can
+  // carry ELEN 32 but not ELEN 64.
+  var narrow = unitStateWords(4)
+  let narrowControl = 16
+  narrow[narrowControl] = 2 << 3
+  narrow[narrowControl + 1] = 1
+  #expect(validUnitState(narrow, vlenb: 4, elen: 32))
+  #expect(!validUnitState(narrow, vlenb: 4, elen: 64))
 }

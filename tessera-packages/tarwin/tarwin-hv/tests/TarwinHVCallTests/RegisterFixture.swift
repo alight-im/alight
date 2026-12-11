@@ -41,7 +41,12 @@ struct RegisterFixture: RegisterCallContext {
   /// rv64 context storage: 16 words of extended state then 34 of vector
   /// state; nil models a backing without the rv64 sets.
   var rvContext: UnsafeMutablePointer<UInt64>?
+  /// Length-variable rv64 vector-unit backing for register set 7; nil
+  /// models a backing that has not implemented the mandatory rv64 surface.
+  var rvVectorUnit: UnsafeMutablePointer<UInt64>?
   /// Machine facts the rv64 validation is run against.
+  var rvVectorVlenb = 16
+  var rvVectorElen: UInt64 = 64
   var rvPhysicalBits: UInt8 = 40
   var rvSv57 = false
   var rvSTimecmp = true
@@ -71,6 +76,8 @@ struct RegisterFixture: RegisterCallContext {
     case GuestRegisterSet.system: return system != nil
     case GuestRegisterSet.extended, GuestRegisterSet.vector:
       return context != nil || rvContext != nil
+    case GuestRegisterSet.vectorUnit:
+      return rvVectorUnit != nil
     case GuestRegisterSet.interruptController:
       return interruptFile != nil || gic != nil || (context != nil && apic != nil)
     default: return false
@@ -93,6 +100,8 @@ struct RegisterFixture: RegisterCallContext {
     case GuestRegisterSet.vector:
       if rvContext != nil { return RVVectorState.wordCount }
       return context == nil ? nil : X64VectorState.wordCount
+    case GuestRegisterSet.vectorUnit:
+      return rvVectorUnit == nil ? nil : RVVectorUnitState.wordCount(vlenb: rvVectorVlenb)
     default: return nil
     }
   }
@@ -179,6 +188,23 @@ struct RegisterFixture: RegisterCallContext {
       guard let image = interruptFile?.capture() else { return .featureUnavailable }
       event(.write)
       for index in 0..<pin { memory[index] = image.words[index] }
+      return .ok
+    }
+    if let rvVectorUnit, set == GuestRegisterSet.vectorUnit {
+      if write {
+        event(.read)
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: pin) { staging in
+          for index in 0..<pin { staging[index] = memory[index] }
+          guard
+            RVVectorUnitState.valid(
+              UnsafeBufferPointer(staging), vlenb: rvVectorVlenb, elen: rvVectorElen)
+          else { return .invalid }
+          for index in 0..<pin { rvVectorUnit[index] = staging[index] }
+          return .ok
+        }
+      }
+      event(.write)
+      for index in 0..<pin { memory[index] = rvVectorUnit[index] }
       return .ok
     }
     if let rvContext, set == GuestRegisterSet.extended || set == GuestRegisterSet.vector {

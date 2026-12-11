@@ -43,11 +43,31 @@ thermal devices firmware describes answer nothing.
     two owners can never interleave a command. `ECRegionHost`
     canonicalizes the table's unpadded namespace path when the boot owner
     is attached.
+  - The EC-based SMBus host controller (`ACPI0001` or `ACPI0005`) is
+    carried too. `EmbeddedControllerSMBus` is the register protocol of
+    ACPI 6.4 section 12.9: the flat forty-byte block at the `_EC` offset,
+    serialized quick, byte, word, block and process-call transactions with
+    their packet-error-checking bit, completion waited for within a bounded
+    time, the specification's status codes, and the alarm registers.
+    `EmbeddedControllerSMBusDriver` matches the child host node, reads the
+    `_EC` attributes through its environment, connects to the provider
+    controller's family and offers the serialized endpoint as
+    `EmbeddedControllerSMBusFamily`. `EmbeddedControllerFirmware` finds
+    those nodes, decodes `_EC`, translates the thirty-four-byte SMBus
+    operation-region buffer of ACPI 6.4 section 13 into that endpoint, and
+    attaches it to `ECRegionHost` for operation regions declared below the
+    host controller. `serveEmbeddedControllerEvents` serves the host
+    query's two independent halves: it takes a pending host alarm and runs
+    firmware's `_Qxx` method when one exists, while completion-only queries
+    are consumed without being reported upward.
 - `EmbeddedControllerSimulation` is a register-level Swift model of a
   controller, with virtual time, a latency between a byte arriving and the
   controller taking it, ways to misbehave, and an oracle (`findings`: a
   command sent in the middle of another, a byte written over one not yet
-  taken, an answer read that was never given, and the like).
+  taken, an answer read that was never given, and the like). The model also
+  carries EC-based SMBus host blocks and the devices behind them, including
+  host completion latency in virtual time, so a test sees the same register
+  writes, completion query and status an EC host controller would produce.
 
 ## Events
 
@@ -92,6 +112,11 @@ read its events.
   truthful controller must deliver every byte and every event once and in
   order with nothing for the model to object to; a lying one must never
   hold the driver beyond its bounds or be touched once it is gone.
+- `SMBusTests` runs every SMBus transfer shape through the model, the
+  operation-region buffer translation, bus errors as status answers rather
+  than endpoint failures, bounded waiting when a host never completes,
+  alarm taking and clearing, query-event alarm service, and the DeviceKit
+  child driver's provider connection and lifecycle.
 - Benchmarks (`testByteCostStaysFlat`, `testEventCostStaysFlat`,
   `testInterruptCostStaysFlat`,
   `testServingAnEventCostsTheSameHoweverManyCameBefore`) hold the port
@@ -106,8 +131,14 @@ the interface.
 
 ## Not implemented
 
-- The SMBus host controller some embedded controllers carry (`ACPI0001`,
-  `_EC` offsets): smart batteries behind it are not reached.
+- SMBus alarm events can be taken through `serveEmbeddedControllerEvents`,
+  but no driver process yet uses that service or turns a smart-battery
+  alarm into the battery client's notification; the runtime composition is
+  still missing.
+- The driver runtime does not yet evaluate `_EC` for
+  `ECSMBusDriverEnvironment` or attach an `EmbeddedControllerSMBusFamily`
+  client to `ECRegionHost`; both pieces and their tests are here, but the
+  process composition is not.
 - Using the controller before its driver starts still requires the boot
   process to map the ECDT registers and finish `ECBootController` before
   driver startup; no driver runtime performs that handoff yet.

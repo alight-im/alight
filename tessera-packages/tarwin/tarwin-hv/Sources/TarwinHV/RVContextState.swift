@@ -35,10 +35,10 @@ import TarwinSyscall
 //
 // Set 6, 34 words, the floating-point state: f0...f31 in words 0...31,
 // word 32 the FCSR, word 33 zero. The vector unit's state is not in this
-// set: a machine created with the vector extension reports it through a
-// separate, length-variable surface, because its architectural size is
-// not fixed at 64 bits per element lane. That surface is
-// `RVVectorUnitState` (RVVectorUnitState.swift): v0...v31 at the
+// set: every rv64 machine reports it through register set 7, a separate
+// length-variable surface, because its architectural size is not fixed at
+// 64 bits per element lane. That surface
+// is `RVVectorUnitState` (RVVectorUnitState.swift): v0...v31 at the
 // machine-fixed vector length with vtype, vl, vstart and vcsr validated
 // against the machine's element-width evidence.
 
