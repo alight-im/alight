@@ -946,6 +946,94 @@ public struct KernelContextChecker {
     return result
   }
 
+  /// Every function target an application may statically denote. Merged SSA
+  /// and memory provenance keeps each control-flow alternative; using only
+  /// the first would let a vector-using closure hide behind another branch's
+  /// callee.
+  private static func invokedFunctionTargets(of callee: SILValue) -> [String] {
+    var result: [String] = []
+    var origins = callee.provenanceOrigins
+    if let indirect = callee.indirectOrigin { origins.append(indirect) }
+    for origin in origins {
+      guard case .function(let target) = origin, !result.contains(target) else { continue }
+      result.append(target)
+    }
+    return result
+  }
+
+  /// The one function target an application statically denotes, when exactly
+  /// one is known. Context discipline still treats a converted or partially
+  /// applied value as indirect; this provenance is only for proofs that must
+  /// know which body control reaches. A bracket entry point may not be
+  /// recognized through a union: invoking either `save` or an unrelated body
+  /// is not proof that the lazy save happened on the edge actually taken.
+  private static func invokedFunctionTarget(of callee: SILValue) -> String? {
+    let targets = invokedFunctionTargets(of: callee)
+    return targets.count == 1 ? targets[0] : nil
+  }
+
+  /// Function bodies an application may reach either as its callee or through
+  /// captures of the function value it invokes. A reabstraction thunk is the
+  /// important second case: the thunk symbol is the callee, but the closure
+  /// carried in its partial application is the body that can contain vector
+  /// use. SSA captures are acyclic; the identity guard keeps shared capture
+  /// DAGs linear. Exact aggregate captures are part of the same handoff.
+  private static func applicationFunctionTargets(of callee: SILValue) -> [String] {
+    var result: [String] = []
+    var pending = [callee]
+    var seen: Set<Int> = []
+    while let value = pending.popLast() {
+      if value.provenanceID >= 0, !seen.insert(value.provenanceID).inserted { continue }
+      for target in invokedFunctionTargets(of: value) where !result.contains(target) {
+        result.append(target)
+      }
+      pending.append(contentsOf: value.captures)
+      if let elements = value.elements { pending.append(contentsOf: elements) }
+    }
+    return result
+  }
+
+  /// Closures whose execution can use floating-point or vector state. The
+  /// source-level rule lets a closure written inside `@KernelFloatingPoint`
+  /// mention those types, so execution of that closure is part of the outer
+  /// function's bracketed use. Direct floating-point events count whether
+  /// they are ordinary instructions or a floating-point return terminator;
+  /// unlike the enclosing function's own return edge, entering the closure is
+  /// the execution whose position in the bracket matters. Uses propagate
+  /// through statically denoted closure-to-closure applications so wrapping
+  /// the vector body in one more closure cannot move it outside the proof.
+  private static func floatingPointClosures(in program: SILProgram) -> Set<String> {
+    var result: Set<String> = []
+    var dependents: [String: Set<String>] = [:]
+    for (symbol, function) in program.functions where KernelContextChecker.isClosure(function) {
+      var direct = false
+      for event in function.events {
+        switch event {
+        case .floatingPoint:
+          direct = true
+        case .apply(let callee, _, _):
+          for target in applicationFunctionTargets(of: callee) {
+            dependents[target, default: []].insert(symbol)
+          }
+        case .reference, .sleepingFlags:
+          break
+        }
+      }
+      if direct { result.insert(symbol) }
+    }
+
+    // One reverse edge is recorded per application target, so propagation is
+    // proportional to the printed closure-call graph rather than rescanning
+    // the whole module once per forwarding closure.
+    var work = Array(result)
+    while let target = work.popLast() {
+      for dependent in dependents[target] ?? [] where result.insert(dependent).inserted {
+        work.append(dependent)
+      }
+    }
+    return result
+  }
+
   /// Observe the floating-point bracket over the function's control-flow
   /// graph. The lattice has only the three bracket states, so the forward
   /// fixed point is small and exact for the questions the rule asks: whether
@@ -956,14 +1044,11 @@ public struct KernelContextChecker {
   private static func floatingPointBracketObservation(
     of function: SILFunction,
     saves: Set<String>,
-    restores: Set<String>
+    restores: Set<String>,
+    floatingPointClosures: Set<String>
   ) -> FloatingPointBracketObservation {
     func invokedBracketTarget(of callee: SILValue) -> String? {
-      if case .function(let target) = callee.origin { return target }
-      if let indirect = callee.indirectOrigin, case .function(let target) = indirect {
-        return target
-      }
-      return nil
+      invokedFunctionTarget(of: callee)
     }
 
     var observation = FloatingPointBracketObservation()
@@ -996,6 +1081,16 @@ public struct KernelContextChecker {
       case .reference:
         return state
       case .apply(let callee, _, _):
+        if applicationFunctionTargets(of: callee).contains(where: { floatingPointClosures.contains($0) }) {
+          switch state {
+          case .beforeSave:
+            observation.useBeforeSave = true
+          case .inside:
+            break
+          case .afterRestore:
+            observation.useAfterRestore = true
+          }
+        }
         guard let target = invokedBracketTarget(of: callee) else { return state }
         var result = state
         if saves.contains(target) { result = .inside }
@@ -1081,7 +1176,10 @@ public struct KernelContextChecker {
   /// The bracket half is the checkable core of the rule, not a proof of it:
   /// the marked function must itself invoke a save before vector state is
   /// used and a restore after that use on every control-flow path through its
-  /// own body. That refuses the cases the rule exists for — no bracket at
+  /// own body. Applying a statically denoted closure whose body uses vector
+  /// state counts as use at the application edge, because the source-level
+  /// rule admits that closure only as part of the marked function's bracket.
+  /// That refuses the cases the rule exists for — no bracket at
   /// all, a save or restore never performed, use outside the bracket, a
   /// conditional path around either half and a return with a save still
   /// unrestored — while what it cannot see (a bracketing helper reached
@@ -1112,6 +1210,7 @@ public struct KernelContextChecker {
         work.append(target)
       }
     }
+    let closuresUsingFloatingPoint = Self.floatingPointClosures(in: program)
     var result: [KernelDiagnostic] = []
     for symbol in program.order {
       guard let function = program.functions[symbol], function.hasBody else { continue }
@@ -1135,7 +1234,9 @@ public struct KernelContextChecker {
           ))
         continue
       }
-      let bracket = Self.floatingPointBracketObservation(of: function, saves: saves, restores: restores)
+      let bracket = Self.floatingPointBracketObservation(
+        of: function, saves: saves, restores: restores,
+        floatingPointClosures: closuresUsingFloatingPoint)
       if !bracket.sawSave {
         result.append(
           KernelDiagnostic(

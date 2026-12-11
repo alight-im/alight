@@ -192,3 +192,41 @@ import Testing
   #expect(slot.loadRelaxed() == nil)
 }
 
+@Test func kernelAtomicRawPointerArithmeticAndBitwiseFormsUpdateAddressBits() {
+  func pointer(_ bits: UInt64) -> UnsafeMutableRawPointer? {
+    UnsafeMutableRawPointer(bitPattern: UInt(bits))
+  }
+
+  let slot = KernelAtomicRawPointer()
+  #expect(slot.wrappingAddRelaxed(0x1000) == (nil, pointer(0x1000)))
+  #expect(slot.wrappingAddAcquire(0x00ff) == (pointer(0x1000), pointer(0x10ff)))
+  #expect(slot.wrappingAddRelease(1) == (pointer(0x10ff), pointer(0x1100)))
+  #expect(slot.wrappingAddAcqRel(0xffff_ffff_ffff_ff00) == (pointer(0x1100), pointer(0x1000)))
+  #expect(slot.wrappingAddSeqCst(0) == (pointer(0x1000), pointer(0x1000)))
+
+  #expect(slot.wrappingSubRelaxed(0x1000) == (pointer(0x1000), nil))
+  #expect(slot.wrappingSubAcquire(UInt64.max) == (nil, pointer(1)))
+  #expect(slot.wrappingSubRelease(0) == (pointer(1), pointer(1)))
+  #expect(slot.wrappingSubAcqRel(1) == (pointer(1), nil))
+  #expect(slot.wrappingSubSeqCst(UInt64.max) == (nil, pointer(1)))
+
+  #expect(slot.bitwiseOrRelaxed(0x10f0) == (pointer(1), pointer(0x10f1)))
+  #expect(slot.bitwiseOrAcquire(0x000f) == (pointer(0x10f1), pointer(0x10ff)))
+  #expect(slot.bitwiseOrRelease(0) == (pointer(0x10ff), pointer(0x10ff)))
+  #expect(slot.bitwiseOrAcqRel(0) == (pointer(0x10ff), pointer(0x10ff)))
+  #expect(slot.bitwiseOrSeqCst(0) == (pointer(0x10ff), pointer(0x10ff)))
+
+  #expect(slot.bitwiseAndRelaxed(0xffff_ffff_ffff_ff0f) == (pointer(0x10ff), pointer(0x100f)))
+  #expect(slot.bitwiseAndAcquire(0xffff_ffff_ffff_fff0) == (pointer(0x100f), pointer(0x1000)))
+  #expect(slot.bitwiseAndRelease(0xffff_ffff_ffff_ffff) == (pointer(0x1000), pointer(0x1000)))
+  #expect(slot.bitwiseAndAcqRel(0xffff_ffff_ffff_fffe) == (pointer(0x1000), pointer(0x1000)))
+  #expect(slot.bitwiseAndSeqCst(0xffff_ffff_ffff_0fff) == (pointer(0x1000), pointer(0)))
+
+  #expect(slot.bitwiseXorRelaxed(0x1000) == (nil, pointer(0x1000)))
+  #expect(slot.bitwiseXorAcquire(0x00ff) == (pointer(0x1000), pointer(0x10ff)))
+  #expect(slot.bitwiseXorRelease(0x00ff) == (pointer(0x10ff), pointer(0x1000)))
+  #expect(slot.bitwiseXorAcqRel(0x1000) == (pointer(0x1000), nil))
+  #expect(slot.bitwiseXorSeqCst(1) == (nil, pointer(1)))
+  #expect(slot.loadRelaxed() == pointer(1))
+}
+

@@ -222,4 +222,294 @@ public struct KernelAtomicRawPointer: ~Copyable, @unchecked Sendable {
       rawAddress(), Self.bits(expected)._value, Self.bits(desired)._value)
     return unsafe (Bool(won), Self.pointer(UInt64(old)))
   }
+
+  /// Atomically add `operand` to the address bits, wrapping at the machine
+  /// word. This is address arithmetic for pinned byte extents, never a
+  /// dereference of either the old or new value.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingAddRelaxed(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_add_monotonic_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &+ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingAddAcquire(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_add_acquire_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &+ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingAddRelease(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_add_release_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &+ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingAddAcqRel(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_add_acqrel_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &+ operand))
+  }
+
+  /// Add address bits in the architecture's total seq-cst order.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingAddSeqCst(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_add_seqcst_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &+ operand))
+  }
+
+  /// Atomically subtract `operand` from the address bits, wrapping at the
+  /// machine word. The result is evidence only about address arithmetic;
+  /// ownership and validity remain with the caller's pinned extent.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingSubRelaxed(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_sub_monotonic_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &- operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingSubAcquire(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_sub_acquire_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &- operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingSubRelease(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_sub_release_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &- operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingSubAcqRel(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_sub_acqrel_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &- operand))
+  }
+
+  /// Subtract address bits in the architecture's total seq-cst order.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingSubSeqCst(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_sub_seqcst_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old &- operand))
+  }
+
+  /// Atomically clear the address or tag bits selected by `operand`'s zero
+  /// bits. Pointer authentication, memory-tag or software tag bits carried in
+  /// the word remain data of the state machine using it; this operation does
+  /// not interpret them.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseAndRelaxed(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_and_monotonic_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old & operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseAndAcquire(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_and_acquire_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old & operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseAndRelease(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_and_release_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old & operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseAndAcqRel(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_and_acqrel_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old & operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseAndSeqCst(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_and_seqcst_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old & operand))
+  }
+
+  /// Atomically set the address or tag bits selected by `operand` without
+  /// dropping the unselected bits of the word.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseOrRelaxed(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_or_monotonic_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old | operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseOrAcquire(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_or_acquire_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old | operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseOrRelease(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_or_release_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old | operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseOrAcqRel(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_or_acqrel_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old | operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseOrSeqCst(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_or_seqcst_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old | operand))
+  }
+
+  /// Atomically toggle the address or tag bits selected by `operand`.
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseXorRelaxed(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_xor_monotonic_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old ^ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseXorAcquire(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_xor_acquire_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old ^ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseXorRelease(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_xor_release_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old ^ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseXorAcqRel(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_xor_acqrel_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old ^ operand))
+  }
+
+  // Invariant: `rawAddress()` is this cell's own storage word, alive while
+  // `self` is borrowed, and is touched only through atomic builtins; the
+  // pointer value moved in or out is never dereferenced here.
+  @_semantics("tarwin.context.any")
+  public borrowing func bitwiseXorSeqCst(
+    _ operand: UInt64
+  ) -> (oldValue: UnsafeMutableRawPointer?, newValue: UnsafeMutableRawPointer?) {
+    let old = UInt64(Builtin.atomicrmw_xor_seqcst_Int64(rawAddress(), operand._value))
+    return unsafe (Self.pointer(old), Self.pointer(old ^ operand))
+  }
 }

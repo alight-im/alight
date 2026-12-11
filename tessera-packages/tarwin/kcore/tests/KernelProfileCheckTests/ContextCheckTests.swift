@@ -975,6 +975,158 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
   #expect(diagnostics(of: indirectSaveApplication).isEmpty)
 }
 
+/// A closure written inside a marked function may mention vector state, but
+/// executing it is use at that control-flow edge: it may no more run before
+/// the lazy save or after the restore than an inlined vector instruction may.
+/// The same is true when one statically known closure merely forwards to the
+/// closure carrying the vector body.
+@Test func floatingPointClosureApplicationsFollowTheBracket() {
+  func module(body: String, nested: Bool = false) -> String {
+    let inner = """
+      // closure #1 in bracketed(), loc "c.swift":10:9, scope 3
+      sil private [ossa] @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> () {
+      bb0:
+        %40 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "c.swift":10:16, scope 3
+        %41 = tuple (), loc "c.swift":11:3, scope 3
+        return %41, loc "c.swift":11:3, scope 3
+      } // end sil function '$s1F9bracketedyyXEfU_'
+      """
+    let outer = nested
+      ? """
+      // closure #2 in bracketed(), loc "c.swift":12:9, scope 4
+      sil private [ossa] @$s1F9bracketedyyXEfU0_ : $@convention(thin) () -> () {
+      bb0:
+        %50 = function_ref @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> (), loc "c.swift":12:10, scope 4
+        %51 = apply %50() : $@convention(thin) () -> (), loc "c.swift":12:10, scope 4
+        %52 = tuple (), loc "c.swift":13:3, scope 4
+        return %52, loc "c.swift":13:3, scope 4
+      } // end sil function '$s1F9bracketedyyXEfU0_'
+      """
+      : ""
+    return """
+      sil_stage raw
+
+      // save(), loc "c.swift":1:6, scope 1
+      sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = tuple (), loc "c.swift":1:20, scope 1
+        return %0, loc "c.swift":1:20, scope 1
+      } // end sil function '$s1F4saveyyF'
+
+      // restore(), loc "c.swift":1:6, scope 1
+      sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+      bb0:
+        %0 = tuple (), loc "c.swift":1:20, scope 1
+        return %0, loc "c.swift":1:20, scope 1
+      } // end sil function '$s1F7restoreyyF'
+
+      \(inner)
+      \(outer)
+
+      // helper(_:), loc "c.swift":14:6, scope 5
+      sil hidden @$s1F6helperyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> ()
+
+      // bracketed(), loc "c.swift":2:6, scope 2
+      sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+      bb0:
+      \(body)
+        %90 = tuple (), loc "c.swift":8:1, scope 2
+        return %90, loc "c.swift":8:1, scope 2
+      } // end sil function '$s1F9bracketedyyF'
+      """
+  }
+
+  func diagnostics(of sil: String) -> [String] {
+    var program = SILProgram()
+    program.add(sil: sil)
+    return KernelContextChecker(program: program, modules: ["F"])
+      .floatingPointDiagnostics().map(\.rendered)
+  }
+
+  let save = """
+    %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "c.swift":3:3, scope 2
+    %11 = apply %10() : $@convention(thin) () -> (), loc "c.swift":3:3, scope 2
+    """
+  let restore = """
+    %30 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "c.swift":5:3, scope 2
+    %31 = apply %30() : $@convention(thin) () -> (), loc "c.swift":5:3, scope 2
+    """
+  func applyClosure(_ symbol: String) -> String {
+    """
+    %20 = function_ref @\(symbol) : $@convention(thin) () -> (), loc "c.swift":4:3, scope 2
+    %21 = apply %20() : $@convention(thin) () -> (), loc "c.swift":4:3, scope 2
+    """
+  }
+
+  #expect(
+    diagnostics(of: module(body: """
+      \(save)
+      \(applyClosure("$s1F9bracketedyyXEfU_"))
+      \(restore)
+      """)).isEmpty)
+  #expect(
+    diagnostics(of: module(body: """
+      \(applyClosure("$s1F9bracketedyyXEfU_"))
+      \(save)
+      \(restore)
+      """)) == [
+      "c.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+  #expect(
+    diagnostics(of: module(body: """
+      \(save)
+      \(restore)
+      \(applyClosure("$s1F9bracketedyyXEfU_"))
+      """)) == [
+      "c.swift:2:6: error: 'bracketed()' uses floating-point or vector state after the final restore of the user state it saved"
+    ])
+  #expect(
+    diagnostics(of: module(body: """
+      \(applyClosure("$s1F9bracketedyyXEfU0_"))
+      \(save)
+      \(restore)
+      """, nested: true)) == [
+      "c.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // A phi or merged memory fact does not choose one callee. One edge may
+  // carry the vector-using closure, so applying the merged value before the
+  // save is a before-save use even though the other edge is clean.
+  #expect(
+    diagnostics(of: module(body: """
+      cond_br %1, bb1, bb2, loc "c.swift":3:5, scope 2
+      bb1:
+      %20 = function_ref @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> (), loc "c.swift":4:3, scope 2
+      br bb3(%20 : $@convention(thin) () -> ()), loc "c.swift":4:5, scope 2
+      bb2:
+      %21 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "c.swift":5:3, scope 2
+      br bb3(%21 : $@convention(thin) () -> ()), loc "c.swift":5:5, scope 2
+      bb3(%22 : $@convention(thin) () -> ()):
+      %23 = apply %22() : $@convention(thin) () -> (), loc "c.swift":6:3, scope 2
+      \(save)
+      \(restore)
+      """)) == [
+      "c.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // Reabstraction hides the closure behind a helper or thunk capture rather
+  // than making it the spelled callee. Capture provenance still identifies
+  // the vector-using body the application may enter.
+  #expect(
+    diagnostics(of: module(body: """
+      %20 = function_ref @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> (), loc "c.swift":4:3, scope 2
+      %21 = thin_to_thick_function %20 to $@callee_guaranteed () -> (), loc "c.swift":4:4, scope 2
+      %22 = tuple (%21) : ($@callee_guaranteed () -> ()), loc "c.swift":4:5, scope 2
+      %23 = function_ref @$s1F6helperyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "c.swift":4:6, scope 2
+      %24 = partial_apply [callee_guaranteed] %23(%22) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "c.swift":4:7, scope 2
+      %25 = apply %24() : $@callee_guaranteed () -> (), loc "c.swift":4:8, scope 2
+      \(save)
+      \(restore)
+      """)) == [
+      "c.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+}
+
 /// A return that hands a floating-point result to the caller is use the rule
 /// counts everywhere, but it is not evidence of bracket misordering: the
 /// restore correctly stands before it in a bracketed body.
