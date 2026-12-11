@@ -15,16 +15,25 @@
     public let asidBits: UInt8
     /// FEAT_TLBIRANGE on every processor.
     public let rangeInstructions: Bool
+    /// The stage-one descriptor format of the translation regime. Canonical
+    /// range validation and the TLBI operand's address bits depend on it;
+    /// a 52-bit regime must never have its invalidations encoded as 48-bit
+    /// ones merely because the user address width stays 47 bits.
+    public let descriptorFormat: ArmDescriptorFormat
     /// False once an instruction was refused: the address space's cached
     /// translations are then unknown and it must not run further.
     public private(set) var intact = true
 
     /// Refuses an ASID the machine's width cannot hold.
-    public init?(asid: UInt16, asidBits: UInt8, machineWideFeatures: ArmOptionalProcessorFeatures) {
+    public init?(
+      asid: UInt16, asidBits: UInt8, machineWideFeatures: ArmOptionalProcessorFeatures,
+      descriptorFormat: ArmDescriptorFormat = .bits48
+    ) {
       guard armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits) else { return nil }
       self.asid = asid
       self.asidBits = asidBits
       rangeInstructions = machineWideFeatures.contains(.tlbiRange)
+      self.descriptorFormat = descriptorFormat
     }
 
     /// Every page of the range, with the last-level form when no table
@@ -40,12 +49,14 @@
       if !overflow, instructions <= armLiveEditMaximumInvalidations,
         var plan = ArmTlbiInvalidationPlan(
           startVA: base, endVA: end, asid: asid, asidBits: asidBits, leafOnly: !tables,
-          rangeInstructionsAvailable: rangeInstructions),
+          rangeInstructionsAvailable: rangeInstructions, format: descriptorFormat),
         armInvalidateStage1Plan(&plan)
       {
         return
       }
-      if !armInvalidateStage1(.aside1is, va: 0, asid: asid, asidBits: asidBits) { intact = false }
+      if !armInvalidateStage1(
+        .aside1is, va: 0, asid: asid, asidBits: asidBits, format: descriptorFormat)
+      { intact = false }
     }
   }
 #endif

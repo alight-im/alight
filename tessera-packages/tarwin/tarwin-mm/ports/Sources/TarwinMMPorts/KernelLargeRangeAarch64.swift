@@ -65,8 +65,14 @@
     }
 
     private mutating func invalidate(_ operation: ArmTlbiOp, _ address: UInt64) -> Bool {
-      // Global translations match whatever ASID the instruction names.
-      if armInvalidateStage1(operation, va: address, asid: 0, asidBits: asidBits) { return true }
+      // Global translations match whatever ASID the instruction names. The
+      // operand still depends on the regime's descriptor format: under
+      // FEAT_LPA2 the kernel half is 52 bits wide and the 48-bit operand
+      // encoding would name another address.
+      if armInvalidateStage1(
+        operation, va: address, asid: 0, asidBits: asidBits,
+        format: tables.format.format)
+      { return true }
       refusedInvalidations &+= 1
       return false
     }

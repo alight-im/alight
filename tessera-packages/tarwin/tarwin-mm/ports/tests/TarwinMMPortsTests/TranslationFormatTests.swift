@@ -297,6 +297,86 @@ private func agreesWithAPageModel<Format: TranslationFormat>(
   }
 }
 
+/// FEAT_LPA2 changes where a descriptor carries the top physical-output
+/// bits. The user translation format must therefore be a format-of-regime
+/// rather than a 48-bit encoding with the same virtual layout: frames and
+/// table pages at or above 2^48 encode and read back exactly in the 52-bit
+/// format, while remaining impossible in the 48-bit one.
+@Test func aarch64LPA2FormatNames52BitPhysicalOutput() {
+  let bits48 = Aarch64TranslationFormat(layout: .direct, tagging: true)
+  let bits52 = Aarch64TranslationFormat(
+    layout: .direct, tagging: true, descriptorFormat: .bits52)
+  let pagePhysical = (UInt64(1) << 50) + 0x4000
+  let blockPhysical = (UInt64(1) << 50) + armBlock32MiBSize
+
+  for (write, execute) in [(false, false), (true, false), (false, true)] {
+    let page = TranslationLeaf(physical: pagePhysical, writable: write, executable: execute)
+    let guardBit: UInt64 = execute ? 1 << 50 : 0
+    #expect(bits48.leaf(page, depth: 0, grouped: false) == 0)
+    #expect(
+      bits52.leaf(page, depth: 0, grouped: false)
+        == armUserPage(pagePhysical, write: write, execute: execute, lpa2: true) | guardBit)
+    #expect(
+      bits52.decode(bits52.leaf(page, depth: 0, grouped: false), depth: 0, index: 0)?.leaf
+        .physical == pagePhysical)
+
+    let block = TranslationLeaf(physical: blockPhysical, writable: write, executable: execute)
+    #expect(bits48.leaf(block, depth: 1, grouped: false) == 0)
+    #expect(
+      bits52.leaf(block, depth: 1, grouped: false)
+        == armUserBlock32MiB(blockPhysical, write: write, execute: execute, lpa2: true) | guardBit)
+    #expect(
+      bits52.decode(bits52.leaf(block, depth: 1, grouped: false), depth: 1, index: 0)?.leaf
+        .physical == blockPhysical)
+  }
+
+  let tagged = TranslationLeaf(
+    physical: pagePhysical, writable: true, executable: false, tagged: true)
+  #expect(
+    armStageOneLeafIsTaggedMemory(bits52.leaf(tagged, depth: 0, grouped: false)))
+  #expect(bits52.decode(bits52.leaf(tagged, depth: 0, grouped: false), depth: 0, index: 0)?
+    .leaf.tagged == true)
+
+  let tablePhysical = (UInt64(1) << 50) + 0x4000
+  #expect(bits48.table(physical: tablePhysical) == 0)
+  let table = bits52.table(physical: tablePhysical)
+  #expect(table == armTableDescriptor(tablePhysical, format: .bits52))
+  #expect(bits52.tablePhysical(table) == tablePhysical)
+  for depth in 1..<bits52.levels { #expect(bits52.kind(table, depth: depth) == .table) }
+
+  // The descriptor-format bit is also part of foreign-entry classification:
+  // a level-one block is architecturally a leaf only in the LPA2 format.
+  #expect(bits48.kind(1, depth: 2) == nil)
+  #expect(bits52.kind(1, depth: 2) == .leaf)
+}
+
+/// The live table editor sees the same format at both edges: table backing
+/// above 2^48 is linked through 52-bit table descriptors and a high user
+/// frame publishes, reads back and tears down without a reserved-encoding
+/// or break-before-make violation.
+@Test func aarch64LPA2PageTableUses52BitTableAndFrameBacking() {
+  let format = Aarch64TranslationFormat(
+    layout: .direct, tagging: false, descriptorFormat: .bits52)
+  var memory = TableMemory(format: format)
+  memory.next = UInt64(1) << 50
+  guard var table = UserPageTable(format: format, memory: &memory) else {
+    Issue.record("no LPA2 root table")
+    return
+  }
+  let virtual = UInt64(1) << 40
+  let frame = (UInt64(3) << 50) + 0x4000
+  let leaf = TranslationLeaf(physical: frame, writable: true, executable: false)
+  #expect(table.publish(virtual: virtual, leaf: leaf, memory: &memory) == .done)
+  #expect(table.lookup(virtual, memory: &memory)?.leaf.physical == frame)
+  #expect(
+    table.remove(
+      base: virtual, size: UInt64(1) << UInt64(format.pageShift), memory: &memory) == .done)
+  let destroyed = table.destroy(memory: &memory)
+  #expect(destroyed)
+  #expect(memory.violations == [])
+  #expect(memory.tables.isEmpty)
+}
+
 @Test func aarch64TableAgreesWithAPageModel() {
   for layout in [ArmPermissionLayout.direct, .guarded] {
     agreesWithAPageModel(
