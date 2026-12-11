@@ -169,7 +169,23 @@ against the same composition-supplied supply count. Per-supply power remains
 available beside the summed `statedMicrowatts` used by the energy model; an
 all-zero power property is valid redundant evidence and supplies no stated
 power rather than being malformed. The energy model keeps PW-073's narrower
-one-supply voltage-target rule (PW-213).
+one-supply voltage-target rule (PW-213). Named `opp-microvolt-<name>`,
+`opp-microamp-<name>` and `opp-microwatt-<name>` properties are preserved as
+exact immutable property-name and value positions in caller-pinned rows, with
+`variantNameRange` exposing the suffix bytes a composition can enumerate; if
+firmware uses them and the rows cannot be written, the decode fails rather
+than silently choosing the wrong electrical regime. `electricalEvidence`
+applies the binding's per-point rule independently for voltage, current and
+power: a matching suffix on the same point wins, otherwise that point's
+unnamed property is the fallback (PW-220).
+`deviceTreeCopyOperatingPointsWithElectricalVariant` resolves a platform's
+selected name into a fixed effective point slice, recomputing the legacy
+one-supply target and stated-power sum only from the selected evidence. A
+composition that selects a variant projects the complete decoded point table
+once before hardware-variant frequency or energy conversion; the boot
+decoder's own energy output remains the unselected fallback model. The
+projection validates the complete input and may be performed in place over
+the input's leading storage (PW-221).
 Malformed tables refuse the read with a `DeviceTreeOperatingPointFailure`
 (PW-074). For the scheduler, `firmwareCapacity` gives each CPU's capacity
 evidence and `deviceTreeSchedulerPowerStates` its firmware power states
@@ -859,7 +875,13 @@ per supply is a fixed target and three cells per supply are target,
 minimum and maximum in supply order. Ambiguous cardinalities, zero selected
 voltages and inverted ranges return nil rather than a regulator request,
 while zero current and power entries remain the binding's explicit
-not-required markers. `clock-latency-ns`, `turbo-mode` and `opp-suspend`
+not-required markers. Named `opp-microvolt-<name>`, `opp-microamp-<name>` and
+`opp-microwatt-<name>` properties are preserved in the same caller-pinned
+immutable form and use the same per-point selection rule: a matching suffix
+wins for that electrical kind, otherwise the point's unnamed property is the
+fallback. Missing named-row capacity fails the decode rather than silently
+dropping the machine's electrical variant evidence (PW-220).
+`clock-latency-ns`, `turbo-mode` and `opp-suspend`
 remain exact transition evidence, and each row carries its table's
 `opp-shared` coordination evidence. The booleans are presence-only and a
 valued or repeated form is malformed (PW-219). Hardware
@@ -881,8 +903,8 @@ Validation uses a caller-pinned scratch dependency table before the final
 fixed output is written, so a malformed graph never publishes output rows;
 the decoder still chooses no voltage, frequency or power-domain programming
 order itself (PW-187). The tests cover exact source/target evidence,
-forward references, failure atomicity, disabled endpoints, malformed shapes
-and 64/1,024-edge scaling.
+forward references, named-electrical selection and capacity, failure
+atomicity, disabled endpoints, malformed shapes and 64/1,024-edge scaling.
 
 `deviceTreeRegulatorConstraints` reads the operating envelope of the same
 regulator namespace in two allocation-free linear passes: the first validates

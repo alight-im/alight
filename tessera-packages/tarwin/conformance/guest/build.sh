@@ -100,6 +100,7 @@ tarwin-hv/Sources/TarwinHV
 tarwin-probe/Sources/TarwinProbe
 tarwin-probe/Sources/TarwinProbeSecurity
 tarwin-probe/Sources/TarwinProbeEntries
+tarwin-probe/probe-kernel/Sources/TarwinProbeKernel
 tarwin-probe/verified/Sources/TarwinProbeVerified
 tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
@@ -296,17 +297,20 @@ drivers/virtio/Sources/VirtioBlockService" ;;
                 [ $# -gt 0 ] || {
                     echo "build.sh: tarwin-net names no kernel-profile files" >&2; exit 1; } ;;
             TarwinProbeVerified)
-                # Authenticate-then-inspect is dependency-closed in these
-                # files. The rest of the verified package composes kernel
-                # boot/object storage and is not needed by the guest's signed
-                # native-probe evidence.
+                # Authentication, machine adaptation and metered-hit integration
+                # are dependency-closed in these files. The rest of the verified
+                # package composes kernel boot/train storage not needed by the
+                # guest's signed native-probe evidence.
                 set -- \
                     "$root/$path/Blake3.swift" \
                     "$root/$path/Verification.swift" \
                     "$root/$path/StorageLayout.swift" \
                     "$root/$path/TrapRepair.swift" \
                     "$root/$path/CanonicalImage.swift" \
-                    "$root/$path/Admission.swift" ;;
+                    "$root/$path/Admission.swift" \
+                    "$root/$path/Sandbox.swift" \
+                    "$root/$path/Machine.swift" \
+                    "$root/$path/Integration.swift" ;;
             VirtioGuest|VirtioBlockService)
                 # Two modules of one package: `package` declarations cross.
                 packageflags="-package-name virtio" ;;

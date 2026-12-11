@@ -19,6 +19,9 @@ public func firmwareProfile(
   _ ranges: UnsafeMutablePointer<CPUIdleRange>, _ trips: UnsafeMutablePointer<ThermalTrip>,
   _ tripCount: Int, _ tables: UnsafeMutablePointer<DeviceTreeOperatingTable>, _ tableCount: Int,
   _ points: UnsafeMutablePointer<DeviceTreeOperatingPoint>, _ pointCount: Int,
+  _ namedElectricals: UnsafeMutablePointer<DeviceTreeOperatingPointNamedElectrical>,
+  _ namedElectricalCount: Int,
+  _ selectedVariantPoints: UnsafeMutablePointer<DeviceTreeOperatingPoint>,
   _ cpuPoints: UnsafeMutablePointer<DeviceTreeCPUOperatingPoints>,
   _ energyPoints: UnsafeMutablePointer<CPUEnergyPoint>, _ energyCount: Int,
   _ energyRanges: UnsafeMutablePointer<CPUEnergyRange>,
@@ -60,7 +63,9 @@ public func firmwareProfile(
     points: UnsafeMutableBufferPointer(start: points, count: pointCount),
     cpus: UnsafeMutableBufferPointer(start: cpuPoints, count: cpus),
     energyPoints: UnsafeMutableBufferPointer(start: energyPoints, count: energyCount),
-    energyRanges: UnsafeMutableBufferPointer(start: energyRanges, count: cpus))
+    energyRanges: UnsafeMutableBufferPointer(start: energyRanges, count: cpus),
+    namedElectricals: UnsafeMutableBufferPointer(
+      start: namedElectricals, count: namedElectricalCount))
   {
     total += read.pointCount
     total +=
@@ -110,6 +115,24 @@ public func firmwareProfile(
       total += formed.clusterCount + formed.controlPointCount
     }
     if cpuPoints[0].firmwareCapacity != nil { total += 1 }
+    total += read.namedElectricalCount
+    total +=
+      deviceTreeCopyOperatingPointsWithElectricalVariant(
+        tree,
+        operating: UnsafeBufferPointer(start: points, count: read.pointCount),
+        namedElectricals: UnsafeBufferPointer(
+          start: namedElectricals, count: read.namedElectricalCount),
+        variantName: "performance",
+        into: UnsafeMutableBufferPointer(start: selectedVariantPoints, count: pointCount)) ?? 0
+    if read.pointCount != 0,
+      let evidence = points[0].electricalEvidence(
+        tree,
+        namedElectricals: UnsafeBufferPointer(
+          start: namedElectricals, count: read.namedElectricalCount),
+        kind: .voltage, variantName: "performance")
+    {
+      total += Int(evidence.cell(tree, at: 0) ?? 0)
+    }
     if read.pointCount != 0 {
       total += Int(points[0].voltageCell(tree, at: 0) ?? 0)
       total += Int(points[0].currentCell(tree, at: 0) ?? 0)
@@ -337,7 +360,9 @@ public func firmwareOperatingPointDependencyProfile(
   _ points: UnsafeMutablePointer<DeviceTreeOperatingPointNode>, _ pointCount: Int,
   _ dependencies: UnsafeMutablePointer<DeviceTreeOperatingPointDependency>, _ dependencyCount: Int,
   _ dependencyScratch: UnsafeMutablePointer<DeviceTreeOperatingPointDependency>,
-  _ depth: UnsafeMutablePointer<DeviceTreeOperatingPointScanFrame>, _ depthCount: Int
+  _ depth: UnsafeMutablePointer<DeviceTreeOperatingPointScanFrame>, _ depthCount: Int,
+  _ namedElectricals: UnsafeMutablePointer<DeviceTreeOperatingPointNamedElectrical>,
+  _ namedElectricalCount: Int
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   if case .success(let tables) = deviceTreeOperatingPointDependencies(
@@ -345,9 +370,20 @@ public func firmwareOperatingPointDependencyProfile(
     points: UnsafeMutableBufferPointer(start: points, count: pointCount),
     dependencies: UnsafeMutableBufferPointer(start: dependencies, count: dependencyCount),
     scratchDependencies: UnsafeMutableBufferPointer(start: dependencyScratch, count: dependencyCount),
-    scratchNodes: UnsafeMutableBufferPointer(start: depth, count: depthCount))
+    scratchNodes: UnsafeMutableBufferPointer(start: depth, count: depthCount),
+    namedElectricals: UnsafeMutableBufferPointer(
+      start: namedElectricals, count: namedElectricalCount))
   {
-    var total = tables.pointCount + tables.dependencyCount
+    var total = tables.pointCount + tables.dependencyCount + tables.namedElectricalCount
+    if tables.pointCount != 0,
+      let evidence = points[0].electricalEvidence(
+        tree,
+        namedElectricals: UnsafeBufferPointer(
+          start: namedElectricals, count: tables.namedElectricalCount),
+        kind: .current, variantName: "performance")
+    {
+      total += Int(evidence.cell(tree, at: 0) ?? 0)
+    }
     if tables.pointCount != 0 {
       total += Int(points[0].peakBandwidthKBps(tree, at: 0) ?? 0)
       total += Int(points[0].averageBandwidthKBps(tree, at: 0) ?? 0)

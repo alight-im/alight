@@ -57,7 +57,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-object/Sources/TarwinObject tarwin-syscall/providers/Sources/TarwinObjectCalls \
         tarwin-sync/Sources/TarwinSync tarwin-sync/Sources/TarwinSyncObjects \
         tarwin-syscall/providers/Sources/TarwinSyncCalls \
-        tarwin-syscall/providers/Sources/TarwinKernelCalls tarwin-mm/Sources/TarwinMM \
+        tarwin-syscall/providers/Sources/TarwinKernelCalls \
+        tarwin-syscall/providers/Sources/TarwinCallKernel tarwin-mm/Sources/TarwinMM \
         tarwin-mm/calls/Sources/TarwinMMCalls \
         tarwin-boot/Sources/TarwinBoot ../tessera/build/tarwin/Sources/TarwinBootstrap \
         tarwin-security/Sources/TarwinSecurity tarwin-loader/Sources/TarwinLoader \
@@ -71,7 +72,9 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-syscall/channel-calls/Sources/TarwinChannelCalls \
         tarwin-ipc/Sources/TarwinIPCObservers \
         tarwin-hv/Sources/TarwinHV tarwin-hv/Sources/TarwinHVCalls \
-        tarwin-probe/Sources/TarwinProbe tarwin-probe/Sources/TarwinProbeSecurity \
+        tarwin-probe/Sources/TarwinProbe tarwin-probe/Sources/TarwinProbeEntries \
+        tarwin-probe/Sources/TarwinProbeSecurity tarwin-probe/probe-kernel/Sources/TarwinProbeKernel \
+        tarwin-probe/verified/Sources/TarwinProbeVerified \
         tarwin-panic/Sources/TarwinPanic tarwin-trace/Sources/TarwinTrace \
         tarwin-trace/debug-image/Sources/TarwinDebugImage \
         tarwin-device/Sources/TarwinIoCompletion tarwin-device/Sources/TarwinDevice \

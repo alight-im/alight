@@ -1723,7 +1723,8 @@ extension KernelEvent {
   private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
     _ result: EventWaitResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingEventEnd {
     switch result {
     case .signaled:
@@ -1739,9 +1740,9 @@ extension KernelEvent {
         // removed this exact ticket before the scheduler resumed it.
         return .signaled
       case .timeout:
-        return cancel(ticket) ? .timeout : .signaled
+        return cancel(pause: pause, ticket) ? .timeout : .signaled
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .signaled
+        return cancel(pause: pause, ticket) ? .cancelled : .signaled
       }
     }
   }
@@ -1751,6 +1752,7 @@ extension KernelEvent {
     _ result: EventWaitResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingEventEnd {
@@ -1766,9 +1768,11 @@ extension KernelEvent {
       case .woken:
         return .signaled
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .signaled
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .timeout : .signaled
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .signaled
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .cancelled : .signaled
       }
     }
   }
@@ -1782,11 +1786,13 @@ extension KernelEvent {
   public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingEventEnd {
-    let result = wait(thread: thread, context: context)
-    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+    let result = wait(pause: pause, thread: thread, context: context)
+    return finishBlockingAdmission(
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `waitBlocking`. Admission and cancellation are
@@ -1796,16 +1802,17 @@ extension KernelEvent {
   public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
     thread: UInt64,
     context: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingEventEnd {
     let result = waitInterrupts(
-      thread: thread, context: context,
+      pause: pause, thread: thread, context: context,
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -1814,19 +1821,22 @@ extension KernelEvent {
   /// callback and manufactures no additional token.
   @_semantics("tarwin.context.any")
   public borrowing func setBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M
   ) -> EventSetResult {
-    set { wake in machine.wakeWait(wake) }
+    set(pause: pause) { wake in machine.wakeWait(wake) }
   }
 
   /// Interrupt-safe signal publication and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func setBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> EventSetResult {
     setInterrupts(
+      pause: pause,
       wake: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
   }

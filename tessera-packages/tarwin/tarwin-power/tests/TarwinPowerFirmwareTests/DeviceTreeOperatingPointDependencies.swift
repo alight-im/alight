@@ -5,13 +5,15 @@ private struct DecodedOperatingPointDependencies {
   var tables: DeviceTreeOperatingPointDependencyTables
   var points: [DeviceTreeOperatingPointNode]
   var dependencies: [DeviceTreeOperatingPointDependency]
+  var namedElectricals: [DeviceTreeOperatingPointNamedElectrical]
 }
 
 private func decodeOperatingPointDependencies(
   _ root: TreeNode,
   pointCapacity: Int = 64,
   dependencyCapacity: Int = 64,
-  depthCapacity: Int = 16
+  depthCapacity: Int = 16,
+  namedElectricalCapacity: Int = 64
 ) -> Result<DecodedOperatingPointDependencies, DeviceTreeOperatingPointDependencyFailure> {
   let blob = flatten(root)
   let points = UnsafeMutableBufferPointer<DeviceTreeOperatingPointNode>.allocate(
@@ -23,20 +25,25 @@ private func decodeOperatingPointDependencies(
   let depth = UnsafeMutableBufferPointer<DeviceTreeOperatingPointScanFrame>.allocate(
     capacity: depthCapacity)
   depth.initialize(repeating: DeviceTreeOperatingPointScanFrame())
+  let namedElectricals = UnsafeMutableBufferPointer<DeviceTreeOperatingPointNamedElectrical>.allocate(
+    capacity: namedElectricalCapacity)
   defer {
     points.deallocate()
     dependencies.deallocate()
     scratchDependencies.deallocate()
     depth.deallocate()
+    namedElectricals.deallocate()
   }
   return deviceTreeOperatingPointDependencies(
     blob, points: points, dependencies: dependencies,
-    scratchDependencies: scratchDependencies, scratchNodes: depth
+    scratchDependencies: scratchDependencies, scratchNodes: depth,
+    namedElectricals: namedElectricals
   ).map { tables in
     DecodedOperatingPointDependencies(
       tables: tables,
       points: Array(points[0..<tables.pointCount]),
-      dependencies: Array(dependencies[0..<tables.dependencyCount]))
+      dependencies: Array(dependencies[0..<tables.dependencyCount]),
+      namedElectricals: Array(namedElectricals[0..<tables.namedElectricalCount]))
   }
 }
 
@@ -235,6 +242,80 @@ final class DeviceTreeOperatingPointDependencyTests: XCTestCase {
     XCTAssertEqual(inverted.voltageCell(blob, at: 2), 900_000)
   }
 
+  func testNamedElectricalEvidenceIsExactAndSelectsPerPointFallback() throws {
+    let tree = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "device-low", handle: 1, frequencyHz: 100_000_000,
+              extra: [
+                ("opp-microvolt", .cells([600_000])),
+                ("opp-microamp", .cells([8_000])),
+                ("opp-microwatt", .cells([20_000])),
+                ("opp-microvolt-performance", .cells([700_000, 650_000, 750_000])),
+                ("opp-microamp-performance", .cells([12_000])),
+                ("opp-microwatt-performance", .cells([35_000])),
+              ]),
+            operatingPoint(
+              "device-middle", handle: 2, frequencyHz: 200_000_000,
+              extra: [
+                ("opp-microvolt", .cells([800_000])),
+                ("opp-microamp", .cells([15_000])),
+              ]),
+            operatingPoint(
+              "device-high", handle: 3, frequencyHz: 300_000_000,
+              extra: [("opp-microvolt-performance", .cells([1_000_000]))]),
+          ])
+      ])
+    let blob = flatten(tree)
+    let decoded = try decodeOperatingPointDependencies(tree).get()
+    XCTAssertEqual(decoded.tables.pointCount, 3)
+    XCTAssertEqual(decoded.tables.namedElectricalCount, 4)
+    let low = decoded.points[0]
+    let middle = decoded.points[1]
+    let high = decoded.points[2]
+    XCTAssertEqual(low.namedElectricalStart, 0)
+    XCTAssertEqual(low.namedElectricalCount, 3)
+    XCTAssertEqual(middle.namedElectricalCount, 0)
+    XCTAssertEqual(high.namedElectricalCount, 1)
+    XCTAssertEqual(decoded.namedElectricals[0].kind, .voltage)
+    XCTAssertTrue(decoded.namedElectricals[0].variantIsNamed("performance", in: blob))
+    XCTAssertEqual(decoded.namedElectricals[0].cell(blob, at: 1), 650_000)
+
+    decoded.namedElectricals.withUnsafeBufferPointer { named in
+      let selected = low.electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "performance")
+      XCTAssertEqual(selected?.namedVariant, true)
+      XCTAssertEqual(selected?.cell(blob, at: 0), 700_000)
+      XCTAssertEqual(selected?.cell(blob, at: 2), 750_000)
+      XCTAssertEqual(
+        low.electricalEvidence(
+          blob, namedElectricals: named, kind: .current, variantName: "performance")?
+          .cell(blob, at: 0),
+        12_000)
+      XCTAssertEqual(
+        low.electricalEvidence(
+          blob, namedElectricals: named, kind: .power, variantName: "performance")?
+          .cell(blob, at: 0),
+        35_000)
+
+      let fallback = middle.electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "performance")
+      XCTAssertEqual(fallback?.namedVariant, false)
+      XCTAssertEqual(fallback?.cell(blob, at: 0), 800_000)
+      let namedOnly = high.electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "performance")
+      XCTAssertEqual(namedOnly?.namedVariant, true)
+      XCTAssertEqual(namedOnly?.cell(blob, at: 0), 1_000_000)
+      XCTAssertNil(
+        high.electricalEvidence(
+          blob, namedElectricals: named, kind: .voltage, variantName: "efficiency"))
+    }
+  }
+
   func testTableSharingIsExactPresenceOnlyEvidence() throws {
     let shared = TreeNode(
       "", [],
@@ -325,6 +406,42 @@ final class DeviceTreeOperatingPointDependencyTests: XCTestCase {
     XCTAssertEqual(refusal([("turbo-mode", .empty), ("turbo-mode", .empty)]), .malformedPoint)
     XCTAssertEqual(refusal([("opp-suspend", .cells([1]))]), .malformedPoint)
     XCTAssertEqual(refusal([("opp-suspend", .empty), ("opp-suspend", .empty)]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-microvolt-", .cells([700_000]))]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-microvolt-performance", .cells([]))]), .malformedPoint)
+    XCTAssertEqual(refusal([("opp-microvolt-performance", .bytes([1, 2]))]), .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microvolt-performance", .cells(Array(repeating: 1_000_000, count: 10)))]),
+      .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microamp-performance", .cells(Array(repeating: 1_000, count: 9)))]),
+      .malformedPoint)
+    XCTAssertEqual(
+      refusal([("opp-microwatt-performance", .cells(Array(repeating: 1_000, count: 9)))]),
+      .malformedPoint)
+    XCTAssertEqual(
+      refusal([
+        ("opp-microvolt-performance", .cells([700_000])),
+        ("opp-microvolt-performance", .cells([700_000])),
+      ]),
+      .malformedPoint)
+  }
+
+  func testNamedElectricalStorageCapacityIsExact() {
+    let tree = TreeNode(
+      "", [],
+      [
+        operatingPointTable(
+          "device-opp-table",
+          [
+            operatingPoint(
+              "device", handle: 1, frequencyHz: 100_000_000,
+              extra: [("opp-microvolt-performance", .cells([700_000]))])
+          ])
+      ])
+    XCTAssertEqual(
+      decodeOperatingPointDependencies(tree, namedElectricalCapacity: 0).failure, .capacity)
+    XCTAssertNoThrow(
+      try decodeOperatingPointDependencies(tree, namedElectricalCapacity: 1).get())
   }
 
   func testFrequencyCardinalityBoundary() throws {

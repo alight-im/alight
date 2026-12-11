@@ -52,6 +52,7 @@ import Testing
     "tarwin-sync/Sources/TarwinSyncObjects",
     "tarwin-syscall/providers/Sources/TarwinSyncCalls",
     "tarwin-syscall/providers/Sources/TarwinKernelCalls",
+    "tarwin-syscall/providers/Sources/TarwinCallKernel",
     "tarwin-mm/Sources/TarwinMM",
     "tarwin-boot/Sources/TarwinBoot",
     "../tessera/build/tarwin/Sources/TarwinBootstrap",
@@ -69,7 +70,10 @@ import Testing
     "tarwin-hv/Sources/TarwinHV",
     "tarwin-hv/Sources/TarwinHVCalls",
     "tarwin-probe/Sources/TarwinProbe",
+    "tarwin-probe/Sources/TarwinProbeEntries",
     "tarwin-probe/Sources/TarwinProbeSecurity",
+    "tarwin-probe/probe-kernel/Sources/TarwinProbeKernel",
+    "tarwin-probe/verified/Sources/TarwinProbeVerified",
     "tarwin-trace/Sources/TarwinTrace",
     "tarwin-trace/debug-image/Sources/TarwinDebugImage",
     "tarwin-device/Sources/TarwinIoCompletion",
@@ -115,6 +119,22 @@ import Testing
     contentsOf: scriptURL.deletingLastPathComponent().appendingPathComponent("guest/build.sh"),
     encoding: .utf8)
   #expect(guestScript.contains("../Sources/LimitSearch/*.swift"))
+
+  // Signed native-probe evidence must enter the production verified
+  // integration rather than a hook-local dispatcher/meter approximation. The
+  // guest therefore compiles the probe object kernel and the verified machine
+  // integration, and the native case binds exact instruction-meter evidence
+  // to `meteredHit`.
+  #expect(guestScript.contains("tarwin-probe/probe-kernel/Sources/TarwinProbeKernel"))
+  #expect(guestScript.contains("$root/$path/Sandbox.swift"))
+  #expect(guestScript.contains("$root/$path/Machine.swift"))
+  #expect(guestScript.contains("$root/$path/Integration.swift"))
+  let probesNative = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/ProbesNative.swift"), encoding: .utf8)
+  #expect(probesNative.contains("VerifiedProbeKernelIntegration"))
+  #expect(probesNative.contains("ProbeInstructionMeterSource"))
+  #expect(probesNative.contains("integration.meteredHit"))
 
   // The guest frame registry must expose the generic Hypervisor mechanism
   // cases whose behavior vocabulary the controller already seals. Otherwise a

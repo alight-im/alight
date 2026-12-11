@@ -91,6 +91,14 @@ public struct KernelEventSnapshot: Equatable, Sendable {
 /// Interrupt-safe forms mask exactly the event state gate; because the queue
 /// is private to the event, that outer gate also serializes the embedded
 /// queue gate in one unambiguous nesting order.
+///
+/// The caller's bounded architecture `pause` shapes only contention on that
+/// short state gate. It never represents waiting for a signal, which is exact
+/// FIFO admission followed by scheduler parking, never runs on an uncontended
+/// gate fast path and cannot change direct FIFO transfer order because queue
+/// mutation still occurs only inside the gate. Interrupt forms run any lost
+/// gate retry inside the caller's mask, so the closure remains bounded,
+/// non-sleeping, non-faulting and non-allocating fixed work.
 public struct KernelEvent: ~Copyable {
   private let gate = KernelSpinLock(class: .eventState)
   private let state: AdvancedPinnedCell<KernelEventState>
@@ -144,8 +152,11 @@ public struct KernelEvent: ~Copyable {
   /// the exact FIFO ticket a scheduler parks. The primitive itself never
   /// blocks.
   @_semantics("tarwin.context.any")
-  public borrowing func wait(thread: UInt64, context: UInt64) -> EventWaitResult {
-    gate.lock()
+  public borrowing func wait(
+    pause: () -> Void = {},
+    thread: UInt64, context: UInt64
+  ) -> EventWaitResult {
+    gate.lock(pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlock()
     return result
@@ -155,10 +166,11 @@ public struct KernelEvent: ~Copyable {
   /// signal-state test and the complete FIFO insertion edge.
   @_semantics("tarwin.context.any")
   public borrowing func waitInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> EventWaitResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = waitCritical(thread: thread, context: context)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -177,8 +189,8 @@ public struct KernelEvent: ~Copyable {
   /// already committed waiter: a latched auto-reset signal exists only when
   /// the FIFO is empty, while a manual signal admits every waiter anyway.
   @_semantics("tarwin.context.any")
-  public borrowing func tryWait() -> Bool {
-    gate.lock()
+  public borrowing func tryWait(pause: () -> Void = {}) -> Bool {
+    gate.lock(pause: pause)
     let result = tryWaitCritical()
     gate.unlock()
     return result
@@ -187,9 +199,10 @@ public struct KernelEvent: ~Copyable {
   /// Interrupt-safe form of `tryWait`.
   @_semantics("tarwin.context.any")
   public borrowing func tryWaitInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryWaitCritical()
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -226,7 +239,18 @@ public struct KernelEvent: ~Copyable {
   /// and non-allocating fixed work in the kernel path.
   @_semantics("tarwin.context.any")
   public borrowing func set(wake: (WaitWake) -> Void = { _ in }) -> EventSetResult {
-    gate.lock()
+    set(pause: {}, wake: wake)
+  }
+
+  /// Publish one signal with the caller's architecture relaxation hint
+  /// shaping contention on the short state gate. The hint never represents
+  /// signal waiting and cannot change direct FIFO transfer order.
+  @_semantics("tarwin.context.any")
+  public borrowing func set(
+    pause: () -> Void,
+    wake: (WaitWake) -> Void = { _ in }
+  ) -> EventSetResult {
+    gate.lock(pause: pause)
     let result = setCritical(wake: wake)
     gate.unlock()
     return result
@@ -239,7 +263,18 @@ public struct KernelEvent: ~Copyable {
     wake: (WaitWake) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> EventSetResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    setInterrupts(pause: {}, wake: wake, mask: mask, restore: restore)
+  }
+
+  /// Interrupt-safe signal publication with the caller's architecture
+  /// relaxation hint shaping lost state-gate retries inside the mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func setInterrupts(
+    pause: () -> Void,
+    wake: (WaitWake) -> Void = { _ in },
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> EventSetResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = setCritical(wake: wake)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -250,8 +285,8 @@ public struct KernelEvent: ~Copyable {
   /// committed waiters: their tickets continue to belong to the FIFO until a
   /// later signal, timeout or cancellation resolves them.
   @_semantics("tarwin.context.any")
-  public borrowing func reset() -> Bool {
-    gate.lock()
+  public borrowing func reset(pause: () -> Void = {}) -> Bool {
+    gate.lock(pause: pause)
     let wasSignaled = state.pointee.signaled
     state.pointee.signaled = false
     gate.unlock()
@@ -261,9 +296,10 @@ public struct KernelEvent: ~Copyable {
   /// Interrupt-safe form of `reset`.
   @_semantics("tarwin.context.any")
   public borrowing func resetInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let wasSignaled = state.pointee.signaled
     state.pointee.signaled = false
     gate.unlockInterrupts(ticket, restore: restore)
@@ -275,8 +311,10 @@ public struct KernelEvent: ~Copyable {
   /// stale or its signal had already been published; the scheduler boundary
   /// treats the latter as `.signaled` for a ticket it knows was live.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: EventTicket) -> Bool {
-    gate.lock()
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: EventTicket
+  ) -> Bool {
+    gate.lock(pause: pause)
     let removed = queue.cancel(ticket.wait)
     gate.unlock()
     return removed
@@ -285,10 +323,11 @@ public struct KernelEvent: ~Copyable {
   /// Interrupt-safe form of `cancel`.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: EventTicket,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let removed = queue.cancel(ticket.wait)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return removed

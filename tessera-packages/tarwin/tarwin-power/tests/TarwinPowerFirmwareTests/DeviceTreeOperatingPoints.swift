@@ -18,6 +18,7 @@ private struct Decoded {
   var cpus: [DeviceTreeCPUOperatingPoints]
   var energy: [CPUEnergyPoint]
   var ranges: [CPUEnergyRange]
+  var namedElectricals: [DeviceTreeOperatingPointNamedElectrical]
 
   func points(cpu: Int) -> [DeviceTreeOperatingPoint] {
     Array(points[cpus[cpu].pointStart..<cpus[cpu].pointStart + cpus[cpu].pointCount])
@@ -43,7 +44,7 @@ private struct Decoded {
 
 private func decode(
   _ blob: TreeBlob, hardwareIDs: [UInt64], tableCapacity: Int = 8, pointCapacity: Int = 64,
-  energyCapacity: Int = 64
+  energyCapacity: Int = 64, namedElectricalCapacity: Int = 64
 ) -> Result<Decoded, DeviceTreeOperatingPointFailure> {
   let tables = UnsafeMutableBufferPointer<DeviceTreeOperatingTable>.allocate(
     capacity: tableCapacity)
@@ -53,22 +54,26 @@ private func decode(
     capacity: hardwareIDs.count)
   let energy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: energyCapacity)
   let ranges = UnsafeMutableBufferPointer<CPUEnergyRange>.allocate(capacity: hardwareIDs.count)
+  let namedElectricals = UnsafeMutableBufferPointer<DeviceTreeOperatingPointNamedElectrical>.allocate(
+    capacity: namedElectricalCapacity)
   defer {
     tables.deallocate()
     points.deallocate()
     cpus.deallocate()
     energy.deallocate()
     ranges.deallocate()
+    namedElectricals.deallocate()
   }
   return hardwareIDs.withUnsafeBufferPointer { ids in
     deviceTreeOperatingPoints(
       blob, hardwareIDs: ids, tables: tables, points: points, cpus: cpus, energyPoints: energy,
-      energyRanges: ranges
+      energyRanges: ranges, namedElectricals: namedElectricals
     ).map {
       Decoded(
         counts: $0, tables: Array(tables[0..<$0.tableCount]),
         points: Array(points[0..<$0.pointCount]), cpus: Array(cpus[0..<$0.cpuCount]),
-        energy: Array(energy[0..<$0.energyPointCount]), ranges: Array(ranges[0..<$0.cpuCount]))
+        energy: Array(energy[0..<$0.energyPointCount]), ranges: Array(ranges[0..<$0.cpuCount]),
+        namedElectricals: Array(namedElectricals[0..<$0.namedElectricalCount]))
     }
   }
 }
@@ -87,7 +92,7 @@ private func point(
   _ frequency: UInt64, microvolts: [UInt32]? = nil, microamps: [UInt32]? = nil,
   microwatts: [UInt32]? = nil, latency: UInt32? = nil, level: UInt32? = nil,
   supportedHardware: [UInt32]? = nil, turbo: Bool = false, suspend: Bool = false,
-  status: String? = nil
+  status: String? = nil, extra: [(String, TreeNode.Value)] = []
 ) -> TreeNode {
   var properties: [(String, TreeNode.Value)] = [("opp-hz", hz(frequency))]
   if let microvolts { properties.append(("opp-microvolt", .cells(microvolts))) }
@@ -101,6 +106,7 @@ private func point(
   if turbo { properties.append(("turbo-mode", .empty)) }
   if suspend { properties.append(("opp-suspend", .empty)) }
   if let status { properties.append(("status", .text(status))) }
+  properties.append(contentsOf: extra)
   return TreeNode("opp-\(frequency)", properties)
 }
 
@@ -217,6 +223,210 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     XCTAssertEqual(little.map(\.statedMicrowatts), [0, 0, 0])
     XCTAssertEqual(little.map(\.performanceLevel), [1, 2, 3])
     XCTAssertEqual(big.map(\.performanceLevel), [0x20, 0x21, 0x22, 0x23])
+  }
+
+  func testNamedElectricalEvidenceSelectsPerPointVariantAndBaseFallback() throws {
+    let root = machine(
+      cpus: [cpu(0, table: [1])],
+      before: [
+        table("opp-table", handle: 1, [
+          point(
+            500_000_000, microvolts: [600_000], microamps: [8_000], microwatts: [20_000],
+            extra: [
+              ("opp-microvolt-performance", .cells([700_000, 650_000, 750_000])),
+              ("opp-microamp-performance", .cells([12_000])),
+              ("opp-microwatt-performance", .cells([35_000])),
+            ]),
+          point(
+            1_000_000_000, microvolts: [800_000], microamps: [15_000], microwatts: [60_000]),
+          point(
+            1_500_000_000, microamps: [18_000],
+            extra: [("opp-microvolt-performance", .cells([1_000_000]))]),
+        ])
+      ])
+    let blob = flatten(root)
+    let decoded = try decode(blob, hardwareIDs: [0]).get()
+    let points = decoded.points(cpu: 0)
+    XCTAssertEqual(points.count, 3)
+    XCTAssertEqual(decoded.counts.namedElectricalCount, 4)
+    XCTAssertEqual(points[0].namedElectricalStart, 0)
+    XCTAssertEqual(points[0].namedElectricalCount, 3)
+    XCTAssertEqual(points[1].namedElectricalCount, 0)
+    XCTAssertEqual(points[2].namedElectricalCount, 1)
+    XCTAssertTrue(decoded.namedElectricals[0].variantIsNamed("performance", in: blob))
+    XCTAssertFalse(decoded.namedElectricals[0].variantIsNamed("efficiency", in: blob))
+    let variantRange = try XCTUnwrap(decoded.namedElectricals[0].variantNameRange())
+    XCTAssertEqual(variantRange.length, 11)
+    XCTAssertEqual(blob.byteAt(variantRange.offset), 112)
+    XCTAssertEqual(blob.byteAt(variantRange.offset + 10), 101)
+
+    decoded.namedElectricals.withUnsafeBufferPointer { named in
+      let performanceVoltage = points[0].electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "performance")
+      XCTAssertEqual(performanceVoltage?.namedVariant, true)
+      XCTAssertEqual(performanceVoltage?.cell(blob, at: 0), 700_000)
+      XCTAssertEqual(performanceVoltage?.cell(blob, at: 1), 650_000)
+      XCTAssertNil(performanceVoltage?.cell(blob, at: 3))
+
+      let performanceCurrent = points[0].electricalEvidence(
+        blob, namedElectricals: named, kind: .current, variantName: "performance")
+      XCTAssertEqual(performanceCurrent?.cell(blob, at: 0), 12_000)
+      let performancePower = points[0].electricalEvidence(
+        blob, namedElectricals: named, kind: .power, variantName: "performance")
+      XCTAssertEqual(performancePower?.cell(blob, at: 0), 35_000)
+
+      // A matching property on another point never suppresses this point's
+      // unnamed fallback; the fallback rule is per operating point.
+      let fallbackVoltage = points[1].electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "performance")
+      XCTAssertEqual(fallbackVoltage?.namedVariant, false)
+      XCTAssertEqual(fallbackVoltage?.cell(blob, at: 0), 800_000)
+      let unmatchedVoltage = points[0].electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "efficiency")
+      XCTAssertEqual(unmatchedVoltage?.namedVariant, false)
+      XCTAssertEqual(unmatchedVoltage?.cell(blob, at: 0), 600_000)
+
+      let namedOnly = points[2].electricalEvidence(
+        blob, namedElectricals: named, kind: .voltage, variantName: "performance")
+      XCTAssertEqual(namedOnly?.namedVariant, true)
+      XCTAssertEqual(namedOnly?.cell(blob, at: 0), 1_000_000)
+      XCTAssertNil(
+        points[2].electricalEvidence(
+          blob, namedElectricals: named, kind: .voltage, variantName: "efficiency"))
+      // Voltage and current fall back independently: the same point may use
+      // its named voltage together with its unnamed current.
+      let fallbackCurrent = points[2].electricalEvidence(
+        blob, namedElectricals: named, kind: .current, variantName: "performance")
+      XCTAssertEqual(fallbackCurrent?.namedVariant, false)
+      XCTAssertEqual(fallbackCurrent?.cell(blob, at: 0), 18_000)
+      XCTAssertNil(
+        points[2].electricalEvidence(blob, namedElectricals: named, kind: .power))
+    }
+
+    let selected = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: 3)
+    defer { selected.deallocate() }
+    let selectedCount = try XCTUnwrap(
+      decoded.namedElectricals.withUnsafeBufferPointer { named in
+        points.withUnsafeBufferPointer { operating in
+          deviceTreeCopyOperatingPointsWithElectricalVariant(
+            blob, operating: operating, namedElectricals: named,
+            variantName: "performance", into: selected)
+        }
+      })
+    XCTAssertEqual(selectedCount, 3)
+    XCTAssertEqual(selected[0].voltageMicrovolts, 700_000)
+    XCTAssertEqual(selected[0].voltageCount, 3)
+    XCTAssertEqual(selected[0].currentCount, 1)
+    XCTAssertEqual(selected[0].statedMicrowatts, 35_000)
+    XCTAssertEqual(selected[1].voltageMicrovolts, 800_000)
+    XCTAssertEqual(selected[1].statedMicrowatts, 60_000)
+    XCTAssertEqual(selected[2].voltageMicrovolts, 1_000_000)
+    XCTAssertEqual(selected[2].currentCount, 1)
+    XCTAssertEqual(selected[2].statedMicrowatts, 0)
+
+    // The projected slice feeds the existing energy conversion, so a machine
+    // that selects the variant does not charge the fallback voltage.
+    let energy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: 3)
+    defer { energy.deallocate() }
+    let energyCount = try XCTUnwrap(
+      deviceTreeOperatingPointEnergy(
+        UnsafeBufferPointer(rebasing: selected[0..<3]),
+        dynamicPowerCoefficient: 100, into: energy))
+    XCTAssertEqual(energyCount, 3)
+    XCTAssertEqual(energy[2].frequencyHz, 1_500_000_000)
+    XCTAssertEqual(energy[2].powerMicrowatts, 150_000)
+
+    let inPlace = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: 3)
+    defer { inPlace.deallocate() }
+    for index in points.indices { inPlace.initializeElement(at: index, to: points[index]) }
+    let inPlaceCount = try XCTUnwrap(
+      decoded.namedElectricals.withUnsafeBufferPointer { named in
+        deviceTreeCopyOperatingPointsWithElectricalVariant(
+          blob,
+          operating: UnsafeBufferPointer(start: inPlace.baseAddress, count: 3),
+          namedElectricals: named, variantName: "performance", into: inPlace)
+      })
+    XCTAssertEqual(inPlaceCount, 3)
+    XCTAssertEqual(inPlace[0].voltageMicrovolts, 700_000)
+    XCTAssertEqual(inPlace[1].voltageMicrovolts, 800_000)
+    XCTAssertEqual(inPlace[2].voltageMicrovolts, 1_000_000)
+
+    let overlapping = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: 4)
+    defer { overlapping.deallocate() }
+    for index in points.indices { overlapping.initializeElement(at: index, to: points[index]) }
+    let overlappingBase = try XCTUnwrap(overlapping.baseAddress)
+    let shiftedOutput = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>(
+      start: overlappingBase.advanced(by: 1), count: 3)
+    XCTAssertNil(
+      decoded.namedElectricals.withUnsafeBufferPointer { named in
+        deviceTreeCopyOperatingPointsWithElectricalVariant(
+          blob,
+          operating: UnsafeBufferPointer(start: overlapping.baseAddress, count: 3),
+          namedElectricals: named, variantName: "performance", into: shiftedOutput)
+      })
+
+    let tooSmall = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: 2)
+    defer { tooSmall.deallocate() }
+    XCTAssertNil(
+      decoded.namedElectricals.withUnsafeBufferPointer { named in
+        points.withUnsafeBufferPointer { operating in
+          deviceTreeCopyOperatingPointsWithElectricalVariant(
+            blob, operating: operating, namedElectricals: named,
+            variantName: "performance", into: tooSmall)
+        }
+      })
+    var invalidPoints = points
+    invalidPoints[0].namedElectricalStart = decoded.namedElectricals.count + 1
+    XCTAssertNil(
+      decoded.namedElectricals.withUnsafeBufferPointer { named in
+        invalidPoints.withUnsafeBufferPointer { operating in
+          deviceTreeCopyOperatingPointsWithElectricalVariant(
+            blob, operating: operating, namedElectricals: named,
+            variantName: "performance", into: selected)
+        }
+      })
+  }
+
+  func testMalformedNamedElectricalEvidenceIsRejected() throws {
+    func refusal(_ properties: [(String, TreeNode.Value)]) -> DeviceTreeOperatingPointFailure? {
+      let root = machine(
+        cpus: [cpu(0, table: [1])],
+        before: [
+          table("opp-table", handle: 1, [point(1_000_000_000, extra: properties)])
+        ])
+      return decode(flatten(root), hardwareIDs: [0]).failure
+    }
+
+    XCTAssertEqual(refusal([("opp-microvolt-", .cells([700_000]))]), .malformedTable)
+    XCTAssertEqual(refusal([("opp-microvolt-performance", .cells([]))]), .malformedTable)
+    XCTAssertEqual(refusal([("opp-microvolt-performance", .bytes([1, 2]))]), .malformedTable)
+    XCTAssertEqual(
+      refusal([("opp-microvolt-performance", .cells(Array(repeating: 1_000_000, count: 10)))]),
+      .malformedTable)
+    XCTAssertEqual(
+      refusal([("opp-microamp-performance", .cells(Array(repeating: 1_000, count: 9)))]),
+      .malformedTable)
+    XCTAssertEqual(
+      refusal([("opp-microwatt-performance", .cells(Array(repeating: 1_000, count: 9)))]),
+      .malformedTable)
+    XCTAssertEqual(
+      refusal([
+        ("opp-microvolt-performance", .cells([700_000])),
+        ("opp-microvolt-performance", .cells([700_000])),
+      ]),
+      .malformedTable)
+
+    let root = machine(
+      cpus: [cpu(0, table: [1])],
+      before: [
+        table("opp-table", handle: 1, [
+          point(
+            1_000_000_000,
+            extra: [("opp-microvolt-performance", .cells([700_000]))])
+        ])
+      ])
+    XCTAssertEqual(
+      decode(flatten(root), hardwareIDs: [0], namedElectricalCapacity: 0).failure, .capacity)
   }
 
   func testSuspendOperatingPointIsTheHighestMarkedFrequency() throws {

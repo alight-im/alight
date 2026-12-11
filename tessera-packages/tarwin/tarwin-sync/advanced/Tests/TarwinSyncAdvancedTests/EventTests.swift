@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -79,6 +80,46 @@ private final class EventMachine: WaitQueueBlockingMachine, @unchecked Sendable 
   func wakeWait(_ wake: WaitWake) {
     events.append("wake\(wake.thread)")
     wakes.append(wake)
+  }
+}
+
+/// Sendable host-test storage for one event admission result produced on a
+/// contending thread. The primitive itself remains fixed noncopyable storage.
+private final class EventWaitResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: EventWaitResult?
+
+  func store(_ result: EventWaitResult) {
+    lock.lock()
+    value = result
+    lock.unlock()
+  }
+
+  func load() -> EventWaitResult? {
+    lock.lock()
+    let result = value
+    lock.unlock()
+    return result
+  }
+}
+
+/// Sendable host-test storage for handing a started thread back to the test
+/// after a scripted machine edge starts it.
+private final class EventThreadBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var thread: Thread?
+
+  func store(_ value: Thread) {
+    lock.lock()
+    thread = value
+    lock.unlock()
+  }
+
+  func load() -> Thread? {
+    lock.lock()
+    let value = thread
+    lock.unlock()
+    return value
   }
 }
 
@@ -372,4 +413,107 @@ final class EventTests: XCTestCase {
       fixture.event.snapshot(),
       KernelEventSnapshot(signaled: true, manualReset: true, queued: 0))
   }
+
+  /// The caller-shaped pause belongs to the short internal state gate, not to
+  /// waiting for a signal. Starting the contender only after wake publication
+  /// is already inside that gate makes the race exact: its wait admission can
+  /// make progress only through the shaped spinlock retry.
+  func testStateGatePauseShapesContentionOnly() throws {
+    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset))
+    var fastPauses = 0
+    XCTAssertEqual(
+      fixture.event.set(pause: { fastPauses += 1 }),
+      .set(grants: 0, latched: true))
+    XCTAssertEqual(fastPauses, 0)
+    XCTAssertTrue(fixture.event.reset())
+    let automatic = try XCTUnwrap(EventFixture(mode: .autoReset, signaled: true))
+    XCTAssertTrue(automatic.event.tryWait(pause: { fastPauses += 1 }))
+    XCTAssertEqual(fastPauses, 0)
+    guard case .queued = fixture.event.wait(thread: 1, context: 10) else {
+      return XCTFail("first waiter did not queue")
+    }
+
+    let pauses = Atomic<Int>(0)
+    let result = EventWaitResultBox()
+    let contender = Thread {
+      result.store(fixture.event.wait(
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        thread: 2, context: 20))
+    }
+    var observedPauseInsideGate = false
+    XCTAssertEqual(
+      fixture.event.set { _ in
+        contender.start()
+        var spins = 0
+        while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = pauses.load(ordering: .relaxed) != 0
+      },
+      .set(grants: 1, latched: true))
+    while !contender.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    guard case .signaled = try XCTUnwrap(result.load()) else {
+      return XCTFail("gate contender did not observe the manual signal")
+    }
+  }
+
+  /// Blocking timeout resolution re-enters the same primitive gate after the
+  /// machine resumes. An auxiliary signal publication holds that gate until
+  /// the timeout path's pause is observed. Signal transfer then wins the
+  /// cancellation exactly as production semantics require, while the observed
+  /// pause proves that resolution re-entered the shaped gate.
+  func testBlockingCancellationForwardsPauseToStateGate() throws {
+    let fixture = try XCTUnwrap(EventFixture(capacity: 3, mode: .manualReset))
+    guard case .queued = fixture.event.wait(thread: 3, context: 30) else {
+      return XCTFail("auxiliary waiter did not queue")
+    }
+
+    let pauses = Atomic<Int>(0)
+    let holderInsideGate = Atomic<Int>(0)
+    let observedPauseInsideGate = Atomic<Int>(0)
+    let holderBox = EventThreadBox()
+    var machine = EventMachine()
+    machine.waitEnds = [.timeout]
+    machine.onParkWait = { _, _ in
+      let holder = Thread {
+        _ = fixture.event.set { _ in
+          holderInsideGate.store(1, ordering: .relaxed)
+          var spins = 0
+          while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+            spins += 1
+          }
+          if pauses.load(ordering: .relaxed) != 0 {
+            observedPauseInsideGate.store(1, ordering: .relaxed)
+          }
+        }
+      }
+      holderBox.store(holder)
+      holder.start()
+      var spins = 0
+      while holderInsideGate.load(ordering: .relaxed) == 0, spins < 10_000_000 {
+        spins += 1
+      }
+      return .timeout
+    }
+
+    XCTAssertEqual(
+      fixture.event.waitBlocking(
+        thread: 2, context: 20,
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        machine: &machine),
+      .signaled)
+    let holder = try XCTUnwrap(holderBox.load())
+    while !holder.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertEqual(holderInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertEqual(observedPauseInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(
+      fixture.event.snapshot(),
+      KernelEventSnapshot(signaled: true, manualReset: true, queued: 0))
+  }
+
 }

@@ -15,7 +15,8 @@ public enum DeviceTreeOperatingPointFailure: UInt8, Equatable, Sendable, Error {
   /// A CPU the kernel runs has no enabled node, or the nodes are not in the
   /// kernel's CPU order.
   case processors = 4
-  /// The caller's storage is too small for the tables, points or CPUs.
+  /// The caller's storage is too small for the tables, points, CPUs, energy
+  /// rows or named-electrical rows.
   case capacity = 5
   /// The energy points do not form a table `CPUEnergyModelSet` accepts.
   case invalidTable = 6
@@ -52,6 +53,12 @@ public struct DeviceTreeOperatingPoint: Equatable, Sendable {
   /// the firmware's supply order and zero remains the binding's explicit
   /// not-required marker rather than a missing value.
   public var powerCount: UInt32 = 0
+  /// Start of this point's rows in the decoder's named-electrical table.
+  /// Zero when the point has none, in which case the count is also zero.
+  public var namedElectricalStart = 0
+  /// Number of contiguous named `opp-microvolt-*`, `opp-microamp-*` and
+  /// `opp-microwatt-*` property rows belonging to this point.
+  public var namedElectricalCount = 0
   /// `opp-microwatt`, summed over the supplies it lists; zero when absent.
   /// The sum is the energy-model input, while `powerOffset` and `powerCount`
   /// preserve the per-supply evidence from which it was computed.
@@ -233,6 +240,8 @@ public struct DeviceTreeOperatingTables: Equatable, Sendable {
   public let pointCount: Int
   /// Initialized leading elements of `energyPoints`.
   public let energyPointCount: Int
+  /// Initialized leading elements of `namedElectricals`.
+  public let namedElectricalCount: Int
   /// Initialized leading elements of `cpus` and `energyRanges`.
   public let cpuCount: Int
 }
@@ -252,6 +261,16 @@ public struct DeviceTreeOperatingTables: Equatable, Sendable {
 /// table has an empty range. CPUs that name one table share one energy slice
 /// while the coefficient that slice was computed with is theirs. A disabled point is no point.
 ///
+/// Named `opp-microvolt-<name>`, `opp-microamp-<name>` and
+/// `opp-microwatt-<name>` properties are exact immutable evidence in
+/// `namedElectricals`, grouped contiguously by point. Because silently
+/// discarding them could make composition program the wrong electrical
+/// regime, named firmware evidence with insufficient row storage is a
+/// capacity failure rather than an omitted optional. `electricalEvidence`
+/// applies the binding's per-point named/unnamed fallback, and
+/// `deviceTreeCopyOperatingPointsWithElectricalVariant` is the fixed
+/// projection whose effective rows can feed the energy conversion.
+///
 /// Nothing is allocated; the tree is read twice from start to end.
 public func deviceTreeOperatingPoints<Tree: ByteSource>(
   _ tree: Tree, hardwareIDs: UnsafeBufferPointer<UInt64>,
@@ -259,15 +278,20 @@ public func deviceTreeOperatingPoints<Tree: ByteSource>(
   points: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>,
   cpus: UnsafeMutableBufferPointer<DeviceTreeCPUOperatingPoints>,
   energyPoints: UnsafeMutableBufferPointer<CPUEnergyPoint>,
-  energyRanges: UnsafeMutableBufferPointer<CPUEnergyRange>
+  energyRanges: UnsafeMutableBufferPointer<CPUEnergyRange>,
+  namedElectricals: UnsafeMutableBufferPointer<DeviceTreeOperatingPointNamedElectrical> =
+    UnsafeMutableBufferPointer(start: nil, count: 0)
 ) -> Result<DeviceTreeOperatingTables, DeviceTreeOperatingPointFailure> {
   guard !hardwareIDs.isEmpty, cpus.count >= hardwareIDs.count,
     energyRanges.count >= hardwareIDs.count
   else { return .failure(.capacity) }
   let tableCount: Int
   let pointCount: Int
-  switch readOperatingTables(tree, tables: tables, points: points) {
-  case .success(let counts): (tableCount, pointCount) = counts
+  let namedCount: Int
+  switch readOperatingTables(
+    tree, tables: tables, points: points, namedElectricals: namedElectricals)
+  {
+  case .success(let counts): (tableCount, pointCount, namedCount) = counts
   case .failure(let failure): return .failure(failure)
   }
 
@@ -403,7 +427,7 @@ public func deviceTreeOperatingPoints<Tree: ByteSource>(
   return .success(
     DeviceTreeOperatingTables(
       tableCount: tableCount, pointCount: pointCount, energyPointCount: energyCount,
-      cpuCount: nextCPU))
+      namedElectricalCount: namedCount, cpuCount: nextCPU))
 }
 
 /// One CPU's energy points as the scheduler's firmware power states (§12.7),
@@ -892,6 +916,7 @@ private func energySlice(
 /// The fields of one operating-point node as its properties arrive.
 private struct PendingOperatingPoint {
   var point = DeviceTreeOperatingPoint()
+  var namedElectricalStart = 0
   var sawHz = false
   var sawVoltage = false
   var sawCurrent = false
@@ -907,8 +932,9 @@ private struct PendingOperatingPoint {
 /// node is. Returns the number of tables and of points kept.
 private func readOperatingTables<Tree: ByteSource>(
   _ tree: Tree, tables: UnsafeMutableBufferPointer<DeviceTreeOperatingTable>,
-  points: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>
-) -> Result<(Int, Int), DeviceTreeOperatingPointFailure> {
+  points: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>,
+  namedElectricals: UnsafeMutableBufferPointer<DeviceTreeOperatingPointNamedElectrical>
+) -> Result<(Int, Int, Int), DeviceTreeOperatingPointFailure> {
   var c = openTree(tree)
   var sawCPUs = false
   // The node whose own properties are arriving, and what they said so far.
@@ -924,7 +950,9 @@ private func readOperatingTables<Tree: ByteSource>(
   var pending: PendingOperatingPoint?
   var tableCount = 0
   var used = 0
+  var namedUsed = 0
   var tableStart = 0
+  var tableNamedStart = 0
   while !c.ended {
     let item = nextItem(tree, c: &c)
     guard !c.failed else { return .failure(.malformedTree) }
@@ -940,9 +968,14 @@ private func readOperatingTables<Tree: ByteSource>(
         // The first child of a table: its properties are complete.
         tableDepth = nodeDepth
         tableStart = used
+        tableNamedStart = namedUsed
       }
       if tableDepth != 0 {
-        if c.depth == tableDepth + 1 { pending = PendingOperatingPoint() }
+        if c.depth == tableDepth + 1 {
+          var point = PendingOperatingPoint()
+          point.namedElectricalStart = namedUsed
+          pending = point
+        }
         continue
       }
       nodeDepth = c.depth
@@ -1039,6 +1072,19 @@ private func readOperatingTables<Tree: ByteSource>(
           node.point.statedMicrowatts = total
         }
         node.sawPower = true
+      } else if let electricalKind = operatingPointNamedElectricalKind(tree, item) {
+        switch appendOperatingPointNamedElectrical(
+          tree, item, kind: electricalKind, into: namedElectricals,
+          first: node.namedElectricalStart, used: &namedUsed)
+        {
+        case .written:
+          node.point.namedElectricalStart = node.namedElectricalStart
+          node.point.namedElectricalCount += 1
+        case .malformed:
+          good = false
+        case .capacity:
+          return .failure(.capacity)
+        }
       } else if named("clock-latency-ns") {
         guard !node.sawLatency, let value = treeOneCell(tree, item) else {
           return .failure(.malformedTable)
@@ -1083,10 +1129,16 @@ private func readOperatingTables<Tree: ByteSource>(
           continue
         }
         tableStart = used
+        tableNamedStart = namedUsed
       } else if c.depth == tableDepth {
         guard let node = pending else { continue }
         pending = nil
-        guard node.enabled else { continue }
+        guard node.enabled else {
+          // Disabled points are no points in this CPU frequency surface;
+          // their named rows remain scratch and may be overwritten.
+          namedUsed = node.namedElectricalStart
+          continue
+        }
         // A table for something other than a clock rate (a performance
         // level) is not a CPU's frequency table.
         guard node.sawHz else { return .failure(.malformedTable) }
@@ -1103,6 +1155,7 @@ private func readOperatingTables<Tree: ByteSource>(
       // Nothing can name a table without a handle.
       guard let handle = nodeHandle else {
         used = tableStart
+        namedUsed = tableNamedStart
         continue
       }
       let slice = UnsafeMutableBufferPointer(rebasing: points[tableStart..<used])
@@ -1136,7 +1189,7 @@ private func readOperatingTables<Tree: ByteSource>(
   for index in kept.indices.dropFirst() where kept[index].handle == kept[index - 1].handle {
     return .failure(.malformedTable)
   }
-  return .success((tableCount, used))
+  return .success((tableCount, used, namedUsed))
 }
 
 /// Sort in place, allocating nothing, in n log n whatever the order.

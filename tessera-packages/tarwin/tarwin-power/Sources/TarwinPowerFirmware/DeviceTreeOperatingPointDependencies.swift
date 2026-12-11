@@ -23,7 +23,9 @@ import TarwinBoot
 /// exact 32-bit entries of `opp-peak-kBps` and `opp-avg-kBps`. The electrical
 /// positions and counts are likewise the exact flattened cells of
 /// `opp-microvolt`, `opp-microamp` and `opp-microwatt`; regulator grouping is
-/// resolved only when composition supplies the machine's supply count.
+/// resolved only when composition supplies the machine's supply count. Named
+/// electrical variants are separate immutable rows indexed by
+/// `namedElectricalStart` and `namedElectricalCount`.
 /// `clock-latency-ns`, `turbo-mode` and `opp-suspend` remain exact transition
 /// evidence rather than a programming policy, and `tableShared` is the
 /// containing table's exact `opp-shared` evidence. A point is malformed when it
@@ -61,6 +63,11 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
   /// Number of 32-bit `opp-microwatt` cells, zero when absent. Zero remains
   /// the binding's explicit not-required marker rather than a missing value.
   public let powerCount: UInt32
+  /// Start of this point's rows in the decoder's named-electrical table.
+  public let namedElectricalStart: Int
+  /// Number of contiguous named `opp-microvolt-*`, `opp-microamp-*` and
+  /// `opp-microwatt-*` property rows belonging to this point.
+  public let namedElectricalCount: Int
   /// `clock-latency-ns`; zero when absent.
   public let transitionLatencyNS: UInt32
   /// `turbo-mode`: a point above what the device sustains.
@@ -85,6 +92,7 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
     performanceLevel: UInt32?, voltageOffset: UInt64 = 0, voltageCount: UInt32 = 0,
     currentOffset: UInt64 = 0, currentCount: UInt32 = 0,
     powerOffset: UInt64 = 0, powerCount: UInt32 = 0,
+    namedElectricalStart: Int = 0, namedElectricalCount: Int = 0,
     transitionLatencyNS: UInt32 = 0, turbo: Bool = false, suspend: Bool = false,
     tableShared: Bool = false, supportedHardwareOffset: UInt64 = 0,
     supportedHardwareCount: UInt32 = 0, peakBandwidthOffset: UInt64 = 0,
@@ -105,6 +113,8 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
     self.currentCount = currentCount
     self.powerOffset = powerOffset
     self.powerCount = powerCount
+    self.namedElectricalStart = namedElectricalStart
+    self.namedElectricalCount = namedElectricalCount
     self.transitionLatencyNS = transitionLatencyNS
     self.turbo = turbo
     self.suspend = suspend
@@ -317,10 +327,13 @@ public struct DeviceTreeOperatingPointDependencyTables: Equatable, Sendable {
   public let pointCount: Int
   /// Initialized leading elements of `dependencies`.
   public let dependencyCount: Int
+  /// Initialized leading elements of `namedElectricals`.
+  public let namedElectricalCount: Int
 
-  public init(pointCount: Int, dependencyCount: Int) {
+  public init(pointCount: Int, dependencyCount: Int, namedElectricalCount: Int = 0) {
     self.pointCount = pointCount
     self.dependencyCount = dependencyCount
+    self.namedElectricalCount = namedElectricalCount
   }
 }
 
@@ -332,16 +345,17 @@ public enum DeviceTreeOperatingPointDependencyFailure: UInt8, Equatable, Sendabl
   /// An operating-point table or point repeats or misshapes `opp-hz`,
   /// `opp-level`, `opp-microvolt`, `opp-microamp`, `opp-microwatt`,
   /// `clock-latency-ns`, `turbo-mode`, `opp-suspend`, `opp-shared`,
-  /// `opp-supported-hw`, `opp-peak-kBps`, `opp-avg-kBps`, `phandle` or
-  /// `required-opps`, nests a table in a table, or two enabled or disabled
-  /// point nodes carry one nonzero phandle.
+  /// `opp-supported-hw`, `opp-peak-kBps`, `opp-avg-kBps`, a named
+  /// `opp-microvolt-*`, `opp-microamp-*` or `opp-microwatt-*` property,
+  /// `phandle` or `required-opps`, nests a table in a table, or two enabled
+  /// or disabled point nodes carry one nonzero phandle.
   case malformedPoint = 2
   /// An enabled source names no valid enabled target, names a target in its
   /// own table, repeats a target table in one property, or uses an invalid
   /// phandle.
   case malformedReference = 3
-  /// The caller's point, dependency, scratch-dependency or node-depth storage
-  /// is too small.
+  /// The caller's point, dependency, scratch-dependency, node-depth or
+  /// named-electrical storage is too small.
   case capacity = 4
 }
 
@@ -378,6 +392,8 @@ public struct DeviceTreeOperatingPointScanFrame {
   var powerOffset: UInt64 = 0
   var powerCount: UInt32 = 0
   var sawPower = false
+  var namedElectricalStart = 0
+  var namedElectricalCount = 0
   var transitionLatencyNS: UInt32 = 0
   var sawLatency = false
   var turbo = false
@@ -403,6 +419,7 @@ public struct DeviceTreeOperatingPointScanFrame {
 private struct OperatingPointScanCounts {
   var points = 0
   var dependencies = 0
+  var namedElectricals = 0
 }
 
 private func operatingPointPosition(
@@ -529,6 +546,8 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
   _ tree: Tree,
   scratchNodes: UnsafeMutableBufferPointer<DeviceTreeOperatingPointScanFrame>,
   writePoints: UnsafeMutableBufferPointer<DeviceTreeOperatingPointNode>?,
+  namedElectricals: UnsafeMutableBufferPointer<DeviceTreeOperatingPointNamedElectrical>?,
+  overwriteNamedElectricals: Bool,
   resolveAgainst nodes: UnsafeBufferPointer<DeviceTreeOperatingPointNode>?,
   writeDependencies: UnsafeMutableBufferPointer<DeviceTreeOperatingPointDependency>?
 ) -> Result<OperatingPointScanCounts, DeviceTreeOperatingPointDependencyFailure> {
@@ -545,6 +564,7 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
       scratchNodes[depth] = DeviceTreeOperatingPointScanFrame()
       scratchNodes[depth].nameOffset = item.nameAt
       scratchNodes[depth].nameLength = item.nameLength
+      scratchNodes[depth].namedElectricalStart = counts.namedElectricals
       depth += 1
 
     case 3:
@@ -636,6 +656,21 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
         scratchNodes[depth - 1].sawPower = true
         scratchNodes[depth - 1].powerOffset = item.valueAt
         scratchNodes[depth - 1].powerCount = UInt32(item.valueLength / 4)
+      } else if let electricalKind = operatingPointNamedElectricalKind(tree, item),
+        let namedRows = namedElectricals
+      {
+        switch appendOperatingPointNamedElectrical(
+          tree, item, kind: electricalKind, into: namedRows,
+          first: scratchNodes[depth - 1].namedElectricalStart,
+          used: &counts.namedElectricals, overwrite: overwriteNamedElectricals)
+        {
+        case .written:
+          scratchNodes[depth - 1].namedElectricalCount += 1
+        case .malformed:
+          return .failure(.malformedPoint)
+        case .capacity:
+          return .failure(.capacity)
+        }
       } else if named("clock-latency-ns") {
         guard !scratchNodes[depth - 1].sawLatency, let value = treeOneCell(tree, item)
         else { return .failure(.malformedPoint) }
@@ -719,6 +754,8 @@ private func scanOperatingPointSurface<Tree: ByteSource>(
             currentCount: frame.currentCount,
             powerOffset: frame.powerOffset,
             powerCount: frame.powerCount,
+            namedElectricalStart: frame.namedElectricalStart,
+            namedElectricalCount: frame.namedElectricalCount,
             transitionLatencyNS: frame.transitionLatencyNS,
             turbo: frame.turbo,
             suspend: frame.suspend,
@@ -800,7 +837,10 @@ private func sortOperatingPointNodes(
 /// unknown targets resolve by binary search rather than by rescans. A
 /// validation pass then writes dependencies to `scratchDependencies` and
 /// enforces the binding's rules before the final pass writes the immutable
-/// output rows. `scratchDependencies` must have at least `dependencies`'s
+/// output rows. Named electrical rows are collected by the count pass and
+/// deterministically overwritten once by the point-writing pass; dependency
+/// passes use the already validated namespace and do not rewrite them.
+/// `scratchDependencies` must have at least `dependencies`'s
 /// capacity and both dependency buffers must be distinct, pinned storage. On
 /// failure no returned count publishes any prefix; callers discard all output.
 ///
@@ -811,7 +851,12 @@ private func sortOperatingPointNodes(
 /// validated, matching the rest of the firmware-link surfaces. Frequency,
 /// performance level and peak bandwidth are preserved as independent exact
 /// identities; average bandwidth is valid only with peak bandwidth and the
-/// same path count. Actuation and transition ordering remain machine
+/// same path count. Named electrical properties are exact immutable rows in
+/// `namedElectricals`, contiguous per point; because silently dropping one
+/// could choose the wrong electrical regime, insufficient storage is a
+/// capacity failure rather than omission. `electricalEvidence` applies the
+/// binding's per-point named/unnamed fallback independently for voltage,
+/// current and power. Actuation and transition ordering remain machine
 /// composition: this decoder reports exact firmware evidence, not a voltage,
 /// frequency, bandwidth or power-domain programming sequence.
 public func deviceTreeOperatingPointDependencies<Tree: ByteSource>(
@@ -819,32 +864,40 @@ public func deviceTreeOperatingPointDependencies<Tree: ByteSource>(
   points: UnsafeMutableBufferPointer<DeviceTreeOperatingPointNode>,
   dependencies: UnsafeMutableBufferPointer<DeviceTreeOperatingPointDependency>,
   scratchDependencies: UnsafeMutableBufferPointer<DeviceTreeOperatingPointDependency>,
-  scratchNodes: UnsafeMutableBufferPointer<DeviceTreeOperatingPointScanFrame>
+  scratchNodes: UnsafeMutableBufferPointer<DeviceTreeOperatingPointScanFrame>,
+  namedElectricals: UnsafeMutableBufferPointer<DeviceTreeOperatingPointNamedElectrical> =
+    UnsafeMutableBufferPointer(start: nil, count: 0)
 ) -> Result<DeviceTreeOperatingPointDependencyTables, DeviceTreeOperatingPointDependencyFailure> {
   guard scratchDependencies.count >= dependencies.count else { return .failure(.capacity) }
 
   let countScan = scanOperatingPointSurface(
     tree, scratchNodes: scratchNodes,
     writePoints: nil as UnsafeMutableBufferPointer<DeviceTreeOperatingPointNode>?,
+    namedElectricals: namedElectricals, overwriteNamedElectricals: false,
     resolveAgainst: nil as UnsafeBufferPointer<DeviceTreeOperatingPointNode>?,
     writeDependencies: nil as UnsafeMutableBufferPointer<DeviceTreeOperatingPointDependency>?)
   let pointCount: Int
+  let namedCount: Int
   switch countScan {
   case .failure(let failure): return .failure(failure)
   case .success(let counts):
     guard counts.points <= points.count else { return .failure(.capacity) }
     pointCount = counts.points
+    namedCount = counts.namedElectricals
   }
 
   let pointWriteScan = scanOperatingPointSurface(
     tree, scratchNodes: scratchNodes,
     writePoints: points,
+    namedElectricals: namedElectricals, overwriteNamedElectricals: true,
     resolveAgainst: nil as UnsafeBufferPointer<DeviceTreeOperatingPointNode>?,
     writeDependencies: nil as UnsafeMutableBufferPointer<DeviceTreeOperatingPointDependency>?)
   switch pointWriteScan {
   case .failure(let failure): return .failure(failure)
   case .success(let counts):
-    guard counts.points == pointCount else { return .failure(.malformedTree) }
+    guard counts.points == pointCount, counts.namedElectricals == namedCount else {
+      return .failure(.malformedTree)
+    }
   }
 
   let writtenPoints = UnsafeMutableBufferPointer(rebasing: points[0..<pointCount])
@@ -860,6 +913,7 @@ public func deviceTreeOperatingPointDependencies<Tree: ByteSource>(
   let dependencyCountScan = scanOperatingPointSurface(
     tree, scratchNodes: scratchNodes,
     writePoints: nil as UnsafeMutableBufferPointer<DeviceTreeOperatingPointNode>?,
+    namedElectricals: nil, overwriteNamedElectricals: false,
     resolveAgainst: sortedPoints,
     writeDependencies: scratchDependencies)
   let dependencyCount: Int
@@ -872,6 +926,7 @@ public func deviceTreeOperatingPointDependencies<Tree: ByteSource>(
   let dependencyWriteScan = scanOperatingPointSurface(
     tree, scratchNodes: scratchNodes,
     writePoints: nil as UnsafeMutableBufferPointer<DeviceTreeOperatingPointNode>?,
+    namedElectricals: nil, overwriteNamedElectricals: false,
     resolveAgainst: sortedPoints,
     writeDependencies: dependencies)
   switch dependencyWriteScan {
@@ -882,5 +937,6 @@ public func deviceTreeOperatingPointDependencies<Tree: ByteSource>(
 
   return .success(
     DeviceTreeOperatingPointDependencyTables(
-      pointCount: pointCount, dependencyCount: dependencyCount))
+      pointCount: pointCount, dependencyCount: dependencyCount,
+      namedElectricalCount: namedCount))
 }

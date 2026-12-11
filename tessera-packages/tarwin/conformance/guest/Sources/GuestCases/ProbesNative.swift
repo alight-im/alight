@@ -1,10 +1,13 @@
 import GuestPlatform
 import GuestSuite
 import Synchronization
+import TarwinCallKernel
 import TarwinObject
 import TarwinProbe
 import TarwinProbeEntries
+import TarwinProbeKernel
 import TarwinProbeVerified
+import TarwinSync
 import TarwinSyscall
 
 // On-target cases of the §34.1 Probes suite that enter compiled probes
@@ -1012,6 +1015,11 @@ private func isWrongHook(_ result: ProbeHitResult) -> Bool {
   return false
 }
 
+private func isBudgetExceeded(_ result: ProbeHitResult) -> Bool {
+  if case .budgetExceeded = result { return true }
+  return false
+}
+
 /// Arms the compiled record probe of `hook` at a hook point of that family
 /// and hits it with `count` contexts of the site; `context(n)` is the n-th.
 /// The point is armed with the cost the verifier proved. The instruction
@@ -1657,6 +1665,210 @@ private let signedEd25519PublicKeyBytes = 32
 private let signedMLDSA65PublicKeyBytes = 1952
 private let signedPublicIdentityBytes = signedEd25519PublicKeyBytes + signedMLDSA65PublicKeyBytes
 
+// The controlled counter source used to exercise production metered-hit
+// wiring on target. It is deliberately exact rather than a substitute hardware
+// PMU: every read is counted, monotonically advances the selected CPU by the
+// case's configured step, and is bound to the canonical meter-evidence object.
+// The integration under test therefore decides admission, evidence identity,
+// first-sample reuse and budget enforcement through the same production code a
+// kernel uses with its architecture counter reader. Hardware counter
+// programming itself remains the architecture probe's evidence.
+nonisolated(unsafe) private var conformanceMeterStep: UInt64 = 0
+nonisolated(unsafe) private var conformanceMeterReads: UInt64 = 0
+nonisolated(unsafe) private var conformanceMeter0: UInt64 = 0
+nonisolated(unsafe) private var conformanceMeter1: UInt64 = 0
+nonisolated(unsafe) private var conformanceMeter2: UInt64 = 0
+nonisolated(unsafe) private var conformanceMeter3: UInt64 = 0
+
+private func resetConformanceMeter(step: UInt64) {
+  conformanceMeterStep = step
+  conformanceMeterReads = 0
+  conformanceMeter0 = 0
+  conformanceMeter1 = 0
+  conformanceMeter2 = 0
+  conformanceMeter3 = 0
+}
+
+private func conformanceProbeMeterRead(_ owner: UnsafeRawPointer?, _ cpu: UInt64) -> UInt64 {
+  conformanceMeterReads &+= 1
+  switch cpu {
+  case 0:
+    conformanceMeter0 &+= conformanceMeterStep
+    return conformanceMeter0
+  case 1:
+    conformanceMeter1 &+= conformanceMeterStep
+    return conformanceMeter1
+  case 2:
+    conformanceMeter2 &+= conformanceMeterStep
+    return conformanceMeter2
+  default:
+    conformanceMeter3 &+= conformanceMeterStep
+    return conformanceMeter3
+  }
+}
+
+private func probeIntegrationSlab<T: ~Copyable>(
+  _ blocks: inout Blocks, _ type: T.Type, _ count: Int
+) -> UnsafeMutableBufferPointer<T> {
+  let raw = blocks.take(
+    count &* MemoryLayout<T>.stride, alignment: MemoryLayout<T>.alignment)
+  let typed = raw.baseAddress!.bindMemory(to: T.self, capacity: count)
+  return UnsafeMutableBufferPointer(start: typed, count: count)
+}
+
+private func probeIntegrationObject<T: ~Copyable>(
+  _ blocks: inout Blocks, _ type: T.Type
+) -> UnsafeMutablePointer<T> {
+  blocks.take(MemoryLayout<T>.size, alignment: MemoryLayout<T>.alignment).baseAddress!
+    .bindMemory(to: T.self, capacity: 1)
+}
+
+private func installProbeIntegrationQueue(_ blocks: inout Blocks) -> UnsafePointer<AddressQueue>? {
+  let buckets = probeIntegrationSlab(&blocks, AddressBucket.self, 1)
+  let sleepers = probeIntegrationSlab(&blocks, AddressSleeper.self, 1)
+  for index in buckets.indices { buckets.baseAddress!.advanced(by: index).initialize(to: AddressBucket()) }
+  for index in sleepers.indices { sleepers.baseAddress!.advanced(by: index).initialize(to: AddressSleeper()) }
+  guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096)
+  else { return nil }
+  return UnsafePointer(blocks.place(queue))
+}
+
+private func installProbeIntegrationMeters(
+  _ blocks: inout Blocks
+) -> UnsafeMutablePointer<ProbeInstructionMeters>? {
+  guard let layout = ProbeInstructionMeterStorageLayout(cpus: kernelCpus) else { return nil }
+  let backing = blocks.take(layout.totalBytes, alignment: 4096)
+  let object = probeIntegrationObject(&blocks, ProbeInstructionMeters.self)
+  return layout.install(storage: backing, metersAt: object)
+}
+
+/// A backing that fails closed if probe attach machinery ever consumes it.
+/// The signed-native case uses `VerifiedProbeKernelIntegration` for hook hits;
+/// metered hits inspect the verifier only as the pinned boot object whose
+/// capacity was validated with the probe space and never perform attach-time
+/// sealing or pinning. Keeping this backing incapable preserves that boundary
+/// instead of pretending the flat conformance image has W^X page control.
+private struct FailClosedProbeBacking: ProbeVerifiedBacking {
+  func sealVerifiedProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool { false }
+  func unsealVerifiedProbeText(_ text: UnsafeMutableRawBufferPointer) {}
+  func sealVerifiedProbeHelperVector(_ page: UnsafeMutableRawBufferPointer) -> Bool { false }
+  func unsealVerifiedProbeHelperVector(_ page: UnsafeMutableRawBufferPointer) {}
+  func pinVerifiedProbeMap(
+    _ memory: UnsafePointer<ObjectHeader>, bytes: UInt64
+  ) -> ProbeMapMemory? { nil }
+  func unpinVerifiedProbeMap(_ token: UInt64) {}
+  func verifiedProbeMapKey() -> (UInt64, UInt64) { (0, 0) }
+  func verifiedProbeStackProtection() -> (guard: UInt64, failure: UInt64) {
+    (probeVectorStackGuard, probeVectorStackFailure)
+  }
+  func verifiedProbeInstructionMetersArmed(cpus: UInt64) -> Bool { false }
+}
+
+/// The smallest real object/resource/probe-space composition sufficient for
+/// production verified-probe integration. It uses the production storage
+/// layouts rather than fabricating `KernelProbeSpace` bytes, so the on-target
+/// hit validates the same CPU-population and image-capacity composition rules
+/// as a kernel boot.
+private struct SignedProbeIntegrationFixture {
+  let probes: UnsafePointer<KernelProbeSpace>
+  let meters: UnsafeMutablePointer<ProbeInstructionMeters>
+  let spareMeters: UnsafeMutablePointer<ProbeInstructionMeters>
+  let meterSource: ProbeInstructionMeterSource
+  let spareMeterSource: ProbeInstructionMeterSource
+
+  init?(
+    _ blocks: inout Blocks, architecture: ProbeArchitecture, hardening: UInt64,
+    maximumImageBytes: UInt64
+  ) {
+    let signatureBytes = ProbeDeviceSignatureLayout.bytes
+    guard maximumImageBytes != 0,
+      maximumImageBytes <= UInt64.max - signatureBytes
+    else { return nil }
+    let needed = maximumImageBytes + signatureBytes
+    let page = UInt64(4096)
+    guard needed <= UInt64.max - (page - 1) else { return nil }
+    var imageSlotBytes = (needed + page - 1) / page * page
+    if imageSlotBytes < 8192 { imageSlotBytes = 8192 }
+    guard imageSlotBytes <= UInt64(Int.max) else { return nil }
+
+    let koids = blocks.place(KoidSource())
+    guard let addressWaits = installProbeIntegrationQueue(&blocks),
+      let objectWaits = installProbeIntegrationQueue(&blocks)
+    else { return nil }
+    let readers = probeIntegrationSlab(&blocks, EpochReaderSlot.self, Int(kernelCpus))
+    for index in readers.indices {
+      readers.baseAddress!.advanced(by: index).initialize(to: EpochReaderSlot())
+    }
+    guard let objectSpace = KernelObjectSpace(
+      koids: UnsafePointer(koids), readers: readers,
+      addressWaits: addressWaits, objectWaits: objectWaits,
+      eventSlots: probeIntegrationSlab(&blocks, EventSlot.self, 1),
+      eventHeaders: probeIntegrationSlab(&blocks, ObjectHeader.self, 2),
+      eventRecords: probeIntegrationSlab(&blocks, EventEndpoints.self, 1),
+      eventIndex: probeIntegrationSlab(&blocks, Int.self, 1),
+      waitPins: probeIntegrationSlab(&blocks, WaitPin.self, 1),
+      pinIndex: probeIntegrationSlab(&blocks, Int.self, 1))
+    else { return nil }
+    let objects = blocks.place(objectSpace)
+
+    let resourceSlots = probeIntegrationSlab(
+      &blocks, ResourceSlot.self, TarwinResourceKind.kindCount)
+    for index in resourceSlots.indices {
+      resourceSlots.baseAddress!.advanced(by: index).initialize(to: ResourceSlot())
+    }
+    guard var resourceDirectory = ResourceDirectory(slots: resourceSlots),
+      let resourceHeader = ObjectHeader(
+        source: koids.pointee, ownerJob: 1, kind: TarwinKind.resource,
+        maximumRights: ResourceDirectory.maximumRights)
+    else { return nil }
+    let probeResource = blocks.place(resourceHeader)
+    guard resourceDirectory.register(probeResource.pointee, kind: .probe) == .created
+    else { return nil }
+    resourceDirectory.seal()
+    let resources = blocks.place(resourceDirectory)
+
+    guard let probeLayout = ProbeKernelStorageLayout(
+      probeSlots: 1, imageSlotBytes: Int(imageSlotBytes), hookPointCapacity: 1)
+    else { return nil }
+    let probeBacking = blocks.take(probeLayout.totalBytes, alignment: 4096)
+    let hookDirectory = probeIntegrationObject(&blocks, ProbeHookDirectory.self)
+    let probeSpaceObject = probeIntegrationObject(&blocks, KernelProbeSpace.self)
+    let policy = ProbeKernelPolicy(
+      architecture: architecture, hardening: hardening, train: signedProbeTrain,
+      cpus: kernelCpus, byteQuota: signedMapByteQuota)
+    guard probeLayout.install(
+      storage: probeBacking, hookDirectoryAt: hookDirectory,
+      probeSpaceAt: probeSpaceObject, objects: UnsafePointer(objects),
+      koids: UnsafePointer(koids), resources: UnsafePointer(resources), policy: policy),
+      let meterObject = installProbeIntegrationMeters(&blocks),
+      let spareMeterObject = installProbeIntegrationMeters(&blocks)
+    else { return nil }
+    probes = UnsafePointer(probeSpaceObject)
+    meters = meterObject
+    spareMeters = spareMeterObject
+    meterSource = ProbeInstructionMeterSource(
+      evidence: UnsafePointer(meterObject), owner: nil, reader: conformanceProbeMeterRead)
+    spareMeterSource = ProbeInstructionMeterSource(
+      evidence: UnsafePointer(spareMeterObject), owner: nil, reader: conformanceProbeMeterRead)
+  }
+
+  func armMeters() -> Bool {
+    var firstArmed = false
+    var secondArmed = false
+    if case .armed(let newly) = meters.pointee.armAll({ _ in true }) {
+      firstArmed = newly == kernelCpus
+    }
+    if case .armed(let newly) = spareMeters.pointee.armAll({ _ in true }) {
+      secondArmed = newly == kernelCpus
+    }
+    return firstArmed && secondArmed
+      && meterSource.admissionArmed && spareMeterSource.admissionArmed
+  }
+}
+
+private typealias SignedProbeIntegration = VerifiedProbeKernelIntegration<
+  SignedProbeTrust, FailClosedProbeBacking>
+
 nonisolated(unsafe) private var signedTrustLocal = true
 nonisolated(unsafe) private var signedTrustKeyRevoked = false
 nonisolated(unsafe) private var signedTrustImageRevoked = false
@@ -1711,7 +1923,7 @@ private typealias SignedProbeVerifier = ProbeSignatureVerifier<SignedProbeTrust>
 
 private func installSignedVerifier(
   _ blocks: inout Blocks, maximumImageBytes: UInt64
-) -> UnsafePointer<SignedProbeVerifier>? {
+) -> UnsafeMutablePointer<SignedProbeVerifier>? {
   guard let layout = ProbeVerificationStorageLayout<SignedProbeTrust>(maximumImageBytes: maximumImageBytes)
   else { return nil }
   let backing = blocks.take(layout.totalBytes, alignment: 4096)
@@ -1720,7 +1932,7 @@ private func installSignedVerifier(
   ).baseAddress!.bindMemory(to: SignedProbeVerifier.self, capacity: 1)
   guard layout.install(storage: backing, verifierAt: object, trust: SignedProbeTrust()) != nil
   else { return nil }
-  return UnsafePointer(object)
+  return object
 }
 
 private let signedArrayShape = ProbeMapShape(kind: .arrayMap, capacity: 64, elementSize: 8)
@@ -1824,9 +2036,21 @@ private func signedNative(_ checks: inout Observations) {
   guard wire.count > Int(ProbeDeviceSignatureLayout.bytes),
     let parts = splitProbeAttachWire(wire),
     let verifier = installSignedVerifier(&blocks, maximumImageBytes: UInt64(parts.image.count)),
-    installDispatcher(&blocks)
+    installDispatcher(&blocks), let dispatcher,
+    let integrationFixture = SignedProbeIntegrationFixture(
+      &blocks, architecture: architecture, hardening: hardening,
+      maximumImageBytes: UInt64(parts.image.count))
   else {
-    checks.fail("the signed probe wire, verifier and dispatcher are set up")
+    checks.fail("the signed probe wire, verifier, dispatcher and probe space are set up")
+    return
+  }
+  let integrationBacking = blocks.place(FailClosedProbeBacking())
+  guard let integration = SignedProbeIntegration(
+    probes: integrationFixture.probes, verifier: verifier,
+    backing: UnsafePointer(integrationBacking), dispatcher: UnsafePointer(dispatcher),
+    instructionMeters: UnsafePointer(integrationFixture.meters))
+  else {
+    checks.fail("the exact verified probe integration is constructed")
     return
   }
 
@@ -1977,8 +2201,64 @@ private func signedNative(_ checks: inout Observations) {
     checks.fail("the signed probe's tracepoint context is made")
     return
   }
-  let verdict = hit(loadedImage, cpu: 0, context)
-  checks.expect(verdict == noVerdict, "the admitted signed probe returns its source's verdict")
+  guard let hookPointValue = ProbeHookPoint(
+    identifier: signedProbeHookIdentifier, hook: .tracepoint)
+  else {
+    checks.fail("the signed probe's hook point is made")
+    return
+  }
+  let hookPoint = blocks.place(hookPointValue)
+  guard hookPoint.pointee.claim(image: loadedImage),
+    hookPoint.pointee.arm(image: loadedImage, worstCaseCost: image.manifest.worstCaseCost)
+  else {
+    checks.fail("the admitted signed image is armed at its signed hook")
+    return
+  }
+  let meteredCpu: UInt64 = 2
+
+  // Before the canonical evidence object records every CPU's boot-persistent
+  // meter, production integration fails closed without one counter read and
+  // without entering the image. This is the composition hole an uncontrolled
+  // zero-returning meter closure cannot expose.
+  resetConformanceMeter(step: image.manifest.worstCaseCost)
+  actingCpu = meteredCpu
+  let unmetered = integration.meteredHit(
+    point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
+    meterSource: integrationFixture.meterSource)
+  checks.expect(
+    isBudgetExceeded(unmetered) && conformanceMeterReads == 0
+      && allZero(maps.arrayBytes) && maps.ring.pointee.head == 0,
+    "missing meter evidence closes the signed hook before entry")
+
+  guard integrationFixture.armMeters() else {
+    checks.fail("the exact per-CPU instruction-meter evidence is armed")
+    return
+  }
+
+  // The positive hit runs through VerifiedProbeKernelIntegration.meteredHit:
+  // exact evidence identity, constant-time admission, first-sample reuse,
+  // publication, the production dispatcher and the signed instruction bound.
+  // The controlled reader advances by the verified cost on each read, so this
+  // hit is exactly at the admitted boundary.
+  resetConformanceMeter(step: image.manifest.worstCaseCost)
+  actingCpu = meteredCpu
+  let metered = integration.meteredHit(
+    point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
+    meterSource: integrationFixture.meterSource)
+  checks.expect(
+    isNone(metered) && conformanceMeterReads == 2,
+    "the signed probe completes through production metered integration at its exact cost")
+
+  // Equally complete evidence of another object is not evidence for this
+  // composition. Identity is checked before admission or image entry.
+  resetConformanceMeter(step: image.manifest.worstCaseCost)
+  actingCpu = meteredCpu
+  let wrongEvidence = integration.meteredHit(
+    point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
+    meterSource: integrationFixture.spareMeterSource)
+  checks.expect(
+    isBudgetExceeded(wrongEvidence) && conformanceMeterReads == 0,
+    "meter evidence of another object is refused before entry")
 
   let array = maps.arrayBytes
   var arrayMatches = true
@@ -2037,6 +2317,32 @@ private func signedNative(_ checks: inout Observations) {
       && maps.ringWord(slot: 0, word: 1) == 120 && unusedRingSlotsZero,
     "the signed probe publishes exactly its source's ring record")
   checks.expect(maps.guardsIntact, "the signed probe wrote no byte outside its maps")
+
+  // Meter enforcement remains exact above the signed boundary. The probe is
+  // entered because its opening meter sample is valid; its instruction charge
+  // is rejected when the closing sample passes the signed cost. This ordering
+  // is the production fast path rather than a hook-local meter closure.
+  resetConformanceMeter(step: image.manifest.worstCaseCost &+ 1)
+  actingCpu = meteredCpu
+  let overBudget = integration.meteredHit(
+    point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
+    meterSource: integrationFixture.meterSource)
+  checks.expect(
+    isBudgetExceeded(overBudget) && conformanceMeterReads == 2
+      && hookPoint.pointee.failureCount == 1,
+    "one instruction beyond the signed cost is a counted failed hit")
+
+  checks.expect(
+    hookPoint.pointee.unpublishAndDrain(image: loadedImage),
+    "the signed probe drains from its hook exactly once")
+  resetConformanceMeter(step: image.manifest.worstCaseCost)
+  actingCpu = meteredCpu
+  let inactive = integration.meteredHit(
+    point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
+    meterSource: integrationFixture.meterSource)
+  checks.expect(
+    isInactive(inactive) && conformanceMeterReads == 0,
+    "the unarmed production fast path performs no counter read")
 }
 
 /// §34.1 `probes.resource`: native attach authority is the exact registered
