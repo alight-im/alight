@@ -77,8 +77,9 @@ public struct DeepParavirtualProcessCPUAccountingRemote {
 /// `now` is the scheduler/clock serialization instant. Its monotonic field
 /// is both the charge-cursor sample instant and the real-time base used for
 /// the conservative CPU-time checkpoint conversion. The function validates
-/// that `source` is the lane's Monotonic registration before sampling any
-/// host evidence. A wrong key consequently mutates neither the charge lane,
+/// that `source` is the lane's live Monotonic registration for exactly this
+/// queue before sampling any host evidence. A wrong or identity-mismatched
+/// key consequently mutates neither the charge lane,
 /// deadline center nor comparator.
 ///
 /// If the thread clock cannot be sampled — torn steal evidence, terminal
@@ -95,7 +96,7 @@ public func deepPublishParavirtualThreadCPUAccountingAndReplan<Hardware: DeepDea
   at now: SystemTime, clock: SystemClocks, hardware: inout Hardware,
   barrier: () -> Void
 ) -> DeepParavirtualThreadCPUAccounting {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepParavirtualThreadCPUAccounting(
       consumedCPUTime: nil,
       replan: DeepTimerReplanResult(mutation: false, comparator: nil))
@@ -111,7 +112,8 @@ public func deepPublishParavirtualThreadCPUAccountingAndReplan<Hardware: DeepDea
 /// Sample one thread's paravirtual CPU clock, project its queue into a lane
 /// from a CPU other than the lane owner and produce exact owner-kick evidence
 /// in the same serialized operation. The center key is validated before any
-/// host steal record is sampled. Missing or torn charge evidence publishes
+/// host steal record is sampled; identity mismatch is rejected by the same
+/// pre-sampling proof. Missing or torn charge evidence publishes
 /// explicit unavailability for a nonempty queue, and that uncertainty is part
 /// of the returned kick decision rather than a hidden stale compare.
 ///
@@ -126,7 +128,7 @@ public func deepPublishParavirtualThreadCPUAccountingAndRemoteNeed(
   at now: SystemTime, clock: SystemClocks, counter: UInt64,
   barrier: () -> Void
 ) -> DeepParavirtualThreadCPUAccountingRemote {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepParavirtualThreadCPUAccountingRemote(
       consumedCPUTime: nil,
       remote: DeepTimerRemoteResult(mutation: false, need: nil))
@@ -172,8 +174,8 @@ public func deepPublishParavirtualThreadCPUAccountingAndReplanInterrupts<Hardwar
 /// total and active-consumer count in `sample` are coherent across virtual
 /// CPUs. Inactive lanes are not advanced merely to produce the projection;
 /// their idle or kernel-only intervals remain for the scheduler boundary
-/// that owns them. Wrong center registrations are rejected before host
-/// evidence is sampled. Missing or corrupt evidence publishes explicit
+/// that owns them. Wrong or identity-mismatched center registrations are
+/// rejected before host evidence is sampled. Missing or corrupt evidence publishes explicit
 /// unavailability for a nonempty queue, never a stale concrete deadline.
 @_semantics("tarwin.context.any")
 public func deepPublishParavirtualProcessCPUAccountingAndReplan<Hardware: DeepDeadlineTimerHardware>(
@@ -182,7 +184,7 @@ public func deepPublishParavirtualProcessCPUAccountingAndReplan<Hardware: DeepDe
   process: borrowing ProcessCPUTime, at now: SystemTime,
   clock: SystemClocks, hardware: inout Hardware, barrier: () -> Void
 ) -> DeepParavirtualProcessCPUAccounting {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepParavirtualProcessCPUAccounting(
       sample: nil,
       replan: DeepTimerReplanResult(mutation: false, comparator: nil))
@@ -199,8 +201,8 @@ public func deepPublishParavirtualProcessCPUAccountingAndReplan<Hardware: DeepDe
 /// other than the lane owner and produce exact owner-kick evidence in the same
 /// serialized operation. Active lanes are sampled at exactly `now.monotonic`,
 /// so consumed nanoseconds and active-consumer count remain one accounting
-/// instant through the division. Wrong center keys are refused before host
-/// evidence is sampled; torn evidence publishes uncertainty rather than
+/// instant through the division. Wrong or identity-mismatched center keys
+/// are refused before host evidence is sampled; torn evidence publishes uncertainty rather than
 /// preserving stale concrete deadline evidence.
 @_semantics("tarwin.context.any")
 public func deepPublishParavirtualProcessCPUAccountingAndRemoteNeed(
@@ -209,7 +211,7 @@ public func deepPublishParavirtualProcessCPUAccountingAndRemoteNeed(
   process: borrowing ProcessCPUTime, at now: SystemTime,
   clock: SystemClocks, counter: UInt64, barrier: () -> Void
 ) -> DeepParavirtualProcessCPUAccountingRemote {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepParavirtualProcessCPUAccountingRemote(
       sample: nil,
       remote: DeepTimerRemoteResult(mutation: false, need: nil))

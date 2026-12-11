@@ -552,12 +552,14 @@ public func checkDeepTimerLaneInterruptInstance(
       if laneCancelled.mutation { seen += 32 }
     }
   }
-  if let cpuSource = lane.registerDeadlineSource(token: 9, domain: .monotonic) {
+  if let threadCPUSource = lane.registerDeadlineSource(token: 5, domain: .monotonic),
+    let processCPUSource = lane.registerDeadlineSource(token: 7, domain: .monotonic)
+  {
     let now = SystemTime(monotonic: 0, boot: 0, utc: nil)
     if threadCPUQueue.arm(
       deadline: 1_000, consumedCPUTime: 100, at: now, tolerance: .strict, cookie: 9) != nil {
       let threadPublication = threadCPUQueue.publishAccountingAndReplanInterrupts(
-        into: &lane, key: cpuSource, consumedCPUTime: 100,
+        into: &lane, key: threadCPUSource, consumedCPUTime: 100,
         at: now, clock: clock, hardware: &hardware, mask: mask, restore: restore)
       if threadPublication.mutation { seen += 64 }
     }
@@ -565,7 +567,7 @@ public func checkDeepTimerLaneInterruptInstance(
     if processCPUQueue.arm(
       deadline: 1_000, sample: processSample, at: now, tolerance: .strict, cookie: 10) != nil {
       let processPublication = processCPUQueue.publishAccountingAndReplanInterrupts(
-        into: &lane, key: cpuSource, sample: processSample,
+        into: &lane, key: processCPUSource, sample: processSample,
         at: now, clock: clock, hardware: &hardware, mask: mask, restore: restore)
       if processPublication.mutation { seen += 128 }
     }

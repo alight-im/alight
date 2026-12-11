@@ -86,6 +86,15 @@ struct DeepCPUTimerQueueCore: ~Copyable {
   @_semantics("tarwin.context.any")
   var queueIdentity: UInt64 { timers.queueIdentity }
 
+  /// Whether `key` is the live Monotonic registration positively naming this
+  /// exact queue. Every mutation-and-projection composition proves this
+  /// before touching queue state so a same-domain registration belonging to
+  /// another owner cannot carry its CPU-time checkpoint.
+  @_semantics("tarwin.context.any")
+  func registrationMatches(lane: borrowing DeepTimerLane, key: DeepDeadlineKey) -> Bool {
+    deepCPUAccountingRegistrationMatches(lane: lane, source: key, queue: timers)
+  }
+
   @_semantics("tarwin.context.any")
   func canAcceptAllTimersForCPUOffline(
     from source: borrowing DeepCPUTimerQueueCore
@@ -215,7 +224,9 @@ struct DeepCPUTimerQueueCore: ~Copyable {
 /// identity. It never programs a system-sleep wake: ThreadCpu cannot advance
 /// while the machine is asleep. Its center registration is Monotonic because
 /// the conversion is only an architectural retest instant; delivery retests
-/// the consumed CPU clock itself.
+/// the consumed CPU clock itself. A lane registration publishes this queue
+/// only when the registration token is the queue's own nonzero construction
+/// identity.
 ///
 /// Serialize mutation, accounting samples, draining, publication and
 /// comparator repair with the per-CPU lane the queue is published into.
@@ -244,9 +255,9 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
   @_semantics("tarwin.context.any")
   public var count: Int { core.count }
 
-  /// The nonzero construction identity of this exact queue. CPU-offline
-  /// ownership-transfer bindings use it as positive evidence that the queue
-  /// they move is the queue their lane registration names.
+  /// The nonzero construction identity of this exact queue. Projection and
+  /// ownership-transfer compositions use it as positive evidence that the
+  /// queue they publish or move is the queue their lane registration names.
   @_semantics("tarwin.context.any")
   public var queueIdentity: UInt64 { core.queueIdentity }
 
@@ -279,14 +290,15 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
   }
 
   /// Publish the current accounting conversion into a lane. `key` must be a
-  /// live Monotonic registration owned by the CPU-time accounting subsystem.
+  /// live Monotonic registration whose token is this queue's nonzero
+  /// construction identity.
   @_semantics("tarwin.context.any")
   @discardableResult
   public func publishAccounting(
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     consumedCPUTime: UInt64?, at now: SystemTime
   ) -> Bool {
-    guard lane.deadlineSourceDomain(key) == .monotonic else { return false }
+    guard core.registrationMatches(lane: lane, key: key) else { return false }
     return lane.publishDeadlineSource(
       key, publication: publication(consumedCPUTime: consumedCPUTime, at: now))
   }
@@ -300,7 +312,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     consumedCPUTime: UInt64?, at now: SystemTime,
     clock: SystemClocks, hardware: inout Hardware
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic else {
+    guard core.registrationMatches(lane: lane, key: key) else {
       return DeepTimerReplanResult(mutation: false, comparator: nil)
     }
     let replanned = lane.publishDeadlineSourceAndReplan(
@@ -371,8 +383,8 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
   }
 
   /// Arm, publish and reprogram in one serialized operation. The lane key is
-  /// validated before the queue is touched; a wrong or stale key fails closed
-  /// with neither queue nor hardware state mutated.
+  /// validated before the queue is touched; a wrong, stale or identity-
+  /// mismatched key fails closed with neither queue nor hardware state mutated.
   @_semantics("tarwin.context.any")
   public mutating func armAndReplan<Hardware: DeepDeadlineTimerHardware>(
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
@@ -380,7 +392,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerReplanResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = arm(
         deadline: deadline, consumedCPUTime: consumedCPUTime, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -399,7 +411,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerReplanResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = armPeriodic(
         first: first, period: period, consumedCPUTime: consumedCPUTime, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -419,7 +431,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearm(
         timer, deadline: deadline, consumedCPUTime: consumedCPUTime, at: now,
         tolerance: tolerance, slack: slack)
@@ -439,7 +451,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearmPeriodic(
         timer, first: first, period: period, consumedCPUTime: consumedCPUTime,
         at: now, tolerance: tolerance, slack: slack)
@@ -460,7 +472,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     _ timer: TimerKey, consumedCPUTime: UInt64?, at now: SystemTime,
     clock: SystemClocks, hardware: inout Hardware
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic, cancel(timer)
+    guard core.registrationMatches(lane: lane, key: key), cancel(timer)
     else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
     let replanned = lane.publishDeadlineSourceAndReplan(
       key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
@@ -484,8 +496,8 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
   /// Drain one bounded batch and republish through the lane. Publication is
   /// rewritten even when no timer was due: consumed CPU time has advanced or
   /// been resampled, so the continuous-execution projection may have changed.
-  /// Nil means `key` is not a live Monotonic registration; nothing is drained
-  /// in that fail-closed case.
+  /// Nil means `key` is not the live Monotonic registration positively naming
+  /// this queue; nothing is drained in that fail-closed case.
   // Invariant: as `takeExpirationBatch`.
   @_semantics("tarwin.context.any")
   @unsafe public mutating func takeExpirationBatchAndPublish(
@@ -493,7 +505,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     consumedCPUTime: UInt64?, at now: SystemTime,
     output: UnsafeMutableBufferPointer<TimerExpiration>
   ) -> Int? {
-    guard lane.deadlineSourceDomain(key) == .monotonic else { return nil }
+    guard core.registrationMatches(lane: lane, key: key) else { return nil }
     let drained = consumedCPUTime.map {
       unsafe takeExpirationBatch(consumedCPUTime: $0, at: now, into: output)
     } ?? 0
@@ -514,7 +526,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     output: UnsafeMutableBufferPointer<TimerExpiration>
   ) -> DeepTimerReplanResult<Int?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic else {
+    guard core.registrationMatches(lane: lane, key: key) else {
       return DeepTimerReplanResult(mutation: nil, comparator: nil)
     }
     let drained = consumedCPUTime.map {
@@ -635,7 +647,8 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
 
   /// Arm a one-shot ThreadCpu timer from a CPU other than the lane owner and
   /// produce the owner's kick evidence in the same serialized operation. The
-  /// lane key is validated before the queue is touched. After a successful
+  /// lane key is validated against this queue's identity before the queue is
+  /// touched. After a successful
   /// arm the exact CPU-time checkpoint projection is published and the center
   /// root/comparator-belief evidence is sampled without an intervening lane
   /// mutation, so the publisher cannot forget or misorder the owner kick.
@@ -647,7 +660,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerRemoteResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = arm(
         deadline: deadline, consumedCPUTime: consumedCPUTime, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -668,7 +681,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerRemoteResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = armPeriodic(
         first: first, period: period, consumedCPUTime: consumedCPUTime, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -689,7 +702,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearm(
         timer, deadline: deadline, consumedCPUTime: consumedCPUTime, at: now,
         tolerance: tolerance, slack: slack)
@@ -711,7 +724,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearmPeriodic(
         timer, first: first, period: period, consumedCPUTime: consumedCPUTime,
         at: now, tolerance: tolerance, slack: slack)
@@ -733,7 +746,7 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     _ timer: TimerKey, consumedCPUTime: UInt64?, at now: SystemTime,
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic, cancel(timer)
+    guard core.registrationMatches(lane: lane, key: key), cancel(timer)
     else { return DeepTimerRemoteResult(mutation: false, need: nil) }
     let published = lane.publishDeadlineSourceAndRemoteNeed(
       key, publication: publication(consumedCPUTime: consumedCPUTime, at: now),
@@ -885,7 +898,9 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
 /// process clock identity. ProcessCpu timers never program a system-sleep
 /// wake. Their Monotonic architectural retest is computed from one serialized
 /// accounting sample containing both aggregate consumption and active
-/// consumer concurrency; delivery still retests consumed CPU time itself.
+/// consumer concurrency; delivery still retests consumed CPU time itself. A
+/// lane registration publishes this queue only when the registration token is
+/// the queue's own nonzero construction identity.
 @safe
 public struct DeepProcessCPUTimerQueue: ~Copyable {
   private var core: DeepCPUTimerQueueCore
@@ -911,9 +926,9 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
   @_semantics("tarwin.context.any")
   public var count: Int { core.count }
 
-  /// The nonzero construction identity of this exact queue. CPU-offline
-  /// ownership-transfer bindings use it as positive evidence that the queue
-  /// they move is the queue their lane registration names.
+  /// The nonzero construction identity of this exact queue. Projection and
+  /// ownership-transfer compositions use it as positive evidence that the
+  /// queue they publish or move is the queue their lane registration names.
   @_semantics("tarwin.context.any")
   public var queueIdentity: UInt64 { core.queueIdentity }
 
@@ -952,7 +967,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     into lane: inout DeepTimerLane, key: DeepDeadlineKey,
     sample: ProcessCPUAccountingSample?, at now: SystemTime
   ) -> Bool {
-    guard lane.deadlineSourceDomain(key) == .monotonic else { return false }
+    guard core.registrationMatches(lane: lane, key: key) else { return false }
     return lane.publishDeadlineSource(
       key, publication: publication(sample: sample, at: now))
   }
@@ -963,7 +978,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     sample: ProcessCPUAccountingSample?, at now: SystemTime,
     clock: SystemClocks, hardware: inout Hardware
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic else {
+    guard core.registrationMatches(lane: lane, key: key) else {
       return DeepTimerReplanResult(mutation: false, comparator: nil)
     }
     let replanned = lane.publishDeadlineSourceAndReplan(
@@ -1030,7 +1045,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerReplanResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = arm(
         deadline: deadline, sample: sample, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -1048,7 +1063,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     at now: SystemTime, clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerReplanResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = armPeriodic(
         first: first, period: period, sample: sample, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -1066,7 +1081,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     at now: SystemTime, clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearm(
         timer, deadline: deadline, sample: sample, at: now,
         tolerance: tolerance, slack: slack)
@@ -1085,7 +1100,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearmPeriodic(
         timer, first: first, period: period, sample: sample, at: now,
         tolerance: tolerance, slack: slack)
@@ -1102,7 +1117,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     _ timer: TimerKey, sample: ProcessCPUAccountingSample?, at now: SystemTime,
     clock: SystemClocks, hardware: inout Hardware
   ) -> DeepTimerReplanResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic, cancel(timer)
+    guard core.registrationMatches(lane: lane, key: key), cancel(timer)
     else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
     let replanned = lane.publishDeadlineSourceAndReplan(
       key, publication: publication(sample: sample, at: now),
@@ -1132,7 +1147,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     sample: ProcessCPUAccountingSample?, at now: SystemTime,
     output: UnsafeMutableBufferPointer<TimerExpiration>
   ) -> Int? {
-    guard lane.deadlineSourceDomain(key) == .monotonic else { return nil }
+    guard core.registrationMatches(lane: lane, key: key) else { return nil }
     let drained = sample.map {
       unsafe takeExpirationBatch(sample: $0, at: now, into: output)
     } ?? 0
@@ -1148,7 +1163,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     clock: SystemClocks, hardware: inout Hardware,
     output: UnsafeMutableBufferPointer<TimerExpiration>
   ) -> DeepTimerReplanResult<Int?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic else {
+    guard core.registrationMatches(lane: lane, key: key) else {
       return DeepTimerReplanResult(mutation: nil, comparator: nil)
     }
     let drained = sample.map {
@@ -1265,7 +1280,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerRemoteResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = arm(
         deadline: deadline, sample: sample, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -1285,7 +1300,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     at now: SystemTime, clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64
   ) -> DeepTimerRemoteResult<TimerKey?> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       let armed = armPeriodic(
         first: first, period: period, sample: sample, at: now,
         tolerance: tolerance, slack: slack, cookie: cookie)
@@ -1306,7 +1321,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     at now: SystemTime, clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearm(
         timer, deadline: deadline, sample: sample, at: now,
         tolerance: tolerance, slack: slack)
@@ -1328,7 +1343,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     clock: SystemClocks, counter: UInt64,
     tolerance: TimerTolerance, slack: UInt64? = nil
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic,
+    guard core.registrationMatches(lane: lane, key: key),
       rearmPeriodic(
         timer, first: first, period: period, sample: sample, at: now,
         tolerance: tolerance, slack: slack)
@@ -1350,7 +1365,7 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     _ timer: TimerKey, sample: ProcessCPUAccountingSample?, at now: SystemTime,
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool> {
-    guard lane.deadlineSourceDomain(key) == .monotonic, cancel(timer)
+    guard core.registrationMatches(lane: lane, key: key), cancel(timer)
     else { return DeepTimerRemoteResult(mutation: false, need: nil) }
     let published = lane.publishDeadlineSourceAndRemoteNeed(
       key, publication: publication(sample: sample, at: now),

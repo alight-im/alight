@@ -34,6 +34,15 @@ private struct RefusingHardware: SchedulerFrequencyHardware {
   }
 }
 
+private struct DelayedHardware: SchedulerFrequencyHardware {
+  var requests: [(cluster: UInt32, hz: UInt64)] = []
+  let latency: UInt64
+  mutating func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    requests.append((cluster, hz))
+    return now + latency
+  }
+}
+
 private final class CoordinatorFixture {
   let cpuCount = 2
   let hearts: UnsafeMutablePointer<SchedulerHeart<CoordinatorMachine>>
@@ -238,6 +247,147 @@ final class EnergyCoordinatorTests: XCTestCase {
       // Fair, Serious and Critical each receive one bounded frequency pass.
       XCTAssertEqual(hardware.requests.count, 3)
       XCTAssertTrue(hardware.requests.allSatisfy { $0.cluster == 0 })
+    }
+  }
+
+  func testLateFrequencyEvidenceLiftsEscalationToMeasuredPressure() throws {
+    let harness = try XCTUnwrap(CoordinatorHarness())
+    var hardware = DelayedHardware(latency: 500)
+    XCTAssertTrue(harness.fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(harness.fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+      let policy = try noBoost()
+      let outcome = samples.withUnsafeMutableBufferPointer { samples in
+        energy.applyThermalPressure(
+          scheduler: smp, cluster: 0, pressure: .fair, now: 1_000,
+          utilizationSamples: samples, workIntervalPpb: 0, boostPolicy: policy,
+          hardware: &hardware, reschedule: { _ in })
+      }
+      let initial = try XCTUnwrap(outcome)
+      XCTAssertEqual(initial.reaction.measuredLevel, .fair)
+      XCTAssertEqual(initial.reaction.level, .critical)
+      XCTAssertTrue(initial.reaction.escalated)
+      XCTAssertNotNil(initial.reaction.throttlePolicy?.initiatedCapPpb)
+
+      let early = energy.refreshThermalPressureEnforcement(
+        scheduler: smp, cluster: 0, now: 1_499, reschedule: { _ in })
+      guard case .awaitingFrequencyEvidence(let awaiting)? = early else {
+        XCTFail("future frequency evidence lifted the escalation early")
+        return
+      }
+      XCTAssertEqual(awaiting.level, .critical)
+      XCTAssertEqual(energy.reaction(cluster: 0)?.level, .critical)
+      XCTAssertNotNil(smp.thermalThrottle(cluster: 0)?.initiatedCapPpb)
+
+      let refresh = energy.refreshThermalPressureEnforcement(
+        scheduler: smp, cluster: 0, now: 1_500, reschedule: { _ in })
+      guard case .lifted(let reaction, let throttle)? = refresh else {
+        XCTFail("certified in-force frequency evidence did not lift the escalation")
+        return
+      }
+      XCTAssertEqual(throttle.refused, 0)
+      XCTAssertEqual(reaction.measuredLevel, .fair)
+      XCTAssertEqual(reaction.level, .fair)
+      XCTAssertFalse(reaction.escalated)
+      XCTAssertTrue(reaction.frequencyEnforced)
+      XCTAssertEqual(reaction.throttlePolicy?.backgroundCapPpb, 500_000_000)
+      XCTAssertNil(reaction.throttlePolicy?.initiatedCapPpb)
+      XCTAssertEqual(energy.reaction(cluster: 0), reaction)
+      XCTAssertNil(smp.thermalThrottle(cluster: 0)?.initiatedCapPpb)
+    }
+  }
+
+  func testPeriodicFrequencyPassLiftsEscalationBeforeRaisingInsideMeasuredCeiling() throws {
+    let harness = try XCTUnwrap(CoordinatorHarness())
+    var hardware = DelayedHardware(latency: 500)
+    XCTAssertTrue(harness.fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(harness.fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+      let policy = try noBoost()
+      let outcome = samples.withUnsafeMutableBufferPointer { samples in
+        energy.applyThermalPressure(
+          scheduler: smp, cluster: 0, pressure: .fair, now: 1_000,
+          utilizationSamples: samples, workIntervalPpb: 0, boostPolicy: policy,
+          hardware: &hardware, reschedule: { _ in })
+      }
+      XCTAssertEqual(try XCTUnwrap(outcome).reaction.level, .critical)
+
+      let step = samples.withUnsafeMutableBufferPointer { samples in
+        energy.runFrequencyPassAfterThermalRefresh(
+          scheduler: smp, cluster: 0, now: 1_500, utilizationSamples: samples,
+          workIntervalPpb: 1_000_000_000, boostPolicy: policy,
+          hardware: &hardware, reschedule: { _ in })
+      }
+      XCTAssertNotNil(step)
+      XCTAssertEqual(energy.reaction(cluster: 0)?.level, .fair)
+      XCTAssertEqual(energy.reaction(cluster: 0)?.measuredLevel, .fair)
+      XCTAssertNil(smp.thermalThrottle(cluster: 0)?.initiatedCapPpb)
+      XCTAssertEqual(hardware.requests.last?.hz, 1_000_000_000)
+    }
+  }
+
+  func testCapacityWeightedPressureEscalationLiftsOnLateFrequencyEvidence() throws {
+    let fixture = CoordinatorFixture(firstCapacity: 250_000_000, secondCapacity: 1_000_000_000)
+    let harness = try XCTUnwrap(CoordinatorHarness(fixture: fixture))
+    var hardware = DelayedHardware(latency: 300)
+    XCTAssertTrue(fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: fixture.cpuCount)
+      let heads: [UInt16] = [0]
+      let next: [UInt16] = [1, UInt16.max]
+      let policy = try noBoost()
+      let outcome = samples.withUnsafeMutableBufferPointer { samples in
+        heads.withUnsafeBufferPointer { heads in
+          next.withUnsafeBufferPointer { next in
+            energy.applyCapacityWeightedThermalPressure(
+              scheduler: smp,
+              cpus: UnsafeBufferPointer(rebasing: fixture.references[..<fixture.cpuCount]),
+              cluster: 0, pressure: .fair, now: 1_000,
+              utilizationSamples: samples, clusterHeads: heads, nextCPU: next,
+              workIntervalPpb: 0, boostPolicy: policy,
+              hardware: &hardware, reschedule: { _ in })
+          }
+        }
+      }
+      let initial = try XCTUnwrap(outcome)
+      XCTAssertEqual(initial.reaction.measuredLevel, .fair)
+      XCTAssertEqual(initial.reaction.level, .critical)
+
+      let refresh = energy.refreshThermalPressureEnforcement(
+        scheduler: smp, cluster: 0, now: 1_300, reschedule: { _ in })
+      guard case .lifted(let reaction, _)? = refresh else {
+        XCTFail("capacity-weighted escalation did not recover on late frequency evidence")
+        return
+      }
+      XCTAssertEqual(reaction.level, .fair)
+      XCTAssertEqual(reaction.measuredLevel, .fair)
+      XCTAssertTrue(reaction.frequencyEnforced)
+    }
+  }
+
+  func testThermalEnforcementRefreshLeavesAnUnescalatedReactionUntouched() throws {
+    let harness = try XCTUnwrap(CoordinatorHarness())
+    var hardware = RecordingHardware()
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+      let policy = try noBoost()
+      _ = samples.withUnsafeMutableBufferPointer { samples in
+        energy.runFrequencyPass(
+          scheduler: smp, cluster: 0, now: 100, utilizationSamples: samples,
+          workIntervalPpb: 0, boostPolicy: policy, hardware: &hardware)
+      }
+      let before = try XCTUnwrap(energy.reaction(cluster: 0))
+      let refresh = energy.refreshThermalPressureEnforcement(
+        scheduler: smp, cluster: 0, now: 200, reschedule: { _ in })
+      guard case .unescalated(let reaction)? = refresh else {
+        XCTFail("an unescalated reaction was not reported unchanged")
+        return
+      }
+      XCTAssertEqual(reaction, before)
+      XCTAssertEqual(energy.reaction(cluster: 0), before)
     }
   }
 

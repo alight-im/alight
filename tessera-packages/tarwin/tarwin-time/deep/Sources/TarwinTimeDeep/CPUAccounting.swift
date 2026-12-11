@@ -45,17 +45,34 @@ public func deepProcessCPUAccountingPublication(
     activeConsumers: sample.activeConsumers, at: now)
 }
 
+/// Whether `source` is live Monotonic center registration evidence for
+/// exactly `queue`. CPU-time projection is ownership evidence, not merely a
+/// same-domain publication: comparing the registration token with the queue's
+/// nonzero construction identity prevents another owner's registration from
+/// carrying this queue's checkpoint. Tokens 1 and 2 remain the lane's own
+/// queues and can never match a valid external queue under this test unless
+/// the composition deliberately constructed it with one of those identities.
+@_semantics("tarwin.context.any")
+func deepCPUAccountingRegistrationMatches(
+  lane: borrowing DeepTimerLane, source: DeepDeadlineKey, queue: borrowing OneShotTimers
+) -> Bool {
+  lane.deadlineSourceDomain(source) == .monotonic
+    && lane.deadlineSourceToken(source) == queue.queueIdentity
+}
+
 /// Publish a ThreadCpu accounting transition directly into a lane's center.
-/// The lane must already have a Monotonic registration owned by the
-/// accounting subsystem; CPU-time checkpoint conversions produce Monotonic
-/// architectural retest instants, never Boot or wake-alarm deadlines.
+/// The lane must already have a Monotonic registration whose token is the
+/// queue's nonzero construction identity; CPU-time checkpoint conversions
+/// produce Monotonic architectural retest instants, never Boot or wake-alarm
+/// deadlines.
 @_semantics("tarwin.context.any")
 @discardableResult
 public func deepPublishThreadCPUAccounting(
   lane: inout DeepTimerLane, source: DeepDeadlineKey,
   queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime
 ) -> Bool {
-  guard lane.deadlineSourceDomain(source) == .monotonic else { return false }
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue)
+  else { return false }
   return lane.publishDeadlineSource(
     source,
     publication: deepThreadCPUAccountingPublication(
@@ -63,16 +80,19 @@ public func deepPublishThreadCPUAccounting(
 }
 
 /// Publish a ProcessCpu accounting transition directly into a lane's center.
-/// The registration must be Monotonic for the same reason as the ThreadCpu
-/// helper: the conversion produces a real-time retest on the clock that
-/// advances exactly while the CPU executes.
+/// The registration must be Monotonic and carry the queue's nonzero
+/// construction identity for the same reason as the ThreadCpu helper: the
+/// conversion produces a real-time retest on the clock that advances exactly
+/// while the CPU executes, and another owner's same-domain registration must
+/// not carry it.
 @_semantics("tarwin.context.any")
 @discardableResult
 public func deepPublishProcessCPUAccounting(
   lane: inout DeepTimerLane, source: DeepDeadlineKey,
   queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime
 ) -> Bool {
-  guard lane.deadlineSourceDomain(source) == .monotonic else { return false }
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue)
+  else { return false }
   return lane.publishDeadlineSource(
     source,
     publication: deepProcessCPUAccountingPublication(
@@ -83,9 +103,9 @@ public func deepPublishProcessCPUAccounting(
 /// comparator in the one serialized operation. `now` and the consumed-CPU
 /// measurement must come from the scheduler accounting snapshot whose
 /// transition is being published; `clock` is the system clock of that same
-/// counter epoch used only for comparator conversion. A wrong or reused
-/// center key fails closed before either publication or hardware state is
-/// touched. Empty and stopped-clock publications are still meaningful
+/// counter epoch used only for comparator conversion. A wrong, reused or
+/// identity-mismatched center key fails closed before either publication or
+/// hardware state is touched. Empty and stopped-clock publications are still meaningful
 /// mutations: they remove older concrete evidence and can therefore disarm
 /// the comparator.
 @_semantics("tarwin.context.any")
@@ -94,7 +114,7 @@ public func deepPublishThreadCPUAccountingAndReplan<Hardware: DeepDeadlineTimerH
   queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime,
   clock: SystemClocks, hardware: inout Hardware
 ) -> DeepTimerReplanResult<Bool> {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepTimerReplanResult(mutation: false, comparator: nil)
   }
   let replanned = lane.publishDeadlineSourceAndReplan(
@@ -116,7 +136,7 @@ public func deepPublishProcessCPUAccountingAndReplan<Hardware: DeepDeadlineTimer
   queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime,
   clock: SystemClocks, hardware: inout Hardware
 ) -> DeepTimerReplanResult<Bool> {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepTimerReplanResult(mutation: false, comparator: nil)
   }
   let replanned = lane.publishDeadlineSourceAndReplan(
@@ -131,15 +151,16 @@ public func deepPublishProcessCPUAccountingAndReplan<Hardware: DeepDeadlineTimer
 /// owner and produce exact owner-kick evidence before the serialized operation
 /// ends. The checkpoint conversion is the same one the owner-local replan form
 /// uses; only comparator programming is absent, because architectural timer
-/// hardware remains exclusive to the owning CPU. Wrong or dead center keys
-/// fail closed before publication and carry no evidence.
+/// hardware remains exclusive to the owning CPU. Wrong, dead or
+/// identity-mismatched center keys fail closed before publication and carry
+/// no evidence.
 @_semantics("tarwin.context.any")
 public func deepPublishThreadCPUAccountingAndRemoteNeed(
   lane: inout DeepTimerLane, source: DeepDeadlineKey,
   queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime,
   clock: SystemClocks, counter: UInt64
 ) -> DeepTimerRemoteResult<Bool> {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepTimerRemoteResult(mutation: false, need: nil)
   }
   return lane.publishDeadlineSourceAndRemoteNeed(
@@ -160,7 +181,7 @@ public func deepPublishProcessCPUAccountingAndRemoteNeed(
   queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime,
   clock: SystemClocks, counter: UInt64
 ) -> DeepTimerRemoteResult<Bool> {
-  guard lane.deadlineSourceDomain(source) == .monotonic else {
+  guard deepCPUAccountingRegistrationMatches(lane: lane, source: source, queue: queue) else {
     return DeepTimerRemoteResult(mutation: false, need: nil)
   }
   return lane.publishDeadlineSourceAndRemoteNeed(

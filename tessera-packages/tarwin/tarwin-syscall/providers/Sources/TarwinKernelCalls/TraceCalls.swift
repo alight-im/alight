@@ -91,7 +91,7 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
       // Validate the kernel snapshot after copying. LibTessera checks its own
       // input first, but the source pages remain mutable while the syscall is
       // entered; only these bytes are race-proof wire contents.
-      guard validCopiedUTF8(category) else { return Self.error(1) }
+      guard unsafe validCopiedUTF8(category) else { return Self.error(1) }
       switch number {
       case TarwinCall.traceEnabled:
         return unsafe CallResult(first: context.categoryEnabled(category) ? 1 : 0)
@@ -105,7 +105,7 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
         else { return Self.error(1) }
         let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
         let args = unsafe UnsafeRawBufferPointer(rebasing: scratch[192..<192 + Int(words[5])])
-        guard validCopiedUTF8(name) else { return Self.error(1) }
+        guard unsafe validCopiedUTF8(name) else { return Self.error(1) }
         guard unsafe context.categoryEnabled(category) else { return CallResult() }
         if number == TarwinCall.traceBegin {
           unsafe context.recordBegin(category: category, name: name, args: args)
@@ -116,7 +116,7 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
       case TarwinCall.traceCounter:
         guard unsafe copy(words[2], words[3], cap: 128, into: scratch, at: 64) else { return Self.error(1) }
         let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
-        guard validCopiedUTF8(name) else { return Self.error(1) }
+        guard unsafe validCopiedUTF8(name) else { return Self.error(1) }
         guard unsafe context.categoryEnabled(category) else { return CallResult() }
         unsafe context.recordCounter(
           category: category, name: name, value: Int64(bitPattern: words[4]))
@@ -126,7 +126,7 @@ public struct TraceCalls<C: TraceCallContext>: CallProvider {
           let phase = unsafe UInt32(exactly: words[5]), phase <= 2
         else { return Self.error(1) }
         let name = unsafe UnsafeRawBufferPointer(rebasing: scratch[64..<64 + Int(words[3])])
-        guard validCopiedUTF8(name) else { return Self.error(1) }
+        guard unsafe validCopiedUTF8(name) else { return Self.error(1) }
         guard unsafe context.categoryEnabled(category) else { return CallResult() }
         unsafe context.recordFlow(
           category: category, name: name, flowId: words[4], phase: phase)

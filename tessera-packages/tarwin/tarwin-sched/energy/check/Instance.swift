@@ -101,17 +101,18 @@ public func checkEnergyCoordinatorInstance(
   let headBuffer = unsafe UnsafeBufferPointer(start: clusterHeads, count: clusterCount)
   let nextBuffer = unsafe UnsafeBufferPointer(start: nextCPU, count: cpuCount)
   var hardware = CheckFrequencyHardware()
-  if let step = unsafe energy.runFrequencyPass(
+  if let step = unsafe energy.runFrequencyPassAfterThermalRefresh(
     scheduler: coordinatorStorage.pointee, cluster: 0, now: 1_000,
     utilizationSamples: sampleBuffer, workIntervalPpb: 0, boostPolicy: boost,
-    hardware: &hardware)
+    hardware: &hardware, reschedule: { _ in })
   {
     seen &+= UInt64(step.point ?? 0) + 1
   }
-  if let step = unsafe energy.runCapacityWeightedFrequencyPass(
+  if let step = unsafe energy.runCapacityWeightedFrequencyPassAfterThermalRefresh(
     scheduler: coordinatorStorage.pointee, cpus: referenceBuffer, cluster: 0, now: 2_000,
     utilizationSamples: sampleBuffer, clusterHeads: headBuffer, nextCPU: nextBuffer,
-    workIntervalPpb: 0, boostPolicy: boost, hardware: &hardware)
+    workIntervalPpb: 0, boostPolicy: boost, hardware: &hardware,
+    reschedule: { _ in })
   {
     seen &+= UInt64(step.point ?? 0) + 1
   }
@@ -121,6 +122,17 @@ public func checkEnergyCoordinatorInstance(
     hardware: &hardware, reschedule: { _ in })
   {
     seen &+= outcome.reaction.frequencyCeilingHz == 0 ? 0 : 1
+  }
+  if let refresh = unsafe energy.refreshThermalPressureEnforcement(
+    scheduler: coordinatorStorage.pointee, cluster: 0, now: 3_500,
+    reschedule: { _ in })
+  {
+    switch refresh {
+    case .unescalated(let reaction), .awaitingFrequencyEvidence(let reaction):
+      seen &+= reaction.frequencyEnforced ? 1 : 0
+    case .lifted(let reaction, let throttle):
+      seen &+= reaction.frequencyEnforced ? UInt64(throttle.applied) : 0
+    }
   }
   if let outcome = unsafe energy.applyCapacityWeightedThermalPressure(
     scheduler: coordinatorStorage.pointee, cpus: referenceBuffer, cluster: 0,

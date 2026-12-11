@@ -44,7 +44,7 @@ final class DeepCPUTimerQueueTests: XCTestCase {
                 centerStorage: centerStorage, identities: identities, wakesSystem: false),
               var queue = DeepThreadCPUTimerQueue(
                 storage: cpuStorage, identity: 404, thread: 55),
-              let source = lane.registerDeadlineSource(token: 405, domain: .monotonic)
+              let source = lane.registerDeadlineSource(token: 404, domain: .monotonic)
             else {
               XCTFail("ThreadCpu composition refused valid fixed storage")
               throw XCTSkip("composition construction failed")
@@ -75,7 +75,7 @@ final class DeepCPUTimerQueueTests: XCTestCase {
                 centerStorage: centerStorage, identities: identities, wakesSystem: false),
               var queue = DeepProcessCPUTimerQueue(
                 storage: cpuStorage, identity: 504, process: 77),
-              let source = lane.registerDeadlineSource(token: 505, domain: .monotonic)
+              let source = lane.registerDeadlineSource(token: 504, domain: .monotonic)
             else {
               XCTFail("ProcessCpu composition refused valid fixed storage")
               throw XCTSkip("composition construction failed")
@@ -231,6 +231,74 @@ final class DeepCPUTimerQueueTests: XCTestCase {
       XCTAssertEqual(queue.count, 0)
       XCTAssertTrue(hardware.events.isEmpty)
       XCTAssertEqual(lane.deadlineSourceDomain(source), .monotonic)
+    }
+  }
+
+  func testThreadMutationRejectsRegistrationIdentityMismatchBeforeMutation() throws {
+    try withLaneAndThreadQueue { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let timer = try XCTUnwrap(
+        queue.arm(
+          deadline: 301, consumedCPUTime: 100, at: now, tolerance: .strict, cookie: 1))
+      let wrongToken = try XCTUnwrap(
+        lane.registerDeadlineSource(token: 999, domain: .monotonic))
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+
+      let armed = queue.armAndReplan(
+        into: &lane, key: wrongToken, deadline: 401, consumedCPUTime: 100,
+        at: now, clock: clock, hardware: &hardwareReference,
+        tolerance: .strict, cookie: 2)
+      let cancelled = queue.cancelAndRemoteNeed(
+        into: &lane, key: wrongToken, timer, consumedCPUTime: 100,
+        at: now, clock: clock, counter: 0)
+
+      XCTAssertNil(armed.mutation)
+      XCTAssertNil(armed.comparator)
+      XCTAssertFalse(cancelled.mutation)
+      XCTAssertNil(cancelled.need)
+      XCTAssertEqual(queue.count, 1)
+      XCTAssertTrue(hardware.events.isEmpty)
+      XCTAssertNil(lane.nextDeadline(at: now))
+      XCTAssertEqual(lane.deadlineSourceToken(source), queue.queueIdentity)
+    }
+  }
+
+  func testProcessMutationRejectsRegistrationIdentityMismatchBeforeDrainOrMutation() throws {
+    try withLaneAndProcessQueue { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let sample = ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1)
+      let timer = try XCTUnwrap(
+        queue.arm(deadline: 301, sample: sample, at: now, tolerance: .strict, cookie: 1))
+      let wrongToken = try XCTUnwrap(
+        lane.registerDeadlineSource(token: 999, domain: .monotonic))
+      var expirations = Array(
+        repeating: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false),
+        count: 1)
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+
+      XCTAssertFalse(
+        queue.publishAccounting(
+          into: &lane, key: wrongToken, sample: sample, at: now))
+      let drained = expirations.withUnsafeMutableBufferPointer { output in
+        queue.takeExpirationBatchAndPublish(
+          into: &lane, key: wrongToken, sample: sample, at: now, output: output)
+      }
+      let cancelled = queue.cancelAndReplan(
+        into: &lane, key: wrongToken, timer, sample: sample,
+        at: now, clock: clock, hardware: &hardwareReference)
+
+      XCTAssertNil(drained)
+      XCTAssertFalse(cancelled.mutation)
+      XCTAssertNil(cancelled.comparator)
+      XCTAssertEqual(queue.count, 1)
+      XCTAssertEqual(expirations[0].cookie, 0)
+      XCTAssertTrue(hardware.events.isEmpty)
+      XCTAssertNil(lane.nextDeadline(at: now))
+      XCTAssertEqual(lane.deadlineSourceToken(source), queue.queueIdentity)
     }
   }
 

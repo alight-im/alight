@@ -37,7 +37,10 @@ import TarwinSyscall
 // word 32 the FCSR, word 33 zero. The vector unit's state is not in this
 // set: a machine created with the vector extension reports it through a
 // separate, length-variable surface, because its architectural size is
-// not fixed at 64 bits per element lane.
+// not fixed at 64 bits per element lane. That surface is
+// `RVVectorUnitState` (RVVectorUnitState.swift): v0...v31 at the
+// machine-fixed vector length with vtype, vl, vstart and vcsr validated
+// against the machine's element-width evidence.
 
 /// The rv64 extended register file of one stopped vCPU (register set 4).
 public enum RVExtendedRegisters {

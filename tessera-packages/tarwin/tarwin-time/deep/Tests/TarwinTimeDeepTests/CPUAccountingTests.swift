@@ -78,7 +78,7 @@ final class DeepCPUAccountingTests: XCTestCase {
               var queue = OneShotTimers(
                 storage: cpuStorage, identity: 304, domain: domain,
                 wakesSystem: false, clockBinding: binding),
-              let source = lane.registerDeadlineSource(token: 305, domain: .monotonic)
+              let source = lane.registerDeadlineSource(token: 304, domain: .monotonic)
             else {
               XCTFail("CPU accounting composition refused valid fixed storage")
               throw XCTSkip("composition construction failed")
@@ -171,7 +171,7 @@ final class DeepCPUAccountingTests: XCTestCase {
               XCTFail("composition refused valid storage")
               return
             }
-            let source = try XCTUnwrap(lane.registerDeadlineSource(token: 40, domain: .monotonic))
+            let source = try XCTUnwrap(lane.registerDeadlineSource(token: 4, domain: .monotonic))
             let now = SystemTime(monotonic: 1_000, boot: 2_000, utc: nil)
             XCTAssertNotNil(
               queue.arm(
@@ -269,6 +269,42 @@ final class DeepCPUAccountingTests: XCTestCase {
       XCTAssertNil(result.comparator)
       XCTAssertTrue(hardware.events.isEmpty)
       XCTAssertNil(hardware.programmed)
+      XCTAssertEqual(lane.deadlineSourceDomain(source), .monotonic)
+    }
+  }
+
+  func testCPUAccountingPublicationRequiresExactQueueIdentityEvidence() throws {
+    try withLaneAndCPUQueue(domain: .threadCpu, binding: .thread(55)) { lane, queue, source in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      XCTAssertNotNil(
+        queue.arm(
+          deadline: 301, at: now.withCPUTime(thread: 100), tolerance: .strict, cookie: 1))
+      let wrongToken = try XCTUnwrap(
+        lane.registerDeadlineSource(token: 999, domain: .monotonic))
+      var hardware = CPUAccountingFakeHardware()
+
+      XCTAssertFalse(
+        deepPublishThreadCPUAccounting(
+          lane: &lane, source: wrongToken, queue: queue, consumedCPUTime: 100, at: now))
+      XCTAssertFalse(
+        deepPublishProcessCPUAccounting(
+          lane: &lane, source: wrongToken, queue: queue,
+          sample: ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1), at: now))
+      let replan = deepPublishThreadCPUAccountingAndReplan(
+        lane: &lane, source: wrongToken, queue: queue, consumedCPUTime: 100,
+        at: now, clock: clock, hardware: &hardware)
+      let remote = deepPublishProcessCPUAccountingAndRemoteNeed(
+        lane: &lane, source: wrongToken, queue: queue,
+        sample: ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1),
+        at: now, clock: clock, counter: 0)
+
+      XCTAssertFalse(replan.mutation)
+      XCTAssertNil(replan.comparator)
+      XCTAssertFalse(remote.mutation)
+      XCTAssertNil(remote.need)
+      XCTAssertTrue(hardware.events.isEmpty)
+      XCTAssertNil(lane.nextDeadline(at: now))
       XCTAssertEqual(lane.deadlineSourceDomain(source), .monotonic)
     }
   }

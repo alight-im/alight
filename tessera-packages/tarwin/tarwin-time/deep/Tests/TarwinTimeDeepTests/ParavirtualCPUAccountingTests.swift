@@ -98,7 +98,7 @@ final class DeepParavirtualCPUAccountingTests: XCTestCase {
                   var queue = OneShotTimers(
                     storage: cpuStorage, identity: 404, domain: domain,
                     wakesSystem: false, clockBinding: binding),
-                  let source = lane.registerDeadlineSource(token: 405, domain: .monotonic),
+                  let source = lane.registerDeadlineSource(token: 404, domain: .monotonic),
                   var machine = unsafe ParavirtualCPUChargeMachine(storage: chargeStorage),
                   var process = ProcessCPUTime(
                     id: 77, frequency: ParavirtualCPUChargeLane.frequency,
@@ -223,6 +223,48 @@ final class DeepParavirtualCPUAccountingTests: XCTestCase {
       XCTAssertNil(result.consumedCPUTime)
       XCTAssertFalse(result.replan.mutation)
       XCTAssertNil(result.replan.comparator)
+      XCTAssertEqual(machine.sample(cpu: 0), 0)
+      XCTAssertTrue(hardware.events.isEmpty)
+    }
+  }
+
+  func testMismatchedMonotonicTokenIsRejectedBeforeParavirtualChargeSampling() throws {
+    try withCPUAccountingComposition(domain: .threadCpu, binding: .thread(19)) {
+      lane, queue, source, machine, process, thread, memory in
+      _ = source
+      _ = memory
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let start = try XCTUnwrap(clock.read(counter: 0))
+      guard case .begun = machine.beginThreadAccounting(
+        process: &process, thread: &thread, cpu: 0, at: 0, barrier: {})
+      else {
+        XCTFail("thread run must begin")
+        return
+      }
+      XCTAssertNotNil(
+        queue.arm(
+          deadline: 301, at: start.withCPUTime(thread: 0), tolerance: .strict,
+          cookie: 1))
+      let wrongToken = try XCTUnwrap(
+        lane.registerDeadlineSource(token: 999, domain: .monotonic))
+      let now = try XCTUnwrap(clock.read(counter: 100))
+      let hardware = DeepParavirtualAccountingHardware()
+      var hardwareReference = hardware
+
+      let local = deepPublishParavirtualThreadCPUAccountingAndReplan(
+        lane: &lane, source: wrongToken, queue: queue, chargeMachine: &machine,
+        process: process, thread: thread, at: now, clock: clock,
+        hardware: &hardwareReference, barrier: {})
+      let remote = deepPublishParavirtualProcessCPUAccountingAndRemoteNeed(
+        lane: &lane, source: wrongToken, queue: queue, chargeMachine: &machine,
+        process: process, at: now, clock: clock, counter: 100, barrier: {})
+
+      XCTAssertNil(local.consumedCPUTime)
+      XCTAssertFalse(local.replan.mutation)
+      XCTAssertNil(local.replan.comparator)
+      XCTAssertNil(remote.sample)
+      XCTAssertFalse(remote.remote.mutation)
+      XCTAssertNil(remote.remote.need)
       XCTAssertEqual(machine.sample(cpu: 0), 0)
       XCTAssertTrue(hardware.events.isEmpty)
     }

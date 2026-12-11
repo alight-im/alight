@@ -46,6 +46,21 @@ public struct ThermalPressureOutcome: Equatable, Sendable {
   }
 }
 
+/// What re-examining a persistent thermal enforcement escalation found.
+/// Frequency evidence is positive only when an accepted coordinated point is
+/// already in force at or below the measured rung's ceiling. Until then the
+/// stricter temporary enforcement must remain exactly as it was.
+public enum ThermalEnforcementRefresh: Equatable, Sendable {
+  /// The current reaction is not an enforcement escalation.
+  case unescalated(ClusterThermalReaction)
+  /// The reaction is escalated but no certified in-force frequency inside
+  /// the measured ceiling exists yet.
+  case awaitingFrequencyEvidence(ClusterThermalReaction)
+  /// Late positive frequency evidence arrived; the measured rung's runtime
+  /// caps were installed and the reaction now names that rung again.
+  case lifted(reaction: ClusterThermalReaction, throttle: SchedulerClusterThrottleStep)
+}
+
 /// The scheduling half of Tarwin's power/thermal policy. This coordinator
 /// joins three pieces that tarwin-sched correctly keeps independent: the
 /// coordinated performance-state table of each frequency cluster, the
@@ -174,6 +189,129 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
       unsafe state.pointee.frequencyControl.effectiveAt <= now
     else { return false }
     return unsafe points[requested].hz <= ceilingHz
+  }
+
+  /// Reconsider one persistent enforcement escalation against the frequency
+  /// evidence the hardware has published since the pressure report. The
+  /// measured pressure and ladder do not change: only the temporary stricter
+  /// rung is reconsidered. Positive recovery evidence is an accepted
+  /// coordinated point already in force at or below the measured rung's
+  /// ceiling. A slower point is sufficient because the escalation existed
+  /// only to compensate for missing certified frequency evidence; once any
+  /// certified point is inside the measured ceiling, the frequency half of
+  /// that measured protection is again doing its work. The following ordinary
+  /// frequency pass may then raise the point inside the same ceiling.
+  ///
+  /// The lift is serialized with the class-cap replacement: no run queue is
+  /// given the measured rung's looser policy before certified frequency
+  /// evidence exists. If the throttle installation itself is invalid the
+  /// escalation is left unchanged rather than publishing frequency recovery
+  /// without its class half. A partially refused installation still updates
+  /// the reaction for the same reason the initial pressure reaction does:
+  /// the queues that refused retain the older stricter caps, never a looser
+  /// one.
+  ///
+  /// Nil means no such coordinated cluster or malformed throttle evidence.
+  /// `.unescalated` and `.awaitingFrequencyEvidence` mutate nothing.
+  // Invariant: combines the validated state/point slicing of
+  // `runFrequencyPass` with the scheduler's `applyThermalThrottle` contract.
+  // The caller supplies the same composition serialization as the pressure
+  // report whose escalation is being reconsidered.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func refreshThermalPressureEnforcement<Machine: SchedulerMachine & ~Copyable>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32, now: UInt64,
+    reschedule: (_ cpu: Int) -> Void
+  ) -> ThermalEnforcementRefresh? {
+    guard cluster < UInt32(clusterCount), let stateBase = unsafe states.baseAddress else {
+      return nil
+    }
+    let domain = unsafe domains[Int(cluster)]
+    guard let clusterPoints = unsafe coordinatedFrequencyPoints(domain, in: points) else {
+      return nil
+    }
+    let state = unsafe stateBase.advanced(by: Int(cluster))
+    let current = unsafe state.pointee.reaction
+    guard current.escalated else { return .unescalated(current) }
+    let measured = current.measuredLevel
+    guard let measuredReaction = clusterThermalReaction(
+      level: measured, ladder: ladder,
+      maximumFrequencyHz: domain.maximumFrequencyHz, windowNS: throttleWindowNS,
+      measuredLevel: measured)
+    else { return nil }
+    guard unsafe frequencyEnforcementEvidence(
+      state: state, points: clusterPoints,
+      ceilingHz: measuredReaction.frequencyCeilingHz, now: now)
+    else { return .awaitingFrequencyEvidence(current) }
+    guard
+      let throttleStep = scheduler.applyThermalThrottle(
+        cluster: cluster, policy: measuredReaction.throttlePolicy, now: now,
+        reschedule: reschedule)
+    else { return nil }
+    let lifted = measuredReaction.withFrequencyEnforcement(true)
+    unsafe state.pointee.apply(lifted)
+    return .lifted(reaction: lifted, throttle: throttleStep)
+  }
+
+  /// Run the ordinary periodic unweighted frequency pass after reconsidering
+  /// a persistent enforcement escalation. This is the complete pass a normal
+  /// composition should schedule: late frequency evidence first gets its one
+  /// chance to lift the temporary class restrictions, then the frequency
+  /// governor runs under the resulting ceiling. When no escalation exists the
+  /// refresh is constant-work and leaves both the reaction and runtime caps
+  /// untouched; when evidence is still future the pass remains at the
+  /// stricter ceiling exactly as the kernel scheduler's periodic pass does.
+  ///
+  /// `reschedule` is used only if the refresh lifts an escalation. The
+  /// frequency half of the pass remains `runFrequencyPass` unchanged.
+  // Invariant: combines the composition serialization of
+  // `refreshThermalPressureEnforcement` and `runFrequencyPass`; both validate
+  // the same pinned state and point slices before use.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func runFrequencyPassAfterThermalRefresh<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
+    hardware: inout Hardware,
+    reschedule: (_ cpu: Int) -> Void
+  ) -> ClusterFrequencyStep? {
+    _ = unsafe refreshThermalPressureEnforcement(
+      scheduler: scheduler, cluster: cluster, now: now, reschedule: reschedule)
+    return unsafe runFrequencyPass(
+      scheduler: scheduler, cluster: cluster, now: now,
+      utilizationSamples: utilizationSamples, workIntervalPpb: workIntervalPpb,
+      boostPolicy: boostPolicy, hardware: &hardware)
+  }
+
+  /// Run the ordinary periodic capacity-weighted frequency pass after
+  /// reconsidering a persistent enforcement escalation. Heterogeneous
+  /// domains must use this complete pass rather than first calling the
+  /// unweighted frequency pass: the refresh and the frequency selection share
+  /// the same cluster serialization, while utilization windows are consumed
+  /// only by the exact capacity-weighted measurement.
+  // Invariant: combines the composition serialization of
+  // `refreshThermalPressureEnforcement` and
+  // `runCapacityWeightedFrequencyPass`; every buffer remains pinned and
+  // serialized by the caller.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func runCapacityWeightedFrequencyPassAfterThermalRefresh<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>,
+    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, cluster: UInt32, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    clusterHeads: UnsafeBufferPointer<UInt16>, nextCPU: UnsafeBufferPointer<UInt16>,
+    workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
+    hardware: inout Hardware,
+    reschedule: (_ cpu: Int) -> Void
+  ) -> ClusterFrequencyStep? {
+    _ = unsafe refreshThermalPressureEnforcement(
+      scheduler: scheduler, cluster: cluster, now: now, reschedule: reschedule)
+    return unsafe runCapacityWeightedFrequencyPass(
+      scheduler: scheduler, cpus: cpus, cluster: cluster, now: now,
+      utilizationSamples: utilizationSamples, clusterHeads: clusterHeads,
+      nextCPU: nextCPU, workIntervalPpb: workIntervalPpb, boostPolicy: boostPolicy,
+      hardware: &hardware)
   }
 
   /// Run one frequency pass under the cluster's current thermal ceiling.

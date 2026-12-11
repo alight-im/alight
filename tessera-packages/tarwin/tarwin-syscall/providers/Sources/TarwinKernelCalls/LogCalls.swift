@@ -82,7 +82,8 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
       // Validate the copied bytes, not the mutable user pages LibTessera may
       // have looked at before trapping. A racing second thread cannot alter
       // these snapshots, so malformed encodings cannot enter the shared log.
-      guard validCopiedUTF8(subsystem), validCopiedUTF8(category), validCopiedUTF8(message)
+      guard unsafe validCopiedUTF8(subsystem), unsafe validCopiedUTF8(category),
+        unsafe validCopiedUTF8(message)
       else { return Self.error(1) }
       unsafe context.appendRecord(
         level: level, subsystem: subsystem, category: category, message: message)
