@@ -139,6 +139,41 @@ public func installSecureElementRootKey<R: SecureElementRegisters>(
   return keyring.install(material: secret, as: keyClass)
 }
 
+/// Derive one hardware-root key and immediately mint its non-copyable
+/// kernel key object.
+///
+/// This is the production object form of `installSecureElementRootKey` for a
+/// key that remains a derivation or operation parent after installation. The
+/// fresh kernel object identifier is validated before scratch isolation or
+/// the first mailbox command, so an object-creation mistake cannot consume
+/// hardware derivation or leave an unnamed key. Success starts ready with
+/// kind `.hardwareRoot`; no raw keyring reference leaves the composition. If
+/// object minting unexpectedly fails after installation, that reference is
+/// destroyed rather than escaping as authority outside the object model.
+///
+/// The object boundary does not change derivation semantics: `context` is
+/// still trusted purpose-separated kernel input, the hardware root and
+/// compound device identifier never leave the secure element, and child key
+/// material exists only in erased transfer scratch and keyring custody.
+public func installSecureElementRootKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, keyring: inout KernelKeyring,
+  keyClass: KeyringKeyClass, context: UnsafeRawBufferPointer,
+  scratch: UnsafeMutableRawBufferPointer, objectID: UInt64
+) -> KernelKey? {
+  guard objectID != 0 else { return nil }
+  guard
+    let reference = installSecureElementRootKey(
+      secureElement: &secureElement, keyring: &keyring, keyClass: keyClass,
+      context: context, scratch: scratch)
+  else { return nil }
+  guard let key = KernelKey(id: objectID, kind: .hardwareRoot, reference: reference)
+  else {
+    _ = keyring.destroy(reference)
+    return nil
+  }
+  return key
+}
+
 /// Derive a filesystem volume's AES-256-XTS pair directly from the secure
 /// element's hardware root and install it in the kernel keyring.
 ///

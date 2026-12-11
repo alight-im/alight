@@ -248,6 +248,52 @@ public func unsealSecureElementKeyIntoKeyringAndInventory<R: SecureElementRegist
   return .installed(keyringReference)
 }
 
+/// Unseal one measurement-sealed secure-element key, bind it to the fixed
+/// destruction inventory and immediately mint its non-copyable kernel key
+/// object as one custody boundary.
+///
+/// This is the production object form of
+/// `unsealSecureElementKeyIntoKeyringAndInventory`. The fresh kernel object
+/// identifier is validated before inventory state or mailbox traffic is
+/// consumed; the inventory composition then proves that `bindingReference`
+/// names the live unbound association for `slot` before the first unseal
+/// command. A successful result starts ready and records exactly
+/// `bootMeasurements`, the trusted measured-boot state whose secure-element
+/// measurement chain admitted the hardware unseal. No raw keyring reference
+/// leaves the composition. If object minting unexpectedly fails after
+/// installation, that reference is destroyed in the keyring rather than
+/// escaping as untracked custody; the inventory association remains the
+/// destruction evidence for the non-volatile slot.
+///
+/// The measurements are trusted composition input, not client evidence. The
+/// hardware policy is the root enforcement of measurement binding, while the
+/// object record lets later kernel custody distinguish the resulting key
+/// from an ordinary generated key without reinterpreting secure-element
+/// chain bytes.
+public func unsealSecureElementMeasuredKeyObject<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, description: SecureElementDescription,
+  slot: UInt32, keyClass: KeyringKeyClass, keyring: inout KernelKeyring,
+  scratch: UnsafeMutableRawBufferPointer, inventory: inout SecureElementKeyInventory,
+  bindingReference: UInt64, objectID: UInt64,
+  sealedTo bootMeasurements: BootMeasurements
+) -> KernelKey? {
+  guard objectID != 0 else { return nil }
+  let unsealed = unsealSecureElementKeyIntoKeyringAndInventory(
+    secureElement: &secureElement, description: description, slot: slot,
+    keyClass: keyClass, keyring: &keyring, scratch: scratch,
+    inventory: &inventory, bindingReference: bindingReference)
+  guard case .installed(let keyringReference) = unsealed else { return nil }
+  guard
+    let key = KernelKey(
+      unsealedBootKey: objectID, reference: keyringReference,
+      sealedTo: bootMeasurements)
+  else {
+    _ = keyring.destroy(keyringReference)
+    return nil
+  }
+  return key
+}
+
 /// Accounting evidence from one pass over the secure-element destruction
 /// inventory.
 ///

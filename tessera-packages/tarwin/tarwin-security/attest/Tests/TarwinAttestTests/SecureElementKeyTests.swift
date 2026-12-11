@@ -688,6 +688,62 @@ final class SecureElementKeyTests: XCTestCase {
     }
   }
 
+  func testHardwareRootKeyObjectPrevalidatesIDAndRemainsUsableAsDerivationParent() throws {
+    try withSecureElementKeyring(capacity: 4) { keyring, _ in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x68, identifierByte: 0x31)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let contextStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 28, alignment: 1)
+        let contextBytes = Array("hardware root object context".utf8)
+        for index in 0..<28 { contextStorage[index] = contextBytes[index] }
+        defer {
+          contextStorage.initializeMemory(as: UInt8.self, repeating: 0)
+          contextStorage.deallocate()
+        }
+        let context = UnsafeRawBufferPointer(contextStorage)
+        let invalid = installSecureElementRootKeyObject(
+          secureElement: &element, keyring: &keyring, keyClass: .derivation,
+          context: context, scratch: keyScratch, objectID: 0)
+        XCTAssertTrue(invalid == nil)
+        XCTAssertEqual(registers.deriveKeyLabels.count, 0)
+        XCTAssertEqual(
+          Array(UnsafeRawBufferPointer(rebasing: keyScratch[0..<32])),
+          [UInt8](repeating: 0xcd, count: 32))
+
+        guard
+          let root = installSecureElementRootKeyObject(
+            secureElement: &element, keyring: &keyring, keyClass: .derivation,
+            context: context, scratch: keyScratch, objectID: 881)
+        else {
+          XCTFail("hardware-root object composition rejected a successful derivation")
+          return
+        }
+        XCTAssertEqual(root.id, 881)
+        XCTAssertEqual(root.state, .ready)
+        var backend: UInt64 = 0
+        XCTAssertNotNil(root.operate { reference in
+          backend = reference
+          return reference
+        })
+        XCTAssertTrue(keyring.usable(backend))
+
+        let identity = try XCTUnwrap(
+          FilesystemVolumeIdentity(
+            partitionLow: 91, partitionHigh: 19, firstSector: 0,
+            sectorCount: 128, keyEpoch: 1))
+        guard
+          let volume = deriveFilesystemVolumeKey(
+            parent: root, identity: identity, objectID: 882,
+            contextStorage: keyScratch, keyring: &keyring)
+        else {
+          XCTFail("hardware-root object could not parent canonical volume derivation")
+          return
+        }
+        XCTAssertEqual(volume.objectID, 882)
+      }
+    }
+  }
+
   func testSecureElementFilesystemVolumeKeyDerivesIndependentHalvesAndErasesTransferStorage() throws {
     try withSecureElementKeyring(capacity: 4) { keyring, _ in
       try withSecureElementScratchPair { mailboxScratch, keyScratch in
@@ -1765,6 +1821,104 @@ final class SecureElementKeyProvisioningTests: XCTestCase {
           XCTAssertEqual(erased.keyringCopiesDestroyed, 1)
           XCTAssertFalse(keyring.usable(key))
           XCTAssertFalse(registers.isOccupied(slot: 0))
+        }
+      }
+    }
+  }
+
+  func testMeasuredKeyObjectCompositionReturnsInventoryBoundReadyKey() throws {
+    try withSecureElementKeyring(capacity: 2) { keyring, _ in
+      try withSecureElementInventory(capacity: 2) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x93)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let material = [UInt8](repeating: 0x5a, count: 32)
+          let report = provisionSecureElementMeasuredKey(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .authentication,
+            currentChain: keyInline32(0x93), softRebootChain: nil,
+            inventory: &inventory, secretScratch: keyScratch,
+            random: { output in self.fill(material, into: output) })
+          let binding = try XCTUnwrap(report.bindingReference)
+
+          guard
+            let key = unsealSecureElementMeasuredKeyObject(
+              secureElement: &element, description: description, slot: 0,
+              keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+              inventory: &inventory, bindingReference: binding,
+              objectID: 771, sealedTo: measurementForKeyObjectTests())
+          else {
+            XCTFail("measured key object composition rejected a successful unseal")
+            return
+          }
+
+          XCTAssertEqual(key.id, 771)
+          XCTAssertEqual(key.state, .ready)
+          var backend: UInt64 = 0
+          XCTAssertNotNil(key.operate { reference in
+            backend = reference
+            return reference
+          })
+          XCTAssertTrue(keyring.usable(backend))
+          XCTAssertEqual(
+            inventory.binding(binding),
+            SecureElementKeyBindingSnapshot(slot: 0, keyringReference: backend))
+
+          let erased = destroySecureElementKeyInventory(
+            secureElement: &element, description: description,
+            keyring: &keyring, inventory: &inventory)
+          XCTAssertTrue(erased.complete)
+          XCTAssertEqual(erased.keyringCopiesDestroyed, 1)
+          XCTAssertFalse(keyring.usable(backend))
+        }
+      }
+    }
+  }
+
+  func testMeasuredKeyObjectCompositionPrevalidatesObjectAndBindingBeforeMailbox() throws {
+    try withSecureElementKeyring(capacity: 2) { keyring, _ in
+      try withSecureElementInventory(capacity: 2) { inventory in
+        try withSecureElementScratchPair { mailboxScratch, keyScratch in
+          let registers = SecureElementKeyModelRegisters(chainByte: 0x94)
+          var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+          let description = try XCTUnwrap(element.describe())
+          let material = [UInt8](repeating: 0x31, count: 32)
+          let report = provisionSecureElementMeasuredKey(
+            secureElement: &element, description: description, slot: 0,
+            keyClass: .authentication,
+            currentChain: keyInline32(0x94), softRebootChain: nil,
+            inventory: &inventory, secretScratch: keyScratch,
+            random: { output in self.fill(material, into: output) })
+          let binding = try XCTUnwrap(report.bindingReference)
+          let measurements = measurementForKeyObjectTests()
+
+          XCTAssertTrue(
+            unsealSecureElementMeasuredKeyObject(
+              secureElement: &element, description: description, slot: 0,
+              keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+              inventory: &inventory, bindingReference: binding,
+              objectID: 0, sealedTo: measurements) == nil)
+          XCTAssertTrue(
+            unsealSecureElementMeasuredKeyObject(
+              secureElement: &element, description: description, slot: 0,
+              keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+              inventory: &inventory, bindingReference: binding + (UInt64(1) << 32),
+              objectID: 772, sealedTo: measurements) == nil)
+          XCTAssertEqual(registers.commands.filter { $0 == .unseal }.count, 0)
+
+          guard
+            let key = unsealSecureElementMeasuredKeyObject(
+              secureElement: &element, description: description, slot: 0,
+              keyClass: .authentication, keyring: &keyring, scratch: keyScratch,
+              inventory: &inventory, bindingReference: binding,
+              objectID: 772, sealedTo: measurements)
+          else {
+            XCTFail("prevalidation consumed the live inventory binding")
+            return
+          }
+          XCTAssertEqual(registers.commands.filter { $0 == .unseal }.count, 1)
+          XCTAssertEqual(key.id, 772)
         }
       }
     }
