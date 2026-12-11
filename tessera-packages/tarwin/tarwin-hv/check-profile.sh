@@ -11,7 +11,7 @@ trap 'rm -rf "$out"' EXIT
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
   mkdir -p "$out/$target"
   for source in tarwin-syscall/Sources/TarwinABI tarwin-syscall/Sources/TarwinSyscall \
-    kcore/Sources/KCore tarwin-object/Sources/TarwinObject \
+    kcore/Sources/KCore tarwin-mm/Sources/TarwinMM tarwin-object/Sources/TarwinObject \
     tarwin-hv/nested/Sources/TarwinHVNested \
     tarwin-hv/Sources/TarwinHV tarwin-hv/Sources/TarwinHVCalls; do
     module=${source##*/}
