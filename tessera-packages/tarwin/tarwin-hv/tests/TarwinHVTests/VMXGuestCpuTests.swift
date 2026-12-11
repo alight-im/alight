@@ -1364,3 +1364,23 @@ private func longModeGuest() throws -> Guest {
   #expect(guest.registers(1)[0] == 1 << 24)
   #expect(guest.cpus[1].pc == 0x1006)
 }
+
+@Test func vmxVectorValidationUsesTheCoherentCpuidLayout() throws {
+  let guest = try Guest()
+  var image = [UInt8](repeating: 0, count: X64VectorState.byteCount)
+  image[X64VectorState.mxcsr] = 0x80
+  image[X64VectorState.mxcsr + 1] = 0x1f
+  var accepted = false
+  image.withUnsafeBytes {
+    accepted = guest.cpus[0].validVector($0, mxcsrMask: 0xffbf, guest.processor)
+  }
+  #expect(accepted)
+
+  // The fixture's AVX component ends at byte 832. A nonzero byte after it is
+  // outside the machine's standard XSAVE area and cannot migrate hidden state.
+  image[832] = 1
+  image.withUnsafeBytes {
+    accepted = guest.cpus[0].validVector($0, mxcsrMask: 0xffbf, guest.processor)
+  }
+  #expect(!accepted)
+}

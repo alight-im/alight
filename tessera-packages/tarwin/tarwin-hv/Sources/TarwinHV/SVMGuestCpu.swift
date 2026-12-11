@@ -537,15 +537,14 @@ public struct SVMGuestCpu {
   }
 
   /// True when `image` is a set 6 the kernel can XRSTOR for this vCPU with
-  /// every offered component enabled. `mxcsrMask` is the processor's.
+  /// every offered component enabled. `mxcsrMask` is the processor's. The
+  /// CPUID leaf-D rows must first compose one coherent standard-format
+  /// layout: malformed component evidence is refusal, never truncation.
   public func validVector<P: SVMProcessor>(
     _ image: UnsafeRawBufferPointer, mxcsrMask: UInt32, _ p: P
   ) -> Bool {
-    let components = cpuid.extendedState(host: { p.cpuid($0, $1) }) | 3
-    return X64VectorState.valid(
-      image, components: components,
-      areaBytes: Int(cpuid.standardArea(components, host: { p.cpuid($0, $1) })),
-      mxcsrMask: mxcsrMask)
+    guard let layout = cpuid.vectorLayout(host: { p.cpuid($0, $1) }) else { return false }
+    return layout.valid(image, mxcsrMask: mxcsrMask)
   }
 
   /// Startup after INIT (HV-024 `.started`): real mode at `vector << 12`.

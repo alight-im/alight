@@ -38,7 +38,7 @@ private struct CompiledProbe {
 private enum Compiled: Int {
   case tally, guardFilter, route, deliver
   case tracepoint, entry, exit, scheduler, sysEnter, sysExit, block, fileEvent, audit
-  case trivial
+  case trivial, wide
 
   var probe: CompiledProbe { withUnsafePointer(to: &probeTable) { $0[rawValue] } }
 }
@@ -218,6 +218,71 @@ private struct TallyMaps {
   }
 }
 
+private let widePartialShape = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 9)
+private let wideMaximumShape = ProbeMapShape(kind: .ring, capacity: 64, elementSize: 256)
+
+/// The two rings `probes/wide.swift` declares. Their minimum valid capacity
+/// is filled deterministically before the full-ring refusal is tested; their
+/// backing is followed by guards because a byte-exact 9-byte record must not
+/// become a padded 16-byte write.
+private struct WideMaps {
+  let partialBytes: UnsafeMutableRawBufferPointer
+  let maximumBytes: UnsafeMutableRawBufferPointer
+  let partialRing: UnsafeMutablePointer<ProbeRingMap>
+  let maximumRing: UnsafeMutablePointer<ProbeRingMap>
+  let partialHead: UnsafeMutablePointer<Atomic<UInt64>>
+  let partialTail: UnsafeMutablePointer<Atomic<UInt64>>
+  let maximumHead: UnsafeMutablePointer<Atomic<UInt64>>
+  let maximumTail: UnsafeMutablePointer<Atomic<UInt64>>
+  let bindings: UnsafeMutablePointer<ProbeMapBinding>
+
+  init?(_ blocks: inout Blocks) {
+    guard let partialPlan = ProbeMapBackingPlan(
+      shape: widePartialShape, cpus: kernelCpus, byteQuota: 1 << 20),
+      let maximumPlan = ProbeMapBackingPlan(
+        shape: wideMaximumShape, cpus: kernelCpus, byteQuota: 1 << 20)
+    else { return nil }
+    partialBytes = blocks.guarded(Int(partialPlan.bytes))
+    maximumBytes = blocks.guarded(Int(maximumPlan.bytes))
+    guard
+      let partial = ProbeRingMap(
+        shape: widePartialShape, byteQuota: partialPlan.bytes, slots: partialBytes),
+      let maximum = ProbeRingMap(
+        shape: wideMaximumShape, byteQuota: maximumPlan.bytes, slots: maximumBytes)
+    else { return nil }
+    partialRing = blocks.place(partial)
+    maximumRing = blocks.place(maximum)
+    partialHead = blocks.place(Atomic<UInt64>(0))
+    partialTail = blocks.place(Atomic<UInt64>(0))
+    maximumHead = blocks.place(Atomic<UInt64>(0))
+    maximumTail = blocks.place(Atomic<UInt64>(0))
+    let locks = blocks.take(
+      2 &* MemoryLayout<ProbeMapLock>.stride, alignment: MemoryLayout<ProbeMapLock>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapLock.self, capacity: 2)
+    locks.initialize(to: ProbeMapLock())
+    (locks + 1).initialize(to: ProbeMapLock())
+    bindings = blocks.take(
+      2 &* MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 2)
+    bindings.initialize(
+      to: ProbeMapBinding(
+        map: .ring(partialRing, head: UnsafePointer(partialHead), tail: UnsafePointer(partialTail)),
+        lock: UnsafePointer(locks)))
+    (bindings + 1).initialize(
+      to: ProbeMapBinding(
+        map: .ring(maximumRing, head: UnsafePointer(maximumHead), tail: UnsafePointer(maximumTail)),
+        lock: UnsafePointer(locks + 1)))
+  }
+
+  var bound: UnsafeBufferPointer<ProbeMapBinding> {
+    UnsafeBufferPointer(start: bindings, count: 2)
+  }
+
+  var guardsIntact: Bool {
+    guardIntact(partialBytes) && guardIntact(maximumBytes)
+  }
+}
+
 /// A probe text mapped the way an architecture port maps it: the helper
 /// vector page, then the text.
 private struct MappedText {
@@ -250,6 +315,8 @@ private func mapText(_ blocks: inout Blocks, _ which: Compiled) -> MappedText? {
 private func mapTally(_ blocks: inout Blocks) -> MappedText? { mapText(&blocks, .tally) }
 
 private func mapGuard(_ blocks: inout Blocks) -> MappedText? { mapText(&blocks, .guardFilter) }
+
+private func mapWide(_ blocks: inout Blocks) -> MappedText? { mapText(&blocks, .wide) }
 
 private func loaded(
   _ blocks: inout Blocks, _ text: MappedText, hook: ProbeHook,
@@ -540,6 +607,162 @@ private func nativeTally(_ checks: inout Observations, _ blocks: inout Blocks) {
   checks.expect(maps.guardsIntact, "no map wrote outside its storage")
 }
 
+private func wideMaximumWord(
+  _ index: UInt64, event: UInt64, thread: UInt64, cpu: UInt64, source: UInt64, target: UInt64
+) -> UInt64 {
+  switch index {
+  case 0: return event
+  case 1: return thread
+  case 2: return cpu
+  case 3: return source
+  case 4: return target
+  case 5...31: return 0x6463_6261_5958_5700 | index
+  default: return 0
+  }
+}
+
+private func widePartialMatches(
+  _ storage: UnsafeMutableRawBufferPointer, record: UInt64, thread: UInt64
+) -> Bool {
+  let base = record &* 9
+  var byte: UInt64 = 0
+  while byte < 8 {
+    if storage[Int(base &+ byte)] != UInt8((thread >> (byte &* 8)) & 255) { return false }
+    byte &+= 1
+  }
+  return storage[Int(base &+ 8)] == 0x5a
+}
+
+private func wideMaximumMatches(
+  _ storage: UnsafeMutableRawBufferPointer, record: UInt64, event: UInt64, thread: UInt64,
+  cpu: UInt64, source: UInt64, target: UInt64
+) -> Bool {
+  let base = record &* 256
+  var word: UInt64 = 0
+  while word < 32 {
+    let expected = wideMaximumWord(
+      word, event: event, thread: thread, cpu: cpu, source: source, target: target)
+    var byte: UInt64 = 0
+    while byte < 8 {
+      if storage[Int(base &+ word &* 8 &+ byte)] != UInt8((expected >> (byte &* 8)) & 255) {
+        return false
+      }
+      byte &+= 1
+    }
+    word &+= 1
+  }
+  return true
+}
+
+private func wideFilledRecordsMatch(
+  _ maps: WideMaps, firstThread: UInt64, event: UInt64, cpu: UInt64, source: UInt64,
+  target: UInt64
+) -> Bool {
+  var record: UInt64 = 0
+  while record < 64 {
+    let thread = firstThread &+ record
+    if !widePartialMatches(maps.partialBytes, record: record, thread: thread)
+      || !wideMaximumMatches(
+        maps.maximumBytes, record: record, event: event, thread: thread, cpu: cpu,
+        source: source, target: target)
+    {
+      return false
+    }
+    record &+= 1
+  }
+  return true
+}
+
+/// Native execution of `probes/wide.swift`: the distinct wide helper is
+/// reached through the compiled text and helper vector, carries a partial
+/// final word without padding writes, publishes the format's maximum record
+/// byte for byte, drops rather than overwrites an unconsumed record and can
+/// reuse the slot only after the consumer tail moves.
+private func nativeWideRings(_ checks: inout Observations, _ blocks: inout Blocks) {
+  guard let maps = WideMaps(&blocks), let text = mapWide(&blocks),
+    let image = loaded(&blocks, text, hook: .scheduler, maps: maps.bound)
+  else {
+    checks.fail("the wide-ring probe and its maps are set up")
+    return
+  }
+
+  let firstEvent = ProbeSchedulerEvent.migration.rawValue
+  let firstThread: UInt64 = 0x4142_4344_4546_4748
+  let firstCpu: UInt64 = 1
+  let firstSource: UInt64 = 2
+  let firstTarget: UInt64 = 3
+  let firstContext = ProbeContext.scheduler(
+    .migration, thread: firstThread, cpu: firstCpu, sourceCPU: firstSource,
+    targetCPU: firstTarget)
+  let firstHit = hit(image, cpu: firstCpu, firstContext)
+  checks.expect(firstHit == noVerdict, "the compiled wide-ring probe completes with no verdict")
+  checks.expect(
+    maps.partialHead.pointee.load(ordering: .acquiring) == 1
+      && maps.maximumHead.pointee.load(ordering: .acquiring) == 1
+      && maps.partialRing.pointee.head == 1 && maps.maximumRing.pointee.head == 1,
+    "both wide rings publish their first complete record")
+  checks.expect(
+    widePartialMatches(maps.partialBytes, record: 0, thread: firstThread),
+    "a nine-byte record copies exactly eight context bytes and the low byte of its final word")
+  checks.expect(
+    wideMaximumMatches(
+      maps.maximumBytes, record: 0, event: firstEvent, thread: firstThread, cpu: firstCpu,
+      source: firstSource, target: firstTarget),
+    "a 256-byte record copies all thirty-two little-endian words in order")
+
+  var fill: UInt64 = 1
+  var filled = true
+  while fill < 64 {
+    let fillContext = ProbeContext.scheduler(
+      .migration, thread: firstThread &+ fill, cpu: firstCpu, sourceCPU: firstSource,
+      targetCPU: firstTarget)
+    if hit(image, cpu: firstCpu, fillContext) != noVerdict { filled = false }
+    fill &+= 1
+  }
+  checks.expect(
+    filled && maps.partialHead.pointee.load(ordering: .acquiring) == 64
+      && maps.maximumHead.pointee.load(ordering: .acquiring) == 64,
+    "the wide rings fill exactly to their minimum valid capacity")
+
+  let secondEvent = ProbeSchedulerEvent.contextSwitch.rawValue
+  let secondThread: UInt64 = 0x5152_5354_5556_5758
+  let secondCpu: UInt64 = 0
+  let secondSource: UInt64 = 3
+  let secondTarget: UInt64 = 2
+  let secondContext = ProbeContext.scheduler(
+    .contextSwitch, thread: secondThread, cpu: secondCpu, sourceCPU: secondSource,
+    targetCPU: secondTarget)
+  let fullHit = hit(image, cpu: secondCpu, secondContext)
+  checks.expect(fullHit == noVerdict, "a full-ring wide emission is an answer, not a helper fault")
+  checks.expect(
+    maps.partialHead.pointee.load(ordering: .acquiring) == 64
+      && maps.maximumHead.pointee.load(ordering: .acquiring) == 64
+      && maps.partialRing.pointee.dropped == 1 && maps.maximumRing.pointee.dropped == 1,
+    "a full wide ring drops the new record, counts it and publishes no head")
+  checks.expect(
+    wideFilledRecordsMatch(
+      maps, firstThread: firstThread, event: firstEvent, cpu: firstCpu, source: firstSource,
+      target: firstTarget),
+    "a full wide ring overwrites none of its unconsumed records")
+
+  maps.partialTail.pointee.store(64, ordering: .releasing)
+  maps.maximumTail.pointee.store(64, ordering: .releasing)
+  let reusedHit = hit(image, cpu: secondCpu, secondContext)
+  checks.expect(reusedHit == noVerdict, "the wide-ring probe completes again after consumption")
+  checks.expect(
+    maps.partialHead.pointee.load(ordering: .acquiring) == 65
+      && maps.maximumHead.pointee.load(ordering: .acquiring) == 65
+      && maps.partialRing.pointee.dropped == 1 && maps.maximumRing.pointee.dropped == 1,
+    "a released wide-ring slot accepts exactly one replacement record")
+  checks.expect(
+    widePartialMatches(maps.partialBytes, record: 0, thread: secondThread)
+      && wideMaximumMatches(
+        maps.maximumBytes, record: 0, event: secondEvent, thread: secondThread, cpu: secondCpu,
+        source: secondSource, target: secondTarget),
+    "a reused wide-ring slot carries only the replacement record")
+  checks.expect(maps.guardsIntact, "wide emission writes no byte outside either exact ring record")
+}
+
 /// Per-processor results of the concurrent part.
 private struct ActorTally {
   var emitted: UInt64 = 0
@@ -675,6 +898,7 @@ private func mapsAndRings(_ checks: inout Observations, actors: Int) {
   guard checks.expect(installDispatcher(&blocks), "the probe dispatcher is built") else { return }
   fixedCapacities(&checks, &blocks)
   nativeTally(&checks, &blocks)
+  nativeWideRings(&checks, &blocks)
   concurrentMaps(&checks, &blocks, actors: actors)
   checks.completeSegment(0)
 }

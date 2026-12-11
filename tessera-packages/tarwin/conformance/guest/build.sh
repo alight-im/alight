@@ -158,7 +158,10 @@ tarwin_conformance_swiftq swift build -j 2 --package-path "$probe_compiler" \
 probe_build=$(tarwin_conformance_swiftq swift build --package-path "$probe_compiler" --show-bin-path)/tarwin-probe-build
 # Compile one probe for $arch: its name in the image, its hook, its source,
 # then its maps. Leaves the text and, for boot/probe-fixture.S, the entry's
-# offset in the text and the verified worst-case cost.
+# offset in the text and the verified worst-case cost. The wide-ring probe is
+# part of the maps-and-rings evidence: its 9- and 256-byte records exercise
+# the distinct wide helper, including a partial final word and the complete
+# thirty-two-word vector.
 probe_image() {
     name=$1
     hook=$2
@@ -374,6 +377,8 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     probe_image route packet "$here/probes/route.swift"
     probe_image deliver endpoint "$here/probes/deliver.swift"
     probe_image trivial tracepoint "$here/probes/trivial.swift"
+    probe_image wide scheduler "$here/probes/wide.swift" \
+        --map ring:64:9 --map ring:64:256
     signed_probe_image
     record_image tracepoint tracepoint 5
     record_image entry entry 7

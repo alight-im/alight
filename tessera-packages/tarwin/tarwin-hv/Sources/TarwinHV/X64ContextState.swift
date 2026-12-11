@@ -186,23 +186,56 @@ public struct X64ApicState: Equatable, Sendable {
 public enum X64VectorState {
   public static let wordCount = 512
   public static let byteCount = 4096
+  /// Byte offset of MXCSR in the fixed legacy region.
+  public static let mxcsr = 24
+  /// The architectural reset MXCSR value: every exception masked, round to
+  /// nearest and no flush/denormal control.
+  public static let resetMXCSR: UInt32 = 0x1f80
 
   /// The image XRSTOR turns into the initial state of every component.
+  /// XSTATE_BV is zero so component registers initialize architecturally;
+  /// standard-form XRSTOR nevertheless consumes MXCSR from the legacy image,
+  /// which therefore carries its reset value explicitly.
   public static func reset(into image: UnsafeMutableRawBufferPointer) {
     precondition(image.count == byteCount)
     image.initializeMemory(as: UInt8.self, repeating: 0)
+    image.storeBytes(of: resetMXCSR, toByteOffset: mxcsr, as: UInt32.self)
+  }
+
+  /// The smallest CPUID-coherent standard-format area for `components`, or
+  /// nil when the component closure is outside the guest contract. The fixed
+  /// legacy/header region is 576 bytes; AVX upper halves, opmask state,
+  /// ZMM_Hi256 and Hi16_ZMM occupy their architectural component sizes in
+  /// addition. CPUID may enumerate padding that makes the true area larger,
+  /// never smaller.
+  public static func minimumAreaBytes(components: UInt64) -> Int? {
+    guard components & ~UInt64(0xe7) == 0, components & 1 != 0,
+      components & 4 == 0 || components & 2 != 0
+    else { return nil }
+    let avx512 = components & 0xe0
+    guard avx512 == 0 || (avx512 == 0xe0 && components & 4 != 0) else { return nil }
+    var bytes = 576
+    if components & 4 != 0 { bytes += 256 }
+    if components & 0x20 != 0 { bytes += 64 }
+    if components & 0x40 != 0 { bytes += 512 }
+    if components & 0x80 != 0 { bytes += 1024 }
+    return bytes
   }
 
   /// True when XRSTOR, with XCR0 holding `components`, loads `image`
   /// without a fault and without reading past it: a standard-format header
   /// naming only those components, no reserved header byte set, and no
   /// reserved MXCSR bit (`mxcsrMask` is the processor's MXCSR_MASK).
-  /// `areaBytes` is CPUID leaf 0xD's size for `components`.
+  /// `areaBytes` is CPUID leaf 0xD's size for `components`; because XRSTOR
+  /// consumes every component named by XCR0, that evidence must be large
+  /// enough for those components rather than merely at least the fixed
+  /// header. Migration input otherwise silently truncates vector state.
   public static func valid(
     _ image: UnsafeRawBufferPointer, components: UInt64, areaBytes: Int, mxcsrMask: UInt32
   ) -> Bool {
-    guard image.count == byteCount, areaBytes >= 576, areaBytes <= byteCount,
-      components & 1 != 0
+    guard image.count == byteCount,
+      let minimumAreaBytes = minimumAreaBytes(components: components),
+      areaBytes >= minimumAreaBytes, areaBytes <= byteCount
     else { return false }
     let present = image.loadUnaligned(fromByteOffset: 512, as: UInt64.self)
     guard present & ~components == 0,
@@ -218,9 +251,10 @@ public enum X64VectorState {
       guard mxcsr & ~mxcsrMask == 0 else { return false }
     }
     // Nothing the kernel did not name travels in the bytes past the area.
-    for offset in stride(from: (areaBytes + 7) & ~7, to: byteCount, by: 8) {
-      guard image.loadUnaligned(fromByteOffset: offset, as: UInt64.self) == 0 else { return false }
-    }
+    // CPUID's area end is evidence, not an aligned structure boundary: check
+    // every tail byte rather than sampling aligned words and hiding the first
+    // few bytes of a nonzero tail between the end and the next word.
+    for offset in areaBytes..<byteCount where image[offset] != 0 { return false }
     return true
   }
 

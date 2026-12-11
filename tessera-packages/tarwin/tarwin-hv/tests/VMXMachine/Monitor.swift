@@ -451,6 +451,11 @@ struct Monitor: ~Copyable {
     guard cpus[index] == nil else { return complete(slot, Status.badState) }
     guard let state = page(), let bitmap = page(), let vmcs = page(), let extended = page(4)
     else { return complete(slot, Status.outOfMemory) }
+    // A fresh vCPU's XSAVE image is not indiscriminate zero: standard-form
+    // XRSTOR still consumes MXCSR from the legacy region, whose reset value
+    // masks every floating-point exception.
+    X64VectorState.reset(
+      into: UnsafeMutableRawBufferPointer(start: extended, count: X64VectorState.byteCount))
     let registers = state.assumingMemoryBound(to: UInt64.self)
     let system = registers + VMXGuestCpu.registerWords
     X64SystemRegisters.reset(into: UnsafeMutableBufferPointer(start: system, count: 24))
