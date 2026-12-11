@@ -411,8 +411,8 @@ final class GpuVtdSharedVirtualCompositionTests: XCTestCase {
           id: 1, pasidBits: 4, unit: unit, memory: &memoryPointer.pointee)
       else { return XCTFail("the domain was refused") }
       domainPointer.initialize(to: scalableDomain)
-      if refused(domainPointer.pointee.bind(
-        requester: 0x0100, deviceTlb: unit.deviceTlb, unit: unit, memory: &memoryPointer.pointee))
+      if refused(
+        domainPointer.pointee.bind(requester: 0x0100, deviceTlb: unit.deviceTlb, unit: unit, memory: &memoryPointer.pointee)
       ) { return XCTFail("the requester was not bound to the domain") }
 
       // The process's CPU page tables as the port pins them: the exact
@@ -546,8 +546,8 @@ extension GpuVtdSharedVirtualCompositionTests {
           id: 1, pasidBits: 4, unit: unit, memory: &memoryPointer.pointee)
       else { return XCTFail("the domain was refused") }
       domainPointer.initialize(to: scalableDomain)
-      if refused(domainPointer.pointee.bind(
-        requester: 0x0100, deviceTlb: unit.deviceTlb, unit: unit, memory: &memoryPointer.pointee))
+      if refused(
+        domainPointer.pointee.bind(requester: 0x0100, deviceTlb: unit.deviceTlb, unit: unit, memory: &memoryPointer.pointee)
       ) { return XCTFail("the requester was not bound to the domain") }
 
       let tables = CompositionTables(machine)

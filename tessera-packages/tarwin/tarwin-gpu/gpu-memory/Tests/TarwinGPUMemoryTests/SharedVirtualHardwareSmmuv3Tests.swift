@@ -328,8 +328,8 @@ final class GpuSmmuv3SharedVirtualCompositionTests: XCTestCase {
           asid: 1, substreamBits: 8, unit: unit, memory: &memoryPointer.pointee)
       else { return XCTFail("the domain was refused") }
       domainPointer.initialize(to: smmuDomain)
-      if refused(domainPointer.pointee.bind(
-        stream: 9, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee))
+      if refused(
+        domainPointer.pointee.bind(stream: 9, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee)
       ) { return XCTFail("the stream was not bound to the domain") }
 
       // The process's CPU page tables as the port pins them: the exact
@@ -462,8 +462,8 @@ extension GpuSmmuv3SharedVirtualCompositionTests {
           asid: 1, substreamBits: 8, unit: unit, memory: &memoryPointer.pointee)
       else { return XCTFail("the domain was refused") }
       domainPointer.initialize(to: smmuDomain)
-      if refused(domainPointer.pointee.bind(
-        stream: 9, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee))
+      if refused(
+        domainPointer.pointee.bind(stream: 9, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee)
       ) { return XCTFail("the stream was not bound to the domain") }
 
       let tables = CompositionTables(machine)

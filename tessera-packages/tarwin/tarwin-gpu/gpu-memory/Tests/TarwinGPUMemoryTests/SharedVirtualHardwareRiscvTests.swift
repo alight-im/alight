@@ -343,8 +343,8 @@ final class GpuRiscvIommuSharedVirtualCompositionTests: XCTestCase {
           space: 3, processBits: 8, unit: unit, memory: &memoryPointer.pointee)
       else { return XCTFail("the domain was refused") }
       domainPointer.initialize(to: iommuDomain)
-      if refused(domainPointer.pointee.bind(
-        device: 0x500, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee))
+      if refused(
+        domainPointer.pointee.bind(device: 0x500, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee)
       ) { return XCTFail("the device was not bound to the domain") }
 
       // The process's CPU page tables as the port pins them: the exact
@@ -477,8 +477,8 @@ extension GpuRiscvIommuSharedVirtualCompositionTests {
           space: 3, processBits: 8, unit: unit, memory: &memoryPointer.pointee)
       else { return XCTFail("the domain was refused") }
       domainPointer.initialize(to: iommuDomain)
-      if refused(domainPointer.pointee.bind(
-        device: 0x500, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee))
+      if refused(
+        domainPointer.pointee.bind(device: 0x500, ats: unit.ats, unit: unit, memory: &memoryPointer.pointee)
       ) { return XCTFail("the device was not bound to the domain") }
 
       let tables = CompositionTables(machine)
