@@ -16,6 +16,9 @@ let package = Package(
     .package(name: "TarwinMM", path: "../../tarwin-mm"),
     .package(name: "TarwinMemoryKernel", path: "../../tarwin-mm/memory-kernel"),
     .package(path: "../../tarwin-object"),
+    .package(name: "TarwinSyscall", path: "../../tarwin-syscall"),
+    .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
+    .package(path: "../../tarwin-sync"),
   ],
   targets: [
     .target(
@@ -32,6 +35,12 @@ let package = Package(
       dependencies: [
         "TarwinIPCMemory",
         .product(name: "TarwinIPCKernel", package: "TarwinIPCKernel"),
+        .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinABI", package: "TarwinSyscall"),
+        .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinSync", package: "tarwin-sync"),
       ]),
   ])

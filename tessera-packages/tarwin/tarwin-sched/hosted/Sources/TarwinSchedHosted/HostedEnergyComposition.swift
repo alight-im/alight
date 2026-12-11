@@ -180,3 +180,28 @@ public final class HostedKernelEnergyComposition: @unchecked Sendable {
     runMemory.deallocate()
   }
 }
+
+/// A hosted kernel owner that pins the section 26.5 process-energy
+/// composition as part of boot. Supplying the composition installs the
+/// scheduler platform's fixed run book and validated machine-wide energy
+/// model without every owner copying the nil-invalidation and per-CPU range
+/// rules. The owner still answers `energyAccount(thread:)`: the mapping from
+/// a scheduling subject to its process object belongs to the kernel object
+/// graph, never to this fixed storage composition.
+public protocol HostedKernelEnergyOwner: HostedKernelSchedulerOwner {
+  /// Boot-owned process-energy storage and model whose lifetime covers every
+  /// scheduler CPU.
+  static var energyComposition: HostedKernelEnergyComposition { get }
+}
+
+extension HostedKernelEnergyOwner {
+  @_semantics("tarwin.context.any")
+  public static func energyRunBook(on cpu: Int) -> SchedulerEnergyRunBook? {
+    energyComposition.energyRunBook(on: cpu)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func energyModels() -> SchedulerCPUEnergyAccountingModel? {
+    energyComposition.model
+  }
+}

@@ -62,10 +62,26 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   private var centerStorage: [UnsafeMutableBufferPointer<DeepDeadlineSlot>] = []
   private var allocationsDestroyed = false
 
+  /// Pin lanes for exactly the processor set `machine` has. Deriving the
+  /// count from the machine keeps the platform hook from covering a different
+  /// processor count through a hand-copied boot fact. The returned object
+  /// must remain alive for as long as any scheduler CPU can publish or take
+  /// a timer through the lanes.
+  public static func pin(
+    machine: HostedMachine, timerSlotsPerCPU: Int, centerSlotsPerCPU: Int,
+    wakesSystem: Bool
+  ) -> HostedKernelTimerLanes? {
+    HostedKernelTimerLanes(
+      cpuCount: machine.cpuCount, timerSlotsPerCPU: timerSlotsPerCPU,
+      centerSlotsPerCPU: centerSlotsPerCPU, wakesSystem: wakesSystem)
+  }
+
   /// Construct lanes for every CPU. Nil when a count is invalid, center
   /// storage cannot hold the two lane publications plus the scheduler, or a
   /// lane rejects its fixed storage. On failure every partial allocation is
-  /// released before the initializer returns.
+  /// released before the initializer returns. Machine compositions normally
+  /// use `pin(machine:timerSlotsPerCPU:centerSlotsPerCPU:wakesSystem:)`; this
+  /// count form is the validated primitive beneath it.
   public init?(cpuCount: Int, timerSlotsPerCPU: Int, centerSlotsPerCPU: Int, wakesSystem: Bool) {
     guard cpuCount > 0, cpuCount <= SchedulerPlacementBoard.maximumCPUs,
       timerSlotsPerCPU > 0,
@@ -216,5 +232,57 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     else { return nil }
     schedulerSourceStorage[cpu] = replacement.key
     return replacement
+  }
+}
+
+/// A hosted kernel owner that pins its per-CPU deep-timer lanes as part of
+/// boot. Supplying the one composition installs the scheduler platform's
+/// lane lookup, identity-validated scheduler source and hotplug withdrawal
+/// and restoration hooks without copying the fragile owner/hardware wiring
+/// into every kernel owner.
+///
+/// The owner still answers `deepTimerClocks` itself: the clock object is a
+/// kernel timekeeping composition, not part of these lanes. Lane mutation
+/// serialization is unchanged. The owner form of hotplug withdrawal runs on
+/// the outgoing processor and may write its architectural comparator; the
+/// remote form only samples center and kick evidence, exactly as the deep
+/// timer contract requires.
+public protocol HostedKernelDeepTimerOwner: HostedKernelSchedulerOwner {
+  /// Boot-owned lanes whose lifetime covers every scheduler CPU.
+  static var timerLanes: HostedKernelTimerLanes { get }
+}
+
+extension HostedKernelDeepTimerOwner {
+  @_semantics("tarwin.context.any")
+  public static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
+    timerLanes.lane(on: cpu)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
+    timerLanes.schedulerSource(on: cpu)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>? {
+    var hardware = HostedKernelDeadlineHardware<Self>(machine: machine)
+    return timerLanes.withdrawEvacuatedScheduler(
+      on: cpu, evacuation: evacuation, clock: clock, hardware: &hardware)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    timerLanes.withdrawEvacuatedSchedulerFromRemote(
+      on: cpu, evacuation: evacuation, clock: clock, counter: counter)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    timerLanes.restoreScheduler(on: cpu)
   }
 }

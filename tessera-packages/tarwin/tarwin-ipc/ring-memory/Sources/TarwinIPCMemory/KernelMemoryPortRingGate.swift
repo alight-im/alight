@@ -18,7 +18,11 @@ import TarwinMemoryKernel
 /// destruction context. It cannot enter the memory manager there, so it only
 /// invokes the composition's worker-wake callback. The callback and its
 /// context word are supplied together by the kernel composition and must stay
-/// valid for every release the pins can still report.
+/// valid for every release the pins can still report. `PortRingDrainWake` is
+/// the production coalescing endpoint for that callback: it represents
+/// concurrent releases exactly once, wakes the memory worker only for an
+/// unrepresented post, and pairs with `MemoryPortRingDrainWorker`'s bounded
+/// turns so a release published during one drain cannot be lost.
 @safe
 public struct KernelMemoryPortRingGate<Lock: KernelSleepLockBackend>: PortRingMemoryGate {
   public typealias WakeMemoryWorker = @convention(c) (UnsafeRawPointer?) -> Void
@@ -87,4 +91,42 @@ public struct KernelMemoryPortRingGate<Lock: KernelSleepLockBackend>: PortRingMe
   public func memoryNeedsDrain() {
     unsafe wakeOperation(wakeContext)
   }
+}
+
+extension KernelMemoryPortRingGate {
+  /// Join this gate to the production coalesced drain endpoint. This is the
+  /// exact callback/context pairing a composition otherwise has to repeat by
+  /// hand; using any other pairing would split release posting from worker
+  /// draining and can lose bounded work.
+  // Invariant: `drainWake` is pinned storage that outlives every release the
+  // gate can still report; only its address is stored in the callback edge.
+  @_semantics("tarwin.context.any")
+  public init(
+    space: UnsafePointer<KernelMemorySpace<Lock>>, drainWake: UnsafePointer<PortRingDrainWake>
+  ) {
+    unsafe self.init(
+      space: space, wakeContext: unsafe UnsafeRawPointer(drainWake), wake: portRingDrainWakePosted)
+  }
+}
+
+/// Compose the production ring-memory edge in one exact step: the fixed pin
+/// table, the memory-space serialization gate and the bounded worker all
+/// post and drain through the same pinned endpoint. The result's `rings` is
+/// what the kernel's port machine forwards `pinPortRing` and `unpinPortRing`
+/// to; the result itself is what its one memory worker lane calls `turn` on.
+///
+/// The endpoint must already be initialized with the composition's scheduler
+/// wake and must outlive every pin the table can still hold. Nothing here
+/// allocates or enters the memory serialization.
+// Invariant: the caller's endpoint and memory-space pinning promises are
+// passed unchanged to the gate and worker; the same endpoint is used on both
+// sides, which is the no-lost-release invariant of the composition.
+@_semantics("tarwin.context.any")
+public func kernelMemoryPortRingDrainWorker<Lock: KernelSleepLockBackend>(
+  pins: PortRingPins, space: UnsafePointer<KernelMemorySpace<Lock>>,
+  drainWake: UnsafePointer<PortRingDrainWake>
+) -> MemoryPortRingDrainWorker<KernelMemoryPortRingGate<Lock>> {
+  let gate = unsafe KernelMemoryPortRingGate(space: space, drainWake: drainWake)
+  let rings = MemoryPortRings(pins: pins, gate: gate)
+  return unsafe MemoryPortRingDrainWorker(rings: rings, wake: drainWake)
 }

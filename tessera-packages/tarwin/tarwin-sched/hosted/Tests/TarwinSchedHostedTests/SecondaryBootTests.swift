@@ -14,7 +14,9 @@ import TarwinTimeDeep
 // one of them started a real CPU on. The forwarding is the same object
 // graph the platform fixture tests use; only the machine's lifetime differs.
 
-private enum HostedBootSuccessOwner: HostedKernelSchedulerOwner {
+private enum HostedBootSuccessOwner: HostedKernelDeepTimerOwner, HostedKernelTargetMeterOwner,
+  HostedKernelCPUAccountingOwner
+{
   static let fixture = HostedKernelPlatformFixture()
   static var machine: HostedMachine { fixture.machine }
   static var schedulerTables: HostedKernelSchedulerTables { fixture.tables }
@@ -37,35 +39,21 @@ private enum HostedBootSuccessOwner: HostedKernelSchedulerOwner {
   ) {}
   static func workIntervalThreadExited(_ thread: UInt64) {}
 
-  static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
-    guard thread > 0, thread < UInt64(fixture.records.count) else { return nil }
-    return fixture.processClock.pointee.begin(
-      &fixture.threadClocks[Int(thread)], on: cpu, counter: counter)
-  }
-
-  static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool {
-    guard run.thread > 0, run.thread < UInt64(fixture.records.count) else { return false }
-    return fixture.processClock.pointee.end(
-      run, thread: &fixture.threadClocks[Int(run.thread)], counter: counter)
+  static var cpuAccountingComposition: HostedKernelCPUAccountingComposition {
+    fixture.cpuAccounting
   }
 
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
-  static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
-    fixture.timerLanes.lane(on: cpu)
-  }
-
-  static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
-    fixture.timerLanes.schedulerSource(on: cpu)
-  }
+  static var timerLanes: HostedKernelTimerLanes { fixture.timerLanes }
 
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>? {
     UnsafePointer(fixture.clockStorage)
   }
 
-  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    fixture.targetMeters.meter(on: cpu)
+  static var targetMeterComposition: HostedKernelTargetMeterComposition {
+    fixture.targetMeters
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
@@ -81,7 +69,9 @@ private enum HostedBootSuccessOwner: HostedKernelSchedulerOwner {
   }
 }
 
-private enum HostedBootNoFirmwareOwner: HostedKernelSchedulerOwner {
+private enum HostedBootNoFirmwareOwner: HostedKernelDeepTimerOwner, HostedKernelTargetMeterOwner,
+  HostedKernelCPUAccountingOwner
+{
   static let fixture = HostedKernelPlatformFixture()
   static var machine: HostedMachine { fixture.machine }
   static var schedulerTables: HostedKernelSchedulerTables { fixture.tables }
@@ -104,35 +94,21 @@ private enum HostedBootNoFirmwareOwner: HostedKernelSchedulerOwner {
   ) {}
   static func workIntervalThreadExited(_ thread: UInt64) {}
 
-  static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
-    guard thread > 0, thread < UInt64(fixture.records.count) else { return nil }
-    return fixture.processClock.pointee.begin(
-      &fixture.threadClocks[Int(thread)], on: cpu, counter: counter)
-  }
-
-  static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool {
-    guard run.thread > 0, run.thread < UInt64(fixture.records.count) else { return false }
-    return fixture.processClock.pointee.end(
-      run, thread: &fixture.threadClocks[Int(run.thread)], counter: counter)
+  static var cpuAccountingComposition: HostedKernelCPUAccountingComposition {
+    fixture.cpuAccounting
   }
 
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
-  static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
-    fixture.timerLanes.lane(on: cpu)
-  }
-
-  static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
-    fixture.timerLanes.schedulerSource(on: cpu)
-  }
+  static var timerLanes: HostedKernelTimerLanes { fixture.timerLanes }
 
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>? {
     UnsafePointer(fixture.clockStorage)
   }
 
-  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    fixture.targetMeters.meter(on: cpu)
+  static var targetMeterComposition: HostedKernelTargetMeterComposition {
+    fixture.targetMeters
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
@@ -148,7 +124,9 @@ private enum HostedBootNoFirmwareOwner: HostedKernelSchedulerOwner {
   }
 }
 
-private enum HostedBootNeverArrivesOwner: HostedKernelSchedulerOwner {
+private enum HostedBootNeverArrivesOwner: HostedKernelDeepTimerOwner, HostedKernelTargetMeterOwner,
+  HostedKernelCPUAccountingOwner
+{
   static let fixture = HostedKernelPlatformFixture()
   static var machine: HostedMachine { fixture.machine }
   static var schedulerTables: HostedKernelSchedulerTables { fixture.tables }
@@ -171,35 +149,21 @@ private enum HostedBootNeverArrivesOwner: HostedKernelSchedulerOwner {
   ) {}
   static func workIntervalThreadExited(_ thread: UInt64) {}
 
-  static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
-    guard thread > 0, thread < UInt64(fixture.records.count) else { return nil }
-    return fixture.processClock.pointee.begin(
-      &fixture.threadClocks[Int(thread)], on: cpu, counter: counter)
-  }
-
-  static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool {
-    guard run.thread > 0, run.thread < UInt64(fixture.records.count) else { return false }
-    return fixture.processClock.pointee.end(
-      run, thread: &fixture.threadClocks[Int(run.thread)], counter: counter)
+  static var cpuAccountingComposition: HostedKernelCPUAccountingComposition {
+    fixture.cpuAccounting
   }
 
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
-  static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
-    fixture.timerLanes.lane(on: cpu)
-  }
-
-  static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
-    fixture.timerLanes.schedulerSource(on: cpu)
-  }
+  static var timerLanes: HostedKernelTimerLanes { fixture.timerLanes }
 
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>? {
     UnsafePointer(fixture.clockStorage)
   }
 
-  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    fixture.targetMeters.meter(on: cpu)
+  static var targetMeterComposition: HostedKernelTargetMeterComposition {
+    fixture.targetMeters
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }

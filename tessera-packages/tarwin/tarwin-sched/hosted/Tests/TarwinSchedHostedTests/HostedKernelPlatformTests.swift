@@ -24,6 +24,36 @@ private func kernelPlatformApplyPendingFrequency<Platform: KernelSchedulerPlatfo
   Platform.applyPendingFrequency(on: cpu, report: report)
 }
 
+private func kernelOwnerDeepTimerLane<Owner: HostedKernelSchedulerOwner>(
+  for _: Owner.Type, on cpu: Int
+) -> UnsafeMutablePointer<DeepTimerLane>? {
+  Owner.deepTimerLane(on: cpu)
+}
+
+private func kernelOwnerDeepTimerSchedulerSource<Owner: HostedKernelSchedulerOwner>(
+  for _: Owner.Type, on cpu: Int
+) -> DeepDeadlineKey? {
+  Owner.deepTimerSchedulerSource(on: cpu)
+}
+
+private func kernelOwnerEnergyRunBook<Owner: HostedKernelSchedulerOwner>(
+  for _: Owner.Type, on cpu: Int
+) -> SchedulerEnergyRunBook? {
+  Owner.energyRunBook(on: cpu)
+}
+
+private func kernelOwnerEnergyModels<Owner: HostedKernelSchedulerOwner>(
+  for _: Owner.Type
+) -> SchedulerCPUEnergyAccountingModel? {
+  Owner.energyModels()
+}
+
+private func kernelOwnerTargetMeter<Owner: HostedKernelSchedulerOwner>(
+  for _: Owner.Type, on cpu: Int
+) -> SchedulerTargetMeter? {
+  Owner.targetMeter(on: cpu)
+}
+
 private struct HostedLaneTestHardware: DeepDeadlineTimerHardware {
   var counter: UInt64 = 0
   var programmed: UInt64?
@@ -77,6 +107,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let processClock: UnsafeMutablePointer<ProcessCPUTime>
   let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
   let energy: HostedKernelEnergyComposition
+  let cpuAccounting: HostedKernelCPUAccountingComposition
   let frequencyActuator: HostedKernelFrequencyActuator
   var energyRunBook: SchedulerEnergyRunBook { energy.runBook }
   private let energyLedgerLock = NSLock()
@@ -212,8 +243,8 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
       "the fixed machine's target-meter composition is valid")
 
     timerLanes = Self.require(
-      HostedKernelTimerLanes(
-        cpuCount: 2, timerSlotsPerCPU: 4, centerSlotsPerCPU: 4, wakesSystem: true),
+      HostedKernelTimerLanes.pin(
+        machine: machine, timerSlotsPerCPU: 4, centerSlotsPerCPU: 4, wakesSystem: true),
       "the fixed machine's deep timer lanes are valid")
     clockStorage = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
     clockStorage.initialize(to: Self.require(
@@ -229,6 +260,14 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     for index in 1..<records.count {
       threadClocks.advanced(by: index).initialize(
         to: ThreadCPUTime(id: UInt64(index), process: 1)!)
+    }
+    cpuAccounting = Self.require(
+      HostedKernelCPUAccountingComposition.pin(slotCapacity: records.count),
+      "the fixed CPU-accounting composition is valid")
+    for index in 1..<records.count {
+      precondition(unsafe cpuAccounting.bind(
+        thread: UInt64(index), process: 1,
+        threadClock: threadClocks.advanced(by: index), processClock: processClock))
     }
 
     energy = Self.require(
@@ -252,7 +291,9 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   }
 }
 
-private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner, HostedKernelTargetMeterOwner {
+private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner, HostedKernelTargetMeterOwner,
+  HostedKernelDeepTimerOwner, HostedKernelEnergyOwner, HostedKernelCPUAccountingOwner
+{
   static let fixture = HostedKernelPlatformFixture()
 
   static var machine: HostedMachine { fixture.machine }
@@ -291,54 +332,29 @@ private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner, HostedKernel
   }
   static func workIntervalThreadExited(_ thread: UInt64) {}
 
+  static var cpuAccountingComposition: HostedKernelCPUAccountingComposition {
+    fixture.cpuAccounting
+  }
+
+  // The accounting-open measurement hook is owner-specific test evidence, so
+  // this owner overrides only begin. End uses the standard composition owner
+  // implementation and both sides share the same pinned exact-match binding.
   static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
-    guard thread > 0, thread < UInt64(fixture.records.count) else { return nil }
-    let run = fixture.processClock.pointee.begin(
-      &fixture.threadClocks[Int(thread)], on: cpu, counter: counter)
+    let run = cpuAccountingComposition.withBinding { binding in
+      binding.begin(thread: thread, cpu: cpu, counter: counter)
+    }
     let advance = fixture.accountingBeginAdvance()
     if advance != 0 { _ = fixture.machine.advanceCounter(by: advance) }
     return run
   }
 
-  static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool {
-    guard run.thread > 0, run.thread < UInt64(fixture.records.count) else { return false }
-    return fixture.processClock.pointee.end(
-      run, thread: &fixture.threadClocks[Int(run.thread)], counter: counter)
-  }
-
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
-  static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
-    fixture.timerLanes.lane(on: cpu)
-  }
-
-  static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
-    fixture.timerLanes.schedulerSource(on: cpu)
-  }
+  static var timerLanes: HostedKernelTimerLanes { fixture.timerLanes }
 
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>? {
     UnsafePointer(fixture.clockStorage)
-  }
-
-  static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
-    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
-  ) -> DeepTimerReplanResult<Bool>? {
-    var hardware = HostedKernelDeadlineHardware<Self>(machine: machine)
-    return fixture.timerLanes.withdrawEvacuatedScheduler(
-      on: cpu, evacuation: evacuation, clock: clock, hardware: &hardware)
-  }
-
-  static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
-    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
-    clock: SystemClocks, counter: UInt64
-  ) -> DeepTimerRemoteResult<Bool>? {
-    fixture.timerLanes.withdrawEvacuatedSchedulerFromRemote(
-      on: cpu, evacuation: evacuation, clock: clock, counter: counter)
-  }
-
-  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
-    fixture.timerLanes.restoreScheduler(on: cpu)
   }
 
   static var targetMeterComposition: HostedKernelTargetMeterComposition {
@@ -347,14 +363,7 @@ private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner, HostedKernel
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
 
-  static func energyRunBook(on cpu: Int) -> SchedulerEnergyRunBook? {
-    guard cpu >= 0, cpu < fixture.machine.cpuCount else { return nil }
-    return fixture.energyRunBook
-  }
-
-  static func energyModels() -> SchedulerCPUEnergyAccountingModel? {
-    fixture.energy.model
-  }
+  static var energyComposition: HostedKernelEnergyComposition { fixture.energy }
 
   static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? {
     switch thread {
@@ -412,6 +421,72 @@ private final class HostedInterruptLog: @unchecked Sendable {
 }
 
 final class HostedKernelPlatformTests: XCTestCase {
+  /// The hosted CPU-accounting composition pins the exact-match directory and
+  /// its power-of-two index. The platform fixture's thread clocks are live
+  /// bindings in that directory rather than a hand-indexed lookup copied into
+  /// the owner.
+  func testHostedCPUAccountingCompositionPinsFixedDirectory() throws {
+    XCTAssertNil(HostedKernelCPUAccountingComposition.pin(slotCapacity: 0))
+    let composition = try XCTUnwrap(HostedKernelCPUAccountingComposition.pin(slotCapacity: 3))
+    XCTAssertEqual(composition.slotCapacity, 3)
+    XCTAssertEqual(composition.bucketCount, 4)
+    XCTAssertEqual(composition.liveCount, 0)
+
+    let fixture = HostedKernelPlatformOwner.fixture
+    XCTAssertEqual(fixture.cpuAccounting.liveCount, fixture.records.count - 1)
+    XCTAssertTrue(fixture.cpuAccounting.isBound(thread: 1))
+    XCTAssertFalse(fixture.cpuAccounting.isBound(thread: 0))
+    XCTAssertFalse(fixture.cpuAccounting.isBound(thread: UInt64(fixture.records.count)))
+  }
+
+  /// The pinned hosted directory is the live fixed binding, not only storage
+  /// audit: registration validates clock identity, a run opens and closes
+  /// exactly once, and an open run keeps its clock storage bound until the
+  /// final close.
+  func testHostedCPUAccountingCompositionRunsAndUnbinds() throws {
+    let composition = try XCTUnwrap(HostedKernelCPUAccountingComposition.pin(slotCapacity: 2))
+    let lanes = UnsafeMutableBufferPointer<CPUTimeLane>.allocate(capacity: 1)
+    lanes.initialize(repeating: CPUTimeLane())
+    let processClock = UnsafeMutablePointer<ProcessCPUTime>.allocate(capacity: 1)
+    processClock.initialize(
+      to: ProcessCPUTime(id: 77, frequency: 1_000_000_000, lanes: lanes)!)
+    let threadClock = UnsafeMutablePointer<ThreadCPUTime>.allocate(capacity: 1)
+    threadClock.initialize(to: ThreadCPUTime(id: 10, process: 77)!)
+    defer {
+      threadClock.deinitialize(count: 1)
+      threadClock.deallocate()
+      processClock.deinitialize(count: 1)
+      processClock.deallocate()
+      lanes.deinitialize()
+      lanes.deallocate()
+    }
+
+    XCTAssertTrue(unsafe composition.bind(
+      thread: 10, process: 77, threadClock: threadClock, processClock: processClock))
+    XCTAssertFalse(unsafe composition.bind(
+      thread: 10, process: 77, threadClock: threadClock, processClock: processClock))
+    XCTAssertTrue(composition.isBound(thread: 10))
+    XCTAssertEqual(composition.liveCount, 1)
+
+    let run = try XCTUnwrap(composition.withBinding { binding in
+      binding.begin(thread: 10, cpu: 0, counter: 100)
+    })
+    XCTAssertNil(composition.withBinding { binding in
+      binding.begin(thread: 10, cpu: 0, counter: 110)
+    })
+    XCTAssertFalse(composition.unbind(thread: 10))
+    XCTAssertTrue(composition.withBinding { binding in
+      binding.end(run, counter: 160)
+    })
+    XCTAssertFalse(composition.withBinding { binding in
+      binding.end(run, counter: 170)
+    })
+    XCTAssertEqual(processClock.pointee.processNanoseconds { _ in 0 }, 60)
+    XCTAssertTrue(composition.unbind(thread: 10))
+    XCTAssertFalse(composition.isBound(thread: 10))
+    XCTAssertEqual(composition.liveCount, 0)
+  }
+
   /// Deep lane construction fails closed on geometry that cannot hold the
   /// lane queues and scheduler source, and valid lanes are per-CPU objects.
   func testHostedTimerLanesValidateTheirFixedGeometry() throws {
@@ -442,6 +517,13 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(lanes.schedulerBinding(on: 0)?.token, HostedKernelTimerLanes.schedulerToken(on: 0))
     XCTAssertEqual(lanes.schedulerBinding(on: 1)?.cpu, 1)
     XCTAssertNil(lanes.schedulerBinding(on: 2))
+
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, counter: .manual(start: 0)))
+    let machineLanes = try XCTUnwrap(HostedKernelTimerLanes.pin(
+      machine: machine, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+    XCTAssertEqual(machineLanes.cpuCount, machine.cpuCount)
+    XCTAssertNotNil(machineLanes.lane(on: machine.cpuCount - 1))
+    XCTAssertNil(machineLanes.lane(on: machine.cpuCount))
   }
 
   /// Evacuated scheduler withdrawal is gated on exact empty-processor
@@ -698,6 +780,28 @@ final class HostedKernelPlatformTests: XCTestCase {
     })
 
     XCTAssertEqual(delivered.sources, [.timer])
+  }
+
+  /// The standard boot-owner compositions answer the platform hooks with the
+  /// exact pinned objects the fixture owns. CPU range refusal is centralized
+  /// in the compositions rather than copied into the owner.
+  func testBootOwnerCompositionsAnswerStandardSchedulerHooks() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    XCTAssertEqual(
+      kernelOwnerDeepTimerLane(for: HostedKernelPlatformOwner.self, on: 0),
+      fixture.timerLanes.lane(on: 0))
+    XCTAssertNil(
+      kernelOwnerDeepTimerLane(for: HostedKernelPlatformOwner.self, on: fixture.machine.cpuCount))
+    XCTAssertEqual(
+      kernelOwnerDeepTimerSchedulerSource(for: HostedKernelPlatformOwner.self, on: 0),
+      fixture.timerLanes.schedulerSource(on: 0))
+    XCTAssertNotNil(kernelOwnerEnergyRunBook(for: HostedKernelPlatformOwner.self, on: 0))
+    XCTAssertNil(
+      kernelOwnerEnergyRunBook(for: HostedKernelPlatformOwner.self, on: fixture.machine.cpuCount))
+    XCTAssertNotNil(kernelOwnerEnergyModels(for: HostedKernelPlatformOwner.self))
+    XCTAssertNotNil(kernelOwnerTargetMeter(for: HostedKernelPlatformOwner.self, on: 0))
+    XCTAssertNil(
+      kernelOwnerTargetMeter(for: HostedKernelPlatformOwner.self, on: fixture.machine.cpuCount))
   }
 
   /// A lane timer object and the scheduler's own wake share one architectural
