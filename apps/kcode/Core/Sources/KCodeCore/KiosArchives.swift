@@ -17,6 +17,10 @@ enum KiosArchives {
   static let frameworkArchiveName = "libKiosFrameworkSet.a"
   /// The archive of open-source Foundation objects.
   static let foundationArchiveName = "libKiosOpenSourceFoundation.a"
+  /// The staged copy of a prebuilt ICU archive. Foundation normally carries ICU's objects in
+  /// `foundationArchiveName`; `KIOS_FOUNDATION_ICU_PATH` can instead make the package target a
+  /// header-only stub, in which case the finished ICU objects join the module set under this name.
+  static let prebuiltFoundationICUArchiveName = "libFoundationICUPrebuilt.a"
 
   /// Modules whose objects make up the open-source Foundation slice, in the
   /// harness's link order. The list deliberately includes both the module
@@ -87,6 +91,22 @@ enum KiosArchives {
         environment: environment)
     } else if FileManager.default.fileExists(atPath: foundationArchive.path) {
       try FileManager.default.removeItem(at: foundationArchive)
+    }
+
+    let stagedICUArchive = moduleDirectory.appending(path: prebuiltFoundationICUArchiveName)
+    if includesOpenSourceFoundation,
+       let configuredICUArchive = environment["KIOS_FOUNDATION_ICU_ARCHIVE"],
+       !configuredICUArchive.isEmpty {
+      let source = URL(fileURLWithPath: configuredICUArchive)
+      guard FileManager.default.fileExists(atPath: source.path) else {
+        throw KCodeError.artifactMissing(source.path)
+      }
+      if FileManager.default.fileExists(atPath: stagedICUArchive.path) {
+        try FileManager.default.removeItem(at: stagedICUArchive)
+      }
+      try FileManager.default.copyItem(at: source, to: stagedICUArchive)
+    } else if FileManager.default.fileExists(atPath: stagedICUArchive.path) {
+      try FileManager.default.removeItem(at: stagedICUArchive)
     }
 
     let frameworkArchive = moduleDirectory.appending(path: frameworkArchiveName)

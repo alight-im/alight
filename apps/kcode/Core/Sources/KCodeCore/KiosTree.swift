@@ -29,15 +29,38 @@ public struct KiosTree: Sendable {
   /// Foundation instead.
   static let openSourceFoundationBootstrapTarget = "KiosFoundationBootstrap"
 
-  /// The umbrella target whose dependency closure is only the portable
-  /// CoreFoundation Swift module. It must compile before KCoreGraphics and
-  /// replacement Foundation because Foundation's package depends on
-  /// KCoreGraphics while KCoreGraphics and Foundation both import the
-  /// CoreFoundation overlay.
+  /// The umbrella target whose dependency closure stops at the replacement
+  /// Core Foundation module. KCoreGraphics is itself a dependency of the
+  /// replacement Foundation, so it cannot import CoreFoundation through a
+  /// package edge; building this target first leaves the real replacement
+  /// module in the shared products directory before KCoreGraphics compiles.
   static let openSourceCoreFoundationBootstrapTarget = "KiosCoreFoundationBootstrap"
 
-  /// The CoreFoundation bootstrap build for one umbrella request, inheriting
-  /// the build's platform, configuration, toolchain, build system and flags.
+  /// The temporary module that satisfies the Combine import serialized into the platform Dispatch overlay while
+  /// the replacement Foundation and KCombine compile. Apple's Dispatch Swift overlay imports Combine merely to
+  /// provide its scheduler integration; without a module at that name, compiling the replacement stack recursively
+  /// binds the platform Combine before KCombine can define the same API. The gate carries only the protocols those
+  /// system overlays reference. It is never staged in the finished module set: application compiles alias
+  /// `Combine` to the complete `KCombine` module instead.
+  static let combineGateModule = "Combine"
+
+  /// Whether a build-product filename belongs to the temporary Combine gate rather than to the framework set.
+  static func isCombineGateArtifact(_ entry: String) -> Bool {
+    entry == "Combine.swiftmodule"
+      || entry == "libCombine.a" || entry == "libCombine.so" || entry == "libCombine.dylib"
+  }
+
+  /// The gate build for one umbrella request. The gate is needed whenever the replacement Foundation is present,
+  /// because Foundation re-exports Dispatch; a KCombine-only narrow selection needs it as well.
+  static func combineGateRequest(for request: BuildRequest, packages: [String]) -> BuildRequest? {
+    guard packages.contains("KFoundation") || packages.contains("KCombine") else { return nil }
+    var gate = request
+    gate.product = nil
+    gate.target = combineGateModule
+    return gate
+  }
+
+  /// The Core Foundation bootstrap build for one umbrella request.
   static func openSourceCoreFoundationBootstrapRequest(
     for request: BuildRequest,
     packages: [String]
@@ -192,6 +215,23 @@ public struct KiosTree: Sendable {
     }
   }
 
+  /// Locates the KiOS tree used for a synthesized application project. The
+  /// unchanged project can live anywhere, so search beside it first, then the
+  /// invocation directory, then the KCode executable's own deployment tree.
+  public static func locateForApplicationProject(_ project: URL) -> KiosTree? {
+    if let tree = locate(from: project.deletingLastPathComponent()) {
+      return tree
+    }
+    let invocationDirectory = URL(filePath: FileManager.default.currentDirectoryPath, directoryHint: .isDirectory)
+    if let tree = locate(from: invocationDirectory) {
+      return tree
+    }
+    if let executable = Bundle.main.executableURL {
+      return locate(from: executable.deletingLastPathComponent())
+    }
+    return nil
+  }
+
   /// Swift compiler arguments forwarded through `-Xswiftc` in a raw SwiftPM
   /// argument list. Build-level options are deliberately not included.
   static func forwardedSwiftCompilerArguments(_ arguments: [String]) -> [String] {
@@ -217,7 +257,11 @@ public struct KiosTree: Sendable {
     // SwiftPM's own debug-info setting are therefore build-plan inputs, not compiler-forwarded flags: they keep
     // large framework targets memory-bounded without suppressing or weakening diagnostics. A caller that
     // deliberately supplies a debug-info setting replaces the default.
-    if !callerFlags.contains("--use-integrated-swift-driver") {
+    let compilerFlags = forwardedSwiftCompilerArguments(callerFlags)
+    // The integrated driver plans emit-module jobs as consumers of object files. That is correct for a
+    // normal compile, but a typecheck-only module pass deliberately has no object outputs; forcing the
+    // integrated driver there makes native SwiftPM report those intentionally absent objects as missing.
+    if !compilerFlags.contains("-typecheck"), !callerFlags.contains("--use-integrated-swift-driver") {
       flags.append("--use-integrated-swift-driver")
     }
     if !callerFlags.contains("-debug-info-format") {
@@ -233,7 +277,6 @@ public struct KiosTree: Sendable {
     // batching remains enabled in name, but every frontend receives exactly one primary file while `--jobs`
     // continues to control SwiftPM's independent operation concurrency. Explicit caller-supplied batching replaces this
     // default.
-    let compilerFlags = forwardedSwiftCompilerArguments(callerFlags)
     let batchControlFlags: Set<String> = [
       "-enable-batch-mode", "-driver-batch-count", "-driver-batch-size-limit",
     ]
@@ -261,10 +304,20 @@ public struct KiosTree: Sendable {
     } ?? scratchDirectory.appending(path: "checkouts/swift-foundation-icu", directoryHint: .isDirectory)
     let cshims = tree.appending(
       path: "ThirdParty/swift-foundation/Sources/_FoundationCShims/include/module.modulemap")
+    // Upstream ICU keeps public headers under `icuSources/include`; a prebuilt
+    // package keeps the same headers in its SwiftPM target's conventional
+    // public include directory and carries the object archive separately.
+    let icuInclude = [
+      "icuSources/include",
+      "Sources/_FoundationICU/include",
+    ].map { icuPackage.appending(path: $0, directoryHint: .isDirectory) }
+      .first { FileManager.default.fileExists(atPath: $0.path) }
+      ?? icuPackage.appending(path: "icuSources/include", directoryHint: .isDirectory)
     var flags = [
       "-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      "-Xcc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
       "-Xswiftc", "-Xfrontend", "-Xswiftc", "-disable-objc-attr-requires-foundation-module",
-      "-Xcc", "-I\(icuPackage.appending(path: "icuSources/include", directoryHint: .isDirectory).path)",
+      "-Xcc", "-I\(icuInclude.path)",
     ]
     if let icuModuleMap {
       flags += ["-Xcc", "-fmodule-map-file=\(icuModuleMap.path)"]
@@ -315,7 +368,8 @@ public struct KiosTree: Sendable {
     buildSystem: BuildSystem? = nil, toolchain: String? = nil,
     extraSwiftFlags: [String] = [], excluding: Set<String> = [],
     including: Set<String>? = nil,
-    jobs: Int? = nil, destination: Destination? = nil
+    jobs: Int? = nil, destination: Destination? = nil,
+    emitModuleOnly: Bool = false
   ) async throws -> [String] {
     try requireCompletePackagesForBuild(excluding: excluding, including: including)
     let modules = Self.kiosModuleDirectory(in: sdk, for: destination)
@@ -331,10 +385,29 @@ public struct KiosTree: Sendable {
     request.indexStoreDisabled = true
     request.destination = destination
     request.toolchain = toolchain
-    request.buildSystem = buildSystem
+    if emitModuleOnly {
+      if let buildSystem, buildSystem != .native {
+        throw KCodeError.invalidArgument("emit-module-only KiOS builds require SwiftPM's native build system")
+      }
+      // Native SwiftPM is the engine that honors a typecheck-only compile without planning object
+      // inputs into every emit-module job. Keep its scratch beside the object-build scratch rather
+      // than inside it: module passes remain incremental without retaining the object build's large
+      // intermediates.
+      request.buildSystem = .native
+      let objectScratch = driver.derivedData(for: request)
+      request.derivedData = objectScratch.deletingLastPathComponent()
+        .appending(path: objectScratch.lastPathComponent + "-emit-modules", directoryHint: .isDirectory)
+    } else {
+      request.buildSystem = buildSystem
+    }
     request.jobs = jobs
     let scratch = driver.derivedData(for: request)
-    let baseSwiftFlags = Self.frameworkBuildSwiftFlags(extraSwiftFlags)
+    var callerSwiftFlags = extraSwiftFlags
+    if emitModuleOnly,
+       !Self.forwardedSwiftCompilerArguments(callerSwiftFlags).contains("-typecheck") {
+      callerSwiftFlags += ["-Xswiftc", "-typecheck"]
+    }
+    let baseSwiftFlags = Self.frameworkBuildSwiftFlags(callerSwiftFlags)
     let sqliteMap: URL? = KiosClangModules.sqliteNeedsModuleShim(for: destination)
       ? try KiosClangModules.prepareSQLiteShim(in: scratch)
       : nil
@@ -362,12 +435,21 @@ public struct KiosTree: Sendable {
         configuration: configuration,
         destination: destination,
         excluding: ["_FoundationCShims", "_FoundationICU"])
+      let interfaceSearchModules = try KiosClangModules.packageModules(
+        in: packageDirectories,
+        scratchDirectory: scratch,
+        productsDirectory: productsForLayout,
+        buildSystem: buildSystem,
+        configuration: configuration,
+        destination: destination)
       return Self.openSourceFoundationCompileFlags(
         tree: url,
         scratchDirectory: scratch,
         sqliteModuleMap: sqliteMap,
         icuModuleMap: includeICUMap ? icuMap : nil)
         + KiosClangModules.flags(for: packageModules)
+        + (try KiosClangModules.interfaceSearchFlags(
+          for: interfaceSearchModules, scratchDirectory: scratch))
         + baseSwiftFlags
     }
 
@@ -378,10 +460,24 @@ public struct KiosTree: Sendable {
       extraSwiftFlags += ["-Xcc", "-fmodule-map-file=\(sqliteMap.path)"]
     }
     request.extraSwiftFlags = extraSwiftFlags
+    if emitModuleOnly,
+       !Self.forwardedSwiftCompilerArguments(request.extraSwiftFlags).contains("-no-verify-emitted-module-interface") {
+      // Framework-module verification recompiles the textual interface without the umbrella's
+      // explicit Clang module-map context. The binary modules remain library-evolution artifacts;
+      // skipping only this redundant verification avoids rejecting valid interfaces for the
+      // replacement Foundation's private CoreFoundation module shape. Add the suppression before
+      // the bootstrap too: the bootstrap and framework targets share one native build description,
+      // so a bootstrap description written without it would keep verification enabled downstream.
+      request.extraSwiftFlags += ["-Xswiftc", "-no-verify-emitted-module-interface"]
+    }
     if let coreFoundationBootstrap = Self.openSourceCoreFoundationBootstrapRequest(
       for: request, packages: umbrella.packages) {
       driver.console("Building the open-source Core Foundation before the framework set")
       try await driver.build(coreFoundationBootstrap)
+    }
+    if let gate = Self.combineGateRequest(for: request, packages: umbrella.packages) {
+      driver.console("Building the Combine module gate before the framework set")
+      try await driver.build(gate)
     }
     if let bootstrap = Self.openSourceFoundationBootstrapRequest(for: request, packages: umbrella.packages) {
       driver.console("Building the open-source Foundation before the framework set")
@@ -392,35 +488,89 @@ public struct KiosTree: Sendable {
       // explicit Clang input, not an accidental target-order dependency.
       request.extraSwiftFlags = try foundationFlags(
         includeICUMap: FileManager.default.fileExists(atPath: icuMap.path))
+      if emitModuleOnly,
+         !Self.forwardedSwiftCompilerArguments(request.extraSwiftFlags).contains("-no-verify-emitted-module-interface") {
+        request.extraSwiftFlags += ["-Xswiftc", "-no-verify-emitted-module-interface"]
+      }
     }
-    driver.console("Building \(umbrella.packages.count) packages as one graph")
-    try await driver.build(request)
     let bin = try await driver.binPath(for: request)
     // A compile that fails before this point must not leave an empty module
     // directory behind: downstream builds would otherwise see an overlay-shaped
     // SDK that cannot satisfy any Apple-framework replacement and silently
     // compile against the platform modules instead.
     try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
-    for pattern in ["Modules", "."] {
-      let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
-      guard FileManager.default.fileExists(atPath: source.path) else { continue }
-      let entries: [String]
-      do {
-        entries = try FileManager.default.contentsOfDirectory(atPath: source.path)
-      } catch {
-        driver.console("note: could not list KiOS build products at \(source.path): \(error)")
-        continue
-      }
-      for entry in entries
-      where entry.hasSuffix(".swiftmodule") || entry.hasSuffix(".a")
-            || entry.hasSuffix(".so") || entry.hasSuffix(".dylib") {
-        let destination = modules.appending(path: entry)
-        if FileManager.default.fileExists(atPath: destination.path) {
-          try FileManager.default.removeItem(at: destination)
+
+    func artifactNeedsCopy(source: URL, destination: URL, overwrite: Bool) throws -> Bool {
+      if overwrite || !FileManager.default.fileExists(atPath: destination.path) { return true }
+      let sourceAttributes = try FileManager.default.attributesOfItem(atPath: source.path)
+      let destinationAttributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+      if (sourceAttributes[.size] as? Int) != (destinationAttributes[.size] as? Int) { return true }
+      let sourceModified = (sourceAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+      let destinationModified = (destinationAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+      return sourceModified > destinationModified
+    }
+
+    func stageBuildProducts(overwrite: Bool) throws {
+      for pattern in ["Modules", "."] {
+        let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
+        guard FileManager.default.fileExists(atPath: source.path) else { continue }
+        let entries: [String]
+        do {
+          entries = try FileManager.default.contentsOfDirectory(atPath: source.path)
+        } catch {
+          driver.console("note: could not list KiOS build products at \(source.path): \(error)")
+          continue
         }
-        try FileManager.default.copyItem(at: source.appending(path: entry), to: destination)
+        for entry in entries
+        where (entry.hasSuffix(".swiftmodule") || entry.hasSuffix(".swiftinterface")
+              || entry.hasSuffix(".a") || entry.hasSuffix(".so") || entry.hasSuffix(".dylib"))
+              && !Self.isCombineGateArtifact(entry) {
+          let sourceArtifact = source.appending(path: entry)
+          let destination = modules.appending(path: entry)
+          guard try artifactNeedsCopy(source: sourceArtifact, destination: destination, overwrite: overwrite)
+          else { continue }
+          if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+          }
+          try FileManager.default.copyItem(at: sourceArtifact, to: destination)
+        }
       }
     }
+
+    if emitModuleOnly {
+      let orderedPackages = Self.dependencyOrderedPackageNames(
+        umbrella.packages, dependencies: umbrella.packageDependencies)
+      var moduleTargets: [String] = []
+      for package in orderedPackages {
+        for target in umbrella.productsByPackage[package] ?? [package]
+        where !moduleTargets.contains(target) {
+          moduleTargets.append(target)
+        }
+      }
+      for integration in Self.appleSwiftUIIntegrationModules
+      where FileManager.default.fileExists(
+        atPath: umbrella.directory.appending(path: "Sources/\(integration.module)/Exports.swift").path)
+        && !moduleTargets.contains(integration.module) {
+        moduleTargets.append(integration.module)
+      }
+      driver.console(
+        "Building \(moduleTargets.count) framework module targets package by package "
+          + "with typecheck-only Swift compilation")
+      for target in moduleTargets {
+        var targetRequest = request
+        targetRequest.product = nil
+        targetRequest.target = target
+        driver.console("emit-module-only: \(target)")
+        try await driver.build(targetRequest)
+        try stageBuildProducts(overwrite: false)
+        try Self.removeObjectIntermediates(named: target, productsDirectory: bin)
+      }
+      try Self.removeObjectIntermediates(productsDirectory: bin)
+    } else {
+      driver.console("Building \(umbrella.packages.count) packages as one graph")
+      try await driver.build(request)
+    }
+    try stageBuildProducts(overwrite: true)
     // Macro tools are host programs even in a cross build. SwiftPM places
     // them with the host products, so collect the target products folder
     // and, for a cross build, the host products folder too. The modules a
@@ -516,6 +666,65 @@ public struct KiosTree: Sendable {
     return root.appending(path: triple, directoryHint: .isDirectory)
   }
 
+  /// Package names ordered so every local package dependency precedes its dependents. The input order
+  /// and alphabetical ready-set order keep the result deterministic; cycles or incomplete edges append
+  /// the remaining packages alphabetically rather than dropping them.
+  static func dependencyOrderedPackageNames(
+    _ names: [String], dependencies: [String: [String]]
+  ) -> [String] {
+    var remaining = Set(names)
+    var ordered: [String] = []
+    while !remaining.isEmpty {
+      let ready = remaining.filter { name in
+        (dependencies[name] ?? []).allSatisfy { !remaining.contains($0) }
+      }.sorted()
+      guard !ready.isEmpty else {
+        ordered += remaining.sorted()
+        break
+      }
+      ordered += ready
+      remaining.subtract(ready)
+    }
+    return ordered
+  }
+
+  /// Removes object files below one native target-products directory. Typecheck-only module passes do
+  /// not produce Swift objects, but C shims and host tools can; those objects are not SDK artifacts.
+  static func removeObjectIntermediates(named module: String, productsDirectory: URL) throws {
+    try removeObjectFiles(in: productsDirectory.appending(path: "\(module).build", directoryHint: .isDirectory))
+  }
+
+  /// Removes object files in every native target-products directory directly below `productsDirectory`.
+  static func removeObjectIntermediates(productsDirectory: URL) throws {
+    guard FileManager.default.fileExists(atPath: productsDirectory.path) else { return }
+    for entry in try FileManager.default.contentsOfDirectory(atPath: productsDirectory.path) {
+      let url = productsDirectory.appending(path: entry)
+      if entry.hasSuffix(".build") {
+        try removeObjectFiles(in: url)
+      } else if entry.hasSuffix(".o"), FileManager.default.fileExists(atPath: url.path) {
+        try FileManager.default.removeItem(at: url)
+      }
+    }
+  }
+
+  /// Every `.o` in `directory`, removed recursively. Missing directories are the normal result for a
+  /// target whose typecheck-only compile never created object outputs.
+  private static func removeObjectFiles(in directory: URL) throws {
+    guard FileManager.default.fileExists(atPath: directory.path) else { return }
+    for entry in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+      let url = directory.appending(path: entry)
+      let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+      switch attributes[.type] as? FileAttributeType {
+      case .typeDirectory:
+        try removeObjectFiles(in: url)
+      case .typeRegular where entry.hasSuffix(".o"):
+        try FileManager.default.removeItem(at: url)
+      default:
+        continue
+      }
+    }
+  }
+
   /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free
   /// package whose umbrella target depends on every library product of every
   /// framework package, plus the open-source-Foundation bootstrap target and
@@ -527,7 +736,10 @@ public struct KiosTree: Sendable {
     including: Set<String>? = nil,
     toolchain: String? = nil
   ) async throws
-    -> (directory: URL, packages: [String], packageDependencies: [String: [String]])
+    -> (
+      directory: URL, packages: [String], packageDependencies: [String: [String]],
+      productsByPackage: [String: [String]]
+    )
   {
     let selection = try await selectedPackages(
       excluding: excluding, including: including, using: driver, toolchain: toolchain)
@@ -582,6 +794,15 @@ public struct KiosTree: Sendable {
     let integrationModules = Self.missingAppleSwiftUIIntegrationModules(productsByPackage: productsByPackage)
     let targetDependencyLines = productLines + integrationModules.map { "        \"\($0.module)\"," }
     var targetBlocks: [String] = []
+    if names.contains("KFoundation") || names.contains("KCombine") {
+      targetBlocks.append(
+        """
+            .target(
+              name: "\(Self.combineGateModule)",
+              path: "Sources/\(Self.combineGateModule)"
+            )
+        """)
+    }
     if names.contains("KFoundation") {
       targetBlocks.append(
         """
@@ -662,6 +883,59 @@ public struct KiosTree: Sendable {
     try Data(manifest.utf8).write(to: directory.appending(path: "Package.swift"))
     try Data("// Generated: the umbrella's only source; the SDK is its dependencies.\n".utf8)
       .write(to: sources.appending(path: "KiOSSDK.swift"))
+    let combineGateSources = directory.appending(
+      path: "Sources/\(Self.combineGateModule)", directoryHint: .isDirectory)
+    if names.contains("KFoundation") || names.contains("KCombine") {
+      try FileManager.default.createDirectory(at: combineGateSources, withIntermediateDirectories: true)
+      try Data("""
+        // Generated: a compile-time module boundary for platform overlays that
+        // import Combine while KCombine itself is compiled. Applications use the
+        // complete KCombine implementation through the framework alias.
+        public protocol Cancellable {
+          func cancel()
+        }
+
+        public protocol SchedulerTimeIntervalConvertible {
+          static func seconds(_ s: Int) -> Self
+          static func seconds(_ s: Double) -> Self
+          static func milliseconds(_ ms: Int) -> Self
+          static func microseconds(_ us: Int) -> Self
+          static func nanoseconds(_ ns: Int) -> Self
+        }
+
+        public protocol Scheduler<SchedulerTimeType> {
+          associatedtype SchedulerTimeType: Strideable where SchedulerTimeType.Stride: SchedulerTimeIntervalConvertible
+          associatedtype SchedulerOptions
+          var now: SchedulerTimeType { get }
+          var minimumTolerance: SchedulerTimeType.Stride { get }
+          func schedule(options: SchedulerOptions?, _ action: @escaping () -> Void)
+          func schedule(
+            after date: SchedulerTimeType,
+            tolerance: SchedulerTimeType.Stride,
+            options: SchedulerOptions?,
+            _ action: @escaping () -> Void)
+          func schedule(
+            after date: SchedulerTimeType,
+            interval: SchedulerTimeType.Stride,
+            tolerance: SchedulerTimeType.Stride,
+            options: SchedulerOptions?,
+            _ action: @escaping () -> Void) -> any Cancellable
+        }
+
+        public protocol TopLevelEncoder {
+          associatedtype Output
+          func encode<T: Encodable>(_ value: T) throws -> Output
+        }
+
+        public protocol TopLevelDecoder {
+          associatedtype Input
+          func decode<T: Decodable>(_ type: T.Type, from: Input) throws -> T
+        }
+
+        """.utf8).write(to: combineGateSources.appending(path: "CombineGate.swift"))
+    } else if FileManager.default.fileExists(atPath: combineGateSources.path) {
+      try FileManager.default.removeItem(at: combineGateSources)
+    }
     let coreFoundationBootstrapSources = directory.appending(
       path: "Sources/\(Self.openSourceCoreFoundationBootstrapTarget)", directoryHint: .isDirectory)
     let bootstrapSources = directory.appending(
@@ -710,7 +984,7 @@ public struct KiosTree: Sendable {
       packageDependencies[package.lastPathComponent] = try await localKiosPackageNames(
         of: package, using: driver, toolchain: toolchain)
     }
-    return (directory, names, packageDependencies)
+    return (directory, names, packageDependencies, productsByPackage)
   }
 
   /// The local implementation packages the open-source Foundation product

@@ -18,7 +18,8 @@ public enum XcodebuildCompat {
         let project = try XcodeProject(url: projectURL)
         request.package = try project.synthesizePackage(
           in: driver.derivedDataStore,
-          platform: request.destination?.platform)
+          platform: request.destination?.platform,
+          kiosTreePath: KiosTree.locateForApplicationProject(project.url)?.url.path)
         if let target = request.target, let application = project.target(named: target) {
           request.target = application.moduleName
         }

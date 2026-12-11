@@ -42,11 +42,13 @@ struct SwiftCompilerProxyTests {
         "-I", modules.path,
         "-DKIOS_OPEN_SOURCE_FOUNDATION",
         "-module-alias", "SwiftUI=KwiftUI",
+        "-typecheck",
       ],
       targetTriple: "arm64-apple-ios27.0-macabi",
       moduleDirectories: [modules])
 
     #expect(transformed.contains("arm64-apple-ios27.0-macabi"))
+    #expect(transformed.contains("-typecheck"))
     #expect(!transformed.contains("arm64-apple-ios12.0-macabi"))
     #expect(transformed.contains(modules.path))
     #expect(transformed.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
@@ -73,10 +75,12 @@ struct SwiftCompilerProxyTests {
         "-Xfrontend", "-import-module", "-Xfrontend", "Darwin",
         "-module-alias", "SwiftUI=KwiftUI",
         "-Xcc", "-I\(modules.path)/ClangModules/CK/include",
+        "-Xcc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
         "-Xcc", "-fmodule-map-file=\(modules.path)/ClangModules/CK/include/module.modulemap",
         "-Xlinker", "-L", "-Xlinker", modules.path,
         "-Xlinker", "\(modules.path)/libKiosFrameworkSet.a",
         "-Xlinker", "-lc++",
+        "-typecheck",
         "-I", hostInclude.path,
       ],
       targetTriple: "arm64-apple-ios27.0-macabi",
@@ -95,6 +99,10 @@ struct SwiftCompilerProxyTests {
     #expect(!transformed.contains("-I\(modules.path)/ClangModules/CK/include"))
     #expect(!transformed.contains("-L"))
     #expect(transformed.contains("-lc++"))
+    #expect(!transformed.contains("-typecheck"))
+    for index in transformed.indices.dropLast() where transformed[index] == "-Xcc" {
+      #expect(transformed[transformed.index(after: index)] != "-Xcc")
+    }
     #expect(transformed.contains(hostInclude.path))
   }
 

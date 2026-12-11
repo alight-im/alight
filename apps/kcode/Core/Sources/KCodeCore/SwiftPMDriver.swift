@@ -313,6 +313,7 @@ public struct SwiftPMDriver: Sendable {
         KiosPortableImageBootstrap.fallbackObjectName,
         "libKiosFrameworkSet.a",
         "libKiosOpenSourceFoundation.a",
+        KiosArchives.prebuiltFoundationICUArchiveName,
       ] {
         let archive = directory.appending(path: name)
         if FileManager.default.fileExists(atPath: archive.path), seenPaths.insert(archive.path).inserted {
@@ -331,6 +332,7 @@ public struct SwiftPMDriver: Sendable {
     guard modules.contains("Foundation") else { return [] }
     var flags = [
       "-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      "-Xcc", "-DKIOS_OPEN_SOURCE_FOUNDATION",
       // The replacement NSObject is Swift-rooted rather than inherited from the Objective-C
       // runtime's NSObject. Swift's usual Foundation requirement would reject every @objc
       // class rooted there; the replacement object model is the Foundation being compiled.

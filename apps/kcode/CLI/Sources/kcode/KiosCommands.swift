@@ -128,6 +128,9 @@ struct KiosBuild: AsyncParsableCommand {
     help: "Where the build is headed, as an xcodebuild -destination specifier (default: the host). A cross build's modules land in usr/lib/kios/<triple>.")
   var destination: String?
 
+  @Flag(help: "Typecheck Swift targets and stage only their module interfaces, omitting object archives.")
+  var emitModuleOnly = false
+
   func run() async throws {
     let tree = try Kios.tree(tree)
     let sdk = out.map(URL.init(fileURLWithPath:))
@@ -163,7 +166,8 @@ struct KiosBuild: AsyncParsableCommand {
     let built = try await tree.build(
       into: sdk, using: driver, configuration: configuration, buildSystem: parsedBuildSystem,
       toolchain: toolchain, extraSwiftFlags: flags, excluding: excludedNames,
-      including: includedNames, jobs: jobCount, destination: buildDestination)
+      including: includedNames, jobs: jobCount, destination: buildDestination,
+      emitModuleOnly: emitModuleOnly)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }

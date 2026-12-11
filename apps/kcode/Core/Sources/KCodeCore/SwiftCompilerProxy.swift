@@ -511,7 +511,17 @@ public enum SwiftCompilerProxy {
         index += 2
       } else if argument == "-module-alias", next != nil {
         index += 2
+      } else if argument == "-Xcc", next == "-DKIOS_OPEN_SOURCE_FOUNDATION" {
+        // The open-source Foundation define reaches Clang compilations as a forwarded pair. Strip
+        // the pair together: removing only the value would leave a dangling `-Xcc`, which the
+        // frontend then misreads as another compiler argument.
+        index += 2
       } else if argument == "-DKIOS_OPEN_SOURCE_FOUNDATION" {
+        index += 1
+      } else if argument == "-typecheck" {
+        // A destination typecheck-only pass describes how target modules are emitted, not how the
+        // host's macro and plugin executables link. Leaving the flag on host compiles makes their
+        // objects intentionally absent and every executable link fail.
         index += 1
       } else if argument == "-Xfrontend", next == "-disable-objc-attr-requires-foundation-module" {
         index += 2

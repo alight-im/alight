@@ -276,6 +276,58 @@ enum KiosClangModules {
     return flags
   }
 
+  /// A Swift module-search root in which every entry is a symlink named after
+  /// one top-level Clang module and pointing at that module's include tree.
+  ///
+  /// Library-evolution interface verification reparses the textual interface in
+  /// a new frontend invocation. That invocation preserves Swift `-I` search
+  /// paths, but not the target compile's explicit `-Xcc -fmodule-map-file`
+  /// inputs. Naming only module directories below this root gives Clang the
+  /// `<root>/<module>/module.modulemap` shape it looks for without putting a
+  /// replacement include directory itself on the ordinary header path; this
+  /// keeps replacement headers such as `os/base.h` from shadowing system
+  /// headers by directory position.
+  static func interfaceSearchFlags(
+    for modules: [KiosClangModule], scratchDirectory: URL
+  ) throws -> [String] {
+    guard !modules.isEmpty else { return [] }
+    let root = scratchDirectory.appending(path: "ClangModuleSearch", directoryHint: .isDirectory)
+    if FileManager.default.fileExists(atPath: root.path) {
+      try FileManager.default.removeItem(at: root)
+    }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+    var linked: Set<String> = []
+    for module in modules {
+      for name in topLevelModuleNames(in: module.moduleMap) where linked.insert(name).inserted {
+        try FileManager.default.createSymbolicLink(
+          at: root.appending(path: name, directoryHint: .isDirectory),
+          withDestinationURL: module.includeDirectory)
+      }
+    }
+    guard !linked.isEmpty else { return [] }
+    return ["-Xswiftc", "-I", "-Xswiftc", root.path]
+  }
+
+  /// The top-level module names declared by a Clang module map. Nested and
+  /// explicit submodule declarations are indented in the module-map grammar;
+  /// only unindented `module` declarations become lookup roots.
+  private static func topLevelModuleNames(in moduleMap: URL) -> [String] {
+    guard let text = try? String(contentsOf: moduleMap, encoding: .utf8) else { return [] }
+    var names: [String] = []
+    for line in text.components(separatedBy: .newlines) {
+      guard line.first?.isWhitespace != true, !line.hasPrefix("//"), !line.hasPrefix("extern") else { continue }
+      let tokens = line
+        .replacingOccurrences(of: "{", with: " { ")
+        .split(whereSeparator: \.isWhitespace)
+        .map(String.init)
+      guard let moduleIndex = tokens.firstIndex(of: "module"), moduleIndex + 1 < tokens.count else { continue }
+      let name = tokens[moduleIndex + 1]
+      if !name.isEmpty && !names.contains(name) { names.append(name) }
+    }
+    return names
+  }
+
   /// The Clang modules carried by source packages in one umbrella graph.
   ///
   /// Framework targets import `Foundation` without a manifest edge because

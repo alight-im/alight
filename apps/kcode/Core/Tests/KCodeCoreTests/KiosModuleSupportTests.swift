@@ -31,9 +31,17 @@ struct KiosModuleSupportTests {
 
   @Test func frameworkBuildsAlwaysEnableLibraryEvolutionBeforeCallerFlags() {
     #expect(KiosTree.frameworkBuildSwiftFlags(["-Xswiftc", "-O"]) == [
-      "-Xswiftc", "-enable-library-evolution", "-Xswiftc", "-O",
+      "--use-integrated-swift-driver", "-debug-info-format", "none",
+      "-Xswiftc", "-enable-library-evolution",
+      "-Xswiftc", "-driver-batch-size-limit", "-Xswiftc", "1",
+      "-Xswiftc", "-O",
     ])
-    #expect(KiosTree.frameworkBuildSwiftFlags([]) == ["-Xswiftc", "-enable-library-evolution"])
+    #expect(KiosTree.frameworkBuildSwiftFlags([]) == [
+      "--use-integrated-swift-driver", "-debug-info-format", "none",
+      "-Xswiftc", "-enable-library-evolution",
+      "-Xswiftc", "-driver-batch-size-limit", "-Xswiftc", "1",
+    ])
+    #expect(!KiosTree.frameworkBuildSwiftFlags(["-Xswiftc", "-typecheck"]).contains("--use-integrated-swift-driver"))
   }
 
   @Test func compilerToolNamesDecodeTheirMacroModule() {
@@ -124,6 +132,7 @@ struct KiosModuleSupportTests {
     let lines = manifest.split(separator: "\n").map {
       $0.trimmingCharacters(in: .whitespaces)
     }
+    #expect(lines.contains("name: \"\(KiosTree.combineGateModule)\","))
     #expect(lines.contains("name: \"\(KiosTree.openSourceCoreFoundationBootstrapTarget)\","))
     #expect(lines.contains("name: \"\(KiosTree.openSourceFoundationBootstrapTarget)\","))
     #expect(lines.contains(".product(name: \"CoreFoundation\", package: \"swift-corelibs-foundation\")"))
@@ -140,11 +149,29 @@ struct KiosModuleSupportTests {
     #expect(FileManager.default.fileExists(
       atPath: umbrella.directory.appending(
         path: "Sources/\(KiosTree.openSourceFoundationBootstrapTarget)/Bootstrap.swift").path))
+    let combineGateSource = umbrella.directory.appending(
+      path: "Sources/\(KiosTree.combineGateModule)/CombineGate.swift")
+    #expect(try String(contentsOf: combineGateSource, encoding: .utf8).contains("public protocol Scheduler"))
     let photosSource = umbrella.directory.appending(
       path: "Sources/_PhotosUI_SwiftUI/Exports.swift")
     #expect(try String(contentsOf: photosSource, encoding: .utf8).contains("@_exported import KPhotosUI"))
     #expect(!FileManager.default.fileExists(
       atPath: umbrella.directory.appending(path: "Sources/_AuthenticationServices_SwiftUI").path))
+  }
+
+  @Test func combineGateRequestAndArtifactsAreScopedToTheCompileBoundary() {
+    var request = BuildRequest(package: FileManager.default.temporaryDirectory, configuration: .release)
+    request.product = "KiOSSDK"
+
+    let gate = KiosTree.combineGateRequest(for: request, packages: ["KCombine"])
+    #expect(gate?.target == KiosTree.combineGateModule)
+    #expect(gate?.product == nil)
+    #expect(gate?.configuration == .release)
+    #expect(KiosTree.combineGateRequest(for: request, packages: ["KFoundation"]) != nil)
+    #expect(KiosTree.combineGateRequest(for: request, packages: ["KPhotosUI"]) == nil)
+    #expect(KiosTree.isCombineGateArtifact("Combine.swiftmodule"))
+    #expect(KiosTree.isCombineGateArtifact("libCombine.a"))
+    #expect(!KiosTree.isCombineGateArtifact("KCombine.swiftmodule"))
   }
 
   @Test func foundationBootstrapRequestBuildsOnlyWhenKFoundationIsInTheGraph() {
@@ -261,9 +288,12 @@ struct KiosModuleSupportTests {
     }
 
     let tree = try #require(KiosTree(at: root))
-    let clangPackages = try tree.clangModulePackages(built: ["KExample"])
+    let clangPackages = try tree.clangModulePackages(built: ["KExample", "KFoundation"])
     #expect(clangPackages.contains(framework))
     #expect(clangPackages.contains(foundation))
+    let narrowPackages = try tree.clangModulePackages(built: ["KExample"])
+    #expect(narrowPackages.contains(framework))
+    #expect(!narrowPackages.contains(foundation))
     let unbuiltPackages = try tree.clangModulePackages(built: [])
     #expect(!unbuiltPackages.contains(framework))
   }
