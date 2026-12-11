@@ -112,6 +112,37 @@ final class RangeWriteTests: XCTestCase {
     XCTAssertTrue(sawOld)
   }
 
+  func testAFailingFillPublishesNoPrefixAndTheVolumeRemainsWritable() throws {
+    let disk = RangeDisk(blocks: 160)
+    var v = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(v.formatBlank())
+    let file = try XCTUnwrap(v.create(1, name: [97], kind: .file))
+    let old = pattern(9000, 3)
+    XCTAssertEqual(
+      old.withUnsafeBytes {
+        TrfsFileData.write(volume: &v, file: file, offset: 0, bytes: $0, mergePage: merge)
+      }, old.count)
+
+    let replacement = pattern(8192, 91)
+    let failed = replacement.withUnsafeBytes { bytes in
+      v.writeRange(file, start: 0, count: bytes.count, mergePage: merge) { done, page in
+        guard done < 4096 else { return false }
+        unsafe page.copyMemory(
+          from: UnsafeRawBufferPointer(rebasing: bytes[done..<(done + page.count)]))
+        return true
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertEqual(contents(v, file), old, "input failure after a page publishes no prefix")
+
+    let whole = pattern(5000, 17)
+    XCTAssertEqual(
+      whole.withUnsafeBytes {
+        TrfsFileData.write(volume: &v, file: file, offset: 1000, bytes: $0, mergePage: merge)
+      }, whole.count)
+    XCTAssertEqual(contents(v, file), overlay(old, whole, at: 1000))
+  }
+
   func testAScatterGatherWriteIsOneRangeAcrossPageAndBufferEdges() throws {
     let disk = RangeDisk(blocks: 160)
     var v = TrfsVolume(media: disk, scratch: scratch)!

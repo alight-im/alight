@@ -206,6 +206,83 @@ final class FilePagerCacheTests: XCTestCase {
     }
   }
 
+  func testWriteProtectedFlushStoresDirtyAndWritablePagesExactlyOnce() {
+    let store = TrackingStore()
+    withPager(pages: 4, leases: 8, store: store) { pager in
+      let dirty = pager.pinFilePage(
+        7, offset: 0, validBytes: 4096, pageSize: 4096, write: true)
+      XCTAssertNotEqual(dirty.token, 0)
+      pager.unpinFilePage(dirty.token, dirty: true)
+      var writers: [UInt64] = []
+      for page in 1...2 {
+        let lease = pager.pinFilePage(
+          7, offset: UInt64(page) * 4096, validBytes: 4096, pageSize: 4096, write: true)
+        XCTAssertNotEqual(lease.token, 0)
+        writers.append(lease.token)
+      }
+      XCTAssertTrue(pager.flushWriteProtected(object: 7))
+      XCTAssertEqual(store.stored.count, 3)
+      XCTAssertEqual(
+        Set(store.stored.map { $0.offset }), Set<UInt64>([0, 4096, 8192]),
+        "a writable lease stays watched, so the pass must not store it forever")
+      // The writer leases are still the same exclusive owners of their cache
+      // frames: write-protected writeback did not release or downgrade them.
+      XCTAssertEqual(
+        pager.pinFilePage(7, offset: 4096, validBytes: 4096, pageSize: 4096, write: false).token,
+        0)
+      for writer in writers { pager.unpinFilePage(writer, dirty: false) }
+      XCTAssertTrue(pager.flush(object: 7))
+      XCTAssertEqual(store.stored.count, 3)
+      XCTAssertTrue(pager.shutdown())
+    }
+  }
+
+  func testDeferredFlushStoresUnownedDirtyPagesAndLeavesWriters() {
+    let store = TrackingStore()
+    withPager(pages: 3, leases: 4, store: store) { pager in
+      let writer = pager.pinFilePage(
+        9, offset: 0, validBytes: 4096, pageSize: 4096, write: true)
+      XCTAssertNotEqual(writer.token, 0)
+      // The writer is the object's watch-ring leader, so the ordinary flush
+      // reaches no dirty page behind it.
+      let dirty = pager.pinFilePage(
+        9, offset: 4096, validBytes: 4096, pageSize: 4096, write: true)
+      XCTAssertNotEqual(dirty.token, 0)
+      pager.unpinFilePage(dirty.token, dirty: true)
+      XCTAssertFalse(pager.flush(object: 9))
+      XCTAssertTrue(store.stored.isEmpty)
+      XCTAssertTrue(pager.flushDeferringWriters(object: 9))
+      XCTAssertEqual(store.stored.map { $0.offset }, [4096])
+      XCTAssertFalse(pager.flush(object: 9))
+      pager.unpinFilePage(writer.token, dirty: true)
+      XCTAssertTrue(pager.flush(object: 9))
+      XCTAssertEqual(store.stored.map { $0.offset }, [4096, 0])
+      XCTAssertTrue(pager.shutdown())
+    }
+  }
+
+  func testAFailedWriteProtectedFlushCanBeRetried() {
+    let store = TrackingStore()
+    store.writebackWorks = false
+    withPager(pages: 3, leases: 4, store: store) { pager in
+      var writers: [UInt64] = []
+      for page in 0...2 {
+        let lease = pager.pinFilePage(
+          8, offset: UInt64(page) * 4096, validBytes: 4096, pageSize: 4096, write: true)
+        XCTAssertNotEqual(lease.token, 0)
+        writers.append(lease.token)
+      }
+      XCTAssertFalse(pager.flushWriteProtected(object: 8))
+      XCTAssertTrue(store.stored.isEmpty)
+      store.writebackWorks = true
+      XCTAssertTrue(pager.flushWriteProtected(object: 8))
+      XCTAssertEqual(store.stored.count, 3)
+      XCTAssertEqual(Set(store.stored.map { $0.offset }), Set<UInt64>([0, 4096, 8192]))
+      for writer in writers { pager.unpinFilePage(writer, dirty: false) }
+      XCTAssertTrue(pager.shutdown())
+    }
+  }
+
   func testAbandoningAnObjectFreesItsDirtyPagesButNotAHeldOne() {
     let store = TrackingStore()
     store.writebackWorks = false

@@ -123,7 +123,8 @@ final class FileContextTests: XCTestCase {
   }
 
   func testWrittenBytesAreReadBackAndAppendsLandAtTheEnd() {
-    var c = Caller(CallHost(bounce: 4096))
+    let host = CallHost(bounce: 4096)
+    var c = Caller(host)
     let root = c.root()
     let node = create(&c, root, "data")
     let file = open(&c, node.result0, mode: 3)
@@ -132,11 +133,17 @@ final class FileContextTests: XCTestCase {
     // Two buffers, longer together than the kernel's bounce buffer.
     let first = c.put(Array(payload[0..<6000]), at: 16384)
     let second = c.put(Array(payload[6000...]), at: 32768)
-    let list = c.put(words([first, 6000, second, 4000]), at: 2048)
-    let wrote = c.submit(TarwinCall.fileWrite, [file.result0, 0, list, 2])
+    let list = c.put(
+      words([c.address(45000), 0, first, 6000, c.address(46000), 0, second, 4000, c.address(47000), 0]),
+      at: 2048)
+    let durableBefore = host.diskDurableWrites
+    let wrote = c.submit(TarwinCall.fileWrite, [file.result0, 0, list, 5])
     XCTAssertEqual(wrote.error, 0)
     XCTAssertEqual(wrote.kind, 3)
     XCTAssertEqual(wrote.result0, 10_000)
+    XCTAssertEqual(
+      host.diskDurableWrites, durableBefore + 1,
+      "a scatter write longer than the bounce buffer is one published transaction")
 
     let sink = c.put(words([c.address(40000), 3000, c.address(50000), 9000]), at: 2048)
     let got = c.submit(TarwinCall.fileRead, [file.result0, 500, sink, 2])
@@ -149,9 +156,88 @@ final class FileContextTests: XCTestCase {
 
     XCTAssertEqual(c.call(TarwinCall.fileInfo, [file.result0, c.address(8192)]).status, 0)
     XCTAssertEqual(load(c, 8192, as: UInt64.self), 10_003)
-    // A buffer outside user memory transfers nothing.
+    // A buffer outside user memory transfers nothing, and for a write the
+    // invalid range is rejected before a transaction can publish a prefix.
     let bad = c.put(words([c.address(1 << 20), 8]), at: 2048)
     XCTAssertNotEqual(c.submit(TarwinCall.fileRead, [file.result0, 0, bad, 1]).error, 0)
+    let beforeBadWrite = host.diskDurableWrites
+    XCTAssertNotEqual(c.submit(TarwinCall.fileWrite, [file.result0, 0, bad, 1]).error, 0)
+    XCTAssertEqual(host.diskDurableWrites, beforeBadWrite)
+  }
+
+  func testALargeScatterAppendIsOneTransactionAtTheEnd() {
+    let host = CallHost(bounce: 4096)
+    var c = Caller(host)
+    let node = create(&c, c.root(), "append")
+    let file = open(&c, node.result0, mode: 3)
+    XCTAssertEqual(file.error, 0)
+    XCTAssertEqual(write(&c, file.result0, [9, 9], at: 0).result0, 2)
+    let firstBytes = (0..<5000).map { UInt8(truncatingIfNeeded: $0 &+ 1) }
+    let secondBytes = (0..<4000).map { UInt8(truncatingIfNeeded: $0 &+ 101) }
+    let first = c.put(firstBytes, at: 16384)
+    let second = c.put(secondBytes, at: 32768)
+    let list = c.put(words([first, 5000, second, 4000]), at: 2048)
+    let durableBefore = host.diskDurableWrites
+    let appended = c.submit(TarwinCall.fileWrite, [file.result0, UInt64.max, list, 2])
+    XCTAssertEqual(appended.error, 0)
+    XCTAssertEqual(appended.result0, 9000)
+    XCTAssertEqual(host.diskDurableWrites, durableBefore + 1)
+    let seam = read(&c, file.result0, 8, at: 0)
+    XCTAssertEqual(seam.1, [9, 9, 1, 2, 3, 4, 5, 6])
+    let tail = read(&c, file.result0, 4, at: 8998)
+    XCTAssertEqual(tail.1, Array(secondBytes[3996...]))
+  }
+
+  func testAMaximumScatterListWithEmptyEntriesIsOneRange() {
+    let host = CallHost(bounce: 4096)
+    var c = Caller(host)
+    let node = create(&c, c.root(), "wide")
+    let file = open(&c, node.result0, mode: 3)
+    XCTAssertEqual(file.error, 0)
+    let pattern: [UInt8] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3]
+    let data = c.put(pattern, at: 32768)
+    var entries: [UInt64] = []
+    entries.reserveCapacity(2048)
+    for index in 0..<1024 {
+      entries.append(data)
+      entries.append(index % 2 == 0 ? 10 : 0)
+    }
+    let list = c.put(words(entries), at: 2048)
+    let durableBefore = host.diskDurableWrites
+    let written = c.submit(TarwinCall.fileWrite, [file.result0, 0, list, 1024])
+    XCTAssertEqual(written.error, 0)
+    XCTAssertEqual(written.result0, 5120)
+    XCTAssertEqual(host.diskDurableWrites, durableBefore + 1)
+    let head = read(&c, file.result0, 64, at: 0)
+    XCTAssertEqual(head.1, (0..<64).map { pattern[$0 % 10] })
+    let tail = read(&c, file.result0, 32, at: 5088)
+    XCTAssertEqual(tail.1, (0..<32).map { pattern[($0 + 5088) % 10] })
+  }
+
+  func testAWriteCrossingTheFileSizeLimitPublishesNoPrefix() {
+    let host = CallHost(bounce: 4096, fileSizeLimit: 5000)
+    var c = Caller(host)
+    let node = create(&c, c.root(), "limited")
+    let file = open(&c, node.result0, mode: 3)
+    XCTAssertEqual(file.error, 0)
+    let payload = [UInt8](repeating: 0x5a, count: 5001)
+    let data = c.put(payload, at: 4096)
+    let list = c.put(words([data, 2500, data + 2500, 2501]), at: 2048)
+    let durableBefore = host.diskDurableWrites
+    let crossed = c.submit(TarwinCall.fileWrite, [file.result0, 0, list, 2])
+    XCTAssertEqual(crossed.error, 6)
+    XCTAssertEqual(crossed.result0, 0)
+    XCTAssertEqual(host.diskDurableWrites, durableBefore, "the range is refused before publication")
+    let empty = read(&c, file.result0, 1, at: 0)
+    XCTAssertEqual(empty.1, [])
+
+    let exact = c.put(words([data, 2500, data + 2500, 2500]), at: 2048)
+    let written = c.submit(TarwinCall.fileWrite, [file.result0, 0, exact, 2])
+    XCTAssertEqual(written.error, 0)
+    XCTAssertEqual(written.result0, 5000)
+    XCTAssertEqual(host.diskDurableWrites, durableBefore + 1)
+    let tail = read(&c, file.result0, 2, at: 4998)
+    XCTAssertEqual(tail.1, [0x5a, 0x5a])
   }
 
   func testMemoryObjectsCarryFileData() {
@@ -164,9 +250,13 @@ final class FileContextTests: XCTestCase {
     let readOnly = c.install(header, rights: TarwinRights.read)
     let buffer = host.memories[header.pointee.koid]!
     for index in 0..<9000 { buffer[100 + index] = UInt8(truncatingIfNeeded: index &* 13) }
+    let durableBefore = host.diskDurableWrites
     let wrote = c.submit(TarwinCall.fileWriteMemory, [file.result0, 0, memory, 100, 9000])
     XCTAssertEqual(wrote.result0, 9000)
     XCTAssertEqual(wrote.error, 0)
+    XCTAssertEqual(
+      host.diskDurableWrites, durableBefore + 1,
+      "a memory-object write longer than the bounce buffer is one published transaction")
     buffer.initializeMemory(as: UInt8.self, repeating: 0)
     // Reading into a Memory object needs Write on it.
     XCTAssertEqual(

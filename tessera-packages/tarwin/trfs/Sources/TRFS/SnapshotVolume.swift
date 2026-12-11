@@ -1629,13 +1629,16 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Publish `count` bytes of one file at byte `start` under one anchor:
   /// every page, mapping and the length, or nothing. `fill(offset, into)`
   /// copies the range's bytes from `offset` on; it is called once for each
-  /// page, in rising order. A page the range covers in part keeps its other
-  /// committed bytes, merged in `mergePage`, which is 4096 private bytes
-  /// disjoint from the volume scratch page.
+  /// page, in rising order and answers false when its input cannot be
+  /// copied. False aborts the transaction before its anchor, exactly like
+  /// a media failure: no prefix of the range becomes visible. A page the
+  /// range covers in part keeps its other committed bytes, merged in
+  /// `mergePage`, which is 4096 private bytes disjoint from the volume
+  /// scratch page.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func writeRange(
     _ file: UInt64, start: UInt64, count: Int, mergePage: UnsafeMutableRawBufferPointer,
-    fill: (Int, UnsafeMutableRawBufferPointer) -> Void
+    fill: (Int, UnsafeMutableRawBufferPointer) -> Bool
   ) -> Bool {
     guard let (a, base) = begin(), let size = length(file, in: a.head), count > 0,
       mergePage.count == 4096, UInt64(count) <= UInt64.max - start
@@ -1650,13 +1653,15 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       let interior = Int(position % 4096)
       let part = min(4096 - interior, count - done)
       if part == 4096 {
-        unsafe fill(done, page)
+        guard unsafe fill(done, page) else { return false }
       } else {
         // The committed root, not this transaction: no page is written twice.
         guard unsafe readPage(file, index: index, in: a.head, into: mergePage) != nil else {
           return false
         }
-        unsafe fill(done, UnsafeMutableRawBufferPointer(rebasing: mergePage[interior..<(interior + part)]))
+        guard
+          unsafe fill(done, UnsafeMutableRawBufferPointer(rebasing: mergePage[interior..<(interior + part)]))
+        else { return false }
         // The file's committed prefix of the page and the bytes written, never
         // what the page held past both.
         let pageStart = index * 4096

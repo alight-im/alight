@@ -176,6 +176,22 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return nil
   }
 
+  /// A writable lease on the object's watch ring. Writers are the stable
+  /// nodes of one write-protected flush pass: they remain watched after
+  /// their bytes are stored, while dirty-only pages may leave the ring.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
+  private func writerWatched(of object: UInt64) -> Int? {
+    let pages = unsafe self.pages
+    guard let first = leader(of: object) else { return nil }
+    var index = first
+    while true {
+      if unsafe pages[index].writer { return index }
+      let next = unsafe Int(pages[index].ringNext) - 1
+      if next == first { return nil }
+      index = next
+    }
+  }
+
   // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
   private func watch(_ index: Int) {
     let pages = unsafe self.pages
@@ -428,6 +444,77 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
       settle(index)
     }
     return true
+  }
+
+  /// Write every watched page a flush mode may write, using one stable
+  /// writer as the ring sentinel when writers are present. `writeWriters`
+  /// is true only after the caller proved every writable translation
+  /// quiescent; false leaves writable leases and their bytes untouched.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
+  private mutating func flushWatched(object: UInt64, writeWriters: Bool) -> Bool {
+    let pages = unsafe self.pages
+    guard let writer = writerWatched(of: object) else {
+      // No writable lease anchors the ring: every watched page leaves it as
+      // its writeback succeeds, exactly as in the ordinary flush.
+      while let index = leader(of: object) {
+        let page = unsafe pages[index]
+        guard
+          unsafe state.pointee.store.store(
+            object: object, offset: page.offset, valid: page.valid, from: page.frame)
+        else { return false }
+        unsafe pages[index].dirty = false
+        settle(index)
+      }
+      return true
+    }
+    // Writers stay on the ring throughout the pass, so the first one is a
+    // stable sentinel. Capture the next edge before storing the page: a
+    // dirty-only current page may leave the ring in `settle`, but the next
+    // page itself is still there until its own turn.
+    var index = writer
+    while true {
+      let next = unsafe Int(pages[index].ringNext) - 1
+      let page = unsafe pages[index]
+      if writeWriters || !page.writer {
+        guard
+          unsafe state.pointee.store.store(
+            object: object, offset: page.offset, valid: page.valid, from: page.frame)
+        else { return false }
+        unsafe pages[index].dirty = false
+      }
+      settle(index)
+      if next == writer { return true }
+      index = next
+    }
+  }
+
+  /// Write the object's dirty or writably leased pages back after the memory
+  /// manager has withdrawn write access from every translation of those
+  /// leases and completed the required TLB invalidation. A writable lease is
+  /// writeback evidence in itself: the pager is not told whether the frame
+  /// changed until the lease is released, so every such page is stored
+  /// conservatively. The lease remains writable ownership of the cache frame;
+  /// this operation changes only its translations' relationship to the bytes,
+  /// never the lease token or frame. False when a page cannot be stored; that
+  /// page and the ones not reached stay dirty or watched for writeback.
+  ///
+  /// The caller's write-protection proof is part of the contract. Calling
+  /// this while a writable translation can still change a frame would race
+  /// the store; calling it without external serialization against new
+  /// writable publication would make that proof meaningless.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
+  public mutating func flushWriteProtected(object: UInt64) -> Bool {
+    flushWatched(object: object, writeWriters: true)
+  }
+
+  /// Write every dirty page that has no writable lease, leaving writable
+  /// leases and their frames untouched. This is the release-path form of
+  /// writeback: a writer owned by a surviving backing reference is deferred
+  /// work, not evidence that the version cannot be written back. False only
+  /// when a page that was safe to store could not be stored.
+  // Invariant: pager slabs are pinned and live; indexes are checked or cache links, and frames stay mapped.
+  public mutating func flushDeferringWriters(object: UInt64) -> Bool {
+    flushWatched(object: object, writeWriters: false)
   }
 
   /// Give up the dirty pages of an object whose backing is gone for good (a

@@ -43,52 +43,49 @@ extension KernelFileContext: FileIoContext {
     unsafe memory.pointee.changed(volume: view.volume, mount: view.mount, object: view.object)
   }
 
-  /// Move bytes between a file and one source or sink through the mount's
-  /// bounce buffer, a piece at a time. `move` copies a piece to the sink
-  /// (read) or fills it from the source (write) at the given position of
-  /// the transfer. Answers the bytes transferred; an error only when none
-  /// were.
+  /// Move bytes from a file to one sink through the mount's bounce buffer, a
+  /// piece at a time. `move` copies a piece to the sink at the given position
+  /// of the transfer. Answers the bytes transferred; an error only when none
+  /// were. Writes do not use this staging path: their input is copied into
+  /// one volume transaction instead.
   // Invariant: The bounce buffer and merge page are this operation's while
   // it holds the mount.
   private func transfer(
     _ mount: inout KernelMount<M.Media>, _ file: TrfsFileCapability, offset: UInt64,
-    length: UInt64, write: Bool, done: inout UInt64,
+    length: UInt64, done: inout UInt64,
     move: (UInt64, UnsafeMutableRawBufferPointer) -> Bool
   ) -> UInt32? {
     var at: UInt64 = 0
     while at < length {
       let size = unsafe Int(min(length - at, UInt64(mount.bounce.count)))
       let piece = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.bounce[0..<size])
-      // An append lands at the end of the file as it is now: the mount is
-      // held for the whole operation, so the pieces stay contiguous.
       let position = offset == .max ? UInt64.max : offset &+ done
-      if write {
-        guard unsafe move(at, piece) else { return FileCode.invalidArgument }
-        switch unsafe mount.namespace.writeFile(
-          in: &mount.volume, file: file, offset: position, bytes: UnsafeRawBufferPointer(piece),
-          mergePage: mount.merge, limit: mount.fileSizeLimit)
-        {
-        case .failure(let error): return FileCode.of(error)
-        case .success(let count):
-          done += UInt64(count)
-          guard count == size else { return nil }
-        }
-      } else {
-        switch unsafe mount.namespace.readFile(
-          in: mount.volume, file: file, offset: position, into: piece, mergePage: mount.merge)
-        {
-        case .failure(let error): return FileCode.of(error)
-        case .success(let count):
-          let read = unsafe UnsafeMutableRawBufferPointer(rebasing: piece[0..<count])
-          guard unsafe count == 0 || move(at, read) else { return FileCode.invalidArgument }
-          done += UInt64(count)
-          // The end of the file.
-          guard count == size else { return nil }
-        }
+      switch unsafe mount.namespace.readFile(
+        in: mount.volume, file: file, offset: position, into: piece, mergePage: mount.merge)
+      {
+      case .failure(let error): return FileCode.of(error)
+      case .success(let count):
+        let read = unsafe UnsafeMutableRawBufferPointer(rebasing: piece[0..<count])
+        guard unsafe count == 0 || move(at, read) else { return FileCode.invalidArgument }
+        done += UInt64(count)
+        // The end of the file.
+        guard count == size else { return nil }
       }
       at += UInt64(size)
     }
     return nil
+  }
+
+  /// One copied scatter/gather entry. The wire entries are little-endian
+  /// (pointer, byte count) pairs; `list` is the mount's kernel copy, so the
+  /// user cannot change it between validation and the write transaction.
+  // Invariant: `index` names a whole 16-byte entry inside `list`.
+  private static func scatterEntry(_ list: UnsafeRawBufferPointer, at index: Int) -> (UInt64, UInt64) {
+    let at = index * 16
+    return unsafe (
+      UInt64(littleEndian: list.loadUnaligned(fromByteOffset: at, as: UInt64.self)),
+      UInt64(littleEndian: list.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self))
+    )
   }
 
   public mutating func io(
@@ -114,29 +111,89 @@ extension KernelFileContext: FileIoContext {
       mount -> FileAnswer in
       var done: UInt64 = 0
       var failure: UInt32? = nil
-      var index: UInt64 = 0
-      while index < UInt64(bufferCount), failure == nil {
-        // One (pointer, length) pair of the caller's list at a time: the
-        // list is read once, entry by entry, as it is used.
-        var pair: (UInt64, UInt64) = (0, 0)
-        let copied = withUnsafeMutableBytes(of: &pair) {
-          unsafe context.calls.readBytes(from: buffers + index * 16, into: $0)
+      if write {
+        // Copy the bounded scatter list once. Validation, append-position
+        // selection, the file-size ceiling and the transaction itself all
+        // use these entries; user memory cannot change them in between.
+        let entries = Int(bufferCount)
+        let listBytes = entries * 16
+        guard unsafe listBytes <= mount.scatter.count else { return .failed(FileCode.invalidArgument) }
+        let copiedList = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.scatter[..<listBytes])
+        guard unsafe context.calls.readBytes(from: buffers, into: copiedList) else {
+          return .failed(FileCode.invalidArgument)
         }
-        guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound) else {
-          failure = FileCode.invalidArgument
-          break
+        let list = UnsafeRawBufferPointer(copiedList)
+        var total: UInt64 = 0
+        for entry in 0..<entries {
+          let pair = unsafe Self.scatterEntry(list, at: entry)
+          guard userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound) else {
+            return .failed(FileCode.invalidArgument)
+          }
+          guard pair.1 <= UInt64.max - total else { return .failed(FileCode.outOfRange) }
+          total += pair.1
         }
-        let before = done
-        failure = unsafe context.transfer(
-          &mount, found.file, offset: offset, length: pair.1, write: write, done: &done
-        ) { at, piece in
-          if write { return unsafe context.calls.readBytes(from: pair.0 + at, into: piece) }
-          return unsafe context.calls.writeBytes(
-            to: pair.0 + at, from: UnsafeRawBufferPointer(piece))
+        guard total <= UInt64(Int.max) else { return .failed(FileCode.outOfRange) }
+        var entry = 0
+        var consumed: UInt64 = 0
+        var inputFailed = false
+        let written = unsafe mount.namespace.writeFile(
+          in: &mount.volume, file: found.file, offset: offset, count: Int(total),
+          mergePage: mount.merge, limit: mount.fileSizeLimit
+        ) { _, piece in
+          var filled = 0
+          while filled < piece.count {
+            while entry < entries {
+              let length = unsafe Self.scatterEntry(list, at: entry).1
+              if consumed < length { break }
+              entry += 1
+              consumed = 0
+            }
+            guard entry < entries else {
+              inputFailed = true
+              return false
+            }
+            let pair = unsafe Self.scatterEntry(list, at: entry)
+            let take = min(UInt64(piece.count - filled), pair.1 - consumed)
+            let count = Int(take)
+            let target = unsafe UnsafeMutableRawBufferPointer(
+              rebasing: piece[filled..<(filled + count)])
+            guard unsafe context.calls.readBytes(from: pair.0 + consumed, into: target) else {
+              inputFailed = true
+              return false
+            }
+            filled += count
+            consumed += take
+          }
+          return true
         }
-        // A buffer that was not filled ends the transfer.
-        if done - before != pair.1 { break }
-        index += 1
+        switch written {
+        case .success(let count): done = UInt64(count)
+        case .failure(let error):
+          failure = inputFailed ? FileCode.invalidArgument : FileCode.of(error)
+        }
+      } else {
+        var index: UInt64 = 0
+        while index < UInt64(bufferCount), failure == nil {
+          // One (pointer, length) pair of the caller's list at a time: the
+          // list is read once, entry by entry, as it is used.
+          var pair: (UInt64, UInt64) = (0, 0)
+          let copied = withUnsafeMutableBytes(of: &pair) {
+            unsafe context.calls.readBytes(from: buffers + index * 16, into: $0)
+          }
+          guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound) else {
+            failure = FileCode.invalidArgument
+            break
+          }
+          let before = done
+          failure = unsafe context.transfer(
+            &mount, found.file, offset: offset, length: pair.1, done: &done
+          ) { at, piece in
+            unsafe context.calls.writeBytes(to: pair.0 + at, from: UnsafeRawBufferPointer(piece))
+          }
+          // A buffer that was not filled ends the transfer.
+          if done - before != pair.1 { break }
+          index += 1
+        }
       }
       if write, done != 0 { context.modified(view) }
       if done == 0, let failure { return .failed(failure) }
@@ -188,10 +245,34 @@ extension KernelFileContext: FileIoContext {
       _ = settle(view)
       let ran = machine.withMount(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
         var done: UInt64 = 0
-        let failure = unsafe context.transfer(
-          &mount, found.file, offset: offset, length: length, write: write, done: &done
-        ) { at, piece in
-          unsafe machine.copyMemory(header, offset: memoryOffset + at, bytes: piece, store: !write)
+        var failure: UInt32? = nil
+        if write {
+          guard length <= UInt64(Int.max) else { return .failed(FileCode.outOfRange) }
+          var inputFailed = false
+          let written = unsafe mount.namespace.writeFile(
+            in: &mount.volume, file: found.file, offset: offset, count: Int(length),
+            mergePage: mount.merge, limit: mount.fileSizeLimit
+          ) { at, piece in
+            guard
+              unsafe machine.copyMemory(
+                header, offset: memoryOffset + UInt64(at), bytes: piece, store: false)
+            else {
+              inputFailed = true
+              return false
+            }
+            return true
+          }
+          switch written {
+          case .success(let count): done = UInt64(count)
+          case .failure(let error):
+            failure = inputFailed ? FileCode.outOfRange : FileCode.of(error)
+          }
+        } else {
+          failure = unsafe context.transfer(
+            &mount, found.file, offset: offset, length: length, done: &done
+          ) { at, piece in
+            unsafe machine.copyMemory(header, offset: memoryOffset + at, bytes: piece, store: true)
+          }
         }
         if write, done != 0 { context.modified(view) }
         if done == 0, let failure {

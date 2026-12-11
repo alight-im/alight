@@ -2,6 +2,7 @@ import TRFS
 import TRFSKernel
 import TarwinABI
 import TarwinFsWire
+import TarwinMM
 import TarwinObject
 import TarwinSyscall
 import XCTest
@@ -96,6 +97,29 @@ final class ServerFileMemoryTests: XCTestCase {
     XCTAssertEqual(server.seen.count, asked, "a cached page does not ask the server again")
     mapper.unmap(mapping)
     XCTAssertEqual(host.links?.refused, 0)
+  }
+
+  func testMemoryCallBackingSharesAServerVersionAndReleaseWritesBack() {
+    let host = CallHost(userBytes: 1 << 17)
+    let (server, id) = served(host, "backing", pattern(12, 8192))
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let handle = open(&c, c.serverRoot(), "backing")
+    let header = c.header(of: handle)
+    let first = host.context().acquireFileBacking(header)!
+    let second = host.context().acquireFileBacking(header)!
+    XCTAssertEqual(first, second)
+    XCTAssertEqual(first.size, 8192)
+    let direct = mapper.map(header)!
+    XCTAssertEqual(first.object, direct.id)
+    XCTAssertTrue(mapper.writeBacking(first, page: 1, at: 19, [0x39]))
+    XCTAssertTrue(host.context().flushFileBacking(first.object, pager: &mapper.pager))
+    XCTAssertEqual(server.nodes[id]!.bytes[4096 + 19], 0x39)
+    XCTAssertTrue(mapper.writeBacking(first, page: 0, at: 4, [0x42]))
+    host.context().releaseFileBacking(first, pager: &mapper.pager)
+    XCTAssertEqual(server.nodes[id]!.bytes[4], 0x42)
+    host.context().releaseFileBacking(second, pager: &mapper.pager)
+    mapper.unmap(direct)
   }
 
   func testMappingsOfAnUnchangedServerFileShareOneVersion() {

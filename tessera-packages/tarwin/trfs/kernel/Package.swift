@@ -31,6 +31,7 @@ let package = Package(
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
+        .product(name: "TarwinMM", package: "TarwinMM"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
       ], swiftSettings: [.strictMemorySafety()]),

@@ -725,26 +725,53 @@ public struct TrfsNamespace {
     return .success(count)
   }
 
+  /// Positional write whose bytes are produced page by page. `fill` copies
+  /// exactly the slice it is given and answers false when its input cannot
+  /// be copied; the range is still one transaction, so input failure after
+  /// the first page publishes no prefix. The caller owns whatever user- or
+  /// memory-object access rules stand behind `fill`.
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
+  public func writeFile<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
+    count: Int, mergePage: UnsafeMutableRawBufferPointer, limit: UInt64,
+    fill: (Int, UnsafeMutableRawBufferPointer) -> Bool
+  ) -> Result<Int, TrfsNamespaceError> {
+    if let error = valid(file: file) { return .failure(error) }
+    guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
+    if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
+    guard count >= 0 else { return .failure(.invalidArgument) }
+    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(file.object, in: snapshot)
+    else { return .failure(.damaged) }
+    if count == 0 { return .success(0) }
+    let start = offset == .max ? size : offset
+    let length = UInt64(count)
+    guard length <= UInt64.max - start, start + length <= limit
+    else { return .failure(.outOfRange) }
+    guard
+      unsafe volumeIO.writeRange(
+        file.object, start: start, count: count, mergePage: mergePage, fill: fill)
+    else { return .failure(mutationError(volumeIO)) }
+    if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
+    return .success(count)
+  }
+
   // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func writeFile<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
     bytes: UnsafeRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer,
     limit: UInt64
   ) -> Result<Int, TrfsNamespaceError> {
-    if let error = valid(file: file) { return .failure(error) }
-    guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
-    if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
-    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(file.object, in: snapshot)
-    else { return .failure(.damaged) }
-    let start = offset == .max ? size : offset
-    guard UInt64(bytes.count) <= UInt64.max - start, start + UInt64(bytes.count) <= limit
-    else { return .failure(.outOfRange) }
-    guard let count = unsafe TrfsFileData.write(
-      volume: &volumeIO, file: file.object, offset: offset, bytes: bytes, mergePage: mergePage),
-      count == bytes.count
-    else { return .failure(mutationError(volumeIO)) }
-    if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
-    return .success(count)
+    guard unsafe TrfsFileData.disjointForWrite(bytes, mergePage) else {
+      return .failure(.invalidArgument)
+    }
+    return unsafe writeFile(
+      in: &volumeIO, file: file, offset: offset, count: bytes.count, mergePage: mergePage,
+      limit: limit
+    ) { at, page in
+      unsafe page.copyMemory(
+        from: UnsafeRawBufferPointer(rebasing: bytes[at..<(at + page.count)]))
+      return true
+    }
   }
 
   /// Scatter/gather positional write. The buffers concatenate into one range
@@ -756,27 +783,35 @@ public struct TrfsNamespace {
     buffers: UnsafeBufferPointer<UnsafeRawBufferPointer>,
     mergePage: UnsafeMutableRawBufferPointer, limit: UInt64
   ) -> Result<Int, TrfsNamespaceError> {
-    if let error = valid(file: file) { return .failure(error) }
-    guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
-    if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
-    var total: UInt64 = 0
-    var bufferIterator = unsafe buffers.makeIterator()
-    while let bytes = unsafe bufferIterator.next() {
-      let (sum, overflow) = total.addingReportingOverflow(UInt64(bytes.count))
-      guard !overflow else { return .failure(.outOfRange) }
-      total = sum
+    var total = 0
+    var inputIterator = unsafe buffers.makeIterator()
+    while let bytes = unsafe inputIterator.next() {
+      guard unsafe TrfsFileData.disjointForWrite(bytes, mergePage) else {
+        return .failure(.invalidArgument)
+      }
+      guard bytes.count <= Int.max - total else { return .failure(.outOfRange) }
+      total += bytes.count
     }
-    guard let snapshot = volumeIO.snapshot, let size = volumeIO.length(file.object, in: snapshot)
-    else { return .failure(.damaged) }
-    let start = offset == .max ? size : offset
-    guard total <= UInt64.max - start, start + total <= limit
-    else { return .failure(.outOfRange) }
-    guard let count = unsafe TrfsFileData.write(
-      volume: &volumeIO, file: file.object, offset: offset, buffers: buffers,
-      mergePage: mergePage), UInt64(count) == total
-    else { return .failure(mutationError(volumeIO)) }
-    if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
-    return .success(count)
+    // `fill` is asked for rising offsets, so one cursor walks the list once.
+    var buffer = 0
+    var consumed = 0
+    return unsafe writeFile(
+      in: &volumeIO, file: file, offset: offset, count: total, mergePage: mergePage, limit: limit
+    ) { _, page in
+      var filled = 0
+      while filled < page.count {
+        while unsafe consumed == buffers[buffer].count {
+          buffer += 1
+          consumed = 0
+        }
+        let n = unsafe min(page.count - filled, buffers[buffer].count - consumed)
+        unsafe UnsafeMutableRawBufferPointer(rebasing: page[filled..<(filled + n)]).copyMemory(
+          from: UnsafeRawBufferPointer(rebasing: buffers[buffer][consumed..<(consumed + n)]))
+        filled += n
+        consumed += n
+      }
+      return true
+    }
   }
 
   /// File.allocate: preallocate, punch a hole, or zero a nonzero range. The

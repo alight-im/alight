@@ -17,7 +17,7 @@ import XCTest
 final class MemoryDisk: TrfsMedia {
   let blocks: UInt64
   var cells = [UInt64: Data]()
-  var reads = 0, writes = 0
+  var reads = 0, writes = 0, durableWrites = 0
   init(blocks: UInt64) { self.blocks = blocks }
   func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
     guard block < blocks, dst.count == 4096 else { return false }
@@ -36,6 +36,10 @@ final class MemoryDisk: TrfsMedia {
     return true
   }
   func flush() -> Bool { true }
+  func writeDurable(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool {
+    durableWrites += 1
+    return write(block, from: src)
+  }
 }
 
 /// The server-mount link the harness mounts with: the in-memory link behind
@@ -66,6 +70,7 @@ final class CallHost {
   private(set) var disk: MemoryDisk! = nil
   var diskReads: Int { disk.reads }
   var diskWrites: Int { disk.writes }
+  var diskDurableWrites: Int { disk.durableWrites }
   /// What the kernel does when a file call asks for a file memory's changed
   /// pages to be written back: a test with a pager sets it.
   var flushMemory: ((UInt64) -> Bool)?

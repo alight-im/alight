@@ -34,6 +34,15 @@ public enum TrfsFileData {
     return x - y >= UInt64(b.count)
   }
 
+  /// Whether input bytes are disjoint from the private merge page, the
+  /// write-boundary shape the namespace revalidates when its fill closure
+  /// copies from caller memory rather than from one already pinned buffer.
+  static func disjointForWrite(
+    _ bytes: UnsafeRawBufferPointer, _ mergePage: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    unsafe disjoint(bytes, .init(mergePage))
+  }
+
   /// Write bytes at an exact position, growing sparsely when the position is
   /// beyond EOF. Partial leading/trailing pages are read-modify-write merges.
   /// Returns the byte count only when the whole requested range was published.
@@ -61,6 +70,7 @@ public enum TrfsFileData {
         fill: { offset, page in
           unsafe page.copyMemory(
             from: UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + page.count)]))
+          return true
         })
     else { return nil }
     return bytes.count
@@ -107,6 +117,7 @@ public enum TrfsFileData {
             filled += n
             consumed += n
           }
+          return true
         })
     else { return nil }
     return total

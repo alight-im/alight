@@ -52,7 +52,10 @@ final class Mapper {
     pager = TrfsFilePager(state: state)
     host.flushMemory = { [unowned self] id in
       self.flushes += 1
-      return self.pager.flush(object: id)
+      // The harness owns no translations, so a held writable lease is
+      // already quiescent here exactly as a machine's lease is after it has
+      // revoked write access and completed TLB invalidation.
+      return self.pager.flushWriteProtected(object: id)
     }
   }
   deinit {
@@ -85,6 +88,20 @@ final class Mapper {
   func write(_ memory: FileMemory, page: UInt64, at: Int, _ bytes: [UInt8]) -> Bool {
     let lease = faultFilePage(
       &pager, object: memory.id, size: memory.size, offset: page * 4096, pageSize: 4096,
+      write: true)
+    guard lease.token != 0, let frame = frames.mapping(lease.physical) else { return false }
+    frame.baseAddress!.advanced(by: at).copyMemory(from: bytes, byteCount: bytes.count)
+    pager.unpinFilePage(lease.token, dirty: true)
+    return true
+  }
+  /// The same write-fault shape over a memory-call backing, whose object
+  /// number is what a `MemoryCallMachine` is given rather than the TRFSKernel
+  /// `FileMemory` value tests otherwise carry.
+  func writeBacking(_ backing: MemoryFileBacking, page: UInt64, at: Int, _ bytes: [UInt8])
+    -> Bool
+  {
+    let lease = faultFilePage(
+      &pager, object: backing.object, size: backing.size, offset: page * 4096, pageSize: 4096,
       write: true)
     guard lease.token != 0, let frame = frames.mapping(lease.physical) else { return false }
     frame.baseAddress!.advanced(by: at).copyMemory(from: bytes, byteCount: bytes.count)
@@ -128,6 +145,23 @@ final class FileMemoryTests: XCTestCase {
   private func pattern(_ seed: UInt8, _ count: Int) -> [UInt8] {
     (0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(seed)) }
   }
+  /// Read one byte straight from the volume, bypassing File reads and their
+  /// mapped-state settling so writeback tests measure only the pager path.
+  private func volumeByte(_ host: CallHost, _ c: inout Caller, _ handle: UInt64, at offset: Int)
+    -> UInt8?
+  {
+    let header = c.header(of: handle)
+    guard let view = host.files.pointee.view(header),
+      let root = host.mounted!.volume.snapshot
+    else { return nil }
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    guard let count = host.mounted!.volume.readPage(
+      view.object, index: UInt64(offset / 4096), in: root, into: page),
+      offset % 4096 < count
+    else { return nil }
+    return page[offset % 4096]
+  }
 
   func testAMappingShowsTheFileAndItsTailIsZero() {
     let host = CallHost(userBytes: 1 << 17)
@@ -144,6 +178,47 @@ final class FileMemoryTests: XCTestCase {
       mapper.read(mapping, page: 2), Array(contents[8192...]) + [UInt8](repeating: 0, count: 3288))
     XCTAssertNil(mapper.read(mapping, page: 3))
     mapper.unmap(mapping)
+  }
+
+  func testMemoryCallBackingSharesVersionIdentityAndReleaseWritesBack() {
+    let host = CallHost()
+    var c = Caller(host)
+    let mapper = Mapper(host)
+    let handle = file(&c, "backing")
+    XCTAssertEqual(write(&c, handle, pattern(7, 8192), at: 0).error, 0)
+    let header = c.header(of: handle)
+    let first = host.context().acquireFileBacking(header)!
+    let second = host.context().acquireFileBacking(header)!
+    XCTAssertEqual(first, second)
+    XCTAssertEqual(first.size, 8192)
+    // The backing identity is exactly the version the TRFS mapping interface
+    // acquires; sharing and retention are the same object-table discipline.
+    let direct = mapper.map(header)!
+    XCTAssertEqual(first.object, direct.id)
+    XCTAssertEqual(first.size, direct.size)
+    XCTAssertFalse(host.context().flushFileBacking(.max, pager: &mapper.pager))
+    XCTAssertTrue(mapper.writeBacking(first, page: 1, at: 32, [0x5c]))
+    XCTAssertTrue(host.context().flushFileBacking(first.object, pager: &mapper.pager))
+    XCTAssertEqual(volumeByte(host, &c, handle, at: 4096 + 32), 0x5c)
+    // A memory machine write-protects the translations but does not drop
+    // their writable leases before flushing. The backing flush must store
+    // those leases conservatively where the ordinary pager flush refuses.
+    let active = faultFilePage(
+      &mapper.pager, object: first.object, size: first.size, offset: 0, pageSize: 4096,
+      write: true)
+    XCTAssertNotEqual(active.token, 0)
+    mapper.frames.mapping(active.physical)![100] = 0x93
+    XCTAssertFalse(mapper.pager.flush(object: first.object))
+    XCTAssertTrue(host.context().flushFileBacking(first.object, pager: &mapper.pager))
+    XCTAssertEqual(volumeByte(host, &c, handle, at: 100), 0x93)
+    mapper.pager.unpinFilePage(active.token, dirty: true)
+    XCTAssertTrue(mapper.writeBacking(first, page: 0, at: 7, [0x71]))
+    let wrongSize = MemoryFileBacking(object: first.object, size: first.size + 1)!
+    XCTAssertFalse(host.context().releaseFileBacking(wrongSize, pager: &mapper.pager))
+    XCTAssertTrue(host.context().releaseFileBacking(first, pager: &mapper.pager))
+    XCTAssertEqual(volumeByte(host, &c, handle, at: 7), 0x71)
+    XCTAssertTrue(host.context().releaseFileBacking(second, pager: &mapper.pager))
+    mapper.unmap(direct)
   }
 
   func testMappingsOfAnUnchangedFileShareOneVersionAndItsCachedPages() {
@@ -256,7 +331,7 @@ final class FileMemoryTests: XCTestCase {
     XCTAssertEqual(read(&c, handle, 1, at: 8191), [0xc4])
   }
 
-  func testSyncWritesMappedChangesAndReportsAPageThatCouldNotBeWritten() {
+  func testSyncWritesMappedChangesIncludingWriteProtectedLeases() {
     let host = CallHost()
     var c = Caller(host)
     let mapper = Mapper(host)
@@ -267,7 +342,10 @@ final class FileMemoryTests: XCTestCase {
     let before = host.diskWrites
     XCTAssertEqual(c.submit(TarwinCall.fileSync, [handle, 0]).error, 0)
     XCTAssertGreaterThan(host.diskWrites, before)
-    // A page that is being written through a mapping cannot be stored.
+    // A live writable lease is not a writeback failure once the machine has
+    // write-protected its translations. The harness owns no translations, so
+    // the held lease is already quiescent; the file call stores it
+    // conservatively without breaking the lease.
     let lease = faultFilePage(
       &mapper.pager, object: mapping.id, size: mapping.size, offset: 0, pageSize: 4096,
       write: true)
@@ -276,7 +354,8 @@ final class FileMemoryTests: XCTestCase {
     let held = faultFilePage(
       &mapper.pager, object: mapping.id, size: mapping.size, offset: 0, pageSize: 4096,
       write: true)
-    XCTAssertEqual(c.submit(TarwinCall.fileSync, [handle, 0]).error, 70)
+    XCTAssertNotEqual(held.token, 0)
+    XCTAssertEqual(c.submit(TarwinCall.fileSync, [handle, 0]).error, 0)
     mapper.pager.unpinFilePage(held.token, dirty: true)
     XCTAssertEqual(c.submit(TarwinCall.fileSync, [handle, 0]).error, 0)
     mapper.unmap(mapping)
