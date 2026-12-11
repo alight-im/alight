@@ -42,14 +42,27 @@ public struct SecurityServiceUserKeyUseRequest {
 /// mutable cryptographic scratch, whose writes would otherwise mutate the
 /// evidence after validation or while it is being used.
 private func userKeyUseMemoryCanonical(
+  output: UnsafeMutableRawBufferPointer,
+  work: UnsafeMutableBufferPointer<Int32>?,
+  record: UnsafeRawBufferPointer,
+  credential: UnsafeRawBufferPointer
+) -> Bool {
+  guard outputDisjoint(from: record, into: output),
+    outputDisjoint(from: credential, into: output)
+  else { return false }
+  guard let work else { return true }
+  return memoryMutableBufferDisjoint(work, from: record)
+    && memoryMutableBufferDisjoint(work, from: credential)
+}
+
+private func userKeyUseMemoryCanonical(
   _ request: SecurityServiceUserKeyUseRequest
 ) -> Bool {
-  guard outputDisjoint(from: request.record, into: request.operation.output),
-    outputDisjoint(from: request.credential, into: request.operation.output)
-  else { return false }
-  guard let work = request.operation.work else { return true }
-  return memoryMutableBufferDisjoint(work, from: request.record)
-    && memoryMutableBufferDisjoint(work, from: request.credential)
+  userKeyUseMemoryCanonical(
+    output: request.operation.output,
+    work: request.operation.work,
+    record: request.record,
+    credential: request.credential)
 }
 
 /// Perform one cryptographic key operation behind one credential proof and
@@ -149,6 +162,175 @@ public func performSecurityServiceUserKeyUseOperation(
   guard locked else {
     _ = keyring.destroy(target.reference)
     eraseSecurityOperationBytes(request.operation.output)
+    return .operationFailed
+  }
+  return operationFailure
+}
+
+/// One copied one-shot user-key operation request named by fixed key-object
+/// custody rather than by a caller-assembled backend capability.
+///
+/// `objectReference` is the generation-checked payload reference trusted
+/// handle resolution stored in the object layer, and `rights` is that
+/// handle's already narrowed complete object-rights word. The operation's
+/// target and custody target are therefore the same object by construction.
+/// `manageAuthorized` is trusted object-provider evidence that the target
+/// handle carries generic Manage. All byte storage is pinned service or
+/// kernel memory for the duration of the call, never user memory.
+public struct SecurityServiceUserKeyObjectUseRequest {
+  public let objectReference: UInt64
+  public let rights: UInt64
+  public let operation: SecurityServiceKeyOperation
+  public let input: UnsafeRawBufferPointer
+  public let context: UnsafeRawBufferPointer
+  public let output: UnsafeMutableRawBufferPointer
+  public let work: UnsafeMutableBufferPointer<Int32>?
+  public let manageAuthorized: Bool
+  public let record: UnsafeRawBufferPointer
+  public let credential: UnsafeRawBufferPointer
+
+  public init(
+    objectReference: UInt64,
+    rights: UInt64,
+    operation: SecurityServiceKeyOperation,
+    input: UnsafeRawBufferPointer,
+    context: UnsafeRawBufferPointer,
+    output: UnsafeMutableRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>? = nil,
+    manageAuthorized: Bool,
+    record: UnsafeRawBufferPointer,
+    credential: UnsafeRawBufferPointer
+  ) {
+    self.objectReference = objectReference
+    self.rights = rights
+    self.operation = operation
+    self.input = input
+    self.context = context
+    self.output = output
+    self.work = work
+    self.manageAuthorized = manageAuthorized
+    self.record = record
+    self.credential = credential
+  }
+}
+
+/// Perform one cryptographic operation behind one credential proof using
+/// fixed key-object custody, then return the object to locked custody before
+/// answering.
+///
+/// This is the object-first form of one-shot per-user key use. Service
+/// authority is proved first, target-rights shape and generic Manage evidence
+/// precede object lookup, and every memory-shape fact that does not depend on
+/// keyring contents is validated before the object reference can act as an
+/// existence oracle. The object table then proves generation, user
+/// provenance, reverse backend ownership and the narrowed rights ceiling.
+/// Capability admission runs while the backend is still locked: `.lockedKey`
+/// is the only admitted starting state, while an already unlocked key is an
+/// operation failure rather than permission to skip the credential proof.
+///
+/// The lower credential primitive creates and destroys only the temporary
+/// wrapping key. After unlock the ordinary security-service operation plane
+/// runs at most once with the object-resolved capability, so its canonical
+/// shape, memory isolation, entropy ordering and write-nothing behaviour are
+/// not duplicated. Relocking goes through the same object table. If that
+/// custody transition cannot be proved the whole object is retired through
+/// its canonical destruction path, any produced output is erased and the
+/// operation fails; no result may escape with uncertain clear-key custody.
+public func performSecurityServiceUserKeyObjectUseOperation(
+  keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  request: SecurityServiceUserKeyObjectUseRequest,
+  securityResourceAuthorized: Bool,
+  caller: SecurityOperationCaller,
+  random: (UnsafeMutableRawBufferPointer) -> Bool
+) -> SecurityServiceKeyOperationFailure? {
+  if let failure = securityOperationServiceAdmissionFailure(
+    admitSecurityOperation(
+      securityOperationServiceClass(request.operation),
+      securityResourceAuthorized: securityResourceAuthorized,
+      caller: caller))
+  {
+    return failure
+  }
+
+  guard KernelKeyRights.rightsWordShapeValid(request.rights) else {
+    return .malformedRights
+  }
+  guard request.manageAuthorized else { return .missingManageRight }
+  guard keyring.storageIsDisjoint(from: request.record),
+    keyring.storageIsDisjoint(from: request.credential),
+    let facts = userKeyEnrollmentFacts(request.record),
+    userKeyUseMemoryCanonical(
+      output: request.output,
+      work: request.work,
+      record: request.record,
+      credential: request.credential),
+    securityOperationCanonicalShape(
+      operation: request.operation,
+      input: request.input,
+      context: request.context,
+      output: request.output,
+      work: request.work,
+      keyring: keyring)
+  else { return .malformedRequest }
+
+  guard let snapshot = objects.snapshot(
+    of: request.objectReference, keyring: keyring)
+  else { return .noSuchKey }
+  guard snapshot.kind == .user, facts.keyClass == snapshot.keyClass else {
+    return .malformedRequest
+  }
+
+  let preflight = objects.admission(
+    objectReference: request.objectReference,
+    rights: request.rights,
+    use: securityOperationUse(request.operation),
+    keyring: keyring)
+  switch preflight {
+  case .lockedKey:
+    break
+  case .admitted:
+    // One-shot credential use is defined only as a transition from locked
+    // custody. It neither skips the credential proof nor silently relocks a
+    // key another session may be using.
+    return .operationFailed
+  case .malformedRights, .noSuchKey, .wrongKeyClass, .rightsNotValidForClass,
+    .insufficientRights:
+    if let failure = securityOperationAdmissionFailure(preflight) {
+      return failure
+    }
+  }
+
+  guard let target = objects.capability(
+    objectReference: request.objectReference,
+    rights: request.rights,
+    keyring: keyring)
+  else { return .operationFailed }
+  guard keyring.capacity - keyring.liveCount >= 1 else { return .keyringFull }
+  guard unlockEnrolledUserKey(
+    target.reference,
+    record: request.record,
+    credential: request.credential,
+    keyring: &keyring)
+  else { return .operationFailed }
+
+  let keyOperation = SecurityServiceKeyOperationRequest(
+    operation: request.operation,
+    key: target,
+    input: request.input,
+    context: request.context,
+    output: request.output,
+    work: request.work)
+  let operationFailure = performSecurityServiceKeyOperation(
+    keyring: keyring,
+    request: keyOperation,
+    securityResourceAuthorized: securityResourceAuthorized,
+    caller: caller,
+    random: random)
+  let locked = objects.lockUserObject(request.objectReference, keyring: &keyring)
+  guard locked else {
+    _ = objects.retire(request.objectReference, keyring: &keyring)
+    eraseSecurityOperationBytes(request.output)
     return .operationFailed
   }
   return operationFailure
