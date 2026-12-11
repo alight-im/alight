@@ -164,11 +164,18 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
   builder.names.append(.init(name: "tarwin_probe_ring_emit_wide", part: nil))
   builder.parts[0].relocations = [(5, 4, 2, -4)]
   let linked = try #require(linked(linkProbeObject(builder.build(), architecture: .x64)))
-  let displacement = UInt64(linked.code[5]) | UInt64(linked.code[6]) << 8
-    | UInt64(linked.code[7]) << 16 | UInt64(linked.code[8]) << 24
-  // The x64 jump's program counter is text offset nine. Its target must be
-  // the eighth helper stub rather than the narrow ring helper's earlier stub.
-  #expect(displacement + 9 == ProbeLinkLayout.stubOffset(.ringEmitWide))
+  // The entry section is the first section of the text, directly after the
+  // linked header: its jump's displacement field is at headerBytes + 5 and
+  // the x64 program counter of that jump is headerBytes + 9. The target must
+  // be the eighth helper stub rather than the narrow ring helper's earlier
+  // stub, a backward displacement the comparison reads as signed.
+  let field = Int(ProbeLinkLayout.headerBytes) + 5
+  let raw = UInt32(linked.code[field]) | UInt32(linked.code[field + 1]) << 8
+    | UInt32(linked.code[field + 2]) << 16 | UInt32(linked.code[field + 3]) << 24
+  let displacement = Int64(Int32(bitPattern: raw))
+  #expect(
+    displacement + Int64(ProbeLinkLayout.headerBytes) + 9
+      == Int64(ProbeLinkLayout.stubOffset(.ringEmitWide)))
   #expect(ProbeLinkLayout.stubOffset(.ringEmitWide) != ProbeLinkLayout.stubOffset(.ringEmit))
 }
 

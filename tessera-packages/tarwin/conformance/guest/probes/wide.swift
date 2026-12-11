@@ -1,12 +1,12 @@
 // The wide-ring probe whose native execution is part of the conformance
 // guest's `probes.maps-and-rings` case. Its first ring record is nine bytes,
-// so the second emission word carries seven payload bytes beyond the record;
-// those bits must be ignored. Its second ring record is the format's whole
-// 256-byte maximum, which exercises the wide helper's complete word vector
-// and the target ABI's outgoing-argument stack evidence.
+// so the second emission word carries one payload byte and seven bytes
+// beyond the record; those bits must be ignored. Its second ring record is
+// the format's whole 256-byte maximum, which exercises the wide helper's
+// complete word vector and the target ABI's outgoing-argument stack evidence.
 //
-// Maps, in manifest order: a one-record ring of 9-byte records and a
-// one-record ring of 256-byte records.
+// Maps, in manifest order: a ring of 9-byte records and a ring of 256-byte
+// records, each at the format's minimum capacity of sixty-four.
 func probe(_ context: ProbeContext) -> ProbeVerdict {
   let partial = ProbeRing(0)
   let maximum = ProbeRing(1)

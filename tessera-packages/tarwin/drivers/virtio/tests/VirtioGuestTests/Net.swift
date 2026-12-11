@@ -510,6 +510,136 @@ final class NetTests: XCTestCase {
       netTransportDatagramValid(extendedLayout, byteCount: extended.count) { extended[$0] })
   }
 
+  func testDatagramValidationCoversTcpAndIpv6ChainDiscipline() throws {
+    // A TCPv4 datagram with a five-word header is exact wire evidence.
+    var tcp = [UInt8](repeating: 0, count: 1_200)
+    tcp[12] = 8
+    tcp[14] = 0x45
+    tcp[23] = 6
+    tcp[34 + 12] = 0x50
+    finishIPv4Datagram(&tcp)
+    let tcpLayout = try XCTUnwrap(netTransportLayout(byteCount: tcp.count) { tcp[$0] })
+    XCTAssertEqual(tcpLayout.transportHeaderBytes, 20)
+    XCTAssertTrue(netTransportDatagramValid(tcpLayout, byteCount: tcp.count) { tcp[$0] })
+
+    // TCP options widen the header the same way in the layout and the proof.
+    var options = [UInt8](repeating: 0, count: 1_200)
+    options[12] = 8
+    options[14] = 0x45
+    options[23] = 6
+    options[34 + 12] = 0x80
+    finishIPv4Datagram(&options)
+    let optionsLayout = try XCTUnwrap(netTransportLayout(byteCount: options.count) { options[$0] })
+    XCTAssertEqual(optionsLayout.transportHeaderBytes, 32)
+    XCTAssertTrue(netTransportDatagramValid(optionsLayout, byteCount: options.count) { options[$0] })
+
+    // IPv4 options participate in the header checksum the proof verifies.
+    var v4Options = [UInt8](repeating: 0, count: 1_200)
+    v4Options[12] = 8
+    v4Options[14] = 0x46
+    v4Options[23] = 17
+    finishUDPLength(&v4Options, transport: 38)
+    finishIPv4Datagram(&v4Options)
+    let v4OptionsLayout = try XCTUnwrap(
+      netTransportLayout(byteCount: v4Options.count) { v4Options[$0] })
+    XCTAssertEqual(v4OptionsLayout.checksumStart, 38)
+    XCTAssertTrue(
+      netTransportDatagramValid(v4OptionsLayout, byteCount: v4Options.count) { v4Options[$0] })
+    var damagedOption = v4Options
+    damagedOption[14 + 20] ^= 1
+    XCTAssertFalse(
+      netTransportDatagramValid(v4OptionsLayout, byteCount: damagedOption.count) {
+        damagedOption[$0]
+      })
+
+    // A caller-constructed layout that names the wrong transport or family
+    // for the same frame is exactly the contradictory offload evidence the
+    // proof exists to refuse.
+    let udpLayout = NetTransportLayout(
+      checksumStart: tcpLayout.checksumStart, checksumOffset: 6,
+      networkStart: tcpLayout.networkStart, transportBytes: tcpLayout.transportBytes,
+      ipVersion: 4, transportProtocol: 17, transportHeaderBytes: 8)
+    XCTAssertFalse(netTransportDatagramValid(udpLayout, byteCount: tcp.count) { tcp[$0] })
+    let wrongFamily = NetTransportLayout(
+      checksumStart: tcpLayout.checksumStart, checksumOffset: 16,
+      networkStart: tcpLayout.networkStart, transportBytes: tcpLayout.transportBytes,
+      ipVersion: 6, transportProtocol: 6, transportHeaderBytes: 20)
+    XCTAssertFalse(netTransportDatagramValid(wrongFamily, byteCount: tcp.count) { tcp[$0] })
+
+    // Hop-by-hop options are valid evidence exactly once and exactly first.
+    var hbh = [UInt8](repeating: 0, count: 1_220)
+    hbh[12] = 0x86
+    hbh[13] = 0xdd
+    hbh[14] = 0x60
+    hbh[20] = 0  // hop-by-hop
+    hbh[54] = 17  // then UDP, eight bytes total
+    hbh[55] = 0
+    finishUDPLength(&hbh, transport: 62)
+    finishIPv6Datagram(&hbh)
+    let hbhLayout = try XCTUnwrap(netTransportLayout(byteCount: hbh.count) { hbh[$0] })
+    XCTAssertEqual(hbhLayout.checksumStart, 62)
+    XCTAssertTrue(netTransportDatagramValid(hbhLayout, byteCount: hbh.count) { hbh[$0] })
+
+    // A second hop-by-hop header later in the chain is outside RFC 2460's
+    // ordering even though placement parsing can walk it.
+    var doubled = [UInt8](repeating: 0, count: 1_228)
+    doubled[12] = 0x86
+    doubled[13] = 0xdd
+    doubled[14] = 0x60
+    doubled[20] = 0  // hop-by-hop
+    doubled[54] = 0  // hop-by-hop again, first eight bytes total
+    doubled[55] = 0
+    doubled[62] = 17  // then UDP, second eight bytes total
+    doubled[63] = 0
+    finishUDPLength(&doubled, transport: 70)
+    finishIPv6Datagram(&doubled)
+    let doubledLayout = try XCTUnwrap(netTransportLayout(byteCount: doubled.count) { doubled[$0] })
+    XCTAssertEqual(doubledLayout.checksumStart, 70)
+    XCTAssertFalse(
+      netTransportDatagramValid(doubledLayout, byteCount: doubled.count) { doubled[$0] })
+
+    // Destination options before the hop-by-hop header: placement parsing
+    // walks the chain, but the proof refuses the misordered hop-by-hop.
+    var misordered = [UInt8](repeating: 0, count: 1_228)
+    misordered[12] = 0x86
+    misordered[13] = 0xdd
+    misordered[14] = 0x60
+    misordered[20] = 60  // destination options first
+    misordered[54] = 0  // then hop-by-hop, first eight bytes total
+    misordered[55] = 0
+    misordered[62] = 17  // then UDP, second eight bytes total
+    misordered[63] = 0
+    finishUDPLength(&misordered, transport: 70)
+    finishIPv6Datagram(&misordered)
+    let misorderedLayout = try XCTUnwrap(
+      netTransportLayout(byteCount: misordered.count) { misordered[$0] })
+    XCTAssertFalse(
+      netTransportDatagramValid(misorderedLayout, byteCount: misordered.count) { misordered[$0] })
+
+    // AH lengths are 32-bit words minus two rather than 8-byte units minus
+    // one: an encoded length of one is twelve bytes, not sixteen.
+    var ah = [UInt8](repeating: 0, count: 1_224)
+    ah[12] = 0x86
+    ah[13] = 0xdd
+    ah[14] = 0x60
+    ah[20] = 51  // AH
+    ah[54] = 17  // then UDP
+    ah[55] = 1  // twelve bytes total
+    finishUDPLength(&ah, transport: 66)
+    finishIPv6Datagram(&ah)
+    let ahLayout = try XCTUnwrap(netTransportLayout(byteCount: ah.count) { ah[$0] })
+    XCTAssertEqual(ahLayout.checksumStart, 66)
+    XCTAssertTrue(netTransportDatagramValid(ahLayout, byteCount: ah.count) { ah[$0] })
+
+    // A chain whose final header ends short of or past the transport start
+    // the layout names is not the same datagram.
+    var shifted = ah
+    shifted[55] = 2  // twenty bytes: the chain now ends past the transport
+    finishIPv6Datagram(&shifted)
+    XCTAssertFalse(
+      netTransportDatagramValid(ahLayout, byteCount: shifted.count) { shifted[$0] })
+  }
+
   func testGuestUsoCompletionBenchmarkAtMaximumFrameScale() {
     let byteCount = 65_550
     var frame = [UInt8](repeating: 0, count: byteCount)
