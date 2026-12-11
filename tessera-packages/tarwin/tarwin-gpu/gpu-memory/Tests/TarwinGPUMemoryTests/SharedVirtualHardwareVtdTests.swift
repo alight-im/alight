@@ -1,5 +1,8 @@
 import TarwinDevice
+import TarwinGPU
 import TarwinGPUMemory
+import TarwinMM
+import TarwinObject
 import XCTest
 
 /// An independent model of the unit: registers, invalidation-queue
@@ -296,6 +299,327 @@ final class GpuVtdSharedVirtualHardwareTests: XCTestCase {
               }
             }
           }
+        }
+      }
+    }
+  }
+}
+
+
+// MARK: - Composition over the real shared-virtual address space
+
+/// Add `address` to a four-level first-stage table set in machine memory,
+/// allocating intermediate tables on demand. Leaf entries carry the exact
+/// permission bits the unit tests' own builder uses: read bit 0, write
+/// bit 1, user bit 2.
+private func vtdMapPage(
+  _ machine: Machine, root: UInt64, address: UInt64, frame: UInt64, writable: Bool
+) {
+  var table = root
+  for shift in [UInt64(39), 30, 21] {
+    let slot = table + ((address >> shift) & 511) * 8
+    var entry = machine.words[slot, default: 0]
+    if entry == 0 {
+      let below = machine.next
+      machine.next += 4096
+      entry = below | 7
+      machine.words[slot] = entry
+    }
+    table = entry & 0x000f_ffff_ffff_f000
+  }
+  machine.words[table + ((address >> 12) & 511) * 8] = frame | 5 | (writable ? 2 : 0)
+}
+
+/// The architecture port's pin of a process's CPU page tables. The tables it
+/// answers are built in machine memory from the exact mappings the test
+/// process holds, as the CPU's own translation of the same address space
+/// would encode them.
+private final class CompositionTables: GpuVtdProcessTableProvider {
+  let machine: Machine
+  var pages: [(address: UInt64, writable: Bool)] = []
+  var roots: [UInt64: UInt64] = [:]
+  var releases: [UInt64] = []
+  init(_ machine: Machine) { self.machine = machine }
+  func pinVtdProcessTables(of process: UInt64) -> VtdProcessTables? {
+    guard roots[process] == nil, !pages.isEmpty else { return nil }
+    let root = machine.next
+    machine.next += 4096
+    var frame = UInt64(0x4000_0000)
+    for page in pages {
+      vtdMapPage(machine, root: root, address: page.address, frame: frame, writable: page.writable)
+      frame += 4096
+    }
+    roots[process] = root
+    return VtdProcessTables(table: root, fiveLevel: false)
+  }
+  func releaseVtdProcessTables(of process: UInt64, tables: VtdProcessTables) {
+    XCTAssertEqual(tables.table, roots[process], "released foreign or reused tables")
+    releases.append(process)
+  }
+}
+
+private final class CompositionLane: GpuSharedVirtualDeviceLane {
+  var events: [String] = []
+  var stop: SvaCompletion = .complete
+  var drain: SvaCompletion = .complete
+  func stopSharedVirtualPageRequests(group: UInt64, pasid: UInt32) -> SvaCompletion {
+    events.append("stop\(pasid)")
+    return stop
+  }
+  func drainSharedVirtualWrites(group: UInt64, pasid: UInt32) -> SvaCompletion {
+    events.append("drain\(pasid)")
+    return drain
+  }
+}
+
+/// The composition a kernel image runs: `GpuSharedVirtualSpace` over the
+/// real VT-d adapter, the real PASID domain of tarwin-device and the real
+/// object space, user address space and binding table of tarwin-mm, checked
+/// against the independent architectural walk of the unit.
+final class GpuVtdSharedVirtualCompositionTests: XCTestCase {
+  private func reach(
+    _ machine: Machine, _ pasid: UInt32, page: Int, write: Bool
+  ) -> UInt64? {
+    machine.reach(0x0100, sharedBase + UInt64(page * pageBytes), write: write, pasid: pasid)
+  }
+
+  func testSpaceBindsTranslatesAndRetiresThroughTheRealAdapter() {
+    withChargedClient { client, _, allocation in
+      let host = SharedHost()
+      let (writable, writableHeader) = host.object()
+      let (readOnly, readOnlyHeader) = host.object()
+      XCTAssertNotNil(host.map(writable, at: 0))
+      XCTAssertNotNil(host.map(readOnly, at: 8, .read))
+
+      let machine = Machine()
+      let memoryPointer = UnsafeMutablePointer<Memory>.allocate(capacity: 1)
+      memoryPointer.initialize(to: Memory(m: machine))
+      let registersPointer = UnsafeMutablePointer<Registers>.allocate(capacity: 1)
+      registersPointer.initialize(to: Registers(m: machine))
+      guard
+        let unit = VtdScalableUnit(
+          registerBytes: 0x1000, physicalBits: 46, registers: &registersPointer.pointee,
+          memory: &memoryPointer.pointee)
+      else { return XCTFail("the unit was refused") }
+      XCTAssertTrue(
+        unit.start(
+          allRequestersBlocked: true, registers: &registersPointer.pointee,
+          memory: &memoryPointer.pointee))
+      let domainPointer = UnsafeMutablePointer<VtdScalableDomain>.allocate(capacity: 1)
+      guard
+        let scalableDomain = VtdScalableDomain(
+          id: 1, pasidBits: 4, unit: unit, memory: &memoryPointer.pointee)
+      else { return XCTFail("the domain was refused") }
+      domainPointer.initialize(to: scalableDomain)
+      if refused(domainPointer.pointee.bind(
+        requester: 0x0100, deviceTlb: unit.deviceTlb, unit: unit, memory: &memoryPointer.pointee))
+      ) { return XCTFail("the requester was not bound to the domain") }
+
+      // The process's CPU page tables as the port pins them: the exact
+      // writable/read-only shape of the process's mappings at pin time.
+      let tables = CompositionTables(machine)
+      for at in 0..<32 {
+        let address = sharedBase + UInt64(at * pageBytes)
+        guard let info = host.user.pointee.lookup(address, write: false, execute: false)
+        else { continue }
+        tables.pages.append((address: address, writable: info.protection == .readWrite))
+      }
+      XCTAssertFalse(tables.pages.isEmpty, "no process mapping was probed")
+      let lane = CompositionLane()
+      let tablesPointer = UnsafeMutablePointer<CompositionTables>.allocate(capacity: 1)
+      tablesPointer.initialize(to: tables)
+      let lanePointer = UnsafeMutablePointer<CompositionLane>.allocate(capacity: 1)
+      lanePointer.initialize(to: lane)
+      let requesters: [UInt16] = [0x0100]
+      var storage = [GpuVtdSharedVirtualSlot](repeating: GpuVtdSharedVirtualSlot(), count: 16)
+
+      requesters.withUnsafeBufferPointer { devices in
+        storage.withUnsafeMutableBufferPointer { slots in
+          guard
+            var hardware = GpuVtdSharedVirtualHardware(
+              group: sharedGroup, domain: domainPointer, unit: unit, memory: memoryPointer,
+              registers: registersPointer, tables: tablesPointer, lane: lanePointer,
+              requesters: devices, slots: slots)
+          else { return XCTFail("adapter construction refused fixed storage") }
+          let proof = host.consent(process: client.id)
+          do {
+            var space = try GpuSharedVirtualSpace(
+              process: client, consent: proof,
+              validateLease: { $0 == proof.lease }, validateConsent: { $0 == proof },
+              context: 44, device: 55, slotEpoch: 3, geometry: host.geometry,
+              storage: host.records(), domain: &host.domain.pointee, bindings: host.table.pointee,
+              hardware: &hardware)
+            let pasid = space.pasid
+            XCTAssertEqual(tables.roots.count, 1, "the process tables were not pinned once")
+
+            // The device walks the process's own tables through the PASID the
+            // kernel chose, and the memory manager's answer for the same
+            // device page request agrees with the architectural walk.
+            XCTAssertNotNil(reach(machine, pasid, page: 0, write: true))
+            XCTAssertNotNil(reach(machine, pasid, page: 8, write: false))
+            XCTAssertNil(
+              reach(machine, pasid, page: 8, write: true),
+              "the device could write a read-only mapping")
+            XCTAssertNil(reach(machine, pasid, page: 18, write: false), "unmapped page")
+            XCTAssertNotNil(host.service(pasid: pasid, page: 0, .deviceWrite))
+            XCTAssertNotNil(host.service(pasid: pasid, page: 8, .deviceRead))
+            XCTAssertNil(host.service(pasid: pasid, page: 8, .deviceWrite))
+            XCTAssertNil(host.service(pasid: pasid, page: 18, .deviceRead))
+            XCTAssertNotNil(
+              space.map(
+                allocation: allocation, memory: writableHeader, address: sharedBase,
+                allocationOffset: 0, bytes: UInt64(pageBytes),
+                access: GpuTranslationAccess(read: true, write: true, execute: false)!,
+                userSpace: host.user.pointee, memory: host.memory.memory))
+            XCTAssertNil(
+              space.map(
+                allocation: allocation, memory: readOnlyHeader,
+                address: sharedBase + 8 * UInt64(pageBytes),
+                allocationOffset: 0, bytes: UInt64(pageBytes),
+                access: GpuTranslationAccess(read: true, write: true, execute: false)!,
+                userSpace: host.user.pointee, memory: host.memory.memory),
+              "the device could write where the process cannot")
+
+            // A stalled device lane holds the whole retirement: nothing is
+            // detached, the walk still reaches and the pin survives.
+            lane.stop = .uncertain
+            XCTAssertFalse(
+              space.retire(
+                domain: &host.domain.pointee, bindings: host.table.pointee,
+                hardware: &hardware))
+            XCTAssertNotNil(reach(machine, pasid, page: 0, write: true))
+            XCTAssertTrue(tables.releases.isEmpty, "an uncertain stop released the pin")
+
+            lane.stop = .complete
+            XCTAssertTrue(
+              space.retire(
+                domain: &host.domain.pointee, bindings: host.table.pointee,
+                hardware: &hardware))
+            XCTAssertEqual(lane.events, ["stop\(pasid)", "stop\(pasid)", "drain\(pasid)"])
+            XCTAssertEqual(tables.releases, [client.id], "the exact pin was not released")
+            XCTAssertNil(
+              reach(machine, pasid, page: 0, write: false),
+              "the context still walked after release")
+            XCTAssertNil(
+              host.request(pasid: pasid, page: 0, .deviceRead),
+              "the memory manager kept a retired binding")
+            XCTAssertFalse(
+              machine.invalidationDescriptors.isEmpty,
+              "no invalidation evidence reached the unit")
+          } catch {
+            XCTFail("the space was refused: \(error)")
+          }
+        }
+      }
+    }
+  }
+}
+
+extension GpuVtdSharedVirtualCompositionTests {
+  /// Slot revocation (`SvaDomain.retireAll`) drives the same mandatory
+  /// retirement through the adapter; the space then only withdraws what is
+  /// left, the exact pin is released once, and the freed PASID can be bound
+  /// again by another consenting process.
+  func testSlotRevocationRetiresThroughTheAdapterAndThePasidIsReusable() {
+    withChargedClient { client, sibling, _ in
+      let host = SharedHost()
+      let (writable, _) = host.object()
+      XCTAssertNotNil(host.map(writable, at: 0))
+
+      let machine = Machine()
+      let memoryPointer = UnsafeMutablePointer<Memory>.allocate(capacity: 1)
+      memoryPointer.initialize(to: Memory(m: machine))
+      let registersPointer = UnsafeMutablePointer<Registers>.allocate(capacity: 1)
+      registersPointer.initialize(to: Registers(m: machine))
+      guard
+        let unit = VtdScalableUnit(
+          registerBytes: 0x1000, physicalBits: 46, registers: &registersPointer.pointee,
+          memory: &memoryPointer.pointee)
+      else { return XCTFail("the unit was refused") }
+      XCTAssertTrue(
+        unit.start(
+          allRequestersBlocked: true, registers: &registersPointer.pointee,
+          memory: &memoryPointer.pointee))
+      let domainPointer = UnsafeMutablePointer<VtdScalableDomain>.allocate(capacity: 1)
+      guard
+        let scalableDomain = VtdScalableDomain(
+          id: 1, pasidBits: 4, unit: unit, memory: &memoryPointer.pointee)
+      else { return XCTFail("the domain was refused") }
+      domainPointer.initialize(to: scalableDomain)
+      if refused(domainPointer.pointee.bind(
+        requester: 0x0100, deviceTlb: unit.deviceTlb, unit: unit, memory: &memoryPointer.pointee))
+      ) { return XCTFail("the requester was not bound to the domain") }
+
+      let tables = CompositionTables(machine)
+      for at in 0..<32 {
+        let address = sharedBase + UInt64(at * pageBytes)
+        guard let info = host.user.pointee.lookup(address, write: false, execute: false)
+        else { continue }
+        tables.pages.append((address: address, writable: info.protection == .readWrite))
+      }
+      let lane = CompositionLane()
+      let tablesPointer = UnsafeMutablePointer<CompositionTables>.allocate(capacity: 1)
+      tablesPointer.initialize(to: tables)
+      let lanePointer = UnsafeMutablePointer<CompositionLane>.allocate(capacity: 1)
+      lanePointer.initialize(to: lane)
+      let requesters: [UInt16] = [0x0100]
+      var storage = [GpuVtdSharedVirtualSlot](repeating: GpuVtdSharedVirtualSlot(), count: 16)
+
+      requesters.withUnsafeBufferPointer { devices in
+        storage.withUnsafeMutableBufferPointer { slots in
+          guard
+            var hardware = GpuVtdSharedVirtualHardware(
+              group: sharedGroup, domain: domainPointer, unit: unit, memory: memoryPointer,
+              registers: registersPointer, tables: tablesPointer, lane: lanePointer,
+              requesters: devices, slots: slots)
+          else { return XCTFail("adapter construction refused fixed storage") }
+
+          func open(_ process: ProcessKey) -> GpuSharedVirtualSpace? {
+            let proof = host.consent(process: process.id)
+            return try? GpuSharedVirtualSpace(
+              process: process, consent: proof,
+              validateLease: { $0 == proof.lease }, validateConsent: { $0 == proof },
+              context: 44, device: 55, slotEpoch: 3, geometry: host.geometry,
+              storage: host.records(), domain: &host.domain.pointee, bindings: host.table.pointee,
+              hardware: &hardware)
+          }
+          guard var space = open(client) else { return XCTFail("the space was refused") }
+          let pasid = space.pasid
+          XCTAssertNotNil(
+            machine.reach(0x0100, sharedBase, write: true, pasid: pasid),
+            "the live space did not walk")
+
+          // The slot is revoked: the domain retires every binding through
+          // the adapter in the mandatory order.
+          XCTAssertTrue(
+            host.domain.pointee.retireAll(
+              stopRequests: { hardware.retire(.stoppingRequests, group: $0, pasid: $1) },
+              detach: { hardware.retire(.detaching, group: $0, pasid: $1) },
+              invalidateIotlb: { hardware.retire(.invalidatingIotlb, group: $0, pasid: $1) },
+              invalidateAtc: { hardware.retire(.invalidatingAtc, group: $0, pasid: $1) },
+              drainWrites: { hardware.retire(.drainingWrites, group: $0, pasid: $1) },
+              releasePageTables: { hardware.retire(.releasingPageTables, group: $0, pasid: $1) }))
+          XCTAssertEqual(lane.events, ["stop\(pasid)", "drain\(pasid)"])
+          XCTAssertNil(
+            machine.reach(0x0100, sharedBase, write: false, pasid: pasid),
+            "the revoked context still walked")
+
+          // The space's own retirement now only withdraws what is left; the
+          // pin was released exactly once, by the domain's retirement.
+          XCTAssertTrue(
+            space.retire(domain: &host.domain.pointee, bindings: host.table.pointee,
+              hardware: &hardware))
+          XCTAssertTrue(space.retired)
+          XCTAssertEqual(tables.releases, [client.id], "the pin was not released exactly once")
+          XCTAssertNil(host.request(pasid: pasid, page: 0, .deviceRead))
+
+          // The freed PASID is bound again by another consenting process.
+          guard var second = open(sibling) else { return XCTFail("the PASID was not reusable") }
+          XCTAssertEqual(second.pasid, pasid, "the retired PASID was not the first free one")
+          XCTAssertNotNil(machine.reach(0x0100, sharedBase, write: true, pasid: second.pasid))
+          XCTAssertTrue(
+            second.retire(domain: &host.domain.pointee, bindings: host.table.pointee,
+              hardware: &hardware))
         }
       }
     }

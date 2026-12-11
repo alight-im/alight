@@ -175,6 +175,31 @@ public struct PciAdvancedErrorTlpLog: Equatable, Sendable {
   }
 }
 
+/// The four TLP Prefix Log dwords captured before status acknowledgement.
+/// They are the End-End TLP prefix bytes of the same first-error record the
+/// Header Log belongs to and, like it, have no reserved bits for the owner
+/// to validate away. They are meaningful only when the sample's validated
+/// capabilities dword carries TLP Prefix Log Present beside first-error TLP
+/// evidence: the bit is dynamic per-record validity, so capturing without it
+/// would publish bytes hardware never vouched for.
+public struct PciAdvancedErrorTlpPrefixLog: Equatable, Sendable {
+  public let word0: UInt32
+  public let word1: UInt32
+  public let word2: UInt32
+  public let word3: UInt32
+
+  public init(word0: UInt32, word1: UInt32, word2: UInt32, word3: UInt32) {
+    self.word0 = word0
+    self.word1 = word1
+    self.word2 = word2
+    self.word3 = word3
+  }
+
+  public var isZero: Bool {
+    word0 == 0 && word1 == 0 && word2 == 0 && word3 == 0
+  }
+}
+
 /// ECRC policy the PCI family chooses for a function. This package owns the
 /// exact conditional enable arithmetic and configuration transaction; the
 /// composition owns when integrity policy is applied during enumeration or
@@ -205,13 +230,15 @@ public struct PciAdvancedErrorSample: Equatable, Sendable {
   public let uncorrectableSeverity: PciUncorrectableErrors
   public let capabilities: PciAdvancedErrorCapabilities?
   public let tlpLog: PciAdvancedErrorTlpLog?
+  public let tlpPrefixLog: PciAdvancedErrorTlpPrefixLog?
 
   public init?(
     correctableStatus: UInt32, correctableMask: UInt32,
     uncorrectableStatus: UInt32, uncorrectableMask: UInt32,
     uncorrectableSeverity: UInt32,
     capabilities: PciAdvancedErrorCapabilities? = nil,
-    tlpLog: PciAdvancedErrorTlpLog? = nil
+    tlpLog: PciAdvancedErrorTlpLog? = nil,
+    tlpPrefixLog: PciAdvancedErrorTlpPrefixLog? = nil
   ) {
     guard let correctableStatus = PciCorrectableErrors.validated(correctableStatus),
       let correctableMask = PciCorrectableErrors.validated(correctableMask),
@@ -225,6 +252,14 @@ public struct PciAdvancedErrorSample: Equatable, Sendable {
         uncorrectableStatus: uncorrectableStatus.rawValue, capabilities: capabilities)
       else { return nil }
     }
+    // A prefix record belongs to the same first-error TLP record the Header
+    // Log carries: it cannot exist without that log, and it is valid only
+    // while the captured capabilities dword's dynamic presence bit says the
+    // logged TLP carried End-End prefix bytes.
+    if tlpPrefixLog != nil {
+      guard tlpLog != nil, let capabilities, capabilities.tlpPrefixLogPresent
+      else { return nil }
+    }
     self.correctableStatus = correctableStatus
     self.correctableMask = correctableMask
     self.uncorrectableStatus = uncorrectableStatus
@@ -232,6 +267,7 @@ public struct PciAdvancedErrorSample: Equatable, Sendable {
     self.uncorrectableSeverity = uncorrectableSeverity
     self.capabilities = capabilities
     self.tlpLog = tlpLog
+    self.tlpPrefixLog = tlpPrefixLog
   }
 
   /// The error bit the First Error Pointer names while that bit remains in
@@ -371,6 +407,7 @@ public struct PciAdvancedErrorReporter<Access: PciAdvancedErrorConfigAccess & ~C
       }
 
       var tlpLog: PciAdvancedErrorTlpLog?
+      var tlpPrefixLog: PciAdvancedErrorTlpPrefixLog?
       if PciAdvancedErrorArchitecture.tlpIsLogged(
         uncorrectableStatus: uncorrectableStatus, capabilities: capabilities)
       {
@@ -379,6 +416,20 @@ public struct PciAdvancedErrorReporter<Access: PciAdvancedErrorConfigAccess & ~C
         let word2 = try readRequired(capability.headerLogOffset + 8, valid: { _ in true })
         let word3 = try readRequired(capability.headerLogOffset + 12, valid: { _ in true })
         tlpLog = PciAdvancedErrorTlpLog(word0: word0, word1: word1, word2: word2, word3: word3)
+        // The prefix bytes belong to the same first-error record and are
+        // invalidated by the same acknowledgement, so they are copied here,
+        // before any status bit can be cleared. The presence bit is dynamic
+        // per-record evidence in the validated capabilities dword; without
+        // it no read happens at all, so a function whose logged TLPs carry
+        // no End-End prefixes never pays or risks the extra transactions.
+        if capabilities.tlpPrefixLogPresent {
+          let prefix0 = try readRequired(capability.tlpPrefixLogOffset, valid: { _ in true })
+          let prefix1 = try readRequired(capability.tlpPrefixLogOffset + 4, valid: { _ in true })
+          let prefix2 = try readRequired(capability.tlpPrefixLogOffset + 8, valid: { _ in true })
+          let prefix3 = try readRequired(capability.tlpPrefixLogOffset + 12, valid: { _ in true })
+          tlpPrefixLog = PciAdvancedErrorTlpPrefixLog(
+            word0: prefix0, word1: prefix1, word2: prefix2, word3: prefix3)
+        }
       }
       guard let sample = PciAdvancedErrorSample(
         correctableStatus: correctableStatus,
@@ -387,7 +438,8 @@ public struct PciAdvancedErrorReporter<Access: PciAdvancedErrorConfigAccess & ~C
         uncorrectableMask: uncorrectableMask,
         uncorrectableSeverity: uncorrectableSeverity,
         capabilities: capabilities,
-        tlpLog: tlpLog)
+        tlpLog: tlpLog,
+        tlpPrefixLog: tlpPrefixLog)
       else {
         // The per-register validation above is the same predicate the sample
         // applies, so this is unreachable evidence corruption rather than a

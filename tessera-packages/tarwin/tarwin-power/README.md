@@ -820,6 +820,22 @@ its controller operation remains machine composition (PW-188). The tests
 cover exact forward evidence, the closed state shape, disabled endpoints,
 failure atomicity and 64/1,024-reference scaling.
 
+`deviceTreePowerDomainPerformance` reads the power-domain binding's performance
+and hierarchy associations. Every phandle-carrying `operating-points-v2` table
+is reported once in handle-sorted fixed storage; enabled power-domain providers
+then resolve their own `operating-points-v2` phandles against enabled table
+identities while preserving provider/table node identity, property ordinal and
+immutable reference-cell position. A zero-cell provider is the binding's single
+power domain and must name exactly one table. A multi-domain provider may name
+one shared table or several implementation-specific tables, so the generic
+reader preserves every entry without inventing a domain-index mapping.
+`power-domains-child-ids` is decoded only for enabled multi-cell providers and
+must have exactly as many cells as that provider's parent `power-domains`
+references decoded by `deviceTreePowerDomains`; each row keeps the opaque child
+identifier beside the reference ordinal. Disabled providers retain malformed
+cell-shape rejection but do not validate endpoints they cannot use. No row
+programs a power-domain controller or selects an operating point (PW-224).
+
 `deviceTreeAssignedClocks` reads the separate boot-time clock configuration
 namespace over the validated clock providers of the same tree. Each
 `assigned-clocks` tuple resolves through its provider's `#clock-cells` width;

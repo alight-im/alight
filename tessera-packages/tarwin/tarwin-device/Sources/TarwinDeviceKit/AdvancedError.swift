@@ -11,6 +11,7 @@ public typealias PciCorrectableErrors = TarwinDevice.PciCorrectableErrors
 public typealias PciUncorrectableErrors = TarwinDevice.PciUncorrectableErrors
 public typealias PciAdvancedErrorSample = TarwinDevice.PciAdvancedErrorSample
 public typealias PciAdvancedErrorTlpLog = TarwinDevice.PciAdvancedErrorTlpLog
+public typealias PciAdvancedErrorTlpPrefixLog = TarwinDevice.PciAdvancedErrorTlpPrefixLog
 public typealias PciAdvancedErrorEcrcPolicy = TarwinDevice.PciAdvancedErrorEcrcPolicy
 public typealias PciAdvancedErrorEcrcWrite = TarwinDevice.PciAdvancedErrorEcrcWrite
 
@@ -29,19 +30,27 @@ public struct PciAdvancedErrorEvent: Equatable, Sendable {
   /// Presence is architectural logging evidence, not another error bit; a
   /// synthetic sample or an error class without TLP logging carries nil.
   public let tlpLog: PciAdvancedErrorTlpLog?
+  /// The End-End TLP prefix bytes of the same first-error record, captured
+  /// beside the header log before acknowledgement. Presence is exactly the
+  /// captured capabilities dword's dynamic TLP Prefix Log Present evidence:
+  /// a logged TLP without prefix bytes, or no logged TLP at all, carries nil
+  /// rather than the register bytes hardware never validated.
+  public let tlpPrefixLog: PciAdvancedErrorTlpPrefixLog?
 
   public init(
     correctable: PciCorrectableErrors,
     nonfatalUncorrectable: PciUncorrectableErrors,
     fatalUncorrectable: PciUncorrectableErrors,
     firstError: PciUncorrectableErrors? = nil,
-    tlpLog: PciAdvancedErrorTlpLog? = nil
+    tlpLog: PciAdvancedErrorTlpLog? = nil,
+    tlpPrefixLog: PciAdvancedErrorTlpPrefixLog? = nil
   ) {
     self.correctable = correctable
     self.nonfatalUncorrectable = nonfatalUncorrectable
     self.fatalUncorrectable = fatalUncorrectable
     self.firstError = firstError
     self.tlpLog = tlpLog
+    self.tlpPrefixLog = tlpPrefixLog
   }
 }
 
@@ -82,7 +91,7 @@ public func pciAdvancedErrorActions(
   let event = PciAdvancedErrorEvent(
     correctable: correctable, nonfatalUncorrectable: nonfatal,
     fatalUncorrectable: fatal, firstError: sample.firstError,
-    tlpLog: sample.tlpLog)
+    tlpLog: sample.tlpLog, tlpPrefixLog: sample.tlpPrefixLog)
   if !fatal.isEmpty { return [.deliverEvent(event), .restartDriver] }
   if !nonfatal.isEmpty { return [.deliverEvent(event), .requestDriverRecovery] }
   return [.deliverEvent(event)]

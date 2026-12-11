@@ -173,7 +173,14 @@ public func firmwarePowerLinkProfile(
   _ gpioClockCount: Int,
   _ gpioControllerProviders: UnsafeMutablePointer<DeviceTreeFirmwareProvider>,
   _ gpioProviderCount: Int,
-  _ gpioClockScratch: UnsafeMutablePointer<DeviceTreeGPIOControlledClockScanFrame>
+  _ gpioClockScratch: UnsafeMutablePointer<DeviceTreeGPIOControlledClockScanFrame>,
+  _ performanceTables: UnsafeMutablePointer<DeviceTreeOperatingPointTableIdentity>,
+  _ performanceTableCount: Int,
+  _ performanceReferences: UnsafeMutablePointer<DeviceTreePowerDomainPerformanceReference>,
+  _ performanceReferenceCount: Int,
+  _ performanceChildIDs: UnsafeMutablePointer<DeviceTreePowerDomainChildID>,
+  _ performanceChildIDCount: Int,
+  _ performanceScratch: UnsafeMutablePointer<DeviceTreePowerDomainPerformanceScanFrame>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   let providerBuffer = UnsafeMutableBufferPointer(start: providers, count: providerCount)
@@ -194,6 +201,22 @@ public func firmwarePowerLinkProfile(
         references: UnsafeBufferPointer(start: references, count: tables.referenceCount),
         providers: UnsafeBufferPointer(start: providers, count: tables.providerCount),
         into: UnsafeMutableBufferPointer(start: dependencies, count: referenceCount)) ?? 0
+      if !clocks,
+        case .success(let performance) = deviceTreePowerDomainPerformance(
+          tree,
+          powerDomainReferences: UnsafeBufferPointer(
+            start: references, count: tables.referenceCount),
+          tables: UnsafeMutableBufferPointer(
+            start: performanceTables, count: performanceTableCount),
+          references: UnsafeMutableBufferPointer(
+            start: performanceReferences, count: performanceReferenceCount),
+          childIDs: UnsafeMutableBufferPointer(
+            start: performanceChildIDs, count: performanceChildIDCount),
+          scratchNodes: UnsafeMutableBufferPointer(
+            start: performanceScratch, count: depthCount))
+      {
+        total += performance.tableCount + performance.referenceCount + performance.childIDCount
+      }
       if clocks,
         case .success(let assigned) = deviceTreeAssignedClocks(
           tree,

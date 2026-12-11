@@ -82,6 +82,12 @@ public struct PciAdvancedErrorCapabilityFacts: Equatable, Sendable {
   public var correctableMaskOffset: UInt32 { offset + 20 }
   public var advancedCapabilitiesOffset: UInt32 { offset + 24 }
   public var headerLogOffset: UInt32 { offset + 28 }
+  /// The first TLP Prefix Log dword. The four registers occupy offset +
+  /// 0x38 through offset + 0x47, after Error Source Identification in the
+  /// fixed version-one register map; they are read only when the captured
+  /// capabilities dword's dynamic presence bit validates them, so the bytes
+  /// are never trusted for a function whose logged TLP carried no prefix.
+  public var tlpPrefixLogOffset: UInt32 { offset + 56 }
 }
 
 /// The validated AER discovery result of one function. A valid chain with no

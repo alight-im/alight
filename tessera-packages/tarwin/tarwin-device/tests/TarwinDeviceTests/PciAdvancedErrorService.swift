@@ -405,6 +405,97 @@ final class PciAdvancedErrorServiceTests: XCTestCase {
     } else { XCTFail("dropped header-log read sampled") }
   }
 
+  func testSampleCapturesTlpPrefixLogOnlyWhenPresenceBitValidatesIt() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.unsupportedRequest.rawValue)
+    machine.set32(0x118, 20 | PciAdvancedErrorCapabilities.tlpPrefixLogPresentBit)
+    machine.set32(0x11c, 0x4000_0001)
+    machine.set32(0x138, 0x0a0b_0c0d)
+    machine.set32(0x13c, 0x1a1b_1c1d)
+    machine.set32(0x140, 0x2a2b_2c2d)
+    machine.set32(0x144, 0x3a3b_3c3d)
+    var reporter = makeReporter(machine)
+    machine.reads.removeAll()
+
+    guard case .success(let sample) = reporter.sample() else {
+      return XCTFail("logged prefixed unsupported-request sample rejected")
+    }
+    XCTAssertEqual(
+      machine.reads,
+      [0x104, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128,
+        0x138, 0x13c, 0x140, 0x144])
+    XCTAssertEqual(
+      sample.tlpPrefixLog,
+      PciAdvancedErrorTlpPrefixLog(
+        word0: 0x0a0b_0c0d, word1: 0x1a1b_1c1d,
+        word2: 0x2a2b_2c2d, word3: 0x3a3b_3c3d))
+
+    let unprefixed = AerConfigMachine()
+    unprefixed.aer()
+    unprefixed.set32(0x104, PciUncorrectableErrors.unsupportedRequest.rawValue)
+    unprefixed.set32(0x118, 20)
+    unprefixed.set32(0x138, 0xdead_beef)
+    var unprefixedReporter = makeReporter(unprefixed)
+    unprefixed.reads.removeAll()
+    guard case .success(let unprefixedSample) = unprefixedReporter.sample() else {
+      return XCTFail("unprefixed logged sample rejected")
+    }
+    XCTAssertEqual(
+      unprefixed.reads,
+      [0x104, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128])
+    XCTAssertNil(unprefixedSample.tlpPrefixLog)
+  }
+
+  func testDroppedTlpPrefixLogReadCarriesExactOffset() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.ecrc.rawValue)
+    machine.set32(0x118, PciAdvancedErrorCapabilities.tlpPrefixLogPresentBit)
+    machine.droppedReads.insert(0x140)
+    var reporter = makeReporter(machine)
+    if case .failure(let failure) = reporter.sample() {
+      XCTAssertEqual(failure, .readFailed(offset: 0x140))
+    } else { XCTFail("dropped prefix-log read sampled") }
+  }
+
+  func testSampleValidationRequiresExactPrefixEvidence() {
+    let prefixedControl = PciAdvancedErrorCapabilities(
+      rawValue: PciAdvancedErrorCapabilities.tlpPrefixLogPresentBit)!
+    let plainControl = PciAdvancedErrorCapabilities(rawValue: 0)!
+    let log = PciAdvancedErrorTlpLog(word0: 1, word1: 2, word2: 3, word3: 4)
+    let prefix = PciAdvancedErrorTlpPrefixLog(word0: 5, word1: 6, word2: 7, word3: 8)
+    let status = PciUncorrectableErrors.unsupportedRequest.rawValue
+
+    XCTAssertNotNil(
+      PciAdvancedErrorSample(
+        correctableStatus: 0, correctableMask: 0,
+        uncorrectableStatus: status,
+        uncorrectableMask: 0, uncorrectableSeverity: 0,
+        capabilities: prefixedControl, tlpLog: log, tlpPrefixLog: prefix))
+    // A prefix without its first-error TLP record, or beside a capabilities
+    // dword whose dynamic presence bit is clear, is evidence corruption
+    // rather than a logged TLP prefix.
+    XCTAssertNil(
+      PciAdvancedErrorSample(
+        correctableStatus: 0, correctableMask: 0,
+        uncorrectableStatus: status,
+        uncorrectableMask: 0, uncorrectableSeverity: 0,
+        capabilities: prefixedControl, tlpPrefixLog: prefix))
+    XCTAssertNil(
+      PciAdvancedErrorSample(
+        correctableStatus: 0, correctableMask: 0,
+        uncorrectableStatus: status,
+        uncorrectableMask: 0, uncorrectableSeverity: 0,
+        capabilities: plainControl, tlpLog: log, tlpPrefixLog: prefix))
+    XCTAssertNil(
+      PciAdvancedErrorSample(
+        correctableStatus: 0, correctableMask: 0,
+        uncorrectableStatus: status,
+        uncorrectableMask: 0, uncorrectableSeverity: 0,
+        tlpLog: log, tlpPrefixLog: prefix))
+  }
+
   func testEcrcEnableSupportedWritesOnlyChangedEnableBits() {
     let machine = AerConfigMachine()
     machine.aer()
@@ -578,6 +669,37 @@ final class PciAdvancedErrorServiceCompositionTests: XCTestCase {
         word0: 0x4000_0001, word1: 0x8000_0002,
         word2: 0x0000_4003, word3: 0xcafe_babe))
     XCTAssertEqual(batch.effects[1], .requestDriverRecovery)
+  }
+
+  func testTlpPrefixLogTravelsWithTheExactDriverEvent() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.unsupportedRequest.rawValue)
+    machine.set32(0x118, 20 | PciAdvancedErrorCapabilities.tlpPrefixLogPresentBit)
+    machine.set32(0x11c, 0x4000_0001)
+    machine.set32(0x138, 0x0a0b_0c0d)
+    machine.set32(0x13c, 0x1a1b_1c1d)
+    machine.set32(0x140, 0x2a2b_2c2d)
+    machine.set32(0x144, 0x3a3b_3c3d)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch.effects.count, 2)
+    guard case .deliverEvent(let event) = batch.effects[0] else {
+      return XCTFail("prefixed unsupported request did not deliver its exact event")
+    }
+    XCTAssertEqual(event.firstError, .unsupportedRequest)
+    XCTAssertEqual(event.tlpLog?.word0, 0x4000_0001)
+    XCTAssertEqual(
+      event.tlpPrefixLog,
+      PciAdvancedErrorTlpPrefixLog(
+        word0: 0x0a0b_0c0d, word1: 0x1a1b_1c1d,
+        word2: 0x2a2b_2c2d, word3: 0x3a3b_3c3d))
+    // Acknowledgement still writes only the captured status bits: prefix
+    // evidence is copied, never cleared by the error owner.
+    XCTAssertEqual(
+      machine.writes.map(\.offset),
+      [0x104])
   }
 
   func testServiceExposesExactEcrcPolicyControl() {
