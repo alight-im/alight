@@ -717,6 +717,150 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 608(%rip)
 .Lprobe_perf_done:
+    /* Branch-trace and architectural last-branch-record residue at the same
+     * first instruction. IA32_DEBUGCTL is sampled where the executing vendor
+     * is GenuineIntel or where architectural bus-lock detection proves the
+     * register exists; other machines leave zero padding. IA32_DS_AREA is
+     * sampled independently of PEBS because CPUID.1:EDX bit 21 is the debug
+     * store architecture's own existence evidence and BTS can use it without
+     * statistical profiling. Architectural LBR words are Intel-only feature
+     * evidence: the record banks are OR-reduced in entry order so one nonzero
+     * source, destination or metadata word anywhere in the implemented bank
+     * is fixed-width proof without a machine-width evidence array. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    mov %ebx, %r12d
+    mov %edx, %r13d
+    mov %ecx, %r14d
+    xor %r11d, %r11d                /* nonzero when IA32_DEBUGCTL exists */
+    cmp $0x756e6547, %r12d          /* Intel */
+    jne .Lprobe_branch_debugctl_feature
+    cmp $0x49656e69, %r13d
+    jne .Lprobe_branch_debugctl_feature
+    cmp $0x6c65746e, %r14d
+    jne .Lprobe_branch_debugctl_feature
+    mov $1, %r11d
+    jmp .Lprobe_branch_debugctl_sample
+.Lprobe_branch_debugctl_feature:
+    cmp $7, %r15d
+    jb .Lprobe_branch_debugctl_sample
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x1000000, %ecx           /* bus-lock detection */
+    jz .Lprobe_branch_debugctl_sample
+    mov $1, %r11d
+.Lprobe_branch_debugctl_sample:
+    test %r11d, %r11d
+    jz .Lprobe_branch_debug_store
+    mov $0x1d9, %ecx                /* IA32_DEBUGCTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 672(%rip)
+.Lprobe_branch_debug_store:
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x200000, %edx            /* debug-store architecture */
+    jz .Lprobe_branch_arch_lbr
+    mov $0x600, %ecx                /* IA32_DS_AREA */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 600(%rip)
+.Lprobe_branch_arch_lbr:
+    cmp $0x756e6547, %r12d          /* architectural LBR is Intel evidence */
+    jne .Lprobe_branch_done
+    cmp $0x49656e69, %r13d
+    jne .Lprobe_branch_done
+    cmp $0x6c65746e, %r14d
+    jne .Lprobe_branch_done
+    cmp $7, %r15d
+    jb .Lprobe_branch_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000, %edx             /* ARCH_LBRS */
+    jz .Lprobe_branch_done
+    cmp $0x1c, %r15d
+    jb .Lprobe_branch_done
+    mov $0x14ce, %ecx               /* IA32_LBR_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 680(%rip)
+    mov $0x14cf, %ecx               /* IA32_LBR_DEPTH */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 688(%rip)
+    mov %eax, %r11d                 /* active depth for the read loop */
+    cmp $32, %r11d                  /* the named architectural bank has 32 entries */
+    jbe .Lprobe_branch_depth_capped
+    mov $32, %r11d
+.Lprobe_branch_depth_capped:
+    mov $0x1c, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0xff, %eax                 /* supported-depth bitmap */
+    jz .Lprobe_branch_records
+    bsr %eax, %r9d
+    inc %r9d
+    shl $3, %r9d                    /* maximum DEPTH is 8 * (n + 1) */
+    mov %r9d, %eax
+    mov %rax, probe_evidence_words + 696(%rip)
+.Lprobe_branch_records:
+    xor %r14d, %r14d                /* entry index */
+    xor %r10d, %r10d                /* OR of FROM/TO/INFO records */
+.Lprobe_branch_record_loop:
+    cmp %r11d, %r14d
+    jae .Lprobe_branch_records_done
+    mov %r14d, %eax
+    add $0x1500, %eax               /* IA32_LBR_x_FROM_IP */
+    mov %eax, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    mov %r14d, %eax
+    add $0x1600, %eax               /* IA32_LBR_x_TO_IP */
+    mov %eax, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    mov %r14d, %eax
+    add $0x1200, %eax               /* IA32_LBR_x_INFO */
+    mov %eax, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    inc %r14d
+    jmp .Lprobe_branch_record_loop
+.Lprobe_branch_records_done:
+    mov %r10, probe_evidence_words + 704(%rip)
+    xor %r10d, %r10d
+    mov $0x1dd, %ecx                /* IA32_LER_FROM_IP */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    mov $0x1de, %ecx                /* IA32_LER_TO_IP */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    mov $0x1e0, %ecx                /* IA32_LER_INFO */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    mov %r10, probe_evidence_words + 712(%rip)
+.Lprobe_branch_done:
     /* Intel Processor Trace residue at the same first instruction. The
      * mechanism is Intel-only CPUID.7.0:EBX bit 25; absent mechanisms and
      * absent optional surfaces leave the zero padding already in the evidence
@@ -1617,6 +1761,131 @@ function probe_enter_trampoline
     bts $30, %rax                   /* CD */
     bts $29, %rax                   /* NW */
     mov %rax, %cr0
+    /* Positive branch-trace and architectural last-branch-record residue.
+     * IA32_DEBUGCTL is given only inert control bits: LBR/BTF on Intel, or
+     * bus-lock detection alone where that architectural feature is what proves
+     * the register on another vendor. No TR or BTS bit is opened, so the
+     * nonzero debug-store area pointer remains dormant legal composition
+     * rather than a live memory writer in the probe. On an architectural-LBR
+     * machine the maximum depth is written first, the smallest supported
+     * depth second, and one record plus the Last Event Record are then given
+     * nonzero source, destination and metadata before LBREn opens. The depth
+     * transition exercises the trampoline's restoration of the exact maximum
+     * reset handoff, while the record words prove that its depth write really
+     * performed the architectural entry reset rather than merely changing a
+     * control register. r8 through r11 still hold the helper inputs, so this
+     * block uses only r12-r15 for machine evidence. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    mov %ebx, %r12d
+    mov %edx, %r13d
+    mov %ecx, %r14d
+    xor %r11d, %r11d                /* 1 Intel DEBUGCTL, 2 bus-lock evidence */
+    cmp $0x756e6547, %r12d          /* Intel */
+    jne .Lprobe_branch_poison_feature
+    cmp $0x49656e69, %r13d
+    jne .Lprobe_branch_poison_feature
+    cmp $0x6c65746e, %r14d
+    jne .Lprobe_branch_poison_feature
+    mov $1, %r11d
+    jmp .Lprobe_branch_poison_debugctl
+.Lprobe_branch_poison_feature:
+    cmp $7, %r15d
+    jb .Lprobe_branch_poison_debugctl
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x1000000, %ecx           /* bus-lock detection */
+    jz .Lprobe_branch_poison_debugctl
+    mov $2, %r11d
+.Lprobe_branch_poison_debugctl:
+    test %r11d, %r11d
+    jz .Lprobe_branch_poison_debug_store
+    mov $3, %eax                    /* Intel: LBR and BTF, no trace output */
+    cmp $2, %r11d
+    jne .Lprobe_branch_poison_debugctl_write
+    mov $4, %eax                    /* non-Intel evidence: bus-lock detect only */
+.Lprobe_branch_poison_debugctl_write:
+    xor %edx, %edx
+    mov $0x1d9, %ecx                /* IA32_DEBUGCTL */
+    wrmsr
+.Lprobe_branch_poison_debug_store:
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x200000, %edx            /* debug-store architecture */
+    jz .Lprobe_branch_poison_arch_lbr
+    lea probe_pebs_area(%rip), %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov $0x600, %ecx                /* IA32_DS_AREA */
+    wrmsr
+.Lprobe_branch_poison_arch_lbr:
+    cmp $0x756e6547, %r12d          /* architectural LBR is Intel evidence */
+    jne .Lprobe_branch_poison_done
+    cmp $0x49656e69, %r13d
+    jne .Lprobe_branch_poison_done
+    cmp $0x6c65746e, %r14d
+    jne .Lprobe_branch_poison_done
+    cmp $7, %r15d
+    jb .Lprobe_branch_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000, %edx             /* ARCH_LBRS */
+    jz .Lprobe_branch_poison_done
+    cmp $0x1c, %r15d
+    jb .Lprobe_branch_poison_done
+    mov $0x1c, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0xff, %eax                 /* supported-depth bitmap */
+    jz .Lprobe_branch_poison_done
+    bsf %eax, %r10d                 /* lowest supported index */
+    bsr %eax, %r11d                 /* highest supported index */
+    inc %r10d
+    shl $3, %r10d                   /* smallest supported depth */
+    inc %r11d
+    shl $3, %r11d                   /* maximum/reset depth */
+    mov %r11d, %eax
+    xor %edx, %edx
+    mov $0x14cf, %ecx               /* IA32_LBR_DEPTH */
+    wrmsr
+    mov %r10d, %eax                 /* reduced nonzero composition where distinct */
+    xor %edx, %edx
+    mov $0x14cf, %ecx
+    wrmsr
+    mov $0x1000, %eax
+    xor %edx, %edx
+    mov $0x1500, %ecx               /* IA32_LBR_0_FROM_IP */
+    wrmsr
+    mov $0x2000, %eax
+    xor %edx, %edx
+    mov $0x1600, %ecx               /* IA32_LBR_0_TO_IP */
+    wrmsr
+    mov $1, %eax
+    xor %edx, %edx
+    mov $0x1200, %ecx               /* IA32_LBR_0_INFO */
+    wrmsr
+    mov $0x3000, %eax
+    xor %edx, %edx
+    mov $0x1dd, %ecx                /* IA32_LER_FROM_IP */
+    wrmsr
+    mov $0x4000, %eax
+    xor %edx, %edx
+    mov $0x1de, %ecx                /* IA32_LER_TO_IP */
+    wrmsr
+    mov $1, %eax
+    xor %edx, %edx
+    mov $0x1e0, %ecx                /* IA32_LER_INFO */
+    wrmsr
+    mov $1, %eax                    /* LBREn */
+    xor %edx, %edx
+    mov $0x14ce, %ecx               /* IA32_LBR_CTL */
+    wrmsr
+.Lprobe_branch_poison_done:
     /* Positive performance-monitor and statistical-profiling residue where
      * the machine enumerates it.  The first implemented general counter is
      * given an in-kernel instruction-retired event with interrupt delivery
@@ -2008,7 +2277,7 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 672
+probe_evidence_words: .zero 720
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

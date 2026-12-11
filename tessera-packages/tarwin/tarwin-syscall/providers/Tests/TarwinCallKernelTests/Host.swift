@@ -51,6 +51,19 @@ final class Host: @unchecked Sendable {
   /// The writable user mappings a thread's stack and control block may lie
   /// in; everything else is inaccessible.
   var writable: [Range<UInt64>] = [0x6000_0000..<0x6001_0000, 0x7400_0000..<0x7800_0000]
+  /// Backing for the writable mappings above the flat word array, one 4 KiB
+  /// page at a time as it is first touched. A fresh page reads as the
+  /// fixture process's runtime left it before the call: zero everywhere,
+  /// except that the first word of each 64-byte aligned slot is the slot's
+  /// own address, so any aligned initial thread control block the provider
+  /// copies out carries its valid self pointer and zero reserved words
+  /// (TVISA §19, decision EX-210). A test overwrites whatever bytes it
+  /// needs different; bytes outside every writable mapping do not exist.
+  /// The lock is the backing store's own: copying user memory happens under
+  /// kernel locks the host order does not know, so it must not synchronize
+  /// with the host condition.
+  private var sparsePages: [UInt64: UnsafeMutableRawPointer] = [:]
+  private let sparseLock = NSLock()
   /// The kernel has no memory left for a thread's stacks.
   var stacksExhausted = false
   private(set) var prepared: [(thread: UInt64, shadow: UInt64)] = []
@@ -203,7 +216,40 @@ final class Host: @unchecked Sendable {
 
   deinit {
     for pointer in storage { pointer.deallocate() }
+    for page in sparsePages.values { page.deallocate() }
     words.deallocate()
+  }
+
+  /// The 4 KiB page backing `pageBase`, materialized on first use as the
+  /// runtime-initialized memory the property comment describes. The
+  /// byte-level mapping check is the caller's; a page is backing storage only.
+  private func sparsePage(_ pageBase: UInt64) -> UnsafeMutableRawPointer {
+    sparseLock.lock()
+    defer { sparseLock.unlock() }
+    if let page = sparsePages[pageBase] { return page }
+    let page = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    page.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
+    for slot in stride(from: 0, to: 4096, by: 64) {
+      var selfAddress = pageBase &+ UInt64(slot)
+      withUnsafeBytes(of: &selfAddress) { bytes in
+        (page + slot).copyMemory(from: bytes.baseAddress!, byteCount: 8)
+      }
+    }
+    sparsePages[pageBase] = page
+    return page
+  }
+
+  /// One byte of the sparse writable mappings, or nil where nothing is mapped.
+  fileprivate func sparseLoad(_ address: UInt64) -> UInt8? {
+    guard writable.contains(where: { $0.contains(address) }) else { return nil }
+    return sparsePage(address & ~4095).load(fromByteOffset: Int(address & 4095), as: UInt8.self)
+  }
+
+  /// Write one byte into the sparse writable mappings; false where nothing is mapped.
+  fileprivate func sparseStore(_ value: UInt8, to address: UInt64) -> Bool {
+    guard writable.contains(where: { $0.contains(address) }) else { return false }
+    sparsePage(address & ~4095).storeBytes(of: value, toByteOffset: Int(address & 4095), as: UInt8.self)
+    return true
   }
 
   /// A process in `job` (the root when nil), as a kernel's launch path makes it.
@@ -576,22 +622,47 @@ final class Host: @unchecked Sendable {
       else { return nil }
       return Int(address - Host.userBase)
     }
+    /// One byte of the process's memory: the flat array below, the sparse
+    /// runtime-initialized writable mappings above it.
+    private func byte(at address: UInt64) -> UInt8? {
+      if let at = index(address, 1) {
+        return UnsafeRawPointer(host.words).load(fromByteOffset: at, as: UInt8.self)
+      }
+      return host.sparseLoad(address)
+    }
+    private func putByte(_ value: UInt8, at address: UInt64) -> Bool {
+      if let at = index(address, 1) {
+        UnsafeMutableRawPointer(host.words).storeBytes(of: value, toByteOffset: at, as: UInt8.self)
+        return true
+      }
+      return host.sparseStore(value, to: address)
+    }
     func loadUserByte(from address: UInt64) -> UInt8? {
-      index(address, 1).map { UnsafeRawPointer(host.words).load(fromByteOffset: $0, as: UInt8.self) }
+      byte(at: address)
     }
     func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool {
-      guard let at = index(address, 1) else { return false }
-      UnsafeMutableRawPointer(host.words).storeBytes(of: value, toByteOffset: at, as: UInt8.self)
-      return true
+      putByte(value, at: address)
     }
     func loadUserWord(from address: UInt64) -> UInt64? {
-      index(address, 8).map {
-        UnsafeRawPointer(host.words).loadUnaligned(fromByteOffset: $0, as: UInt64.self)
+      if let at = index(address, 8) {
+        return UnsafeRawPointer(host.words).loadUnaligned(fromByteOffset: at, as: UInt64.self)
       }
+      var value: UInt64 = 0
+      for offset: UInt64 in 0..<8 {
+        guard let byte = byte(at: address &+ offset) else { return nil }
+        value |= UInt64(byte) << (offset * 8)
+      }
+      return value
     }
     func storeUserWord(_ value: UInt64, to address: UInt64) -> Bool {
-      guard let at = index(address, 8) else { return false }
-      UnsafeMutableRawPointer(host.words).storeBytes(of: value, toByteOffset: at, as: UInt64.self)
+      if let at = index(address, 8) {
+        UnsafeMutableRawPointer(host.words).storeBytes(of: value, toByteOffset: at, as: UInt64.self)
+        return true
+      }
+      for offset: UInt64 in 0..<8 {
+        guard putByte(UInt8(truncatingIfNeeded: value >> (offset * 8)), at: address &+ offset)
+        else { return false }
+      }
       return true
     }
   }

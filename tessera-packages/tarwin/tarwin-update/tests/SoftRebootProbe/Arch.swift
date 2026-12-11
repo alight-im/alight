@@ -400,6 +400,17 @@ func busyWait(nanoseconds wait: UInt64) {
         eventSelectOr: probe_evidence(72), pebsEnable: probe_evidence(73),
         pebsDataConfiguration: probe_evidence(74), debugStoreArea: probe_evidence(75),
         ibsOpControl: probe_evidence(76))
+      // Branch-trace generation shares the debug-store area proof above;
+      // IA32_DEBUGCTL itself, architectural LBR control/depth, OR-reduced
+      // implemented entries and the Last Event Record are explicit
+      // execution-history ownership. The maximum depth is CPUID-derived
+      // machine evidence, while absent vendor or feature surfaces are zero
+      // padding. The old kernel arms nonzero inert controls and records
+      // immediately before jumping where the machine enumerates them.
+      && SoftRebootTrampolineEntryControl.x64BranchRecordNeutral(
+        debugControl: probe_evidence(84), lbrControl: probe_evidence(85),
+        lbrDepth: probe_evidence(86), maximumDepth: probe_evidence(87),
+        lbrRecordOr: probe_evidence(88), lerRecordOr: probe_evidence(89))
       // Processor-trace control, output cursor, CR3 filter, OR-reduced
       // implemented address filters/trigger configuration and sticky status
       // are asynchronous execution/memory ownership. Neutral output-cursor

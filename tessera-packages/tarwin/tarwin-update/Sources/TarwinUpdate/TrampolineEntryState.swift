@@ -635,6 +635,51 @@ public enum SoftRebootTrampolineEntryControl {
       && debugStoreArea == 0 && ibsOpControl == 0
   }
 
+  /// x64: whether inherited branch-trace and architectural last-branch-record
+  /// control is neutral.
+  ///
+  /// The samples are fixed-width entered-side evidence with zero padding for
+  /// a vendor or feature surface the machine does not implement.
+  /// `debugControl` is IA32_DEBUGCTL. It must be exactly zero: its LBR, BTF,
+  /// TR, BTS, BTINT and CPL-filter bits are branch-trace generation, its
+  /// freeze bits are performance-control coupling, and its bus-lock detection
+  /// bit is supervisor execution policy of the replaced kernel. The copied
+  /// trampoline closes this word before erasing the architectural debug-store
+  /// area because BTS is a memory-writing tracer, not merely a register file.
+  ///
+  /// `lbrControl` is IA32_LBR_CTL, `lbrDepth` the value read from
+  /// IA32_LBR_DEPTH, and `maximumDepth` the largest depth independently
+  /// derived from CPUID leaf 1CH by the entered kernel. A machine without the
+  /// architectural-LBR feature contributes zero in both depth words. On a
+  /// machine with the feature the depth words must be equal, nonzero, a
+  /// multiple of eight and at most the eight-bit CPUID bitmap's largest
+  /// encodable depth of 64. Restoring the maximum is not an arbitrary policy:
+  /// the architectural write to IA32_LBR_DEPTH is the operation that resets
+  /// every record entry, and the maximum is the reset handoff.
+  ///
+  /// `lbrRecordOr` is the bitwise OR of the FROM, TO and INFO words of every
+  /// implemented entry the entered kernel can read within the architectural
+  /// MSR bank, and `lerRecordOr` the same reduction over IA32_LER_FROM_IP,
+  /// IA32_LER_TO_IP and IA32_LER_INFO. Both must be zero. The depth write is
+  /// architecturally specified to erase LBR entries but not the Last Event
+  /// Record, so the latter is explicit rather than inferred. Non-architectural
+  /// legacy model-specific LBR banks are not part of this fixed-width contract.
+  public static func x64BranchRecordNeutral(
+    debugControl: UInt64, lbrControl: UInt64,
+    lbrDepth: UInt64, maximumDepth: UInt64,
+    lbrRecordOr: UInt64, lerRecordOr: UInt64
+  ) -> Bool {
+    let depthNeutral: Bool
+    if maximumDepth == 0 {
+      depthNeutral = lbrDepth == 0
+    } else {
+      depthNeutral = lbrDepth == maximumDepth && maximumDepth & 7 == 0
+        && maximumDepth >= 8 && maximumDepth <= 64
+    }
+    return debugControl == 0 && lbrControl == 0 && depthNeutral
+      && lbrRecordOr == 0 && lerRecordOr == 0
+  }
+
   /// x64: whether inherited Intel Processor Trace control is neutral.
   ///
   /// The samples are fixed-width entered-side evidence with zero padding where

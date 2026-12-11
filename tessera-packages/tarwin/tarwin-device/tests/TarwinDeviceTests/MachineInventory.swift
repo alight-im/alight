@@ -1033,6 +1033,33 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(plan.requesters, [0])
   }
 
+  /// Multiple DRHD units retain their table-relative identities through
+  /// inventory: each endpoint receives the programming identity of the unit
+  /// whose scope covers it, and every unit register page is kernel-owned.
+  func testVtdMultipleUnitsEnterInventoryWithExactProgrammingIdentity() throws {
+    let first = dmarDrhd(
+      scopes: [dmarScope(1, id: 0)], segment: 0, base: 0xfed9_0000)
+    let second = dmarDrhd(
+      scopes: [dmarScope(1, id: 8)], segment: 0, base: 0xfeda_0000)
+    let host = MachinePciHost(
+      segment: 0, firstBus: 0, lastBus: 255,
+      iommu: .vtd(FirmwareVtdSet(table: dmarTable(structures: [first, second]))))
+    var sim = SimMachine()
+    sim.add(endpoint(), bus: 0, device: 0)
+    sim.add(endpoint(), bus: 0, device: 1)
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host], access: &sim, stableIdentity: identities())
+    XCTAssertEqual(
+      inventory.iommuTranslations[pci(0, 0)], .vtdRequester(unit: 48, requester: 0))
+    XCTAssertEqual(
+      inventory.iommuTranslations[pci(0, 1)],
+      .vtdRequester(unit: UInt64(48 + first.count), requester: 8))
+    XCTAssertTrue(
+      inventory.kernelRanges.contains(DeviceRange(base: 0xfed9_0000, length: 0x1000)))
+    XCTAssertTrue(
+      inventory.kernelRanges.contains(DeviceRange(base: 0xfeda_0000, length: 0x1000)))
+  }
+
   /// INCLUDE_PCI_ALL covers ordinary endpoints without merging their
   /// requester identities: unlike device-tree or IORT streams, legacy VT-d
   /// translation names the requester itself and creates no firmware alias.

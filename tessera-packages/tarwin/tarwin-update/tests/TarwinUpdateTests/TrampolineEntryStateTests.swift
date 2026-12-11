@@ -562,6 +562,38 @@ import Testing
     #expect(!neutral(ibs: 1 << 17))
   }
 
+  /// Branch-trace generation, architectural LBR composition and explicit
+  /// control-flow records are independently observable. Zero depth padding is
+  /// neutral only for a machine without the architectural feature; with the
+  /// feature the entered depth is exactly the machine's maximum reset depth.
+  @Test func x64BranchRecordNeutralStateIsExact() {
+    func neutral(
+      debugControl: UInt64 = 0, control: UInt64 = 0, depth: UInt64 = 0,
+      maximum: UInt64 = 0, records: UInt64 = 0, ler: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64BranchRecordNeutral(
+        debugControl: debugControl, lbrControl: control, lbrDepth: depth,
+        maximumDepth: maximum, lbrRecordOr: records, lerRecordOr: ler)
+    }
+    #expect(neutral())
+    #expect(neutral(depth: 32, maximum: 32))
+    #expect(neutral(depth: 64, maximum: 64))
+    #expect(!neutral(debugControl: 1))
+    #expect(!neutral(debugControl: 1 << 7))
+    #expect(!neutral(debugControl: 1 << 24))
+    #expect(!neutral(control: 1))
+    #expect(!neutral(control: 1 << 22))
+    #expect(!neutral(depth: 8, maximum: 0))
+    #expect(!neutral(depth: 0, maximum: 32))
+    #expect(!neutral(depth: 8, maximum: 32))
+    #expect(!neutral(depth: 7, maximum: 7))
+    #expect(!neutral(depth: 72, maximum: 72))
+    #expect(!neutral(records: 1))
+    #expect(!neutral(records: UInt64(1) << 63))
+    #expect(!neutral(ler: 1))
+    #expect(!neutral(ler: UInt64.max))
+  }
+
   /// Processor-trace control, output, filtering, trigger composition and
   /// sticky status are independently observable. Zero padding is neutral only
   /// as fixed-width absence evidence; an implemented output cursor instead

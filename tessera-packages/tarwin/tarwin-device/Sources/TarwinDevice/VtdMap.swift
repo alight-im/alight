@@ -58,11 +58,10 @@ public struct FirmwareVtdUnit: Equatable, Sendable {
     self.excludedRequesters = excludedRequesters
   }
 
-  /// Translate one segment-local requester. Lookup is binary over the
-  /// sorted endpoint and exclusion tables. A duplicate endpoint scope is an
-  /// ambiguity of exactly that requester; distinct requesters keep their own
-  /// validated coverage rather than inheriting the failure.
-  public func translation(for requester: UInt16) -> FirmwareVtdTranslation {
+  /// Whether firmware assigns this requester-shaped source identifier to an
+  /// interrupt controller or timer of the segment. The lookup is binary over
+  /// the sorted exclusion rows.
+  func excludes(_ requester: UInt16) -> Bool {
     var low = 0
     var high = excludedRequesters.count
     while low < high {
@@ -73,13 +72,22 @@ public struct FirmwareVtdUnit: Equatable, Sendable {
       } else if requester > value {
         low = middle + 1
       } else {
-        return .untranslated
+        return true
       }
     }
+    return false
+  }
+
+  /// Translate one segment-local requester. Lookup is binary over the
+  /// sorted endpoint and exclusion tables. A duplicate endpoint scope is an
+  /// ambiguity of exactly that requester; distinct requesters keep their own
+  /// validated coverage rather than inheriting the failure.
+  public func translation(for requester: UInt16) -> FirmwareVtdTranslation {
+    if excludes(requester) { return .untranslated }
     if includesAllEndpoints { return .covered(unit: offset) }
 
-    low = 0
-    high = endpointRequesters.count
+    var low = 0
+    var high = endpointRequesters.count
     while low < high {
       let middle = (low + high) / 2
       let value = endpointRequesters[middle]
@@ -101,44 +109,114 @@ public struct FirmwareVtdUnit: Equatable, Sendable {
 
 /// The validated, indexed DMA coverage of one complete immutable ACPI DMAR.
 /// The accepted shape is deliberately the same conservative subset as
-/// `firmwareVtd`: one DRHD structure occupying the table after the fixed
-/// header, direct endpoint scopes or INCLUDE_PCI_ALL, interrupt-source
-/// scopes, no reserved-memory requests and no unknown structures. A table
-/// outside that shape is representable malformed evidence rather than an
-/// absence of evidence, so machine enumeration can keep listing devices
-/// while refusing their slots.
+/// `firmwareVtd`: any number of DRHD structures, direct endpoint scopes or
+/// INCLUDE_PCI_ALL, interrupt-source scopes, no reserved-memory requests and
+/// no unknown structures. A table outside that shape is representable
+/// malformed evidence rather than an absence of evidence, so machine
+/// enumeration can keep listing devices while refusing their slots.
 public struct FirmwareVtdSet: Equatable, Sendable {
-  /// Every validated unit, sorted by segment. The conservative table shape
-  /// currently contains exactly one DRHD; the lookup is indexed so the
-  /// representation does not change when that constraint is widened.
+  /// Every validated unit, sorted by segment and table offset. Translation
+  /// itself uses the parallel sorted indexes below, so multiple units do not
+  /// turn lookup into a scan of the table's unit population.
   public let units: [FirmwareVtdUnit]
   /// False when the table failed structural validation anywhere. No row of
   /// it is then trustworthy, however plausible it looked.
   public let valid: Bool
 
-  private init(units: [FirmwareVtdUnit], valid: Bool) {
+  /// `(segment, requester)` keys of every direct endpoint scope, sorted.
+  /// Duplicates are retained because they are exact ambiguity evidence.
+  private let coverageKeys: [UInt64]
+  /// Table-relative unit offsets parallel to `coverageKeys`.
+  private let coverageUnits: [UInt64]
+  /// Segments with an INCLUDE_PCI_ALL unit, sorted, with parallel unit offsets.
+  private let includeAllSegments: [UInt16]
+  private let includeAllUnits: [UInt64]
+  /// `(segment, requester)` keys firmware assigns to interrupt sources.
+  private let exclusionKeys: [UInt64]
+
+  private init(
+    units: [FirmwareVtdUnit], valid: Bool, coverageKeys: [UInt64] = [],
+    coverageUnits: [UInt64] = [], includeAllSegments: [UInt16] = [],
+    includeAllUnits: [UInt64] = [], exclusionKeys: [UInt64] = []
+  ) {
     self.units = units
     self.valid = valid
+    self.coverageKeys = coverageKeys
+    self.coverageUnits = coverageUnits
+    self.includeAllSegments = includeAllSegments
+    self.includeAllUnits = includeAllUnits
+    self.exclusionKeys = exclusionKeys
+  }
+
+  private static func key(segment: UInt16, requester: UInt16) -> UInt64 {
+    UInt64(segment) << 16 | UInt64(requester)
+  }
+
+  private static func lowerBound(_ values: [UInt64], _ value: UInt64) -> Int {
+    var low = 0
+    var high = values.count
+    while low < high {
+      let middle = (low + high) / 2
+      if values[middle] < value {
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+    return low
+  }
+
+  private static func lowerBound(_ values: [UInt16], _ value: UInt16) -> Int {
+    var low = 0
+    var high = values.count
+    while low < high {
+      let middle = (low + high) / 2
+      if values[middle] < value {
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+    return low
   }
 
   /// The coverage of one segment-local requester. A structurally malformed
   /// table answers `malformed` for every requester; a valid table that does
-  /// not describe the segment or requester answers `untranslated`.
+  /// not describe the segment or requester answers `untranslated`. Coverage
+  /// from two scopes or units, whether direct or INCLUDE_PCI_ALL, is
+  /// ambiguous rather than a first-match answer. Lookup is binary over the
+  /// sorted direct, include-all and exclusion indexes.
   public func translation(segment: UInt16, requester: UInt16) -> FirmwareVtdTranslation {
     guard valid else { return .malformed }
-    var low = 0
-    var high = units.count
-    while low < high {
-      let middle = (low + high) / 2
-      let unit = units[middle]
-      if segment < unit.segment {
-        high = middle
-      } else if segment > unit.segment {
-        low = middle + 1
-      } else {
-        return unit.translation(for: requester)
-      }
+    let key = Self.key(segment: segment, requester: requester)
+    let exclusion = Self.lowerBound(exclusionKeys, key)
+    if exclusion < exclusionKeys.count, exclusionKeys[exclusion] == key {
+      return .untranslated
     }
+
+    var directCount = 0
+    var directUnit: UInt64 = 0
+    var index = Self.lowerBound(coverageKeys, key)
+    while index < coverageKeys.count, coverageKeys[index] == key {
+      directCount += 1
+      directUnit = coverageUnits[index]
+      index += 1
+    }
+    if directCount > 1 { return .malformed }
+
+    var includeAllCount = 0
+    var includeAllUnit: UInt64 = 0
+    index = Self.lowerBound(includeAllSegments, segment)
+    while index < includeAllSegments.count, includeAllSegments[index] == segment {
+      includeAllCount += 1
+      includeAllUnit = includeAllUnits[index]
+      index += 1
+    }
+    if includeAllCount > 1 || (directCount == 1 && includeAllCount == 1) {
+      return .malformed
+    }
+    if directCount == 1 { return .covered(unit: directUnit) }
+    if includeAllCount == 1 { return .covered(unit: includeAllUnit) }
     return .untranslated
   }
 
@@ -147,71 +225,47 @@ public struct FirmwareVtdSet: Equatable, Sendable {
   /// the register page is reserved is machine integration evidence, while
   /// this value is firmware translation evidence.
   public init<S: ByteSource>(table: S) {
-    func invalid() -> FirmwareVtdSet { FirmwareVtdSet(units: [], valid: false) }
-    let length = table.byteCount()
-    guard length >= 64, length <= 65_536 else { self = invalid(); return }
-    func le(_ at: UInt64, _ size: UInt64) -> UInt64 {
-      var value: UInt64 = 0
-      for i in 0..<size { value |= UInt64(table.byteAt(at + i)) << (8 * i) }
-      return value
+    guard let parsed = parseDmarTable(table) else {
+      self = FirmwareVtdSet(units: [], valid: false)
+      return
     }
-    guard le(0, 4) == 0x5241_4d44, le(4, 4) == length, table.byteAt(8) == 1,
-      (38...51).contains(table.byteAt(36)), table.byteAt(37) == 0
-    else {
-      self = invalid(); return
+    let units = parsed.units.map { unit in
+      var endpoints = unit.endpointRequesters
+      var excluded = unit.interruptScopes.map(\.requester)
+      endpoints.sort()
+      excluded.sort()
+      return FirmwareVtdUnit(
+        offset: unit.offset, segment: unit.segment, registers: unit.registers,
+        addressBits: unit.addressBits, includesAllEndpoints: unit.includesAllEndpoints,
+        endpointRequesters: endpoints, excludedRequesters: excluded)
     }
-    var checksum: UInt8 = 0
-    for i in 0..<length { checksum &+= table.byteAt(i) }
-    guard checksum == 0 else { self = invalid(); return }
-    for i: UInt64 in 38..<48 where table.byteAt(i) != 0 { self = invalid(); return }
-    guard le(48, 2) == 0, le(50, 2) == length - 48, le(52, 2) <= 1,
-      le(54, 2) <= UInt64(UInt16.max)
-    else {
-      self = invalid(); return
-    }
-    let includesAll = table.byteAt(52) == 1
-    let bits = table.byteAt(36) + 1
-    let base = le(56, 8)
-    guard base != 0, base & 0xfff == 0, base >> bits == 0 else {
-      self = invalid(); return
+    let sortedUnits = units.sorted { left, right in
+      if left.segment != right.segment { return left.segment < right.segment }
+      return left.offset < right.offset
     }
 
-    var endpoints: [UInt16] = []
-    var excluded: [UInt16] = []
-    var at: UInt64 = 64
-    var structurallyValid = true
-    while at < length, structurallyValid {
-      guard length - at >= 8, table.byteAt(at + 1) == 8,
-        le(at + 2, 2) == 0, table.byteAt(at + 6) < 32, table.byteAt(at + 7) < 8
-      else {
-        structurallyValid = false
-        break
+    var coverage: [(key: UInt64, unit: UInt64)] = []
+    var includeAll: [(segment: UInt16, unit: UInt64)] = []
+    var exclusions: [UInt64] = []
+    for unit in sortedUnits {
+      for endpoint in unit.endpointRequesters {
+        coverage.append((Self.key(segment: unit.segment, requester: endpoint), unit.offset))
       }
-      let id = UInt16(table.byteAt(at + 5)) << 8 | UInt16(table.byteAt(at + 6)) << 3
-        | UInt16(table.byteAt(at + 7))
-      switch table.byteAt(at) {
-      case 1:
-        guard !includesAll, table.byteAt(at + 4) == 0 else {
-          structurallyValid = false
-          break
-        }
-        endpoints.append(id)
-      case 3, 4:
-        excluded.append(id)
-      default:
-        structurallyValid = false
+      if unit.includesAllEndpoints { includeAll.append((unit.segment, unit.offset)) }
+      for excluded in unit.excludedRequesters {
+        exclusions.append(Self.key(segment: unit.segment, requester: excluded))
       }
-      at += 8
     }
-    guard structurallyValid else { self = invalid(); return }
-    endpoints.sort()
-    excluded.sort()
+    coverage.sort { left, right in left.key < right.key }
+    includeAll.sort { left, right in
+      if left.segment != right.segment { return left.segment < right.segment }
+      return left.unit < right.unit
+    }
+    exclusions.sort()
     self = FirmwareVtdSet(
-      units: [
-        FirmwareVtdUnit(
-          offset: 48, segment: UInt16(le(54, 2)), registers: DeviceRange(base: base, length: 4096),
-          addressBits: bits, includesAllEndpoints: includesAll, endpointRequesters: endpoints,
-          excludedRequesters: excluded)
-      ], valid: true)
+      units: sortedUnits, valid: true,
+      coverageKeys: coverage.map { $0.key }, coverageUnits: coverage.map { $0.unit },
+      includeAllSegments: includeAll.map { $0.segment },
+      includeAllUnits: includeAll.map { $0.unit }, exclusionKeys: exclusions)
   }
 }

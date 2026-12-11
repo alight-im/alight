@@ -25,7 +25,11 @@
  * interrupt or memory-writing machinery, not user-visible register contents.
  * Intel Processor Trace control, output, filtering, trigger and sticky
  * status state is neutralized behind its CPUID feature evidence for the same
- * asynchronous memory-writing ownership reason.  Dormant supervisor
+ * asynchronous memory-writing ownership reason.  Branch-trace generation and
+ * architectural last-branch recording are stopped and erased as well: the
+ * first is memory-writing execution trace machinery, while the second is
+ * architecturally readable control-flow history whose entries are reset by
+ * restoring the machine's maximum LBR depth.  Dormant supervisor
  * protection-key policy and page-attribute-table memory-type composition
  * are reset as well, as are CR0's cache-disable and
  * not-write-through controls after a conditional writeback-invalidate.
@@ -202,6 +206,106 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
     wrmsr
 .Luser_entry_reset_done:
+    /* Branch tracing is execution/memory composition of the kernel being
+     * replaced.  IA32_DEBUGCTL's LBR, BTF, TR, BTS and interrupt/CPL bits can
+     * emit branch messages or write branch records through the debug-store
+     * area, and bus-lock detection uses the same architectural register on a
+     * machine enumerating it.  Close the whole control word before touching
+     * the area pointer: even dormant BTS composition is a memory writer whose
+     * later partial republication must start from nothing.  GenuineIntel x64
+     * implements the register; on another vendor the architectural bus-lock
+     * feature is the existence evidence used here.  CPUID.1:EDX bit 21 is the
+     * architectural evidence for IA32_DS_AREA itself, independent of whether
+     * PEBS is available.  Architectural LBRs are then erased behind their
+     * explicit Intel feature leaf: closing IA32_LBR_CTL stops recording, and
+     * writing IA32_LBR_DEPTH with the largest CPUID-supported depth
+     * architecturally resets every LBR entry.  LERs are not affected by that
+     * depth write, so their three registers are erased explicitly.  ebp owns
+     * the replacement root throughout; no input register is live here. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    mov %ebx, %r12d
+    mov %edx, %r13d
+    mov %ecx, %r14d
+    xor %r11d, %r11d                /* nonzero when IA32_DEBUGCTL exists */
+    cmp $0x756e6547, %r12d          /* "Genu" */
+    jne .Lbranch_debugctl_feature
+    cmp $0x49656e69, %r13d          /* "ineI" */
+    jne .Lbranch_debugctl_feature
+    cmp $0x6c65746e, %r14d          /* "ntel" */
+    jne .Lbranch_debugctl_feature
+    mov $1, %r11d
+    jmp .Lbranch_debugctl_write
+.Lbranch_debugctl_feature:
+    cmp $7, %r15d
+    jb .Lbranch_debugctl_write
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x1000000, %ecx           /* bus-lock detection uses IA32_DEBUGCTL */
+    jz .Lbranch_debugctl_write
+    mov $1, %r11d
+.Lbranch_debugctl_write:
+    test %r11d, %r11d
+    jz .Lbranch_debug_store
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1d9, %ecx                /* IA32_DEBUGCTL */
+    wrmsr
+.Lbranch_debug_store:
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x200000, %edx            /* debug-store architecture */
+    jz .Lbranch_arch_lbr
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x600, %ecx                /* IA32_DS_AREA */
+    wrmsr
+.Lbranch_arch_lbr:
+    cmp $0x756e6547, %r12d          /* architectural LBR is Intel evidence */
+    jne .Lbranch_done
+    cmp $0x49656e69, %r13d
+    jne .Lbranch_done
+    cmp $0x6c65746e, %r14d
+    jne .Lbranch_done
+    cmp $7, %r15d
+    jb .Lbranch_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000, %edx             /* CPUID.7.0:EDX bit 19: ARCH_LBRS */
+    jz .Lbranch_done
+    cmp $0x1c, %r15d
+    jb .Lbranch_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x14ce, %ecx               /* IA32_LBR_CTL */
+    wrmsr
+    mov $0x1c, %eax
+    xor %ecx, %ecx
+    cpuid
+    and $0xff, %eax                 /* bitmap of supported DEPTH values */
+    jz .Lbranch_ler
+    bsr %eax, %r10d                 /* highest supported index n */
+    inc %r10d
+    shl $3, %r10d                   /* DEPTH is 8 * (n + 1) */
+    mov %r10d, %eax
+    xor %edx, %edx
+    mov $0x14cf, %ecx               /* IA32_LBR_DEPTH; resets all entries */
+    wrmsr
+.Lbranch_ler:
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1dd, %ecx                /* IA32_LER_FROM_IP */
+    wrmsr
+    mov $0x1de, %ecx                /* IA32_LER_TO_IP */
+    wrmsr
+    mov $0x1e0, %ecx                /* IA32_LER_INFO */
+    wrmsr
+.Lbranch_done:
     /* Architectural performance monitoring is active execution control of
      * the kernel being replaced, not user-visible register contents.  A
      * counter left enabled can interrupt the entered kernel's first unmasked

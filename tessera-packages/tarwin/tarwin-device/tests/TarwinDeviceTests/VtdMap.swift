@@ -12,25 +12,41 @@ func dmarScope(_ type: UInt8, id: UInt16, number: UInt8 = 0) -> [UInt8] {
   [type, 8, 0, 0, number, UInt8(id >> 8), UInt8((id >> 3) & 31), UInt8(id & 7)]
 }
 
+func dmarDrhd(
+  scopes: [[UInt8]], all: Bool = false, segment: UInt16 = 0, base: UInt64 = 0xfed9_0000
+) -> [UInt8] {
+  let scopeBytes = scopes.flatMap { $0 }
+  var bytes = [UInt8](repeating: 0, count: 16) + scopeBytes
+  let length = bytes.count
+  bytes[2] = UInt8(length & 0xff)
+  bytes[3] = UInt8((length >> 8) & 0xff)
+  bytes[4] = all ? 1 : 0
+  bytes[6] = UInt8(segment & 0xff)
+  bytes[7] = UInt8(segment >> 8)
+  for i in 0..<8 { bytes[8 + i] = UInt8((base >> (8 * UInt64(i))) & 0xff) }
+  return bytes
+}
+
 func dmarTable(
-  scopes: [[UInt8]], all: Bool = false, segment: UInt16 = 0, base: UInt64 = 0xfed9_0000,
-  hostAddressWidth: UInt8 = 38
+  structures: [[UInt8]], hostAddressWidth: UInt8 = 38
 ) -> DmarTableBytes {
-  var bytes = [UInt8](repeating: 0, count: 64) + scopes.flatMap { $0 }
+  var bytes = [UInt8](repeating: 0, count: 48) + structures.flatMap { $0 }
   bytes.replaceSubrange(0..<4, with: "DMAR".utf8)
   for i in 0..<4 { bytes[4 + i] = UInt8((bytes.count >> (8 * i)) & 0xff) }
   bytes[8] = 1
   bytes[36] = hostAddressWidth
-  let structureLength = bytes.count - 48
-  bytes[50] = UInt8(structureLength & 0xff)
-  bytes[51] = UInt8((structureLength >> 8) & 0xff)
-  bytes[52] = all ? 1 : 0
-  bytes[54] = UInt8(segment & 0xff)
-  bytes[55] = UInt8(segment >> 8)
-  for i in 0..<8 { bytes[56 + i] = UInt8((base >> (8 * UInt64(i))) & 0xff) }
   bytes[9] = 0
   bytes[9] = 0 &- bytes.reduce(0, &+)
   return DmarTableBytes(bytes: bytes)
+}
+
+func dmarTable(
+  scopes: [[UInt8]], all: Bool = false, segment: UInt16 = 0, base: UInt64 = 0xfed9_0000,
+  hostAddressWidth: UInt8 = 38
+) -> DmarTableBytes {
+  dmarTable(
+    structures: [dmarDrhd(scopes: scopes, all: all, segment: segment, base: base)],
+    hostAddressWidth: hostAddressWidth)
 }
 
 final class VtdMapTests: XCTestCase {
@@ -118,6 +134,124 @@ final class VtdMapTests: XCTestCase {
         XCTFail("requester \(requester): indexed \(indexed) disagrees with the direct reader")
       }
     }
+  }
+
+  func testMultipleUnitsCoverTheirOwnSegmentsAndRequesters() {
+    let first = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0021)], segment: 0, base: 0xfed9_0000)
+    let second = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0031)], segment: 0, base: 0xfeda_0000)
+    let third = dmarDrhd(scopes: [], all: true, segment: 1, base: 0xfedb_0000)
+    let table = dmarTable(structures: [first, second, third])
+    let set = FirmwareVtdSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(set.units.count, 3)
+    let secondOffset = UInt64(48 + first.count)
+    let thirdOffset = UInt64(48 + first.count + second.count)
+    XCTAssertEqual(set.translation(segment: 0, requester: 0x0021), .covered(unit: 48))
+    XCTAssertEqual(set.translation(segment: 0, requester: 0x0031), .covered(unit: secondOffset))
+    XCTAssertEqual(set.translation(segment: 0, requester: 0x0041), .untranslated)
+    XCTAssertEqual(set.translation(segment: 1, requester: 0x0041), .covered(unit: thirdOffset))
+
+    var reservations: [DeviceRange] = []
+    let direct = firmwareVtd(table, segment: 0, requester: 0x0031) {
+      reservations.append($0)
+      return true
+    }
+    XCTAssertEqual(direct?.registers, DeviceRange(base: 0xfeda_0000, length: 4096))
+    XCTAssertEqual(reservations, [DeviceRange(base: 0xfeda_0000, length: 4096)])
+  }
+
+  func testOutOfOrderSegmentsAreIndexedWithoutLosingUnitIdentity() {
+    let segmentOne = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0101)], segment: 1, base: 0xfedb_0000)
+    let segmentZero = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0001)], segment: 0, base: 0xfed9_0000)
+    let table = dmarTable(structures: [segmentOne, segmentZero])
+    let set = FirmwareVtdSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(set.units.map(\.segment), [0, 1])
+    XCTAssertEqual(set.units.map(\.registers), [
+      DeviceRange(base: 0xfed9_0000, length: 4096),
+      DeviceRange(base: 0xfedb_0000, length: 4096),
+    ])
+    XCTAssertEqual(
+      set.translation(segment: 1, requester: 0x0101), .covered(unit: 48))
+    XCTAssertEqual(
+      set.translation(segment: 0, requester: 0x0001),
+      .covered(unit: UInt64(48 + segmentOne.count)))
+  }
+
+  func testCoverageByTwoUnitsIsAmbiguousRatherThanFirstMatch() {
+    let first = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0021)], segment: 0, base: 0xfed9_0000)
+    let second = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0021)], segment: 0, base: 0xfeda_0000)
+    let table = dmarTable(structures: [first, second])
+    let set = FirmwareVtdSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(set.translation(segment: 0, requester: 0x0021), .malformed)
+    XCTAssertNil(firmwareVtd(table, segment: 0, requester: 0x0021) { _ in true })
+
+    let includeAll = dmarDrhd(scopes: [], all: true, segment: 0, base: 0xfedc_0000)
+    let mixed = dmarTable(structures: [first, includeAll])
+    XCTAssertEqual(
+      FirmwareVtdSet(table: mixed).translation(segment: 0, requester: 0x0021), .malformed)
+    XCTAssertNil(firmwareVtd(mixed, segment: 0, requester: 0x0021) { _ in true })
+  }
+
+  func testAnInterruptSourceIdentifierIsExcludedAcrossUnitsOfOneSegment() {
+    let interruptUnit = dmarDrhd(
+      scopes: [dmarScope(3, id: 0x0021, number: 2)], segment: 0, base: 0xfed9_0000)
+    let allUnit = dmarDrhd(scopes: [], all: true, segment: 0, base: 0xfeda_0000)
+    let table = dmarTable(structures: [interruptUnit, allUnit])
+    XCTAssertEqual(
+      FirmwareVtdSet(table: table).translation(segment: 0, requester: 0x0021), .untranslated)
+    XCTAssertNil(firmwareVtd(table, segment: 0, requester: 0x0021) { _ in true })
+    XCTAssertEqual(
+      FirmwareVtdSet(table: table).translation(segment: 0, requester: 0x0022),
+      .covered(unit: UInt64(48 + interruptUnit.count)))
+  }
+
+  func testInterruptSourceLookupUsesTheUnitWhoseScopeNamesIt() {
+    let first = dmarDrhd(
+      scopes: [dmarScope(3, id: 0x00f9, number: 2)], segment: 0, base: 0xfed9_0000)
+    let second = dmarDrhd(
+      scopes: [dmarScope(4, id: 0x0001, number: 0)], segment: 0, base: 0xfeda_0000)
+    let table = dmarTable(structures: [first, second])
+    let controller = firmwareVtdInterruptSource(table, segment: 0, source: .ioApic(2)) { _ in true }
+    XCTAssertEqual(controller?.requester, 0x00f9)
+    XCTAssertEqual(controller?.unit.registers, DeviceRange(base: 0xfed9_0000, length: 4096))
+    let timer = firmwareVtdInterruptSource(table, segment: 0, source: .timer(0)) { _ in true }
+    XCTAssertEqual(timer?.requester, 0x0001)
+    XCTAssertEqual(timer?.unit.registers, DeviceRange(base: 0xfeda_0000, length: 4096))
+    XCTAssertNil(firmwareVtdInterruptSource(table, segment: 1, source: .ioApic(2)) { _ in true })
+  }
+
+  func testMalformedAdditionalStructuresRefuseTheWholeTable() {
+    let validUnit = dmarDrhd(
+      scopes: [dmarScope(1, id: 0x0021)], segment: 0, base: 0xfed9_0000)
+    let malformedStructures: [[UInt8]] = [
+      [2, 0, 4, 0],  // ATSR and every other non-DRHD structure remains outside the accepted subset.
+      [0, 0, 10, 0, 0],  // A truncated DRHD header.
+      [1, 8, 0, 0, 0, 0, 4, 1],  // A device scope is not itself a remapping structure.
+    ]
+    for structure in malformedStructures {
+      let table = dmarTable(structures: [validUnit, structure])
+      XCTAssertFalse(FirmwareVtdSet(table: table).valid)
+      XCTAssertNil(firmwareVtd(table, segment: 0, requester: 0x0021) { _ in true })
+    }
+  }
+
+  func testDuplicatedRegisterPagesAndBridgePathScopesAreRefused() {
+    let first = dmarDrhd(scopes: [], segment: 0, base: 0xfed9_0000)
+    let sameRegisters = dmarDrhd(scopes: [], segment: 0, base: 0xfed9_0000)
+    XCTAssertFalse(FirmwareVtdSet(table: dmarTable(structures: [first, sameRegisters])).valid)
+
+    let bridgePathScope: [UInt8] = [1, 10, 0, 0, 0, 0, 4, 1, 2, 0]
+    let bridged = dmarTable(structures: [dmarDrhd(scopes: [bridgePathScope], segment: 0)])
+    XCTAssertFalse(FirmwareVtdSet(table: bridged).valid)
+    XCTAssertNil(firmwareVtd(bridged, segment: 0, requester: 0x0021) { _ in true })
   }
 
   /// Coverage lookup cost follows the indexed rows of the unit, not the

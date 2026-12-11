@@ -263,6 +263,29 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// x64 branch-record neutrality is a fixed six-control-word sample after the
+// entered kernel's OR-reduction of the CPUID-enumerated LBR bank. The
+// machine-side read cost is linear in the active depth, while validation of
+// the ownership boundary itself does not grow with the execution history
+// those records could otherwise disclose.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline branch-record residue, \(samples) samples",
+    units: samples * 6, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64BranchRecordNeutral(
+        debugControl: 0, lbrControl: 0, lbrDepth: 32, maximumDepth: 32,
+        lbrRecordOr: 0, lerRecordOr: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // x64 processor-trace neutrality is a fixed seven-control-word sample after
 // the entered kernel's OR-reduction of implemented filtering address pairs
 // and trigger configuration registers. The machine-side sampling cost is
