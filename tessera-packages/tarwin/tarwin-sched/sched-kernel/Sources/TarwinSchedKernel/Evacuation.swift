@@ -197,10 +197,10 @@ extension KernelScheduler {
     let withdrawal: KernelSchedulerDeepDeadlineWithdrawal?
     if here == cpu {
       withdrawal = Platform.withdrawEvacuatedDeepTimerSchedulerOnOwner(
-        cpu, evacuation: evacuation, clock: clocks.pointee).map { .owner($0) }
+        cpu, evacuation: evacuation, clock: unsafe clocks.pointee).map { .owner($0) }
     } else {
       withdrawal = Platform.withdrawEvacuatedDeepTimerSchedulerFromRemote(
-        cpu, evacuation: evacuation, clock: clocks.pointee,
+        cpu, evacuation: evacuation, clock: unsafe clocks.pointee,
         counter: Platform.counterTicks()).map { .remote($0) }
     }
     leave(mask)
