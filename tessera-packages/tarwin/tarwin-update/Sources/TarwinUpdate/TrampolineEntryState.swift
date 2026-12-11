@@ -439,6 +439,55 @@ public enum SoftRebootTrampolineEntryControl {
       && (1...16).contains(listRegisterCount) && (5...7).contains(preemptionBitCount)
   }
 
+  /// aarch64: whether inherited GIC physical CPU-interface control state is
+  /// neutral.
+  ///
+  /// The six control words are the physical interface's writeable
+  /// composition at the entered kernel's first instruction. `iccIGRPEN0EL1`
+  /// and `iccIGRPEN1EL1` are the group-zero and group-one delivery enables,
+  /// `iccPMREL1` the priority mask, `iccBPR0EL1` and `iccBPR1EL1` the binary
+  /// points and `iccCTLREL1` the control word; all six must be exactly zero
+  /// except that ICC_CTLR_EL1's read-only capability lanes are machine
+  /// evidence rather than residue. Zero is fail closed rather than one
+  /// possible policy: no group signalled, no priority passed and no group
+  /// split is the state the entered kernel replaces with its own proven
+  /// composition, exactly as after a tarboot boot. A nonzero enable or mask
+  /// would instead decide which pending interrupt becomes deliverable when
+  /// the entered kernel first unmasks, before its own section 18 interrupt
+  /// composition has run; a nonzero binary point or end-of-interrupt mode is
+  /// the replaced kernel's preemption and completion policy surviving into
+  /// that composition.
+  ///
+  /// `activePriorityOr` is the entered kernel's OR-reduction of every
+  /// implemented ICC_AP0Rn_EL1/ICC_AP1Rn_EL1 active-priority word of both
+  /// groups and must be zero: a surviving bit suppresses preemption in a
+  /// machine the handoff has already released, which is why Tarwin's own
+  /// CPU-interface initialization erases the same banks after a firmware or
+  /// warm-reset handoff. ICC_CTLR_EL1's PRIbits lane carries the implemented
+  /// priority width as machine evidence and must decode inside the
+  /// architectural four-to-eight-bit lane; an impossible width means the
+  /// fixed-width sample cannot see every implemented bank, so the sample is
+  /// not evidence of neutrality. In-service running-priority state is
+  /// machine-maintained completion evidence of interrupts that already
+  /// fired, exactly like ICH_HCR_EL2's EOIcount, and is deliberately outside
+  /// this writeable-file contract. The admitted aarch64 machine profile has
+  /// the GIC system-register interface, so these registers are architectural
+  /// rather than optional padding.
+  public static func aarch64InterruptControlNeutral(
+    iccIGRPEN0EL1: UInt64, iccIGRPEN1EL1: UInt64, iccPMREL1: UInt64,
+    iccBPR0EL1: UInt64, iccBPR1EL1: UInt64, iccCTLREL1: UInt64,
+    activePriorityOr: UInt64
+  ) -> Bool {
+    // PRIbits (bits 10...8), IDbits (bits 13...11), SEIS (bit 14) and A3V
+    // (bit 15) are read-only machine capabilities, not writeable residue.
+    let machineCapabilityMask: UInt64 = 0xff00
+    let priorityBitCount = ((iccCTLREL1 >> 8) & 0x7) + 1
+    return iccIGRPEN0EL1 == 0 && iccIGRPEN1EL1 == 0 && iccPMREL1 == 0
+      && iccBPR0EL1 == 0 && iccBPR1EL1 == 0
+      && iccCTLREL1 & ~machineCapabilityMask == 0
+      && activePriorityOr == 0 && (4...8).contains(priorityBitCount)
+  }
+
   /// aarch64: whether active performance-monitor counting, overflow and
   /// user-access state is neutral.
   ///

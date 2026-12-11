@@ -673,6 +673,60 @@ tarwin_soft_reboot_trampoline:
 .Linterrupt_virtual_active_done:
     dsb sy
     isb
+    /* The GIC's physical CPU-interface control file is interrupt execution
+     * and policy state of the same ownership class as the virtual file
+     * above.  A group enable or priority mask of the replaced kernel decides
+     * which pending interrupt becomes deliverable when the entered kernel
+     * first unmasks, the binary points and the control register's writeable
+     * composition are the old kernel's preemption and end-of-interrupt
+     * policy, and an inherited active-priority word suppresses preemption in
+     * a machine the handoff has already released.  These are per-CPU system
+     * registers rather than the memory-mapped distributor/redistributor
+     * device state of the step-3 quiesce, so they cannot cease to exist by
+     * ending a device session.  Close both group enables first so no new
+     * physical interrupt can be signalled while the file is erased; the
+     * mask, binary points and writeable control composition follow, with
+     * zero fail closed because no delivery, no passed priority and no group
+     * split is the state the entered kernel replaces with its own proven
+     * composition.  ICC_CTLR_EL1.PRIbits then supplies the implemented
+     * priority width for the exact implemented active-priority banks of both
+     * groups: four or five bits implement only bank zero, six adds bank one
+     * and seven or eight implement all four.  A width outside the
+     * architectural four-to-eight-bit lane cannot be erased completely, so
+     * the copied page fails closed rather than entering with invisible
+     * residue.  In-service running-priority state is machine-maintained
+     * completion evidence of interrupts that already fired, exactly like
+     * ICH_HCR_EL2's EOIcount, and is deliberately outside the writeable
+     * file. */
+    msr icc_igrpen0_el1, xzr
+    msr icc_igrpen1_el1, xzr
+    msr icc_pmr_el1, xzr
+    msr icc_bpr0_el1, xzr
+    msr icc_bpr1_el1, xzr
+    msr icc_ctlr_el1, xzr
+    isb
+    mrs x4, icc_ctlr_el1
+    ubfx x5, x4, #8, #3
+    add x5, x5, #1                 /* implemented priority bits, 4...8 */
+    cmp x5, #4
+    b.lo 98b
+    cmp x5, #8
+    b.hi 98b
+    msr icc_ap0r0_el1, xzr
+    msr icc_ap1r0_el1, xzr
+    cmp x5, #6
+    b.lt .Linterrupt_physical_active_done
+    msr icc_ap0r1_el1, xzr
+    msr icc_ap1r1_el1, xzr
+    cmp x5, #7
+    b.lt .Linterrupt_physical_active_done
+    msr icc_ap0r2_el1, xzr
+    msr icc_ap1r2_el1, xzr
+    msr icc_ap0r3_el1, xzr
+    msr icc_ap1r3_el1, xzr
+.Linterrupt_physical_active_done:
+    dsb sy
+    isb
     /* Active performance-monitor state is execution-control residue of the
      * same kind as the countdown timers: an enabled counter whose overflow
      * interrupt remains armed, or a sticky overflow left pending, can fire

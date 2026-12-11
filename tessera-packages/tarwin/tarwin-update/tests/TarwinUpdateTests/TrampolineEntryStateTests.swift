@@ -429,6 +429,55 @@ import Testing
     #expect(!neutral(preemptionBits: 8))
   }
 
+  /// GIC physical CPU-interface neutrality masks ICC_CTLR_EL1's
+  /// machine-owned capability lanes: both group enables, the priority mask,
+  /// both binary points, every writeable or architecturally reserved control
+  /// bit and every implemented active-priority word of both groups are exact
+  /// residue, and an impossible width is not evidence.
+  @Test func aarch64InterruptControlNeutralStateIsExact() {
+    func neutral(
+      igrpen0: UInt64 = 0, igrpen1: UInt64 = 0, pmr: UInt64 = 0,
+      bpr0: UInt64 = 0, bpr1: UInt64 = 0,
+      ctlr: UInt64 = (4 << 8) | (1 << 11) | (1 << 15), active: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64InterruptControlNeutral(
+        iccIGRPEN0EL1: igrpen0, iccIGRPEN1EL1: igrpen1, iccPMREL1: pmr,
+        iccBPR0EL1: bpr0, iccBPR1EL1: bpr1, iccCTLREL1: ctlr,
+        activePriorityOr: active)
+    }
+    #expect(neutral())
+    // PRIbits is machine width evidence, not writeable composition: the
+    // architectural four-to-eight-bit lane is neutral at every width and
+    // impossible widths are never neutrality evidence. IDbits, SEIS and A3V
+    // are read-only machine capabilities of the same class; a QEMU-shaped
+    // nonzero IDbits/A3V answer is already the default above.
+    #expect(neutral(ctlr: 3 << 8))
+    #expect(neutral(ctlr: 7 << 8))
+    #expect(!neutral(ctlr: 0))
+    #expect(!neutral(ctlr: 1 << 8))
+    #expect(!neutral(ctlr: 2 << 8))
+    for bit in [UInt64(11), 12, 13, 14, 15] {
+      #expect(neutral(ctlr: (4 << 8) | (1 << bit)))
+    }
+    // Every other control-register bit is the replaced kernel's composition
+    // or impossible machine evidence: the writeable CBPR/EOImode/PMHE lane
+    // and any reserved non-capability lane alike.
+    #expect(!neutral(ctlr: (4 << 8) | 1))
+    #expect(!neutral(ctlr: (4 << 8) | 2))
+    #expect(!neutral(ctlr: (4 << 8) | 4))
+    #expect(!neutral(ctlr: (4 << 8) | (1 << 6)))
+    #expect(!neutral(ctlr: (4 << 8) | (1 << 16)))
+    #expect(!neutral(ctlr: (4 << 8) | (1 << 32)))
+    #expect(!neutral(igrpen0: 1))
+    #expect(!neutral(igrpen1: 1))
+    #expect(!neutral(pmr: 0xff))
+    #expect(!neutral(pmr: 1 << 8))
+    #expect(!neutral(bpr0: 1))
+    #expect(!neutral(bpr1: 7))
+    #expect(!neutral(active: 1))
+    #expect(!neutral(active: UInt64.max))
+  }
+
   /// Active aarch64 PMU counting, interrupt, sticky-overflow and user-access
   /// state is independently observable residue; counter values and event
   /// filters remain outside the active-control contract.

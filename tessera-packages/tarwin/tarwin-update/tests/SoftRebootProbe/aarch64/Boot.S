@@ -257,6 +257,53 @@ _start:
     orr x15, x15, x10
 .Lentry_virtual_active_done:
     str x15, [x9, #1472]
+    /* GIC physical CPU-interface control at the same first instruction.
+     * The copied trampoline has already erased the file, so these reads do
+     * not manufacture policy.  ICC_CTLR_EL1 is stored raw because its
+     * PRIbits/IDbits/SEIS/A3V lanes are machine capability evidence; the
+     * architecture predicate masks exactly those lanes.  Every implemented
+     * ICC_AP0Rn/ICC_AP1Rn
+     * active-priority word of both groups is OR-reduced using the width
+     * decoded from the same register: four or five priority bits implement
+     * only bank zero, six adds bank one and seven or eight implement all
+     * four. */
+    mrs x10, icc_igrpen0_el1
+    str x10, [x9, #1480]
+    mrs x10, icc_igrpen1_el1
+    str x10, [x9, #1488]
+    mrs x10, icc_pmr_el1
+    str x10, [x9, #1496]
+    mrs x10, icc_bpr0_el1
+    str x10, [x9, #1504]
+    mrs x10, icc_bpr1_el1
+    str x10, [x9, #1512]
+    mrs x10, icc_ctlr_el1
+    str x10, [x9, #1520]
+    ubfx x12, x10, #8, #3
+    add x12, x12, #1               /* implemented priority bits */
+    mov x15, xzr
+    mrs x10, icc_ap0r0_el1
+    orr x15, x15, x10
+    mrs x10, icc_ap1r0_el1
+    orr x15, x15, x10
+    cmp x12, #6
+    b.lt .Lentry_physical_active_done
+    mrs x10, icc_ap0r1_el1
+    orr x15, x15, x10
+    mrs x10, icc_ap1r1_el1
+    orr x15, x15, x10
+    cmp x12, #7
+    b.lt .Lentry_physical_active_done
+    mrs x10, icc_ap0r2_el1
+    orr x15, x15, x10
+    mrs x10, icc_ap1r2_el1
+    orr x15, x15, x10
+    mrs x10, icc_ap0r3_el1
+    orr x15, x15, x10
+    mrs x10, icc_ap1r3_el1
+    orr x15, x15, x10
+.Lentry_physical_active_done:
+    str x15, [x9, #1528]
     /* Host stage-one translation composition at the same first instruction.
      * The old kernel necessarily ran with nonzero MAIR/TCR/TTBR0 state, so a
      * zero entry sample is positive evidence that the trampoline removed the
@@ -1239,6 +1286,51 @@ function probe_enter_trampoline
 .Lprobe_virtual_active_done:
     isb
 .Lprobe_virtual_poison_done:
+    /* Positive physical CPU-interface residue: both group delivery enables
+     * open, the most permissive priority mask, nonzero binary points, the
+     * writeable CBPR/EOImode control composition and every implemented
+     * active-priority word of both groups nonzero.  Interrupts stay masked
+     * at the processor through the remaining wrapper instructions, so the
+     * opened delivery cannot fire into the running old kernel; the nonzero
+     * entry samples prove the copied trampoline erased the file rather than
+     * observing a handoff that was never composed.  The width comes from
+     * ICC_CTLR_EL1's PRIbits exactly as in the trampoline; an impossible
+     * width is left unpoisoned because such a machine cannot execute the
+     * admitted composition whose boundary this probe proves. */
+    mov x14, #1
+    msr icc_igrpen0_el1, x14
+    msr icc_igrpen1_el1, x14
+    mov x14, #0xff
+    msr icc_pmr_el1, x14
+    mov x14, #7
+    msr icc_bpr0_el1, x14
+    msr icc_bpr1_el1, x14
+    mov x14, #3
+    msr icc_ctlr_el1, x14
+    isb
+    mrs x15, icc_ctlr_el1
+    ubfx x12, x15, #8, #3
+    add x12, x12, #1               /* implemented priority bits */
+    cmp x12, #4
+    b.lo .Lprobe_physical_poison_done
+    cmp x12, #8
+    b.hi .Lprobe_physical_poison_done
+    mov x14, #-1
+    msr icc_ap0r0_el1, x14
+    msr icc_ap1r0_el1, x14
+    cmp x12, #6
+    b.lt .Lprobe_physical_active_done
+    msr icc_ap0r1_el1, x14
+    msr icc_ap1r1_el1, x14
+    cmp x12, #7
+    b.lt .Lprobe_physical_active_done
+    msr icc_ap0r2_el1, x14
+    msr icc_ap1r2_el1, x14
+    msr icc_ap0r3_el1, x14
+    msr icc_ap1r3_el1, x14
+.Lprobe_physical_active_done:
+    isb
+.Lprobe_physical_poison_done:
     /* Positive active-PMU residue where the architected mechanism exists:
      * master counting enabled, user access open, every counter and overflow
      * interrupt enabled and sticky overflow state pending.  Event values and

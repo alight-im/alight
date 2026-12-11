@@ -173,6 +173,17 @@ func busyWait(nanoseconds wait: UInt64) {
         ichHCREL2: probe_evidence(181), ichVMCREL2: probe_evidence(182),
         listRegisterOr: probe_evidence(183), activePriorityOr: probe_evidence(184),
         listRegisterCount: probe_evidence(179), preemptionBitCount: probe_evidence(180))
+      // The physical CPU-interface file is per-CPU system-register state,
+      // not the memory-mapped distributor device state of the step-3
+      // quiesce: group enables, the priority mask, binary points and the
+      // writeable control composition are the replaced kernel's interrupt
+      // policy, and the implementation-width OR-reduced active-priority
+      // words are preemption state of a machine the handoff released.
+      && SoftRebootTrampolineEntryControl.aarch64InterruptControlNeutral(
+        iccIGRPEN0EL1: probe_evidence(185), iccIGRPEN1EL1: probe_evidence(186),
+        iccPMREL1: probe_evidence(187), iccBPR0EL1: probe_evidence(188),
+        iccBPR1EL1: probe_evidence(189), iccCTLREL1: probe_evidence(190),
+        activePriorityOr: probe_evidence(191))
       // A PMU counter or sticky overflow need not be running user code to be
       // execution-control residue: it can interrupt the first kernel that
       // unmasks or republishes the performance-monitor interrupt.

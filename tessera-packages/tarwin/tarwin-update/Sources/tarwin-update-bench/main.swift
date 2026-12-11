@@ -503,6 +503,28 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// aarch64 physical CPU-interface neutrality is fixed-width after the
+// entered kernel's implementation-width OR-reduction of the active-priority
+// banks. The measured predicate itself does not walk variable banks.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline physical-interrupt residue, \(samples) samples",
+    units: samples * 7, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64InterruptControlNeutral(
+        iccIGRPEN0EL1: 0, iccIGRPEN1EL1: 0, iccPMREL1: 0,
+        iccBPR0EL1: 0, iccBPR1EL1: 0,
+        iccCTLREL1: (4 << 8) | (1 << 11) | (1 << 15), activePriorityOr: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // Counter, translation and vector-control neutrality is another fixed
 // first-instruction sample: the live aarch64 host counter control and dormant
 // non-host control, the four host stage-one translation-composition words,
