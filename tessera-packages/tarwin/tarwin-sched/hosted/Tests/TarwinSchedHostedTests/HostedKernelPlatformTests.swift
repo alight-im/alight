@@ -8,6 +8,20 @@ import TarwinTime
 import TarwinTimeDeep
 import XCTest
 
+private struct HostedLaneTestHardware: DeepDeadlineTimerHardware {
+  var counter: UInt64 = 0
+  var programmed: UInt64?
+
+  mutating func readCounter() -> UInt64 { counter }
+
+  mutating func programDeadline(_ counter: UInt64) -> Bool {
+    programmed = counter
+    return true
+  }
+
+  mutating func cancelDeadline() { programmed = nil }
+}
+
 struct HostedWorkIntervalSlice: Equatable {
   var thread: UInt64
   var fromCounter: UInt64
@@ -322,6 +336,27 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>? {
     UnsafePointer(fixture.clockStorage)
   }
+
+  static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>? {
+    var hardware = HostedKernelDeadlineHardware<Self>(machine: machine)
+    return fixture.timerLanes.withdrawEvacuatedScheduler(
+      on: cpu, evacuation: evacuation, clock: clock, hardware: &hardware)
+  }
+
+  static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    fixture.timerLanes.withdrawEvacuatedSchedulerFromRemote(
+      on: cpu, evacuation: evacuation, clock: clock, counter: counter)
+  }
+
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    fixture.timerLanes.restoreScheduler(on: cpu)
+  }
+
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
     guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
     return fixture.targetMeters[cpu]
@@ -424,6 +459,73 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(lanes.schedulerBinding(on: 0)?.token, HostedKernelTimerLanes.schedulerToken(on: 0))
     XCTAssertEqual(lanes.schedulerBinding(on: 1)?.cpu, 1)
     XCTAssertNil(lanes.schedulerBinding(on: 2))
+  }
+
+  /// Evacuated scheduler withdrawal is gated on exact empty-processor
+  /// evidence, repairs or reports the lane comparator by ownership side, and
+  /// restores a fresh identity-valid registration when the CPU returns.
+  func testHostedTimerLanesWithdrawAndRestoreEvacuatedSchedulerSources() throws {
+    let lanes = try XCTUnwrap(HostedKernelTimerLanes(
+      cpuCount: 2, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+    let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+    var hardware0 = HostedLaneTestHardware()
+    var hardware1 = HostedLaneTestHardware()
+    for cpu in 0..<2 {
+      let binding = try XCTUnwrap(lanes.schedulerBinding(on: cpu))
+      let lane = try XCTUnwrap(lanes.lane(on: cpu))
+      if cpu == 0 {
+        XCTAssertEqual(
+          programKernelSchedulerWake(
+            lane: &lane.pointee, binding: binding, schedulerWake: .atMonotonic(100),
+            clock: clock, hardware: &hardware0),
+          .programmed(100))
+      } else {
+        XCTAssertEqual(
+          programKernelSchedulerWake(
+            lane: &lane.pointee, binding: binding, schedulerWake: .atMonotonic(200),
+            clock: clock, hardware: &hardware1),
+          .programmed(200))
+      }
+    }
+
+    var occupiedEvacuation = KernelSchedulerEvacuation()
+    occupiedEvacuation.remainingTimers = 1
+    let occupiedLocal = try XCTUnwrap(lanes.withdrawEvacuatedScheduler(
+      on: 0, evacuation: occupiedEvacuation, clock: clock, hardware: &hardware0))
+    XCTAssertFalse(occupiedLocal.mutation)
+    XCTAssertNil(occupiedLocal.comparator)
+    XCTAssertNotNil(lanes.schedulerBinding(on: 0))
+    let occupiedRemote = try XCTUnwrap(lanes.withdrawEvacuatedSchedulerFromRemote(
+      on: 1, evacuation: occupiedEvacuation, clock: clock, counter: 0))
+    XCTAssertFalse(occupiedRemote.mutation)
+    XCTAssertNil(occupiedRemote.need)
+    XCTAssertNotNil(lanes.schedulerBinding(on: 1))
+
+    let emptyEvacuation = KernelSchedulerEvacuation()
+    let local = try XCTUnwrap(lanes.withdrawEvacuatedScheduler(
+      on: 0, evacuation: emptyEvacuation, clock: clock, hardware: &hardware0))
+    XCTAssertTrue(local.mutation)
+    XCTAssertEqual(local.comparator, .idle(cancelled: true, uncertain: false))
+    XCTAssertNil(hardware0.programmed)
+    XCTAssertNil(lanes.schedulerBinding(on: 0))
+    let remote = try XCTUnwrap(lanes.withdrawEvacuatedSchedulerFromRemote(
+      on: 1, evacuation: emptyEvacuation, clock: clock, counter: 0))
+    XCTAssertTrue(remote.mutation)
+    XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
+    XCTAssertEqual(remote.need?.requiresKick, false)
+    XCTAssertEqual(hardware1.programmed, 200)
+    XCTAssertNil(lanes.schedulerBinding(on: 1))
+
+    let restored0 = try XCTUnwrap(lanes.restoreScheduler(on: 0))
+    let restored1 = try XCTUnwrap(lanes.restoreScheduler(on: 1))
+    let lane1 = try XCTUnwrap(lanes.lane(on: 1))
+    XCTAssertNil(lane1.pointee.programmedComparator)
+    XCTAssertEqual(restored0.cpu, 0)
+    XCTAssertEqual(restored1.cpu, 1)
+    XCTAssertEqual(lanes.schedulerBinding(on: 0), restored0)
+    XCTAssertEqual(lanes.schedulerBinding(on: 1), restored1)
+    XCTAssertEqual(lanes.restoreScheduler(on: 0), restored0)
+    XCTAssertNil(lanes.restoreScheduler(on: 2))
   }
 
   /// Timer-retention evidence is copied beside the governor's rows rather
@@ -941,6 +1043,23 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertNil(evacuated.1.firstFailure)
     XCTAssertEqual(evacuated.2, 1)
     XCTAssertEqual(evacuated.3, 1)
+
+    let deep = try XCTUnwrap(fixture.machine.run(cpu: 1) {
+      let occupied = try XCTUnwrap(
+        composition.withdrawEvacuatedOfflineDeepDeadline(0, evacuation: evacuated.0))
+      let withdrawn = try XCTUnwrap(
+        composition.withdrawEvacuatedOfflineDeepDeadline(0, evacuation: evacuated.1))
+      let restored = try XCTUnwrap(composition.restoreOfflineDeepDeadline(0))
+      return (occupied, withdrawn, restored)
+    })
+    XCTAssertFalse(deep.0.mutation)
+    guard case .remote(let remote) = deep.1 else {
+      return XCTFail("withdrawing CPU0 from CPU1 is the remote form")
+    }
+    XCTAssertTrue(remote.mutation)
+    XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
+    XCTAssertEqual(deep.2.cpu, 0)
+    XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), deep.2)
   }
 
   /// The hosted bridge does not merely convert numbers: it is the power

@@ -107,6 +107,25 @@ public func withdrawKernelSchedulerDeadlineSource(
   return lane.unregisterDeadlineSource(binding.key)
 }
 
+/// Restore a processor's scheduler registration after the CPU-offline
+/// transition that withdrew it. The architectural comparator may have lost
+/// its compare while the processor was off, and a foreign withdrawal path
+/// cannot have repaired it, so restoration first discards the lane's
+/// comparator belief. The next scheduler program therefore writes from the
+/// lane's proven center state rather than trusting a stale compare word. The
+/// new registration itself carries no scheduler wake until the processor's
+/// first settle publishes one.
+// Invariant: as the CPU-indexed registration form; the lane is serialized
+// with every other owner publication.
+@_semantics("tarwin.context.any")
+public func restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(
+  lane: inout DeepTimerLane, cpu: Int
+) -> KernelSchedulerDeepDeadlineBinding? {
+  guard kernelSchedulerDeepDeadlineToken(on: cpu) != nil else { return nil }
+  lane.noteComparatorHardwareLost()
+  return registerKernelSchedulerDeadlineSource(lane: &lane, cpu: cpu)
+}
+
 /// Publish the scheduler's already coalesced wake without touching the
 /// architectural comparator. Normal scheduler mutations use
 /// `programKernelSchedulerWake`, whose publication and comparator replanning
@@ -364,4 +383,160 @@ public func programKernelSchedulerWake<Hardware: DeepDeadlineTimerHardware>(
   return programKernelSchedulerWake(
     lane: &lane, source: binding.key, schedulerWake: schedulerWake,
     clock: clock, hardware: &hardware)
+}
+
+/// Publish the scheduler's coalesced wake from a CPU other than the lane
+/// owner and produce the owner-kick evidence inside the same serialized lane
+/// operation. The mutation is exactly the local publication; only the
+/// architectural comparator write is absent, because that hardware remains
+/// exclusive to the owning CPU. A wrong or dead key fails closed before the
+/// center changes and carries no evidence.
+// Invariant: `counter` is the publishing CPU's sample of the one admitted
+// counter epoch, taken under the lane serialization described by
+// `DeepTimerLane.publishDeadlineSourceAndRemoteNeed`.
+@_semantics("tarwin.context.any")
+public func publishKernelSchedulerWakeAndRemoteNeed(
+  lane: inout DeepTimerLane, source: DeepDeadlineKey,
+  schedulerWake: SchedulerWakeProgramming, clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard lane.deadlineSourceDomain(source) == .monotonic else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return lane.publishDeadlineSourceAndRemoteNeed(
+    source,
+    publication: kernelSchedulerDeepDeadlinePublication(schedulerWake),
+    clock: clock, counter: counter)
+}
+
+/// Identity-validated foreign-CPU scheduler publication. A binding whose
+/// registration was withdrawn, replaced or made for another source is false
+/// evidence before mutation; a live binding carries the exact post-mutation
+/// center root and comparator belief that decide whether the owning CPU must
+/// be kicked.
+// Invariant: as the key-taking form.
+@_semantics("tarwin.context.any")
+public func publishKernelSchedulerWakeAndRemoteNeed(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  schedulerWake: SchedulerWakeProgramming, clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard binding.isValid(in: lane) else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return publishKernelSchedulerWakeAndRemoteNeed(
+    lane: &lane, source: binding.key, schedulerWake: schedulerWake,
+    clock: clock, counter: counter)
+}
+
+/// Withdraw the scheduler source on its owning CPU and repair that CPU's
+/// comparator in the same serialized operation. The source owner must already
+/// have transferred every sleep timer and republished every slice or cluster
+/// wake that survives on other processors. Once the registration is gone the
+/// lane cannot wake for it, so the compare justified only by its window must
+/// not survive when later center evidence exists. Identity mismatch or an
+/// already dead registration mutates nothing and has no comparator evidence.
+// Invariant: as `DeepTimerLane.unregisterDeadlineSourceAndReplan`; the
+// hardware is the comparator of the CPU whose lane this is.
+@_semantics("tarwin.context.any")
+public func withdrawKernelSchedulerDeadlineSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  clock: SystemClocks, hardware: inout Hardware
+) -> DeepTimerReplanResult<Bool> {
+  guard binding.isValid(in: lane) else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  return lane.unregisterDeadlineSourceAndReplan(
+    binding.key, clock: clock, hardware: &hardware)
+}
+
+/// Interrupt-safe owning-CPU withdrawal and comparator repair. The mask
+/// begins before registration identity is validated and remains held through
+/// withdrawal and the one-shot program, so a comparator interrupt on the same
+/// CPU cannot consume or reprogram center state between those operations.
+/// The caller's exact ticket is restored even when the binding is rejected.
+/// Masking never serializes another CPU; foreign mutation uses the remote
+/// evidence form instead.
+// Invariant: as the unmasked form plus the mask/restore contract of
+// `DeepTimerLane.unregisterDeadlineSourceAndReplanInterrupts`.
+@_semantics("tarwin.context.any")
+public func withdrawKernelSchedulerDeadlineSourceAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  clock: SystemClocks, hardware: inout Hardware,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepTimerReplanResult<Bool> {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return withdrawKernelSchedulerDeadlineSourceAndReplan(
+    lane: &lane, binding: binding, clock: clock, hardware: &hardware)
+}
+
+/// Withdraw the scheduler source from a CPU other than the lane owner and
+/// produce exact post-withdrawal owner-kick evidence before the serialized
+/// operation ends. Removal cannot make a concrete deadline earlier, so the
+/// answer is ordinarily quiet; unavailable evidence and fail-closed clock
+/// conversion remain explicit rather than being dropped with the source.
+/// Identity mismatch or an already dead registration mutates nothing and
+/// carries no evidence.
+// Invariant: as `DeepTimerLane.unregisterDeadlineSourceAndRemoteNeed`.
+@_semantics("tarwin.context.any")
+public func withdrawKernelSchedulerDeadlineSourceAndRemoteNeed(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard binding.isValid(in: lane) else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return lane.unregisterDeadlineSourceAndRemoteNeed(
+    binding.key, clock: clock, counter: counter)
+}
+
+/// Whether one evacuation report is the exact empty-processor evidence needed
+/// before a scheduler center registration can be withdrawn. An incomplete
+/// scan is not empty evidence even when a bounded pass happened to count no
+/// remainder in the window it inspected.
+@_semantics("tarwin.context.any")
+public func kernelSchedulerEvacuationEmptiedProcessor(
+  _ evacuation: KernelSchedulerEvacuation
+) -> Bool {
+  evacuation.remainingThreads == 0 && evacuation.remainingTimers == 0
+    && !evacuation.scanIncomplete
+}
+
+/// Owning-CPU scheduler-source withdrawal gated on exact evacuation evidence.
+/// The registration is removed only when the report proves no resident thread
+/// or sleep timer remains on the processor; otherwise the center keeps the
+/// registration that may still carry their wake. This ordering prevents a
+/// hotplug continuation from disconnecting the lane while migrated or
+/// unmigrated work still depends on it. Refusal mutates nothing and has no
+/// comparator evidence.
+// Invariant: as `withdrawKernelSchedulerDeadlineSourceAndReplan`.
+@_semantics("tarwin.context.any")
+public func withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  evacuation: KernelSchedulerEvacuation, clock: SystemClocks,
+  hardware: inout Hardware
+) -> DeepTimerReplanResult<Bool> {
+  guard kernelSchedulerEvacuationEmptiedProcessor(evacuation) else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  return withdrawKernelSchedulerDeadlineSourceAndReplan(
+    lane: &lane, binding: binding, clock: clock, hardware: &hardware)
+}
+
+/// Foreign-CPU form of evacuation-gated scheduler withdrawal. This is the
+/// hotplug controller's operation once the outgoing processor is quiescent:
+/// it cannot program the absent owner's architectural comparator, but it can
+/// remove the proven-empty registration and return exact center evidence for
+/// any kick the platform still owes. Work left behind or an incomplete scan
+/// mutates nothing.
+// Invariant: as `withdrawKernelSchedulerDeadlineSourceAndRemoteNeed`.
+@_semantics("tarwin.context.any")
+public func withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
+  lane: inout DeepTimerLane, binding: KernelSchedulerDeepDeadlineBinding,
+  evacuation: KernelSchedulerEvacuation, clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard kernelSchedulerEvacuationEmptiedProcessor(evacuation) else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return withdrawKernelSchedulerDeadlineSourceAndRemoteNeed(
+    lane: &lane, binding: binding, clock: clock, counter: counter)
 }

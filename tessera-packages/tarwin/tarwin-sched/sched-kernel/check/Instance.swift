@@ -189,8 +189,42 @@ public func checkDeepSchedulerIdentityBindingInstance(
   {
     seen &+= 32
   }
-  if unsafe withdrawKernelSchedulerDeadlineSource(lane: &lane.pointee, binding: binding) {
-    seen &+= 64
+  let remote = unsafe publishKernelSchedulerWakeAndRemoteNeed(
+    lane: &lane.pointee, binding: binding, schedulerWake: .atMonotonic(80),
+    clock: clocks.pointee, counter: checkCounter())
+  if remote.mutation { seen &+= 64 }
+  if let need = remote.need {
+    if need.uncertain { seen &+= 128 }
+    switch need.action {
+    case .none: break
+    case .program(let counter): seen &+= counter
+    case .reprogramEarlier(let counter, let programmed): seen &+= counter &+ programmed
+    case .drainNow: seen &+= 256
+    case .conversionUnavailable(let boot): seen &+= boot
+    case .clockUnreadable: seen &+= 512
+    }
+  }
+  var incompleteEvacuation = KernelSchedulerEvacuation()
+  incompleteEvacuation.scanIncomplete = true
+  let gatedRefusal = unsafe withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
+    lane: &lane.pointee, binding: binding, evacuation: incompleteEvacuation,
+    clock: clocks.pointee, hardware: &hardware)
+  if gatedRefusal.mutation { seen &+= 1_024 }
+  if kernelSchedulerEvacuationEmptiedProcessor(incompleteEvacuation) { seen &+= 2_048 }
+  let withdrawn = unsafe withdrawKernelSchedulerDeadlineSourceAndReplanInterrupts(
+    lane: &lane.pointee, binding: binding, clock: clocks.pointee, hardware: &hardware,
+    mask: { checkMask() }, restore: { checkRestore($0) })
+  if withdrawn.mutation { seen &+= 4_096 }
+  if withdrawn.comparator != nil { seen &+= 8_192 }
+  if let replacement = unsafe restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(
+    lane: &lane.pointee, cpu: cpu)
+  {
+    let emptyEvacuation = KernelSchedulerEvacuation()
+    let remoteWithdrawal = unsafe withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
+      lane: &lane.pointee, binding: replacement, evacuation: emptyEvacuation,
+      clock: clocks.pointee, counter: checkCounter())
+    if remoteWithdrawal.mutation { seen &+= 16_384 }
+    if remoteWithdrawal.need?.requiresKick == true { seen &+= 32_768 }
   }
   return seen
 }
@@ -395,6 +429,12 @@ public func checkSchedulerInstance(
     {
       seen += UInt64(evacuation.migratedThreads)
       seen += UInt64(evacuation.migratedTimers)
+      if let withdrawal = unsafe scheduler.withdrawEvacuatedOfflineDeepDeadline(
+        0, evacuation: evacuation)
+      {
+        seen += withdrawal.mutation ? 2 : 1
+      }
+      if unsafe scheduler.restoreOfflineDeepDeadline(0) != nil { seen += 1 }
     }
     _ = scheduler.setOnline(0, true)
   }

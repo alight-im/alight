@@ -3,6 +3,12 @@ import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
 
+/// The hosted name of the scheduler's serialized deep-deadline withdrawal
+/// evidence. Which case applies is decided by the CPU executing the hotplug
+/// operation: only the lane owner may write its architectural comparator,
+/// while a foreign CPU receives exact owner-kick evidence.
+public typealias HostedKernelSchedulerDeepWithdrawal = KernelSchedulerDeepDeadlineWithdrawal
+
 /// The pinned bytes of one composed scheduler. This non-generic owner is
 /// what an idle CPU closure retains: the composition's generic owner type is
 /// only static kernel wiring and need not cross the CPU boundary.
@@ -236,6 +242,32 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// machine does not have.
   public func evacuateOffline(_ cpu: Int) -> KernelSchedulerEvacuation? {
     scheduler.evacuateOffline(cpu, threads: evacuationScanStorage.threads)
+  }
+
+  /// Withdraw the deep scheduler registration of a processor after a bounded
+  /// evacuation pass has proved it empty. When this operation executes on the
+  /// outgoing processor itself the owner form repairs that processor's
+  /// comparator before returning; otherwise the foreign form cannot touch the
+  /// absent owner's hardware and instead carries the exact kick evidence
+  /// sampled with the removal. Nil means the owner has no deep lane
+  /// composition or the CPU or key identity is invalid.
+  public func withdrawEvacuatedOfflineDeepDeadline(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation
+  ) -> HostedKernelSchedulerDeepWithdrawal? {
+    scheduler.withdrawEvacuatedOfflineDeepDeadline(cpu, evacuation: evacuation)
+  }
+
+  /// Restore one processor's scheduler registration as it returns from the
+  /// offline transition. Restoration registers a new center generation when
+  /// withdrawal killed the old one and discards comparator belief that the
+  /// powered-down architectural timer may no longer have. The first settle of
+  /// the returning processor publishes whatever wake its restored scheduler
+  /// owns.
+  @discardableResult
+  public func restoreOfflineDeepDeadline(
+    _ cpu: Int
+  ) -> KernelSchedulerDeepDeadlineBinding? {
+    scheduler.restoreOfflineDeepDeadline(cpu)
   }
 
   /// Start every secondary processor through the machine's start firmware

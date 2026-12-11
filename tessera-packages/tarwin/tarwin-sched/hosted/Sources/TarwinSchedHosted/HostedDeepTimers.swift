@@ -50,7 +50,12 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   public let centerSlotsPerCPU: Int
 
   private let lanes: UnsafeMutablePointer<DeepTimerLane>
-  private var schedulerSources: [DeepDeadlineKey] = []
+  /// One independently stored key per CPU. Pinned elements avoid a Swift
+  /// array value whose whole-property mutation would make simultaneous
+  /// hotplug restoration and another CPU's scheduler publication a data race
+  /// even when they name different processors. Each element is still mutated
+  /// only under the hotplug serialization that owns that processor transition.
+  private let schedulerSourceStorage: UnsafeMutableBufferPointer<DeepDeadlineKey?>
   private var initializedLanes = 0
   private var monotonicStorage: [UnsafeMutableBufferPointer<TimerSlot>] = []
   private var bootStorage: [UnsafeMutableBufferPointer<TimerSlot>] = []
@@ -71,6 +76,8 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     self.timerSlotsPerCPU = timerSlotsPerCPU
     self.centerSlotsPerCPU = centerSlotsPerCPU
     lanes = UnsafeMutablePointer<DeepTimerLane>.allocate(capacity: cpuCount)
+    schedulerSourceStorage = .allocate(capacity: cpuCount)
+    schedulerSourceStorage.initialize(repeating: nil)
 
     var complete = false
     defer {
@@ -98,7 +105,7 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
         let scheduler = registerKernelSchedulerDeadlineSource(
           lane: &lane, cpu: cpu)
       else { return nil }
-      schedulerSources.append(scheduler.key)
+      schedulerSourceStorage[cpu] = scheduler.key
       lanes.advanced(by: cpu).initialize(to: consume lane)
       initializedLanes += 1
     }
@@ -112,6 +119,8 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
       lanes.advanced(by: index).deinitialize(count: 1)
     }
     lanes.deallocate()
+    schedulerSourceStorage.deinitialize()
+    schedulerSourceStorage.deallocate()
     for buffer in monotonicStorage {
       buffer.deinitialize()
       buffer.deallocate()
@@ -140,15 +149,72 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   /// exact scheduler token; callers never have to trust a bare same-domain
   /// key as scheduler evidence.
   public func schedulerBinding(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
-    guard cpu >= 0, cpu < schedulerSources.count,
+    guard cpu >= 0, cpu < schedulerSourceStorage.count,
+      let key = schedulerSourceStorage[cpu],
       let lane = lane(on: cpu)
     else { return nil }
     return KernelSchedulerDeepDeadlineBinding(
-      cpu: cpu, key: schedulerSources[cpu], lane: lane.pointee)
+      cpu: cpu, key: key, lane: lane.pointee)
   }
 
   /// The scheduler's center registration in one CPU's lane.
   public func schedulerSource(on cpu: Int) -> DeepDeadlineKey? {
     schedulerBinding(on: cpu)?.key
+  }
+
+  /// Withdraw the scheduler registration of an evacuated CPU on that CPU and
+  /// repair its comparator in the same operation. Nil means the CPU is absent
+  /// or its stored registration no longer proves the scheduler identity; a
+  /// non-nil false mutation means the evacuation report does not prove the
+  /// processor empty. The stored key intentionally remains in place after a
+  /// successful withdrawal as the dead generation this CPU used, never as
+  /// evidence that can be republished.
+  public func withdrawEvacuatedScheduler<Hardware: DeepDeadlineTimerHardware>(
+    on cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool>? {
+    guard let binding = schedulerBinding(on: cpu), let lane = lane(on: cpu)
+    else { return nil }
+    return withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
+      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+      clock: clock, hardware: &hardware)
+  }
+
+  /// Foreign-CPU form of evacuated scheduler withdrawal. The hotplug
+  /// controller cannot write an absent owner's architectural comparator, so
+  /// the exact center evidence is returned for the platform's kick decision
+  /// rather than silently dropping uncertainty or conversion failure.
+  public func withdrawEvacuatedSchedulerFromRemote(
+    on cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    guard let binding = schedulerBinding(on: cpu), let lane = lane(on: cpu)
+    else { return nil }
+    return withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
+      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+      clock: clock, counter: counter)
+  }
+
+  /// Restore one CPU's scheduler registration after a withdrawn lane returns
+  /// to service. If the existing stored key is still live and identity-valid
+  /// it is reused; otherwise a new center generation is registered under the
+  /// same processor token and replaces the dead stored key. Nil means the CPU
+  /// is absent or the fixed center cannot accept the replacement. The new
+  /// registration carries no wake until the CPU's first scheduler settle
+  /// publishes it. A replacement registration also discards the lane's
+  /// comparator belief: evacuation withdrawal is part of a CPU-offline
+  /// transition, after which hardware may have lost the compare even when the
+  /// remote withdrawal path could not touch it. The next program therefore
+  /// writes from proven center state instead of trusting a stale word.
+  @discardableResult
+  public func restoreScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    guard cpu >= 0, cpu < schedulerSourceStorage.count, let lane = lane(on: cpu)
+    else { return nil }
+    if let live = schedulerBinding(on: cpu) { return live }
+    guard let replacement = restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(
+      lane: &lane.pointee, cpu: cpu)
+    else { return nil }
+    schedulerSourceStorage[cpu] = replacement.key
+    return replacement
   }
 }

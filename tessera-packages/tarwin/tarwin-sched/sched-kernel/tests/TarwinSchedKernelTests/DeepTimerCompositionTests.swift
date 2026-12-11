@@ -309,6 +309,213 @@ final class DeepTimerCompositionTests: XCTestCase {
     }
   }
 
+  func testRemoteSchedulerPublicationCarriesExactOwnerKickEvidence() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(500),
+          clock: clock, hardware: &hardware),
+        .programmed(500))
+      XCTAssertEqual(hardware.programmed, 500)
+      let programs = hardware.programs
+
+      let remote = publishKernelSchedulerWakeAndRemoteNeed(
+        lane: &lane, binding: binding, schedulerWake: .atMonotonic(100),
+        clock: clock, counter: 0)
+
+      XCTAssertTrue(remote.mutation)
+      XCTAssertEqual(
+        remote.need?.action, .reprogramEarlier(counter: 100, programmed: 500))
+      XCTAssertEqual(remote.need?.uncertain, false)
+      XCTAssertEqual(remote.need?.requiresKick, true)
+      XCTAssertEqual(hardware.programs, programs)
+      XCTAssertEqual(hardware.programmed, 500)
+
+      XCTAssertTrue(withdrawKernelSchedulerDeadlineSource(lane: &lane, binding: binding))
+      let dead = publishKernelSchedulerWakeAndRemoteNeed(
+        lane: &lane, binding: binding, schedulerWake: .atMonotonic(50),
+        clock: clock, counter: 0)
+      XCTAssertFalse(dead.mutation)
+      XCTAssertNil(dead.need)
+    }
+  }
+
+  func testSchedulerWithdrawalRepairsTheOwningComparatorBeforeReturning() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let timerObjects = try XCTUnwrap(lane.registerDeadlineSource(token: 8, domain: .monotonic))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      XCTAssertTrue(lane.publishDeadlineSource(timerObjects, publication: .windowEnd(300)))
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(100),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      XCTAssertEqual(hardware.programmed, 100)
+
+      let withdrawn = withdrawKernelSchedulerDeadlineSourceAndReplan(
+        lane: &lane, binding: binding, clock: clock, hardware: &hardware)
+
+      XCTAssertTrue(withdrawn.mutation)
+      XCTAssertEqual(withdrawn.comparator, .armed(counter: 300, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 300)
+      XCTAssertFalse(binding.isValid(in: lane))
+
+      let repeated = withdrawKernelSchedulerDeadlineSourceAndReplan(
+        lane: &lane, binding: binding, clock: clock, hardware: &hardware)
+      XCTAssertFalse(repeated.mutation)
+      XCTAssertNil(repeated.comparator)
+      XCTAssertEqual(hardware.programmed, 300)
+    }
+  }
+
+  func testRemoteSchedulerWithdrawalIsQuietWhenRemovalCannotMakeWakeEarlier() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let timerObjects = try XCTUnwrap(lane.registerDeadlineSource(token: 8, domain: .monotonic))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      XCTAssertTrue(lane.publishDeadlineSource(timerObjects, publication: .windowEnd(300)))
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(100),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+
+      let remote = withdrawKernelSchedulerDeadlineSourceAndRemoteNeed(
+        lane: &lane, binding: binding, clock: clock, counter: 0)
+
+      XCTAssertTrue(remote.mutation)
+      XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
+      XCTAssertEqual(remote.need?.uncertain, false)
+      XCTAssertEqual(remote.need?.requiresKick, false)
+      XCTAssertEqual(hardware.programmed, 100)
+      XCTAssertFalse(binding.isValid(in: lane))
+
+      let repeated = withdrawKernelSchedulerDeadlineSourceAndRemoteNeed(
+        lane: &lane, binding: binding, clock: clock, counter: 0)
+      XCTAssertFalse(repeated.mutation)
+      XCTAssertNil(repeated.need)
+
+      XCTAssertEqual(lane.programmedComparator, 100)
+      XCTAssertNil(restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(lane: &lane, cpu: -1))
+      XCTAssertEqual(lane.programmedComparator, 100)
+      let restored = try XCTUnwrap(
+        restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(lane: &lane, cpu: 0))
+      XCTAssertNil(lane.programmedComparator)
+      XCTAssertEqual(restored.cpu, 0)
+      XCTAssertTrue(restored.isValid(in: lane))
+    }
+  }
+
+  func testEvacuationEvidenceGatesOwningSchedulerWithdrawal() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(100),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      var evacuation = KernelSchedulerEvacuation()
+      evacuation.remainingThreads = 1
+
+      let occupied = withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
+        lane: &lane, binding: binding, evacuation: evacuation,
+        clock: clock, hardware: &hardware)
+      XCTAssertFalse(occupied.mutation)
+      XCTAssertNil(occupied.comparator)
+      XCTAssertTrue(binding.isValid(in: lane))
+      XCTAssertEqual(hardware.programmed, 100)
+
+      evacuation.remainingThreads = 0
+      evacuation.scanIncomplete = true
+      XCTAssertFalse(kernelSchedulerEvacuationEmptiedProcessor(evacuation))
+      let partialScan = withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
+        lane: &lane, binding: binding, evacuation: evacuation,
+        clock: clock, hardware: &hardware)
+      XCTAssertFalse(partialScan.mutation)
+      XCTAssertTrue(binding.isValid(in: lane))
+
+      evacuation.scanIncomplete = false
+      XCTAssertTrue(kernelSchedulerEvacuationEmptiedProcessor(evacuation))
+      let empty = withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
+        lane: &lane, binding: binding, evacuation: evacuation,
+        clock: clock, hardware: &hardware)
+      XCTAssertTrue(empty.mutation)
+      XCTAssertEqual(empty.comparator, .idle(cancelled: true, uncertain: false))
+      XCTAssertNil(hardware.programmed)
+      XCTAssertFalse(binding.isValid(in: lane))
+    }
+  }
+
+  func testEvacuationEvidenceGatesRemoteSchedulerWithdrawal() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(100),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      var evacuation = KernelSchedulerEvacuation()
+      evacuation.remainingTimers = 1
+
+      let occupied = withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
+        lane: &lane, binding: binding, evacuation: evacuation, clock: clock, counter: 0)
+      XCTAssertFalse(occupied.mutation)
+      XCTAssertNil(occupied.need)
+      XCTAssertTrue(binding.isValid(in: lane))
+      XCTAssertEqual(hardware.programmed, 100)
+
+      evacuation.remainingTimers = 0
+      let empty = withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
+        lane: &lane, binding: binding, evacuation: evacuation, clock: clock, counter: 0)
+      XCTAssertTrue(empty.mutation)
+      XCTAssertEqual(empty.need?.action, DeepRemoteComparatorAction.none)
+      XCTAssertEqual(empty.need?.requiresKick, false)
+      XCTAssertFalse(binding.isValid(in: lane))
+    }
+  }
+
+  func testInterruptSafeSchedulerWithdrawalRestoresTheTicketAfterReplanning() throws {
+    try withLane { lane in
+      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+      XCTAssertEqual(
+        programKernelSchedulerWake(
+          lane: &lane, binding: binding, schedulerWake: .atMonotonic(100),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      var maskCalls = 0
+      var restored = [UInt64]()
+
+      let withdrawn = withdrawKernelSchedulerDeadlineSourceAndReplanInterrupts(
+        lane: &lane, binding: binding, clock: clock, hardware: &hardware,
+        mask: {
+          maskCalls += 1
+          return 0x5a
+        },
+        restore: { restored.append($0) })
+
+      XCTAssertTrue(withdrawn.mutation)
+      XCTAssertEqual(withdrawn.comparator, .idle(cancelled: true, uncertain: false))
+      XCTAssertNil(hardware.programmed)
+      XCTAssertEqual(maskCalls, 1)
+      XCTAssertEqual(restored, [0x5a])
+    }
+  }
+
   /// Publish the scheduler's one coalesced source beside a full fixed center.
   /// The operation repairs indexed heaps only; it never scans timer-object or
   /// thread queues, so the measurement is a function of the fixed center

@@ -548,6 +548,23 @@ public protocol HostedKernelSchedulerOwner {
   static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey?
   /// The kernel clock object of the same counter epoch as the hosted machine.
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>?
+  /// Withdraw an evacuated processor's scheduler registration on that
+  /// processor and repair its comparator in the same serialized operation.
+  /// Nil means the owner composed no lane or the stored key no longer proves
+  /// the scheduler identity.
+  static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>?
+  /// Foreign-CPU form of evacuated scheduler withdrawal, carrying the exact
+  /// owner-kick evidence sampled with the removal.
+  static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>?
+  /// Restore a processor's scheduler registration after the CPU-offline
+  /// transition that withdrew it, discarding any comparator belief hardware
+  /// may have lost while off.
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding?
   /// The processor's section 12.11 target meter, when it has one.
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter?
   /// Whether two threads share one address space for the target meter's
@@ -587,6 +604,16 @@ extension HostedKernelSchedulerOwner {
   public static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? { nil }
   public static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? { nil }
   public static func deepTimerClocks() -> UnsafePointer<SystemClocks>? { nil }
+  public static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>? { nil }
+  public static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? { nil }
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    nil
+  }
 
   /// A composition with no process-energy objects keeps the exact scheduling
   /// boundary without charging energy. Supplying a run book and model together
@@ -1086,6 +1113,28 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
     var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
     return finishKernelSchedulerComparatorInterrupt(
       lane: &lane.pointee, clock: clocks.pointee, hardware: &hardware)
+  }
+
+  /// The hosted owner carries the pinned lanes and stable scheduler keys; the
+  /// scheduler supplies the serialization and chooses owner-local versus
+  /// foreign withdrawal before these hooks run.
+  public static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>? {
+    Owner.withdrawEvacuatedDeepTimerSchedulerOnOwner(
+      cpu, evacuation: evacuation, clock: clock)
+  }
+
+  public static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    Owner.withdrawEvacuatedDeepTimerSchedulerFromRemote(
+      cpu, evacuation: evacuation, clock: clock, counter: counter)
+  }
+
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    Owner.restoreDeepTimerScheduler(on: cpu)
   }
 
   public static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {

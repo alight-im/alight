@@ -1,6 +1,7 @@
 import TarwinSched
 import TarwinSchedEnergy
 import TarwinTime
+import TarwinTimeDeep
 
 /// What the scheduler keeps in each thread. The thread's owner embeds one in
 /// the thread and never writes it; everything in it is read and written
@@ -150,6 +151,35 @@ public protocol KernelSchedulerPlatform {
   static func publishWake(
     on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
   ) -> KernelSchedulerWakeResult
+
+  /// Withdraw an evacuated processor's scheduler registration on that
+  /// processor and repair its comparator in the same serialized deep-lane
+  /// operation. The scheduler invokes this only under its lock, which is the
+  /// serialization domain of scheduler-source publication. Nil means the
+  /// platform composed no lane or the stored key no longer proves scheduler
+  /// identity; the direct-comparator default has no registration to remove.
+  @_semantics("tarwin.context.any")
+  static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>?
+
+  /// Foreign-CPU form of evacuated scheduler withdrawal. The platform cannot
+  /// write the absent owner's architectural comparator and therefore returns
+  /// the exact center evidence sampled inside the same serialized lane
+  /// operation. The scheduler invokes it under the same lock as scheduler
+  /// publication.
+  @_semantics("tarwin.context.any")
+  static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>?
+
+  /// Restore a processor's scheduler registration after the CPU-offline
+  /// transition that withdrew it, discarding comparator belief hardware may
+  /// have lost while off. Called under the scheduler lock before the CPU is
+  /// made visible to placement again.
+  @_semantics("tarwin.context.any")
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding?
 
   /// Switch this processor's registers from one thread to another; thread
   /// zero is the processor's idle context. Returns in the context of
@@ -419,6 +449,24 @@ extension KernelSchedulerPlatform {
     on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     programWake(on: cpu, schedulerWake: schedulerWake, at: now)
+  }
+
+  /// A direct-comparator composition has no deadline-center registration
+  /// whose ownership must move through hotplug.
+  @_semantics("tarwin.context.any")
+  public static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>? { nil }
+
+  @_semantics("tarwin.context.any")
+  public static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? { nil }
+
+  @_semantics("tarwin.context.any")
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    nil
   }
 
   @_semantics("tarwin.context.any")

@@ -1,4 +1,5 @@
 import TarwinSched
+import TarwinTimeDeep
 
 // Evacuation of a processor taken out of placement, as a kernel runs it
 // (Tarwin.md sections 12.6 and 12.8). The hotplug path first takes the
@@ -39,6 +40,25 @@ public struct KernelSchedulerEvacuation: Equatable, Sendable {
   public var firstTimerFailure: UInt64 = 0
 
   public init() {}
+}
+
+/// The serialized withdrawal evidence of one evacuated processor's scheduler
+/// deadline registration. Which case applies is decided by the CPU executing
+/// the hotplug operation: only the lane owner may write its architectural
+/// comparator, while a foreign CPU receives exact owner-kick evidence.
+public enum KernelSchedulerDeepDeadlineWithdrawal {
+  case owner(DeepTimerReplanResult<Bool>)
+  case remote(DeepTimerRemoteResult<Bool>)
+
+  /// Whether the center registration was removed. False preserves every lane
+  /// publication because the evacuation evidence or positive scheduler
+  /// identity did not permit withdrawal.
+  public var mutation: Bool {
+    switch self {
+    case .owner(let result): return result.mutation
+    case .remote(let result): return result.mutation
+    }
+  }
 }
 
 extension KernelScheduler {
@@ -153,5 +173,55 @@ extension KernelScheduler {
     settle(here)
     leave(mask)
     return result
+  }
+
+  /// Withdraw an evacuated processor's scheduler deadline-center registration
+  /// under the same scheduler lock that serializes every scheduler-source
+  /// publication. This ordering is the scheduler-source race-freedom proof of
+  /// hotplug: a settle cannot publish through the old key after removal, and
+  /// withdrawal cannot sample center evidence from a different scheduler-source
+  /// mutation. The platform hook remains responsible for the lane-wide
+  /// serialization that excludes concurrently in-flight foreign subsystem
+  /// publications. The owner
+  /// form is selected only when the operation executes on the outgoing CPU;
+  /// otherwise the platform cannot write that CPU's architectural comparator
+  /// and the remote result carries the exact kick evidence. Nil means the CPU
+  /// is absent or the platform has no valid scheduler registration to act on.
+  @_semantics("tarwin.context.any")
+  public func withdrawEvacuatedOfflineDeepDeadline(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation
+  ) -> KernelSchedulerDeepDeadlineWithdrawal? {
+    guard cpu >= 0, cpu < cpuCount else { return nil }
+    let mask = enter()
+    let here = Platform.currentCPU()
+    let withdrawal: KernelSchedulerDeepDeadlineWithdrawal?
+    if here == cpu {
+      withdrawal = Platform.withdrawEvacuatedDeepTimerSchedulerOnOwner(
+        cpu, evacuation: evacuation, clock: clocks.pointee).map { .owner($0) }
+    } else {
+      withdrawal = Platform.withdrawEvacuatedDeepTimerSchedulerFromRemote(
+        cpu, evacuation: evacuation, clock: clocks.pointee,
+        counter: Platform.counterTicks()).map { .remote($0) }
+    }
+    leave(mask)
+    return withdrawal
+  }
+
+  /// Restore one processor's scheduler registration as it returns from the
+  /// offline transition. Registration is serialized with scheduler-source
+  /// publication by the same lock; the platform discards comparator belief
+  /// hardware may have lost while powered down. Placement remains closed here:
+  /// the hotplug path reopens it only after this positive identity exists, and
+  /// the returning processor's first settle publishes whatever wake it owns.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func restoreOfflineDeepDeadline(
+    _ cpu: Int
+  ) -> KernelSchedulerDeepDeadlineBinding? {
+    guard cpu >= 0, cpu < cpuCount else { return nil }
+    let mask = enter()
+    let binding = Platform.restoreDeepTimerScheduler(on: cpu)
+    leave(mask)
+    return binding
   }
 }
