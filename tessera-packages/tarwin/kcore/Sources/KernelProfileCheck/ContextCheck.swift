@@ -1053,6 +1053,151 @@ public struct KernelContextChecker {
     return result
   }
 
+  /// Function bodies named by the root provenance of `value` itself. Unlike
+  /// `applicationTargetSymbols`, captures and aggregate elements are not
+  /// alternatives of the value being applied. They are inputs to the body the
+  /// root names, a distinction parameter binding needs when a partial
+  /// application carries a closure into a helper or reabstraction thunk.
+  private func rootApplicationTargetSymbols(of value: SILValue, in function: SILFunction) -> [String] {
+    var result: [String] = []
+    var origins = value.provenanceOrigins
+    if let indirect = value.indirectOrigin, !origins.contains(indirect) {
+      origins.append(indirect)
+    }
+    for origin in origins {
+      let targets: [String]
+      switch origin {
+      case .function(let target):
+        targets = [target]
+      case .witness(let key, let type):
+        targets = witnessTargets(key: key, type: type, in: function)
+      case .classMethod(let key):
+        targets = program.classMethods[key] ?? []
+      case .parameter, .unknown:
+        targets = []
+      }
+      for target in targets where !result.contains(target) { result.append(target) }
+    }
+    return result
+  }
+
+  /// Least fixed point of the function bodies each entry parameter may
+  /// representationally be. Ordinary call edges bind arguments exactly by
+  /// position. Captures of a partial application are seeded against the root
+  /// body's trailing entry parameters: SIL partial application saturates the
+  /// parameter list from its end, and the eventual application of the partial
+  /// object enters that body with those captures rather than passing them
+  /// through the later call site. Reverse forwarding edges and applications
+  /// whose callee is itself a parameter then propagate bindings through
+  /// higher-order adapters in one positional lattice.
+  private func parameterFunctionBindings() -> [ParameterUseKey: Set<String>] {
+    var bindings: [ParameterUseKey: Set<String>] = [:]
+    var edges: Set<ParameterForwardEdge> = []
+    var dependents: [ParameterUseKey: [ParameterForwardEdge]] = [:]
+    var parameterCallees: [ParameterUseKey: [(source: String, callee: SILValue, arguments: [SILValue])]] = [:]
+    var work: [ParameterUseKey] = []
+
+    func addBindings(_ targets: Set<String>, to key: ParameterUseKey) {
+      guard !targets.isEmpty else { return }
+      var inherited = bindings[key] ?? []
+      let count = inherited.count
+      inherited.formUnion(targets)
+      guard inherited.count != count else { return }
+      bindings[key] = inherited
+      work.append(key)
+    }
+
+    func bind(
+      _ argument: SILValue,
+      from source: SILFunction,
+      to target: String,
+      position: Int
+    ) {
+      let key = ParameterUseKey(function: target, position: position)
+      // Binding is about every body this value can make reachable after the
+      // callee destructures or reinvokes it, not only the root object. Exact
+      // aggregate and capture provenance therefore contributes its nested
+      // function alternatives here; the root-only resolver remains what names
+      // the body entered by the application instruction itself.
+      addBindings(Set(applicationTargetSymbols(of: argument, in: source)), to: key)
+      for callerPosition in Self.transitiveParameterPositions(of: argument) {
+        let edge = ParameterForwardEdge(
+          caller: source.symbol, callerPosition: callerPosition,
+          callee: target, calleePosition: position)
+        guard edges.insert(edge).inserted else { continue }
+        dependents[ParameterUseKey(function: edge.caller, position: edge.callerPosition), default: []]
+          .append(edge)
+        let callerKey = ParameterUseKey(function: edge.caller, position: edge.callerPosition)
+        if bindings[callerKey]?.isEmpty == false { work.append(callerKey) }
+      }
+    }
+
+    func seedCaptures(of value: SILValue, in source: SILFunction) {
+      var pending = [value]
+      var seen: Set<Int> = []
+      while let current = pending.popLast() {
+        if current.provenanceID >= 0, !seen.insert(current.provenanceID).inserted {
+          continue
+        }
+        if !current.captures.isEmpty {
+          for target in rootApplicationTargetSymbols(of: current, in: source) {
+            guard let targetFunction = program.functions[target],
+              targetFunction.entryParameters.count >= current.captures.count
+            else { continue }
+            let firstCapturePosition = targetFunction.entryParameters.count - current.captures.count
+            for (index, capture) in current.captures.enumerated() {
+              bind(capture, from: source, to: target, position: firstCapturePosition + index)
+            }
+          }
+        }
+        pending.append(contentsOf: current.captures)
+        if let elements = current.elements { pending.append(contentsOf: elements) }
+      }
+    }
+
+    for (_, function) in program.functions where function.hasBody {
+      for case .apply(let callee, let arguments, _) in function.events {
+        seedCaptures(of: callee, in: function)
+        for argument in arguments { seedCaptures(of: argument, in: function) }
+        for position in Self.transitiveParameterPositions(of: callee) {
+          let key = ParameterUseKey(function: function.symbol, position: position)
+          parameterCallees[key, default: []].append((source: function.symbol, callee: callee, arguments: arguments))
+        }
+        for target in rootApplicationTargetSymbols(of: callee, in: function) {
+          guard let targetFunction = program.functions[target] else { continue }
+          for (position, argument) in arguments.enumerated()
+          where position < targetFunction.entryParameters.count {
+            bind(argument, from: function, to: target, position: position)
+          }
+        }
+      }
+    }
+
+    while let key = work.popLast() {
+      guard let targets = bindings[key], !targets.isEmpty else { continue }
+      for edge in dependents[key] ?? [] {
+        addBindings(targets, to: ParameterUseKey(function: edge.callee, position: edge.calleePosition))
+      }
+      // A parameter may itself be the applied value. Once a body is bound at
+      // that position, the application instruction is an ordinary positional
+      // call into that body. This is the same least fixed point rather than a
+      // second approximation: routing a function through a parameter callee
+      // can expose further forwarding edges, which in turn bind further
+      // concrete bodies.
+      for use in parameterCallees[key] ?? [] {
+        guard let source = program.functions[use.source] else { continue }
+        for target in targets {
+          guard let targetFunction = program.functions[target] else { continue }
+          for (position, argument) in use.arguments.enumerated()
+          where position < targetFunction.entryParameters.count {
+            bind(argument, from: source, to: target, position: position)
+          }
+        }
+      }
+    }
+    return bindings
+  }
+
   /// Least fixed point of the entry parameters each function may invoke in
   /// its dynamic extent. A direct use is an application whose callee carries
   /// the parameter's positional provenance. Forwarding edges are exact by
@@ -1484,6 +1629,7 @@ public struct KernelContextChecker {
     var selfRecursive: Set<String> = []
     var next = 0
     var result: [KernelDiagnostic] = []
+    let parameterBindings = parameterFunctionBindings()
 
     // A closure is part of the function it is written in: what it calls,
     // that function calls.
@@ -1492,7 +1638,8 @@ public struct KernelContextChecker {
       var bodies = [symbol]
       var seen: Set<String> = [symbol]
       while let body = bodies.popLast() {
-        for event in program.functions[body]?.events ?? [] {
+        guard let bodyFunction = program.functions[body] else { continue }
+        for event in bodyFunction.events {
           switch event {
           case .reference(let target, _):
             if let callee = program.functions[target], callee.hasBody,
@@ -1500,54 +1647,66 @@ public struct KernelContextChecker {
             {
               bodies.append(target)
             }
-          case .apply(let callee, _, _):
+          case .apply(let callee, let arguments, _):
             // A closed Embedded Swift program names every witness-table and
             // vtable implementation a dynamic dispatch can reach. Those edges
             // are as real for recursion as a direct function_ref; omitting
             // them would make dispatch a way to hide an unbounded cycle from
-            // TARWIN-K0002.
+            // TARWIN-K0002. A locally formed or partially applied value names
+            // the root body its application enters. Captured function values
+            // are not additional targets of this instruction; the positional
+            // binding fixed point gives them to the body that receives them.
+            let calleeTargets = rootApplicationTargetSymbols(of: callee, in: bodyFunction)
             var targets: [String] = []
             var targetSeen: Set<String> = []
-            var provenance = [callee]
-            var provenanceSeen: Set<Int> = []
-            while let value = provenance.popLast() {
-              if value.provenanceID >= 0, !provenanceSeen.insert(value.provenanceID).inserted {
-                continue
-              }
-              var origins = value.provenanceOrigins
-              if let indirect = value.indirectOrigin, !origins.contains(indirect) {
-                origins.append(indirect)
-              }
-              for origin in origins {
-                let resolved: [String]
-                switch origin {
-                case .function(let target):
-                  resolved = [target]
-                case .witness(let key, let type):
-                  if let current = program.functions[body] {
-                    resolved = witnessTargets(key: key, type: type, in: current)
-                  } else {
-                    resolved = []
-                  }
-                case .classMethod(let key):
-                  resolved = program.classMethods[key] ?? []
-                case .parameter, .unknown:
-                  resolved = []
-                }
-                for target in resolved where targetSeen.insert(target).inserted {
+            for target in calleeTargets where targetSeen.insert(target).inserted {
+              targets.append(target)
+            }
+
+            // An application of an entry parameter is an edge to every body
+            // the closed program can have bound at that exact position. The
+            // edge belongs to this body, not to the call site that supplied
+            // the value: the callee's frame is active while the body runs,
+            // so shortcutting it would understate both cycle membership and
+            // the activations a stated bound has to cover.
+            var hasResolvedTarget = !calleeTargets.isEmpty
+            var unanalyzedTarget = false
+            for position in Self.transitiveParameterPositions(of: callee) {
+              let key = ParameterUseKey(function: body, position: position)
+              if let bound = parameterBindings[key], !bound.isEmpty {
+                hasResolvedTarget = true
+                for target in bound.sorted() where targetSeen.insert(target).inserted {
                   targets.append(target)
                 }
+              } else {
+                unanalyzedTarget = true
               }
-              // A partial application carries the function values it may
-              // reinvoke. Following those captures is conservative and, unlike
-              // trusting the generated thunk alone, keeps a reabstracted local
-              // recursive closure visible to the closed-world call graph.
-              // Exact aggregate capture construction is part of the same
-              // graph: the closure may be one field of the captured context
-              // rather than the capture SSA value itself.
-              if let elements = value.elements { provenance.append(contentsOf: elements) }
-              provenance.append(contentsOf: value.captures)
             }
+            if !hasResolvedTarget { unanalyzedTarget = true }
+
+            // A target whose body or parameter shape cannot be read may still
+            // invoke a function value handed to it. In that case keep the
+            // positive targets carried by the arguments as fail-closed edges
+            // of this body. When the target can be read, no shortcut is
+            // needed: the exact edge appears inside that target through the
+            // positional binding fixed point above.
+            for target in targets {
+              guard let targetFunction = program.functions[target], targetFunction.hasBody,
+                targetFunction.entryParameters.count >= arguments.count
+              else {
+                unanalyzedTarget = true
+                continue
+              }
+            }
+            if unanalyzedTarget {
+              for argument in arguments {
+                for dependency in applicationTargetSymbols(of: argument, in: bodyFunction)
+                where targetSeen.insert(dependency).inserted {
+                  targets.append(dependency)
+                }
+              }
+            }
+
             for target in targets {
               guard let callee = program.functions[target], callee.hasBody,
                 !KernelContextChecker.isClosure(callee)

@@ -187,6 +187,16 @@ fixture mutualunbounded -DMUTUAL_RECURSION -DMUTUAL_UNBOUNDED
 refused mutualunbounded TARWIN-K0002 \
   "'ping(_:)' is on a call cycle through 2 functions without a stated depth bound"
 
+# A function passed to a helper that invokes the parameter forms a cycle
+# through that helper: the helper frame is active while the passed body runs,
+# so both members owe a stated bound. The bounded form is accepted.
+fixture higherorder -DHIGHER_ORDER_RECURSION
+count=2 refused higherorder TARWIN-K0002 \
+  "'higherOrderUnbounded()' is on a call cycle through 2 functions without a stated depth bound"
+unset count
+fixture higherorderbounded -DHIGHER_ORDER_RECURSION_BOUNDED
+check higherorderbounded
+
 refused clean TARWIN-K0003 "Unstated.swift:6:3: error: TARWIN-K0003: \`unsafe\` without a comment stating its invariant" \
   --source "$here/KernelProfileFixture/Unstated.swift"
 

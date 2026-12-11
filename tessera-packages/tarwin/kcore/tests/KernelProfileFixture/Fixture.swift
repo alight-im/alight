@@ -263,6 +263,18 @@ public func optionalCarriedCleanClosure(_ spin: inout Spin) {
   #endif
 #endif
 
+#if HIGHER_ORDER_RECURSION
+  public func higherOrderInvoke(_ body: () -> Void) { body() }
+  public func higherOrderUnbounded() { higherOrderInvoke(higherOrderUnbounded) }
+#endif
+
+#if HIGHER_ORDER_RECURSION_BOUNDED
+  @_semantics("tarwin.recursion.bound.1")
+  public func boundedHigherOrderInvoke(_ body: () -> Void) { body() }
+  @_semantics("tarwin.recursion.bound.1")
+  public func boundedHigherOrderRecursive() { boundedHigherOrderInvoke(boundedHigherOrderRecursive) }
+#endif
+
 // What the entry assembly calls by C name. The vector's handler declares
 // the context it is entered in; the routine entered on a thread's own stack
 // does not have to.

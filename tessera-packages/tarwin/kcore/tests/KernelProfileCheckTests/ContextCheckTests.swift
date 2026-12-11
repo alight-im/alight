@@ -646,12 +646,12 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
 /// container must not make the cycle invisible merely because it is not itself
 /// a function value.
 @Test func aggregateCapturesContributeRecursionEdges() {
-  func module(semantics: String) -> String {
+  func module(recurseSemantics: String, helperSemantics: String) -> String {
     """
     sil_stage raw
 
     // recurse(), loc "a.swift":1:6, scope 1
-    sil \(semantics)[ossa] @$s1A8recursetyyF : $@convention(thin) () -> () {
+    sil \(recurseSemantics)[ossa] @$s1A8recursetyyF : $@convention(thin) () -> () {
     bb0:
       %0 = function_ref @$s1A8recursetyyF : $@convention(thin) () -> (), loc "a.swift":2:9, scope 1
       %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "a.swift":2:9, scope 1
@@ -664,7 +664,7 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     } // end sil function '$s1A8recursetyyF'
 
     // helper(_:), loc "a.swift":6:6, scope 2
-    sil hidden [ossa] @$s1A6helperyyF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    sil hidden \(helperSemantics)[ossa] @$s1A6helperyyF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
     bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
       %1 = apply %0() : $@callee_guaranteed () -> (), loc "a.swift":7:3, scope 2
       %2 = tuple (), loc "a.swift":8:1, scope 2
@@ -673,13 +673,281 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     """
   }
   #expect(
-    recursionDiagnostics(in: module(semantics: ""), module: "A") == [
-      "a.swift:1:6: error: TARWIN-K0002: 'recurse()' is recursive without a stated depth bound"
+    recursionDiagnostics(in: module(recurseSemantics: "", helperSemantics: ""), module: "A") == [
+      "a.swift:1:6: error: TARWIN-K0002: 'recurse()' is on a call cycle through 2 functions without a stated depth bound",
+      "a.swift:6:6: error: TARWIN-K0002: 'helper(_:)' is on a call cycle through 2 functions without a stated depth bound",
     ])
   #expect(
     recursionDiagnostics(
-      in: module(semantics: "[_semantics \"tarwin.recursion.bound.2\"] "), module: "A")
+      in: module(recurseSemantics: "[_semantics \"tarwin.recursion.bound.1\"] ", helperSemantics: "[_semantics \"tarwin.recursion.bound.1\"] "), module: "A")
       .isEmpty)
+}
+
+/// SIL partial application saturates trailing parameters. A capture of the
+/// second parameter is therefore bound at position one even when the partially
+/// applied object is later invoked with only its leading parameter.
+@Test func trailingPartialApplicationCapturesBindAtTrailingPositions() {
+  let sil = """
+    sil_stage raw
+
+    // recurse(), loc "t.swift":1:6, scope 1
+    sil [ossa] @$s1T8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1T8recursetyyF : $@convention(thin) () -> (), loc "t.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "t.swift":2:9, scope 1
+      %2 = function_ref @$s1T7adapteryySi_yycXEtF : $@convention(thin) (Int, @guaranteed @callee_guaranteed () -> ()) -> (), loc "t.swift":3:9, scope 1
+      %3 = partial_apply [callee_guaranteed] %2(%1) : $@convention(thin) (Int, @guaranteed @callee_guaranteed () -> ()) -> (), loc "t.swift":3:9, scope 1
+      %4 = integer_literal $Builtin.Int64, 7, loc "t.swift":3:24, scope 1
+      %5 = apply %3(%4) : $@callee_guaranteed (Int) -> (), loc "t.swift":3:26, scope 1
+      %6 = tuple (), loc "t.swift":4:1, scope 1
+      return %6, loc "t.swift":4:1, scope 1
+    } // end sil function '$s1T8recursetyyF'
+
+    // adapter(_:_:), loc "t.swift":6:6, scope 2
+    sil hidden [ossa] @$s1T7adapteryySi_yycXEtF : $@convention(thin) (Int, @guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : Int, %1 : @guaranteed $@callee_guaranteed () -> ()):
+      %2 = apply %1() : $@callee_guaranteed () -> (), loc "t.swift":7:3, scope 2
+      %3 = tuple (), loc "t.swift":8:1, scope 2
+      return %3, loc "t.swift":8:1, scope 2
+    } // end sil function '$s1T7adapteryySi_yycXEtF'
+    """
+  #expect(
+    recursionDiagnostics(in: sil, module: "T") == [
+      "t.swift:1:6: error: TARWIN-K0002: 'recurse()' is on a call cycle through 2 functions without a stated depth bound",
+      "t.swift:6:6: error: TARWIN-K0002: 'adapter(_:_:)' is on a call cycle through 2 functions without a stated depth bound",
+    ])
+}
+
+/// A parameter can itself be the routing callee. Once the closed-world
+/// binding proves which body that parameter is, the arguments of its
+/// application bind into that body and continue through the same fixed point.
+@Test func parameterCalleesForwardBindingsIntoTheirResolvedBodies() {
+  let sil = """
+    sil_stage raw
+
+    // recurse(), loc "r.swift":1:6, scope 1
+    sil [ossa] @$s1R8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1R8recursetyyF : $@convention(thin) () -> (), loc "r.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "r.swift":2:9, scope 1
+      %2 = function_ref @$s1R6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "r.swift":3:9, scope 1
+      %3 = thin_to_thick_function %2 to $@callee_guaranteed (@callee_guaranteed () -> ()) -> (), loc "r.swift":3:9, scope 1
+      %4 = function_ref @$s1R6routeryyyyycXE_yycXEtF : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed (@callee_guaranteed () -> ()) -> ()) -> (), loc "r.swift":4:9, scope 1
+      %5 = apply %4(%1, %3) : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed (@callee_guaranteed () -> ()) -> ()) -> (), loc "r.swift":4:9, scope 1
+      %6 = tuple (), loc "r.swift":5:1, scope 1
+      return %6, loc "r.swift":5:1, scope 1
+    } // end sil function '$s1R8recursetyyF'
+
+    // router(_:_:), loc "r.swift":7:6, scope 2
+    sil hidden [ossa] @$s1R6routeryyyyycXE_yycXEtF : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed (@callee_guaranteed () -> ()) -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> (), %1 : @guaranteed $@callee_guaranteed (@callee_guaranteed () -> ()) -> ()):
+      %2 = apply %1(%0) : $@callee_guaranteed (@callee_guaranteed () -> ()) -> (), loc "r.swift":8:3, scope 2
+      %3 = tuple (), loc "r.swift":9:1, scope 2
+      return %3, loc "r.swift":9:1, scope 2
+    } // end sil function '$s1R6routeryyyyycXE_yycXEtF'
+
+    // invoke(_:), loc "r.swift":11:6, scope 3
+    sil hidden [ossa] @$s1R6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = apply %0() : $@callee_guaranteed () -> (), loc "r.swift":12:3, scope 3
+      %2 = tuple (), loc "r.swift":13:1, scope 3
+      return %2, loc "r.swift":13:1, scope 3
+    } // end sil function '$s1R6invokeyyyycXEF'
+    """
+  #expect(
+    recursionDiagnostics(in: sil, module: "R") == [
+      "r.swift:1:6: error: TARWIN-K0002: 'recurse()' is on a call cycle through 3 functions without a stated depth bound",
+      "r.swift:7:6: error: TARWIN-K0002: 'router(_:_:)' is on a call cycle through 3 functions without a stated depth bound",
+      "r.swift:11:6: error: TARWIN-K0002: 'invoke(_:)' is on a call cycle through 3 functions without a stated depth bound",
+    ])
+}
+
+/// A function passed to a parameter the callee invokes is a real edge of the
+/// closed-world recursion graph. The forwarding fixed point is positional:
+/// an adapter can pass the edge onward, but storing an uninvoked value does
+/// not create one.
+@Test func invokedParametersContributeRecursionEdges() {
+  func higherOrderModule(recurseSemantics: String, helperSemantics: String) -> String {
+    """
+    sil_stage raw
+
+    // recurse(), loc "h.swift":1:6, scope 1
+    sil \(recurseSemantics)[ossa] @$s1H8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1H8recursetyyF : $@convention(thin) () -> (), loc "h.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "h.swift":2:9, scope 1
+      %2 = function_ref @$s1H6helperyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %3 = apply %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %4 = tuple (), loc "h.swift":4:1, scope 1
+      return %4, loc "h.swift":4:1, scope 1
+    } // end sil function '$s1H8recursetyyF'
+
+    // helper(_:), loc "h.swift":6:6, scope 2
+    sil hidden \(helperSemantics)[ossa] @$s1H6helperyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = convert_function %0 to $@callee_guaranteed () -> (), loc "h.swift":7:3, scope 2
+      %2 = apply %1() : $@callee_guaranteed () -> (), loc "h.swift":7:3, scope 2
+      %3 = tuple (), loc "h.swift":8:1, scope 2
+      return %3, loc "h.swift":8:1, scope 2
+    } // end sil function '$s1H6helperyyyycXEF'
+    """
+  }
+  #expect(
+    recursionDiagnostics(in: higherOrderModule(recurseSemantics: "", helperSemantics: ""), module: "H") == [
+      "h.swift:1:6: error: TARWIN-K0002: 'recurse()' is on a call cycle through 2 functions without a stated depth bound",
+      "h.swift:6:6: error: TARWIN-K0002: 'helper(_:)' is on a call cycle through 2 functions without a stated depth bound",
+    ])
+  #expect(
+    recursionDiagnostics(
+      in: higherOrderModule(recurseSemantics: "[_semantics \"tarwin.recursion.bound.1\"] ", helperSemantics: "[_semantics \"tarwin.recursion.bound.1\"] "), module: "H")
+      .isEmpty)
+
+  let forwarded = """
+    sil_stage raw
+
+    // recurse(), loc "h.swift":1:6, scope 1
+    sil [ossa] @$s1H8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1H8recursetyyF : $@convention(thin) () -> (), loc "h.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "h.swift":2:9, scope 1
+      %2 = function_ref @$s1H7forwardyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %3 = apply %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %4 = tuple (), loc "h.swift":4:1, scope 1
+      return %4, loc "h.swift":4:1, scope 1
+    } // end sil function '$s1H8recursetyyF'
+
+    // forward(_:), loc "h.swift":6:6, scope 2
+    sil hidden [ossa] @$s1H7forwardyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = function_ref @$s1H6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":7:3, scope 2
+      %2 = apply %1(%0) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":7:3, scope 2
+      %3 = tuple (), loc "h.swift":8:1, scope 2
+      return %3, loc "h.swift":8:1, scope 2
+    } // end sil function '$s1H7forwardyyyycXEF'
+
+    // invoke(_:), loc "h.swift":10:6, scope 3
+    sil hidden [ossa] @$s1H6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = apply %0() : $@callee_guaranteed () -> (), loc "h.swift":11:3, scope 3
+      %2 = tuple (), loc "h.swift":12:1, scope 3
+      return %2, loc "h.swift":12:1, scope 3
+    } // end sil function '$s1H6invokeyyyycXEF'
+    """
+  #expect(
+    recursionDiagnostics(in: forwarded, module: "H") == [
+      "h.swift:1:6: error: TARWIN-K0002: 'recurse()' is on a call cycle through 3 functions without a stated depth bound",
+      "h.swift:6:6: error: TARWIN-K0002: 'forward(_:)' is on a call cycle through 3 functions without a stated depth bound",
+      "h.swift:10:6: error: TARWIN-K0002: 'invoke(_:)' is on a call cycle through 3 functions without a stated depth bound",
+    ])
+
+  let uninvoked = """
+    sil_stage raw
+
+    // leaf(), loc "h.swift":1:6, scope 1
+    sil [ossa] @$s1H4leafyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1H4leafyyF : $@convention(thin) () -> (), loc "h.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "h.swift":2:9, scope 1
+      %2 = function_ref @$s1H4holdyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %3 = apply %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %4 = tuple (), loc "h.swift":4:1, scope 1
+      return %4, loc "h.swift":4:1, scope 1
+    } // end sil function '$s1H4leafyyF'
+
+    // hold(_:), loc "h.swift":6:6, scope 2
+    sil hidden [ossa] @$s1H4holdyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = tuple (), loc "h.swift":7:1, scope 2
+      return %1, loc "h.swift":7:1, scope 2
+    } // end sil function '$s1H4holdyyyycXEF'
+    """
+  #expect(recursionDiagnostics(in: uninvoked, module: "H").isEmpty)
+
+  // A body the closed program cannot inspect is not proof that the passed
+  // function is never invoked. The same edge therefore remains fail-closed
+  // when the higher-order callee is only a declaration.
+  let opaque = """
+    sil_stage raw
+
+    // recurse(), loc "h.swift":1:6, scope 1
+    sil [ossa] @$s1H8recursetyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1H8recursetyyF : $@convention(thin) () -> (), loc "h.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "h.swift":2:9, scope 1
+      %2 = function_ref @$s1O6opaquelyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %3 = apply %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":3:9, scope 1
+      %4 = tuple (), loc "h.swift":4:1, scope 1
+      return %4, loc "h.swift":4:1, scope 1
+    } // end sil function '$s1H8recursetyyF'
+
+    sil hidden_external [ossa] @$s1O6opaquelyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> ()
+    """
+  #expect(
+    recursionDiagnostics(in: opaque, module: "H") == [
+      "h.swift:1:6: error: TARWIN-K0002: 'recurse()' is recursive without a stated depth bound"
+    ])
+}
+
+/// The same positional edge is part of the strongly connected component
+/// graph, not a special self-recursion case: two functions that pass each
+/// other into an invoking helper form one cycle with that helper, and every
+/// member states the one activation it contributes to it.
+@Test func invokedParametersContributeIndirectCycleEdges() {
+  func module(semanticsA: String, semanticsB: String, semanticsInvoke: String) -> String {
+    """
+    sil_stage raw
+
+    // a(), loc "c.swift":1:6, scope 1
+    sil \(semanticsA)[ossa] @$s1C1ayyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1C1byyF : $@convention(thin) () -> (), loc "c.swift":2:9, scope 1
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "c.swift":2:9, scope 1
+      %2 = function_ref @$s1C6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "c.swift":3:9, scope 1
+      %3 = apply %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "c.swift":3:9, scope 1
+      %4 = tuple (), loc "c.swift":4:1, scope 1
+      return %4, loc "c.swift":4:1, scope 1
+    } // end sil function '$s1C1ayyF'
+
+    // b(), loc "c.swift":6:6, scope 2
+    sil \(semanticsB)[ossa] @$s1C1byyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1C1ayyF : $@convention(thin) () -> (), loc "c.swift":7:9, scope 2
+      %1 = thin_to_thick_function %0 to $@callee_guaranteed () -> (), loc "c.swift":7:9, scope 2
+      %2 = function_ref @$s1C6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "c.swift":8:9, scope 2
+      %3 = apply %2(%1) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "c.swift":8:9, scope 2
+      %4 = tuple (), loc "c.swift":9:1, scope 2
+      return %4, loc "c.swift":9:1, scope 2
+    } // end sil function '$s1C1byyF'
+
+    // invoke(_:), loc "c.swift":11:6, scope 3
+    sil hidden \(semanticsInvoke)[ossa] @$s1C6invokeyyyycXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@callee_guaranteed () -> ()):
+      %1 = apply %0() : $@callee_guaranteed () -> (), loc "c.swift":12:3, scope 3
+      %2 = tuple (), loc "c.swift":13:1, scope 3
+      return %2, loc "c.swift":13:1, scope 3
+    } // end sil function '$s1C6invokeyyyycXEF'
+    """
+  }
+  #expect(
+    recursionDiagnostics(in: module(semanticsA: "", semanticsB: "", semanticsInvoke: ""), module: "C") == [
+      "c.swift:1:6: error: TARWIN-K0002: 'a()' is on a call cycle through 3 functions without a stated depth bound",
+      "c.swift:11:6: error: TARWIN-K0002: 'invoke(_:)' is on a call cycle through 3 functions without a stated depth bound",
+      "c.swift:6:6: error: TARWIN-K0002: 'b()' is on a call cycle through 3 functions without a stated depth bound",
+    ])
+  #expect(
+    recursionDiagnostics(
+      in: module(semanticsA: "[_semantics \"tarwin.recursion.bound.1\"] ", semanticsB: "", semanticsInvoke: ""),
+      module: "C") == [
+        "c.swift:11:6: error: TARWIN-K0002: 'invoke(_:)' is on a call cycle through 3 functions without a stated depth bound",
+        "c.swift:6:6: error: TARWIN-K0002: 'b()' is on a call cycle through 3 functions without a stated depth bound",
+      ])
+  #expect(
+    recursionDiagnostics(
+      in: module(
+        semanticsA: "[_semantics \"tarwin.recursion.bound.1\"] ",
+        semanticsB: "[_semantics \"tarwin.recursion.bound.1\"] ",
+        semanticsInvoke: "[_semantics \"tarwin.recursion.bound.1\"] "),
+      module: "C").isEmpty)
 }
 
 @Test func floatingPointOnlyWhereDeclared() {

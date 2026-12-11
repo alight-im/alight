@@ -41,11 +41,12 @@ struct SILValue: Equatable {
   /// a function conversion or a partial application creates a value whose
   /// context the section 8.1 rule cannot know at its use.
   var isFunctionValue = false
-  /// Function and value captures of a partial application, in argument order.
-  /// Reabstraction thunks make the captured closure the only place where the
-  /// body that will run can still be named; keeping the capture with the SSA
-  /// value lets the context check follow it without guessing through the
-  /// compiler-generated thunk's parameter.
+  /// Function and value captures of a partial application, in the operand
+  /// order printed by the instruction. Those operands saturate the callee's
+  /// trailing parameters. Reabstraction thunks make the captured closure the
+  /// only place where the body that will run can still be named; keeping the
+  /// capture with the SSA value lets the context check follow it without
+  /// guessing through the compiler-generated thunk's parameter.
   var captures: [SILValue] = []
   /// Positional elements when the value is an exactly constructed tuple or
   /// struct. Nil means a scalar (or an aggregate whose construction is not
@@ -1429,6 +1430,8 @@ struct SILParser {
       indirect.indirectOrigin = callee.origin
       indirect.possibleOrigins = callee.possibleOrigins ?? [callee.origin]
       indirect.captures = callee.captures
+      indirect.elements = callee.elements
+      indirect.parameterPositions = callee.parameterPositions
       return indirect
     }
 
