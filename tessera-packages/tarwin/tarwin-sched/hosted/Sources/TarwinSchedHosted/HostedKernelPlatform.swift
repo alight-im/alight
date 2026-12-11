@@ -1,5 +1,4 @@
 import TarwinArchHostedMachine
-import TarwinPower
 import TarwinSched
 import TarwinSchedEnergy
 import TarwinSchedKernel
@@ -139,7 +138,7 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     var offsets = [UInt32](repeating: 0, count: machineCPUs.count)
     var counts = [UInt32](repeating: 0, count: machineCPUs.count)
     var representatives = [UInt16](repeating: 0, count: machineCPUs.count)
-    var energy = energyCPUs
+    let energy = energyCPUs
 
     return machineCPUs.withUnsafeBufferPointer { machineBuffer in
       energy.withUnsafeBufferPointer { energyBuffer in
@@ -448,19 +447,20 @@ public protocol HostedKernelSchedulerOwner {
   /// Close exactly the run `beginCPUAccountingRun` opened. False is an
   /// accounting failure and is latched by the machine boundary.
   static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool
-  /// The per-CPU run book process-energy accounting uses, or nil when the
-  /// kernel does not compose section 26.5 on that processor. The book's
-  /// pinned memory is owned by the kernel object graph, never by this adapter.
-  static func energyRunBook(on cpu: Int) -> EnergyRunBook?
-  /// The machine-wide validated CPU energy model, pinned for the kernel's
-  /// lifetime. Nil together with a nil run book means no energy adapter.
-  /// `HostedKernelCPUEnergyModelCopy` is the owned hosted publication object
-  /// for a model derived from scheduler firmware evidence; an owner that uses
-  /// another boot allocator must provide the same stable-storage lifetime.
-  static func energyModels() -> UnsafePointer<CPUEnergyModelSet>?
-  /// The open process-energy account of a scheduling subject. Nil means a
-  /// kernel thread or other execution charged to no process.
-  static func energyAccount(thread: UInt64) -> EnergyAccount?
+  /// The machine-wide scheduler-native run book process-energy accounting
+  /// uses, or nil when the kernel does not compose section 26.5 on that
+  /// processor. The book's pinned memory is owned by the kernel object graph,
+  /// never by this adapter.
+  static func energyRunBook(on cpu: Int) -> SchedulerEnergyRunBook?
+  /// The machine-wide validated scheduler-native CPU energy model, pinned
+  /// for the kernel's lifetime. Nil together with a nil run book means no
+  /// energy adapter. The value is a read-only handle; the storage behind it
+  /// remains the owner's boot-composition memory.
+  static func energyModels() -> SchedulerCPUEnergyAccountingModel?
+  /// The open scheduler-native process-energy account of a scheduling
+  /// subject. Nil means a kernel thread or other execution charged to no
+  /// process.
+  static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount?
   /// The frequency the processor runs at for energy attribution. Zero means
   /// unknown or unmodelled; the hosted default is the machine's delivered
   /// frequency evidence.
@@ -527,10 +527,10 @@ extension HostedKernelSchedulerOwner {
 
   /// A composition with no process-energy objects keeps the exact scheduling
   /// boundary without charging energy. Supplying a run book and model together
-  /// installs the power package's real `EnergyAccountingMachine` instead.
-  public static func energyRunBook(on cpu: Int) -> EnergyRunBook? { nil }
-  public static func energyModels() -> UnsafePointer<CPUEnergyModelSet>? { nil }
-  public static func energyAccount(thread: UInt64) -> EnergyAccount? { nil }
+  /// installs the scheduler-native `SchedulerEnergyAccountingMachine` instead.
+  public static func energyRunBook(on cpu: Int) -> SchedulerEnergyRunBook? { nil }
+  public static func energyModels() -> SchedulerCPUEnergyAccountingModel? { nil }
+  public static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? { nil }
   public static func energyFrequencyHz(on cpu: Int) -> UInt64 {
     Self.machine.frequency(ofCPU: cpu) ?? 0
   }
@@ -614,11 +614,11 @@ public struct HostedKernelSchedulerTargetClock<Owner: HostedKernelSchedulerOwner
   }
 }
 
-/// The owner boundary as the power package's dispatch-energy binding. The
+/// The owner boundary as the scheduler-native dispatch-energy binding. The
 /// hosted invariant counter is nanoseconds, so it is both the scheduler's
 /// Monotonic time and the energy book's clock on this machine.
 public struct HostedKernelSchedulerEnergyBinding<Owner: HostedKernelSchedulerOwner>:
-  EnergyDispatchBinding
+  SchedulerEnergyDispatchBinding
 {
   public init() {}
 
@@ -626,7 +626,7 @@ public struct HostedKernelSchedulerEnergyBinding<Owner: HostedKernelSchedulerOwn
   public mutating func monotonicNow() -> UInt64 { Owner.machine.counter() }
 
   @_semantics("tarwin.context.any")
-  public mutating func energyAccount(thread: UInt64) -> EnergyAccount? {
+  public mutating func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? {
     Owner.energyAccount(thread: thread)
   }
 
@@ -644,10 +644,10 @@ public struct HostedKernelSchedulerEnergyBinding<Owner: HostedKernelSchedulerOwn
 /// a forwarder and pays no energy-book work on the switch path; supplying only
 /// one is a machine-composition fault.
 public struct HostedKernelSchedulerEnergyMachine<Owner: HostedKernelSchedulerOwner>:
-  SchedulerMachine
+  SchedulerMachine, ~Copyable
 {
   public var machine: HostedSchedulerMachine
-  private var energy: EnergyAccountingMachine<
+  private var energy: SchedulerEnergyAccountingMachine<
     HostedSchedulerMachine, HostedKernelSchedulerEnergyBinding<Owner>
   >?
   public let cpu: Int
@@ -657,9 +657,9 @@ public struct HostedKernelSchedulerEnergyMachine<Owner: HostedKernelSchedulerOwn
     self.cpu = cpu
     switch (Owner.energyRunBook(on: cpu), Owner.energyModels()) {
     case (let runs?, let models?):
-      energy = EnergyAccountingMachine(
+      energy = SchedulerEnergyAccountingMachine(
         machine: machine, binding: HostedKernelSchedulerEnergyBinding<Owner>(),
-        runs: runs, models: models, cpu: cpu)
+        runs: runs, model: models, cpu: cpu)
     case (nil, nil):
       break
     default:
@@ -667,9 +667,13 @@ public struct HostedKernelSchedulerEnergyMachine<Owner: HostedKernelSchedulerOwn
     }
   }
 
-  /// Whether the composed power adapter rejected an exact boundary. False
+  /// Whether the composed energy adapter rejected an exact boundary. False
   /// both before the first boundary and when no energy adapter is installed.
-  public var energyAccountingFailed: Bool { energy?.energyAccountingFailed ?? false }
+  public var energyAccountingFailed: Bool {
+    // Optional chaining into the noncopyable adapter is an in-place access;
+    // the projection itself does not change the machine.
+    mutating get { energy?.energyAccountingFailed ?? false }
+  }
 
   public mutating func save(thread: UInt64) {
     if energy != nil { energy?.save(thread: thread) } else { machine.save(thread: thread) }
@@ -730,11 +734,11 @@ public struct HostedKernelSchedulerEnergyMachine<Owner: HostedKernelSchedulerOwn
   }
 
   public mutating func releaseExtendedVectors(thread: UInt64) {
-    // The power adapter predates lazy-unit release forwarding, while both
-    // machine handles name the same hosted register machine. Forwarding here
-    // keeps removal exact without making the owned boundary depend on that
-    // foreign adapter's optional default implementation.
-    machine.releaseExtendedVectors(thread: thread)
+    if energy != nil {
+      energy?.releaseExtendedVectors(thread: thread)
+    } else {
+      machine.releaseExtendedVectors(thread: thread)
+    }
   }
 
   public mutating func schedulerEvent(_ event: SchedulerEvent) {
@@ -805,7 +809,7 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
 
   /// The per-CPU scheduler machine `KernelScheduler.compose` installs. The
   /// hosted register machine first gains process-energy accounting when the
-  /// owner pins the power objects, then exact ThreadCpu/ProcessCpu and
+  /// owner pins the scheduler-native objects, then exact ThreadCpu/ProcessCpu and
   /// WorkInterval execution accounting, then the section 12.11 target meter,
   /// all over the machine's one invariant counter. That nesting makes the
   /// meter's switch endpoint the completion of every incoming accounting

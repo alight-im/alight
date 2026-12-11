@@ -1,5 +1,4 @@
 import TarwinArchHostedMachine
-import TarwinPower
 import TarwinSched
 import TarwinSchedEnergy
 import TarwinSchedKernel
@@ -48,13 +47,13 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let processClock: UnsafeMutablePointer<ProcessCPUTime>
   let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
   let energyRunMemory: UnsafeMutableRawBufferPointer
-  let energyRunBook: EnergyRunBook
+  let energyRunBook: SchedulerEnergyRunBook
   let energyModelCopy: HostedKernelCPUEnergyModelCopy
-  let energyAccountSlots: UnsafeMutableBufferPointer<EnergyAccountSlot>
-  let energyCounterSlots: UnsafeMutableBufferPointer<EnergyCounterSlot>
-  var energyLedger: EnergyLedger
+  let energyAccountSlots: UnsafeMutableBufferPointer<SchedulerEnergyOwnerAccountSlot>
+  let energyCounterSlots: UnsafeMutableBufferPointer<SchedulerEnergyCounterSlot>
+  let energyOwner: UnsafeMutablePointer<SchedulerEnergyAccountOwner>
   private let energyLedgerLock = NSLock()
-  private var openEnergyAccountStorage: [EnergyAccount?] = [nil, nil]
+  private var openEnergyAccountStorage: [SchedulerEnergyAccount?] = [nil, nil]
   private let accountingAdvanceLock = NSLock()
   private var accountingBeginAdvanceStorage: UInt64 = 0
   private let frequencyBoundaryLock = NSLock()
@@ -125,23 +124,23 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   /// Open once, then reuse, one fixture process-energy account. The account
   /// models one kernel process object; keeping it open is intentional because
   /// process account lifetime is outside the scheduler boundary.
-  func energyAccount(slot: Int) -> EnergyAccount? {
+  func energyAccount(slot: Int) -> SchedulerEnergyAccount? {
     energyLedgerLock.lock()
     defer { energyLedgerLock.unlock() }
     guard openEnergyAccountStorage.indices.contains(slot) else { return nil }
     if let account = openEnergyAccountStorage[slot] { return account }
-    let account = energyLedger.openProcess(at: slot)
+    let account = energyOwner.pointee.openProcess(at: slot)
     openEnergyAccountStorage[slot] = account
     return account
   }
 
-  func sampleEnergy(slot: Int, at now: UInt64) -> EnergyUsage? {
+  func sampleEnergy(slot: Int, at now: UInt64) -> SchedulerEnergyUsageSample? {
     energyLedgerLock.lock()
     defer { energyLedgerLock.unlock() }
     guard openEnergyAccountStorage.indices.contains(slot),
       let account = openEnergyAccountStorage[slot]
     else { return nil }
-    return energyLedger.sample(account, at: now)
+    return energyOwner.pointee.sample(account, at: now)
   }
 
   private static func require<T>(_ value: T?, _ fact: String) -> T {
@@ -225,13 +224,13 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     }
 
     let energyBytes = Self.require(
-      EnergyRunBook.byteCount(accountCount: 2, cpuCount: machine.cpuCount),
+      SchedulerEnergyRunBook.byteCount(accountCount: 2, cpuCount: machine.cpuCount),
       "the fixed energy run-book size is valid")
     energyRunMemory = UnsafeMutableRawBufferPointer.allocate(
       byteCount: energyBytes, alignment: 64)
     energyRunMemory.initializeMemory(as: UInt8.self, repeating: 0)
     energyRunBook = Self.require(
-      EnergyRunBook(
+      SchedulerEnergyRunBook(
         id: 91, memory: energyRunMemory,
         accountCount: 2, cpuCount: machine.cpuCount),
       "the fixed energy run book is valid")
@@ -256,26 +255,30 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     ]
     energyModelCopy = schedulerEnergyPoints.withUnsafeBufferPointer { pointBuffer in
       schedulerEnergyRanges.withUnsafeBufferPointer { rangeBuffer in
-        guard let schedulerModels = unsafe SchedulerCPUEnergyAccountingModel(
+        guard let source = unsafe SchedulerCPUEnergyAccountingModel(
           points: pointBuffer, ranges: rangeBuffer),
-          let copy = HostedKernelCPUEnergyModelCopy.pinCopy(of: schedulerModels)
+          let copy = HostedKernelCPUEnergyModelCopy.pinCopy(of: source)
         else { preconditionFailure("the fixed pinned CPU energy model is valid") }
         return copy
       }
     }
 
-    energyAccountSlots = UnsafeMutableBufferPointer<EnergyAccountSlot>.allocate(capacity: 2)
-    energyAccountSlots.initialize(repeating: EnergyAccountSlot())
-    energyCounterSlots = UnsafeMutableBufferPointer<EnergyCounterSlot>.allocate(capacity: 1)
-    energyCounterSlots.initialize(repeating: EnergyCounterSlot())
-    guard let ledger = EnergyLedger(
-      id: 91, accounts: energyAccountSlots, runs: energyRunBook,
-      counters: energyCounterSlots)
-    else { preconditionFailure("the fixed process-energy ledger is valid") }
-    energyLedger = ledger
+    energyAccountSlots = UnsafeMutableBufferPointer<SchedulerEnergyOwnerAccountSlot>.allocate(capacity: 2)
+    energyAccountSlots.initialize(repeating: SchedulerEnergyOwnerAccountSlot())
+    energyCounterSlots = UnsafeMutableBufferPointer<SchedulerEnergyCounterSlot>.allocate(capacity: 1)
+    energyCounterSlots.initialize(repeating: SchedulerEnergyCounterSlot())
+    let ownerStorage = UnsafeMutablePointer<SchedulerEnergyAccountOwner>.allocate(capacity: 1)
+    guard let owner = SchedulerEnergyAccountOwner(
+      id: 91, accounts: energyAccountSlots, counters: energyCounterSlots,
+      runs: energyRunBook)
+    else { preconditionFailure("the fixed process-energy owner is valid") }
+    ownerStorage.initialize(to: owner)
+    energyOwner = ownerStorage
   }
 
   deinit {
+    energyOwner.deinitialize(count: 1)
+    energyOwner.deallocate()
     energyCounterSlots.deallocate()
     energyAccountSlots.deallocate()
     energyRunMemory.deallocate()
@@ -381,16 +384,16 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
 
-  static func energyRunBook(on cpu: Int) -> EnergyRunBook? {
+  static func energyRunBook(on cpu: Int) -> SchedulerEnergyRunBook? {
     guard cpu >= 0, cpu < fixture.machine.cpuCount else { return nil }
     return fixture.energyRunBook
   }
 
-  static func energyModels() -> UnsafePointer<CPUEnergyModelSet>? {
-    fixture.energyModelCopy.models
+  static func energyModels() -> SchedulerCPUEnergyAccountingModel? {
+    fixture.energyModelCopy.model
   }
 
-  static func energyAccount(thread: UInt64) -> EnergyAccount? {
+  static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? {
     switch thread {
     case 5: return fixture.energyAccount(slot: 1)
     case 7: return fixture.energyAccount(slot: 0)
@@ -983,11 +986,11 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(evacuated.3, 1)
   }
 
-  /// The composed hosted machine installs the power package's process-energy
+  /// The composed hosted machine installs the scheduler-native process-energy
   /// run book inside the same execution boundary as CPU-time accounting. A
-  /// thread bound to a process account is charged across a settle and a
-  /// delivered-frequency boundary, and the book unbinds exactly when the
-  /// execution run closes.
+  /// thread bound to a generationed process account is charged across a
+  /// settle and an exact accepted-frequency boundary, and the book unbinds
+  /// exactly when the execution run closes.
   func testHostedMachineBoundaryComposesProcessEnergyAccounting() throws {
     let fixture = HostedKernelPlatformOwner.fixture
     let machine = fixture.machine
@@ -1005,7 +1008,7 @@ final class HostedKernelPlatformTests: XCTestCase {
 
     try XCTUnwrap(machine.run(cpu: 0) {
       boundary.beginCPUAccounting(executing: 5, charging: 5)
-      XCTAssertEqual(fixture.energyRunBook.boundProcessSlot(cpu: 0), 1)
+      XCTAssertEqual(fixture.energyRunBook.boundAccountSlot(cpu: 0), 1)
       XCTAssertTrue(machine.advanceCounter(by: 10_000_000))
 
       guard case .accepted(let effectiveAt) = machine.requestFrequency(cluster: 0, hz: 1_200)
@@ -1013,28 +1016,36 @@ final class HostedKernelPlatformTests: XCTestCase {
         XCTFail("the fixed fast operating point is accepted")
         return
       }
+      boundary.frequencyWriteAccepted(cpu: 0, hz: 1_200)
       XCTAssertTrue(machine.advanceCounter(by: 40))
       XCTAssertGreaterThanOrEqual(machine.counter(), effectiveAt)
-      boundary.frequencyChanged()
-      XCTAssertEqual(fixture.energyRunBook.boundProcessSlot(cpu: 0), 1)
+      XCTAssertEqual(fixture.energyRunBook.boundAccountSlot(cpu: 0), 1)
 
       XCTAssertTrue(machine.advanceCounter(by: 4_000_000))
       boundary.settleEnergy()
-      XCTAssertEqual(fixture.energyRunBook.boundProcessSlot(cpu: 0), 1)
-      settledRuntime = try XCTUnwrap(fixture.sampleEnergy(slot: 1, at: machine.counter())).runtimeNs
+      XCTAssertEqual(fixture.energyRunBook.boundAccountSlot(cpu: 0), 1)
+      let settledSample = try XCTUnwrap(fixture.sampleEnergy(slot: 1, at: machine.counter()))
+      XCTAssertFalse(settledSample.unavailable)
+      settledRuntime = settledSample.usage.runtimeNs
 
       XCTAssertTrue(machine.advanceCounter(by: 6_000_000))
       boundary.endCPUAccounting(executing: 5, charging: 5)
-      XCTAssertNil(fixture.energyRunBook.boundProcessSlot(cpu: 0))
+      XCTAssertNil(fixture.energyRunBook.boundAccountSlot(cpu: 0))
     })
 
     XCTAssertFalse(boundary.machine.accountingFailed)
     XCTAssertFalse(boundary.machine.machine.energyAccountingFailed)
     XCTAssertEqual(settledRuntime, 14_000_040)
-    let usage = try XCTUnwrap(fixture.sampleEnergy(slot: 1, at: machine.counter()))
-    XCTAssertEqual(usage.runtimeNs, 20_000_040)
-    XCTAssertEqual(usage.unmodelledNs, 0)
-    XCTAssertEqual(usage.cpu.microjoules, 9)
+    let sample = try XCTUnwrap(fixture.sampleEnergy(slot: 1, at: machine.counter()))
+    XCTAssertFalse(sample.unavailable)
+    XCTAssertEqual(sample.usage.runtimeNs, 20_000_040)
+    XCTAssertEqual(sample.usage.unmodelledNs, 0)
+    XCTAssertEqual(sample.usage.cpuMicrojoules, 9)
+    // The accepted write crossed exactly ten whole milliseconds after
+    // dispatch: the extra forty nanoseconds at 600 microwatts are the only
+    // sub-microjoule remainder, rather than silently staying at the
+    // pre-transition point through the delivery wait.
+    XCTAssertEqual(sample.usage.cpuFemtojoules, 24_000)
 
     if case .accepted = machine.requestFrequency(cluster: 0, hz: 600) {
       XCTAssertTrue(machine.advanceCounter(by: 40))

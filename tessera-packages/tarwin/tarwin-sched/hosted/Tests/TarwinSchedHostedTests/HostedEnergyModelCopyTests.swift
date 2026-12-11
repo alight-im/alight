@@ -1,10 +1,9 @@
-import TarwinPower
 import TarwinSchedEnergy
 import TarwinSchedHosted
 import XCTest
 
-/// The hosted composition edge between the scheduler's exact firmware-energy
-/// model and the power package's process-energy accounting model.
+/// The hosted composition edge that pins the scheduler's exact firmware-energy
+/// model for dispatch-time process-energy accounting.
 final class HostedEnergyModelCopyTests: XCTestCase {
   func testCopyPreservesExactPerCPUFrequencyPowerEvidence() {
     let sourcePoints = [
@@ -20,10 +19,10 @@ final class HostedEnergyModelCopyTests: XCTestCase {
         guard let source = unsafe SchedulerCPUEnergyAccountingModel(
           points: inPoints, ranges: inRanges)
         else { return XCTFail("valid source model refused") }
-        let outputPoint = CPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
-        let outputRange = CPUEnergyRange(start: 0, count: 0)!
-        var copiedPoints = [CPUEnergyPoint](repeating: outputPoint, count: 2)
-        var copiedRanges = [CPUEnergyRange](repeating: outputRange, count: 2)
+        let outputPoint = SchedulerCPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
+        let outputRange = SchedulerCPUEnergyRange(offset: 0, count: 0)
+        var copiedPoints = [SchedulerCPUEnergyPoint](repeating: outputPoint, count: 2)
+        var copiedRanges = [SchedulerCPUEnergyRange](repeating: outputRange, count: 2)
         copiedPoints.withUnsafeMutableBufferPointer { points in
           copiedRanges.withUnsafeMutableBufferPointer { ranges in
             guard let model = unsafe copySchedulerCPUEnergyAccountingModel(
@@ -52,10 +51,10 @@ final class HostedEnergyModelCopyTests: XCTestCase {
         guard let source = unsafe SchedulerCPUEnergyAccountingModel(
           points: inPoints, ranges: inRanges)
         else { return XCTFail("valid source model refused") }
-        let outputPoint = CPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
-        let outputRange = CPUEnergyRange(start: 0, count: 0)!
-        var copiedPoints = [CPUEnergyPoint](repeating: outputPoint, count: 1)
-        var copiedRanges = [CPUEnergyRange](repeating: outputRange, count: 1)
+        let outputPoint = SchedulerCPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
+        let outputRange = SchedulerCPUEnergyRange(offset: 0, count: 0)
+        var copiedPoints = [SchedulerCPUEnergyPoint](repeating: outputPoint, count: 1)
+        var copiedRanges = [SchedulerCPUEnergyRange](repeating: outputRange, count: 1)
         copiedPoints.withUnsafeMutableBufferPointer { points in
           copiedRanges.withUnsafeMutableBufferPointer { ranges in
             var accepted = false
@@ -72,10 +71,46 @@ final class HostedEnergyModelCopyTests: XCTestCase {
     }
   }
 
-  /// The pinned hosted copy is the object an owner can return from
-  /// `energyModels()`: exact points survive, empty firmware evidence remains
-  /// unmodelled, and later mutation of the source backing cannot rewrite the
-  /// already published certified copy.
+  /// Empty CPUs do not consume flattened output points: later certified
+  /// tables are compacted exactly and remain associated with their own CPU.
+  func testCopyCompactsAroundExplicitlyEmptyCPUEvidence() {
+    let sourcePoints = [
+      SchedulerCPUEnergyPoint(frequencyHz: 500_000_000, powerMicrowatts: 50)!,
+      SchedulerCPUEnergyPoint(frequencyHz: 900_000_000, powerMicrowatts: 140)!,
+    ]
+    let sourceRanges = [
+      SchedulerCPUEnergyRange(offset: 0, count: 1),
+      SchedulerCPUEnergyRange(offset: 1, count: 0),
+      SchedulerCPUEnergyRange(offset: 1, count: 1),
+    ]
+    sourcePoints.withUnsafeBufferPointer { inPoints in
+      sourceRanges.withUnsafeBufferPointer { inRanges in
+        guard let source = unsafe SchedulerCPUEnergyAccountingModel(
+          points: inPoints, ranges: inRanges)
+        else { return XCTFail("valid source model refused") }
+        let outputPoint = SchedulerCPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
+        let outputRange = SchedulerCPUEnergyRange(offset: 0, count: 0)
+        var copiedPoints = [SchedulerCPUEnergyPoint](repeating: outputPoint, count: 2)
+        var copiedRanges = [SchedulerCPUEnergyRange](repeating: outputRange, count: 3)
+        copiedPoints.withUnsafeMutableBufferPointer { points in
+          copiedRanges.withUnsafeMutableBufferPointer { ranges in
+            guard let model = unsafe copySchedulerCPUEnergyAccountingModel(
+              source, points: points, ranges: ranges)
+            else { return XCTFail("compacted copy refused") }
+            XCTAssertEqual(model.powerMicrowatts(cpu: 0, frequencyHz: 500_000_000), 50)
+            XCTAssertNil(model.powerMicrowatts(cpu: 1, frequencyHz: 500_000_000))
+            XCTAssertNil(model.powerMicrowatts(cpu: 1, frequencyHz: 900_000_000))
+            XCTAssertEqual(model.powerMicrowatts(cpu: 2, frequencyHz: 900_000_000), 140)
+          }
+        }
+      }
+    }
+  }
+
+  /// The pinned hosted copy is the object a scheduler owner can install:
+  /// exact points survive, empty firmware evidence remains unmodelled, and
+  /// later mutation of the source backing cannot rewrite the already
+  /// published certified copy.
   func testPinnedCopyIsExactAndIndependentOfSourceBacking() {
     let mutablePoints = UnsafeMutableBufferPointer<SchedulerCPUEnergyPoint>.allocate(capacity: 2)
     mutablePoints.initialize(repeating: SchedulerCPUEnergyPoint(
@@ -97,13 +132,13 @@ final class HostedEnergyModelCopyTests: XCTestCase {
       XCTAssertEqual(pinned.cpuCount, 2)
       XCTAssertEqual(pinned.pointCount, 2)
       XCTAssertEqual(
-        pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 600_000_000), 80)
+        pinned.model.powerMicrowatts(cpu: 0, frequencyHz: 600_000_000), 80)
       XCTAssertEqual(
-        pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 1_200_000_000), 220)
+        pinned.model.powerMicrowatts(cpu: 0, frequencyHz: 1_200_000_000), 220)
       XCTAssertNil(
-        pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 900_000_000))
+        pinned.model.powerMicrowatts(cpu: 0, frequencyHz: 900_000_000))
       XCTAssertNil(
-        pinned.models.pointee.powerMicrowatts(cpu: 1, frequencyHz: 600_000_000))
+        pinned.model.powerMicrowatts(cpu: 1, frequencyHz: 600_000_000))
     }
   }
 
@@ -121,7 +156,7 @@ final class HostedEnergyModelCopyTests: XCTestCase {
       else { return XCTFail("empty pinned copy refused") }
       XCTAssertEqual(pinned.cpuCount, 1)
       XCTAssertEqual(pinned.pointCount, 0)
-      XCTAssertNil(pinned.models.pointee.powerMicrowatts(cpu: 0, frequencyHz: 1_000_000_000))
+      XCTAssertNil(pinned.model.powerMicrowatts(cpu: 0, frequencyHz: 1_000_000_000))
     }
   }
 
@@ -145,10 +180,10 @@ final class HostedEnergyModelCopyTests: XCTestCase {
             guard let source = unsafe SchedulerCPUEnergyAccountingModel(
               points: inPoints, ranges: inRanges)
             else { return XCTFail("scale source refused") }
-            let outputPoint = CPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
-            let outputRange = CPUEnergyRange(start: 0, count: 0)!
-            var copiedPoints = [CPUEnergyPoint](repeating: outputPoint, count: cpuCount)
-            var copiedRanges = [CPUEnergyRange](repeating: outputRange, count: cpuCount)
+            let outputPoint = SchedulerCPUEnergyPoint(frequencyHz: 1, powerMicrowatts: 1)!
+            let outputRange = SchedulerCPUEnergyRange(offset: 0, count: 0)
+            var copiedPoints = [SchedulerCPUEnergyPoint](repeating: outputPoint, count: cpuCount)
+            var copiedRanges = [SchedulerCPUEnergyRange](repeating: outputRange, count: cpuCount)
             copiedPoints.withUnsafeMutableBufferPointer { points in
               copiedRanges.withUnsafeMutableBufferPointer { ranges in
                 guard let model = unsafe copySchedulerCPUEnergyAccountingModel(

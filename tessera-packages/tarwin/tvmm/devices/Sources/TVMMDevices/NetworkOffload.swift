@@ -1,24 +1,21 @@
-/// TCP/IPv4 and TCP/IPv6 receive-offload operations for the virtio-net
-/// model (virtio 1.3 section 5.1.6.4). The device accepts a packet larger
-/// than one segment only in the exact Ethernet/IP/TCP shape it can parse;
-/// every other large packet is malformed input rather than a packet to
-/// interpret.
+/// TCP/IPv4, TCP/IPv6, UDP/IPv4 and UDP/IPv6 segmentation operations for
+/// the virtio-net model (virtio 1.3 section 5.1.6.4). The device accepts a
+/// packet larger than one segment only in the exact Ethernet/IP/transport
+/// shape it can parse; every other large packet is malformed input rather
+/// than a packet to interpret. UDP uses virtio's UDP_L4 form: each output
+/// packet is one complete UDP datagram, never an IP fragment.
 enum VirtioNetworkOffload {
-  /// The largest packet a link may give whole per version: an IPv4
-  /// datagram of the greatest length behind its Ethernet header, or the
-  /// greatest IPv6 payload behind that header and its fixed header.
-  static func largeLimit(version: UInt8) -> Int {
-    version == 6 ? 14 + 40 + 65_535 : 14 + 65_535
-  }
-
-  /// The exact Ethernet/IP/TCP header shape a transmit segmentation request
+  /// The exact Ethernet/IP/transport header shape a segmentation request
   /// names. `headerBytes` ends at the first payload byte. Length fields are
   /// deliberately not enforced for a superframe: segmentation metadata, not
-  /// the prototype packet's own IP length field, decides its wire meaning.
+  /// the prototype packet's own IP or UDP length field, decides its wire
+  /// meaning. This matters to UDP because a UDP_GRO superframe may carry
+  /// more payload than one sixteen-bit UDP length can name.
   struct TransmitLayout: Equatable, Sendable {
     var networkStart: Int
     var transportStart: Int
     var transportHeaderBytes: Int
+    var transportProtocol: UInt8
     var ipVersion: UInt8
     var headerBytes: Int { transportStart + transportHeaderBytes }
   }
@@ -28,10 +25,10 @@ enum VirtioNetworkOffload {
     return UInt16(frame[at]) << 8 | UInt16(frame[at + 1])
   }
 
-  /// Locate TCP in one Ethernet/IPv4/IPv6 frame. VLAN and provider tags move
-  /// the network header by their own bytes; length-encoded IPv6 extension
-  /// headers are walked. Fragmented, encrypted or indeterminate shapes have
-  /// no one transport header the device may segment around.
+  /// Locate TCP or UDP in one Ethernet/IPv4/IPv6 frame. VLAN and provider
+  /// tags move the network header by their own bytes; length-encoded IPv6
+  /// extension headers are walked. Fragmented, encrypted or indeterminate
+  /// shapes have no one transport header the device may segment around.
   static func transmitLayout(_ frame: [UInt8]) -> TransmitLayout? {
     guard frame.count >= 14, var type = optionalWord16(frame, 12) else { return nil }
     var network = 14
@@ -43,13 +40,15 @@ enum VirtioNetworkOffload {
 
     let transport: Int
     let version: UInt8
+    let transportProtocol: UInt8
     if type == 0x0800 {
       guard network + 20 <= frame.count, frame[network] >> 4 == 4,
-        let fragment = optionalWord16(frame, network + 6), frame[network + 9] == 6
+        let fragment = optionalWord16(frame, network + 6)
       else { return nil }
       let internet = Int(frame[network] & 15) * 4
+      transportProtocol = frame[network + 9]
       guard internet >= 20, network + internet <= frame.count,
-        fragment & 0x3fff == 0
+        fragment & 0x3fff == 0, transportProtocol == 6 || transportProtocol == 17
       else { return nil }
       transport = network + internet
       version = 4
@@ -75,44 +74,65 @@ enum VirtioNetworkOffload {
         next = following
         cursor += length
       }
-      guard next == 6 else { return nil }
+      guard next == 6 || next == 17 else { return nil }
+      transportProtocol = next
       transport = cursor
       version = 6
     } else {
       return nil
     }
 
-    guard transport + 20 <= frame.count else { return nil }
-    let tcpHeader = Int(frame[transport + 12] >> 4) * 4
-    guard tcpHeader >= 20, transport + tcpHeader <= frame.count else { return nil }
+    let transportHeaderBytes: Int
+    if transportProtocol == 6 {
+      guard transport + 20 <= frame.count else { return nil }
+      let tcpHeader = Int(frame[transport + 12] >> 4) * 4
+      guard tcpHeader >= 20, transport + tcpHeader <= frame.count else { return nil }
+      transportHeaderBytes = tcpHeader
+    } else {
+      guard transport + 8 <= frame.count else { return nil }
+      transportHeaderBytes = 8
+    }
     return TransmitLayout(
       networkStart: network, transportStart: transport,
-      transportHeaderBytes: tcpHeader, ipVersion: version)
+      transportHeaderBytes: transportHeaderBytes, transportProtocol: transportProtocol,
+      ipVersion: version)
   }
 
-  /// Validate a TCP segmentation request against the packet's own parsed
-  /// layout and the negotiated host offload features. The result is the exact
+  /// Validate a segmentation request against the packet's own parsed layout
+  /// and the negotiated host offload features. The result is the exact
   /// replicated header length; the supplied hdr_len field is only a hint
   /// unless VIRTIO_NET_F_GUEST_HDRLEN was negotiated, so correct operation
-  /// never relies on it.
+  /// never relies on it. UDP_L4 is family-neutral on the wire: HOST_USO is
+  /// the one transmit feature for both IP families, while the ECN modifier
+  /// is defined only for TCP and makes a UDP request malformed.
   static func transmitSegmentationHeaderLength(
     frame: [UInt8], gsoType: UInt8, checksumStart: UInt16, checksumOffset: UInt16,
     acceptedFeatures: UInt64
   ) -> UInt16? {
     let base = gsoType & 0x7f
-    guard base == 1 || base == 4 else { return nil }  // TCPV4/TCPV6
-    if gsoType & 0x80 != 0,
-      acceptedFeatures & VirtioNetworkFeature.hostEcn == 0
-    { return nil }
-    guard acceptedFeatures & VirtioNetworkFeature.checksum != 0 else { return nil }
-    let needed = base == 1
-      ? VirtioNetworkFeature.hostTso4 : VirtioNetworkFeature.hostTso6
-    guard acceptedFeatures & needed != 0,
+    guard base == 1 || base == 4 || base == 5 else { return nil }
+    guard acceptedFeatures & VirtioNetworkFeature.checksum != 0,
       let layout = transmitLayout(frame),
-      layout.ipVersion == (base == 1 ? 4 : 6),
-      Int(checksumStart) == layout.transportStart, checksumOffset == 16,
-      frame.count > layout.headerBytes, layout.headerBytes <= Int(UInt16.max)
+      frame.count > layout.headerBytes, layout.headerBytes <= Int(UInt16.max),
+      Int(checksumStart) == layout.transportStart
     else { return nil }
+
+    if base == 5 {
+      guard gsoType & 0x80 == 0,
+        acceptedFeatures & VirtioNetworkFeature.hostUso != 0,
+        layout.transportProtocol == 17, checksumOffset == 6
+      else { return nil }
+    } else {
+      let needed = base == 1
+        ? VirtioNetworkFeature.hostTso4 : VirtioNetworkFeature.hostTso6
+      guard acceptedFeatures & needed != 0,
+        layout.transportProtocol == 6,
+        layout.ipVersion == (base == 1 ? 4 : 6), checksumOffset == 16
+      else { return nil }
+      if gsoType & 0x80 != 0,
+        acceptedFeatures & VirtioNetworkFeature.hostEcn == 0
+      { return nil }
+    }
     return UInt16(layout.headerBytes)
   }
 
@@ -151,19 +171,26 @@ enum VirtioNetworkOffload {
   /// transmit direction parses: VLAN and provider tags move the network
   /// header, length-encoded IPv6 extension headers are walked, and a
   /// fragmented or indeterminate packet is not a large packet at all. The
-  /// pseudo-header sum must already be in the TCP checksum field, as virtio
-  /// defines for receive offload; segmentation depends on that exact
-  /// starting state.
+  /// pseudo-header sum must already be in the transport checksum field, as
+  /// virtio defines for receive offload; segmentation depends on that exact
+  /// starting state. UDP_L4 has no IP-family bits, so transport and family
+  /// admission uses these frame bytes rather than the metadata byte.
   private static func layout(_ packet: VirtioNetworkRxPacket) -> TransmitLayout? {
     let frame = packet.frame
     let header = Int(packet.headerLength)
     guard packet.large, frame.count > header,
       let parsed = transmitLayout(frame),
-      frame.count <= largeLimit(version: parsed.ipVersion),
+      frame.count <= parsed.networkStart + (parsed.ipVersion == 6 ? 40 + 65_535 : 65_535),
       header == parsed.headerBytes,
-      Int(packet.checksumStart) == parsed.transportStart, packet.checksumOffset == 16,
+      frame.count - header > Int(packet.segmentSize),
+      Int(packet.checksumStart) == parsed.transportStart,
+      packet.checksumOffset == (parsed.transportProtocol == 6 ? 16 : 6),
       packet.segmentSize != 0
     else { return nil }
+    // A UDP length is sixteen bits including its eight-byte header. A larger
+    // segment size cannot be represented in even one output datagram, so it
+    // is malformed offload evidence rather than a packet to truncate.
+    if parsed.transportProtocol == 17, packet.segmentSize > 65_527 { return nil }
     return parsed
   }
 
@@ -176,12 +203,17 @@ enum VirtioNetworkOffload {
     layout(packet)?.ipVersion
   }
 
+  /// The transport protocol of a valid large packet: 6 for TCP, 17 for UDP.
+  static func largePacketTransportProtocol(_ packet: VirtioNetworkRxPacket) -> UInt8? {
+    layout(packet)?.transportProtocol
+  }
+
   /// Whether the packet's IP header carries ECT or CE marks, which the
-  /// guest may only receive inside a large packet when it negotiated the
-  /// ECN offload. IPv4 carries the marks in the type-of-service byte; IPv6
-  /// in the traffic class nibble pair.
+  /// guest may only receive inside a large TCP packet when it negotiated
+  /// the ECN offload. IPv4 carries the marks in the type-of-service byte;
+  /// IPv6 in the traffic class nibble pair. UDP_L4 has no ECN modifier.
   static func largePacketECNCapable(_ packet: VirtioNetworkRxPacket) -> Bool {
-    guard let parsed = layout(packet) else { return false }
+    guard let parsed = layout(packet), parsed.transportProtocol == 6 else { return false }
     let frame = packet.frame
     if parsed.ipVersion == 6 {
       let trafficClass = (frame[parsed.networkStart] & 0x0f) << 4 | frame[parsed.networkStart + 1] >> 4
@@ -210,14 +242,75 @@ enum VirtioNetworkOffload {
     return frame
   }
 
+  /// The complete UDP datagrams a UDP_L4 superframe stands for. Each output
+  /// packet copies the Ethernet, IP, extension and UDP headers, carries at
+  /// most the segment size in payload bytes and receives its own IP length,
+  /// UDP length and whole checksum. No sequence number or flag is propagated:
+  /// UDP segmentation replicates independent datagrams.
+  private static func udpSegmentFrames(
+    of packet: VirtioNetworkRxPacket, parsed: TransmitLayout
+  ) -> [[UInt8]]? {
+    let frame = packet.frame
+    let header = Int(packet.headerLength)
+    let size = Int(packet.segmentSize)
+    let network = parsed.networkStart
+    let transport = parsed.transportStart
+    let version6 = parsed.ipVersion == 6
+    let pseudo = version6
+      ? sum(frame[(network + 8)..<(network + 40)], 17)
+      : sum(frame[(network + 12)..<(network + 20)], 17)
+    let identification = version6 ? 0 : word16(frame, network + 4)
+    var frames: [[UInt8]] = []
+    frames.reserveCapacity((frame.count - header + size - 1) / size)
+    var at = header
+    while at < frame.count {
+      let take = min(size, frame.count - at)
+      let udpLength = 8 + take
+      var out: [UInt8] = []
+      out.reserveCapacity(header + take)
+      out += frame[0..<header]
+      out += frame[at..<(at + take)]
+      if version6 {
+        // Extension headers count in IPv6 payload length with the UDP bytes,
+        // while the UDP pseudo-header length is UDP alone.
+        set16(&out, network + 4, UInt16(header - network - 40 + take))
+      } else {
+        let internet = transport - network
+        set16(&out, network + 2, UInt16(internet + udpLength))
+        set16(&out, network + 4, identification &+ UInt16(truncatingIfNeeded: frames.count))
+        set16(&out, network + 10, 0)
+        set16(&out, network + 10, foldComplement(sum(out[network..<transport])))
+      }
+      set16(&out, transport + 4, UInt16(udpLength))
+      set16(&out, transport + 6, 0)
+      let checksum = foldComplement(sum(out[transport...], pseudo &+ UInt32(udpLength)))
+      // A UDP checksum whose computed value is zero is sent as all ones;
+      // zero itself remains the no-checksum spelling.
+      set16(&out, transport + 6, checksum == 0 ? 0xffff : checksum)
+      frames.append(out)
+      at += take
+    }
+    return frames
+  }
+
   /// The frames a large packet is on a link without receive segmentation
-  /// offload. Each has one segment and whole IP/TCP checksums. IPv4
-  /// segments carry their own total length, identification and header
-  /// checksum; IPv6 segments carry their own payload length and no header
+  /// offload. Each has at most one segment of payload and whole IP and
+  /// transport checksums. TCP segments carry the stream's moved sequence
+  /// numbers and last-segment flags; UDP outputs are independent datagrams.
+  /// IPv4 outputs carry their own total length, identification and header
+  /// checksum; IPv6 outputs carry their own payload length and no header
   /// checksum, as IPv6 has none. Nil means the input was not the exact
-  /// large-packet shape the device accepts.
-  static func segmentFrames(of packet: VirtioNetworkRxPacket) -> [[UInt8]]? {
-    guard let parsed = layout(packet) else { return nil }
+  /// large-packet shape the device accepts, or not of `version` when one is
+  /// named.
+  static func segmentFrames(
+    of packet: VirtioNetworkRxPacket, version expected: UInt8? = nil
+  ) -> [[UInt8]]? {
+    guard let parsed = layout(packet), expected == nil || parsed.ipVersion == expected
+    else { return nil }
+    if parsed.transportProtocol == 17 {
+      return udpSegmentFrames(of: packet, parsed: parsed)
+    }
+    guard parsed.transportProtocol == 6 else { return nil }
     let frame = packet.frame
     let header = Int(packet.headerLength)
     let size = Int(packet.segmentSize)
@@ -273,9 +366,8 @@ enum VirtioNetworkOffload {
   /// NEEDS_CSUM and the checksum fields are present only for a partial
   /// checksum; the GSO type, header length and segment size only for a
   /// large packet the driver agreed to take whole. The ECN bit rides with
-  /// the marks in the packet's own IP header: a driver that did not
-  /// negotiate the ECN offload is never given the packet whole, so the bit
-  /// is published exactly when the packet carries the marks.
+  /// TCP alone: UDP_L4 has no ECN modifier. UDP_L4 is the one GSO type for
+  /// both IP families.
   static func receiveHeader(_ packet: VirtioNetworkRxPacket, buffers: Int) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 12)
     func put(_ at: Int, _ value: UInt16) {
@@ -288,13 +380,49 @@ enum VirtioNetworkOffload {
       put(8, packet.checksumOffset)
     }
     if packet.large {
-      // VIRTIO_NET_HDR_GSO_TCPV4/TCPV6 with the ECN bit of 0x80.
-      bytes[1] = (largePacketVersion(packet) == 6 ? 4 : 1)
-        | (largePacketECNCapable(packet) ? 0x80 : 0)
+      // VIRTIO_NET_HDR_GSO_TCPV4/TCPV6/UDP_L4, with the TCP-only ECN bit.
+      let udp = largePacketTransportProtocol(packet) == 17
+      let base: UInt8 = udp ? 5 : largePacketVersion(packet) == 6 ? 4 : 1
+      bytes[1] = base | (!udp && largePacketECNCapable(packet) ? 0x80 : 0)
       put(2, packet.headerLength)
       put(4, packet.segmentSize)
     }
     put(10, UInt16(buffers))
     return bytes
+  }
+}
+
+extension VirtioNetworkRxPacket {
+  /// The whole Ethernet frames this receive packet means when the guest did
+  /// not agree to take it as a large packet. TCP and UDP superframes become
+  /// independently valid segments or datagrams with corrected lengths and
+  /// whole checksums; an unsegmented frame is already one frame. Nil is an
+  /// offload description whose frame bytes do not satisfy it.
+  public func plainFrames() -> [[UInt8]]? {
+    guard large else { return [frame] }
+    return VirtioNetworkOffload.segmentFrames(of: self)
+  }
+}
+
+extension VirtioNetworkTxPacket {
+  /// The whole Ethernet frames a host link transmits for this packet. An
+  /// unsegmented packet is already one frame; a TCP/IPv4, TCP/IPv6 or UDP
+  /// large-send packet is divided with corrected headers and whole
+  /// checksums. Nil is a description the device accepted but cannot
+  /// truthfully put on an Ethernet link, which the link may drop as it may
+  /// any transmitted frame after accepting it.
+  public func plainFrames() -> [[UInt8]]? {
+    guard gsoType != 0 else { return [frame] }
+    let base = gsoType & 0x7f
+    guard base == 1 || base == 4 || base == 5 else { return nil }
+    // The ECN bit modifies TCP segmentation only. A UDP_L4 request carrying
+    // it is not a differently flavoured UDP request; it is not valid at all.
+    if base == 5, gsoType & 0x80 != 0 { return nil }
+    let version: UInt8? = base == 1 ? 4 : base == 4 ? 6 : nil
+    return VirtioNetworkOffload.segmentFrames(
+      of: VirtioNetworkRxPacket(
+        frame: frame, checksumStart: checksumStart, checksumOffset: checksumOffset,
+        headerLength: headerLength, segmentSize: segmentSize),
+      version: version)
   }
 }

@@ -40,6 +40,7 @@ final class NetworkTests: XCTestCase {
     guestChecksum: Bool = true, guestTso4: Bool = false,
     guestTso6: Bool = false, guestEcn: Bool = false,
     hostTso4: Bool = false, hostTso6: Bool = false, hostEcn: Bool = false,
+    guestUso4: Bool = false, guestUso6: Bool = false, hostUso: Bool = false,
     guestHeaderLength: Bool = false, controlVLAN: Bool = true
   ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
@@ -62,6 +63,9 @@ final class NetworkTests: XCTestCase {
     if hostTso4 { accepted |= VirtioNetworkFeature.hostTso4 }
     if hostTso6 { accepted |= VirtioNetworkFeature.hostTso6 }
     if hostEcn { accepted |= VirtioNetworkFeature.hostEcn }
+    if guestUso4 { accepted |= VirtioNetworkFeature.guestUso4 }
+    if guestUso6 { accepted |= VirtioNetworkFeature.guestUso6 }
+    if hostUso { accepted |= VirtioNetworkFeature.hostUso }
     if guestHeaderLength { accepted |= VirtioNetworkFeature.guestHeaderLength }
     if mergeable { accepted |= VirtioNetworkFeature.mergeableReceiveBuffers }
     try device.selectFeatures(accepted)
@@ -94,8 +98,8 @@ final class NetworkTests: XCTestCase {
       + [UInt8](repeating: 0x55, count: 46)
   }
 
-  private func checksumSum(_ bytes: ArraySlice<UInt8>) -> UInt32 {
-    var sum: UInt64 = 0
+  private func checksumSum(_ bytes: ArraySlice<UInt8>, initial: UInt32 = 0) -> UInt32 {
+    var sum = UInt64(initial)
     var index = bytes.startIndex
     while index + 1 < bytes.endIndex {
       sum += UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
@@ -214,6 +218,99 @@ final class NetworkTests: XCTestCase {
     sum += UInt64(checksumSum(frame[cursor...]))
     while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
     return sum == 0xffff
+  }
+
+  /// A legal Ethernet/IPv4/UDP large receive packet. The prototype's UDP
+  /// length is the length of one segment-sized datagram; segmentation
+  /// metadata, not that length field, describes the whole superframe.
+  private func udp4Frame(payloadBytes: Int = 250, segmentSize: UInt16 = 100) -> [UInt8] {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x00]
+    let total = 20 + 8 + Int(segmentSize)
+    frame += [0x45, 0]
+    frame += [UInt8(total >> 8), UInt8(truncatingIfNeeded: total)]
+    frame += [0x12, 0x34, 0, 0, 64, 17, 0, 0]
+    frame += [10, 0, 2, 2, 10, 0, 2, 15]
+    putNetwork16(&frame, 24, ~UInt16(checksumSum(frame[14..<34]) & 0xffff))
+    let udpLength = 8 + Int(segmentSize)
+    frame += [0x30, 0x39, 0, 80]
+    frame += [UInt8(udpLength >> 8), UInt8(truncatingIfNeeded: udpLength), 0, 0]
+    frame += (0..<payloadBytes).map { UInt8(truncatingIfNeeded: $0 * 37 + 11) }
+    return frame
+  }
+
+  private func largeUdpPacket(
+    payloadBytes: Int = 250, segmentSize: UInt16 = 100, checksumOffset: UInt16 = 6
+  ) -> VirtioNetworkRxPacket {
+    var frame = udp4Frame(payloadBytes: payloadBytes, segmentSize: segmentSize)
+    var pseudo = UInt64(checksumSum(frame[26..<34]))
+    pseudo += 17 + UInt64(8 + payloadBytes)
+    while pseudo > 0xffff { pseudo = (pseudo & 0xffff) + (pseudo >> 16) }
+    putNetwork16(&frame, 34 + 6, UInt16(pseudo))
+    return VirtioNetworkRxPacket(
+      frame: frame, checksumStart: 34, checksumOffset: checksumOffset,
+      headerLength: 42, segmentSize: segmentSize)
+  }
+
+  private func udp4ChecksumValid(_ frame: [UInt8]) -> Bool {
+    guard frame.count >= 42, frame[14] >> 4 == 4, frame[23] == 17 else { return false }
+    let internet = Int(frame[14] & 15) * 4
+    let transport = 14 + internet
+    guard internet == 20, checksumSum(frame[14..<34]) == 0xffff,
+      Int(frame[16]) << 8 | Int(frame[17]) == frame.count - 14,
+      Int(frame[transport + 4]) << 8 | Int(frame[transport + 5]) == frame.count - transport,
+      frame[transport + 6] != 0 || frame[transport + 7] != 0
+    else { return false }
+    let length = UInt32(frame.count - transport)
+    let initial = checksumSum(frame[26..<34], initial: 17 + length)
+    return checksumSum(frame[transport...], initial: initial) == 0xffff
+  }
+
+  /// Ethernet/IPv6/UDP with one eight-byte destination-options header.
+  private func udp6Frame(payloadBytes: Int = 250, segmentSize: UInt16 = 100) -> [UInt8] {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x86, 0xdd]
+    let payload = 8 + 8 + Int(segmentSize)
+    frame += [0x60, 0, 0, 0, UInt8(payload >> 8), UInt8(truncatingIfNeeded: payload), 60, 64]
+    frame += (0..<16).map { UInt8(truncatingIfNeeded: 0x20 + $0) }
+    frame += (0..<16).map { UInt8(truncatingIfNeeded: 0x50 + $0) }
+    frame += [17, 0, 0, 0, 0, 0, 0, 0]
+    let udpLength = 8 + Int(segmentSize)
+    frame += [0x30, 0x39, 0, 80]
+    frame += [UInt8(udpLength >> 8), UInt8(truncatingIfNeeded: udpLength), 0, 0]
+    frame += (0..<payloadBytes).map { UInt8(truncatingIfNeeded: $0 * 19 + 7) }
+    return frame
+  }
+
+  private func largeUdp6Packet(
+    payloadBytes: Int = 250, segmentSize: UInt16 = 100, checksumOffset: UInt16 = 6
+  ) -> VirtioNetworkRxPacket {
+    var frame = udp6Frame(payloadBytes: payloadBytes, segmentSize: segmentSize)
+    var pseudo = UInt64(checksumSum(frame[22..<54]))
+    pseudo += 17 + UInt64(8 + payloadBytes)
+    while pseudo > 0xffff { pseudo = (pseudo & 0xffff) + (pseudo >> 16) }
+    putNetwork16(&frame, 62 + 6, UInt16(pseudo))
+    return VirtioNetworkRxPacket(
+      frame: frame, checksumStart: 62, checksumOffset: checksumOffset,
+      headerLength: 70, segmentSize: segmentSize)
+  }
+
+  private func udp6ChecksumValid(_ frame: [UInt8]) -> Bool {
+    guard frame.count >= 70 else { return false }
+    var next = frame[14 + 6]
+    var cursor = 14 + 40
+    while next == 0 || next == 43 || next == 51 || next == 60 || next == 135 || next == 139 || next == 140 {
+      let length = next == 51
+        ? (Int(frame[cursor + 1]) + 2) * 4
+        : (Int(frame[cursor + 1]) + 1) * 8
+      next = frame[cursor]
+      cursor += length
+    }
+    guard next == 17, frame[cursor + 6] != 0 || frame[cursor + 7] != 0,
+      Int(frame[cursor + 4]) << 8 | Int(frame[cursor + 5]) == frame.count - cursor,
+      Int(frame[18]) << 8 | Int(frame[19]) == frame.count - 14 - 40
+    else { return false }
+    let length = UInt32(frame.count - cursor)
+    let initial = checksumSum(frame[22..<54], initial: 17 + length)
+    return checksumSum(frame[cursor...], initial: initial) == 0xffff
   }
 
   private func transmitHeader(
@@ -759,5 +856,256 @@ final class NetworkTests: XCTestCase {
     for segment in segments {
       XCTAssertEqual(Array(segment[12..<18]), [0x81, 0x00, 0x00, 100, 0x08, 0x00])
     }
+  }
+
+  func testHostUsoPublishesWholeUdpSuperframeAndParsedHeaderLength() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device(hostUso: true)
+    let frame = largeUdpPacket(payloadBytes: 250).frame
+    // UDP_L4 is the family-neutral host transmit offload. Its checksum field
+    // is UDP's at offset six and its hdr_len hint is not authoritative.
+    let header = transmitHeader(
+      gso: 5, headerLength: 30, segmentSize: 100,
+      checksumStart: 34, checksumOffset: 6)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    _ = try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+
+    let packet = try XCTUnwrap(backend.packets.first?.1)
+    XCTAssertEqual(packet.frame, frame)
+    XCTAssertEqual(packet.gsoType, 5)
+    XCTAssertEqual(packet.headerLength, 42)
+    XCTAssertEqual(packet.segmentSize, 100)
+    XCTAssertEqual(packet.checksumStart, 34)
+    XCTAssertEqual(packet.checksumOffset, 6)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
+  }
+
+  func testHostUsoWalksIPv6ExtensionsUnderTheSameFamilyNeutralFeature() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device(hostUso: true)
+    let frame = largeUdp6Packet(payloadBytes: 250).frame
+    let header = transmitHeader(
+      gso: 5, headerLength: 60, segmentSize: 100,
+      checksumStart: 62, checksumOffset: 6)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    _ = try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+
+    let packet = try XCTUnwrap(backend.packets.first?.1)
+    XCTAssertEqual(packet.gsoType, 5)
+    XCTAssertEqual(packet.headerLength, 70)
+    XCTAssertEqual(packet.segmentSize, 100)
+    XCTAssertEqual(packet.checksumStart, 62)
+    XCTAssertEqual(packet.checksumOffset, 6)
+  }
+
+  func testHostUsoRejectsUnnegotiatedFeatureAndEcnModifier() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var unnegotiatedDevice = try device()
+    let frame = largeUdpPacket(payloadBytes: 250).frame
+    let header = transmitHeader(
+      gso: 5, headerLength: 42, segmentSize: 100,
+      checksumStart: 34, checksumOffset: 6)
+    try publish(memory, layout: layout, readable: header + frame)
+
+    XCTAssertThrowsError(
+      try unnegotiatedDevice.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitGsoUnsupported)
+    }
+    XCTAssertTrue(backend.packets.isEmpty)
+
+    let ecnMemory = ByteMemory(size: 0x10000)
+    let ecnBackend = NetworkBackend()
+    var ecnDevice = try device(hostUso: true)
+    try publish(
+      ecnMemory, layout: layout,
+      readable: transmitHeader(
+        gso: 0x85, headerLength: 42, segmentSize: 100,
+        checksumStart: 34, checksumOffset: 6) + frame)
+    XCTAssertThrowsError(
+      try ecnDevice.processTransmit(
+        queuePair: 0, layout: layout, memory: ecnMemory, backend: ecnBackend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitGsoUnsupported)
+    }
+    XCTAssertTrue(ecnBackend.packets.isEmpty)
+  }
+
+  func testUdpFeatureDependenciesAreEnforced() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 1, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.guestUso4))
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.guestUso6))
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.hostUso))
+    XCTAssertNoThrow(
+      try device.selectFeatures(
+        VirtioFeature.version1 | VirtioNetworkFeature.checksum
+          | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.guestUso4
+          | VirtioNetworkFeature.guestUso6 | VirtioNetworkFeature.hostUso))
+  }
+
+  func testTransmitUdpPacketPlainFramesAreIndependentChecksummedDatagrams() throws {
+    let packet = largeUdpPacket(payloadBytes: 250, segmentSize: 100)
+    let transmit = VirtioNetworkTxPacket(
+      frame: packet.frame, checksumStart: packet.checksumStart,
+      checksumOffset: packet.checksumOffset, gsoType: 5,
+      headerLength: packet.headerLength, segmentSize: packet.segmentSize)
+
+    let frames = try XCTUnwrap(transmit.plainFrames())
+
+    XCTAssertEqual(frames.map(\.count), [142, 142, 92])
+    XCTAssertTrue(frames.allSatisfy(udp4ChecksumValid))
+    XCTAssertEqual(frames.map { Array($0[42...]) }.flatMap { $0 }, Array(packet.frame[42...]))
+    XCTAssertEqual(Set(frames.map { Int($0[18]) << 8 | Int($0[19]) }).count, 3)
+    // The fragment field remains clear: these are UDP datagrams, not IP
+    // fragments, and every one can be routed and delivered independently.
+    XCTAssertTrue(frames.allSatisfy { $0[20] & 0x3f == 0 && $0[21] == 0 })
+
+    var ecn = transmit
+    ecn.gsoType = 0x85
+    XCTAssertNil(ecn.plainFrames())
+  }
+
+  func testReceiveLargeUdpPacketUsesNegotiatedUso4Header() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestUso4: true)
+    let packet = largeUdpPacket()
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let written = try memory.readBytes(at: 0x5000, count: 12 + packet.frame.count)
+    XCTAssertEqual(Array(written[0..<2]), [1, 5])
+    XCTAssertEqual(le16(written[2..<4]), 42)
+    XCTAssertEqual(le16(written[4..<6]), 100)
+    XCTAssertEqual(le16(written[6..<8]), 34)
+    XCTAssertEqual(le16(written[8..<10]), 6)
+    XCTAssertEqual(le16(written[10..<12]), 1)
+    XCTAssertEqual(Array(written.dropFirst(12)), packet.frame)
+  }
+
+  func testReceiveLargeUdp6PacketUsesNegotiatedUso6Header() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device(guestUso6: true)
+    let packet = largeUdp6Packet()
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let written = try memory.readBytes(at: 0x5000, count: 12 + packet.frame.count)
+    XCTAssertEqual(Array(written[0..<2]), [1, 5])
+    XCTAssertEqual(le16(written[2..<4]), 70)
+    XCTAssertEqual(le16(written[4..<6]), 100)
+    XCTAssertEqual(le16(written[6..<8]), 62)
+    XCTAssertEqual(le16(written[8..<10]), 6)
+    XCTAssertEqual(Array(written.dropFirst(12)), packet.frame)
+  }
+
+  func testUdpPacketDividesIntoChecksummedDatagramsWithoutGuestUso() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device()
+    let packet = largeUdpPacket()
+    device.enqueueReceive(packet, queuePair: 0)
+
+    var datagrams: [[UInt8]] = []
+    for index in 0..<3 {
+      try receiveBuffer(
+        memory, layout: layout, index: index,
+        address: 0x5000 + UInt64(index) * 0x800, length: 1600)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+      let count = Int(try memory.readUInt32(at: layout.usedRingAddress(index) + 4))
+      let written = try memory.readBytes(at: 0x5000 + UInt64(index) * 0x800, count: count)
+      XCTAssertEqual(written[0], 0)
+      XCTAssertEqual(written[1], 0)
+      datagrams.append(Array(written.dropFirst(12)))
+    }
+
+    XCTAssertEqual(datagrams.map(\.count), [142, 142, 92])
+    XCTAssertEqual(datagrams.map { Array($0[42...]) }.flatMap { $0 }, Array(packet.frame[42...]))
+    XCTAssertTrue(datagrams.allSatisfy(udp4ChecksumValid))
+    XCTAssertEqual(Set(datagrams.map { Int($0[18]) << 8 | Int($0[19]) }).count, 3)
+  }
+
+  func testGuestUsoAuthorityIsSplitExactlyByIPFamily() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    // IPv4 does not borrow authority from GUEST_USO6 even though UDP_L4 is
+    // one family-neutral GSO type in the virtio header.
+    var ipv4Device = try device(guestUso6: true)
+    ipv4Device.enqueueReceive(largeUdpPacket(), queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+    _ = try XCTUnwrap(ipv4Device.processReceive(queuePair: 0, layout: layout, memory: memory))
+    let ipv4Written = try memory.readBytes(at: 0x5000, count: 12)
+    XCTAssertEqual(ipv4Written[1], 0)
+
+    let memory6 = ByteMemory(size: 0x9000)
+    var ipv6Device = try device(guestUso4: true)
+    ipv6Device.enqueueReceive(largeUdp6Packet(), queuePair: 0)
+    try receiveBuffer(memory6, layout: layout, index: 0, address: 0x5000, length: 1600)
+    _ = try XCTUnwrap(ipv6Device.processReceive(queuePair: 0, layout: layout, memory: memory6))
+    let ipv6Written = try memory6.readBytes(at: 0x5000, count: 12)
+    XCTAssertEqual(ipv6Written[1], 0)
+  }
+
+  func testUdp6DividesIntoChecksummedDatagramsWalkingExtensionHeaders() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device()
+    let packet = largeUdp6Packet()
+    device.enqueueReceive(packet, queuePair: 0)
+
+    var datagrams: [[UInt8]] = []
+    for index in 0..<3 {
+      try receiveBuffer(
+        memory, layout: layout, index: index,
+        address: 0x5000 + UInt64(index) * 0x800, length: 1600)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+      let count = Int(try memory.readUInt32(at: layout.usedRingAddress(index) + 4))
+      let written = try memory.readBytes(at: 0x5000 + UInt64(index) * 0x800, count: count)
+      XCTAssertEqual(written[0], 0)
+      XCTAssertEqual(written[1], 0)
+      datagrams.append(Array(written.dropFirst(12)))
+    }
+
+    XCTAssertEqual(datagrams.map(\.count), [170, 170, 120])
+    XCTAssertEqual(datagrams.map { Array($0[70...]) }.flatMap { $0 }, Array(packet.frame[70...]))
+    XCTAssertTrue(datagrams.allSatisfy(udp6ChecksumValid))
+    // IPv6 payload length counts the extension header as well as UDP.
+    XCTAssertEqual(datagrams.map { Int($0[18]) << 8 | Int($0[19]) }, [116, 116, 66])
+    for datagram in datagrams {
+      // Addresses, extension bytes and ports are the prototype's. UDP length
+      // and checksum are datagram-specific and are checked by the validator.
+      XCTAssertEqual(Array(datagram[20..<66]), Array(packet.frame[20..<66]))
+    }
+  }
+
+  func testMalformedUdpLargePacketIsConsumedByLinkNotDeliveredPlain() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    var device = try device()
+    // Exactly one segment is not a large packet, and a TCP checksum offset is
+    // not UDP's checksum field. Neither may silently become an ordinary frame.
+    device.enqueueReceive(
+      largeUdpPacket(payloadBytes: 100, segmentSize: 100), queuePair: 0)
+    device.enqueueReceive(
+      largeUdpPacket(payloadBytes: 250, segmentSize: 100, checksumOffset: 16), queuePair: 0)
+    try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
+
+    XCTAssertNil(try device.processReceive(queuePair: 0, layout: layout, memory: memory))
   }
 }
