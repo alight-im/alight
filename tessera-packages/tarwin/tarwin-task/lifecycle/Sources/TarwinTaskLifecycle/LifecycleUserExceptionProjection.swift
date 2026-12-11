@@ -10,11 +10,13 @@ import TarwinTaskCore
 /// loader owns the process's registered `.tirtrap` tables but does not know
 /// trap dispatch. This projection is the narrow join of those two truths.
 ///
-/// Page-instruction and data aborts are never decoded here as unmapped or
-/// permission faults: only the memory owner can prove that terminal meaning.
-/// They therefore return `.memoryOwnerRequired`, which the trap composition
-/// resolves through `LifecyclePageFaultExceptionProjection` after demand
-/// paging. Architectural evidence outside section 11.4's synchronous-fault
+/// Instruction aborts and owner-domain data aborts are never decoded here as
+/// unmapped or permission faults: only the memory owner can prove that
+/// terminal meaning. They therefore return `.memoryOwnerRequired`, which the
+/// trap composition resolves through `LifecyclePageFaultExceptionProjection`
+/// after demand paging. Exact aarch64 data-abort alignment evidence is the
+/// one abort form section 11.4 names without that memory-owner decision.
+/// Architectural evidence outside section 11.4's synchronous-fault
 /// vocabulary, contradicted control-flow evidence, lazy-vector residue that
 /// was not lifted by the architecture dispatcher, or a malformed coarse kind
 /// is `.invalidMachineEvidence` rather than being coerced into a false user
@@ -33,9 +35,10 @@ public enum LifecycleUserExceptionProjection {
   public enum Decision: Equatable, Sendable {
     /// Route the exact synchronous fault kind through exception delivery.
     case synchronousFault(SynchronousFaultKind)
-    /// The architecture proved an instruction or data abort. Demand paging
-    /// and then the memory owner's terminal page-fault projection must decide
-    /// unmapped, permission, tag-check, backing-failure or guard meaning.
+    /// The architecture proved an instruction or data abort inside the memory
+    /// owner's translation, access-flag, permission or tag-check domain.
+    /// Demand paging and then the owner's terminal page-fault projection must
+    /// decide unmapped, permission, tag-check, backing-failure or guard meaning.
     case memoryOwnerRequired
     /// The machine evidence is absent, contradictory or outside the user
     /// exception contract. It must fail closed rather than be routed as a
@@ -65,6 +68,53 @@ public enum LifecycleUserExceptionProjection {
     return .kind(.tirTrap(code: code))
   }
 
+  /// Whether one aarch64 abort status is evidence the memory owner can
+  /// answer. This mirrors the architecture decoder's demand-paging domain
+  /// without repeating its address/access conversion: translation, access-flag
+  /// and permission faults are owner evidence, as is a data tag-check fault;
+  /// external, alignment, address-size, TLB-conflict, unsupported-atomic and
+  /// unknown statuses are not. FAR-invalid and external-abort syndrome bits are
+  /// contradictory for every owner-mediated form.
+  @_semantics("tarwin.context.any")
+  private static func aarch64AbortIsMemoryOwnerEvidence(
+    _ syndrome: ArmExceptionSyndrome,
+    instructionFetch: Bool
+  ) -> Bool {
+    guard !syndrome.hasReservedBits else { return false }
+    let iss = syndrome.syndrome
+    if instructionFetch {
+      guard syndrome.isInstructionAbort, iss & ~UInt32(0x5ebf) == 0 else { return false }
+    } else {
+      guard syndrome.isDataAbort else { return false }
+    }
+    guard iss & (1 << 10) == 0, iss & (1 << 9) == 0 else { return false }
+    let status = ArmFaultStatus(rawValue: UInt8(iss & 0x3f))
+    if status.isTranslationFault || status.isAccessFlagFault || status.rawValue == 0x2b
+      || status.isPermissionFault
+    {
+      return true
+    }
+    return !instructionFetch && status.isSynchronousTagCheckFault
+  }
+
+  /// Whether one aarch64 data abort is the exact user alignment fault that
+  /// needs no memory-owner decision. DFSC 0x21 is the architectural alignment
+  /// status. Faulting-address-invalid, external-abort and table-walk bits
+  /// contradict that meaning; guarded-control-stack evidence instead changes
+  /// the architecture dispatcher's coarse user kind, so this projection cannot
+  /// prove which section-11.4 meaning such a mixed encoding names. The
+  /// encoding is interpreted here because the architecture package exposes the
+  /// status as exact raw evidence but does not know section 11.4's fault
+  /// vocabulary.
+  @_semantics("tarwin.context.any")
+  static func aarch64DataAbortIsDirectAlignment(_ syndrome: ArmExceptionSyndrome) -> Bool {
+    guard !syndrome.hasReservedBits, syndrome.isDataAbort,
+      let abort = syndrome.dataAbort, !abort.hasOutOfRangeBits
+    else { return false }
+    return abort.faultStatus.rawValue == 0x21 && !abort.faultNotValid && !abort.externalAbort
+      && !abort.stageOneTranslationTableWalk && !abort.guardedControlStackAccess
+  }
+
   /// Project one aarch64 user exception. `syndrome` must be the same ESR
   /// evidence from which the architecture dispatcher derived `kind`; passing
   /// unrelated words is invalid machine input. Branch-target exceptions are
@@ -80,11 +130,16 @@ public enum LifecycleUserExceptionProjection {
   ) -> Decision {
     switch kind {
     case .instructionAbort:
-      guard !syndrome.hasReservedBits, syndrome.isInstructionAbort
+      guard aarch64AbortIsMemoryOwnerEvidence(syndrome, instructionFetch: true)
       else { return .invalidMachineEvidence }
       return .memoryOwnerRequired
     case .dataAbort:
       guard !syndrome.hasReservedBits, syndrome.isDataAbort
+      else { return .invalidMachineEvidence }
+      if Self.aarch64DataAbortIsDirectAlignment(syndrome) {
+        return .synchronousFault(.alignment)
+      }
+      guard aarch64AbortIsMemoryOwnerEvidence(syndrome, instructionFetch: false)
       else { return .invalidMachineEvidence }
       return .memoryOwnerRequired
     case .alignment:

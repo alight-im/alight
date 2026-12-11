@@ -12,17 +12,24 @@ final class LifecycleUserExceptionProjectionTests: XCTestCase {
     ArmExceptionSyndrome(rawValue: UInt64(exceptionClass.rawValue) << 26)
   }
 
+  private func memoryAbortSyndrome(
+    _ exceptionClass: ArmExceptionClass,
+    status: UInt64 = 0x04
+  ) -> ArmExceptionSyndrome {
+    ArmExceptionSyndrome(rawValue: UInt64(exceptionClass.rawValue) << 26 | status)
+  }
+
   private func noTrap(_: UInt64) -> UInt16? { nil }
 
   func testMemoryAbortsRemainMemoryOwnerEvidenceOnEveryISA() {
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectAarch64(
-        kind: .instructionAbort, syndrome: syndrome(.instructionAbortLower),
+        kind: .instructionAbort, syndrome: memoryAbortSyndrome(.instructionAbortLower),
         interruptedPC: 0x1000, trapCodeAt: noTrap),
       .memoryOwnerRequired)
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectAarch64(
-        kind: .dataAbort, syndrome: syndrome(.dataAbortLower),
+        kind: .dataAbort, syndrome: memoryAbortSyndrome(.dataAbortLower),
         interruptedPC: 0x1000, trapCodeAt: noTrap),
       .memoryOwnerRequired)
     XCTAssertEqual(
@@ -45,6 +52,87 @@ final class LifecycleUserExceptionProjectionTests: XCTestCase {
         kind: .dataAbort, cause: .loadPageFault,
         interruptedPC: 0x1000, trapCodeAt: noTrap),
       .memoryOwnerRequired)
+  }
+
+  func testAarch64MemoryOwnerAbortStatusDomainIsExact() {
+    for status in [UInt64(0x04), 0x08, 0x0c, 0x2b] {
+      XCTAssertEqual(
+        LifecycleUserExceptionProjection.projectAarch64(
+          kind: .instructionAbort,
+          syndrome: memoryAbortSyndrome(.instructionAbortLower, status: status),
+          interruptedPC: 0x1000, trapCodeAt: noTrap),
+        .memoryOwnerRequired)
+      XCTAssertEqual(
+        LifecycleUserExceptionProjection.projectAarch64(
+          kind: .dataAbort,
+          syndrome: memoryAbortSyndrome(.dataAbortLower, status: status),
+          interruptedPC: 0x1000, trapCodeAt: noTrap),
+        .memoryOwnerRequired)
+    }
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort,
+        syndrome: memoryAbortSyndrome(.dataAbortLower, status: 0x11),
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .memoryOwnerRequired)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .instructionAbort,
+        syndrome: memoryAbortSyndrome(.instructionAbortLower, status: 0x11),
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+
+    for status in [UInt64(0x00), 0x30, 0x35, 0x3f] {
+      XCTAssertEqual(
+        LifecycleUserExceptionProjection.projectAarch64(
+          kind: .dataAbort,
+          syndrome: memoryAbortSyndrome(.dataAbortLower, status: status),
+          interruptedPC: 0x1000, trapCodeAt: noTrap),
+        .invalidMachineEvidence)
+    }
+
+    let external = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x04 | (1 << 9))
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort, syndrome: external,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+  }
+
+  func testAarch64DataAbortAlignmentFaultProjectsDirectly() {
+    let alignment = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x21)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort, syndrome: alignment,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .synchronousFault(.alignment))
+
+    let invalidAddress = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x21 | (1 << 10))
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort, syndrome: invalidAddress,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+
+    let tableWalk = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x21 | (1 << 7))
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort, syndrome: tableWalk,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+
+    let guardedControlStack = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x21
+        | UInt64(1) << 40)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort, syndrome: guardedControlStack,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
   }
 
   func testArchitecturalKindsProjectToExactSection11FaultMeanings() {
