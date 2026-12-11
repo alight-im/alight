@@ -191,17 +191,25 @@ public struct BootStartupReservation {
 /// of the kernel-started services. As with `StartupChannelWrite`, using it on
 /// a published or concurrently written channel violates the ownership
 /// contract of `StartupChannelWriteOwner`.
+@safe
 public struct BootStartupChannelWrite<Owner: StartupChannelWriteOwner>: StartupWriteTransport {
   public typealias Reservation = BootStartupReservation
 
   public var owner: Owner
   public var end: ChannelEnd
-  public let objects: BootStartupObjectDirectory
+  /// The pinned object-capability directory the boot chain mutates. The
+  /// transport only looks objects up, but it must look in the directory
+  /// itself rather than a copy whose free-chain state can diverge from the
+  /// registrations the chain is making.
+  public let objects: UnsafePointer<BootStartupObjectDirectory>
 
-  public init(owner: Owner, end: ChannelEnd, objects: BootStartupObjectDirectory) {
+  /// `objects` is the pinned directory of the whole serialized boot chain.
+  // Invariant: the caller's pinning promise is taken once; lookups below do
+  // not mutate it.
+  public init(owner: Owner, end: ChannelEnd, objects: UnsafePointer<BootStartupObjectDirectory>) {
     self.owner = owner
     self.end = end
-    self.objects = objects
+    unsafe self.objects = objects
   }
 
   /// Reserve the queue shape and mint the whole capability batch. Every
@@ -220,13 +228,13 @@ public struct BootStartupChannelWrite<Owner: StartupChannelWriteOwner>: StartupW
     // Copy the small values before the owner's mutable access: capturing the
     // directory through `self` inside the owner's serialization closure would
     // overlap with that exclusive access even though the two fields are disjoint.
-    let objects = self.objects
+    let objects = unsafe self.objects
     let end = self.end
     let reserved = unsafe owner.withStartupWrite { pair, table, _, retire, _ in
       guard pair.canSendStartup(from: end, byteCount: byteCount, handleCount: handles.count)
       else { return false }
       for index in handles.indices {
-        guard let object = unsafe objects.lookup(handles[index]) else {
+        guard let object = unsafe objects.pointee.lookup(handles[index]) else {
           while staged > 0 {
             staged -= 1
             _ = unsafe table.close(names[staged], retire: retire)

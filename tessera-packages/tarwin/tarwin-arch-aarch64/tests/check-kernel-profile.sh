@@ -9,6 +9,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/.." && pwd)
+. "$root/tests/compile-queue.sh"
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -18,14 +19,14 @@ if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
   tool=$TARWIN_KERNEL_CHECK_TOOL
 else
   scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
-  nice -n 10 swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
+  aarch64_swiftq_host swift build -j 1 --package-path "$kcore" --scratch-path "$scratch" \
     --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
   tool=$(swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
 fi
 
 silgen() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  aarch64_swiftq_compile swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module -strict-memory-safety \
     -module-name "$module" -emit-silgen -Xllvm -sil-print-debuginfo "$@" \
@@ -53,7 +54,7 @@ for file in "$root"/Sources/TarwinArchAarch64/*.swift; do set -- "$@" --source "
 # registers, which would corrupt the interrupted thread's vector state.
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  aarch64_swiftq_compile swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
@@ -65,7 +66,7 @@ object() { # module, extra swiftc arguments..., sources
 }
 object_is_general_only() { # module
   module=$1
-  llvm-objdump -d --no-show-raw-insn "$out/$module.o" \
+  aarch64_swiftq_compile llvm-objdump -d --no-show-raw-insn "$out/$module.o" \
     | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
     | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$out/$module.fp" || true
   if [ -s "$out/$module.fp" ]; then
@@ -73,7 +74,7 @@ object_is_general_only() { # module
     echo "$module uses floating-point or vector registers" >&2
     exit 1
   fi
-  if llvm-objdump -h "$out/$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+  if aarch64_swiftq_compile llvm-objdump -h "$out/$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
     echo "$module was built with unwind tables" >&2
     exit 1
   fi
@@ -88,9 +89,9 @@ object_is_general_only() { # module
 # merged bodies).
 object_has_landing_pads() { # module
   module=$1
-  llvm-nm --defined-only --extern-only "$out/$module.o" \
+  aarch64_swiftq_compile llvm-nm --defined-only --extern-only "$out/$module.o" \
     | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/$module.global"
-  llvm-objdump -d --no-show-raw-insn "$out/$module.o" | awk -F'\t' '
+  aarch64_swiftq_compile llvm-objdump -d --no-show-raw-insn "$out/$module.o" | awk -F'\t' '
     FILENAME != "-" { global[$0] = 1; next }
     /^[0-9a-f]+ <.*>:$/ {
       name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
@@ -117,7 +118,7 @@ object TarwinArchAarch64 -I "$out/object" "$root"/Sources/TarwinArchAarch64/*.sw
 image_check() { # name, assembly on standard input
   name=$1
   cat >"$out/$name.S"
-  clang --target=aarch64-none-elf -march=armv8.2-a+sve -c "$out/$name.S" -o "$out/$name.o"
+  aarch64_swiftq_compile clang --target=aarch64-none-elf -march=armv8.2-a+sve -c "$out/$name.S" -o "$out/$name.o"
   sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" >"$out/$name.out" 2>&1
 }
 printf 'bracket_save\n' >"$out/image.symbols"

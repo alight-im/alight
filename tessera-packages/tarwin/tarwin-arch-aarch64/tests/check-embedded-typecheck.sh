@@ -5,7 +5,9 @@
 # remain invisible until the kernel composition build.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/.." && pwd)
+. "$here/compile-queue.sh"
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -17,12 +19,12 @@ target="-target aarch64-none-none-elf"
 # for each module; it is a fast syntax/type boundary check, not a parallel
 # release build.
 # shellcheck disable=SC2086
-swiftc -wmo $target $features -enable-builtin-module \
+aarch64_swiftq_compile swiftc -wmo $target $features -enable-builtin-module \
   -emit-module -emit-module-path "$out/KCore.swiftmodule" \
   -typecheck "$kcore"/Sources/KCore/*.swift -module-name KCore
 
 # shellcheck disable=SC2086
-swiftc -wmo $target $features -enable-builtin-module -I "$out" \
+aarch64_swiftq_compile swiftc -wmo $target $features -enable-builtin-module -I "$out" \
   -typecheck "$root"/Sources/TarwinArchAarch64/*.swift -module-name TarwinArchAarch64
 
 echo "aarch64 embedded Swift conditional paths: typechecked"

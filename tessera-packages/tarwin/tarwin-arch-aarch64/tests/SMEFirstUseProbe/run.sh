@@ -8,11 +8,12 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$here/../compile-queue.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
 cat >"$out/layout.ld" <<'EOF'
 ENTRY(_start)
@@ -24,7 +25,7 @@ SECTIONS {
   .bss : { *(.bss*) *(COMMON) }
 }
 EOF
-ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/sme-first-use-probe.elf"
+aarch64_swiftq_compile ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/sme-first-use-probe.elf"
 
 set +e
 timeout 10s "${QEMU:-qemu-system-aarch64}" \

@@ -11,8 +11,10 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$1
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
+. "$here/../compile-queue.sh"
+
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
 
 cat >"$out/layout.ld" <<'LAYOUT'
@@ -30,7 +32,7 @@ LAYOUT
 # The probe uses only the PSCI conduit and cache-line publication primitive,
 # but Entry.S is one assembly section. Satisfy the composition symbols of the
 # paths the probe never enters so the link remains exact.
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" \
+aarch64_swiftq_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_kernel_secondary_bootstrap=probe_fail \
   --defsym=tarwin_kernel_thread_exit=probe_fail \

@@ -50,14 +50,19 @@ public protocol EarlyBootMachine {
   /// The write side of one peer end: a lightweight value binding the end,
   /// through which the write plan orders the privileged startup write.
   associatedtype Write: StartupWriteTransport
-  /// A fresh channel pair for one early process. Nil when the kernel's
-  /// fixed pools are out — at boot that is a panic-grade failure, reported
-  /// exactly rather than retried.
-  mutating func makePair() -> (child: End, peer: End)?
+  /// A fresh channel pair for one early process. `process` is the kernel
+  /// object identifier of the suspended process the pair is being made for,
+  /// so the kernel end objects are charged to the same job as that process.
+  /// Nil when the kernel's fixed pools are out — at boot that is a
+  /// panic-grade failure, reported exactly rather than retried.
+  mutating func makePair(for process: UInt64) -> (child: End, peer: End)?
   /// The kernel object identifier of an end, for the registry.
   func koid(of end: End) -> UInt64
-  /// The transport that writes through `peer`.
-  func writer(for peer: End) -> Write
+  /// The one transport that writes through `peer`. Vending it is mutable
+  /// machine state because a bootstrap pair carries exactly one startup
+  /// write; implementations may refuse a second or stale request as a boot
+  /// composition defect.
+  mutating func writer(for peer: End) -> Write
   /// Give the suspended process its initial and only handle (Tarwin
   /// section 11.2 step 1). False when the process's table cannot take it.
   /// The operation is atomic: false means the process does not hold `child`,
@@ -129,7 +134,7 @@ public enum EarlyServiceBoot {
     handles: UnsafeMutableBufferPointer<UInt64>
   ) -> EarlyBootOutcome {
     guard service < services.count, process != 0 else { return .unwired }
-    guard let pair = machine.makePair() else { return .noSpace }
+    guard let pair = machine.makePair(for: process) else { return .noSpace }
     guard machine.installInitial(pair.child, of: process) else {
       machine.closeKernelEnd(pair.child)
       machine.closeKernelEnd(pair.peer)

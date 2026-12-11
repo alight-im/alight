@@ -11,15 +11,17 @@ root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$1
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
+. "$here/../compile-queue.sh"
+
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=aarch64-none-elf -c \
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  aarch64_swiftq_compile swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
@@ -47,7 +49,7 @@ LAYOUT
 
 # The probe boots by itself, starts no other CPU, has no threads and takes
 # no exception.
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/EntropyProbe.o" \
+aarch64_swiftq_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/EntropyProbe.o" \
   "$out/TarwinArchAarch64.o" "$out/KCore.o" "$out/Entry.o" "$out/Memory.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_kernel_secondary_bootstrap=probe_fail \
@@ -65,5 +67,5 @@ _reset:
     ldr x0, =0x40200000
     br x0
 RESET
-clang --target=aarch64-none-elf -c "$out/reset.S" -o "$out/reset.o"
-llvm-objcopy -O binary "$out/reset.o" "$out/reset.bin"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$out/reset.S" -o "$out/reset.o"
+aarch64_swiftq_compile llvm-objcopy -O binary "$out/reset.o" "$out/reset.bin"

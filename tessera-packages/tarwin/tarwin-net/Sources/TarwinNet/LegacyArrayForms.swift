@@ -480,6 +480,53 @@ final class PumpTrafficMarkStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one pump's deadline registry (decision NET-153).
+/// Kernel composition measures `TimerHeap` beside the connection and
+/// listener object tables whose ids populate it; this owner lets the hosted
+/// pump use exactly that fixed memory rather than doubling an array behind
+/// composition.
+final class TimerHeapStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let heap: TimerHeap
+
+  init?(capacity: Int) {
+    guard let needed = TimerHeap.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let heap = TimerHeap(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.heap = heap
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one pump's connection/listener pacing table
+/// (decision NET-155). Kernel composition measures `FlowPacerTable` beside
+/// the object tables whose ids populate it; this owner lets the hosted pump
+/// retain exactly that fixed memory rather than doubling it as flows appear.
+final class FlowPacerTableStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: FlowPacerTable
+
+  init?(capacity: Int) {
+    guard let needed = FlowPacerTable.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = FlowPacerTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's loopback reinjection memory (decision
 /// NET-133). Kernel composition formats `LoopbackQueue` in memory measured
 /// and supplied by the owner graph; this owner lets the hosted pump use the
@@ -671,6 +718,30 @@ struct TcpStateMap {
   mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
 }
 
+/// The hosted owner of one worker's closing-stream tracking table
+/// (decision NET-156). There is at most one orphan record per connection,
+/// so kernel composition measures this table beside the connection table;
+/// this owner lets hosted composition retain exactly those measured words
+/// rather than doubling them as applications close streams.
+final class ClosingStreamTableStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: ClosingStreamTable
+
+  init?(capacity: Int) {
+    guard let needed = ClosingStreamTable.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = ClosingStreamTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of closing-stream tracking storage (decision
 /// NET-149): a `ClosingStreamTable` in words this owns, moved into storage
 /// twice the size when another orphaned stream does not fit. A kernel
@@ -816,6 +887,82 @@ struct PumpSignalMarks {
   }
 }
 
+/// The hosted owner of one pump's endpoint-readiness invalidation table
+/// (decision NET-157). Kernel composition measures `PumpSignalTable` beside
+/// the fixed object populations whose marks it can hold; this owner lets
+/// hosted composition retain exactly those measured words.
+final class PumpSignalTableStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: PumpSignalTable
+
+  init?(capacity: Int) {
+    guard let needed = PumpSignalTable.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = PumpSignalTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// Fixed endpoint-readiness invalidations for one pump. The table is large
+/// enough for every object the pump's explicit geometry can register, so a
+/// refusal is owner-memory misuse rather than peer pressure.
+struct FixedPumpSignalMarks {
+  private let store: PumpSignalTableStore
+  private let table: PumpSignalTable
+
+  init?(capacity: Int) {
+    guard let store = PumpSignalTableStore(capacity: capacity) else { return nil }
+    self.store = store
+    table = store.table
+  }
+
+  private static func keyMask(of object: PumpSignalObject) -> (id: UInt64, mask: UInt64) {
+    switch object {
+    case .connection(let objectId): return (objectId, PumpSignalTable.connectionMask)
+    case .listener(let objectId): return (objectId, PumpSignalTable.listenerMask)
+    case .session(let objectId): return (objectId, PumpSignalTable.sessionMask)
+    case .datagram(let objectId): return (objectId, PumpSignalTable.datagramMask)
+    case .raw(let objectId): return (objectId, PumpSignalTable.rawMask)
+    }
+  }
+
+  func insert(_ object: PumpSignalObject) {
+    let keyMask = Self.keyMask(of: object)
+    guard table.mark(keyMask.id, mask: keyMask.mask) else { preconditionFailure() }
+  }
+
+  /// Drop one retiring object's kind bit. Retirement itself is owned by the
+  /// caller, so a stale transport mark must not consume fixed table capacity
+  /// or be attributed to a later object that reuses the numeric id.
+  func remove(_ object: PumpSignalObject) {
+    let keyMask = Self.keyMask(of: object)
+    table.unmark(keyMask.id, mask: keyMask.mask)
+  }
+
+  /// The set rendering of every mark, draining the table. Ordering is not
+  /// semantic — composition recomputes current bits after the serialized
+  /// pass — so the probe order the walk yields needs no sorting.
+  func drain() -> Set<PumpSignalObject> {
+    var out: Set<PumpSignalObject> = []
+    table.forEach { id, mask in
+      if mask & PumpSignalTable.connectionMask != 0 { out.insert(.connection(id)) }
+      if mask & PumpSignalTable.listenerMask != 0 { out.insert(.listener(id)) }
+      if mask & PumpSignalTable.sessionMask != 0 { out.insert(.session(id)) }
+      if mask & PumpSignalTable.datagramMask != 0 { out.insert(.datagram(id)) }
+      if mask & PumpSignalTable.rawMask != 0 { out.insert(.raw(id)) }
+    }
+    table.removeAll()
+    return out
+  }
+}
+
 /// The hosted owner of one pump's ordered transition log (decision NET-147).
 /// Kernel composition measures `TcpTransitionLog` beside the connection table;
 /// this owner retains exactly the measured words in hosted composition.
@@ -832,6 +979,29 @@ final class TcpTransitionLogStore {
     }
     self.words = words
     self.log = log
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one pump's fixed ping-tracker memory (decision
+/// NET-154). Kernel composition measures `PingTracker` inside its fixed
+/// pump image; this owner lets the hosted pump retain exactly the measured
+/// words instead of doubling them with peer pressure.
+final class PingTrackerStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let tracker: PingTracker
+
+  init?(capacity: Int) {
+    guard let needed = PingTracker.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let tracker = PingTracker(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.tracker = tracker
   }
 
   deinit { words.deallocate() }
@@ -3959,6 +4129,13 @@ public struct UdpEndpoint: Equatable {
       guard let list else { return [] }
       return (0..<list.count).map { list.group(at: $0).bytes }
     }
+  }
+
+  /// Whether this endpoint currently holds `group`, without copying the
+  /// membership list for an aggregate scan.
+  func holdsGroup(_ group: [UInt8]) -> Bool {
+    guard let address = NetAddress(group) else { return false }
+    return withGroups { $0?.contains(address) ?? false }
   }
 
   /// The receives posted and not yet completed, oldest first.

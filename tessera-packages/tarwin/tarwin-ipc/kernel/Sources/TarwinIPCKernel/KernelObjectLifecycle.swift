@@ -1,7 +1,9 @@
 import TarwinCallKernel
 import TarwinIPC
 import TarwinIPCObservers
+import TarwinIPCServices
 import TarwinObject
+import TarwinSync
 
 /// The production object-lifecycle routing of the kernel's IPC objects: the
 /// fan-out every kernel machine performs from its `CallMachine` and
@@ -40,12 +42,15 @@ import TarwinObject
 ///   observer delivers to is being shut, so the observer leaves its object
 ///   and delivers nothing. A timer whose port is gone stops at its next
 ///   turn through the timer space's own delivery path.
-/// - `processTerminated` is the IPC half of `CallMachine.terminated`: a
-///   system service with a dedicated polling CPU loses the grant with its
-///   process (Tarwin §10.5 rule 2), because the handle table the CPU locks
-///   belongs to the dead process. The rings are handed back to
-///   notifications by the polling CPU's next passes before the CPU is
-///   free, exactly as `KernelPollSpace.revoke` specifies.
+/// - `processTerminated` is the IPC half of `CallMachine.terminated`: while
+///   the kernel-owned boot window is live, a dead boot service is attributed
+///   by exact process object identity and withdrawn from discovery before
+///   init could mistake it for a live service. Independently, a system
+///   service with a dedicated polling CPU loses the grant with its process
+///   (Tarwin §10.5 rule 2), because the handle table the CPU locks belongs
+///   to the dead process. The rings are handed back to notifications by the
+///   polling CPU's next passes before the CPU is free, exactly as
+///   `KernelPollSpace.revoke` specifies.
 ///
 /// The value is a copyable arrangement of pointers: the spaces are pinned
 /// kernel storage that outlive every hook routed here, exactly as for
@@ -61,21 +66,44 @@ public struct KernelObjectLifecycle {
   /// The kernel's dedicated ring polling, or nil in a kernel without it:
   /// termination then revokes nothing.
   public let polling: UnsafePointer<KernelPollSpace>?
+  /// The boot service registry while the kernel-owned boot window is live,
+  /// or nil after tessera.init has taken over service supervision. The table
+  /// is mutable because death attribution withdraws the dead registration
+  /// exactly once. A composition binds it here only after `BootChain.run` has
+  /// finished every registration and before it starts the first service
+  /// thread: while the chain itself is writing the table there is no safe
+  /// concurrent termination attribution, and after the chain there are no
+  /// registrations left to race the death withdrawals the lock serializes.
+  public let bootServices: UnsafeMutablePointer<BootServiceTable>?
+  /// The leaf lock serializing boot-registry mutation. Process termination
+  /// finalization can run for different processes on different CPUs after
+  /// their individual process locks have been released, so object identity
+  /// attribution cannot rely on termination being globally serial. The lock
+  /// protects only the fixed boot table and its bounded name copy.
+  public let bootServicesLock: UnsafePointer<KernelSpinLock>?
 
   /// The spaces are the kernel's pinned object pools, alive for every hook
-  /// that can be routed through this value.
+  /// that can be routed through this value. When `bootServices` is present it
+  /// is pinned boot-window storage serialized by `bootServicesLock`.
   // Invariant: the caller's pinning promise above is taken once; each hook
   // uses only the spaces it is documented to reach.
   public init(
     channels: UnsafePointer<KernelChannelSpace>, ports: UnsafePointer<KernelPortSpace>,
     observers: UnsafePointer<KernelObserverSpace>, timers: UnsafePointer<KernelTimerSpace>,
-    polling: UnsafePointer<KernelPollSpace>? = nil
+    polling: UnsafePointer<KernelPollSpace>? = nil,
+    bootServices: UnsafeMutablePointer<BootServiceTable>? = nil,
+    bootServicesLock: UnsafePointer<KernelSpinLock>? = nil
   ) {
+    precondition(
+      bootServices == nil || bootServicesLock != nil,
+      "a boot service registry without its mutation lock cannot be terminated into")
     unsafe self.channels = channels
     unsafe self.ports = ports
     unsafe self.observers = observers
     unsafe self.timers = timers
     unsafe self.polling = polling
+    unsafe self.bootServices = bootServices
+    unsafe self.bootServicesLock = bootServicesLock
   }
 
   /// `CallMachine.destroy`: the last reference to `header` is gone. True
@@ -154,14 +182,47 @@ public struct KernelObjectLifecycle {
     unsafe observers.pointee.portClosed(operation)
   }
 
-  /// The IPC half of `CallMachine.terminated`: the process's dedicated
-  /// polling CPU grant is revoked (Tarwin §10.5 rule 2). The answer is nil
-  /// in a kernel without polling, and `.notGranted` for a process that
-  /// never held a CPU. While rings are still polled the CPU keeps running
-  /// passes until each has had the turn that restores its notifications.
-  // Invariant: the initializer's promise.
+  /// The IPC half of `CallMachine.terminated`: while the boot window is
+  /// live, first attribute the death through the boot service registry and
+  /// withdraw a hit exactly once; then revoke the process's dedicated polling
+  /// CPU grant (Tarwin §10.5 rule 2). The answer is nil in a kernel without
+  /// polling, and `.notGranted` for a process that never held a CPU. While
+  /// rings are still polled the CPU keeps running passes until each has had
+  /// the turn that restores its notifications.
+  ///
+  /// `bootDeathReport` is the caller's storage for the dead service's name.
+  /// It belongs to this termination lane rather than the shared lifecycle:
+  /// concurrent terminations cannot overwrite one another's panic evidence.
+  /// `bootServiceDeath`, when non-nil, receives the exact attribution outcome
+  /// even when no registry is bound (`.notBootService`). Attribution is still
+  /// performed when either output is absent because withdrawal is
+  /// object-lifecycle state, not logging; the composition cannot accidentally
+  /// leave a dead service discoverable by omitting a report. A hit means the
+  /// kernel-owned boot has failed; reporting or panicking remains the
+  /// composition's decision, while the registry mutation itself is exact.
+  // Invariant: the initializer's promise. The registry mutation and polling
+  // revocation each keep their existing serialization; no lock is held across
+  // the two independent halves.
   @discardableResult
-  public func processTerminated<M: CallMachine>(process: UInt64, machine: M) -> RingPollRevocation? {
+  public func processTerminated<M: CallMachine>(
+    process: UInt64, machine: M,
+    bootDeathReport report: UnsafeMutableBufferPointer<UInt8>? = nil,
+    bootServiceDeath outcome: UnsafeMutablePointer<BootServiceDeathOutcome>? = nil
+  ) -> RingPollRevocation? {
+    var attribution = BootServiceDeathOutcome.notBootService
+    if let registry = unsafe bootServices, let lock = unsafe bootServicesLock {
+      unsafe lock.pointee.lock()
+      if let report = unsafe report {
+        attribution = BootServiceDeath.processDied(
+          process, registry: &registry.pointee, report: report)
+      } else {
+        let empty = UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
+        attribution = BootServiceDeath.processDied(
+          process, registry: &registry.pointee, report: empty)
+      }
+      unsafe lock.pointee.unlock()
+    }
+    if let outcome = unsafe outcome { unsafe outcome.pointee = attribution }
     guard let polling = unsafe polling else { return nil }
     return unsafe polling.pointee.revoke(process: process, machine: machine)
   }

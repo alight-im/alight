@@ -107,8 +107,11 @@ public final class NetWorker {
   /// attributed to, so a denial also silences drains that outlived their
   /// endpoint object. The deadline value 0 means no abort deadline:
   /// ordinary TCP retransmission/user-timeout machinery owns the rest. A
-  /// nonzero value is the Linger deadline in monotonic nanoseconds.
-  private var closingStreams = ClosingStreamMap()
+  /// nonzero value is the Linger deadline in monotonic nanoseconds. The
+  /// table's capacity is exactly the connection-table capacity because one
+  /// connection owns at most one orphan record (decision NET-156).
+  private let closingStreamStore: ClosingStreamTableStore
+  private let closingStreams: ClosingStreamTable
   /// RSS-staged wire frames ingress hooks hand the loop. One queue count
   /// is the existing single-stream behavior; multi-queue compositions pass
   /// the interface's RssIngress at construction.
@@ -192,12 +195,23 @@ public final class NetWorker {
     rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
     interfaceOffloads: InterfaceOffloads? = nil,
     interfaceAddressLimit: Int = InterfaceAddressList.limitBound,
-    endpointLimit requestedEndpointLimit: Int? = nil
+    endpointLimit requestedEndpointLimit: Int? = nil,
+    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024
   ) {
     // Invariant: the fixed composition capacities below are positive and far
     // under their tables' arithmetic bounds, so their measured storage formats.
     fastOpenCookieStore = TcpFastOpenCookieStore(capacity: Self.fastOpenCookieLimit)!
+    guard let closingStreamStore = ClosingStreamTableStore(capacity: capacity)
+    else { preconditionFailure("closing-stream memory does not format") }
+    self.closingStreamStore = closingStreamStore
+    closingStreams = closingStreamStore.table
     let endpointLimit = requestedEndpointLimit ?? max(1024, capacity * 4)
+    // One dual-stack listening endpoint owns both its primary listener and
+    // its IPv4 shadow, so pump listener geometry is twice endpoint admission.
+    precondition(endpointLimit > 0 && endpointLimit <= Int.max / 2)
+    let listenerCapacity = endpointLimit * 2
+    let (sessionCapacity, sessionCapacityOverflow) = endpointLimit.addingReportingOverflow(capacity)
+    precondition(!sessionCapacityOverflow)
     guard let endpointBindingStore = EndpointBindingStore(capacity: endpointLimit)
     else { preconditionFailure("endpoint binding memory does not format") }
     self.endpointBindingStore = endpointBindingStore
@@ -252,7 +266,9 @@ public final class NetWorker {
     pump = NetPump(
       capacity: capacity, demuxKey: (word(), word()),
       loopbackPackets: 64, loopbackBytes: 64 * loopbackFrameBytes,
-      datagramCapacity: endpointLimit, rawCapacity: endpointLimit)
+      listenerCapacity: listenerCapacity, datagramCapacity: endpointLimit,
+      rawCapacity: endpointLimit, pingCapacity: pingCapacity,
+      pacingFlowCapacity: pacingFlowCapacity, sessionCapacity: sessionCapacity)
     // Every promoted stream occupies one connection-table slot until it is
     // accepted or reset, so the table capacity is the exact worst-case accept
     // queue size. Sizing it once makes the worker's promotion memory fixed
@@ -1126,7 +1142,19 @@ public final class NetWorker {
   }
 
   private func trackClosing(_ connection: UInt64, deadline: UInt64, application: UInt64) {
-    closingStreams.track(connection: connection, deadline: deadline, application: application)
+    // Exact connection geometry makes refusal impossible: one live
+    // connection owns at most one orphan record, and retracking replaces it.
+    guard closingStreams.track(connection: connection, deadline: deadline, application: application)
+    else { preconditionFailure() }
+  }
+
+  /// A pass copy of the fixed table. Servicing may forget the record it is
+  /// handling, while `ClosingStreamTable.forEach` forbids mutation during
+  /// the walk; the copy is bounded by connection-table capacity.
+  private func closingSnapshot() -> [(connection: UInt64, deadline: UInt64, application: UInt64)] {
+    var out: [(connection: UInt64, deadline: UInt64, application: UInt64)] = []
+    closingStreams.forEach { out.append(($0, $1, $2)) }
+    return out
   }
 
   private func forgetClosing(_ connection: UInt64) {
@@ -1188,7 +1216,7 @@ public final class NetWorker {
   /// The reverse lookup is a bounded scan of the fixed tracking table
   /// rather than a second growing index; denial is never the hot path.
   func revokeClosingStreams(application: UInt64) {
-    for entry in closingStreams.snapshot() where entry.application == application {
+    for entry in closingSnapshot() where entry.application == application {
       pump.remove(entry.connection)
       forgetClosing(entry.connection)
     }
@@ -3016,7 +3044,7 @@ public final class NetWorker {
   private func serviceClosingStreams(at now: UInt64) {
     // The snapshot is the same pass copy the dictionary form iterated;
     // servicing one orphan may remove it from the table being walked.
-    for (connection, deadline, _) in closingStreams.snapshot() {
+    for (connection, deadline, _) in closingSnapshot() {
       guard pump.state(of: connection) != nil else {
         forgetClosing(connection)
         continue

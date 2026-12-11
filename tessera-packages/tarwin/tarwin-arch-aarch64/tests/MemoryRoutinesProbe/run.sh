@@ -5,20 +5,21 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$here/../compile-queue.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
-nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+aarch64_swiftq_compile swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
   -enable-experimental-feature Embedded -enable-experimental-feature Extern \
   -O -no-allocations -Xcc -mgeneral-regs-only -Xfrontend -disable-stack-protector \
   -module-name MemoryRoutinesProbe "$here/Probe.swift" -c -o "$out/Probe.o"
 
 # The routines are leaves: they call nothing, so nothing else is needed to
 # link an image that uses them.
-if llvm-nm --undefined-only "$out/Memory.o" | grep . >&2; then
+if aarch64_swiftq_compile llvm-nm --undefined-only "$out/Memory.o" | grep . >&2; then
   echo "the memory routines reference another symbol" >&2
   exit 1
 fi
@@ -28,15 +29,15 @@ fi
 for symbol in memcpy memmove memset memcmp bcmp; do
   # memcpy and bcmp share an address with memmove and memcmp, and a
   # disassembly labels an address once: find the instruction by address.
-  address=$(llvm-nm "$out/Memory.o" | awk -v symbol="$symbol" '$3 == symbol { print $1 }' \
+  address=$(aarch64_swiftq_compile llvm-nm "$out/Memory.o" | awk -v symbol="$symbol" '$3 == symbol { print $1 }' \
     | sed 's/^0*//')
-  first=$(llvm-objdump -d "$out/Memory.o" | awk -v at="${address:-0}:" '$1 == at { print; exit }')
+  first=$(aarch64_swiftq_compile llvm-objdump -d "$out/Memory.o" | awk -v at="${address:-0}:" '$1 == at { print; exit }')
   printf '%s\n' "$first" | grep -Eq '[[:space:]]bti[[:space:]]+c' || {
     echo "$symbol lacks bti c" >&2
     exit 1
   }
 done
-if llvm-objdump -d --no-show-raw-insn "$out/Memory.o" \
+if aarch64_swiftq_compile llvm-objdump -d --no-show-raw-insn "$out/Memory.o" \
   | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
   | grep -E '(^|[[:space:],[{(])(sp|x29|x30|[vqdshbz][0-9]+)([] ,.})]|$)' >&2; then
   echo "the memory routines use the stack, the link register or a vector register" >&2
@@ -53,7 +54,7 @@ SECTIONS {
   .bss : { *(.bss*) *(COMMON) }
 }
 LAYOUT
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/Probe.o" "$out/Memory.o" \
+aarch64_swiftq_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/Probe.o" "$out/Memory.o" \
   -o "$out/memory-probe.elf"
 
 set +e

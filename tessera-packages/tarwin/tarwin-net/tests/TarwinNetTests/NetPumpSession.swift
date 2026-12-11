@@ -1036,6 +1036,20 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.readSession(session, upTo: 100), [])
   }
 
+  func testSessionCapacityRefusesAndRemovalReusesGeometry() {
+    let pump = NetPump(capacity: 1, sessionCapacity: 1)
+    let first = pump.tryAddSession(
+      MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1))
+    XCTAssertNotNil(first)
+    XCTAssertNil(
+      pump.tryAddSession(
+        MpSession(role: .initiator, localKey: clientKey &+ 1, peerKey: serverKey, entropy: 2)))
+    pump.removeSession(first!)
+    XCTAssertNotNil(
+      pump.tryAddSession(
+        MpSession(role: .initiator, localKey: clientKey &+ 2, peerKey: serverKey, entropy: 3)))
+  }
+
   func testTokenLookupRejectsAmbiguousOrDeadSessions() {
     let pump = NetPump(capacity: 4)
     let one = pump.addSession(MpSession(

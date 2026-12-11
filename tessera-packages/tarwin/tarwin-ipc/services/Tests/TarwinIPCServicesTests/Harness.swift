@@ -80,7 +80,7 @@ extension BootHarness: EarlyBootMachine {
   typealias End = Int
   typealias Write = HarnessWriter
 
-  func makePair() -> (child: Int, peer: Int)? {
+  func makePair(for process: UInt64) -> (child: Int, peer: Int)? {
     events.append(.makePair)
     if failPairs { return nil }
     let child = nextEnd

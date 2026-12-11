@@ -558,6 +558,49 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(sink.packets[1].notBefore, 201)
   }
 
+  func testPacedFlowCapacityRefusesAndZeroReleasesState() {
+    let pump = NetPump(capacity: 4, pacingFlowCapacity: 1)
+    // Unconfigured traffic is stateless: arbitrary distinct unpaced flows do
+    // not consume the fixed paced-flow table merely by departing.
+    for offset in 0..<8 {
+      let probe = UdpRoute(
+        family: .v4, source: local, destination: peer, sourcePort: UInt16(6000 + offset),
+        destinationPort: 9, hops: 64, mtu: 1500)
+      _ = pump.sendDatagram(probe, [1], at: 100) { _ in true }
+    }
+    XCTAssertTrue(
+      pump.setDatagramRate(
+        source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+        bytesPerSecond: 1_000_000_000))
+    XCTAssertFalse(
+      pump.setDatagramRate(
+        source: local, destination: peer, sourcePort: 5001, destinationPort: 9,
+        bytesPerSecond: 1_000_000_000))
+
+    let refused = UdpRoute(
+      family: .v4, source: local, destination: peer, sourcePort: 5001, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    let sink = BoxSink()
+    _ = pump.sendDatagram(refused, [1], at: 200) { e in sink.publish(e) }
+    XCTAssertEqual(sink.packets.map(\.notBefore), [200])
+
+    // Zero is the unpaced state, so it releases keyed memory; the previously
+    // refused flow can then admit shaping and spaces its own departures.
+    XCTAssertTrue(
+      pump.setDatagramRate(
+        source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+        bytesPerSecond: 0))
+    XCTAssertTrue(
+      pump.setDatagramRate(
+        source: local, destination: peer, sourcePort: 5001, destinationPort: 9,
+        bytesPerSecond: 1_000_000_000))
+    _ = pump.sendDatagram(refused, [2], at: 300) { e in sink.publish(e) }
+    _ = pump.sendDatagram(refused, [3], at: 301) { e in sink.publish(e) }
+    XCTAssertEqual(sink.packets[1].notBefore, 300)
+    XCTAssertEqual(
+      sink.packets[2].notBefore, 300 + UInt64(sink.packets[1].bytes.count))
+  }
+
   func testInputWireAdmitsValidUdpAndDropsCorrupt() {
     let pump = NetPump(capacity: 4)
     let box = mailbox()
@@ -676,6 +719,54 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(pump.drainPingResults(), [.timeout(sequence: sequence!)])
     // A late reply after timeout matches nothing and is silently dropped.
     XCTAssertEqual(pump.drainPingResults(), [])
+  }
+
+  func testPingCapacityRefusesBeforeEmissionAndTimeoutReusesSlots() {
+    let pump = NetPump(capacity: 4, pingCapacity: 2)
+    let sink = BoxSink()
+    let first = pump.ping(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], at: 1_000,
+      publish: { e in sink.publish(e) })
+    let second = pump.ping(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], at: 1_001,
+      publish: { e in sink.publish(e) })
+    XCTAssertNotNil(first)
+    XCTAssertNotNil(second)
+    XCTAssertNil(
+      pump.ping(
+        source: [10, 0, 0, 1], destination: [10, 0, 0, 2], at: 1_002,
+        publish: { e in sink.publish(e) }))
+    XCTAssertEqual(sink.packets.count, 2)
+
+    pump.sweepPings(at: 1_001 + 3_000_000_000)
+    XCTAssertEqual(
+      pump.drainPingResults(), [.timeout(sequence: first!), .timeout(sequence: second!)])
+    XCTAssertNotNil(
+      pump.ping(
+        source: [10, 0, 0, 1], destination: [10, 0, 0, 2], at: 4_000_000_000,
+        publish: { e in sink.publish(e) }))
+    XCTAssertEqual(sink.packets.count, 3)
+  }
+
+  func testFixedObjectRegistriesAcceptEveryConnectionAndListenerSlot() {
+    let pump = NetPump(capacity: 2, listenerCapacity: 1)
+    let listener = TcpListener(
+      serverEntitled: true, local: [192, 0, 2, 2], port: 8081, interface: 7, epoch: 9,
+      backlog: 1, receiveBytes: 64)!
+    XCTAssertNotEqual(pump.addListener(listener), 0)
+    let first = pump.add(connection())!
+    let secondPath = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8145, remotePort: 80,
+      mtu: 1500)!
+    let secondConnection = TcpConnection(
+      path: secondPath, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
+    let second = pump.add(secondConnection)!
+    pump.withConnectionAccess(first) { c in _ = c.connect(at: 0) { _ in true } }
+    pump.withConnectionAccess(second) { c in _ = c.connect(at: 0) { _ in true } }
+    XCTAssertNotNil(pump.nextDeadline())
+    let sink = BoxSink()
+    pump.expire(at: 2_000_000_000) { e in sink.publish(e) }
+    XCTAssertTrue(sink.packets.contains { $0.connection == first || $0.connection == second })
   }
 
   func testPingRejectsInvalidTuples() {

@@ -113,6 +113,13 @@ public struct PingTracker {
   /// Completions not yet drained.
   public var outcomesHeld: Int { Int(words[5]) }
 
+  /// Whether `sequence` currently tracks an outstanding request. The owner
+  /// uses this when the sixteen-bit echo field wraps: re-emission replaces
+  /// that request's tracking instead of needing a second entry.
+  public func tracks(_ sequence: UInt16) -> Bool {
+    bySequence.contains(UInt64(sequence))
+  }
+
   // Invariant for the accessors below: an entry name is 1...capacity and
   // both initializers proved the storage holds `capacity` entries and
   // `capacity` outcome slots after the header.

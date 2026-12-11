@@ -27,6 +27,7 @@ let package = Package(
         .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinIPCChannels", package: "TarwinIPC"),
         .product(name: "TarwinIPCObservers", package: "TarwinIPC"),
+        .product(name: "TarwinIPCServices", package: "TarwinIPCServices"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),

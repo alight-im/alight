@@ -1,10 +1,10 @@
 #!/bin/sh
 # Execute fixed-bitmap aarch64 PMU overflow routing on QEMU's virt machine:
-# two synchronously armed sampling counters arrive in one shared performance
-# interrupt bitmap, each registered bit is ownership-proved and restarted,
-# restart continuity repeats, the watchdog priority passes the ordinary
-# priority mask and disarm is silent. The probe is assembly-only because the
-# mechanism under test is the architecture-private machine contract.
+# the hard-lockup counter and a sampling performance counter arrive in one
+# shared performance interrupt bitmap, production Swift proves and restarts
+# both owners, the sample carries bounded frame-pointer evidence, restart
+# continuity repeats, the watchdog priority passes the ordinary priority mask
+# and production disarm is silent.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -19,22 +19,7 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
-  "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
-
-cat >"$out/layout.ld" <<'EOF'
-ENTRY(_start)
-SECTIONS {
-  . = 0x40080000;
-  .text : { *(.text.boot) *(.text*) }
-  .rodata : { *(.rodata*) }
-  .data : { *(.data*) }
-  .bss : { *(.bss*) *(COMMON) }
-}
-EOF
-
-ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/perf-overflow-probe.elf"
+sh "$here/build.sh" "$out"
 
 set +e
 timeout 30s "$qemu" \
@@ -60,4 +45,4 @@ if grep -E 'AARCH64-PERF-OVERFLOW-.*(FAILED|TIMEOUT)' "$out/qemu.log" >/dev/null
 fi
 grep -Fx 'AARCH64-PERF-OVERFLOW-EXACT' "$out/qemu.log" >/dev/null
 
-echo "aarch64 PMU overflow routing: one shared bitmap, exact per-bit ownership, restart, priority and disarm passed"
+echo "aarch64 PMU overflow routing: one shared bitmap, production ownership, sampling, restart, priority and disarm passed"

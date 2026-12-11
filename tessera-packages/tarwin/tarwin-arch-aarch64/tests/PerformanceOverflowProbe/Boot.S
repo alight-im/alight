@@ -2,32 +2,31 @@
  * Bare-metal execution probe for CPU-local routing of the shared aarch64 PMU
  * overflow interrupt (Tarwin sections 18.2 and 28.3). It runs at EL2 on
  * QEMU's virt machine and drives the production PMU indexed accessors, the
- * GICv3 CPU-interface initialiser and the real vector entry. Semihosting is
- * only the harness output path. The fixed addresses are QEMU virt's
- * architectural test fixture: GICD at 0x08000000, CPU0 RD_base at
- * 0x080a0000 and SGI_base at 0x080b0000.
+ * GICv3 CPU-interface initialiser and the real vector entry. Probe.swift owns
+ * the production hard-lockup source, sampling counter session, overflow
+ * router, sample sink and shared PPI route under test. Semihosting is only
+ * the harness output path. The fixed addresses are QEMU virt's architectural
+ * test fixture: GICD at 0x08000000, CPU0 RD_base at 0x080a0000 and SGI_base
+ * at 0x080b0000.
  *
- * Two general counters are programmed with the same CPU-cycles event,
- * privilege filter and initial load, then enabled by one bit-mask write.
- * Their first overflow must therefore appear as one architectural bitmap in
- * one shared PMU interrupt. The probe dispatcher samples PMOVSCLR once,
- * refuses the service unless both registered counter bits are present in
- * that snapshot, proves overflow/interrupt/counter/event ownership for each
- * bit independently and restarts each counter exactly as
- * ArmPerformanceCounterSession.serviceOverflow does. A second and third
- * delivery prove restart continuity, including delivery at the watchdog
- * pseudo-NMI priority while ordinary interrupts are masked. Disarm then
- * proves silence. This is the machine evidence beneath
- * ArmPerformanceCounterOverflowRouter's fixed-bitmap service loop.
+ * The highest general counter is the hard-lockup owner and the next lower
+ * counter is the profiling owner. Both are programmed with the same CPU-
+ * cycles event, privilege filter and initial load, then enabled by one
+ * bit-mask write. Their first overflow must therefore appear as one
+ * architectural bitmap in one shared PMU interrupt. Production Swift service
+ * samples PMOVSCLR once while the PPI is masked, proves the watchdog and
+ * profiling ownership classes from that same generation, restarts both
+ * counters and captures bounded frame-pointer evidence for the profiling
+ * sample. Repeated deliveries prove restart continuity, including delivery at
+ * the watchdog pseudo-NMI priority while ordinary interrupts are masked.
+ * Production disarm then proves silence.
  */
 
 #include "../../Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"
 
 .equ GICD_BASE, 0x08000000
 .equ GICR_RD_BASE, 0x080a0000
-.equ GICR_SGI_BASE, 0x080b0000
 .equ PMU_PPI, 23
-.equ PMU_BIT, (1 << 23)
 .equ GICD_CTLR_ARE_NS, (1 << 4)
 .equ GICD_CTLR_ENABLE_GROUP1_AFFINITY, (1 << 1)
 .equ GICD_CTLR_ENABLE_GROUP1, (1 << 0)
@@ -39,8 +38,6 @@
  */
 .equ SYSTEM_EVENT_TYPE, (0x11 | (1 << 31) | (1 << 27))
 .equ EVENT_TYPE_MASK, (0xffff | (0xff << 24))
-.equ PMCR_ENABLE, (1 << 0)
-.equ PMCR_LONG_COUNTERS, (1 << 7)
 .equ PERIOD, 0x10000
 .equ LOAD_VALUE, ((0 - PERIOD) & 0xffffffff)
 
@@ -134,18 +131,6 @@ pmu_versioned:
 1:  ldr w10, [x9, #0x14]
     tst w10, #6
     b.ne 1b
-
-    /* The shared performance-monitor interrupt starts disabled and drained
-     * in non-secure Group 1 at Tarwin's watchdog pseudo-NMI priority 0x10.
-     */
-    mov x9, #GICR_SGI_BASE
-    mov w10, #PMU_BIT
-    str w10, [x9, #0x80]           /* GICR_IGROUPR0 */
-    str w10, [x9, #0x180]          /* GICR_ICENABLER0 */
-    str w10, [x9, #0x280]          /* GICR_ICPENDR0 */
-    mov w11, #0x10                 /* watchdog band */
-    strb w11, [x9, #(0x400 + PMU_PPI)]
-    dsb sy
 
     /* Run the production local CPU-interface initialiser with this
      * implementation's canonical maximum priority byte. */
@@ -242,32 +227,35 @@ pmu_versioned:
     cmp x0, x10
     b.ne fail_load_value
 
-    /* Arm: long counters clear, per-counter interrupt ownership enabled,
-     * global counting enabled and both counters released by one exact bit
-     * mask. The simultaneous release is what makes their first overflow a
-     * one-interrupt bitmap rather than two independent heartbeats.
+    /* Cold-install and publish the production PPI route, then build and arm
+     * the production Swift owners. No owned counter is running during
+     * publication. Failure is probe failure, not a partially usable route.
      */
-    bl tarwin_aarch64_pmu_read_pmcr
-    bic x0, x0, #PMCR_LONG_COUNTERS
-    bl tarwin_aarch64_pmu_write_pmcr
-    bl tarwin_aarch64_pmu_read_pmcr
-    tst x0, #PMCR_LONG_COUNTERS
-    b.ne fail_arm
+    bl probe_prepare
+    cbnz x0, probe_fail
+
+    /* Production arming necessarily releases the watchdog and profiling
+     * counters in sequence. Stop them together, restore the exact initial
+     * loads they both published, clear any pre-synchronization overflow
+     * evidence and release them again in one architectural bitmap write.
+     * This restores the simultaneous first-overflow fixture without changing
+     * interrupt or event ownership.
+     */
     mov x0, x19
-    bl tarwin_aarch64_pmu_write_pmintenset
-    bl tarwin_aarch64_pmu_read_pmintenset
+    bl tarwin_aarch64_pmu_write_pmcntenclr
+    bl tarwin_aarch64_pmu_read_pmcntenset
     and x0, x0, x19
-    cmp x0, x19
-    b.ne fail_arm
-    bl tarwin_aarch64_pmu_read_pmcr
-    orr x0, x0, #PMCR_ENABLE
-    bic x0, x0, #PMCR_LONG_COUNTERS
-    bl tarwin_aarch64_pmu_write_pmcr
-    bl tarwin_aarch64_pmu_read_pmcr
-    tst x0, #PMCR_ENABLE
-    b.eq fail_arm
-    tst x0, #PMCR_LONG_COUNTERS
-    b.ne fail_arm
+    cbnz x0, fail_arm
+    adr x9, counter0_index
+    ldr x0, [x9]
+    mov x1, #LOAD_VALUE
+    bl tarwin_aarch64_pmu_write_pmevcntr
+    adr x9, counter1_index
+    ldr x0, [x9]
+    mov x1, #LOAD_VALUE
+    bl tarwin_aarch64_pmu_write_pmevcntr
+    mov x0, x19
+    bl tarwin_aarch64_pmu_write_pmovsclr
     mov x0, x19
     bl tarwin_aarch64_pmu_write_pmcntenset
     bl tarwin_aarch64_pmu_read_pmcntenset
@@ -275,32 +263,30 @@ pmu_versioned:
     cmp x0, x19
     b.ne fail_arm
 
-    /* Publish the shared PPI and unmask IRQs. The counters are already
-     * counting; the first overflow must arrive as intid 23 through the real
-     * vector entry.
+    /* The production route has already published the shared PPI. Unmask
+     * IRQs; the synchronized counters' first overflow must arrive as intid
+     * 23 through the real vector entry.
      */
-    mov x9, #GICR_SGI_BASE
-    mov w10, #PMU_BIT
-    str w10, [x9, #0x100]          /* GICR_ISENABLER0 */
-    dsb sy
     msr daifclr, #2
 
     mov x0, #1
     bl await_service
 
     /* The first service is the bitmap proof: one sampled PMOVSCLR value had
-     * exactly the two registered counter bits, and the router's per-bit
-     * restart loop restarted exactly those same two bits.
+     * both owner bits. The watchdog restart is counted through its claim;
+     * the router summary contains exactly the profiling counter bit.
      */
-    adr x9, first_snapshot
-    ldr x10, [x9]
+    adr x9, probe_words
+    ldr x10, [x9, #40]             /* first snapshot */
     adr x9, registered_mask
     ldr x11, [x9]
     and x10, x10, x11
     cmp x10, x11
     b.ne fail_bitmap
-    adr x9, first_restarted
-    ldr x10, [x9]
+    adr x9, probe_words
+    ldr x10, [x9, #48]             /* first restarted router bits */
+    adr x9, counter1_bit
+    ldr x11, [x9]
     cmp x10, x11
     b.ne fail_bitmap
 
@@ -320,23 +306,51 @@ pmu_versioned:
     msr icc_pmr_el1, x10
     isb
 
-    /* Stop both counters and their interrupt ownership. No further service
+    /* Three complete services must have produced exactly three watchdog
+     * heartbeats, three profiling restarts and three accepted samples, with
+     * complete chains and no foreign, malformed or incomplete route evidence.
+     */
+    adr x9, probe_words
+    ldr x10, [x9, #8]              /* heartbeats */
+    cmp x10, #3
+    b.ne fail_attribution
+    ldr x10, [x9, #16]             /* profiling overflows */
+    cmp x10, #3
+    b.ne fail_attribution
+    ldr x10, [x9, #56]             /* accepted samples */
+    cmp x10, #3
+    b.ne fail_attribution
+    ldr x10, [x9, #64]             /* complete chains */
+    cmp x10, #3
+    b.ne fail_attribution
+    ldr x10, [x9, #24]             /* failed restarts */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #32]             /* foreign routes */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #72]             /* sample evidence mismatches */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #80]             /* unexpected routes */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #96]             /* completion failures */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #104]            /* lost samples */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #112]            /* foreign session evidence */
+    cbnz x10, fail_attribution
+    ldr x10, [x9, #120]            /* unowned overflow evidence */
+    cbnz x10, fail_attribution
+
+    /* Stop both owners through their production objects. No further service
      * may arrive across a window many periods long.
      */
     msr daifset, #2
-    adr x9, registered_mask
-    ldr x19, [x9]
-    mov x0, x19
-    bl tarwin_aarch64_pmu_write_pmcntenclr
-    mov x0, x19
-    bl tarwin_aarch64_pmu_write_pmintenclr
-    mov x0, x19
-    bl tarwin_aarch64_pmu_write_pmovsclr
+    bl probe_disarm
+    cbnz x0, probe_fail
     msr daifclr, #2
-    adr x9, service_count
+    adr x9, probe_words
     ldr x21, [x9]
     mov x22, #0x400000
-1:  adr x9, service_count
+1:  adr x9, probe_words
     ldr x10, [x9]
     cmp x10, x21
     b.ne fail_disarm
@@ -361,20 +375,21 @@ absent:
     hlt #0xf000
     b .
 
-/* Wait for service_count to reach x0, bounded. */
+/* Wait for service_count to reach x0 inside the probe's compiled Swift
+ * frame. That is deliberate sample evidence: the overflow normally interrupts
+ * a live frame-pointer chain, not only hand-written assembly whose x29 is
+ * the empty root.
+ */
 .balign 16
 await_service:
-    mov x23, x0
-    mov x24, #0x400000
-1:  adr x9, service_count
-    ldr x10, [x9]
-    cmp x10, x23
-    b.hs 2f
-    wfi
-    subs x24, x24, #1
-    b.ne 1b
-    b fail_timeout
-2:  ret
+    sub sp, sp, #16
+    str x30, [sp]
+    bl probe_wait_service
+    cmp x0, #0
+    b.eq fail_timeout
+    ldr x30, [sp]
+    add sp, sp, #16
+    ret
 
 fail_install:
     adr x1, install_message
@@ -416,179 +431,40 @@ fail_with_message:
     hlt #0xf000
     b .
 
-/* Service one registered sampling counter. x24 is the architectural counter
- * index and x25 its bit. Ownership proof, stop, exact overflow acknowledge,
- * whole-period reload and restart follow
- * ArmPerformanceCounterSession.serviceOverflow exactly. x0 is one on success
- * and zero on refusal; only the dispatcher branches on the result.
+/* void probe_fail(code): report "FAIL <code>" as two letters ('a' is 0),
+ * the high and low four bits of the code, and stop. Production Swift uses
+ * this for object-construction and dispatch failures; the linker also maps
+ * the unused kernel composition entries here.
  */
 .balign 16
-service_sampling_counter:
-    sub sp, sp, #16
-    str x30, [sp]
+.globl probe_fail
+probe_fail:
+    msr daifset, #0xf
+    adr x1, fail_digits
+    and x2, x0, #0xf
+    add x2, x2, #'a'
+    strb w2, [x1, #6]
+    lsr x2, x0, #4
+    and x2, x2, #0xf
+    add x2, x2, #'a'
+    strb w2, [x1, #5]
+    mov x0, #4
+    hlt #0xf000
+    adr x1, exit_block
+    mov x0, #0x20
+    hlt #0xf000
+    b .
 
-    bl tarwin_aarch64_pmu_read_pmovsclr
-    tst x0, x25
-    b.eq service_failed
-    bl tarwin_aarch64_pmu_read_pmintenset
-    tst x0, x25
-    b.eq service_failed
-    bl tarwin_aarch64_pmu_read_pmcntenset
-    tst x0, x25
-    b.eq service_failed
-    mov x0, x24
-    bl tarwin_aarch64_pmu_read_pmevtyper
-    mov x10, #0xffff
-    movk x10, #0xff00, lsl #16
-    and x0, x0, x10
-    mov x10, #0x11
-    movk x10, #0x8800, lsl #16
-    cmp x0, x10
-    b.ne service_failed
-    bl tarwin_aarch64_pmu_read_pmcr
-    tst x0, #PMCR_ENABLE
-    b.eq service_failed
-    tst x0, #PMCR_LONG_COUNTERS
-    b.ne service_failed
-
-    mov x0, x25
-    bl tarwin_aarch64_pmu_write_pmcntenclr
-    bl tarwin_aarch64_pmu_read_pmcntenset
-    tst x0, x25
-    b.ne service_failed
-    mov x0, x24
-    bl tarwin_aarch64_pmu_read_pmevcntr  /* exact raw interval evidence */
-    mov x0, x25
-    bl tarwin_aarch64_pmu_write_pmovsclr
-    bl tarwin_aarch64_pmu_read_pmovsclr
-    tst x0, x25
-    b.ne service_failed
-    mov x0, x24
-    mov x1, #LOAD_VALUE
-    bl tarwin_aarch64_pmu_write_pmevcntr
-    mov x0, x24
-    bl tarwin_aarch64_pmu_read_pmevcntr
-    and x0, x0, #0xffffffff
-    mov x10, #LOAD_VALUE
-    cmp x0, x10
-    b.ne service_failed
-    mov x0, x25
-    bl tarwin_aarch64_pmu_write_pmcntenset
-    bl tarwin_aarch64_pmu_read_pmcntenset
-    tst x0, x25
-    b.eq service_failed
-
-    mov x0, #1
-    ldr x30, [sp]
-    add sp, sp, #16
+.macro address_of name, symbol
+.balign 16
+.globl \name
+\name:
+    adr x0, \symbol
     ret
-service_failed:
-    mov x0, #0
-    ldr x30, [sp]
-    add sp, sp, #16
-    ret
-
-/* Probe interrupt dispatcher. It samples PMOVSCLR once before any write,
- * requires both registered counter bits in that one bitmap, then services
- * those bits in fixed counter order. This is the machine-level analogue of
- * ArmPerformanceCounterOverflowRouter.serviceOverflows; sink/call-chain
- * policy deliberately remains outside the probe.
- */
-.balign 16
-.globl tarwin_aarch64_exception_dispatch
-tarwin_aarch64_exception_dispatch:
-    cmp x1, #5                    /* current EL using SPx, IRQ */
-    b.ne fail_dispatch
-    sub sp, sp, #64
-    stp x30, x19, [sp]
-    stp x20, x21, [sp, #16]
-    stp x22, x23, [sp, #32]
-    str x24, [sp, #48]
-    str x25, [sp, #56]
-    bl tarwin_aarch64_icc_read_iar1
-    cmp x0, #PMU_PPI
-    b.ne fail_dispatch
-    mov x21, x0                   /* acknowledged intid */
-
-    bl tarwin_aarch64_pmu_read_pmovsclr
-    mov x22, x0                   /* the one service snapshot */
-    adr x9, service_count
-    ldr x10, [x9]
-    cbnz x10, 1f
-    adr x9, first_snapshot
-    str x22, [x9]
-1:  adr x9, registered_mask
-    ldr x23, [x9]
-    and x10, x22, x23
-    cmp x10, x23
-    b.ne fail_attribution
-
-    adr x9, counter0_index
-    ldr x24, [x9]
-    adr x9, counter0_bit
-    ldr x25, [x9]
-    bl service_sampling_counter
-    cmp x0, #1
-    b.ne fail_attribution
-    adr x9, restarted_bits
-    ldr x10, [x9]
-    orr x10, x10, x25
-    str x10, [x9]
-
-    adr x9, counter1_index
-    ldr x24, [x9]
-    adr x9, counter1_bit
-    ldr x25, [x9]
-    bl service_sampling_counter
-    cmp x0, #1
-    b.ne fail_attribution
-    adr x9, restarted_bits
-    ldr x10, [x9]
-    orr x10, x10, x25
-    str x10, [x9]
-
-    adr x9, service_count
-    ldr x10, [x9]
-    cmp x10, #0
-    b.ne 2f
-    adr x9, restarted_bits
-    ldr x10, [x9]
-    adr x9, first_restarted
-    str x10, [x9]
-2:  mov x0, x21
-    bl tarwin_aarch64_icc_write_eoir1
-    mov x0, x21
-    bl tarwin_aarch64_icc_write_dir
-
-    adr x10, service_count
-    ldr x11, [x10]
-    add x11, x11, #1
-    str x11, [x10]
-    ldr x24, [sp, #48]
-    ldr x25, [sp, #56]
-    ldp x22, x23, [sp, #32]
-    ldp x20, x21, [sp, #16]
-    ldp x30, x19, [sp]
-    add sp, sp, #64
-    ret
-
-/* Entry.S also references these composition symbols. This probe never enters
- * them; reaching one is a harness failure.
- */
-.balign 16
-.globl tarwin_kernel_bootstrap
-tarwin_kernel_bootstrap:
-    b fail_dispatch
-.balign 16
-.globl tarwin_kernel_secondary_bootstrap
-tarwin_kernel_secondary_bootstrap:
-    b fail_dispatch
-.balign 16
-.globl tarwin_aarch64_thread_work
-.set tarwin_aarch64_thread_work, tarwin_kernel_thread_exit
-.globl tarwin_kernel_thread_exit
-tarwin_kernel_thread_exit:
-    b fail_dispatch
+.endm
+address_of probe_words_address, probe_words
+address_of probe_stack_start_address, boot_stack_bottom
+address_of probe_stack_end_address, boot_stack_top
 
 .section .rodata,"a",%progbits
 pass_message: .asciz "AARCH64-PERF-OVERFLOW-EXACT\n"
@@ -607,6 +483,10 @@ dispatch_message: .asciz "AARCH64-PERF-OVERFLOW-DISPATCH-FAILED\n"
 .balign 8
 exit_block: .quad 0x20026, 0
 
+.section .data
+.balign 8
+fail_digits: .asciz "FAIL aa\n"
+
 .section .bss,"aw",%nobits
 .balign 16
 percpu_control: .space TARWIN_PERCPU_CONTROL_SIZE
@@ -615,12 +495,10 @@ counter0_bit: .space 8
 counter1_index: .space 8
 counter1_bit: .space 8
 registered_mask: .space 8
-first_snapshot: .space 8
-first_restarted: .space 8
-restarted_bits: .space 8
-service_count: .space 8
 .balign 16
-.space 4096
+probe_words: .space 16 * 8
+.balign 16
+boot_stack_bottom: .space 32768
 boot_stack_top:
 .balign 16
 .space 8192

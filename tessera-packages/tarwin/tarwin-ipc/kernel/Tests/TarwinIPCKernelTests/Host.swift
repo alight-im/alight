@@ -266,6 +266,64 @@ final class Host: @unchecked Sendable {
     return (name, pages)
   }
 
+  /// A bare object of `kind` named in `process` with `rights`. Boot-resource
+  /// tests use this when the object payload is irrelevant and the handle-table
+  /// evidence is the behavior under test.
+  func object(
+    kind: UInt32, in process: UnsafeMutablePointer<ProcessCallState>, rights: UInt64,
+    maximumRights: UInt64
+  ) -> (name: UInt64, koid: UInt64) {
+    let header = slab(ObjectHeader.self, 1)
+    header.initializeElement(
+      at: 0,
+      to: ObjectHeader(
+        source: koids.pointee, ownerJob: process.pointee.job, kind: kind,
+        maximumRights: maximumRights)!)
+    let koid = header[0].koid
+    var calls = context(process, thread: 0)
+    let name = calls.withWriter { table, lifecycle -> UInt64 in
+      guard case .installed(let name) = table.install(
+        UnsafePointer(header.baseAddress!), rights: rights)
+      else { return 0 }
+      if header[0].release() == .destroy {
+        lifecycle.retire(UnsafePointer(header.baseAddress!))
+      }
+      return name
+    }
+    return (name, koid)
+  }
+
+  /// The fixed boot-resource population in contiguous resource-kind order,
+  /// installed in `process` with its exact boot rights. The object payload is
+  /// irrelevant to IPC boot wiring; contiguity matters because production
+  /// evidence is built from the resource space's fixed slots.
+  func bootResources(
+    in process: UnsafeMutablePointer<ProcessCallState>
+  ) -> (objects: UnsafeMutableBufferPointer<ObjectHeader>, names: [UInt64]) {
+    let headers = slab(ObjectHeader.self, TarwinResourceKind.kindCount)
+    var names = [UInt64](repeating: 0, count: TarwinResourceKind.kindCount)
+    for index in 0..<TarwinResourceKind.kindCount {
+      headers.initializeElement(
+        at: index,
+        to: ObjectHeader(
+          source: koids.pointee, ownerJob: process.pointee.job, kind: TarwinKind.resource,
+          maximumRights: ResourceDirectory.maximumRights)!)
+    }
+    var calls = context(process, thread: 0)
+    calls.withWriter { table, lifecycle in
+      for index in 0..<TarwinResourceKind.kindCount {
+        let header = UnsafePointer(headers.baseAddress!.advanced(by: index))
+        if case .installed(let name) = table.install(
+          header, rights: ResourceDirectory.maximumRights)
+        {
+          names[index] = name
+        }
+        if header.pointee.release() == .destroy { lifecycle.retire(header) }
+      }
+    }
+    return (headers, names)
+  }
+
   /// Times test memory handed a writable response span to kernel composition.
   var writableAccesses = 0
 

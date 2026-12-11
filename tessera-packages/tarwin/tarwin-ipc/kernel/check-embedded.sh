@@ -119,7 +119,9 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinObject tarwin-object/Sources/TarwinObject
     compile_module TarwinSync tarwin-sync/Sources/TarwinSync
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
+    compile_module TarwinSchedEnergy tarwin-sched/energy/Sources/TarwinSchedEnergy
     compile_module TarwinSchedKernel tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
+    compile_module TarwinSyscallExact tarwin-syscall/edge/Sources/TarwinSyscallExact
     compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
     compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
     compile_module TarwinIPCObservers tarwin-ipc/Sources/TarwinIPCObservers
@@ -128,6 +130,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls
     compile_module TarwinCallKernel tarwin-syscall/providers/Sources/TarwinCallKernel
     compile_module TarwinChannelCalls tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
+    compile_module TarwinIPCServices tarwin-ipc/services/Sources/TarwinIPCServices
     compile_module TarwinIPCKernel tarwin-ipc/kernel/Sources/TarwinIPCKernel
     profile_module TarwinIPCKernel tarwin-ipc/kernel/Sources/TarwinIPCKernel
     echo "Compiled TarwinIPCKernel, kernel profile holds: $target"

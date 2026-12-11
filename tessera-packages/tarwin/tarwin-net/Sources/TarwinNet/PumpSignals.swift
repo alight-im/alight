@@ -66,6 +66,22 @@ public struct PumpSignalTable {
     return map[position, 0]
   }
 
+  /// Remove kind bits from one marked object, dropping the record when no
+  /// kind remains. Object retirement uses this so table capacity is a fact
+  /// about live registrations rather than about every registration the pump
+  /// has ever serviced. False means the object was not marked.
+  @discardableResult
+  public func unmark(_ id: UInt64, mask: UInt64) -> Bool {
+    guard mask != 0, let position = map.position(of: id) else { return false }
+    let remaining = map[position, 0] & ~mask
+    if remaining == 0 {
+      _ = map.remove(id)
+    } else {
+      map[position, 0] = remaining
+    }
+    return true
+  }
+
   /// Visit every marked object exactly once with its kind mask. Positions
   /// are probe-table slots, not insertion order — composition recomputes
   /// current bits after the pass, so drain order is not semantic. The

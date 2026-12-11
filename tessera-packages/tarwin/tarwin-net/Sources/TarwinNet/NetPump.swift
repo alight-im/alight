@@ -83,8 +83,16 @@ public enum PumpSignalObject: Hashable {
 
 public final class NetPump {
   public let table: ConnectionTable
-  private var timers = TimerQueue()
-  private var pacers = FlowPacerMap()
+  /// Connection and listener deadlines in fixed owner memory (decision
+  /// NET-153). The two id namespaces are disjoint, so connection capacity
+  /// plus listener capacity is the exact worst simultaneous arming count.
+  private let timerStore: TimerHeapStore
+  private let timers: TimerHeap
+  /// Per-connection/listener departure pacing in the same exact object
+  /// geometry as the timer registry (decision NET-155). UDP and ICMP flow
+  /// keys are endpoint-addressed rather than object ids and remain separate.
+  private let pacerStore: FlowPacerTableStore
+  private let pacers: FlowPacerTable
   /// Last-reported state per connection, for transition notification.
   /// Endpoint completions (§15 connect/accept) and waitAsync signals are
   /// composition's rendering of these transitions.
@@ -99,8 +107,9 @@ public final class NetPump {
   /// drained them, in fixed owner memory (decision NET-150). A mark is
   /// enough: duplicate input events do not change the answer, and even if a
   /// user of NetPump never drains, storage is bounded by the registered
-  /// objects rather than by packet count.
-  private var signalObjects = PumpSignalMarks()
+  /// objects rather than by packet count. Explicit session geometry makes
+  /// that object population exact (decision NET-157).
+  private let signalObjects: FixedPumpSignalMarks
   /// Loopback reinjection queue: frames published onto a loopback
   /// interface return as input on the next cycle, per the interface
   /// kind's contract (driverless, no rings — input reinjection IS the
@@ -130,9 +139,16 @@ public final class NetPump {
   private let rawChainStore: PumpRawChainStore
   private let rawChains: PumpRawChains
   private var nextRawMailboxOrdinal: UInt64 = 0
-  /// UDP pacing state by flow hash: datagrams have no connection object,
-  /// but the fair queue still needs per-flow departure spacing.
-  private var udpPacers = FlowPacerMap()
+  /// Explicitly paced non-connection flow state by flow hash in fixed owner
+  /// memory (decision NET-158). Datagrams, ICMP control traffic and other
+  /// connectionless egress have no object id, but the fair queue still needs
+  /// per-flow departure spacing once composition gives a flow a rate. An
+  /// unconfigured flow is stateless: zero rate is exactly unpaced, so emitting
+  /// it never consumes table capacity. `setDatagramRate` admits keyed state
+  /// explicitly and reports refusal when this geometry is full; setting zero
+  /// releases the state again.
+  private let flowPacerStore: FlowPacerTableStore
+  private let flowPacers: FlowPacerTable
   /// Interface checksum-offload consumption: composition sets this once
   /// when the worker's interface completes UDP checksums in hardware.
   /// Loopback-kind interfaces never set it — their frames are validated
@@ -168,15 +184,7 @@ public final class NetPump {
     var interface: UInt64
     var family: IpFamily
   }
-  private struct GroupHolderKey: Hashable {
-    var interface: UInt64
-    var group: [UInt8]
-  }
   private var memberships: [MembershipKey: GroupMembership] = [:]
-  /// How many endpoints hold each group on each interface. The interface
-  /// reports a group when its first endpoint joins and leaves it when its
-  /// last endpoint does.
-  private var groupHolders: [GroupHolderKey: Int] = [:]
   /// Uniform value in [0, bound) for query-response delays (RFC 2236 §3,
   /// RFC 2710 §4). Composition installs its entropy source; the default
   /// spreads responses without one.
@@ -203,13 +211,16 @@ public final class NetPump {
   /// composition creates. Zero preserves immediate-ACK mechanism behavior;
   /// NetWorker installs the positive bounded policy used by the kernel stack.
   var delayedAcknowledgementDelay: UInt64 = 0
-  /// Outstanding ping echo requests and their completed outcomes, held in
-  /// a `PingTracker` through the hosted growing owner (decision NET-104):
-  /// the composition ping client uses one fixed identifier, so sequence
-  /// alone disambiguates, a keyed index finds one request at the same cost
-  /// however many are outstanding, and expiry is a prefix sweep of the
-  /// emission chain rather than a scan of everything waiting.
-  private var pings = PingTrackerMap()
+  /// Outstanding ping echo requests and their completed outcomes in fixed
+  /// owner memory (decisions NET-104 and NET-154): the composition ping
+  /// client uses one fixed identifier, so sequence alone disambiguates, a
+  /// keyed index finds one request at the same cost however many are
+  /// outstanding, and expiry is a prefix sweep of the emission chain rather
+  /// than a scan of everything waiting. Explicit capacity makes a burst of
+  /// unanswered requests ordinary service refusal instead of growth behind
+  /// kernel composition.
+  private let pingStore: PingTrackerStore
+  private let pings: PingTracker
   /// Completed pings in wire order: replies carry the round-trip time,
   /// timeouts the expired sequence.
   public enum PingResult: Equatable {
@@ -329,6 +340,11 @@ public final class NetPump {
     }
   }
   private let joinDirectory = JoinDirectory()
+  /// The fixed simultaneous multipath-session geometry of this pump
+  /// (decision NET-157). It is independent of connection capacity because
+  /// an endpoint-owned session can outlive every subflow and later accept a
+  /// newly joined path.
+  private let sessionCapacity: Int
   private var sessions: [UInt64: SessionBox] = [:]
   /// Fixed connection-local indexes (decision NET-141): session bindings,
   /// pending joins, token attribution, egress-retry membership and adoption
@@ -388,13 +404,31 @@ public final class NetPump {
   /// demultiplexing (decision NET-152), under the same worker geometry as
   /// the datagram chains: direct hosted composition must pass its measured
   /// tap population and observe `addRawMailbox`'s refusal.
+  ///
+  /// `pingCapacity` is the fixed simultaneous-echo-request geometry of the
+  /// composition ping client (decision NET-154). A request beyond it is
+  /// refused before emission; timeout or reply frees its slot.
+  ///
+  /// `pacingFlowCapacity` is the fixed simultaneous explicitly paced
+  /// non-connection flow geometry (decision NET-158). Flows without a
+  /// configured rate are stateless and consume none of it; rate admission
+  /// beyond it is refused honestly rather than growing storage behind kernel
+  /// composition.
+  ///
+  /// `sessionCapacity` is the fixed simultaneous multipath-session geometry
+  /// (decision NET-157). `tryAddSession` refuses beyond it. Worker
+  /// composition passes endpoint admission plus connection capacity:
+  /// endpoint-owned sessions can outlive every subflow while the connection
+  /// table additionally holds unaccepted or joined sessions.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
     connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
     loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
-    listenerCapacity: Int = 1024, datagramCapacity: Int = 1024, rawCapacity: Int = 1024
+    listenerCapacity: Int = 1024, datagramCapacity: Int = 1024, rawCapacity: Int = 1024,
+    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024, sessionCapacity: Int = 1024
   ) {
+    self.sessionCapacity = sessionCapacity
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
       scratchBytes: connectionScratchBytes)
@@ -437,13 +471,36 @@ public final class NetPump {
     else { preconditionFailure("pump raw-chain memory does not format") }
     self.rawChainStore = rawChainStore
     rawChains = rawChainStore.chains
+    let (objectCapacity, objectCapacityOverflow) = capacity.addingReportingOverflow(listenerCapacity)
+    guard !objectCapacityOverflow, let timerStore = TimerHeapStore(capacity: objectCapacity),
+      let pacerStore = FlowPacerTableStore(capacity: objectCapacity)
+    else { preconditionFailure("pump object-service memory does not format") }
+    self.timerStore = timerStore
+    timers = timerStore.heap
+    self.pacerStore = pacerStore
+    pacers = pacerStore.table
+    guard let flowPacerStore = FlowPacerTableStore(capacity: pacingFlowCapacity)
+    else { preconditionFailure("pump flow-pacing memory does not format") }
+    self.flowPacerStore = flowPacerStore
+    flowPacers = flowPacerStore.table
+    guard let pingStore = PingTrackerStore(capacity: pingCapacity)
+    else { preconditionFailure("pump ping-tracker memory does not format") }
+    self.pingStore = pingStore
+    pings = pingStore.tracker
+    let (withDatagrams, datagramSumOverflow) = objectCapacity.addingReportingOverflow(datagramCapacity)
+    let (withRaw, rawSumOverflow) = withDatagrams.addingReportingOverflow(rawCapacity)
+    let (signalCapacity, sessionSumOverflow) = withRaw.addingReportingOverflow(sessionCapacity)
+    guard !datagramSumOverflow, !rawSumOverflow, !sessionSumOverflow,
+      let signalObjects = FixedPumpSignalMarks(capacity: signalCapacity)
+    else { preconditionFailure("pump signal memory does not format") }
+    self.signalObjects = signalObjects
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
   /// attribution of the thread that created the endpoint.
   public func add(_ connection: consuming TcpConnection, background: Bool = false) -> UInt64? {
     guard let id = table.insert(consume connection) else { return nil }
-    pacers.ensure(id)
+    ensurePacer(id)
     if background { trafficMarks.insert(id) }
     if let state = table.withConnection(id, { $0.state }) { states.upsert(id, state) }
     rearm(id)
@@ -480,6 +537,7 @@ public final class NetPump {
     trafficMarks.remove(id)
     states.remove(id)
     timers.disarm(id)
+    signalObjects.remove(.connection(id))
   }
 
   /// Set the pacing rate the control law computed (bytes per second).
@@ -573,7 +631,9 @@ public final class NetPump {
       deadline = deadline.map { min($0, retry.0) } ?? retry.0
     }
     if let deadline {
-      timers.arm(id, at: deadline)
+      // The exact object geometry proven at construction makes refusal
+      // impossible: every live connection or listener owns at most one id.
+      guard timers.arm(id, at: deadline) else { preconditionFailure() }
     } else {
       timers.disarm(id)
     }
@@ -663,6 +723,20 @@ public final class NetPump {
       destinationPort: flow.remotePort, transportProtocol: 6)
   }
 
+  /// Install one object's pacing state. Exact object geometry makes refusal
+  /// impossible; a miss is owner-memory misuse rather than peer pressure.
+  private func ensurePacer(_ id: UInt64) {
+    guard pacers.insert(id) else { preconditionFailure() }
+  }
+
+  /// Schedule connectionless egress on its keyed pacer when composition has
+  /// explicitly paced that flow. Absence is the unpaced state itself, not a
+  /// missing table entry: installing one here would let arbitrary peer flow
+  /// labels exhaust fixed memory without ever enabling shaping.
+  private func scheduleFlowPacer(_ flow: UInt64, bytes: UInt32, now: UInt64) -> UInt64 {
+    flowPacers.schedule(flow, bytes: bytes, now: now) ?? now
+  }
+
   /// Flow identity and QoS for one connection's egress. Pacing only works
   /// if ALL emission routes through the paced closures built on this —
   /// connect, write, finish and pump alike — so composition never hands a
@@ -698,7 +772,7 @@ public final class NetPump {
       requestedSegmentSize > 0 && frameBytes <= 65_535 && wireBytes != nil
       ? requestedSegmentSize : 0
     let pacingBytes = UInt32(min(wireBytes ?? frameBytes, Int(UInt32.max)))
-    let notBefore = pacers.scheduleIfPresent(id, bytes: pacingBytes, now: now) ?? now
+    let notBefore = pacers.schedule(id, bytes: pacingBytes, now: now) ?? now
     return publish(
       NetEgress(
         connection: id, bytes: bytes, notBefore: notBefore, flow: flow,
@@ -866,7 +940,14 @@ public final class NetPump {
   /// deadline order.
   public func expire(at now: UInt64, publish: (NetEgress) -> Bool) {
     _ = reassembler.expire(at: now)
-    for id in timers.expire(now: now) {
+    // Snapshot the initially due ids before servicing any of them. Pumping
+    // can rearm the same object at an immediate retry instant; those retries
+    // belong to the next timer pass, not this one, especially while egress
+    // backpressure keeps refusing the packet. The hosted pass copy is bounded
+    // by the fixed object geometry even though the registry itself is fixed.
+    var due: [UInt64] = []
+    while let id = timers.popDue(now: now) { due.append(id) }
+    for id in due {
       if NetPump.isListener(id) {
         signalObjects.insert(.listener(id))
         pumpListener(id, at: now, publish: publish)
@@ -948,10 +1029,15 @@ public final class NetPump {
 
   // MARK: - MPTCP session integration
 
-  /// Register a session: creates its pipe and returns the session id.
+  /// Register one multipath session when the pump's explicit session
+  /// geometry admits it: creates its pipe and returns the session id.
   /// Subflow connections attach with `attachSubflow`; data moves through
-  /// the writeSession/readSession/serviceSession surface.
-  public func addSession(_ session: MpSession) -> UInt64 {
+  /// the writeSession/readSession/serviceSession surface. Nil means the
+  /// fixed composition population is full;
+  /// automatic adoption then leaves the connection ordinary TCP rather than
+  /// growing memory behind kernel composition.
+  public func tryAddSession(_ session: MpSession) -> UInt64? {
+    guard sessions.count < sessionCapacity else { return nil }
     nextSessionOrdinal &+= 1
     let token = session.receiverToken
     // The hosted pump is the composition owner of session pipe memory. It
@@ -975,6 +1061,14 @@ public final class NetPump {
     return nextSessionOrdinal
   }
 
+  /// Register a session whose admission the composition has already proven
+  /// fits its explicit geometry. `tryAddSession` is the honest failure
+  /// surface; this compatibility operation traps only on owner-memory misuse.
+  public func addSession(_ session: MpSession) -> UInt64 {
+    guard let id = tryAddSession(session) else { preconditionFailure() }
+    return id
+  }
+
   public func removeSession(_ session: UInt64) {
     guard let box = sessions[session] else { return }
     let token = box.pipe.session.receiverToken
@@ -987,6 +1081,7 @@ public final class NetPump {
     multipathTokens.release(token)
     sessions.removeValue(forKey: session)
     for entry in box.subflows { connectionTables.subflows[entry.connection] = nil }
+    signalObjects.remove(.session(session))
   }
 
   /// Connection ids currently attached to a session. Endpoint close uses
@@ -1448,15 +1543,20 @@ public final class NetPump {
       let session = MpSession(
         role: info.passive ? .responder : .initiator, localKey: keys.localKey,
         peerKey: keys.peerKey, entropy: sessionEntropy(), checksumRequired: info.checksum)
-      let sessionId = addSession(session)
+      guard let sessionId = tryAddSession(session) else { return }
       let armed = table.withConnection(connectionId) { conn in
         conn.installScheduler()
       } ?? false
-      guard armed else { return }
+      guard armed else {
+        removeSession(sessionId)
+        return
+      }
       if attachSubflow(
         session: sessionId, connection: connectionId, subflow: 1, mss: UInt64(max(1, info.mss)))
       {
         recordMultipathAdoption(connectionId)
+      } else {
+        removeSession(sessionId)
       }
     }
   }
@@ -1490,7 +1590,7 @@ public final class NetPump {
     listenerObjects.withListener(id) {
       $0.delayedAcknowledgementDelay = delayedAcknowledgementDelay
     }
-    pacers.ensure(id)
+    ensurePacer(id)
     rearmListener(id)
     return id
   }
@@ -1523,12 +1623,15 @@ public final class NetPump {
     pacers.remove(id)
     trafficMarks.remove(id)
     timers.disarm(id)
+    signalObjects.remove(.listener(id))
   }
 
   private func rearmListener(_ id: UInt64) {
     guard let deadline = listenerObjects.withListener(id, { $0.nextDeadline }) else { return }
     if let deadline {
-      timers.arm(id, at: deadline)
+      // The exact object geometry proven at construction makes refusal
+      // impossible: every live connection or listener owns at most one id.
+      guard timers.arm(id, at: deadline) else { preconditionFailure() }
     } else {
       timers.disarm(id)
     }
@@ -1645,7 +1748,7 @@ public final class NetPump {
         signalObjects.insert(.listener(id))
         if let connectionId = table.insert(consume connection) {
           signalObjects.insert(.connection(connectionId))
-          pacers.ensure(connectionId)
+          ensurePacer(connectionId)
           if trafficMarks.contains(id) { trafficMarks.insert(connectionId) }
           if let state = table.withConnection(connectionId, { $0.state }) {
             states.upsert(connectionId, state)
@@ -1844,6 +1947,7 @@ public final class NetPump {
   public func removeMailbox(_ koid: UInt64) {
     if mailboxes[koid] != nil { _ = datagramChains.remove(koid) }
     mailboxes[koid] = nil
+    signalObjects.remove(.datagram(koid))
   }
 
   /// Inbound UDP demux: offer the validated wire packet to each mailbox in
@@ -2000,7 +2104,7 @@ public final class NetPump {
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
-    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes), now: now)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes), now: now)
     return (flow, notBefore)
   }
 
@@ -2012,7 +2116,7 @@ public final class NetPump {
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
-    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes.count), now: now)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
     // A refused publication drops the datagram — legitimate UDP semantics:
     // datagrams are unreliable by contract and the caller cannot act on the
     // loss, so the encoded packet stands as the result either way.
@@ -2040,7 +2144,7 @@ public final class NetPump {
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
     for bytes in packets {
-      let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes.count), now: now)
+      let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
       // Same drop semantics as singletons: publication refusal loses the
       // segment, the train is not atomic — UDP reliability is the client's.
       _ = publish(
@@ -2109,16 +2213,29 @@ public final class NetPump {
   }
 
   /// Shape a UDP flow's departure spacing (bytes per second). Zero — the
-  /// default — means unpaced. Composition policy decides which flows earn
-  /// shaping; the transport offers none on its own.
+  /// default — means unpaced and releases the flow's keyed state; rearming a
+  /// rate later starts from the traffic then present rather than preserving
+  /// a disabled departure cursor. Composition policy decides which flows earn
+  /// shaping; the transport offers none on its own. False means the fixed
+  /// paced-flow geometry is full and nothing changed (decision NET-158).
+  @discardableResult
   public func setDatagramRate(
     source: [UInt8], destination: [UInt8], sourcePort: UInt16, destinationPort: UInt16,
     bytesPerSecond: UInt64
-  ) {
+  ) -> Bool {
     let flow = flowKey(
       family: source.count == 4 ? .v4 : .v6, source: source, destination: destination,
       sourcePort: sourcePort, destinationPort: destinationPort, transportProtocol: 17)
-    udpPacers.setRateEnsured(flow, bytesPerSecond: bytesPerSecond)
+    if bytesPerSecond == 0 {
+      flowPacers.remove(flow)
+      return true
+    }
+    if !flowPacers.contains(flow) {
+      guard flowPacers.insert(flow) else { return false }
+    }
+    guard flowPacers.setRate(flow, bytesPerSecond: bytesPerSecond)
+    else { preconditionFailure() }
+    return true
   }
 
   // MARK: - Wire-level input pipeline
@@ -2165,10 +2282,12 @@ public final class NetPump {
     let held = mailbox.binding.groups.contains(group)
     guard mailbox.joinGroup(group) else { return false }
     guard !held else { return true }
-    let holder = GroupHolderKey(interface: interface, group: group)
-    let holders = groupHolders[holder] ?? 0
-    groupHolders[holder] = holders + 1
-    guard holders == 0 else { return true }
+    // The endpoint mutation above has already happened, so a scan count of
+    // one means this mailbox is the first holder on the interface. The scan
+    // is bounded by fixed mailbox geometry times each endpoint's fixed group
+    // list, and it replaces a peer-address-keyed dictionary whose storage
+    // still grew dynamically behind composition.
+    guard groupHolderCount(group, interface: interface) == 1 else { return true }
     let family: IpFamily = group.count == 4 ? .v4 : .v6
     let key = MembershipKey(interface: interface, family: family)
     if memberships[key] == nil {
@@ -2208,13 +2327,11 @@ public final class NetPump {
   private func releaseGroup(
     _ group: [UInt8], interface: UInt64, at now: UInt64, publish: ((NetEgress) -> Bool)?
   ) {
-    let holder = GroupHolderKey(interface: interface, group: group)
-    guard let holders = groupHolders[holder] else { return }
-    if holders > 1 {
-      groupHolders[holder] = holders - 1
-      return
-    }
-    groupHolders[holder] = nil
+    // This endpoint has already left. Any remaining scan hit is another
+    // live mailbox, so the interface membership must stay; zero means this
+    // was the last holder. Invalid cross-interface use is harmless: the
+    // wire-state leave below is idempotent.
+    guard groupHolderCount(group, interface: interface) == 0 else { return }
     let family: IpFamily = group.count == 4 ? .v4 : .v6
     let key = MembershipKey(interface: interface, family: family)
     // Taken out of the dictionary while it changes, so its words are not
@@ -2228,9 +2345,17 @@ public final class NetPump {
     }
     memberships[key] = membership.isIdle(at: now) ? nil : membership
   }
-  /// How many endpoints hold `group` on `interface`.
+  /// How many endpoints hold `group` on `interface`. This reverse lookup is
+  /// a bounded scan of the fixed mailbox population rather than a second
+  /// growing index (decision NET-159); multicast membership mutation is
+  /// never the datagram hot path.
   public func groupHolderCount(_ group: [UInt8], interface: UInt64) -> Int {
-    groupHolders[GroupHolderKey(interface: interface, group: group)] ?? 0
+    var count = 0
+    for mailbox in mailboxes.values
+    where UInt64(mailbox.interface) == interface && mailbox.binding.holdsGroup(group) {
+      count += 1
+    }
+    return count
   }
   /// Source address later reports of one interface and family carry.
   public func setMembershipSource(_ source: [UInt8], interface: UInt64, family: IpFamily) {
@@ -2301,7 +2426,7 @@ public final class NetPump {
       let flow = flowKey(
         family: family, source: [], destination: group, sourcePort: 0, destinationPort: 0,
         transportProtocol: family == .v4 ? 2 : 58)
-      let notBefore = udpPacers.schedule(flow, bytes: UInt32(packet.count), now: now)
+      let notBefore = scheduleFlowPacer(flow, bytes: UInt32(packet.count), now: now)
       _ = publish(NetEgress(connection: 0, bytes: packet, notBefore: notBefore, flow: flow, background: false))
     }
   }
@@ -2328,6 +2453,11 @@ public final class NetPump {
     let icmp = 8 + body.count
     let total = ipHeader + icmp
     guard total <= 65535 else { return nil }
+    // Emit nothing when the fixed tracker cannot accept another outstanding
+    // request. Sequence wrap is exact, not a capacity escape: reusing a
+    // sequence already held replaces that request's tracking in place.
+    let sequence = pings.nextSequence()
+    guard pings.count < pings.capacity || pings.tracks(sequence) else { return nil }
     var bytes = [UInt8](repeating: 0, count: total)
     let a0 = v6 ? 8 : 12
     if v6 {
@@ -2346,7 +2476,6 @@ public final class NetPump {
       bytes[a0 + i] = source[i]
       bytes[a0 + source.count + i] = destination[i]
     }
-    let sequence = pings.nextSequence()
     _ = icmpEchoEncode(
       &bytes, at: ipHeader, v6: v6, request: true, identifier: NetPump.pingIdentifier,
       sequence: sequence, body: body[...],
@@ -2355,11 +2484,15 @@ public final class NetPump {
     let flow = flowKey(
       family: v6 ? .v6 : .v4, source: source, destination: destination,
       sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
-    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes.count), now: now)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
     guard publish(
       NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
     else { return nil }
-    pings.record(sequence: sequence, sentAt: now, deadline: now &+ NetPump.pingTimeout)
+    // The preflight above and the pump's serialization make room exact;
+    // sixteen-bit sequence reuse replaces its own old tracking inside the
+    // tracker rather than consuming another slot.
+    guard pings.record(sequence: sequence, sentAt: now, deadline: now &+ NetPump.pingTimeout)
+    else { preconditionFailure() }
     return sequence
   }
 
@@ -2382,7 +2515,7 @@ public final class NetPump {
   /// Completed pings in emission order; drained once, like all pump queues.
   public func drainPingResults() -> [PingResult] {
     var results: [PingResult] = []
-    while let outcome = pings.firstOutcome() {
+    while let outcome = pings.firstOutcome {
       switch outcome {
       case .reply(let sequence, let roundTrip):
         results.append(.reply(sequence: sequence, roundTrip: roundTrip))
@@ -2485,7 +2618,7 @@ public final class NetPump {
       family: .v6,
       source: Array(reply[8..<24]), destination: Array(reply[24..<40]),
       sourcePort: 0, destinationPort: 0, transportProtocol: 58)
-    let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
     _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
   }
 
@@ -2556,7 +2689,7 @@ public final class NetPump {
       source: Array(reply[a0..<a0 + width]),
       destination: Array(reply[a0 + width..<a0 + width * 2]),
       sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
-    let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
     _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
     return .undeliverable
   }
@@ -2664,6 +2797,7 @@ public final class NetPump {
     _ = rawChains.remove(koid)
     mailbox.close()
     rawMailboxes[koid] = nil
+    signalObjects.remove(.raw(koid))
   }
 
   /// Visit the exact/wildcard protocol and exact/wildcard local-address
@@ -2697,7 +2831,7 @@ public final class NetPump {
     let flow = flowKey(
       family: family, source: source, destination: destination,
       sourcePort: 0, destinationPort: 0, transportProtocol: transportProtocol)
-    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes), now: now)
+    let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes), now: now)
     return (flow, notBefore)
   }
 
@@ -2876,7 +3010,7 @@ public final class NetPump {
           family: segment.family, source: segment.destination, destination: segment.source,
           sourcePort: segment.destinationPort, destinationPort: segment.sourcePort,
           transportProtocol: 6)
-        let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
+        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
         _ = publish(
           NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
       }
@@ -2939,7 +3073,7 @@ public final class NetPump {
           source: Array(packet[a0 + width..<a0 + width * 2]),
           destination: Array(packet[a0..<a0 + width]),
           sourcePort: 0, destinationPort: 0, transportProtocol: proto)
-        let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
+        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
         _ = publish(
           NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
         return .undeliverable

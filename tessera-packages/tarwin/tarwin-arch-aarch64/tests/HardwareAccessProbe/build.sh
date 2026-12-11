@@ -10,18 +10,20 @@ root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$1
 
-clang --target=aarch64-none-elf -DPROBE_PASS_MESSAGE='"AARCH64-HARDWARE-ACCESS\n"' \
+. "$here/../compile-queue.sh"
+
+aarch64_swiftq_compile clang --target=aarch64-none-elf -DPROBE_PASS_MESSAGE='"AARCH64-HARDWARE-ACCESS\n"' \
   -c "$here/../LiveTranslationProbe/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=aarch64-none-elf -c \
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c \
   "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
 
 # The image's text is mapped as guarded pages, so every indirect-branch
 # target needs its landing pad: -mbranch-protection=standard.
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  aarch64_swiftq_compile swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
@@ -59,7 +61,7 @@ SECTIONS {
 probe_physical_start = _start - OFFSET;
 LAYOUT
 
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/HardwareAccessProbe.o" \
+aarch64_swiftq_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/HardwareAccessProbe.o" \
   "$out/TarwinArchAarch64.o" "$out/KCore.o" "$out/Entry.o" "$out/Memory.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_kernel_secondary_bootstrap=probe_fail \

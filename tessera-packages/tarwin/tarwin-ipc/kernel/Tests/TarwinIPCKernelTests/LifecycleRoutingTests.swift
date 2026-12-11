@@ -4,7 +4,9 @@ import TarwinCallKernel
 import TarwinIPC
 import TarwinIPCKernel
 import TarwinIPCObservers
+import TarwinIPCServices
 import TarwinObject
+import TarwinSync
 import TarwinSyscall
 import XCTest
 
@@ -128,5 +130,79 @@ final class LifecycleRoutingTests: XCTestCase {
     let host = Host(channels: 1)
     let process = host.process(handles: 8)
     XCTAssertNil(host.lifecycle.processTerminated(process: process.pointee.koid, machine: machine(host)))
+  }
+
+  /// While the kernel-owned boot window is live, process termination is also
+  /// boot-service death attribution: the exact registration is withdrawn in
+  /// the same lifecycle edge, its name reaches pinned report storage, and a
+  /// repeated termination cannot kill the service twice.
+  func testTerminationAttributesAndWithdrawsBootServiceExactlyOnce() {
+    let slots = UnsafeMutableBufferPointer<BootServiceSlot>.allocate(capacity: 2)
+    slots.initialize(repeating: BootServiceSlot())
+    let nameBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    nameBuckets.initialize(repeating: -1)
+    let endpointBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    endpointBuckets.initialize(repeating: -1)
+    let processBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2)
+    processBuckets.initialize(repeating: -1)
+    let registry = UnsafeMutablePointer<BootServiceTable>.allocate(capacity: 1)
+    registry.initialize(
+      to: BootServiceTable(
+        slots: slots, nameBuckets: nameBuckets, endpointBuckets: endpointBuckets,
+        processBuckets: processBuckets)!)
+    let reportStorage = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 64)
+    reportStorage.initialize(repeating: 0)
+    let bootLock = UnsafeMutablePointer<KernelSpinLock>.allocate(capacity: 1)
+    bootLock.initialize(to: KernelSpinLock())
+    defer {
+      bootLock.deinitialize(count: 1)
+      bootLock.deallocate()
+      reportStorage.deallocate()
+      registry.deinitialize(count: 1)
+      registry.deallocate()
+      processBuckets.deallocate()
+      endpointBuckets.deallocate()
+      nameBuckets.deallocate()
+      slots.deallocate()
+    }
+
+    let host = Host(channels: 1)
+    let process = host.process(handles: 8)
+    let endpoint = UInt64(0x51e5e5)
+    let serviceName = Array("tessera.storage".utf8)
+    let registration = serviceName.withUnsafeBytes { name -> BootServiceRegistration? in
+      guard case .registered(let registration) = registry.pointee.register(
+        name: name, process: process.pointee.koid, endpoint: endpoint)
+      else { return nil }
+      return registration
+    }
+    guard let registration else { return XCTFail("boot service registration failed") }
+    let lifecycle = KernelObjectLifecycle(
+      channels: UnsafePointer(host.channels), ports: UnsafePointer(host.ports),
+      observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
+      bootServices: registry, bootServicesLock: UnsafePointer(bootLock))
+
+    var outcome = BootServiceDeathOutcome.notBootService
+    withUnsafeMutablePointer(to: &outcome) { outcomePointer in
+      XCTAssertNil(
+        lifecycle.processTerminated(
+          process: process.pointee.koid, machine: machine(host),
+          bootDeathReport: reportStorage, bootServiceDeath: outcomePointer))
+    }
+    guard case .bootService(let dead, nameLength: let length) = outcome,
+      length == serviceName.count
+    else {
+      return XCTFail("boot-service death was not attributed exactly")
+    }
+    XCTAssertEqual(dead, registration)
+    XCTAssertEqual(Array(reportStorage.prefix(serviceName.count)), serviceName)
+    XCTAssertNil(registry.pointee.lookupProcess(process.pointee.koid))
+
+    withUnsafeMutablePointer(to: &outcome) { outcomePointer in
+      _ = lifecycle.processTerminated(
+        process: process.pointee.koid, machine: machine(host),
+        bootServiceDeath: outcomePointer)
+    }
+    XCTAssertEqual(outcome, .notBootService)
   }
 }

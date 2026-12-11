@@ -162,6 +162,19 @@ final class PingTrackerTests: XCTestCase {
     }
   }
 
+  func testSequenceReemissionReplacesTrackingInPlace() {
+    withTracker(capacity: 1) { tracker in
+      XCTAssertTrue(tracker.record(sequence: 7, sentAt: 10, deadline: 100))
+      XCTAssertTrue(tracker.tracks(7))
+      XCTAssertTrue(tracker.record(sequence: 7, sentAt: 50, deadline: 150))
+      XCTAssertEqual(tracker.count, 1)
+      XCTAssertTrue(tracker.reply(sequence: 7, at: 110))
+      XCTAssertEqual(drain(tracker), [.reply(sequence: 7, roundTrip: 60)])
+      tracker.sweep(at: 151)
+      XCTAssertEqual(drain(tracker), [])
+    }
+  }
+
   func testStorageIsValidated() {
     let needed = PingTracker.storageWords(capacity: 2)!
     var words = [UInt64](repeating: 0, count: needed)

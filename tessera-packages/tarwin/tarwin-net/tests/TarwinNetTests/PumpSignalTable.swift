@@ -88,6 +88,24 @@ final class PumpSignalTableTests: XCTestCase {
     }
   }
 
+  func testUnmarkDropsOnlyTheRetiredKindAndFreesEmptyRecords() {
+    withTable(capacity: 2) { table in
+      XCTAssertTrue(table.mark(7, mask: PumpSignalTable.connectionMask))
+      XCTAssertTrue(table.mark(7, mask: PumpSignalTable.sessionMask))
+      XCTAssertTrue(table.mark(8, mask: PumpSignalTable.rawMask))
+      XCTAssertTrue(table.unmark(7, mask: PumpSignalTable.connectionMask))
+      XCTAssertEqual(table.mask(of: 7), PumpSignalTable.sessionMask)
+      XCTAssertEqual(table.count, 2)
+      XCTAssertTrue(table.unmark(7, mask: PumpSignalTable.sessionMask))
+      XCTAssertEqual(table.mask(of: 7), 0)
+      XCTAssertEqual(table.count, 1)
+      XCTAssertTrue(
+        table.mark(9, mask: PumpSignalTable.datagramMask),
+        "the retired object's record is capacity again")
+      XCTAssertFalse(table.unmark(7, mask: PumpSignalTable.rawMask))
+    }
+  }
+
   func testRemoveAllDropsEveryMarkAndKeepsCapacity() {
     withTable(capacity: 16) { table in
       for id in 0..<UInt64(15) { XCTAssertTrue(table.mark(id, mask: PumpSignalTable.rawMask)) }

@@ -6,6 +6,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/.." && pwd)
+. "$root/tests/compile-queue.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
@@ -13,15 +14,15 @@ if [ -n "${TARWIN_STACK_DEPTH_TOOL:-}" ]; then
   tool=$TARWIN_STACK_DEPTH_TOOL
 else
   scratch=${TARWIN_STACK_DEPTH_SCRATCH:-$out/build}
-  nice -n 10 swift build -j 2 --package-path "$root" --scratch-path "$scratch" \
+  aarch64_swiftq_host swift build -j 1 --package-path "$root" --scratch-path "$scratch" \
     --product tarwin-stack-depth-aarch64 >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
   tool=$(swift build --package-path "$root" --scratch-path "$scratch" --show-bin-path)/tarwin-stack-depth-aarch64
 fi
 
 fixture() { # name, clang defines...
   name=$1; shift
-  clang --target=aarch64-none-elf "$@" -c "$here/StackDepthFixture/Fixture.S" -o "$out/$name.o"
-  ld.lld -e _start -Ttext=0x40080000 "$out/$name.o" -o "$out/$name.elf"
+  aarch64_swiftq_compile clang --target=aarch64-none-elf "$@" -c "$here/StackDepthFixture/Fixture.S" -o "$out/$name.o"
+  aarch64_swiftq_compile ld.lld -e _start -Ttext=0x40080000 "$out/$name.o" -o "$out/$name.elf"
 }
 refused() { # elf, expected text, tool arguments...
   elf=$1; expected=$2; shift 2
@@ -99,10 +100,10 @@ refused "$out/exact.o.missing" 'cannot read'
 # The package's entry assembly, linked the way the context-switch probe links
 # it. Entry.S's own facts come from its annotation file; the probe supplies
 # its composition's: where its boot code loads SP and what its threads run.
-clang --target=aarch64-none-elf -c "$here/ContextSwitchProbe/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=aarch64-none-elf -c "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
-ld.lld -e _start -Ttext=0x40080000 "$out/Boot.o" "$out/Entry.o" "$out/Memory.o" \
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$here/ContextSwitchProbe/Boot.S" -o "$out/Boot.o"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
+aarch64_swiftq_compile clang --target=aarch64-none-elf -c "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
+aarch64_swiftq_compile ld.lld -e _start -Ttext=0x40080000 "$out/Boot.o" "$out/Entry.o" "$out/Memory.o" \
   -o "$out/probe.elf"
 refused "$out/probe.elf" 'tarwin_vector_common changes the stack pointer'
 cat "$root/Sources/TarwinArchAarch64Asm/stack-depth.annotations" >"$out/probe.annotations"
@@ -111,7 +112,7 @@ cat "$here/ContextSwitchProbe/stack-depth.annotations" >>"$out/probe.annotations
 grep -E '^stack depth [0-9]+ of 32768 bytes' "$out/log" >/dev/null
 # The memory routines are in that image and needed no annotation: they are
 # leaves that leave SP alone.
-llvm-nm "$out/probe.elf" | grep -E ' T memcpy$' >/dev/null
+aarch64_swiftq_compile llvm-nm "$out/probe.elf" | grep -E ' T memcpy$' >/dev/null
 
 
 # A kernel is linked in the upper half and loaded low (section 6.6), and its
@@ -126,8 +127,8 @@ SECTIONS {
 }
 physical_start = _start - OFFSET;
 LAYOUT
-ld.lld -T "$out/high.ld" "$out/exact.o" -o "$out/high.elf"
-llvm-nm "$out/high.elf" | grep -E '^0000000040080000 T physical_start$' >/dev/null
+aarch64_swiftq_compile ld.lld -T "$out/high.ld" "$out/exact.o" -o "$out/high.elf"
+aarch64_swiftq_compile llvm-nm "$out/high.elf" | grep -E '^0000000040080000 T physical_start$' >/dev/null
 "$tool" "$out/high.elf" | grep -F 'stack depth 1088 of 32768 bytes, deepest from _start' >/dev/null
 
 # Compiled Swift: the live-translation probe is this package and kcore as
@@ -142,8 +143,8 @@ cat "$here/LiveTranslationProbe/stack-depth.annotations" >>"$out/live.annotation
 "$tool" "$out/live-translation-probe.elf" --annotations "$out/live.annotations" | tee "$out/log"
 grep -E '^stack depth [0-9]+ of 32768 bytes' "$out/log" >/dev/null
 # The Swift code is in what was measured, not discarded by the link.
-llvm-nm "$out/live-translation-probe.elf" | grep -E ' T probe_boot$' >/dev/null
-llvm-nm "$out/live-translation-probe.elf" | grep -F 'TarwinArchAarch64' >/dev/null
+aarch64_swiftq_compile llvm-nm "$out/live-translation-probe.elf" | grep -E ' T probe_boot$' >/dev/null
+aarch64_swiftq_compile llvm-nm "$out/live-translation-probe.elf" | grep -F 'TarwinArchAarch64' >/dev/null
 
 # The firmware-idle probe links the suspend path: the call that may lose the
 # CPU's context, the resume entry and its continuation on the caller's stack.
@@ -152,7 +153,7 @@ cat "$root/Sources/TarwinArchAarch64Asm/stack-depth.annotations" >"$out/idle.ann
 cat "$here/FirmwareIdleProbe/stack-depth.annotations" >>"$out/idle.annotations"
 "$tool" "$out/firmware-idle-probe.elf" --annotations "$out/idle.annotations" | tee "$out/log"
 grep -E '^stack depth [0-9]+ of 32768 bytes' "$out/log" >/dev/null
-llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_aarch64_cpu_suspend$' >/dev/null
-llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_aarch64_suspend_resume_entry$' >/dev/null
+aarch64_swiftq_compile llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_aarch64_cpu_suspend$' >/dev/null
+aarch64_swiftq_compile llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_aarch64_suspend_resume_entry$' >/dev/null
 
 echo "aarch64 stack depth: exact fixture depth, 80% boundary and every refusal passed"

@@ -27,6 +27,17 @@ private struct ObjectDirectoryStorage {
     BootStartupObjectDirectory(slots: slots, buckets: buckets)!
   }
 
+  func makePinnedDirectory() -> UnsafeMutablePointer<BootStartupObjectDirectory> {
+    let pointer = UnsafeMutablePointer<BootStartupObjectDirectory>.allocate(capacity: 1)
+    pointer.initialize(to: makeDirectory())
+    return pointer
+  }
+
+  func destroyPinnedDirectory(_ pointer: UnsafeMutablePointer<BootStartupObjectDirectory>) {
+    pointer.deinitialize(count: 1)
+    pointer.deallocate()
+  }
+
   func destroy() {
     slots.deinitialize()
     slots.deallocate()
@@ -62,10 +73,11 @@ final class BootStartupObjectTests: XCTestCase {
     let fixture = StartupChannelFixture()
     let storage = ObjectDirectoryStorage(count: 4)
     defer { storage.destroy() }
-    var directory = storage.makeDirectory()
+    let directory = storage.makePinnedDirectory()
+    defer { storage.destroyPinnedDirectory(directory) }
     let object = UnsafePointer(fixture.headers + 2)
-    XCTAssertTrue(directory.register(object, rights: TarwinRights.read | TarwinRights.write))
-    var transport = BootStartupChannelWrite(owner: fixture, end: .b, objects: directory)
+    XCTAssertTrue(directory.pointee.register(object, rights: TarwinRights.read | TarwinRights.write))
+    var transport = BootStartupChannelWrite(owner: fixture, end: .b, objects: UnsafePointer(directory))
     let token = object.pointee.koid
     var authorized: [UInt64] = []
     var scratch = [UInt8](repeating: 0, count: 128)
@@ -117,8 +129,9 @@ final class BootStartupObjectTests: XCTestCase {
     let fixture = StartupChannelFixture()
     let storage = ObjectDirectoryStorage(count: 4)
     defer { storage.destroy() }
-    let directory = storage.makeDirectory()
-    var transport = BootStartupChannelWrite(owner: fixture, end: .b, objects: directory)
+    let directory = storage.makePinnedDirectory()
+    defer { storage.destroyPinnedDirectory(directory) }
+    var transport = BootStartupChannelWrite(owner: fixture, end: .b, objects: UnsafePointer(directory))
     var scratch = [UInt8](repeating: 0, count: 128)
     let outcome = scratch.withUnsafeMutableBytes { bytes in
       [UInt32(13)].withUnsafeBufferPointer { tags in
@@ -139,10 +152,11 @@ final class BootStartupObjectTests: XCTestCase {
     let fixture = StartupChannelFixture()
     let storage = ObjectDirectoryStorage(count: 4)
     defer { storage.destroy() }
-    var directory = storage.makeDirectory()
+    let directory = storage.makePinnedDirectory()
+    defer { storage.destroyPinnedDirectory(directory) }
     let object = UnsafePointer(fixture.headers + 2)
-    XCTAssertTrue(directory.register(object, rights: TarwinRights.read))
-    var transport = BootStartupChannelWrite(owner: fixture, end: .b, objects: directory)
+    XCTAssertTrue(directory.pointee.register(object, rights: TarwinRights.read))
+    var transport = BootStartupChannelWrite(owner: fixture, end: .b, objects: UnsafePointer(directory))
     let token = object.pointee.koid
     let reservation = [token, token].withUnsafeBufferPointer {
       transport.reserve(byteCount: 56, handles: $0)
