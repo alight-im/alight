@@ -6,9 +6,13 @@ import TarwinObject
 import TarwinSyscall
 
 /// The machine services a composed GPU kernel needs. They are one protocol
-/// composition only so a kernel machine can conform once; no implementation
-/// is shared or hidden by this type.
-public typealias KernelGpuMachine = FenceCallMachine & DeviceMemoryCallMachine
+/// composition only so a kernel machine can conform once. Device-memory
+/// charging is named through ``GpuDeviceMemoryServiceMachine`` rather than
+/// the bare hook protocol so a production machine carries the one footprint
+/// ledger and lifecycle publication edge those hooks must use; fence,
+/// doorbell-mapping, address-draw and memory-mapping services remain
+/// machine-specific. No implementation is hidden by this type.
+public typealias KernelGpuMachine = FenceCallMachine & GpuDeviceMemoryServiceMachine
   & DoorbellCallMachine & AddressReservationCallMachine
 
 /// The complete GPU call surface of one calling thread, composed without
@@ -27,7 +31,7 @@ public typealias KernelGpuMachine = FenceCallMachine & DeviceMemoryCallMachine
 /// therefore needs only to construct this provider for each call context and
 /// register it with dispatch, rather than repeating five provider pairings
 /// at every composition site and risking omission of one section-22 surface.
-public struct KernelGpuCallProvider<M: FenceCallMachine & DeviceMemoryCallMachine & DoorbellCallMachine & AddressReservationCallMachine>: CallProvider {
+public struct KernelGpuCallProvider<M: KernelGpuMachine>: CallProvider {
   private typealias DriverAndMemory = CallProviderRouter<
     CallProviderRouter<
       FenceCalls<KernelGpuFenceContext<M>>, FenceDriverCalls<KernelGpuFenceContext<M>>
@@ -113,7 +117,9 @@ public struct KernelGpuCallProvider<M: FenceCallMachine & DeviceMemoryCallMachin
 /// pinned kernel storage supplied by the kernel composition.
 ///
 /// `maskInterrupts` first disconnects the group's fences so waiters receive
-/// a terminal device-lost transition rather than sleeping into teardown.
+/// a terminal device-lost transition rather than sleeping into teardown, then
+/// lets the machine retire the group's completion-worker registrations and
+/// their scheduler floors in that exact order.
 /// `revokeMappings` then unmaps doorbells and device-local CPU mappings and
 /// releases address reservations. The mapping operations can honestly report
 /// incomplete removal; the hardware-registry retry calls the step again, and
@@ -158,7 +164,7 @@ public struct KernelGpuLifecycle {
   // Invariant: the machine is the same kernel machine used by the spaces;
   // machine calls occur outside their gates under the spaces' own contracts.
   @_semantics("tarwin.context.any")
-  public func maskInterrupts<M: FenceCallMachine & DeviceMemoryCallMachine & DoorbellCallMachine & AddressReservationCallMachine>(group: UInt64, machine: M) {
+  public func maskInterrupts<M: KernelGpuMachine>(group: UInt64, machine: M) {
     unsafe fences.pointee.revoke(group: group, machine: machine)
   }
 
@@ -171,7 +177,7 @@ public struct KernelGpuLifecycle {
   /// the lease whose driver was permitted to place them.
   // Invariant: as for `maskInterrupts`.
   @_semantics("tarwin.context.any")
-  public func revokeMappings<M: FenceCallMachine & DeviceMemoryCallMachine & DoorbellCallMachine & AddressReservationCallMachine>(group: UInt64, machine: M) -> Bool {
+  public func revokeMappings<M: KernelGpuMachine>(group: UInt64, machine: M) -> Bool {
     let doorbellsDone = unsafe doorbells.pointee.revoke(group: group, machine: machine)
     let memoryDone = unsafe memory.pointee.revoke(group: group, machine: machine)
     unsafe addresses.pointee.revoke(group: group, machine: machine)
@@ -187,7 +193,7 @@ public struct KernelGpuLifecycle {
   // Invariant: `client` is only compared and passed to the machine under the
   // spaces' existing contracts; this composition owns no extra reference.
   @_semantics("tarwin.context.any")
-  public func withdrawClient<M: FenceCallMachine & DeviceMemoryCallMachine & DoorbellCallMachine & AddressReservationCallMachine>(
+  public func withdrawClient<M: KernelGpuMachine>(
     client: UnsafePointer<ObjectHeader>, machine: M
   ) -> Bool {
     let doorbellsDone = unsafe doorbells.pointee.withdraw(client: client, machine: machine)
@@ -202,7 +208,7 @@ public struct KernelGpuLifecycle {
   /// ordinary fence-call maintenance path without confusing it with the
   /// terminal revocation ordering above.
   @_semantics("tarwin.context.any")
-  public func reclaimFences<M: FenceCallMachine & DeviceMemoryCallMachine & DoorbellCallMachine & AddressReservationCallMachine>(machine: M) -> Int {
+  public func reclaimFences<M: KernelGpuMachine>(machine: M) -> Int {
     unsafe fences.pointee.reclaim(machine: machine)
   }
 }
@@ -224,7 +230,7 @@ public struct KernelGpuLifecycle {
 /// resume their retained pending records instead of forgetting them. This
 /// adapter contains no policy beyond that ordering: the platform machine
 /// still decides how interrupts, DMA and reset are performed.
-public struct KernelGpuGroupTeardown<Base: GroupTeardown & ~Copyable, M: FenceCallMachine & DeviceMemoryCallMachine & DoorbellCallMachine & AddressReservationCallMachine>:
+public struct KernelGpuGroupTeardown<Base: GroupTeardown & ~Copyable, M: KernelGpuMachine>:
   GroupTeardown, ~Copyable
 {
   public var base: Base

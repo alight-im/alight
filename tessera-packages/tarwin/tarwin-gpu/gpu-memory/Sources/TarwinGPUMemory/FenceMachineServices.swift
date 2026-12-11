@@ -15,7 +15,7 @@ import TarwinWaitDonation
 /// are copyable references to caller-pinned fixed storage, exactly as their
 /// own initializers define.
 ///
-/// `fenceWorkerThread` is the calling thread in the scheduler identity
+/// `gpuFenceWorkerThread` is the calling thread in the scheduler identity
 /// namespace used by `DonationScheduler` and `WaitDonation` (the same
 /// namespace as `CallMachine.liveOwner32`), not merely its wait-table slot.
 /// The table and graph operation itself does not sleep or allocate.
@@ -87,6 +87,34 @@ extension GpuFenceServiceMachine {
       _ = gpuFenceDonation.removeWorker(
         thread: gpuFenceWorkerThread, graph: graph, scheduler: gpuFenceScheduler)
       return 0
+    }
+  }
+
+  /// Remove an exiting thread from completion handling before the scheduler
+  /// forgets it. The kernel's thread-stopped and process-termination paths
+  /// use this hook for the exact thread identity they retire; it is
+  /// deliberately independent of `gpuFenceWorkerThread`, which names only
+  /// the thread that made a registration call. The donation table answers
+  /// false for a thread that was never registered, so exit paths can call it
+  /// unconditionally.
+  @_semantics("tarwin.context.any")
+  public func gpuFenceWorkerExiting(_ thread: UInt64) {
+    withGpuFenceWaitDonation { graph in
+      _ = gpuFenceDonation.removeWorker(thread: thread, graph: graph, scheduler: gpuFenceScheduler)
+    }
+  }
+
+  /// Remove every completion worker of a device group. `KernelFenceSpace`
+  /// invokes this witness only after it has revoked that group's fences, so
+  /// waits first receive their terminal device-lost transition and then the
+  /// group's worker floors are withdrawn through the one wait-donation
+  /// graph, exactly as `FenceDonation.removeGroup` requires.
+  /// Group teardown may retry mapping or DMA steps after this point; worker
+  /// removal itself is idempotent.
+  @_semantics("tarwin.context.any")
+  public func fenceGroupTerminated(group: UInt64) {
+    withGpuFenceWaitDonation { graph in
+      gpuFenceDonation.removeGroup(group, graph: graph, scheduler: gpuFenceScheduler)
     }
   }
 

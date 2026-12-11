@@ -45,6 +45,16 @@ public protocol FenceCallMachine: CallMachine {
   /// does not sleep. `FenceDonation.addWorker` and `removeWorker` are this.
   @_semantics("tarwin.context.any")
   func completionThread(group: UInt64, register: Bool) -> UInt32
+  /// The device of IOMMU group `group` is being torn down after
+  /// `KernelFenceSpace.revoke(group:)` has ended every wait of its fences.
+  /// The machine removes the group's completion-thread registrations and
+  /// their donated floors through the same scheduler composition used by
+  /// `donate` and `completionThread`. No fence lock is held; it does not
+  /// sleep or reenter the fence space. Tearing down a group with no
+  /// registered worker is a no-op, and teardown retries after this step do
+  /// not remove anything twice.
+  @_semantics("tarwin.context.any")
+  func fenceGroupTerminated(group: UInt64)
   /// A `Fence.signal` of the calling thread advanced the fence with this
   /// koid to `value` (Tarwin §28.2, "fence signals"): the kernel passes it
   /// to its observer, `KernelObserver.fenceSignal(cpu:fence:status:)` of
@@ -281,9 +291,13 @@ public struct KernelFenceSpace: ~Copyable, @unchecked Sendable {
   /// composition's `GroupTeardown.maskInterrupts` calls this before it
   /// reports the step done): every fence made under its lease wakes its
   /// waiters with `DeviceLost` and refuses later calls, and the slot makes
-  /// no more fences. Finding the slot is one index chain; the rest is one
-  /// step per fence of that slot. It may run under the device space's lock
-  /// (a hot-unplug commits there); it takes no handle-table lock.
+  /// no more fences. Only after the last disconnect of the group has run its
+  /// zero donation does this call `machine.fenceGroupTerminated`, so the
+  /// machine cannot retire completion workers ahead of the waits and floor
+  /// donations those workers depended on. Finding the slot is one index
+  /// chain; the rest is one step per fence of that slot. It may run under
+  /// the device space's lock (a hot-unplug commits there); it takes no
+  /// handle-table lock.
   // Invariant: The gate makes every index chain stable; pool indices are
   // used only while their records belong to the pool.
   public func revoke<M: FenceCallMachine>(group: UInt64, machine: M) {
@@ -295,7 +309,10 @@ public struct KernelFenceSpace: ~Copyable, @unchecked Sendable {
       }
       if owner != -1 { unbind(owner) }
       gate.unlock()
-      guard owner != -1 else { return }
+      guard owner != -1 else {
+        machine.fenceGroupTerminated(group: group)
+        return
+      }
       fences.disconnect(owner: owner, machine: KernelFenceMachine(space: self, machine: machine))
     }
   }

@@ -492,7 +492,7 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: DoorbellCallMachine, FenceCallMachine, DeviceMemoryCallMachine,
+  struct Machine: DoorbellCallMachine, FenceCallMachine, GpuDeviceMemoryServiceMachine,
     AddressReservationCallMachine, GpuFootprintPublisher
   {
     let host: Host
@@ -548,6 +548,12 @@ final class Host: @unchecked Sendable {
         }
       }
       return status
+    }
+    func fenceGroupTerminated(group: UInt64) {
+      host.record {
+        let leaving = $0.completionThreads.compactMap { $0.value == group ? $0.key : nil }
+        for thread in leaving { $0.completionThreads[thread] = nil }
+      }
     }
     func fenceSignaled(fence koid: UInt64, value: UInt64) {
       host.record { $0.signalEvents[koid, default: []].append(value) }
@@ -649,24 +655,15 @@ final class Host: @unchecked Sendable {
     // The device memory half: the footprint ledger owns the GPU term, the
     // host's lifecycle model composes it with memory and backing, and the
     // board is the address spaces.
+    var gpuDeviceMemoryFootprints: UnsafePointer<KernelGpuFootprints> {
+      UnsafePointer(host.footprints)
+    }
+    var gpuDeviceMemoryPublisher: Machine { self }
     func publishGpuFootprint(
       of process: UnsafeMutablePointer<ProcessCallState>, to bytes: UInt64
     ) -> DeviceMemoryCharge {
-      host.publishGpuFootprint(of: process, to: bytes)
-    }
-    func chargeDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge {
       if let refusal = host.board.note({ $0.memoryChargeRefusal }) { return refusal }
-      return host.footprints.pointee.charge(client: client, bytes: bytes, publisher: self)
-    }
-    func releaseDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) {
-      let held = host.footprints.pointee.gpuBytes(of: client)
-      // A terminated process has no record left to take from.
-      if host.tasks.pointee.process(of: client).flatMap({ host.tasks.pointee.standing(of: $0) })
-        != nil
-      {
-        XCTAssertGreaterThanOrEqual(held, bytes, "device memory that was never charged was released")
-      }
-      host.footprints.pointee.release(client: client, bytes: bytes, publisher: self)
+      return host.publishGpuFootprint(of: process, to: bytes)
     }
     func mapDeviceMemory(_ mapping: KernelDeviceMemoryMapping, client: UnsafePointer<ObjectHeader>)
       -> DeviceMemoryMapOutcome
@@ -712,7 +709,7 @@ final class Host: @unchecked Sendable {
     func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
     func exitCurrentThread(code: Int64) { XCTFail("a device call exited its thread") }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
-      host.footprints.pointee.terminated(process.pointee.header)
+      gpuDeviceMemoryProcessTerminated(process.pointee.header)
       host.endFootprintPublication(of: process)
       _ = KernelGpuLifecycle(
         fences: UnsafePointer(host.fences), memory: UnsafePointer(host.deviceMemory),

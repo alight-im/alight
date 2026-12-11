@@ -97,13 +97,21 @@ final class GpuCompositionTests: XCTestCase {
       $0.doorbellUnmapsPending = true
       $0.memoryUnmapsPending = true
     }
-    var teardown = host.bootMachine.teardown()
+    let machine = host.bootMachine
+    XCTAssertEqual(machine.completionThread(group: 7, register: true), 0)
+    XCTAssertEqual(host.completionGroup(thread: 0), 7)
+    var teardown = machine.teardown()
+    XCTAssertTrue(teardown.maskInterrupts(group: 7))
+    XCTAssertNil(host.completionGroup(thread: 0),
+      "fence revocation is followed by completion-worker retirement in the same step")
+    XCTAssertEqual(host.board.teardown, ["mask-7"])
+
     XCTAssertFalse(teardown.revokeMaps(group: 7))
     // The platform's own map-revocation step is not even attempted while a
     // GPU mapping is uncertain. The group's address reservation is immediate
     // lease-owned state and is already gone, but both mapping records remain
     // pending exactly once for the retry.
-    XCTAssertEqual(host.board.teardown, [])
+    XCTAssertEqual(host.board.teardown, ["mask-7"])
     XCTAssertEqual(host.doorbells.pointee.grantCount, 1)
     XCTAssertEqual(host.deviceMemory.pointee.mappingCount, 1)
     XCTAssertEqual(host.addresses.pointee.reservationCount, 0)
@@ -112,7 +120,7 @@ final class GpuCompositionTests: XCTestCase {
 
     host.board.note { $0.doorbellUnmapsPending = false }
     XCTAssertFalse(teardown.revokeMaps(group: 7))
-    XCTAssertEqual(host.board.teardown, [])
+    XCTAssertEqual(host.board.teardown, ["mask-7"])
     XCTAssertEqual(host.doorbells.pointee.grantCount, 0)
     XCTAssertEqual(host.deviceMemory.pointee.mappingCount, 1)
 
@@ -120,7 +128,7 @@ final class GpuCompositionTests: XCTestCase {
     XCTAssertTrue(teardown.revokeMaps(group: 7))
     // Only the completed pass reaches the wrapped platform teardown; the
     // incomplete retries above did not unmap the same record twice.
-    XCTAssertEqual(host.board.teardown, ["maps-7"])
+    XCTAssertEqual(host.board.teardown, ["mask-7", "maps-7"])
     XCTAssertEqual(host.deviceMemory.pointee.mappingCount, 0)
     XCTAssertEqual(host.board.maps, [])
     XCTAssertEqual(host.board.memoryMappings, [])

@@ -189,6 +189,32 @@ final class FenceMachineServicesTests: XCTestCase {
       "the fence floor survived the earlier worker's removal")
   }
 
+  func testWorkerExitAndGroupTeardownWithdrawFloorsThroughTheSharedGraph() {
+    let rig = ServiceRig()
+    let machine = ServiceMachine(rig: rig)
+
+    XCTAssertEqual(machine.completionThread(group: 9, register: true), 0)
+    machine.donate(fence: 100, group: 9, priority: UInt32(SchedClass.interactive))
+    XCTAssertEqual(rig.scheduler.lent[1], SchedClass.interactive)
+
+    machine.gpuFenceWorkerExiting(1)
+    XCTAssertEqual(rig.scheduler.lent[1], 0)
+    XCTAssertEqual(rig.fences.floor(of: 1), 0)
+    // Exit cleanup is unconditional: an unregistered or already removed
+    // worker is a no-op rather than a termination-time error.
+    machine.gpuFenceWorkerExiting(1)
+    XCTAssertEqual(rig.scheduler.lent[1], 0)
+
+    XCTAssertEqual(machine.completionThread(group: 9, register: true), 0)
+    XCTAssertEqual(rig.scheduler.lent[1], SchedClass.interactive,
+      "the fence's unchanged donation is applied to the replacement worker")
+    machine.fenceGroupTerminated(group: 9)
+    XCTAssertEqual(rig.scheduler.lent[1], 0)
+    XCTAssertEqual(rig.fences.floor(of: 1), 0)
+    machine.fenceGroupTerminated(group: 9)
+    XCTAssertEqual(rig.scheduler.lent[1], 0)
+  }
+
   func testThePinWitnessUsesTheHeaderKoidAndTheRealMemoryComposition() throws {
     let rig = ServiceRig()
     let machine = ServiceMachine(rig: rig)

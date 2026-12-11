@@ -627,9 +627,6 @@ public func checkUTCClockTransitionInstance(
   let scratchBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
   let scratch = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: 1)
   unsafe cursor = unsafe cursor + intStride
-  let expirationBase = unsafe cursor.bindMemory(to: TimerExpiration.self, capacity: 1)
-  let expirations = unsafe UnsafeMutableBufferPointer(start: expirationBase, count: 1)
-  unsafe cursor = unsafe cursor + intStride
   let targetBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
   let targets = unsafe UnsafeMutableBufferPointer(start: targetBase, count: 1)
   for index in 0..<slotCount {

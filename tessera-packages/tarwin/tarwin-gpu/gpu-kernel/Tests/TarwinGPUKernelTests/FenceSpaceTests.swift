@@ -256,9 +256,13 @@ final class FenceSpaceTests: XCTestCase {
       return client.wait(fence, 1)
     }
     waitUntil { host.isBlocked(1) }
+    XCTAssertEqual(driver.setCompletionThread(slot: slot, register: true).status, 0)
+    XCTAssertEqual(host.completionGroup(thread: 0), 7)
     driver.close(slot)
     host.settleAll()
     XCTAssertEqual(waiter.result(), status(70))
+    XCTAssertNil(host.completionGroup(thread: 0),
+      "the group's completion worker leaves with the fences that fed its floor")
     // The handle still names the fence, which answers DeviceLost from now.
     XCTAssertEqual(driver.wait(fence, 0), status(70))
     XCTAssertEqual(driver.signal(fence, 1), status(70))
