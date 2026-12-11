@@ -23,8 +23,11 @@
  * performance-monitor counting, sticky overflow state, and dormant PEBS/IBS
  * statistical-profiling composition are neutralized as well: they are active
  * interrupt or memory-writing machinery, not user-visible register contents.
- * Dormant supervisor protection-key policy and page-attribute-table memory-type
- * composition are reset as well, as are CR0's cache-disable and
+ * Intel Processor Trace control, output, filtering, trigger and sticky
+ * status state is neutralized behind its CPUID feature evidence for the same
+ * asynchronous memory-writing ownership reason.  Dormant supervisor
+ * protection-key policy and page-attribute-table memory-type composition
+ * are reset as well, as are CR0's cache-disable and
  * not-write-through controls after a conditional writeback-invalidate.
  * Branch prediction is
  * instead armed fail-closed with the machine's stationary barriers because
@@ -425,6 +428,136 @@ tarwin_soft_reboot_trampoline_long:
     mov $0xc0011033, %ecx           /* IBS_OP_CTL */
     wrmsr
 .Lperf_done:
+    /* Intel Processor Trace is asynchronous execution-memory state of the
+     * same ownership class as TRBE on aarch64: a trace enabled by the kernel
+     * being replaced can write packet memory after the root transition, and
+     * its dormant output/filter/trigger composition can become live again
+     * when the entered kernel first publishes tracing.  CPUID.7.0:EBX bit 25
+     * names the mechanism and leaf 14H names its optional register surfaces.
+     * A zero control write both closes generation and erases the control composition;
+     * when that is a disabling write the architecture serializes the other
+     * processor-trace registers and causes accepted data packets to be written
+     * to memory.  MFENCE makes those writes globally visible before ownership
+     * of memory is transferred.  Output base/mask writes are conditional on
+     * either memory-output scheme being enumerated, CR3 matching on its own
+     * capability bit, address-range pairs on IP filtering and trigger
+     * configuration registers on Processor Trace Trigger Tracing, each behind
+     * the exact subleaf-one count, because an absent optional MSR encoding
+     * must not become a new fault edge in the copied page.  STATUS is written
+     * last so sticky error, stop, pending and byte-count evidence cannot
+     * survive the erasure it reports. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lprocessor_trace_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lprocessor_trace_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lprocessor_trace_done
+    cmp $7, %r15d
+    jb .Lprocessor_trace_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x2000000, %ebx           /* CPUID.7.0:EBX bit 25: Intel PT */
+    jz .Lprocessor_trace_done
+    cmp $0x14, %r15d
+    jb .Lprocessor_trace_done
+    mov $0x14, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* maximum leaf-14 subleaf */
+    mov %ebx, %r12d                 /* trace capability bits */
+    mov %ecx, %r13d                 /* output capability bits */
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x570, %ecx                /* IA32_RTIT_CTL */
+    wrmsr
+    mfence                          /* accepted trace writes are globally visible */
+    /* Subleaf one enumerates the two variable register banks once: its low
+     * three bits count address-range pairs and bits 10:8 count trigger
+     * configuration MSRs (each holding four trigger units).  Keep both counts
+     * in callee-clobbered registers before the capability-dependent writes;
+     * a machine without subleaf one has zero count in both banks. */
+    xor %r15d, %r15d                /* capped address-range count */
+    xor %r10d, %r10d                /* capped trigger-configuration count */
+    cmp $1, %r14d
+    jb .Lprocessor_trace_counts_done
+    mov $0x14, %eax
+    mov $1, %ecx
+    cpuid
+    mov %eax, %r11d                 /* leaf-14 subleaf-one counts */
+    and $7, %eax                    /* configurable address-range count */
+    cmp $4, %eax                    /* the architectural MSR bank has four pairs */
+    jbe .Lprocessor_trace_range_count_done
+    mov $4, %eax
+.Lprocessor_trace_range_count_done:
+    mov %eax, %r15d
+    mov %r11d, %eax
+    shr $8, %eax
+    and $7, %eax                    /* trigger-configuration MSR count */
+    cmp $8, %eax                    /* MSR 568H through 56FH is the named bank */
+    jbe .Lprocessor_trace_trigger_count_done
+    mov $8, %eax
+.Lprocessor_trace_trigger_count_done:
+    mov %eax, %r10d
+.Lprocessor_trace_counts_done:
+    xor %eax, %eax
+    xor %edx, %edx
+    test $1, %r12d                  /* CR3 filtering */
+    jz .Lprocessor_trace_output
+    mov $0x572, %ecx                /* IA32_RTIT_CR3_MATCH */
+    wrmsr
+.Lprocessor_trace_output:
+    test $5, %r13d                  /* ToPA or single-range memory output */
+    jz .Lprocessor_trace_filters
+    mov $0x560, %ecx                /* IA32_RTIT_OUTPUT_BASE */
+    wrmsr
+    mov $0x7f, %eax                 /* forced-one low bits; writable cursor zero */
+    mov $0x561, %ecx                /* IA32_RTIT_OUTPUT_MASK_PTRS */
+    wrmsr
+    xor %eax, %eax
+.Lprocessor_trace_filters:
+    test $4, %r12d                  /* IP filtering and TraceStop filtering */
+    jz .Lprocessor_trace_triggers
+    xor %r14d, %r14d
+.Lprocessor_trace_filter_loop:
+    cmp %r15d, %r14d
+    jae .Lprocessor_trace_triggers
+    mov %r14d, %eax
+    shl $1, %eax
+    add $0x580, %eax                /* IA32_RTIT_ADDR0_A + two per range */
+    mov %eax, %ecx
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr                           /* range A */
+    inc %ecx
+    wrmsr                           /* range B */
+    inc %r14d
+    jmp .Lprocessor_trace_filter_loop
+.Lprocessor_trace_triggers:
+    test $0x200, %r12d              /* Processor Trace Trigger Tracing */
+    jz .Lprocessor_trace_status
+    xor %r14d, %r14d
+.Lprocessor_trace_trigger_loop:
+    cmp %r10d, %r14d
+    jae .Lprocessor_trace_status
+    mov %r14d, %eax
+    add $0x568, %eax                /* IA32_RTIT_TRIGGER0_CFG + index */
+    mov %eax, %ecx
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr
+    inc %r14d
+    jmp .Lprocessor_trace_trigger_loop
+.Lprocessor_trace_status:
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x571, %ecx                /* IA32_RTIT_STATUS */
+    wrmsr
+.Lprocessor_trace_done:
     /* IA32_PAT is the replaced kernel's memory-type composition.  Its eight
      * entries decide what the memory-type indices in the entered kernel's
      * first page tables mean, so the trampoline cannot treat a nonzero table

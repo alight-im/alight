@@ -562,6 +562,39 @@ import Testing
     #expect(!neutral(ibs: 1 << 17))
   }
 
+  /// Processor-trace control, output, filtering, trigger composition and
+  /// sticky status are independently observable. Zero padding is neutral only
+  /// as fixed-width absence evidence; an implemented output cursor instead
+  /// resets to exactly the architectural forced-one low bits.
+  @Test func x64ProcessorTraceControlNeutralStateIsExact() {
+    func neutral(
+      control: UInt64 = 0, status: UInt64 = 0, outputBase: UInt64 = 0,
+      outputMask: UInt64 = 0, cr3Match: UInt64 = 0, addresses: UInt64 = 0,
+      triggers: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64ProcessorTraceControlNeutral(
+        control: control, status: status, outputBase: outputBase,
+        outputMaskPointers: outputMask, cr3Match: cr3Match, addressFilterOr: addresses,
+        triggerConfigOr: triggers)
+    }
+    #expect(neutral())
+    #expect(neutral(outputMask: 0x7f))
+    #expect(!neutral(control: 1))
+    #expect(!neutral(control: 1 << 8))
+    #expect(!neutral(status: 1 << 4))
+    #expect(!neutral(status: 1 << 5))
+    #expect(!neutral(status: UInt64(1) << 32))
+    #expect(!neutral(outputBase: 0x1000))
+    #expect(!neutral(outputMask: 1))
+    #expect(!neutral(outputMask: 0x80))
+    #expect(!neutral(outputMask: 1 << 32))
+    #expect(!neutral(cr3Match: 0x1000))
+    #expect(!neutral(addresses: 1))
+    #expect(!neutral(addresses: UInt64.max))
+    #expect(!neutral(triggers: 1))
+    #expect(!neutral(triggers: UInt64(1) << 63))
+  }
+
   /// Every x64 CET and FRED control, event-stack or shadow-stack pointer word is
   /// independently observable: one surviving nonzero word makes entry unclean.
   @Test func x64ControlFlowMSRNeutralStateIsExact() {

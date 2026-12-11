@@ -14,11 +14,13 @@ import TarwinDeviceKit
 public enum SCMIProtocolID {
   public static let base: UInt8 = 0x10
   public static let powerDomain: UInt8 = 0x11
+  public static let systemPower: UInt8 = 0x12
   public static let clock: UInt8 = 0x14
   public static let reset: UInt8 = 0x16
   public static let voltage: UInt8 = 0x17
   public static let performance: UInt8 = 0x13
   public static let sensor: UInt8 = 0x15
+  public static let powercap: UInt8 = 0x18
   public static let pinControl: UInt8 = 0x19
 }
 
@@ -190,6 +192,11 @@ struct SCMIPlatform: Sendable {
   let pinControl: PinResources?
   let performance: PerformanceResources?
   let sensors: Family?
+  /// The system-power protocol when the platform has it. It controls one
+  /// system rather than numbered resources, so its count is zero.
+  let systemPower: Family?
+  /// The powercap protocol's domains, when the platform has them.
+  let powercap: Family?
   /// The states firmware gives the pin controller, after the device-tree
   /// resource names have been resolved to the platform's numbers. The
   /// protocol itself does not know device-tree state nodes.
@@ -209,6 +216,11 @@ struct SCMIPlatform: Sendable {
   /// sensor source file; only that extension mutates it.
   var sensorDescriptions: [Int: PlatformSensorDescription] = [:]
   var sensorDescriptionsComplete = false
+  /// Powercap domain evidence is immutable for the platform epoch, asked
+  /// for once when first wanted. It is internal rather than private
+  /// because the wire implementation is split into the powercap source
+  /// file; only that extension mutates it.
+  var powercapDescriptions: [Int: PowercapDomainWireDescription] = [:]
   /// Reverse resource-name indexes. Device-tree states name resources by
   /// string while the protocol has no name lookup command, so the first state
   /// that uses a kind enumerates that kind once and later states use the
@@ -350,6 +362,23 @@ struct SCMIPlatform: Sendable {
       performance = nil
     }
     sensors = try family(SCMIProtocolID.sensor)
+    powercap = try family(SCMIProtocolID.powercap)
+    // The system-power protocol controls the one system rather than
+    // numbered resources: its attributes answer is reserved, so only the
+    // version is evidence.
+    if protocols.contains(SCMIProtocolID.systemPower) {
+      do throws(DriverError) {
+        let version = try channel.call(
+          SCMIProtocolID.systemPower, Common.version, atLeast: 1, "a protocol's version")[0]
+        systemPower = Family(major: UInt16(version >> 16), count: 0)
+      } catch {
+        if error == .deviceRemoved || error == .deviceNotResponding { throw error }
+        unusable.append(SCMIProtocolID.systemPower)
+        systemPower = nil
+      }
+    } else {
+      systemPower = nil
+    }
     self.unusable = unusable
     self.channel = channel
   }

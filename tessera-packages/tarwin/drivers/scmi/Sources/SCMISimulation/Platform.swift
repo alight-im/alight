@@ -203,6 +203,38 @@ public struct SimulatedSCMISensor: Equatable, Sendable {
   }
 }
 
+/// A powercap domain behind the simulated platform: one engine whose draw
+/// the platform caps, in the power unit the attributes publish.
+public struct SimulatedSCMIPowercapDomain: Equatable, Sendable {
+  public var name: String
+  /// The attributes' power-unit field: 1 is microwatts, 2 milliwatts,
+  /// anything else the platform's own scale.
+  public var powerUnit: UInt32 = 1
+  public var canSetCap = true
+  public var canMeasure = true
+  public var canSetPai = true
+  public var minimumPai: UInt32 = 1_000
+  public var maximumPai: UInt32 = 1_000_000
+  public var paiStep: UInt32 = 1_000
+  public var minimumPowerCap: UInt32 = 100_000
+  public var maximumPowerCap: UInt32 = 5_000_000
+  public var powerCapStep: UInt32 = 10_000
+  public var sustainablePower: UInt32 = 0
+  public var accuracy: UInt32 = 0
+  /// The parent domain, or the protocol's no-parent value.
+  public var parent: UInt32 = 0xffff_ffff
+  public var cap: UInt32
+  public var pai: UInt32
+  /// The draw measurements report.
+  public var power: UInt32 = 0
+  public var history: [String] = []
+  public init(name: String, cap: UInt32, pai: UInt32 = 100_000) {
+    self.name = name
+    self.cap = cap
+    self.pai = pai
+  }
+}
+
 public struct SimulatedSCMIConfiguration: Sendable {
   public var areaBytes: UInt64 = 128
   public var vendor = "Tessera"
@@ -222,6 +254,19 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var powerScaleMicrowatts = false
   public var performanceDomains: [SimulatedSCMIPerformanceDomain] = []
   public var sensors: [SimulatedSCMISensor] = []
+  public var powercapVersion: UInt32 = 0x2_0000
+  public var powercapDomains: [SimulatedSCMIPowercapDomain] = []
+  /// Whether the platform implements the system-power protocol, and the
+  /// state it reports the system in (power-up while it runs).
+  public var systemPowerVersion: UInt32 = 0x2_0000
+  public var hasSystemPower = false
+  public var systemPowerState: UInt32 = 3
+  /// Whether the platform performs a requested transition before it
+  /// answers. One that does not refuses a synchronous request, because
+  /// the answer would have to be a delayed one.
+  public var synchronousSystemPower = true
+  /// Every transition the platform was asked to perform, in order.
+  public var systemPowerHistory: [String] = []
   public var clocks: [SimulatedSCMIClock] = []
   public var regulators: [SimulatedSCMIRegulator] = []
   public var resets: [SimulatedSCMIReset] = []
@@ -330,6 +375,13 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     state.withLock { $0.configuration.performanceDomains }
   }
   public var sensors: [SimulatedSCMISensor] { state.withLock { $0.configuration.sensors } }
+  public var powercapDomains: [SimulatedSCMIPowercapDomain] {
+    state.withLock { $0.configuration.powercapDomains }
+  }
+  public var systemPowerState: UInt32 { state.withLock { $0.configuration.systemPowerState } }
+  public var systemPowerHistory: [String] {
+    state.withLock { $0.configuration.systemPowerHistory }
+  }
 
   /// The platform is gone: the area and the doorbell fail.
   public func remove() { state.withLock { $0.removed = true } }
@@ -499,6 +551,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if !configuration.pins.isEmpty { protocols.append(SCMIProtocolID.pinControl) }
     if !configuration.performanceDomains.isEmpty { protocols.append(SCMIProtocolID.performance) }
     if !configuration.sensors.isEmpty { protocols.append(SCMIProtocolID.sensor) }
+    if !configuration.powercapDomains.isEmpty { protocols.append(SCMIProtocolID.powercap) }
+    if configuration.hasSystemPower { protocols.append(SCMIProtocolID.systemPower) }
     return protocols
   }
 
@@ -848,6 +902,92 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       configuration.sensors[index].history.append("trip \(point) \(value) direction \(control & 3)")
       return [0]
     case (SCMIProtocolID.sensor, 0x4), (SCMIProtocolID.sensor, 0xb):
+      return [status(-1)]  // The model has no agent-directed event lane.
+
+    case (SCMIProtocolID.systemPower, 0x0):
+      return expects(0) ? [0, configuration.systemPowerVersion] : [status(-10)]
+    case (SCMIProtocolID.systemPower, 0x1):
+      return expects(0) ? [0, 0] : [status(-10)]
+    case (SCMIProtocolID.systemPower, 0x4):
+      return expects(0) ? [0, configuration.systemPowerState] : [status(-10)]
+    case (SCMIProtocolID.systemPower, 0x3):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] & ~UInt32(1) == 0 else { return [status(-2)] }
+      let wanted = parameters[1]
+      guard wanted == 0 || wanted == 1 || wanted == 2 || wanted == 4 else {
+        return [status(-2)]
+      }
+      guard configuration.synchronousSystemPower else { return [status(-1)] }
+      let names: [UInt32: String] = [0: "shutdown", 1: "cold-reset", 2: "warm-reset", 4: "suspend"]
+      configuration.systemPowerState = wanted
+      configuration.systemPowerHistory.append(
+        (names[wanted] ?? "state \(wanted)") + (parameters[0] & 1 != 0 ? " graceful" : " forceful"))
+      return [0]
+    case (SCMIProtocolID.systemPower, 0x5):
+      return [status(-1)]  // The model has no agent-directed event lane.
+
+    case (SCMIProtocolID.powercap, 0x0):
+      return expects(0) ? [0, configuration.powercapVersion] : [status(-10)]
+    case (SCMIProtocolID.powercap, 0x1):
+      return expects(0) ? [0, UInt32(configuration.powercapDomains.count)] : [status(-10)]
+    case (SCMIProtocolID.powercap, 0x3), (SCMIProtocolID.powercap, 0x8):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let domain = configuration.powercapDomains[Int(parameters[0])]
+      if message == 0x8 {
+        guard configuration.powercapVersion >> 16 >= 2 else { return [status(-1)] }
+        return [0, 0] + words(domain.name, count: 16)
+      }
+      let long = domain.name.utf8.count > 15
+      var attributes = (domain.powerUnit & 3) << 23
+      if domain.canSetCap { attributes |= 1 << 27 }
+      if domain.canMeasure { attributes |= 1 << 26 }
+      if domain.canSetPai { attributes |= 1 << 25 }
+      if long { attributes |= 1 << 28 }
+      return [0, attributes] + shortName(domain.name) + [
+        domain.minimumPai, domain.maximumPai, domain.paiStep,
+        domain.minimumPowerCap, domain.maximumPowerCap, domain.powerCapStep,
+        domain.sustainablePower, domain.accuracy, domain.parent,
+      ]
+    case (SCMIProtocolID.powercap, 0x4):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      return [0, configuration.powercapDomains[Int(parameters[0])].cap]
+    case (SCMIProtocolID.powercap, 0x5):
+      guard expects(3) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.powercapDomains[index]
+      guard domain.canSetCap else { return [status(-1)] }
+      guard parameters[1] == 0 else { return [status(-1)] }  // No delayed answers.
+      guard parameters[2] >= domain.minimumPowerCap, parameters[2] <= domain.maximumPowerCap
+      else { return [status(-2)] }
+      configuration.powercapDomains[index].cap = parameters[2]
+      configuration.powercapDomains[index].history.append("cap \(parameters[2])")
+      return [0]
+    case (SCMIProtocolID.powercap, 0x6):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      return [0, configuration.powercapDomains[Int(parameters[0])].pai]
+    case (SCMIProtocolID.powercap, 0x7):
+      guard expects(3) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.powercapDomains[index]
+      guard domain.canSetPai else { return [status(-1)] }
+      guard parameters[1] == 0 else { return [status(-1)] }  // No delayed answers.
+      guard parameters[2] >= domain.minimumPai, parameters[2] <= domain.maximumPai
+      else { return [status(-2)] }
+      configuration.powercapDomains[index].pai = parameters[2]
+      configuration.powercapDomains[index].history.append("pai \(parameters[2])")
+      return [0]
+    case (SCMIProtocolID.powercap, 0x9):
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let domain = configuration.powercapDomains[Int(parameters[0])]
+      guard domain.canMeasure else { return [status(-1)] }
+      return [0, domain.power, domain.pai]
+    case (SCMIProtocolID.powercap, 0xa), (SCMIProtocolID.powercap, 0xb):
       return [status(-1)]  // The model has no agent-directed event lane.
 
     case (SCMIProtocolID.pinControl, 0x0):

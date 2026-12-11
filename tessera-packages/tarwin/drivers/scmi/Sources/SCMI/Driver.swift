@@ -99,6 +99,8 @@ final class SCMIAgent: Sendable {
         } ?? ", no pin control")
         + (platform.performance.map { ", \($0.count) performance domains" } ?? "")
         + (platform.sensors.map { ", \($0.count) sensors" } ?? "")
+        + (platform.powercap.map { ", \($0.count) powercap domains" } ?? "")
+        + (platform.systemPower == nil ? "" : ", system power")
         + (platform.unusable.isEmpty ? "" : ", unusable protocols \(platform.unusable)")
         + ", commands \(counters.commands), refusals \(counters.refusals)"
         + ", busy retries \(counters.busyRetries), timeouts \(counters.timeouts)"
@@ -247,6 +249,65 @@ public struct SCMISensors: PlatformSensorController {
   }
 }
 
+/// The system-power protocol's control surface. DeviceKit's power plane
+/// has no family for whole-system transitions, so the driver does not
+/// register this as a family: the composition that owns the driver uses
+/// it for the platform power-off, restart and suspend primitive the power
+/// service composes (Tarwin.md section 26.1). Every transition is final
+/// by nature; the answer, when one comes at all, only means the platform
+/// took the request.
+public struct SCMISystemPower: Sendable {
+  let agent: SCMIAgent
+  /// The state the platform last put the system in or is putting it in.
+  public func state() -> Result<SCMISystemPowerState, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.systemPowerState() }
+  }
+  /// Asks for a terminal transition. `graceful` gives the platform the
+  /// time to wind down cleanly where it can.
+  public func setState(
+    _ state: SCMISystemPowerState, graceful: Bool = true
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setSystemPowerState(state, graceful: graceful)
+    }
+  }
+}
+
+/// The powercap protocol's control surface: the power ceilings of the
+/// platform's powercap domains, in each domain's own published power
+/// scale. DeviceKit's power plane has no powercap family yet, so this is
+/// the composition's surface rather than a registered family.
+public struct SCMIPowercaps: Sendable {
+  let agent: SCMIAgent
+  public let domainCount: Int
+  public func describe(domain: Int) -> Result<PowercapDomainDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describePowercap(domain: domain) }
+  }
+  /// The ceiling the domain is kept inside now.
+  public func cap(domain: Int) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.powercapCap(domain: domain) }
+  }
+  public func setCap(domain: Int, cap: UInt32) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowercapCap(domain: domain, cap: cap)
+    }
+  }
+  /// The averaging interval the domain enforces over, in microseconds.
+  public func pai(domain: Int) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.powercapPai(domain: domain) }
+  }
+  public func setPai(domain: Int, microseconds: UInt32) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowercapPai(domain: domain, microseconds: microseconds)
+    }
+  }
+  public func measurements(domain: Int) -> Result<PowercapMeasurements, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.powercapMeasurements(domain: domain)
+    }
+  }
+}
+
 /// The driver of the firmware interface's node. The process's port loop
 /// calls `interruptDelivered()` for a delivery no command was waiting for.
 public final class SCMIDriver: Driver {
@@ -254,11 +315,31 @@ public final class SCMIDriver: Driver {
     let agent: SCMIAgent
     let interrupt: InterruptSource?
     let log: any DriverLog
+    let powercapDomainCount: Int?
+    let hasSystemPower: Bool
   }
   private let environment: any SCMIEnvironment
   private let port: UInt64
   private let key: UInt64
   private let running = Mutex<Running?>(nil)
+
+  /// The system-power control surface, once the driver is started on a
+  /// platform that implements the protocol.
+  public var systemPower: SCMISystemPower? {
+    running.withLock { current in
+      guard let current, current.hasSystemPower else { return nil }
+      return SCMISystemPower(agent: current.agent)
+    }
+  }
+
+  /// The powercap control surface, once the driver is started on a
+  /// platform that implements the protocol.
+  public var powercaps: SCMIPowercaps? {
+    running.withLock { current in
+      guard let current, let count = current.powercapDomainCount else { return nil }
+      return SCMIPowercaps(agent: current.agent, domainCount: count)
+    }
+  }
 
   /// `port` is the driver process's completion port and `key` the key its
   /// loop will see for the platform's completion interrupt.
@@ -376,7 +457,11 @@ public final class SCMIDriver: Driver {
 
     let agent = SCMIAgent(platform: platform)
     let log = context.log()
-    running.withLock { $0 = Running(agent: agent, interrupt: interrupt, log: log) }
+    running.withLock {
+      $0 = Running(
+        agent: agent, interrupt: interrupt, log: log,
+        powercapDomainCount: platform.powercap?.count, hasSystemPower: platform.systemPower != nil)
+    }
     func fail(_ error: DriverError) -> Result<Void, DriverError> {
       running.withLock { $0 = nil }
       _ = agent.move(to: .stopped, from: [.running])
@@ -433,6 +518,12 @@ public final class SCMIDriver: Driver {
       {
         return fail(error)
       }
+    }
+    if let powercap = platform.powercap {
+      context.setProperty(key: "powercap-domain.count", value: .u64(UInt64(powercap.count)))
+    }
+    if platform.systemPower != nil {
+      context.setProperty(key: "scmi.system-power", value: .u64(1))
     }
     if let sensors = platform.sensors {
       context.setProperty(key: "sensor.count", value: .u64(UInt64(sensors.count)))

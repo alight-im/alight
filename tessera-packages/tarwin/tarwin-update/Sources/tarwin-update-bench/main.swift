@@ -263,6 +263,29 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// x64 processor-trace neutrality is a fixed seven-control-word sample after
+// the entered kernel's OR-reduction of implemented filtering address pairs
+// and trigger configuration registers. The machine-side sampling cost is
+// linear in the small CPUID-enumerated banks; validation of the handoff
+// boundary itself does not grow with trace buffer size or trace history.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline processor-trace residue, \(samples) samples",
+    units: samples * 7, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64ProcessorTraceControlNeutral(
+        control: 0, status: 0, outputBase: 0, outputMaskPointers: 0x7f,
+        cr3Match: 0, addressFilterOr: 0, triggerConfigOr: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // Trap-vector and interrupt-enable neutrality is a fixed five-control-word
 // sample across the three reference ISAs: one aarch64 vector base, x64's
 // IDTR base and limit, and rv64's trap vector and supervisor interrupt

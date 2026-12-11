@@ -717,6 +717,137 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 608(%rip)
 .Lprobe_perf_done:
+    /* Intel Processor Trace residue at the same first instruction. The
+     * mechanism is Intel-only CPUID.7.0:EBX bit 25; absent mechanisms and
+     * absent optional surfaces leave the zero padding already in the evidence
+     * page. Address pairs and trigger configuration registers are OR-reduced
+     * in ascending machine order so one surviving composition word anywhere
+     * in either implemented bank is fixed-width evidence. All CPUID use is
+     * safe here because integer-register residue was recorded before
+     * control-state sampling began. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    cmp $0x756e6547, %ebx           /* Intel */
+    jne .Lprobe_pt_done
+    cmp $0x49656e69, %edx
+    jne .Lprobe_pt_done
+    cmp $0x6c65746e, %ecx
+    jne .Lprobe_pt_done
+    cmp $7, %r15d
+    jb .Lprobe_pt_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x2000000, %ebx           /* Intel Processor Trace */
+    jz .Lprobe_pt_done
+    cmp $0x14, %r15d
+    jb .Lprobe_pt_done
+    mov $0x14, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* maximum leaf-14 subleaf */
+    mov %ebx, %r12d                 /* trace capabilities */
+    mov %ecx, %r13d                 /* output capabilities */
+    xor %r15d, %r15d                /* capped address-range count */
+    xor %r9d, %r9d                  /* capped trigger-configuration count */
+    cmp $1, %r14d
+    jb .Lprobe_pt_counts_done
+    mov $0x14, %eax
+    mov $1, %ecx
+    cpuid
+    mov %eax, %r11d                 /* subleaf-one count evidence */
+    and $7, %eax
+    cmp $4, %eax
+    jbe .Lprobe_pt_range_count_done
+    mov $4, %eax
+.Lprobe_pt_range_count_done:
+    mov %eax, %r15d
+    mov %r11d, %eax
+    shr $8, %eax
+    and $7, %eax
+    cmp $8, %eax
+    jbe .Lprobe_pt_trigger_count_done
+    mov $8, %eax
+.Lprobe_pt_trigger_count_done:
+    mov %eax, %r9d
+.Lprobe_pt_counts_done:
+    mov $0x570, %ecx                /* IA32_RTIT_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 616(%rip)
+    mov $0x571, %ecx                /* IA32_RTIT_STATUS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 624(%rip)
+    test $5, %r13d                  /* ToPA or single-range output */
+    jz .Lprobe_pt_cr3
+    mov $0x560, %ecx                /* IA32_RTIT_OUTPUT_BASE */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 632(%rip)
+    mov $0x561, %ecx                /* IA32_RTIT_OUTPUT_MASK_PTRS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 640(%rip)
+.Lprobe_pt_cr3:
+    test $1, %r12d                  /* CR3 filtering */
+    jz .Lprobe_pt_filters
+    mov $0x572, %ecx                /* IA32_RTIT_CR3_MATCH */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 648(%rip)
+.Lprobe_pt_filters:
+    test $4, %r12d                  /* IP filtering */
+    jz .Lprobe_pt_triggers
+    xor %r14d, %r14d
+    xor %r10d, %r10d
+.Lprobe_pt_filter_loop:
+    cmp %r15d, %r14d
+    jae .Lprobe_pt_filters_done
+    mov %r14d, %eax
+    shl $1, %eax
+    add $0x580, %eax
+    mov %eax, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    inc %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    inc %r14d
+    jmp .Lprobe_pt_filter_loop
+.Lprobe_pt_filters_done:
+    mov %r10, probe_evidence_words + 656(%rip)
+.Lprobe_pt_triggers:
+    test $0x200, %r12d              /* Processor Trace Trigger Tracing */
+    jz .Lprobe_pt_done
+    xor %r14d, %r14d
+    xor %r10d, %r10d
+.Lprobe_pt_trigger_loop:
+    cmp %r9d, %r14d
+    jae .Lprobe_pt_triggers_done
+    mov %r14d, %eax
+    add $0x568, %eax                /* IA32_RTIT_TRIGGER0_CFG + index */
+    mov %eax, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r10
+    inc %r14d
+    jmp .Lprobe_pt_trigger_loop
+.Lprobe_pt_triggers_done:
+    mov %r10, probe_evidence_words + 664(%rip)
+.Lprobe_pt_done:
     mov %cr0, %rax
     mov %rax, probe_evidence_words + 8(%rip)
     mov %cr3, %rax
@@ -1661,6 +1792,128 @@ function probe_enter_trampoline
     mov $0xc0011033, %ecx           /* IBS_OP_CTL */
     wrmsr
 .Lprobe_perf_poison_done:
+    /* Positive processor-trace composition residue where the machine has the
+     * feature. TraceEn itself remains closed: the point here is not to depend
+     * on a model-specific packet cadence, but to give the trampoline nonzero
+     * dormant control, output, CR3-filter, address-filter and trigger
+     * ownership which its entered neutral samples can only explain through
+     * erasure. The output base is the probe's own aligned low page and the
+     * output cursor is a legal nonzero 4 KiB mask with a small in-range
+     * output offset, so even the dormant file is legal composition rather
+     * than a reserved-bit probe. STATUS is poisoned with its two architectural
+     * sticky report bits, Error and Stopped: both are writable while TraceEn
+     * is closed, so their entered zero is positive proof of the trampoline's
+     * final status erasure rather than merely reset-state padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    cmp $0x756e6547, %ebx           /* Intel */
+    jne .Lprobe_pt_poison_done
+    cmp $0x49656e69, %edx
+    jne .Lprobe_pt_poison_done
+    cmp $0x6c65746e, %ecx
+    jne .Lprobe_pt_poison_done
+    cmp $7, %r15d
+    jb .Lprobe_pt_poison_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x2000000, %ebx           /* Intel Processor Trace */
+    jz .Lprobe_pt_poison_done
+    cmp $0x14, %r15d
+    jb .Lprobe_pt_poison_done
+    mov $0x14, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* maximum leaf-14 subleaf */
+    mov %ebx, %r12d                 /* trace capabilities */
+    mov %ecx, %r13d                 /* output capabilities */
+    xor %r15d, %r15d                /* capped address-range count */
+    xor %ebp, %ebp                  /* capped trigger-configuration count */
+    cmp $1, %r14d
+    jb .Lprobe_pt_poison_counts_done
+    mov $0x14, %eax
+    mov $1, %ecx
+    cpuid
+    mov %eax, %ebx                  /* subleaf-one count evidence */
+    and $7, %eax
+    cmp $4, %eax
+    jbe .Lprobe_pt_poison_range_count_done
+    mov $4, %eax
+.Lprobe_pt_poison_range_count_done:
+    mov %eax, %r15d
+    mov %ebx, %eax
+    shr $8, %eax
+    and $7, %eax
+    cmp $8, %eax
+    jbe .Lprobe_pt_poison_trigger_count_done
+    mov $8, %eax
+.Lprobe_pt_poison_trigger_count_done:
+    mov %eax, %ebp
+.Lprobe_pt_poison_counts_done:
+    mov $0x2000, %eax               /* BranchEn, with TraceEn closed */
+    xor %edx, %edx
+    mov $0x570, %ecx                /* IA32_RTIT_CTL */
+    wrmsr
+    test $5, %r13d                  /* ToPA or single-range output */
+    jz .Lprobe_pt_poison_cr3
+    lea probe_pebs_area(%rip), %rax /* aligned low-memory output identity */
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov $0x560, %ecx                /* IA32_RTIT_OUTPUT_BASE */
+    wrmsr
+    mov $0xfff, %eax                /* nonzero contiguous 4 KiB mask */
+    mov $1, %edx                    /* small in-range output offset */
+    mov $0x561, %ecx                /* IA32_RTIT_OUTPUT_MASK_PTRS */
+    wrmsr
+.Lprobe_pt_poison_cr3:
+    test $1, %r12d                  /* CR3 filtering */
+    jz .Lprobe_pt_poison_filters
+    mov $0x1000, %eax
+    xor %edx, %edx
+    mov $0x572, %ecx                /* IA32_RTIT_CR3_MATCH */
+    wrmsr
+.Lprobe_pt_poison_filters:
+    test $4, %r12d                  /* IP filtering */
+    jz .Lprobe_pt_poison_triggers
+    xor %r14d, %r14d
+.Lprobe_pt_poison_filter_loop:
+    cmp %r15d, %r14d
+    jae .Lprobe_pt_poison_triggers
+    mov %r14d, %eax
+    shl $1, %eax
+    add $0x580, %eax
+    mov %eax, %ecx
+    mov $0x1000, %eax               /* canonical range start */
+    xor %edx, %edx
+    wrmsr
+    inc %ecx
+    mov $0x2000, %eax               /* canonical range end */
+    wrmsr
+    inc %r14d
+    jmp .Lprobe_pt_poison_filter_loop
+.Lprobe_pt_poison_triggers:
+    test $0x200, %r12d              /* Processor Trace Trigger Tracing */
+    jz .Lprobe_pt_poison_status
+    xor %r14d, %r14d
+.Lprobe_pt_poison_trigger_loop:
+    cmp %ebp, %r14d
+    jae .Lprobe_pt_poison_status
+    mov %r14d, %eax
+    add $0x568, %eax                /* IA32_RTIT_TRIGGER0_CFG + index */
+    mov %eax, %ecx
+    mov $0x8000, %eax               /* trigger unit zero enabled, no action */
+    xor %edx, %edx
+    wrmsr
+    inc %r14d
+    jmp .Lprobe_pt_poison_trigger_loop
+.Lprobe_pt_poison_status:
+    mov $0x30, %eax                 /* Error and Stopped sticky reports */
+    xor %edx, %edx
+    mov $0x571, %ecx                /* IA32_RTIT_STATUS */
+    wrmsr
+.Lprobe_pt_poison_done:
     /* CPUID and WRMSR consume rcx and rdx; restore the two architectural
      * inputs those registers carry before the remaining residue setup. */
     mov %r10, %rdx
@@ -1755,7 +2008,7 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 616
+probe_evidence_words: .zero 672
 probe_gdt:
     .quad 0
     .quad 0x00af9b000000ffff      /* 0x08: flat 64-bit code */

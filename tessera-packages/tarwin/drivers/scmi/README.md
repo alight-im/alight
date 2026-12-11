@@ -56,6 +56,21 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   the domain's table does not hold is refused before the platform is
   asked; a repeated table entry is a benign firmware quirk only while
   both copies agree.
+  Powercap domains cross the channel as their attributes publish them:
+  the cap bounds, averaging-interval bounds, power unit and parent are
+  immutable discovery evidence asked once, a cap or interval outside the
+  described bounds is refused before the platform is asked, and a domain
+  without the monitoring bit is never measured because its answer would
+  be noise. The system-power protocol controls the one system rather
+  than numbered resources: power-up is evidence the platform reports,
+  never a transition a running system can ask for, and a state outside
+  the specification's values is refused before the wire in one direction
+  and malformed evidence in the other. Both protocols use only the
+  synchronous commands: an asynchronous cap change is never requested
+  because the channel carries no delayed answers, and the change
+  notifications and the system-power transition notification need the
+  platform's own channel to the agent, which this transport composition
+  does not have.
   Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
@@ -63,7 +78,12 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   `arm,scmi-smc`, asks the platform what it is, registers a family for
   each of the seven protocols the platform has, refuses commands while
   suspended (the platform keeps what it was asked) and ends the families
-  on stop and removal. `SCMIEnvironment` is what it needs from the
+  on stop and removal. Two more protocols have no power-plane family:
+  `systemPower` is the composition's surface for the platform power-off,
+  restart and suspend primitive (Tarwin.md section 26.1) and `powercaps`
+  the power ceilings of the powercap domains, each in its own published
+  power scale; the driver vends both once started on a platform that
+  implements the protocols rather than registering them as families. `SCMIEnvironment` is what it needs from the
   driver's process: the area, the doorbell (`SCMIDoorbell`: a mailbox, or
   a call into firmware), the interrupt, time and the interface's
   pin-control state description. `scmiPinControlDescription(deviceTree:path:)`
@@ -83,9 +103,12 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 
 `tests/SCMITests` runs the driver on the model: `FamilyTests` the original
 six families, with a seeded run of every operation checked against what the
-test keeps; `SensorTests` sparse sensor identifiers, exact measurement
-representation, scalar and multi-axis readings, timestamps, configuration,
-trip points, version 2 behavior and malformed inventory evidence;
+test keeps; `SystemPowerCapTests` the system-power transitions and powercap
+domains, their exact wire forms, refusals before the platform is asked and
+one-command operation costs; `SensorTests` sparse sensor identifiers, exact
+measurement representation, scalar and multi-axis readings, timestamps,
+configuration, trip points, version 2 behavior and malformed inventory
+evidence;
 `DescriptionTests` the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
 misbehaves; `ScaleTests` what each operation costs the platform, the same
@@ -102,11 +125,11 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 - Delayed responses and notifications, which need the platform's own
   channel to the agent: commands are the synchronous ones, and a power
   domain the platform only changes after answering is `unsupported`.
-- The other protocols (system power and powercap), other
-  transports (virtio, OP-TEE, ACPI PCC), per-protocol channels, and a
-  clock's parents and duty cycle. The performance protocol's fastchannels,
-  its statistics region and its change notifications: levels and limits
-  cross the channel as commands.
+- Other transports (virtio, OP-TEE, ACPI PCC), per-protocol channels,
+  and a clock's parents and duty cycle. The performance protocol's
+  fastchannels, its statistics region and its change notifications, and
+  the powercap protocol's fastchannels and change notifications: levels,
+  limits, caps and intervals cross the channel as commands.
 - A conformer of `SCMIEnvironment`, and the manager code that maps a
   device's `clocks`, `resets`, `power-domains`, `pinctrl-N` and supply
   properties onto these families: the driver runtime does not exist yet.

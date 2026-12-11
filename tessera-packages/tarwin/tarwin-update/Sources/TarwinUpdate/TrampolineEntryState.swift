@@ -635,6 +635,40 @@ public enum SoftRebootTrampolineEntryControl {
       && debugStoreArea == 0 && ibsOpControl == 0
   }
 
+  /// x64: whether inherited Intel Processor Trace control is neutral.
+  ///
+  /// The samples are fixed-width entered-side evidence with zero padding where
+  /// the machine has no Intel Processor Trace or no optional register surface.
+  /// `control` is `IA32_RTIT_CTL`: one surviving enable, output-mode, packet,
+  /// filter or trigger bit is execution/memory composition of the replaced
+  /// kernel. `outputBase` and `outputMaskPointers` are the memory-output base
+  /// and table/offset cursor, `cr3Match` the CR3 filter value and
+  /// `addressFilterOr` the bitwise OR of every implemented address-range A/B
+  /// pair and `triggerConfigOr` the bitwise OR of every implemented trigger
+  /// configuration register. All composition must be zero. The output cursor
+  /// is especially not mere register contents: it decides where asynchronous
+  /// packet writes go if a later partial composition re-enables tracing. Its
+  /// low seven bits are architecturally forced to one, so the implemented
+  /// neutral cursor is exactly the reset value `0x7f`; zero remains valid
+  /// only as fixed-width padding on a machine with no memory-output surface.
+  ///
+  /// `status` must also be exactly zero. Sticky error, stopped, pending and
+  /// byte-count state belongs to the machine boundary:
+  /// leaving it behind could make the entered kernel mistake the replaced
+  /// kernel's trace shutdown for its own first tracing composition.
+  /// The copied trampoline clears control first because that disabling write
+  /// serializes processor-trace registers and flushes accepted packets, then
+  /// erases output, filtering and trigger composition before clearing status.
+  public static func x64ProcessorTraceControlNeutral(
+    control: UInt64, status: UInt64, outputBase: UInt64,
+    outputMaskPointers: UInt64, cr3Match: UInt64, addressFilterOr: UInt64,
+    triggerConfigOr: UInt64
+  ) -> Bool {
+    control == 0 && status == 0 && outputBase == 0
+      && (outputMaskPointers == 0 || outputMaskPointers == 0x7f)
+      && cr3Match == 0 && addressFilterOr == 0 && triggerConfigOr == 0
+  }
+
   /// x64: whether inherited CET and FRED control-register file state is
   /// neutral.
   ///

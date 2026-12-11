@@ -400,6 +400,17 @@ func busyWait(nanoseconds wait: UInt64) {
         eventSelectOr: probe_evidence(72), pebsEnable: probe_evidence(73),
         pebsDataConfiguration: probe_evidence(74), debugStoreArea: probe_evidence(75),
         ibsOpControl: probe_evidence(76))
+      // Processor-trace control, output cursor, CR3 filter, OR-reduced
+      // implemented address filters/trigger configuration and sticky status
+      // are asynchronous execution/memory ownership. Neutral output-cursor
+      // evidence is the architectural 0x7f reset low bits; the other words
+      // are zero. The old kernel arms nonzero dormant composition where the
+      // machine has Intel PT; absent surfaces remain zero padding.
+      && SoftRebootTrampolineEntryControl.x64ProcessorTraceControlNeutral(
+        control: probe_evidence(77), status: probe_evidence(78),
+        outputBase: probe_evidence(79), outputMaskPointers: probe_evidence(80),
+        cr3Match: probe_evidence(81), addressFilterOr: probe_evidence(82),
+        triggerConfigOr: probe_evidence(83))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(0) }
