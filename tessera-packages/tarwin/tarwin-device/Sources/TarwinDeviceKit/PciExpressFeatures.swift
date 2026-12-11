@@ -261,6 +261,27 @@ public func pciResizableBarDecision(
 }
 
 
+extension PciL1SubstateTimingCapability {
+  /// Re-validate trusted enumeration evidence as the timing input used by
+  /// `pciL12TimingProgram`. A capability whose aggregate L1 PM Substates
+  /// Supported bit is clear has no meaningful timing fields and produces no
+  /// timing input rather than a zero-valued capability.
+  public init?(facts: PciL1SubstateCapabilityFacts) {
+    guard facts.l1PmSubstatesSupported else { return nil }
+    self.init(capabilityWord: facts.capabilityRegister)
+  }
+}
+
+extension PciL1SubstateConfigurationFacts {
+  /// The timing view of exact enumeration evidence, nil when the function
+  /// has no L1 PM Substates capability, aggregate support is absent or the
+  /// capability encoding is not valid timing evidence.
+  public var timingCapability: PciL1SubstateTimingCapability? {
+    guard let capability else { return nil }
+    return PciL1SubstateTimingCapability(facts: capability)
+  }
+}
+
 /// Decoded L1 PM Substates capability timing fields. The capability bit
 /// (bit 4) is mandatory evidence that the remaining fields are meaningful.
 /// T_POWER_ON scale 3 is reserved and rejects the sample fail-closed.
@@ -345,6 +366,73 @@ public func pciL12TimingProgram(
     control1: control1, control2: control2,
     commonModeRestoreMicroseconds: common, powerOnMicroseconds: power,
     thresholdNanoseconds: thresholdNanoseconds)
+}
+
+/// The exact L1 PM Substates feature intersection of one link. Support is
+/// meaningful only when both ports implement the capability and both set the
+/// architecture's aggregate L1 PM Substates Supported bit. `timing` exists
+/// when either PCI-PM or ASPM L1.2 survives that intersection; it is the
+/// single timing program both ports must carry before L1.2 is enabled.
+public struct PciL1SubstateLinkSupport: Equatable, Sendable {
+  public let pciPmL11: Bool
+  public let pciPmL12: Bool
+  public let aspmL11: Bool
+  public let aspmL12: Bool
+  public let timing: PciL12TimingProgram?
+
+  public init(
+    pciPmL11: Bool, pciPmL12: Bool, aspmL11: Bool, aspmL12: Bool,
+    timing: PciL12TimingProgram?
+  ) {
+    self.pciPmL11 = pciPmL11
+    self.pciPmL12 = pciPmL12
+    self.aspmL11 = aspmL11
+    self.aspmL12 = aspmL12
+    self.timing = timing
+  }
+
+  /// True when no link substate feature survives the intersection.
+  public var isEmpty: Bool {
+    !pciPmL11 && !pciPmL12 && !aspmL11 && !aspmL12
+  }
+}
+
+/// Intersect trusted L1 PM Substates enumeration facts for the two ends of
+/// one link. ASPM L1.2 additionally requires LTR evidence for the whole path
+/// because its entry predicate is the programmed LTR_L1.2_THRESHOLD; PCI-PM
+/// L1.2 does not use that ASPM latency mechanism. The result is decision
+/// evidence only: device-class policy, acceptable-latency checks and the
+/// ordered register writes remain PCI-family composition obligations.
+public func pciL1SubstateLinkSupport(
+  upstream: PciL1SubstateConfigurationFacts,
+  downstream: PciL1SubstateConfigurationFacts,
+  downstreamLtrPath: Bool
+) -> PciL1SubstateLinkSupport {
+  guard let upstreamCapability = upstream.capability,
+    let downstreamCapability = downstream.capability,
+    upstreamCapability.l1PmSubstatesSupported,
+    downstreamCapability.l1PmSubstatesSupported
+  else {
+    return PciL1SubstateLinkSupport(
+      pciPmL11: false, pciPmL12: false, aspmL11: false, aspmL12: false, timing: nil)
+  }
+
+  let pciPmL11 = upstreamCapability.pciPmL11Supported && downstreamCapability.pciPmL11Supported
+  let pciPmL12 = upstreamCapability.pciPmL12Supported && downstreamCapability.pciPmL12Supported
+  let aspmL11 = upstreamCapability.aspmL11Supported && downstreamCapability.aspmL11Supported
+  let aspmL12 = downstreamLtrPath
+    && upstreamCapability.aspmL12Supported && downstreamCapability.aspmL12Supported
+
+  var timing: PciL12TimingProgram?
+  if pciPmL12 || aspmL12,
+    let upstreamTiming = upstream.timingCapability,
+    let downstreamTiming = downstream.timingCapability
+  {
+    timing = pciL12TimingProgram(upstream: upstreamTiming, downstream: downstreamTiming)
+  }
+  return PciL1SubstateLinkSupport(
+    pciPmL11: pciPmL11, pciPmL12: pciPmL12, aspmL11: aspmL11, aspmL12: aspmL12,
+    timing: timing)
 }
 
 // PCIe ATS/PRI/PASID feature admission for shared virtual addressing

@@ -651,6 +651,16 @@ public struct MachineInventory: Equatable {
   /// enablement.
   public let pciSriovFacts: [DeviceLocation: PciSriovConfigurationFacts]
   public let pciSriovDiscoveryRejections: [DeviceLocation: PciSriovDiscoveryRejection]
+  /// Decoded L1 PM Substates evidence of PCI functions whose extended
+  /// capability chain was valid, including functions without the capability.
+  /// Chain and register-decode failures are instead exact entries in
+  /// `pciL1SubstateDiscoveryRejections`; neither map has an entry for
+  /// conventional functions or functions with no extended space. Link-power
+  /// composition uses this trusted sample as discovery evidence and fences
+  /// or reprograms the mutable controls under serialized configuration
+  /// access before changing either end of a link.
+  public let pciL1SubstateFacts: [DeviceLocation: PciL1SubstateConfigurationFacts]
+  public let pciL1SubstateDiscoveryRejections: [DeviceLocation: PciL1SubstateDiscoveryRejection]
   /// Validated Advanced Error Reporting capability location evidence of PCI
   /// functions, including exact empty evidence when AER is absent. A
   /// conventional function or one with no extended-capability space carries
@@ -800,6 +810,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
   var pciSriovFacts: [DeviceLocation: PciSriovConfigurationFacts] = [:]
   var pciSriovRejections: [DeviceLocation: PciSriovDiscoveryRejection] = [:]
+  var pciL1SubstateFacts: [DeviceLocation: PciL1SubstateConfigurationFacts] = [:]
+  var pciL1SubstateRejections: [DeviceLocation: PciL1SubstateDiscoveryRejection] = [:]
   var pciAdvancedErrorFacts: [DeviceLocation: PciAdvancedErrorConfigurationFacts] = [:]
   var pciAdvancedErrorRejections: [DeviceLocation: PciAdvancedErrorDiscoveryRejection] = [:]
   var pciRootComplexAssociations: [DeviceLocation: PciRootComplexEventCollectorAssociation] = [:]
@@ -929,6 +941,10 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
       if let facts = item.sriovFacts { pciSriovFacts[location] = facts }
       if let rejection = item.sriovDiscoveryRejection { pciSriovRejections[location] = rejection }
+      if let facts = item.l1SubstateFacts { pciL1SubstateFacts[location] = facts }
+      if let rejection = item.l1SubstateDiscoveryRejection {
+        pciL1SubstateRejections[location] = rejection
+      }
       if let facts = item.advancedErrorFacts { pciAdvancedErrorFacts[location] = facts }
       if let rejection = item.advancedErrorDiscoveryRejection {
         pciAdvancedErrorRejections[location] = rejection
@@ -1347,6 +1363,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
     pciSriovFacts: pciSriovFacts, pciSriovDiscoveryRejections: pciSriovRejections,
+    pciL1SubstateFacts: pciL1SubstateFacts,
+    pciL1SubstateDiscoveryRejections: pciL1SubstateRejections,
     pciAdvancedErrorFacts: pciAdvancedErrorFacts,
     pciAdvancedErrorDiscoveryRejections: pciAdvancedErrorRejections,
     pciRootComplexEventCollectorAssociations: pciRootComplexAssociations,

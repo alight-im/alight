@@ -136,6 +136,25 @@ struct BundlerTests {
     #expect(Bundler.assetCatalogPlatform(for: Destination(platform: .iOS)) == "iphoneos")
   }
 
+  @Test func selectedDeveloperDirectoryFollowsTheXcodeSelectLink() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-developer-link-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let developer = root.appending(path: "Xcode.app/Contents/Developer", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: developer, withIntermediateDirectories: true)
+    let link = root.appending(path: "xcode_select_link")
+    try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: developer.path)
+
+    #expect(Bundler.selectedDeveloperDirectory(link: link) == developer.standardizedFileURL)
+    #expect(Bundler.selectedDeveloperDirectory(link: root.appending(path: "missing")) == nil)
+  }
+
   @Test func assetCatalogArgumentsCarryXcodeIconAndAccentNames() throws {
     var request = BuildRequest(package: URL(filePath: "/tmp/Package", directoryHint: .isDirectory))
     request.destination = Destination(platform: .macCatalyst)

@@ -471,6 +471,45 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(evidence.sriovFacts?.capability?.vfDeviceID, 0x1042)
   }
 
+  /// Enumeration and the long-lived inventory carry exact L1 PM Substates
+  /// support, timing and dynamic control evidence by hardware location.
+  func testInventoryCarriesL1SubstateFactsAndRejectionsByLocation() throws {
+    func l1Substate(_ malformed: Bool = false) -> SimFunction {
+      var function = endpoint().extended(0x001e)
+      function.words[0x104 / 4] = malformed ? 1 << 5 : 0x1f | 17 << 8 | 2 << 16 | 3 << 19
+      function.words[0x108 / 4] = 0xc | 20 << 8 | 138 << 16 | 2 << 29
+      function.words[0x10c / 4] = 2 | 1 << 3
+      return function
+    }
+    var sim = SimMachine()
+    sim.add(l1Substate(true), bus: 0, device: 0)
+    sim.add(l1Substate(), bus: 0, device: 1)
+
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciL1SubstateFacts[pci(0, 0)])
+    XCTAssertEqual(
+      inventory.pciL1SubstateDiscoveryRejections[pci(0, 0)], .malformedL1SubstateCapability)
+    let facts = inventory.pciL1SubstateFacts[pci(0, 1)]?.capability
+    XCTAssertEqual(facts?.portCommonModeRestoreMicroseconds, 17)
+    XCTAssertEqual(facts?.portPowerOnScale, 2)
+    XCTAssertEqual(facts?.portPowerOnValue, 3)
+    XCTAssertEqual(facts?.ltrThresholdValue, 138)
+    XCTAssertEqual(facts?.ltrThresholdScale, 2)
+    XCTAssertEqual(facts?.programmedPowerOnValue, 1)
+    XCTAssertEqual(inventory.pciL1SubstateFacts[pci(0, 1)]?.timingCapability?.powerOnMicroseconds, 300)
+    XCTAssertNil(inventory.pciL1SubstateDiscoveryRejections[pci(0, 1)])
+
+    let words = sim.functions[SimMachine.key(0, 0, 1, 0)]!.words
+    let evidence = probePciFunction(
+      PciFunction(
+        bus: 0, device: 1, functionNumber: 0, identity: words[0], classRevision: words[2],
+        parent: -1), segment: 0, access: &sim)
+    XCTAssertEqual(evidence.securityCapabilities?.map(\.kind), [.l1Substate])
+    XCTAssertEqual(evidence.securityCapabilities?[0].protectedBytes.length, 0x10)
+    XCTAssertEqual(evidence.l1SubstateFacts?.capability?.programmedCommonModeRestoreMicroseconds, 20)
+  }
+
   /// The long-lived inventory carries exact AER capability locations and
   /// malformed-register ownership by hardware location. Error service must
   /// not rediscover a mutable extended-capability chain at interrupt time.

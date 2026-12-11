@@ -253,6 +253,23 @@ public struct Bundler: Sendable {
     }
   }
 
+  /// The Developer directory selected with `xcode-select`, when this host
+  /// has one. An open-source Swift toolchain carries no Apple asset compiler,
+  /// so the fixed `/Applications/Xcode.app` fallback must not silently use an
+  /// older Xcode when the host's selected Developer installation is another
+  /// one.
+  static func selectedDeveloperDirectory(
+    link: URL = URL(fileURLWithPath: "/var/db/xcode_select_link")
+  ) -> URL? {
+    guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: link.path),
+          !destination.isEmpty
+    else { return nil }
+    if destination.hasPrefix("/") {
+      return URL(filePath: destination, directoryHint: .isDirectory).standardizedFileURL
+    }
+    return link.deletingLastPathComponent().appending(path: destination, directoryHint: .isDirectory).standardizedFileURL
+  }
+
   /// Apple's asset compiler beside the Developer installation that supplied the selected toolchain.
   func assetCatalogCompiler(for request: BuildRequest) throws -> URL {
     var candidates: [URL] = []
@@ -262,6 +279,9 @@ public struct Bundler: Sendable {
     if let toolchain = try driver.toolchain(for: request) {
       let developer = toolchain.url.deletingLastPathComponent().deletingLastPathComponent()
       candidates.append(developer.appending(path: "usr/bin/actool"))
+    }
+    if let selected = Self.selectedDeveloperDirectory() {
+      candidates.append(selected.appending(path: "usr/bin/actool"))
     }
     candidates.append(URL(fileURLWithPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/actool"))
     for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate.path) {

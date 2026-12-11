@@ -114,6 +114,20 @@ final class PciConfigWriteFilterTests: XCTestCase {
     XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x240, width: 4))
   }
 
+  func testL1SubstateProtectionCoversTheFixedRegisterBlockExactly() {
+    guard let l1Substate = PciConfigSecurityCapability(kind: .l1Substate, offset: 0x240)
+    else { return XCTFail("L1 PM Substates capability rejected") }
+    XCTAssertEqual(l1Substate.protectedBytes.length, 0x10)
+    XCTAssertNotNil(PciConfigSecurityCapability(kind: .l1Substate, offset: 0xff0))
+    XCTAssertNil(PciConfigSecurityCapability(kind: .l1Substate, offset: 0xff4))
+
+    let filter = filter(security: [l1Substate], writable: [])
+    for offset in stride(from: UInt32(0x240), through: 0x24c, by: 4) {
+      XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
+    }
+    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x250, width: 4))
+  }
+
   func testAerProtectionCoversTheFixedTlpPrefixLogBlockExactly() {
     guard let rootAer = PciConfigSecurityCapability(
       kind: .advancedError, offset: 0x180, protectsRootErrorRegisters: true),

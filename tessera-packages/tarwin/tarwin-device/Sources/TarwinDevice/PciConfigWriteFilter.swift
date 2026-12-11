@@ -25,6 +25,8 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
     case pasid = 3
     /// Single Root I/O Virtualization (0x0010).
     case sriov = 5
+    /// L1 PM Substates (0x001e).
+    case l1Substate = 6
 
     public init?(extendedCapabilityID: UInt16) {
       switch extendedCapabilityID {
@@ -34,6 +36,7 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
       case 0x0010: self = .sriov
       case 0x0013: self = .pri
       case 0x001b: self = .pasid
+      case 0x001e: self = .l1Substate
       default: return nil
       }
     }
@@ -59,7 +62,9 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
     // ownership boundary is the same either way. Accepting a capability any
     // later would invent truncated failure evidence at the end of the 4 KiB
     // configuration space. ACS, ATS, PRI and PASID need only their protected
-    // dword pair; SR-IOV owns its fixed 0x40-byte register block.
+    // dword pair; SR-IOV owns its fixed 0x40-byte register block and the
+    // L1 PM Substates capability its fixed 16-byte header/capability/control
+    // block.
     guard offset >= 0x100, offset <= 0x1000 - Self.registerBlockBytes(for: kind),
       offset & 3 == 0
     else { return nil }
@@ -72,6 +77,7 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
     switch kind {
     case .advancedError: 0x48
     case .sriov: 0x40
+    case .l1Substate: 0x10
     case .acs, .ats, .pri, .pasid: 8
     }
   }
@@ -84,7 +90,9 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
   /// header/prefix-log bytes or root-error ownership bytes can hide or
   /// reclassify exact failure evidence. SR-IOV owns its fixed 0x40-byte block:
   /// control/status, NumVFs, page selection, VF BARs and migration state are
-  /// device-composition state, never raw driver bytes.
+  /// device-composition state, never raw driver bytes. L1 PM Substates owns
+  /// its capability and two control dwords because link power state and its
+  /// timing are ordered link-composition state, never raw driver bytes.
   public var protectedBytes: DeviceRange {
     DeviceRange(base: UInt64(offset), length: UInt64(Self.registerBlockBytes(for: kind)))
   }
@@ -276,8 +284,8 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
   /// only for access synchronisation, never for proving that malformed device
   /// bytes are well formed. Unknown capabilities do not fail enumeration, but
   /// a malformed chain does: a device must not be able to hide an ACS, ATS,
-  /// SR-IOV, PRI, PASID or Advanced Error Reporting capability behind bytes
-  /// the kernel cannot parse.
+  /// SR-IOV, L1 PM Substates, PRI, PASID or Advanced Error Reporting
+  /// capability behind bytes the kernel cannot parse.
   public static func scanSecurityCapabilities(
     read: (UInt32, UInt32) -> UInt32?,
     rootErrorRegisters: Bool = false
