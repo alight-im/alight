@@ -37,15 +37,12 @@ private func physicalPlacement(
   let banks = [SoCMemorySpan(base: 0, length: 16 * page)]
   let reservations = [SoCMemorySpan(base: 4 * page, length: 4 * page)]
   let pinned = [SoCMemorySpan(base: 12 * page, length: page)]
-  var cuts = [UInt64](repeating: 0, count: 16)
   return banks.withUnsafeBufferPointer { memory in
     reservations.withUnsafeBufferPointer { reserved in
       pinned.withUnsafeBufferPointer { pins in
-        cuts.withUnsafeMutableBufferPointer { scratch in
-          chooseSoCPhysicalPlacement(
-            memoryBanks: memory, reservations: reserved, pinned: pins,
-            pageSize: page, bytes: bytes, alignment: page, randomWord: word, cuts: scratch)
-        }
+        chooseSoCPhysicalPlacement(
+          memoryBanks: memory, reservations: reserved, pinned: pins,
+          pageSize: page, bytes: bytes, alignment: page, randomWord: word)
       }
     }
   }

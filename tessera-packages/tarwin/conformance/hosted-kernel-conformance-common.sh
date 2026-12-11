@@ -23,25 +23,15 @@ command -v nice >/dev/null 2>&1 || {
   echo "nice is required for shared build machines" >&2
   exit 2
 }
-if [ "$#" -gt 1 ]; then
-  echo "usage: sh $hosted_kernel_invocation [empty-work-directory]" >&2
+if [ "$#" -ne 1 ]; then
+  echo "usage: sh $hosted_kernel_invocation <empty-work-directory>" >&2
   exit 2
 fi
-created_work=no
-if [ "$#" -eq 1 ]; then
-  work=$1
-  if [ ! -d "$work" ]; then
-    echo "work directory does not exist: $work" >&2
-    exit 2
-  fi
-else
-  work=$(mktemp -d)
-  created_work=yes
+work=$1
+if [ ! -d "$work" ]; then
+  echo "work directory does not exist: $work" >&2
+  exit 2
 fi
-cleanup() {
-  if [ "$created_work" = yes ]; then rm -rf "$work"; fi
-}
-trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 package="$root/tarwin-arch-hosted/conformance"

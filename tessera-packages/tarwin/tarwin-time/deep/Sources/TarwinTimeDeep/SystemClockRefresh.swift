@@ -19,21 +19,31 @@ import TarwinTime
 ///
 /// The binding owns no queue storage: the queue remains the owner's object
 /// and is passed to every form, which validates the queue's clock meaning
-/// against the binding's domain before trusting its deadlines. The
-/// registration key is validated against the lane's live center on every
-/// operation; a wrong-domain or dead key is explicit false publication
-/// evidence inside the refresh rather than a silent skip, so the lane is
-/// fail-closed instead of reprogrammed from stale state.
+/// and nonzero construction identity against the binding before trusting its
+/// deadlines. The registration key is validated against the lane's live
+/// center on every operation, and its stable token must be that same queue
+/// identity: key/queue agreement is positive evidence, not a comment a
+/// composition can forget to maintain. A wrong-domain, wrong-identity or
+/// dead key is explicit false publication evidence inside the refresh rather
+/// than a silent skip, so the lane is fail-closed instead of reprogrammed
+/// from stale state.
 public struct DeepSystemClockRefreshBinding: Equatable, Sendable {
   /// Clock domain of both the queue and its deadline-center registration.
   public let domain: DeepDeadlineDomain
   /// The owner's live registration of this queue's projection.
   public let key: DeepDeadlineKey
+  /// The nonzero construction identity of the queue whose projection `key`
+  /// names. The registration token must carry the same value: equality is
+  /// the package's positive key/queue agreement evidence, while the key's
+  /// owner and generation remain the center's reuse protection.
+  public let queueIdentity: UInt64
 
   @_semantics("tarwin.context.any")
-  public init(domain: DeepDeadlineDomain, key: DeepDeadlineKey) {
+  public init?(domain: DeepDeadlineDomain, key: DeepDeadlineKey, queueIdentity: UInt64) {
+    guard queueIdentity != 0 else { return nil }
     self.domain = domain
     self.key = key
+    self.queueIdentity = queueIdentity
   }
 
   private var timerDomain: TimerDomain {
@@ -42,14 +52,16 @@ public struct DeepSystemClockRefreshBinding: Equatable, Sendable {
 
   /// Publish the queue's current projection into a lane's center. The
   /// boolean is the exact evidence result: false when `key` is not this
-  /// lane's live registration in the binding's domain or when the queue's
-  /// deadlines are not the binding's clock. A mismatched queue is still
-  /// published as explicit unavailable evidence — never interpreted through
-  /// the wrong clock meaning and never left as a stale pre-transition
-  /// projection — because a registration the center already holds must fail
-  /// closed rather than keep programming the comparator. Conversion failure
-  /// of a matching queue is likewise carried in the value sent to the
-  /// center.
+  /// lane's live registration in the binding's domain, when the registration
+  /// token is not the binding's queue identity, when the presented queue is
+  /// not that identity, or when the queue's deadlines are not the binding's
+  /// clock. A mismatched queue or identity is still published as explicit
+  /// unavailable evidence — never interpreted through the wrong clock
+  /// meaning or accepted as another queue's projection and never left as a
+  /// stale pre-transition projection — because a registration the center
+  /// already holds must fail closed rather than keep programming the
+  /// comparator. Conversion failure of a matching queue is likewise carried
+  /// in the value sent to the center.
   @_semantics("tarwin.context.any")
   @discardableResult
   public func publish(
@@ -58,12 +70,15 @@ public struct DeepSystemClockRefreshBinding: Equatable, Sendable {
     clock: SystemClocks, counter: UInt64
   ) -> Bool {
     guard lane.deadlineSourceDomain(key) == domain else { return false }
+    let identityMatches = queue.queueIdentity == queueIdentity
+      && lane.deadlineSourceToken(key) == queueIdentity
     let clockMeaning = queue.timerDomain == timerDomain
-    let published = lane.publishDeadlineSource(
-      key,
-      publication: deepSystemClockQueuePublication(
-        queue: queue, domain: domain, clock: clock, counter: counter))
-    return clockMeaning && published
+    let publication = identityMatches
+      ? deepSystemClockQueuePublication(
+        queue: queue, domain: domain, clock: clock, counter: counter)
+      : .unavailable
+    let published = lane.publishDeadlineSource(key, publication: publication)
+    return identityMatches && clockMeaning && published
   }
 
   /// Refresh the lane and this queue's projection after a clock publication

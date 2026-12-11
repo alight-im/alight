@@ -3061,13 +3061,20 @@ elif [ "$(uname -s)" = Darwin ]; then
     # carries, never native acceptance. The scripts queue their own
     # dependency-graph build through the compile queue and reuse SwiftPM's
     # package build directory, so they run unwrapped here exactly like the
-    # hosted-e2e preflight; the harness supplies no work directory, leaving
-    # the evidence scratch internal. Their missing-equipment exits are usage
+    # hosted-e2e preflight. Each takes one mandatory empty work directory its
+    # evidence remains in, exactly as the host-suite runner hands it one; the
+    # harness keeps that scratch inside its own output tree and removes it
+    # after the run because the verdict rows, not the per-case captures, are
+    # the gate's evidence. Their missing-equipment exits are usage
     # and host-check failures rather than the probes' 77, so the nice check
     # is lifted here exactly as for the Metal host validation below.
     if have nice; then
-        run_script "$root/conformance/check-hosted-kernel-conformance.sh"
-        run_script "$root/conformance/check-hosted-kernel-extended-conformance.sh"
+        hosted_core_work="$out/hosted-kernel-core-work"
+        hosted_extended_work="$out/hosted-kernel-extended-work"
+        mkdir -p "$hosted_core_work" "$hosted_extended_work"
+        run_script "$root/conformance/check-hosted-kernel-conformance.sh" "$hosted_core_work"
+        run_script "$root/conformance/check-hosted-kernel-extended-conformance.sh" "$hosted_extended_work"
+        rm -rf "$hosted_core_work" "$hosted_extended_work"
     else
         skip_gate "hosted kernel conformance drivers: not run on this host (nice is not on PATH)"
     fi

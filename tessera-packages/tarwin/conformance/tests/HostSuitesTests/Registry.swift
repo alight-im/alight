@@ -604,6 +604,8 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   let ids = [
     "harness.acceptance", "harness.host-suites", "harness.guest-evidence",
     "harness.process-control", "harness.qemu-matrix", "harness.qemu-suite-adapter",
+    "harness.spec-audit-foundation-verification", "harness.spec-audit-systems-verification",
+    "harness.validation-documentation-verification",
   ]
   #expect(ids.map { hostWiringProjection($0, root: root) } == [
     ["harness.acceptance", "swift-test", "harness", "conformance", "AcceptanceTests", "", "", "", "present"],
@@ -612,6 +614,21 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     ["harness.process-control", "swift-test", "harness", "conformance", "ProcessControlTests", "", "", "", "present"],
     ["harness.qemu-matrix", "swift-test", "harness", "conformance", "QemuMatrixTests", "", "", "", "present"],
     ["harness.qemu-suite-adapter", "swift-test", "harness", "conformance", "QemuSuiteAdapterTests", "", "", "", "present"],
+    [
+      "harness.spec-audit-foundation-verification", "swift-test", "harness",
+      "documentation/spec-audit/foundation/verification", "FoundationSpecAuditVerificationTests",
+      "", "", "", "present",
+    ],
+    [
+      "harness.spec-audit-systems-verification", "swift-test", "harness",
+      "documentation/spec-audit/systems/verification", "SystemsSpecAuditVerificationTests",
+      "", "", "", "present",
+    ],
+    [
+      "harness.validation-documentation-verification", "swift-test", "harness",
+      "documentation/validation/verification", "TarwinDocumentationIndexVerificationTests",
+      "", "", "", "present",
+    ],
   ])
   #expect(Set(hostSuiteEntries(suite: "harness").map(\.id)) == Set(ids))
 }

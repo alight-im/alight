@@ -169,6 +169,13 @@ public struct OneShotTimers: ~Copyable {
   private var wakeCount = 0
   public private(set) var count = 0
 
+  /// The nonzero queue identity fixed at construction. Deep per-CPU
+  /// compositions use it as positive ownership evidence when a registration
+  /// or migration claims to name this exact queue rather than merely a queue
+  /// with the same clock meaning.
+  @_semantics("tarwin.context.any")
+  public var queueIdentity: UInt64 { owner }
+
   /// The clock whose nanoseconds every deadline in this queue names. Deep
   /// per-CPU compositions need this as positive evidence when an external
   /// owner migrates a queue: matching two queues to each other is not enough

@@ -93,6 +93,26 @@ private final class LiveTask: HostedTaskMappings, HostedLiveMemoryAccess {
   #expect(Data(bytes: pointer, count: 2) == Data([11, 12]))
 }
 
+@Test func guestCopyOutUpgradesACleanWritableFilePageBeforeWriting() throws {
+  let page = hostedPageSize
+  let task = LiveTask()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    buffer.initializeMemory(as: UInt8.self, repeating: 42)
+    return buffer.count
+  }
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0,
+    protection: [.read, .write])
+  #expect(try space.copyIn(at: page, count: 1) == Data([42]))
+  #expect(reads == 1)
+  try space.copyOut(Data([77]), to: page)
+  #expect(reads == 1)
+  #expect(try space.copyIn(at: page, count: 1) == Data([77]))
+  #expect(reads == 1)
+}
+
 @Test func guestCopyFaultsInAndPinsCleanAndPurgeableMappingsUntilTheScopeEnds() throws {
   let page = hostedPageSize
   let task = LiveTask()

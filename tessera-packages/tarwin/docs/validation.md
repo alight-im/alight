@@ -494,7 +494,7 @@ swiftq run swift test --package-path tarwin-arch-hosted/conformance \
   --filter SuiteExecutionTests
 swiftq run swift run --package-path tarwin-arch-hosted/conformance \
   tarwin-hosted-conformance --list
-sh conformance/check-hosted-kernel-conformance.sh
+mkdir -p /tmp/hosted-core-work && sh conformance/check-hosted-kernel-conformance.sh /tmp/hosted-core-work
 sh conformance/hosted-e2e/check.sh
 swiftq run swift test --package-path tarwin-arch-hosted \
   --filter <changed-suite>

@@ -1,11 +1,12 @@
 #!/bin/sh
 # Core hosted user-mode kernel conformance population. Each selected case
 # boots a fresh production TarwinArchHostedMachine and writes the strict
-# driver-owned hosted evidence envelope. With a work-directory argument the
-# evidence remains there for the host-suite runner to publish; without one
-# the evidence scratch is removed after the check while SwiftPM's normal
-# package build directory is reused.
+# driver-owned hosted evidence envelope. The one mandatory argument is the
+# empty work directory the evidence remains in for the host-suite runner to
+# publish, exactly as for every compile-bearing validation script the runner
+# hands a work directory.
 set -eu
+: "${1:?usage: sh check-hosted-kernel-conformance.sh <empty-work-directory>}"
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 # Object enforcement, the IPC channel/port/ring/call population, syscall

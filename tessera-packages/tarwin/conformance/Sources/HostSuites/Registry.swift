@@ -269,6 +269,18 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "harness.qemu-suite-adapter", suite: "harness", package: "conformance",
     filter: "QemuSuiteAdapterTests", relatedCases: []),
   HostSuiteEntry(
+    "harness.spec-audit-foundation-verification", suite: "harness",
+    package: "documentation/spec-audit/foundation/verification",
+    filter: "FoundationSpecAuditVerificationTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.spec-audit-systems-verification", suite: "harness",
+    package: "documentation/spec-audit/systems/verification",
+    filter: "SystemsSpecAuditVerificationTests", relatedCases: []),
+  HostSuiteEntry(
+    "harness.validation-documentation-verification", suite: "harness",
+    package: "documentation/validation/verification",
+    filter: "TarwinDocumentationIndexVerificationTests", relatedCases: []),
+  HostSuiteEntry(
     "conformance.objects", suite: "objects-ipc", package: "conformance",
     filter: "ObjectConformanceTests", relatedCases: objectCases),
   HostSuiteEntry(
@@ -468,6 +480,17 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "drivers.virtio", suite: "devices", package: "drivers/virtio",
     filter: "VirtioGuestTests", relatedCases: deviceCases + networkCases + storageCases),
+  HostSuiteEntry(
+    "drivers.network-interface", suite: "devices", package: "drivers/network-interface",
+    filter: "NetworkInterfaceTests", relatedCases: deviceCases + networkCases,
+    additionalSuites: ["network"]),
+  HostSuiteEntry(
+    "drivers.spi", suite: "devices", package: "drivers/spi",
+    filter: "PL022SPITests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.wifi", suite: "devices", package: "drivers/wifi",
+    filter: "WiFiDriverTests", relatedCases: deviceCases + networkCases,
+    additionalSuites: ["network"]),
   HostSuiteEntry(
     "drivers.ps2", suite: "devices", package: "drivers/ps2", filter: "PS2InputTests",
     relatedCases: ["device.interrupts"]),
@@ -1019,6 +1042,13 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "gpu.kmetal-address", suite: "gpu", package: "tarwin-gpu/kmetal-driver/tarwin-address",
     filter: "TarwinKMetalAddressTests", relatedCases: ["gpu.address-spaces"]),
   HostSuiteEntry(
+    "gpu.kmetal-debugging", suite: "gpu", package: "tarwin-gpu/kmetal-driver/tarwin-debug",
+    filter: "TarwinKMetalDebuggingTests", relatedCases: ["gpu.device-interface"]),
+  HostSuiteEntry(
+    "gpu.kmetal-sharing", suite: "gpu", package: "tarwin-gpu/kmetal-driver/tarwin-sharing",
+    filter: "TarwinKMetalSharingTests",
+    relatedCases: ["gpu.memory-charging", "gpu.address-spaces"]),
+  HostSuiteEntry(
     "gpu.memory-fuzz", suite: "gpu", package: "conformance/fuzz",
     filter: "GpuFuzzTests", relatedCases: ["gpu.memory-charging", "gpu.address-spaces"]),
   HostSuiteEntry(
@@ -1047,8 +1077,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "trace.counter-calls", suite: "probes", package: "tarwin-trace/counters",
     filter: "TarwinCounterCallsTests", relatedCases: traceCases),
   HostSuiteEntry(
+    "trace.logger", suite: "probes", package: "tarwin-trace/logger",
+    filter: "TarwinLoggerTests", relatedCases: ["trace.log-filter-ring"]),
+  HostSuiteEntry(
     "trfs.keys", suite: "storage", package: "trfs",
     filter: "TRFSKeysTests", relatedCases: storageCases),
+  HostSuiteEntry(
+    "storage.virtiofs", suite: "storage", package: "trfs",
+    filter: "VirtioFSTests", relatedCases: storageCases + ["tvmm.fs-grant-dax"]),
   HostSuiteEntry(
     "fuzz.firmware", suite: "boot-update", package: "conformance/fuzz", filter: "FirmwareFuzzTests",
     relatedCases: ["security.measured-firmware", "security.cpu-admission"],
@@ -1252,6 +1288,18 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.x64.hardware-evidence", suite: "memory",
+    path: "tarwin-arch-x64/tests/HardwareEvidenceProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.memory-type", suite: "memory",
+    path: "tarwin-arch-x64/tests/MemoryTypeProbe/run.sh",
+    relatedCases: memoryCases,
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.x64.memory-routines", suite: "platform",
     path: "tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
@@ -1377,6 +1425,24 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "probe.rv64.instruction-meter", suite: "probes",
     path: "tarwin-arch-rv64/tests/InstructionMeterProbe/run.sh",
     relatedCases: ["probes.hooks", "limits.probe-instructions"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.x64.instruction-meter", suite: "probes",
+    path: "tarwin-arch-x64/tests/InstructionMeterProbe/run.sh",
+    relatedCases: ["probes.hooks", "limits.probe-instructions"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.performance-overflow", suite: "probes",
+    path: "tarwin-arch-aarch64/tests/PerformanceOverflowProbe/run.sh",
+    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.aarch64.statistical-profiling", suite: "probes",
+    path: "tarwin-arch-aarch64/tests/StatisticalProfilingProbe/run.sh",
+    relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
@@ -1971,6 +2037,31 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["trace.panic-warm-reset", "trace.crash-report", "trace.debug-dump"],
     additionalSuites: ["platform"]),
   HostSuiteEntry(
+    "arch-hosted.firmware-boot", suite: "boot-update", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedFirmwareBootTests",
+    relatedCases: ["security.measured-firmware", "boot.rollback", "boot.ab-fallback"],
+    additionalSuites: ["security", "platform"]),
+  HostSuiteEntry(
+    "arch-hosted.power", suite: "power", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedPowerTests", relatedCases: powerCases,
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "arch-hosted.nvme", suite: "storage", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedNVMeTests", relatedCases: storageCases + ["device.dma-isolation"],
+    additionalSuites: ["devices", "platform"]),
+  HostSuiteEntry(
+    "arch-hosted.debug", suite: "probes", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedDebugTests", relatedCases: ["trace.debug-dump"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
+    "arch-hosted.hv", suite: "hypervisor", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedHVTests",
+    relatedCases: [
+      "hv.access", "hv.creator-thread", "hv.exit.mmio", "hv.remote-shootdown",
+      "hv.exit.wait", "hv.interrupt-routing", "hv.dirty-log", "hv.cancel-running", "hv.nested",
+    ],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
     "power.net-wake", suite: "power", package: "tarwin-power/net-wake",
     filter: "TarwinPowerNetWakeTests", relatedCases: ["power.wake", "net.filters"],
     additionalSuites: ["network"]),
@@ -2083,6 +2174,15 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "syscall.edge", suite: "system-calls", package: "tarwin-syscall/edge",
     filter: "TarwinSyscallEdgeTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "syscall.faults", suite: "system-calls", package: "tarwin-syscall/faults",
+    filter: "TarwinFaultJoinTests", relatedCases: syscallCases + memoryCases,
+    additionalSuites: ["memory"]),
+  HostSuiteEntry(
+    "syscall.first-entry", suite: "system-calls", package: "tarwin-syscall/first-entry",
+    filter: "TarwinFirstEntryTests",
+    relatedCases: syscallCases + ["security.shadow-stack"],
+    additionalSuites: ["security"]),
   HostSuiteEntry(
     "task.lifecycle", suite: "objects-ipc", package: "tarwin-task/lifecycle",
     filter: "TarwinTaskLifecycleTests",

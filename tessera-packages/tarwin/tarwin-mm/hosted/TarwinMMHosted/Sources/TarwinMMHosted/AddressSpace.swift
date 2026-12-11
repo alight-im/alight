@@ -90,7 +90,9 @@ public final class HostedFileBacking {
         guard let sourceBase = UnsafeRawPointer(bitPattern: UInt(source.address)),
           let destinationBase = UnsafeMutableRawPointer(bitPattern: UInt(destination.address))
         else { throw HostedMemoryError.invalidRange }
-        destinationBase.copyMemory(from: sourceBase, byteCount: Int(hostedPageSize))
+        withExtendedLifetime((source, destination)) {
+          destinationBase.copyMemory(from: sourceBase, byteCount: Int(hostedPageSize))
+        }
         return copy
       }
       var bytes = [UInt8](repeating: 0, count: Int(hostedPageSize))

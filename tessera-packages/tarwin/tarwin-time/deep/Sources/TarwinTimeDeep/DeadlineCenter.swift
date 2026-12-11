@@ -312,6 +312,17 @@ public struct DeepDeadlineCenter: ~Copyable {
     return unsafe slots[key.index].domain
   }
 
+  /// The stable nonzero token of a live registration, or nil for a
+  /// foreign/reused key. Owners that make the token positive queue-identity
+  /// evidence use this to prove that the key and queue name the same source
+  /// before trusting a projection as that queue's evidence.
+  // Invariant: as `publish`.
+  @_semantics("tarwin.context.any")
+  public func token(of key: DeepDeadlineKey) -> UInt64? {
+    guard owns(key) else { return nil }
+    return unsafe slots[key.index].token
+  }
+
   /// Remove the registration and any publication it holds. Later use of the
   /// old key fails because the slot generation advances on reuse.
   // Invariant: as `publish`.

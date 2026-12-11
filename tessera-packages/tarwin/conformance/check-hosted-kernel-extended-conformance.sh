@@ -3,9 +3,10 @@
 # acceptance-catalog device, power, probe, exact-limit and trace cases the
 # bounded core gate deliberately does not carry. Every case still boots a
 # fresh production TarwinArchHostedMachine and writes the same strict hosted
-# evidence envelope, published by the host-suite runner when a work directory
-# is supplied.
+# evidence envelope. The one mandatory argument is the empty work directory
+# the host-suite runner publishes the evidence from.
 set -eu
+: "${1:?usage: sh check-hosted-kernel-extended-conformance.sh <empty-work-directory>}"
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 hosted_kernel_invocation=check-hosted-kernel-extended-conformance.sh

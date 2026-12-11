@@ -225,6 +225,10 @@ public final class NetWorker {
     else { preconditionFailure("endpoint metadata memory does not format") }
     self.endpointMetadataStore = endpointMetadataStore
     endpointMetadata = endpointMetadataStore.table
+    guard let endpointOptionStateStore = EndpointOptionStateStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint option memory does not format") }
+    self.endpointOptionStateStore = endpointOptionStateStore
+    endpointOptionStates = endpointOptionStateStore.table
     guard let interfaceAddressStore = InterfaceAddressStore(limit: interfaceAddressLimit)
     else { preconditionFailure("interface-address memory does not format") }
     self.interfaceAddressStore = interfaceAddressStore
@@ -752,6 +756,11 @@ public final class NetWorker {
   /// family/protocol/dual-stack identity and the pre-bind IpV6Only override.
   private let endpointMetadataStore: EndpointMetadataStore
   private let endpointMetadata: EndpointMetadataTable
+  /// Owner of fixed small-option memory (decisions NET-143 and NET-146).
+  /// One exact-key record carries every bounded option fact of an endpoint;
+  /// hosted composition retains only the measured words.
+  private let endpointOptionStateStore: EndpointOptionStateStore
+  private let endpointOptionStates: EndpointOptionStateTable
 
   /// Endpoints a `Background` thread created (§21.5). Everything such an
   /// endpoint sends is marked, so the transmit queue serves it after other
@@ -816,6 +825,24 @@ public final class NetWorker {
   /// §15.2 protocol the endpoint was created with — bind branches on it.
   public func endpointProtocol(_ koid: UInt64) -> UInt32? {
     endpointMetadata[koid]?.proto
+  }
+
+  /// Complete small-option state of one endpoint, with absence spelled as
+  /// the all-default value. Fixed-memory records are canonical: a mutation
+  /// back to every default removes the record instead of retaining evidence
+  /// that can never affect behavior.
+  private func endpointOptions(_ koid: UInt64) -> EndpointOptionState {
+    endpointOptionStates[koid] ?? EndpointOptionState()
+  }
+
+  private func replaceEndpointOptions(_ state: EndpointOptionState, for koid: UInt64) {
+    endpointOptionStates[koid] = state.isEmpty ? nil : state
+  }
+
+  private func mutateEndpointOptions(_ koid: UInt64, _ body: (inout EndpointOptionState) -> Void) {
+    var state = endpointOptions(koid)
+    body(&state)
+    replaceEndpointOptions(state, for: koid)
   }
 
   // MARK: - VPN tunnel endpoints (Tarwin §21.3.3)
@@ -951,7 +978,8 @@ public final class NetWorker {
       body(
         koid,
         Self.endpointRecordBytes(
-          readShut: readShutEndpoints.contains(koid), linger: lingerEndpoints[koid] != nil,
+          readShut: readShutEndpoints.contains(koid),
+          linger: endpointOptions(koid).lingerSeconds != nil,
           stream: stream))
     }
   }
@@ -966,7 +994,7 @@ public final class NetWorker {
     removeEndpointFilters(of: koid)
     adoptSession(for: koid)
     let binding = endpoints[koid]
-    let linger = lingerEndpoints[koid] ?? 0
+    let linger = endpointOptions(koid).lingerSeconds ?? 0
     let application = applicationPolicy.application(of: koid) ?? 0
     switch binding {
     case .stream(let connection, let session)?:
@@ -1025,20 +1053,7 @@ public final class NetWorker {
     }
     lastSignaled[koid] = nil
     readShutEndpoints.remove(koid)
-    timestampEndpoints.remove(koid)
-    hopLimits[koid] = nil
-    keepAliveParams[koid] = nil
-    pendingOptions[koid] = nil
-    dscpMarks[koid] = nil
-    datagramReceiveBuffers[koid] = nil
-    datagramSendBuffers[koid] = nil
-    streamReceiveBuffers[koid] = nil
-    streamSendBuffers[koid] = nil
-    rawReceiveBuffers[koid] = nil
-    receiveErrorQueueEndpoints.remove(koid)
-    lingerEndpoints[koid] = nil
-    bindToInterfaces[koid] = nil
-    broadcastEndpoints.remove(koid)
+    endpointOptionStates[koid] = nil
     _ = portOwnership.setReuse(koid, false)
     cancelOperations(endpoint: koid)
   }
@@ -1212,9 +1227,12 @@ public final class NetWorker {
       } else {
         backgroundEndpoints.remove(koid)
       }
-      if let receive = streamReceiveBuffers[listener] { streamReceiveBuffers[koid] = receive }
-      if let send = streamSendBuffers[listener] {
-        streamSendBuffers[koid] = send
+      let listenerOptions = endpointOptions(listener)
+      mutateEndpointOptions(koid) { state in
+        if let receive = listenerOptions.streamReceiveBuffer { state.streamReceiveBuffer = receive }
+        if let send = listenerOptions.streamSendBuffer { state.streamSendBuffer = send }
+      }
+      if let send = listenerOptions.streamSendBuffer {
         _ = pump.withConnectionAccess(connection, { $0.setSendBufferLimit(Int(send)) })
       }
     }
@@ -1737,7 +1755,7 @@ public final class NetWorker {
       let path = TcpPath(
         local: local, remote: remote, localPort: localPort, remotePort: remotePort,
         mtu: Int(linkMtu),
-        hops: hopLimits[koid] ?? 64, dscp: dscpMarks[koid] ?? 0)
+        hops: endpointOptions(koid).hopLimit ?? 64, dscp: endpointOptions(koid).dscp ?? 0)
     else { return .failure(.invalidTuple) }
     let key: UInt64?
     if let multipathKey {
@@ -2163,9 +2181,34 @@ public final class NetWorker {
     }
   }
 
-  /// Options set on an unbound endpoint, applied when the stream or
-  /// listener initiates — socket semantics: options precede connect.
-  private var pendingOptions: [UInt64: [EndpointOption]] = [:]
+  /// Record one pre-handshake stream option in fixed endpoint memory. The
+  /// four pending choices are independent last-set-wins facts; insertion
+  /// order between distinct options has no connection effect, so the
+  /// structured record is exactly the behavior the append-only array had
+  /// without growing with repeated mutation (decision NET-146).
+  private func recordPendingOption(_ option: EndpointOption, for koid: UInt64) {
+    mutateEndpointOptions(koid) { state in
+      switch option {
+      case .noDelay(let enabled):
+        state.pendingTcp.noDelay = enabled
+      case .keepAlive(let idle, let interval, let count):
+        // The option surface's count is signed. Fixed storage preserves its
+        // exact bit pattern rather than clamping a negative disable into a
+        // different value that endpointGetOption could report.
+        state.pendingTcp.keepAlive = EndpointPendingKeepAlive(
+          idle: idle, interval: interval, count: UInt64(bitPattern: Int64(count)))
+      case .userTimeout(let ceiling):
+        state.pendingTcp.userTimeout = ceiling
+      case .tcpFastOpen(let enabled):
+        state.pendingTcp.tcpFastOpen = enabled
+      }
+    }
+  }
+
+  /// Decode the signed surface count preserved in fixed pending storage.
+  private func pendingKeepAliveCount(_ count: UInt64) -> Int {
+    Int(bitPattern: UInt(truncatingIfNeeded: count))
+  }
 
   /// endpointSetOption composition. Unbound endpoints accumulate; stream
   /// endpoints apply live. Listener-bound endpoints reject — listener
@@ -2175,7 +2218,7 @@ public final class NetWorker {
     guard let binding = endpoints[koid] else { return .unknownEndpoint }
     switch binding {
     case .unbound:
-      pendingOptions[koid, default: []].append(option)
+      recordPendingOption(option, for: koid)
       return nil
     case .stream(let connection, _):
       if case .tcpFastOpen = option { return .wrongState }
@@ -2185,21 +2228,18 @@ public final class NetWorker {
     }
   }
 
-  /// Accumulated KeepAlive parameters per endpoint: idle/interval in
-  /// seconds, count as a probe count, enabled flag. Knob 1 applies the
-  /// accumulation; knobs 2/3/4 mutate it. §15.3 keeps the socket
-  /// convention — seconds, not nanoseconds.
-  private var keepAliveParams: [UInt64: (idle: UInt32, interval: UInt32, count: UInt32, on: Bool)] =
-    [:]
-
   /// §15.2 KeepAlive knob composition: 1 enable/disable, 2 idle seconds,
-  /// 3 interval seconds, 4 probe count.
+  /// 3 interval seconds, 4 probe count. Knob 1 applies the accumulated
+  /// parameter template; knobs 2/3/4 mutate it. §15.3 keeps the socket
+  /// convention — seconds, not nanoseconds.
   @discardableResult
   public func setKeepAliveKnob(_ koid: UInt64, knob: UInt32, value: UInt32) -> EndpointError? {
     guard endpoints[koid] != nil else { return .unknownEndpoint }
-    var params = keepAliveParams[koid] ?? (idle: 60, interval: 10, count: 3, on: false)
+    var state = endpointOptions(koid)
+    var params = state.keepAliveParameters ?? EndpointKeepAliveParameters(
+      idle: 60, interval: 10, count: 3, enabled: false)
     switch knob {
-    case 1: params.on = value != 0
+    case 1: params.enabled = value != 0
     case 2:
       guard value >= 1 else { return .invalidTuple }
       params.idle = value
@@ -2212,13 +2252,14 @@ public final class NetWorker {
     default:
       return .invalidTuple
     }
-    keepAliveParams[koid] = params
+    state.keepAliveParameters = params
+    replaceEndpointOptions(state, for: koid)
     return setEndpointOption(
       koid,
       .keepAlive(
         idle: UInt64(params.idle) * 1_000_000_000,
         interval: UInt64(params.interval) * 1_000_000_000,
-        count: params.on ? Int(params.count) : 0))
+        count: params.enabled ? Int(params.count) : 0))
   }
 
   /// Read one numbered KeepAlive knob in the §15.3 u32 units. The
@@ -2228,9 +2269,10 @@ public final class NetWorker {
     guard let binding = endpoints[koid] else { return nil }
     switch binding {
     case .unbound, .stream:
-      let params = keepAliveParams[koid] ?? (idle: 60, interval: 10, count: 3, on: false)
+      let params = endpointOptions(koid).keepAliveParameters ?? EndpointKeepAliveParameters(
+        idle: 60, interval: 10, count: 3, enabled: false)
       switch knob {
-      case 1: return params.on ? 1 : 0
+      case 1: return params.enabled ? 1 : 0
       case 2: return params.idle
       case 3: return params.interval
       case 4: return params.count
@@ -2247,7 +2289,22 @@ public final class NetWorker {
     guard let binding = endpoints[koid] else { return nil }
     switch binding {
     case .unbound:
-      return pendingOptions[koid]?.last(where: { $0.key == key })
+      let pending = endpointOptions(koid).pendingTcp
+      switch key {
+      case EndpointOption.noDelayKey:
+        return pending.noDelay.map { .noDelay($0) }
+      case EndpointOption.keepAliveKey:
+        return pending.keepAlive.map {
+          .keepAlive(
+            idle: $0.idle, interval: $0.interval, count: pendingKeepAliveCount($0.count))
+        }
+      case EndpointOption.userTimeoutKey:
+        return pending.userTimeout.map { .userTimeout($0) }
+      case EndpointOption.tcpFastOpenKey:
+        return pending.tcpFastOpen.map { .tcpFastOpen($0) }
+      default:
+        return nil
+      }
     case .stream(let connection, _):
       return pump.withConnectionAccess(connection) { c in
         switch key {
@@ -2269,11 +2326,7 @@ public final class NetWorker {
 
   /// Last-set-wins read of the pre-handshake Fast Open enable.
   private func pendingFastOpenEnabled(_ koid: UInt64) -> Bool {
-    guard let options = pendingOptions[koid] else { return false }
-    for option in options.reversed() {
-      if case .tcpFastOpen(let enabled) = option { return enabled }
-    }
-    return false
+    endpointOptions(koid).pendingTcp.tcpFastOpen ?? false
   }
 
   /// Bounded FIFO client cookie cache. Keys are exact remote wire identity
@@ -2345,10 +2398,24 @@ public final class NetWorker {
   }
 
   /// Drain pending options into a newly initiated connection. Called by
-  /// connectEndpoint after the pump insert.
+  /// connectEndpoint after the pump insert. Fast Open is handshake evidence
+  /// rather than a live-connection mutation; connect already consumed it
+  /// through `pendingFastOpenEnabled`, exactly as the old application loop's
+  /// no-op `.tcpFastOpen` case did.
   private func applyPendingOptions(_ koid: UInt64, to connection: UInt64) {
-    guard let pending = pendingOptions.removeValue(forKey: koid) else { return }
-    for option in pending { _ = applyOption(option, to: connection) }
+    let pending = endpointOptions(koid).pendingTcp
+    if let noDelay = pending.noDelay { _ = applyOption(.noDelay(noDelay), to: connection) }
+    if let keepAlive = pending.keepAlive {
+      _ = applyOption(
+        .keepAlive(
+          idle: keepAlive.idle, interval: keepAlive.interval,
+          count: pendingKeepAliveCount(keepAlive.count)),
+        to: connection)
+    }
+    if let userTimeout = pending.userTimeout {
+      _ = applyOption(.userTimeout(userTimeout), to: connection)
+    }
+    mutateEndpointOptions(koid) { $0.pendingTcp = EndpointPendingTcpOptions() }
   }
 
   // MARK: - datagram endpoints (WORKER.md step 6)
@@ -2380,8 +2447,9 @@ public final class NetWorker {
     var binding = UdpEndpoint(process: process, family: family, port: port, limit: packets)
     binding.local = local
     binding.dualStack = endpointDualStack(koid)
-    let receiveBytes = datagramReceiveBuffers[koid].map(Int.init) ?? bytes
-    let sendBytes = datagramSendBuffers[koid].map(Int.init) ?? bytes
+    let options = endpointOptions(koid)
+    let receiveBytes = options.datagramReceiveBuffer.map(Int.init) ?? bytes
+    let sendBytes = options.datagramSendBuffer.map(Int.init) ?? bytes
     guard
       let mailbox = UdpMailbox(
         koid: koid, binding: binding, interface: interface, epoch: epoch,
@@ -2390,9 +2458,11 @@ public final class NetWorker {
         receiveBudget: receiveBytes, sendBudget: sendBytes)
     else { return .invalidTuple }
     mailbox.checksumOffload = pump.udpChecksumOffload
-    if datagramReceiveBuffers[koid] == nil { datagramReceiveBuffers[koid] = UInt32(bytes) }
-    if datagramSendBuffers[koid] == nil { datagramSendBuffers[koid] = UInt32(bytes) }
-    mailbox.receiveErrorQueue = receiveErrorQueueEndpoints.contains(koid)
+    mutateEndpointOptions(koid) { state in
+      if state.datagramReceiveBuffer == nil { state.datagramReceiveBuffer = UInt32(bytes) }
+      if state.datagramSendBuffer == nil { state.datagramSendBuffer = UInt32(bytes) }
+    }
+    mailbox.receiveErrorQueue = options.receiveErrorQueue
     pump.addMailbox(mailbox)
     setBoundTuple(koid, local: local, port: port)
     claimPort(koid, local: local, port: port)
@@ -2422,7 +2492,7 @@ public final class NetWorker {
       let local = endpointWireSource(
         koid, bound: mailbox.binding.local, wireRemote: destination, at: now)
     else { return .invalidTuple }
-    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+    if destination == [255, 255, 255, 255], !endpointOptions(koid).broadcast {
       return .denied
     }
     // multicast destinations take the endpoint's multicastTtl, not the
@@ -2444,7 +2514,7 @@ public final class NetWorker {
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
+      mtu: linkMtu, dscp: endpointOptions(koid).dscp ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now,
       background: backgroundEndpoints.contains(koid), departure: departure,
       publish: { self.publishEgress($0) })
@@ -2486,7 +2556,7 @@ public final class NetWorker {
       let local = endpointWireSource(
         koid, bound: mailbox.binding.local, wireRemote: destination, at: now)
     else { return .failed(.invalidTuple) }
-    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+    if destination == [255, 255, 255, 255], !endpointOptions(koid).broadcast {
       return .failed(.denied)
     }
     let multicast =
@@ -2502,7 +2572,7 @@ public final class NetWorker {
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
+      mtu: linkMtu, dscp: endpointOptions(koid).dscp ?? 0)
     // Oversize datagrams use the existing copy-mode segmentation path. Make
     // that decision before the payload checksum scan: fallback must not pay
     // one in-place pass and then one copy pass for the same bytes.
@@ -2600,7 +2670,7 @@ public final class NetWorker {
     guard !mailbox.binding.local.isEmpty,
       wireRemote(for: koid, surface: destination) != nil
     else { return .invalidTuple }
-    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+    if destination == [255, 255, 255, 255], !endpointOptions(koid).broadcast {
       return .denied
     }
     let pending = mailbox.cork.length
@@ -2680,7 +2750,7 @@ public final class NetWorker {
     // A pre-bind ReceiveBuffer option is part of the endpoint's creation
     // geometry: the fixed mailbox memory is sized to the budget that will
     // actually govern it, rather than allocated small and silently grown.
-    let mailboxBytes = rawReceiveBuffers[koid].map(Int.init) ?? bytes
+    let mailboxBytes = endpointOptions(koid).rawReceiveBuffer.map(Int.init) ?? bytes
     guard
       let mailbox = RawMailbox(
         koid: koid, process: process, kind: kind, family: family, local: local,
@@ -2714,14 +2784,14 @@ public final class NetWorker {
     guard let mailbox = rawMailbox(koid) else { return .unknownEndpoint }
     let width = mailbox.family == .v4 ? 4 : 16
     guard destination.count == width, !NetPump.wildcard(mailbox.local) else { return .invalidTuple }
-    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+    if destination == [255, 255, 255, 255], !endpointOptions(koid).broadcast {
       return .denied
     }
     let transportProtocol: UInt8
     let output: OutputResult
     let baseRoute = RawRoute(
       family: mailbox.family, source: mailbox.local, destination: destination,
-      transportProtocol: 0, hops: hops, mtu: linkMtu, dscp: dscpMarks[koid] ?? 0)
+      transportProtocol: 0, hops: hops, mtu: linkMtu, dscp: endpointOptions(koid).dscp ?? 0)
     switch mailbox.kind {
     case .raw:
       if mailbox.protocolNumber != 0 {
@@ -2734,7 +2804,7 @@ public final class NetWorker {
       let route = RawRoute(
         family: mailbox.family, source: mailbox.local, destination: destination,
         transportProtocol: transportProtocol, hops: hops, mtu: linkMtu,
-        dscp: dscpMarks[koid] ?? 0)
+        dscp: endpointOptions(koid).dscp ?? 0)
       output = rawOutput(route, payload)
     case .icmp:
       guard destinationPort == 0 else { return .invalidTuple }
@@ -2848,34 +2918,28 @@ public final class NetWorker {
   /// §15.2 Broadcast per endpoint: limited-broadcast destinations
   /// (255.255.255.255) refuse egress unless enabled — the socket-standard
   /// SO_BROADCAST gate. Multicast is not broadcast and never gated.
-  private var broadcastEndpoints: Set<UInt64> = []
-
   public func setBroadcastAllowed(_ koid: UInt64, _ allowed: Bool) {
-    if allowed { broadcastEndpoints.insert(koid) } else { broadcastEndpoints.remove(koid) }
+    mutateEndpointOptions(koid) { $0.broadcast = allowed }
   }
 
   public func broadcastAllowed(_ koid: UInt64) -> Bool {
-    broadcastEndpoints.contains(koid)
+    endpointOptions(koid).broadcast
   }
 
   /// §15.2 TypeOfService per endpoint — DSCP marking for datagram egress.
-  private var dscpMarks: [UInt64: UInt8] = [:]
-
   public func setDscp(_ koid: UInt64, _ dscp: UInt8) {
-    dscpMarks[koid] = dscp
+    mutateEndpointOptions(koid) { $0.dscp = dscp }
     applyPathEmission(koid)
   }
 
   public func dscp(_ koid: UInt64) -> UInt8 {
-    dscpMarks[koid] ?? 0
+    endpointOptions(koid).dscp ?? 0
   }
 
   /// §15.2 Ttl/HopLimit per endpoint — the datagram send path reads it
   /// instead of baking a constant. 64 default matches socket convention.
-  private var hopLimits: [UInt64: UInt8] = [:]
-
   public func setHopLimit(_ koid: UInt64, _ hops: UInt8) {
-    hopLimits[koid] = hops
+    mutateEndpointOptions(koid) { $0.hopLimit = hops }
     applyPathEmission(koid)
   }
 
@@ -2886,8 +2950,9 @@ public final class NetWorker {
   private func applyPathEmission(_ koid: UInt64) {
     adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return }
-    let hops = hopLimits[koid] ?? 64
-    let dscp = dscpMarks[koid] ?? 0
+    let options = endpointOptions(koid)
+    let hops = options.hopLimit ?? 64
+    let dscp = options.dscp ?? 0
     let connections = session.map { pump.sessionConnections($0) } ?? [connection]
     for id in connections {
       _ = pump.withConnectionAccess(id) { connection in
@@ -2897,7 +2962,7 @@ public final class NetWorker {
   }
 
   public func hopLimit(_ koid: UInt64) -> UInt8 {
-    hopLimits[koid] ?? 64
+    endpointOptions(koid).hopLimit ?? 64
   }
 
   /// §15.2 MulticastTtl/MulticastLoop mutation on the endpoint's binding.
@@ -2917,14 +2982,12 @@ public final class NetWorker {
 
   /// §15.2 ReceiveTimestamps toggle per endpoint. When set, datagram
   /// receive completions carry the admission instant in result1.
-  private var timestampEndpoints: Set<UInt64> = []
-
   public func setReceiveTimestamps(_ koid: UInt64, _ enabled: Bool) {
-    if enabled { timestampEndpoints.insert(koid) } else { timestampEndpoints.remove(koid) }
+    mutateEndpointOptions(koid) { $0.receiveTimestamps = enabled }
   }
 
   public func receiveTimestamps(_ koid: UInt64) -> Bool {
-    timestampEndpoints.contains(koid)
+    endpointOptions(koid).receiveTimestamps
   }
 
   /// Endpoint-independent stream closes. Value 0 means no abort deadline:
@@ -2971,18 +3034,16 @@ public final class NetWorker {
   /// §15.2 Linger as a u32 close deadline in seconds. Zero is the socket
   /// default: close remains graceful in the background. A positive deadline
   /// preserves graceful draining until it expires, then aborts the orphan.
-  private var lingerEndpoints: [UInt64: UInt32] = [:]
-
   @discardableResult
   public func setLinger(_ koid: UInt64, seconds: UInt32) -> Bool {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return false }
-    lingerEndpoints[koid] = seconds
+    mutateEndpointOptions(koid) { $0.lingerSeconds = seconds }
     return true
   }
 
   public func linger(_ koid: UInt64) -> UInt32? {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return nil }
-    return lingerEndpoints[koid] ?? 0
+    return endpointOptions(koid).lingerSeconds ?? 0
   }
 
   /// §15.2 BindToInterface endpoint state. The worker is the serialized
@@ -2990,24 +3051,24 @@ public final class NetWorker {
   /// route constraint itself: every bind, listener, connection and datagram
   /// egress of this worker is already confined to that interface. Unknown
   /// names are rejected rather than silently becoming unconstrained.
-  private var bindToInterfaces: [UInt64: [UInt8]] = [:]
-
   @discardableResult
   public func setBindToInterface(_ koid: UInt64, name: [UInt8]) -> EndpointError? {
     guard endpoints[koid] != nil else { return .unknownEndpoint }
     if name.isEmpty {
-      bindToInterfaces[koid] = nil
+      mutateEndpointOptions(koid) { $0.bindToInterface = nil }
       return nil
     }
-    guard let interfaceName, interfaceName == name else { return .invalidTuple }
-    bindToInterfaces[koid] = name
+    guard let interfaceName, interfaceName == name,
+      let fixedName = InterfaceName(name)
+    else { return .invalidTuple }
+    mutateEndpointOptions(koid) { $0.bindToInterface = fixedName }
     return nil
   }
 
   /// Empty means unbound. nil means the endpoint object is unknown.
   public func bindToInterface(_ koid: UInt64) -> [UInt8]? {
     guard endpoints[koid] != nil else { return nil }
-    return bindToInterfaces[koid] ?? []
+    return endpointOptions(koid).bindToInterface?.bytes ?? []
   }
 
   /// Stream endpoint buffer state. ReceiveBuffer is pre-negotiation state:
@@ -3015,15 +3076,12 @@ public final class NetWorker {
   /// stream cannot honestly resize it. SendBuffer is dynamic backpressure:
   /// a shrink never drops accepted payload, it only refuses fresh admission
   /// until acknowledgments drain the excess.
-  private var streamReceiveBuffers: [UInt64: UInt32] = [:]
-  private var streamSendBuffers: [UInt64: UInt32] = [:]
-
   @discardableResult
   public func setStreamBuffer(_ koid: UInt64, receive: Bool, bytes: UInt32) -> Bool {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return false }
     if receive {
       guard bytes > 0, bytes <= 1_048_576, case .unbound? = endpoints[koid] else { return false }
-      streamReceiveBuffers[koid] = bytes
+      mutateEndpointOptions(koid) { $0.streamReceiveBuffer = bytes }
       return true
     }
     // A stream's output memory is fixed at connection creation (NET-107).
@@ -3031,7 +3089,7 @@ public final class NetWorker {
     // storing it and failing connect, or worse reporting it while the
     // connection runs smaller.
     guard Int(bytes) <= TcpConnection.outputByteCapacity else { return false }
-    streamSendBuffers[koid] = bytes
+    mutateEndpointOptions(koid) { $0.streamSendBuffer = bytes }
     if case .stream(let connection, let session)? = endpoints[koid] {
       if let session {
         return pump.setSessionSendBufferLimit(session, bytes: Int(bytes))
@@ -3043,8 +3101,9 @@ public final class NetWorker {
 
   public func streamBuffer(_ koid: UInt64, receive: Bool) -> UInt32? {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 0 else { return nil }
+    let options = endpointOptions(koid)
     if receive {
-      if let configured = streamReceiveBuffers[koid] { return configured }
+      if let configured = options.streamReceiveBuffer { return configured }
       if case .stream(let connection, let session)? = endpoints[koid] {
         if let session, let bytes = pump.sessionReceiveBufferLimit(session) {
           return UInt32(bytes)
@@ -3055,7 +3114,7 @@ public final class NetWorker {
       }
       return 65_536
     }
-    if let configured = streamSendBuffers[koid] { return configured }
+    if let configured = options.streamSendBuffer { return configured }
     if case .stream(let connection, let session)? = endpoints[koid] {
       if let session, let bytes = pump.sessionSendBufferLimit(session) { return UInt32(bytes) }
       if session == nil,
@@ -3068,19 +3127,16 @@ public final class NetWorker {
   }
 
   private func configuredStreamReceiveBytes(_ koid: UInt64, fallback: Int) -> Int {
-    streamReceiveBuffers[koid].map(Int.init) ?? fallback
+    endpointOptions(koid).streamReceiveBuffer.map(Int.init) ?? fallback
   }
   private func configuredStreamSendBytes(_ koid: UInt64) -> Int? {
-    streamSendBuffers[koid].map(Int.init)
+    endpointOptions(koid).streamSendBuffer.map(Int.init)
   }
 
   /// §15.2 datagram queue byte budgets. They are endpoint state from
   /// creation onward, so setting them before bind survives the bind; a live
   /// shrink never drops already queued traffic, it only refuses new admission
   /// or egress until the older traffic drains.
-  private var datagramReceiveBuffers: [UInt64: UInt32] = [:]
-  private var datagramSendBuffers: [UInt64: UInt32] = [:]
-
   @discardableResult
   public func setDatagramBuffer(_ koid: UInt64, receive: Bool, bytes: UInt32) -> Bool {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 1,
@@ -3090,12 +3146,12 @@ public final class NetWorker {
       if let mailbox = pumpMailbox(koid), !mailbox.setReceiveBufferBytes(Int(bytes)) {
         return false
       }
-      datagramReceiveBuffers[koid] = bytes
+      mutateEndpointOptions(koid) { $0.datagramReceiveBuffer = bytes }
     } else {
       if let mailbox = pumpMailbox(koid), !mailbox.setSendBufferBytes(Int(bytes)) {
         return false
       }
-      datagramSendBuffers[koid] = bytes
+      mutateEndpointOptions(koid) { $0.datagramSendBuffer = bytes }
     }
     return true
   }
@@ -3104,15 +3160,14 @@ public final class NetWorker {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 1 else { return nil }
     // Absence means the endpoint-standard default; bind records a nonstandard
     // composition budget when no explicit pre-bind option replaced it.
-    return (receive ? datagramReceiveBuffers[koid] : datagramSendBuffers[koid]) ?? 1 << 20
+    let options = endpointOptions(koid)
+    return (receive ? options.datagramReceiveBuffer : options.datagramSendBuffer) ?? 1 << 20
   }
 
   /// Raw/ICMP endpoint receive-byte budgets have the same endpoint-from-
   /// creation lifecycle as datagram budgets. SendBuffer stays unsupported:
   /// raw output is built and published immediately and has no endpoint-owned
   /// egress accumulation whose budget could be exact.
-  private var rawReceiveBuffers: [UInt64: UInt32] = [:]
-
   @discardableResult
   public func setRawReceiveBuffer(_ koid: UInt64, bytes: UInt32) -> Bool {
     guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3,
@@ -3121,26 +3176,24 @@ public final class NetWorker {
     if let mailbox = rawMailbox(koid), !mailbox.setReceiveBufferBytes(Int(bytes)) {
       return false
     }
-    rawReceiveBuffers[koid] = bytes
+    mutateEndpointOptions(koid) { $0.rawReceiveBuffer = bytes }
     return true
   }
 
   public func rawReceiveBuffer(_ koid: UInt64) -> UInt32? {
     guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3
     else { return nil }
-    return rawReceiveBuffers[koid] ?? 1 << 20
+    return endpointOptions(koid).rawReceiveBuffer ?? 1 << 20
   }
 
   /// §15.2 ReceiveErrorQueue toggle for datagram endpoints. Like the buffer
   /// budgets it is endpoint state from creation onward. Disabling purges a
   /// queued transient extended error; fatal errors are independent of the
   /// option and survive, matching Linux IP_RECVERR's split.
-  private var receiveErrorQueueEndpoints: Set<UInt64> = []
-
   @discardableResult
   public func setReceiveErrorQueue(_ koid: UInt64, _ enabled: Bool) -> Bool {
     guard endpoints[koid] != nil, endpointProtocol(koid) == 1 else { return false }
-    if enabled { receiveErrorQueueEndpoints.insert(koid) } else { receiveErrorQueueEndpoints.remove(koid) }
+    mutateEndpointOptions(koid) { $0.receiveErrorQueue = enabled }
     if let mailbox = pumpMailbox(koid) {
       mailbox.receiveErrorQueue = enabled
       if !enabled, mailbox.icmpError?.extended == true {
@@ -3151,7 +3204,7 @@ public final class NetWorker {
   }
 
   public func receiveErrorQueue(_ koid: UInt64) -> Bool {
-    receiveErrorQueueEndpoints.contains(koid)
+    endpointOptions(koid).receiveErrorQueue
   }
 
   /// Live mailbox accessor for the receive seam — EndpointReceive

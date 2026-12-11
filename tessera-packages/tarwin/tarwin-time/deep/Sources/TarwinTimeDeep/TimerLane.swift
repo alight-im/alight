@@ -351,6 +351,14 @@ public struct DeepTimerLane: ~Copyable {
     center.domain(of: key)
   }
 
+  /// The stable nonzero token of a live external registration. Projection
+  /// owners that use queue identity as that token can prove key/queue agreement
+  /// before accepting a queue as the source behind the registration.
+  @_semantics("tarwin.context.any")
+  public func deadlineSourceToken(_ key: DeepDeadlineKey) -> UInt64? {
+    center.token(of: key)
+  }
+
   /// Withdraw another subsystem's registration after its owner has drained
   /// or transferred every timer behind it.
   @_semantics("tarwin.context.any")

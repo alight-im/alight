@@ -766,10 +766,11 @@ public func checkSystemClockRefreshInstance(
       centerStorage: centerSlots, identities: identities, wakesSystem: true),
     let queue = unsafe OneShotTimers(
       storage: queueSlots, identity: 105, domain: .monotonic, wakesSystem: true),
-    let key = lane.registerDeadlineSource(token: 5, domain: .monotonic)
+    let key = lane.registerDeadlineSource(token: 105, domain: .monotonic),
+    let binding = DeepSystemClockRefreshBinding(
+      domain: .monotonic, key: key, queueIdentity: 105)
   else { return 0 }
   var hardware = DeepCheckHardware()
-  let binding = DeepSystemClockRefreshBinding(domain: .monotonic, key: key)
   var seen: UInt64 = 1
   if binding.refreshLaneAfterClockPublicationInterrupts(
     queue: queue, clock: clock, into: &lane, hardware: &hardware,

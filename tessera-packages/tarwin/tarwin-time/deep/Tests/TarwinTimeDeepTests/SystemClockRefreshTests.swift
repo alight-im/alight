@@ -60,17 +60,19 @@ private final class SystemClockRefreshTargetBox {
       let key = boundLane.registerDeadlineSource(token: token, domain: domain),
       let boundQueue = unsafe OneShotTimers(
         storage: queueStorage, identity: queueIdentity,
-        domain: queueDomain ?? (domain == .boot ? .boot : .monotonic), wakesSystem: true)
+        domain: queueDomain ?? (domain == .boot ? .boot : .monotonic), wakesSystem: true),
+      let boundBinding = DeepSystemClockRefreshBinding(
+        domain: domain, key: key, queueIdentity: queueIdentity)
     else { return nil }
     lane = consume boundLane
     queue = consume boundQueue
-    binding = DeepSystemClockRefreshBinding(domain: domain, key: key)
+    binding = boundBinding
   }
 }
 
 private func withSystemClockRefreshTarget<Result>(
   monotonicQueue: UInt64 = 101, bootQueue: UInt64 = 202, center: UInt64 = 303,
-  queueIdentity: UInt64 = 404, domain: DeepDeadlineDomain = .monotonic, token: UInt64 = 5,
+  queueIdentity: UInt64 = 404, domain: DeepDeadlineDomain = .monotonic, token: UInt64? = nil,
   queueDomain: TimerDomain? = nil,
   _ body: (SystemClockRefreshTargetBox) throws -> Result
 ) throws -> Result {
@@ -92,7 +94,7 @@ private func withSystemClockRefreshTarget<Result>(
             monotonicStorage: monotonicStorage, bootStorage: bootStorage,
             centerStorage: centerStorage, queueStorage: queueStorage,
             laneIdentities: identities,
-            queueIdentity: queueIdentity, domain: domain, token: token,
+            queueIdentity: queueIdentity, domain: domain, token: token ?? queueIdentity,
             queueDomain: queueDomain))
           return try body(box)
         }
@@ -188,11 +190,13 @@ final class DeepSystemClockRefreshTests: XCTestCase {
   /// carries exact false publication evidence rather than acknowledging a
   /// projection written under a foreign clock meaning.
   func testWrongDomainRegistrationIsFalsePublicationEvidence() throws {
-    try withSystemClockRefreshTarget(domain: .boot, token: 5) { box in
+    try withSystemClockRefreshTarget(domain: .boot) { box in
       // The box's registration is in Boot; a binding built over a Monotonic
       // key of the same lane must not publish the Boot queue's projection.
-      let foreignKey = try XCTUnwrap(box.lane.registerDeadlineSource(token: 6, domain: .monotonic))
-      let foreign = DeepSystemClockRefreshBinding(domain: .monotonic, key: foreignKey)
+      let foreignKey = try XCTUnwrap(box.lane.registerDeadlineSource(token: 404, domain: .monotonic))
+      let foreign = try XCTUnwrap(
+        DeepSystemClockRefreshBinding(
+          domain: .monotonic, key: foreignKey, queueIdentity: 404))
       let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
       defer { bytes.deallocate() }
       let start = DeepClockStart(
@@ -253,6 +257,66 @@ final class DeepSystemClockRefreshTests: XCTestCase {
     }
   }
 
+  /// The registration token is positive ownership evidence for the typed
+  /// binding: it is exactly the nonzero construction identity of the queue
+  /// whose projection the registration names.
+  func testRegistrationTokenIsTheBoundQueueIdentity() throws {
+    try withSystemClockRefreshTarget { box in
+      XCTAssertEqual(box.lane.deadlineSourceToken(box.binding.key), box.queue.queueIdentity)
+    }
+  }
+
+  /// A zero queue identity cannot construct a binding because no valid
+  /// `OneShotTimers` queue can ever prove it.
+  func testZeroQueueIdentityCannotConstructRefreshBinding() throws {
+    try withSystemClockRefreshTarget { box in
+      XCTAssertNil(
+        DeepSystemClockRefreshBinding(
+          domain: .monotonic, key: box.binding.key, queueIdentity: 0))
+    }
+  }
+
+  /// A same-domain queue with a different construction identity is not the
+  /// source behind this registration. The live registration is failed closed
+  /// to unavailable rather than accepting the foreign queue's projection.
+  func testQueueIdentityMismatchIsFalsePublicationEvidence() throws {
+    try withSystemClockRefreshTarget { box in
+      var wrongSlots = Array(repeating: TimerSlot(), count: 2)
+      wrongSlots.withUnsafeMutableBufferPointer { storage in
+        guard let wrongQueue = unsafe OneShotTimers(
+          storage: storage, identity: 606, domain: .monotonic, wakesSystem: true)
+        else {
+          XCTFail("wrong-identity queue refused valid fixed storage")
+          return
+        }
+        guard let clocks = SystemClocks(frequency: 1_000_000_000, counter: 0) else {
+          XCTFail("valid clock construction failed")
+          return
+        }
+        XCTAssertFalse(
+          box.binding.publish(
+            queue: wrongQueue, into: &box.lane, clock: clocks, counter: 0))
+        XCTAssertTrue(box.lane.hasUnavailableDeadlineEvidence)
+      }
+    }
+  }
+
+  /// A registration whose token is not the queue identity is not positive
+  /// key/queue agreement evidence even when the presented queue is the one
+  /// the caller intended. The projection still fails closed as unavailable.
+  func testRegistrationTokenMismatchIsFalsePublicationEvidence() throws {
+    try withSystemClockRefreshTarget(token: 999) { box in
+      guard let clocks = SystemClocks(frequency: 1_000_000_000, counter: 0) else {
+        XCTFail("valid clock construction failed")
+        return
+      }
+      XCTAssertFalse(
+        box.binding.publish(
+          queue: box.queue, into: &box.lane, clock: clocks, counter: 0))
+      XCTAssertTrue(box.lane.hasUnavailableDeadlineEvidence)
+    }
+  }
+
   /// Typed target service carries machine evidence without a hand-written
   /// republication closure: acknowledgment of the machine step is ordered
   /// after the remote CPU's system-clock projection and comparator repair.
@@ -273,7 +337,7 @@ final class DeepSystemClockRefreshTests: XCTestCase {
 
       try withSystemClockRefreshTarget(
         monotonicQueue: 111, bootQueue: 222, center: 333,
-        queueIdentity: 505, domain: .monotonic, token: 9
+        queueIdentity: 505, domain: .monotonic
       ) { remote in
         var remoteHardware = SystemClockRefreshHardware()
         let remoteSnapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
@@ -326,7 +390,7 @@ final class DeepSystemClockRefreshTests: XCTestCase {
       try withRendezvous { rendezvous in
         try withSystemClockRefreshTarget(
           monotonicQueue: 111, bootQueue: 222, center: 333,
-          queueIdentity: 505, domain: .boot, token: 9
+          queueIdentity: 505, domain: .boot
         ) { remote in
           var localHardware = SystemClockRefreshHardware()
           var remoteHardware = SystemClockRefreshHardware()
@@ -406,7 +470,7 @@ final class DeepSystemClockRefreshTests: XCTestCase {
       try withRendezvous { rendezvous in
         try withSystemClockRefreshTarget(
           monotonicQueue: 111, bootQueue: 222, center: 333,
-          queueIdentity: 505, domain: .monotonic, token: 9
+          queueIdentity: 505, domain: .monotonic
         ) { remote in
           var localHardware = SystemClockRefreshHardware()
           var remoteHardware = SystemClockRefreshHardware()

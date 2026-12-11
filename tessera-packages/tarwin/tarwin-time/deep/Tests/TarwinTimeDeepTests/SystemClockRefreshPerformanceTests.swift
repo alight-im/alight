@@ -46,11 +46,12 @@ final class SystemClockRefreshPerformanceTests: XCTestCase {
               var lane = DeepTimerLane(
                 monotonicStorage: monotonicStorage, bootStorage: bootStorage,
                 centerStorage: centerStorage, identities: identities, wakesSystem: true),
-              let key = lane.registerDeadlineSource(token: 5, domain: .monotonic)
+              let key = lane.registerDeadlineSource(token: 444, domain: .monotonic),
+              let binding = DeepSystemClockRefreshBinding(
+                domain: .monotonic, key: key, queueIdentity: 444)
             else { return XCTFail("system-clock refresh composition refused fixed storage") }
             let queueBox = try XCTUnwrap(SystemClockRefreshBenchmarkQueueBox(
               storage: queueStorage, identity: 444, domain: .monotonic))
-            let binding = DeepSystemClockRefreshBinding(domain: .monotonic, key: key)
 
             let snapshot = clock.withKernelClocks(counter: 0) { clocks, _ in clocks }
             let clocks = try XCTUnwrap(snapshot)

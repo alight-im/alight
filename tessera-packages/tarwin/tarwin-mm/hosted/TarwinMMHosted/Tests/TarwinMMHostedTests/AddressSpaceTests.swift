@@ -333,6 +333,46 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(try space.fault(address: page, access: .read) == .mapped)
 }
 
+@Test func forkedCleanWritableFilePagesUpgradeIndependentlyWithoutRereading() throws {
+  let page = hostedPageSize
+  let parentTask = TaskMappings()
+  let parent = try HostedAddressSpace(window: page..<(2 * page), task: parentTask)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    buffer.initializeMemory(as: UInt8.self, repeating: 42)
+    return buffer.count
+  }
+  let rw: HostedProtection = [.read, .write]
+  try parent.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  #expect(try parent.fault(address: page, access: .read) == .mapped)
+
+  let childTask = TaskMappings()
+  let child = try parent.fork(into: childTask)
+  #expect(try child.fault(address: page, access: .write) == .mapped)
+  #expect(reads == 1)
+  let childCommand = try #require(childTask.commands.first { $0.address == page })
+  let parentShared = try #require(parentTask.commands.first { $0.address == page })
+  #expect(childCommand.entry !== parentShared.entry)
+
+  let childBytes = try childCommand.entry.mapLocally(protection: rw)
+  try [UInt8(93)].withUnsafeBytes { try childBytes.write($0) }
+  let sharedBytes = try parentShared.entry.mapLocally(protection: .read)
+  let sharedPointer = try #require(UnsafeRawPointer(bitPattern: UInt(sharedBytes.address)))
+  #expect(sharedPointer.load(as: UInt8.self) == 42)
+
+  #expect(try parent.fault(address: page, access: .write) == .mapped)
+  #expect(reads == 1)
+  let parentCommand = try #require(parentTask.commands.first { $0.address == page })
+  #expect(parentCommand.entry !== childCommand.entry)
+  let parentBytes = try parentCommand.entry.mapLocally(protection: .read)
+  let parentPointer = try #require(UnsafeRawPointer(bitPattern: UInt(parentBytes.address)))
+  #expect(parentPointer.load(as: UInt8.self) == 42)
+  let childRead = try childCommand.entry.mapLocally(protection: .read)
+  let childPointer = try #require(UnsafeRawPointer(bitPattern: UInt(childRead.address)))
+  #expect(childPointer.load(as: UInt8.self) == 93)
+}
+
 @Test func forkCopiesWritableFilePagesInheritsLazyRegionsAndRollsBackFailedInstall() throws {
   let page = hostedPageSize
   let task = TaskMappings()
