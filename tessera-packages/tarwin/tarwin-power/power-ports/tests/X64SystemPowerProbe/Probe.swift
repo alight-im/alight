@@ -9,7 +9,8 @@
 // terminal method. It then executes the port's system-memory access forms
 // against the probe's pinned zeroed memory. Those writes are terminal ACPI
 // requests in form but passive memory in effect, letting the probe inspect
-// exact bytes, bit preservation and pre-write mapping refusal. Finally it
+// exact bytes, bit preservation and pre-write mapping refusal, including a
+// five-level-only address on this four-level machine. Finally it
 // performs one validated system-I/O terminal write through the production
 // port, in ACPI's byte or word PM1 access form for the two power-off images.
 // ACPI has no successful return contract: true means the
@@ -60,13 +61,14 @@ private func exerciseMemoryPowerOff(
   }
 
   // Word access reads both partitioned controls, ORs their implemented bits,
-  // replaces only SLP_TYP/SLP_EN and writes PM1a before PM1b. The starting
-  // words prove unrelated bits survive.
+  // replaces only SLP_TYP/SLP_EN and writes PM1a before PM1b. PM1a uses
+  // ACPI's undefined-access word fallback and PM1b its explicit word form.
+  // The starting words prove unrelated bits survive.
   write16LE(memory, at: 0, 0x0001)
   write16LE(memory, at: 16, 0x0200)
   guard
     let wordA = x64ACPILegacyControlAccess(
-      space: 0, bitWidth: 16, bitOffset: 0, accessSize: 2,
+      space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0,
       address: physical, mappedAddress: virtual),
     let wordB = x64ACPILegacyControlAccess(
       space: 0, bitWidth: 16, bitOffset: 0, accessSize: 2,
@@ -129,6 +131,29 @@ private func exerciseMemoryPowerOff(
     powerOff: .hardwareReduced(invalidReduced), sleepControlMappedAddress: virtual + 81,
     la57: false)
   guard !invalidPort.powerOff(), unsafe memory[80] == 0x66 else { return 10 }
+
+  // Discovery-time evidence validation does not know the machine's paging
+  // mode. The port therefore revalidates every partition immediately before
+  // the terminal sequence. Here PM1a has the valid four-level high-half
+  // mapping while PM1b's address is canonical only in five-level paging;
+  // PM1a's bytes must remain untouched because the bad second partition is
+  // discovered before the first machine write.
+  let la57OnlyPartitionMapping = UInt64(0xff80) << 48
+    | ((physical + 88) & 0xfff)
+  let invalidPartitionA = X64ACPILegacyControlAccess.memory(
+    physical: physical + 72, mapped: virtual + 72, accessBytes: 2)
+  let invalidPartitionB = X64ACPILegacyControlAccess.memory(
+    physical: physical + 88, mapped: la57OnlyPartitionMapping, accessBytes: 2)
+  guard
+    let invalidPartitionMethod = X64ACPILegacyPowerOff(
+      pm1a: invalidPartitionA, pm1b: invalidPartitionB,
+      controlLength: 2, sleepTypeA: 4, sleepTypeB: 4)
+  else { return 4 }
+  let invalidPartitionPort = X64SystemPowerPort(
+    powerOff: .legacy(invalidPartitionMethod), la57: false)
+  guard !invalidPartitionPort.powerOff(), unsafe memory[72] == 0,
+    unsafe memory[73] == 0
+  else { return 13 }
   return 0
 }
 
@@ -159,6 +184,19 @@ private func exerciseMemoryReset(
   let invalidPort = X64SystemPowerPort(
     reset: invalidReset, resetMappedAddress: virtual + 113, la57: false)
   guard !invalidPort.restart(), unsafe memory[112] == 0x66 else { return 12 }
+
+  // A five-level canonical address is not a valid mapping on this four-level
+  // machine merely because its in-page offset matches. The reset path
+  // validates that paging-mode composition fact before issuing the byte
+  // store, so the passive byte remains zero.
+  let la57OnlyResetMapping = UInt64(0xff80) << 48
+    | ((physical + 104) & 0xfff)
+  guard let la57MappedReset = X64ACPIResetRegister(
+    space: 0, bitWidth: 8, bitOffset: 0, address: physical + 104, value: 0x44
+  ) else { return 4 }
+  let la57MappedPort = X64SystemPowerPort(
+    reset: la57MappedReset, resetMappedAddress: la57OnlyResetMapping, la57: false)
+  guard !la57MappedPort.restart(), unsafe memory[104] == 0 else { return 14 }
   return 0
 }
 

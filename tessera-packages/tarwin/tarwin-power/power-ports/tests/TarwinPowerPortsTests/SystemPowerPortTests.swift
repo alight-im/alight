@@ -1,3 +1,4 @@
+import TarwinArchX64
 import TarwinPower
 import TarwinPowerPorts
 import XCTest
@@ -120,6 +121,11 @@ final class SystemPowerPortTests: XCTestCase {
         space: 0, bitWidth: 16, bitOffset: 0, accessSize: 1, address: 0xfed0_0000,
         mappedAddress: 0xffff_8000_fed0_0000),
       .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0000, accessBytes: 1))
+    XCTAssertEqual(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 0, accessSize: 2, address: 0x2004,
+        mappedAddress: 0),
+      .port(0x2004, accessBytes: 2))
     XCTAssertNil(
       x64ACPILegacyControlAccess(
         space: 1, bitWidth: 8, bitOffset: 0, accessSize: 0, address: 0x1004, mappedAddress: 0))
@@ -243,6 +249,20 @@ final class SystemPowerPortTests: XCTestCase {
         0x1004_3601,
         0x1008_3a01,
       ])
+  }
+
+  func testLegacyMemoryEvidenceValidationIsPagingModeIndependent() {
+    let pm1aPhysical: UInt64 = 0xfed0_0048
+    let pm1bPhysical: UInt64 = 0xfed0_0088
+    let fourLevelMapping = UInt64(0xffff_8000) << 32 | (pm1aPhysical & 0xfff)
+    let fiveLevelOnlyMapping = UInt64(0xff80) << 48 | (pm1bPhysical & 0xfff)
+    XCTAssertFalse(x64MMIOAccessValid(fiveLevelOnlyMapping, width: 2, la57: false))
+    XCTAssertTrue(x64MMIOAccessValid(fiveLevelOnlyMapping, width: 2, la57: true))
+    XCTAssertNotNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .memory(physical: pm1aPhysical, mapped: fourLevelMapping, accessBytes: 2),
+        pm1b: .memory(physical: pm1bPhysical, mapped: fiveLevelOnlyMapping, accessBytes: 2),
+        controlLength: 2, sleepTypeA: 4, sleepTypeB: 4))
   }
 
   func testLegacyPowerOffMissingReadIsBeforeEveryWrite() throws {

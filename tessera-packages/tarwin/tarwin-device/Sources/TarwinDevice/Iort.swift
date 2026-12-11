@@ -80,6 +80,9 @@ public func firmwareIortSmmuv3<S: ByteSource>(
       // about a PCI requester, but the node must still be well formed: the
       // fixed fields and a NUL-terminated device object name inside it.
       guard size >= 16 + 4 + 8 + 1 + 1 else { return nil }
+      guard validFirmwareIortMemoryProperties(le(at + 20, 8)),
+        le(at + 16, 4) & ~UInt64(0x3f) == 0
+      else { return nil }
       var terminated = false
       for i in (at + 29)..<end where table.byteAt(i) == 0 { terminated = true }
       guard terminated else { return nil }
@@ -88,13 +91,22 @@ public func firmwareIortSmmuv3<S: ByteSource>(
       // address-size limit and PASID capabilities follow the header.
       guard size >= 16 + 19 else { return nil }
       // Bytes between the fixed fields and the mapping array (or the node's
-      // end) are reserved padding and must be zero.
+      // end) are reserved padding and must be zero. Revision four adds one
+      // flags word after the still-reserved byte following PASID capabilities.
+      let revision = table.byteAt(at + 3)
+      let fixedEnd = revision >= 4 ? at + 40 : at + 35
+      guard fixedEnd <= end else { return nil }
+      if revision >= 4 {
+        guard table.byteAt(at + 35) == 0, le(at + 36, 4) & ~UInt64(1) == 0 else { return nil }
+      }
       let paddingEnd = mappingCount == 0 ? end : at + mappingOffset
-      guard paddingEnd >= at + 35 else { return nil }
-      for i in (at + 35)..<paddingEnd where table.byteAt(i) != 0 { return nil }
-      let properties = le(at + 16, 8)
-      let coherency = properties & 0xffff_ffff
-      guard coherency <= 1 else { return nil }
+      guard paddingEnd >= fixedEnd else { return nil }
+      for i in fixedEnd..<paddingEnd where table.byteAt(i) != 0 { return nil }
+      guard validFirmwareIortMemoryProperties(le(at + 16, 8)),
+        le(at + 24, 4) & ~UInt64(7) == 0,
+        le(at + 33, 2) & ~UInt64(0x1f) == 0
+      else { return nil }
+      let coherency = le(at + 16, 8) & 0xffff_ffff
       let seg = UInt32(le(at + 28, 4))
       if seg == UInt32(segment) {
         guard rcAt == nil else { return nil }

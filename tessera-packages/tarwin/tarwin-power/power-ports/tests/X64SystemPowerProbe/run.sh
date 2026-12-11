@@ -6,7 +6,8 @@
 # point-of-no-return write, each boot proves absent mechanisms are pre-effect
 # false answers, malformed firmware evidence is refused and the port's
 # memory-mapped access forms perform exact validated MMIO in passive probe
-# memory.
+# memory, including no-store refusal when a five-level-only canonical address
+# is offered as the kernel mapping on this four-level machine.
 #
 # Successful terminal evidence is QEMU powering off or resetting. Because
 # `-no-reboot` turns reset into QEMU termination, every successful run exits

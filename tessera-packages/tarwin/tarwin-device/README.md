@@ -552,10 +552,30 @@ remaps every interrupt itself, so the ordinary pair of MSI and DMA mappings
 real firmware gives one input range neither shadows the translation answer
 nor refuses the table. A machine whose root complexes chain translation or
 whose table mixes unit generations is simply not one this kernel grants
-slots on; there is no identity fallback. ITS-group multi-MSI routing,
-named-component (platform-device) stream discovery, PMCG counter use and the
-node's proximity and PASID-capability fields remain composition obligations
-of the inventory, exactly as the PCI ECAM walk's hot-plug evidence does.
+slots on; there is no identity fallback. The indexed reader preserves the
+root complex's exact ATS attribute, memory-address-size limit, five-bit
+PASID capability evidence and revision-four flags, and preserves each
+SMMUv3 node's flags, proximity domain and device-ID mapping index with its
+interrupt numbers; reserved or architecturally undefined bits of those
+fields refuse the table rather than becoming silently ignored feature
+evidence. `FirmwareIortSet` also indexes named-component (platform-device)
+nodes once with the table: the exact object-name bytes, node flags, memory
+properties and memory-address-size limit are preserved, DMA rows are sorted
+and validated under the same disjoint-input and 32-bit output rules as PCI
+rows, input identifiers translate by binary search, and the complete output
+stream ranges are available for a platform binding that cannot name which
+input identifier a transaction used. Interrupt-terminating rows are
+validated but excluded. Overlapping rows or an empty object name malformed
+only that component and publish no partial rows; they do not poison
+unrelated root complexes, while undefined fixed bits are malformed table
+structure and refuse the whole table. Object-name lookup is byte exact and
+indexed, while duplicate names refuse the whole table because either node
+could otherwise be chosen as the same device. Association of those object
+names with ACPI namespace devices, interpretation of the node flags and
+allocation hints, use of the preserved ATS, memory-address-limit,
+PASID-capability, proximity-domain and device-ID-index evidence, ITS-group
+multi-MSI routing and PMCG counter use remain composition obligations of
+the inventory, exactly as the PCI ECAM walk's hot-plug evidence does.
 
 ## RISC-V IOMMU: first-stage translation
 

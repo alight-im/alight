@@ -1,5 +1,17 @@
 import KCore
 
+/// Whether the eight memory-access property bytes of an IORT node use only
+/// architectural values: cache coherency is exactly zero or one, the two
+/// reserved bytes are zero, and the allocation-hint and memory-attribute
+/// bytes use only their defined low bits. This is table-shape validation,
+/// not an interpretation of what the hints mean.
+func validFirmwareIortMemoryProperties(_ value: UInt64) -> Bool {
+  (value & 0xffff_ffff) <= 1
+    && (value & 0x00ff_ff00_0000_0000) == 0
+    && ((value >> 32) & 0xf0) == 0
+    && ((value >> 56) & 0xf8) == 0
+}
+
 // Indexed whole-table ACPI IORT resolution (Tarwin.md section 19.1). Where
 // `firmwareIortSmmuv3` answers one requester by bounded rescans, machine
 // enumeration translates every requester of every host, so the table is
@@ -21,6 +33,13 @@ public struct FirmwareIortUnit: Equatable, Sendable {
   public let priGsiv: UInt32
   public let gerrGsiv: UInt32
   public let syncGsiv: UInt32
+  /// The node's raw flags, proximity-domain field and device-ID mapping
+  /// index. Their architectural interpretation belongs to the unit owner;
+  /// preserving them here prevents enumeration from rereading mutable table
+  /// bytes or dropping firmware evidence it does not yet consume.
+  public let flags: UInt32
+  public let proximityDomain: UInt32
+  public let deviceIdMappingIndex: UInt32
 }
 
 /// The result of translating one requester through one root complex's ID
@@ -57,6 +76,99 @@ public struct FirmwareIortRow: Equatable, Sendable {
   }
 }
 
+/// One output stream range a named component may generate through one of
+/// its validated DMA rows. `count` is never zero: a single-ID mapping row
+/// covers exactly its output base. Output ranges are table evidence in row
+/// order after input sorting; they are not coalesced because coincident or
+/// adjacent streams can still be distinct firmware decisions.
+public struct FirmwareIortStreamRange: Equatable, Sendable {
+  public let unit: UInt64
+  public let outputBase: UInt32
+  public let count: UInt32
+
+  public init(unit: UInt64, outputBase: UInt32, count: UInt32) {
+    self.unit = unit
+    self.outputBase = outputBase
+    self.count = count
+  }
+
+  /// The first stream identifier above the range. Output arithmetic was
+  /// validated in the 32-bit identifier space when the table was parsed.
+  public var end: UInt64 { UInt64(outputBase) + UInt64(count) }
+}
+
+/// One named-component node: the IORT's DMA evidence for one platform
+/// device. `objectName` is the node's NUL-terminated object-name bytes with
+/// the terminator removed, preserved as bytes rather than text so inventory
+/// composition can compare the exact ACPI namespace path. `nodeFlags`,
+/// `memoryProperties` and `memoryAddressSizeLimit` are the node's fixed
+/// firmware fields; their platform interpretation belongs to the composition
+/// consuming them. Rows are the
+/// component's validated DMA mappings, sorted by input base. A malformed row
+/// set refuses this component alone, exactly as malformed PCI rows refuse
+/// only their root complex.
+public struct FirmwareIortNamedComponent: Equatable, Sendable {
+  // `malformed` implies `rows.isEmpty`: partial row evidence is never
+  // published as attachable firmware fact.
+  public let offset: UInt64
+  public let objectName: [UInt8]
+  public let nodeFlags: UInt32
+  public let memoryProperties: UInt64
+  public let memoryAddressSizeLimit: UInt8
+  public let rows: [FirmwareIortRow]
+  public let malformed: Bool
+
+  public init(
+    offset: UInt64, objectName: [UInt8], nodeFlags: UInt32, memoryProperties: UInt64,
+    memoryAddressSizeLimit: UInt8, rows: [FirmwareIortRow], malformed: Bool
+  ) {
+    self.offset = offset
+    self.objectName = objectName
+    self.nodeFlags = nodeFlags
+    self.memoryProperties = memoryProperties
+    self.memoryAddressSizeLimit = memoryAddressSizeLimit
+    self.rows = malformed ? [] : rows
+    self.malformed = malformed
+  }
+
+  /// The component's cache-coherent attribute, using the same bit position
+  /// as the root-complex memory-access properties this reader validates.
+  public var coherent: Bool { (memoryProperties & 1) != 0 }
+
+  /// Translate one device-local input identifier. Platform-device bindings
+  /// that do not expose such an identifier use `streamRanges` instead: the
+  /// complete output evidence firmware assigned the component.
+  public func translation(for input: UInt32) -> FirmwareIortTranslation {
+    guard !malformed else { return .malformed }
+    var low = 0
+    var high = rows.count
+    while low < high {
+      let middle = (low + high) / 2
+      let row = rows[middle]
+      if UInt64(input) < UInt64(row.inputBase) {
+        high = middle
+      } else if UInt64(input) >= row.inputEnd {
+        low = middle + 1
+      } else {
+        let displacement = row.single ? 0 : input &- row.inputBase
+        return .stream(unit: row.unit, streamId: row.outputBase &+ displacement)
+      }
+    }
+    return .untranslated
+  }
+
+  /// Every output stream interval firmware assigns this component. These
+  /// are the conservative attachment identities of a device whose binding
+  /// cannot name which input identifier a transaction used.
+  public var streamRanges: [FirmwareIortStreamRange] {
+    guard !malformed else { return [] }
+    return rows.map {
+      FirmwareIortStreamRange(
+        unit: $0.unit, outputBase: $0.outputBase, count: $0.single ? 1 : $0.idCount)
+    }
+  }
+}
+
 /// One PCI root complex node's validated translation evidence. `malformed`
 /// rows — overlapping input coverage, ambiguous firmware — refuse the whole
 /// root complex rather than translating some requesters exactly, exactly as
@@ -71,12 +183,31 @@ public struct FirmwareIortRootComplex: Equatable, Sendable {
   /// rows here because the kernel remaps every interrupt itself.
   public let rows: [FirmwareIortRow]
   public let malformed: Bool
+  /// Raw fixed fields after the node header. Enumeration preserves them
+  /// exactly; PASID and ATS feature composition interprets the architectural
+  /// bit meanings under the device's own admission rules.
+  public let memoryProperties: UInt64
+  public let atsAttribute: UInt32
+  public let memoryAddressSizeLimit: UInt8
+  public let pasidCapabilities: UInt16
+  /// Revision-4 root-complex flags. Zero both when the flag byte collection
+  /// is absent in an earlier revision and when firmware states no support.
+  public let flags: UInt32
 
-  public init(segment: UInt16, coherent: Bool, rows: [FirmwareIortRow], malformed: Bool) {
+  public init(
+    segment: UInt16, coherent: Bool, rows: [FirmwareIortRow], malformed: Bool,
+    memoryProperties: UInt64 = 0, atsAttribute: UInt32 = 0,
+    memoryAddressSizeLimit: UInt8 = 0, pasidCapabilities: UInt16 = 0, flags: UInt32 = 0
+  ) {
     self.segment = segment
     self.coherent = coherent
     self.rows = rows
     self.malformed = malformed
+    self.memoryProperties = memoryProperties
+    self.atsAttribute = atsAttribute
+    self.memoryAddressSizeLimit = memoryAddressSizeLimit
+    self.pasidCapabilities = pasidCapabilities
+    self.flags = flags
   }
 
   /// Translate one segment-local requester identifier. Binary search over
@@ -116,14 +247,37 @@ public struct FirmwareIortSet: Equatable, Sendable {
   public let units: [FirmwareIortUnit]
   /// Every validated root complex, sorted by segment.
   public let rootComplexes: [FirmwareIortRootComplex]
+  /// Every named component in table order, with its own DMA rows indexed.
+  public let namedComponents: [FirmwareIortNamedComponent]
   /// False when the table failed structural validation anywhere. No row is
   /// then trustworthy, however plausible it looked.
   public let valid: Bool
+  /// Unique object names of usable components. The association itself is a
+  /// table-validated exact key, so lookup never scans the node population.
+  private let namedComponentIndex: [[UInt8]: Int]
 
-  private init(units: [FirmwareIortUnit], rootComplexes: [FirmwareIortRootComplex], valid: Bool) {
+  private init(
+    units: [FirmwareIortUnit], rootComplexes: [FirmwareIortRootComplex],
+    namedComponents: [FirmwareIortNamedComponent], valid: Bool
+  ) {
     self.units = units
     self.rootComplexes = rootComplexes
+    self.namedComponents = namedComponents
     self.valid = valid
+    var index: [[UInt8]: Int] = [:]
+    for (position, component) in namedComponents.enumerated() where !component.malformed {
+      index[component.objectName] = position
+    }
+    namedComponentIndex = index
+  }
+
+  /// The usable named component carrying exactly these object-name bytes,
+  /// or nil when the table has none or the component is malformed. The key
+  /// is byte exact: normalization or Unicode interpretation would make a
+  /// different firmware object appear to be the same device.
+  public func namedComponent(forObjectName objectName: [UInt8]) -> FirmwareIortNamedComponent? {
+    guard valid, let position = namedComponentIndex[objectName] else { return nil }
+    return namedComponents[position]
   }
 
   /// The translation evidence of one segment. A malformed table or a
@@ -152,7 +306,9 @@ public struct FirmwareIortSet: Equatable, Sendable {
   /// every translation is `malformed`, so composition can keep enumerating
   /// the machine while refusing slots firmware cannot isolate.
   public init<S: ByteSource>(table: S) {
-    func invalid() -> FirmwareIortSet { FirmwareIortSet(units: [], rootComplexes: [], valid: false) }
+    func invalid() -> FirmwareIortSet {
+      FirmwareIortSet(units: [], rootComplexes: [], namedComponents: [], valid: false)
+    }
     let length = table.byteCount()
     guard length >= 48, length <= 1 << 20 else { self = invalid(); return }
     func le(_ at: UInt64, _ size: UInt64) -> UInt64 {
@@ -199,19 +355,32 @@ public struct FirmwareIortSet: Equatable, Sendable {
         }
       case 1:
         guard size >= 16 + 4 + 8 + 1 + 1 else { structurallyValid = false; break }
+        guard validFirmwareIortMemoryProperties(le(at + 20, 8)),
+          le(at + 16, 4) & ~UInt64(0x3f) == 0
+        else { structurallyValid = false; break }
         var terminated = false
         for i in (at + 29)..<end where table.byteAt(i) == 0 { terminated = true }
         guard terminated else { structurallyValid = false; break }
       case 2:
         guard size >= 16 + 19 else { structurallyValid = false; break }
+        let revision = table.byteAt(at + 3)
+        let fixedEnd = revision >= 4 ? at + 40 : at + 35
+        guard fixedEnd <= end else { structurallyValid = false; break }
+        if revision >= 4 {
+          // Byte 35 remains reserved zero; the flags word follows it.
+          guard table.byteAt(at + 35) == 0, le(at + 36, 4) & ~UInt64(1) == 0
+          else { structurallyValid = false; break }
+        }
         let paddingEnd = mappingCount == 0 ? end : at + mappingOffset
-        guard paddingEnd >= at + 35 else { structurallyValid = false; break }
-        for i in (at + 35)..<paddingEnd where table.byteAt(i) != 0 {
+        guard paddingEnd >= fixedEnd else { structurallyValid = false; break }
+        for i in fixedEnd..<paddingEnd where table.byteAt(i) != 0 {
           structurallyValid = false; break
         }
         guard structurallyValid else { break }
-        let coherency = le(at + 16, 8) & 0xffff_ffff
-        guard coherency <= 1 else { structurallyValid = false; break }
+        guard validFirmwareIortMemoryProperties(le(at + 16, 8)),
+          le(at + 24, 4) & ~UInt64(7) == 0,
+          le(at + 33, 2) & ~UInt64(0x1f) == 0
+        else { structurallyValid = false; break }
       case 3:
         // SMMUv1/v2: this kernel drives no such unit.
         structurallyValid = false
@@ -256,7 +425,9 @@ public struct FirmwareIortSet: Equatable, Sendable {
             offset: node.at,
             registers: DeviceRange(base: le(node.at + 16, 8), length: 0x2_0000),
             eventGsiv: UInt32(le(node.at + 44, 4)), priGsiv: UInt32(le(node.at + 48, 4)),
-            gerrGsiv: UInt32(le(node.at + 52, 4)), syncGsiv: UInt32(le(node.at + 56, 4))))
+            gerrGsiv: UInt32(le(node.at + 52, 4)), syncGsiv: UInt32(le(node.at + 56, 4)),
+            flags: UInt32(le(node.at + 24, 4)), proximityDomain: UInt32(le(node.at + 60, 4)),
+            deviceIdMappingIndex: UInt32(le(node.at + 64, 4))))
       }
       for m in 0..<node.mappingCount {
         let entry = node.at + node.mappingOffset + m * 20
@@ -281,16 +452,14 @@ public struct FirmwareIortSet: Equatable, Sendable {
       }
     }
 
-    // Each root complex's DMA rows, validated whole and indexed: overlapping
-    // input coverage makes the doubly claimed requester ambiguous firmware,
-    // so the root complex — never the table — is malformed. Output
-    // arithmetic is validated eagerly so a translated stream identifier can
-    // never leave the 32-bit space.
-    var complexes: [FirmwareIortRootComplex] = []
-    for node in nodes where node.type == 2 {
-      let segment = UInt16(le(node.at + 28, 4) & 0xffff)
-      guard le(node.at + 28, 4) <= UInt64(UInt16.max) else { self = invalid(); return }
-      let coherent = le(node.at + 16, 8) & 0xffff_ffff == 1
+    // DMA rows of one mapping-bearing node, validated whole and indexed:
+    // overlapping input coverage makes the doubly claimed identifier
+    // ambiguous firmware, so the owning node — never the table — is
+    // malformed. Output arithmetic is validated eagerly so a translated
+    // stream identifier can never leave the 32-bit space.
+    func dmaRows(
+      of node: (at: UInt64, type: UInt8, size: UInt64, mappingCount: UInt64, mappingOffset: UInt64)
+    ) -> (rows: [FirmwareIortRow], malformed: Bool) {
       var rows: [FirmwareIortRow] = []
       var malformed = false
       for m in 0..<node.mappingCount {
@@ -321,16 +490,60 @@ public struct FirmwareIortSet: Equatable, Sendable {
           }
         }
       }
+      return (malformed ? [] : rows, malformed)
+    }
+
+    var complexes: [FirmwareIortRootComplex] = []
+    for node in nodes where node.type == 2 {
+      let segment = UInt16(le(node.at + 28, 4) & 0xffff)
+      guard le(node.at + 28, 4) <= UInt64(UInt16.max) else { self = invalid(); return }
+      let coherent = le(node.at + 16, 8) & 0xffff_ffff == 1
+      let rows = dmaRows(of: node)
       complexes.append(
         FirmwareIortRootComplex(
-          segment: segment, coherent: coherent, rows: malformed ? [] : rows, malformed: malformed))
+          segment: segment, coherent: coherent, rows: rows.rows, malformed: rows.malformed,
+          memoryProperties: le(node.at + 16, 8), atsAttribute: UInt32(le(node.at + 24, 4)),
+          memoryAddressSizeLimit: UInt8(le(node.at + 32, 1)),
+          pasidCapabilities: UInt16(le(node.at + 33, 2)),
+          flags: table.byteAt(node.at + 3) >= 4 ? UInt32(le(node.at + 36, 4)) : 0))
     }
-    // Two root complexes claiming one segment make the segment's translation
-    // ambiguous at the table level.
+
+    // Named components are platform-device DMA evidence. Their object-name
+    // bytes end at the first NUL inside the structurally validated node; an
+    // empty name cannot be associated with one ACPI namespace device and is
+    // malformed component evidence. Rows are indexed by the same complete
+    // disjointness rule as PCI rows.
+    var namedComponents: [FirmwareIortNamedComponent] = []
+    for node in nodes where node.type == 1 {
+      let end = node.at + node.size
+      var nameEnd = node.at + 29
+      while nameEnd < end, table.byteAt(nameEnd) != 0 { nameEnd += 1 }
+      var objectName: [UInt8] = []
+      objectName.reserveCapacity(Int(nameEnd - (node.at + 29)))
+      for byte in (node.at + 29)..<nameEnd { objectName.append(table.byteAt(byte)) }
+      let memoryProperties = le(node.at + 20, 8)
+      let nodeFlags = UInt32(le(node.at + 16, 4))
+      let rows = dmaRows(of: node)
+      let malformed = objectName.isEmpty || rows.malformed
+      namedComponents.append(
+        FirmwareIortNamedComponent(
+          offset: node.at, objectName: objectName, nodeFlags: nodeFlags,
+          memoryProperties: memoryProperties,
+          memoryAddressSizeLimit: UInt8(le(node.at + 28, 1)),
+          rows: malformed ? [] : rows.rows, malformed: malformed))
+    }
+    // Two root complexes claiming one segment, or two named components
+    // carrying one object name, make firmware's device association ambiguous
+    // at the table level.
+    var objectNames = Set<[UInt8]>()
+    for component in namedComponents where !component.objectName.isEmpty {
+      guard objectNames.insert(component.objectName).inserted else { self = invalid(); return }
+    }
     let segments = complexes.map(\.segment)
     if Set(segments).count != segments.count { self = invalid(); return }
     complexes.sort { $0.segment < $1.segment }
     units.sort { $0.offset < $1.offset }
-    self = FirmwareIortSet(units: units, rootComplexes: complexes, valid: true)
+    self = FirmwareIortSet(
+      units: units, rootComplexes: complexes, namedComponents: namedComponents, valid: true)
   }
 }
