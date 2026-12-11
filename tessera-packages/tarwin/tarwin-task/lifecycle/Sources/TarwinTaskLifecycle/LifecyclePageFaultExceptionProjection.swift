@@ -12,8 +12,9 @@ import TarwinTaskCore
 /// Backing failure is deliberately not squeezed into `.unmappedPage` or
 /// `.permission`: the mapping and access rights may both be valid while the
 /// pager, signature, decompression or swap owner failed to supply the page.
-/// Preserving that distinction lets the machine composition choose its
-/// termination/crash path without falsely accusing user access rights.
+/// Preserving that distinction lets the machine composition route the trap to
+/// `ProcessExecutionLifecycle.terminateForBackingFailure`, whose crash cause
+/// is `memoryError`, without falsely accusing user access rights.
 @safe
 public enum LifecyclePageFaultExceptionProjection {
   public enum Decision: Equatable, Sendable {

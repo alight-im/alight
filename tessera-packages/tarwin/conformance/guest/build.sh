@@ -98,7 +98,9 @@ tarwin-mm/Sources/TarwinMM
 tarwin-task/Sources/TarwinTaskCore
 tarwin-hv/Sources/TarwinHV
 tarwin-probe/Sources/TarwinProbe
+tarwin-probe/Sources/TarwinProbeSecurity
 tarwin-probe/Sources/TarwinProbeEntries
+tarwin-probe/verified/Sources/TarwinProbeVerified
 tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
 tarwin-device/Sources/TarwinIoCompletion
@@ -177,6 +179,40 @@ probe_image() {
     [ -s "$dir/probe-$name.inc" ] || {
         echo "build.sh: the probe compiler reported no entry for $name" >&2; exit 1; }
 }
+# Compile the signed native probe fixture for $arch. The signed output is
+# the exact canonical-ELF-plus-detached-hybrid-signature byte string a
+# Probe.attach call carries; the public keys are the compile service's
+# concatenated Ed25519 and ML-DSA-65 identity halves in verification order.
+# The seed is evidence material of this build only and is erased after use.
+signed_probe_image() {
+    if [ -s "$dir/probe-signed.wire" ] && [ -s "$dir/probe-signed.keys" ] \
+        && ! newer "$dir/probe-signed.wire" "$here/probes/signed.swift" \
+            "$probe_compiler/Sources" "$probe_compiler/kit" \
+            "$probe_compiler/Package.swift" \
+            "$root/tarwin-probe/Sources/TarwinProbe" \
+            "$root/tarwin-probe/Sources/TarwinProbeSecurity" \
+            "$root/tarwin-security/Sources/TarwinSecurity" "$here/build.sh"; then
+        return 0
+    fi
+    rm -f "$dir/probe-signed.wire" "$dir/probe-signed.keys" "$dir/probe-signed.bin"
+    (umask 077; dd if=/dev/urandom of="$dir/probe-signed-seed" bs=32 count=1 2>/dev/null)
+    if ! report=$(tarwin_conformance_swiftq "$probe_build" --architecture "$arch" \
+        --hook tracepoint --kit "$probe_compiler/kit/ProbeKit.swift" \
+        --map array:64:8 --map ring:1024:16 --map hash:1024:24 \
+        --signed-output "$dir/probe-signed.wire" \
+        --device-seed "$dir/probe-signed-seed" \
+        --hook-identifier 77 --train 26.11.1 --hardening minimum \
+        --public-keys-output "$dir/probe-signed.keys" \
+        --output "$dir/probe-signed.bin" "$here/probes/signed.swift"); then
+        rm -f "$dir/probe-signed-seed"
+        echo "build.sh: the signed probe fixture did not compile" >&2
+        exit 1
+    fi
+    rm -f "$dir/probe-signed-seed"
+    [ -s "$dir/probe-signed.wire" ] && [ -s "$dir/probe-signed.keys" ] || {
+        echo "build.sh: the probe compiler did not emit the signed fixture" >&2; exit 1; }
+}
+
 # The observing probe for one hook: its name, its hook and the hook's lanes.
 record_image() {
     sed "s/let lanes = 4 /let lanes = $3 /" "$here/probes/record.swift" \
@@ -259,6 +295,18 @@ drivers/virtio/Sources/VirtioBlockService" ;;
                 done
                 [ $# -gt 0 ] || {
                     echo "build.sh: tarwin-net names no kernel-profile files" >&2; exit 1; } ;;
+            TarwinProbeVerified)
+                # Authenticate-then-inspect is dependency-closed in these
+                # files. The rest of the verified package composes kernel
+                # boot/object storage and is not needed by the guest's signed
+                # native-probe evidence.
+                set -- \
+                    "$root/$path/Blake3.swift" \
+                    "$root/$path/Verification.swift" \
+                    "$root/$path/StorageLayout.swift" \
+                    "$root/$path/TrapRepair.swift" \
+                    "$root/$path/CanonicalImage.swift" \
+                    "$root/$path/Admission.swift" ;;
             VirtioGuest|VirtioBlockService)
                 # Two modules of one package: `package` declarations cross.
                 packageflags="-package-name virtio" ;;
@@ -322,6 +370,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     probe_image route packet "$here/probes/route.swift"
     probe_image deliver endpoint "$here/probes/deliver.swift"
     probe_image trivial tracepoint "$here/probes/trivial.swift"
+    signed_probe_image
     record_image tracepoint tracepoint 5
     record_image entry entry 7
     record_image exit exit 8
@@ -334,6 +383,9 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     # shellcheck disable=SC2086
     tarwin_conformance_swiftq "$clang" -target "$target" $asmflags -I "$dir" \
         -c "$here/boot/probe-fixture.S" -o "$dir/probe-fixture.o"
+    # shellcheck disable=SC2086
+    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags -I "$dir" \
+        -c "$here/boot/signed-probe-fixture.S" -o "$dir/signed-probe-fixture.o"
     # shellcheck disable=SC2086
     tarwin_conformance_swiftq "$clang" -target "$target" $asmflags \
         -c "$root/tarwin-probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$dir/probe-enter.o"
@@ -354,7 +406,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     done
     tarwin_conformance_swiftq "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
         -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/probe-fixture.o" \
-        "$dir/probe-enter.o" "$dir/debug-stop.o" "$dir/storage-fixture.o" \
+        "$dir/signed-probe-fixture.o" "$dir/probe-enter.o" "$dir/debug-stop.o" "$dir/storage-fixture.o" \
         "$dir/trfs-aes-X64.o" "$dir/trfs-aes-Aarch64.o" "$dir/trfs-aes-Rv64.o" \
         "$dir/GuestMain.o" "$dir/GuestRuntime.o"
     # Publish atomically: the adapter hashes the image before and after a run.

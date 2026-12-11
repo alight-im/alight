@@ -167,7 +167,8 @@ extension KernelMutex {
   private borrowing func finishBlockingAdmission<M: MutexBlockingMachine>(
     _ result: MutexAcquireResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingAcquireEnd {
     switch result {
     case .acquired: return .acquired
@@ -181,12 +182,12 @@ extension KernelMutex {
         // correctly matched this exact ticket therefore already owns the lock.
         return .acquired
       case .timeout:
-        let removed = cancel(ticket) { state in
+        let removed = cancel(pause: pause, ticket) { state in
           machine.publishMutexInheritance(state)
         }
         return removed ? .timeout : .acquired
       case .cancelled:
-        let removed = cancel(ticket) { state in
+        let removed = cancel(pause: pause, ticket) { state in
           machine.publishMutexInheritance(state)
         }
         return removed ? .cancelled : .acquired
@@ -199,6 +200,7 @@ extension KernelMutex {
     _ result: MutexAcquireResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingAcquireEnd {
@@ -213,12 +215,14 @@ extension KernelMutex {
         return .acquired
       case .timeout:
         let removed = cancelInterrupts(
+          pause: pause,
           ticket,
           publishInheritance: { state in machine.publishMutexInheritance(state) },
           mask: mask, restore: restore)
         return removed ? .timeout : .acquired
       case .cancelled:
         let removed = cancelInterrupts(
+          pause: pause,
           ticket,
           publishInheritance: { state in machine.publishMutexInheritance(state) },
           mask: mask, restore: restore)
@@ -248,7 +252,8 @@ extension KernelMutex {
     let admission = lock(
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause)
-    return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
+    return finishBlockingAdmission(
+      admission, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe admission and cancellation form of `lockBlocking`. The
@@ -270,7 +275,7 @@ extension KernelMutex {
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause, mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      admission, deadline: deadline, machine: &machine,
+      admission, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -290,7 +295,8 @@ extension KernelMutex {
     let admission = lockParavirtual(
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause, paravirtualOwner: paravirtualOwner)
-    return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
+    return finishBlockingAdmission(
+      admission, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `lockBlockingParavirtual`.
@@ -312,7 +318,7 @@ extension KernelMutex {
       ownerRunning: ownerRunning, pause: pause, mask: mask, restore: restore,
       paravirtualOwner: paravirtualOwner)
     return finishBlockingAdmissionInterrupts(
-      admission, deadline: deadline, machine: &machine,
+      admission, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -335,7 +341,8 @@ extension KernelMutex {
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause, paravirtualOwner: paravirtualOwner,
       yieldToOwner: yieldToOwner)
-    return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
+    return finishBlockingAdmission(
+      admission, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `lockBlockingParavirtualYield`.
@@ -358,7 +365,7 @@ extension KernelMutex {
       ownerRunning: ownerRunning, pause: pause, mask: mask, restore: restore,
       paravirtualOwner: paravirtualOwner, yieldToOwner: yieldToOwner)
     return finishBlockingAdmissionInterrupts(
-      admission, deadline: deadline, machine: &machine,
+      admission, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -368,9 +375,10 @@ extension KernelMutex {
   @_semantics("tarwin.context.any")
   public borrowing func unlockBlocking<M: MutexBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M
   ) -> MutexUnlockResult {
-    let result = unlock(thread: thread)
+    let result = unlock(pause: pause, thread: thread)
     if case .handedOff(let handoff) = result { machine.wakeMutex(handoff) }
     return result
   }
@@ -382,11 +390,13 @@ extension KernelMutex {
   @_semantics("tarwin.context.any")
   public borrowing func unlockBlockingInterrupts<M: MutexBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> MutexUnlockResult {
-    let result = unlockInterrupts(thread: thread, mask: mask, restore: restore)
+    let result = unlockInterrupts(
+      pause: pause, thread: thread, mask: mask, restore: restore)
     if case .handedOff(let handoff) = result { machine.wakeMutex(handoff) }
     return result
   }
@@ -400,6 +410,12 @@ extension KernelMutex {
 /// publications. `wakeRw` can be invoked inside the reader-writer state gate
 /// because the primitive freezes inheritance evidence there; it therefore has
 /// the same bounded non-sleeping contract as `publishRwInheritance`.
+///
+/// The blocking forms also forward the caller's bounded architecture `pause`
+/// to every reader-writer state-gate entry, including timeout or cancellation
+/// resolution after the park. This hint shapes only gate compare-exchange or
+/// owner-ticket retries; the sleeping ownership wait itself is the machine's
+/// park and must never be hidden inside the pause closure.
 public protocol RwLockBlockingMachine: ~Copyable {
   @_semantics("tarwin.context.any")
   mutating func parkRw(_ ticket: RwTicket, kind: RwWaitKind, deadline: UInt64) -> BlockingParkEnd
@@ -417,7 +433,8 @@ extension KernelRwLock {
     _ result: RwAcquireResult,
     kind: RwWaitKind,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingAcquireEnd {
     switch result {
     case .acquired: return .acquired
@@ -429,12 +446,14 @@ extension KernelRwLock {
         return .acquired
       case .timeout:
         let removed = cancel(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) })
         return removed ? .timeout : .acquired
       case .cancelled:
         let removed = cancel(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) })
@@ -449,6 +468,7 @@ extension KernelRwLock {
     kind: RwWaitKind,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingAcquireEnd {
@@ -462,6 +482,7 @@ extension KernelRwLock {
         return .acquired
       case .timeout:
         let removed = cancelInterrupts(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) },
@@ -469,6 +490,7 @@ extension KernelRwLock {
         return removed ? .timeout : .acquired
       case .cancelled:
         let removed = cancelInterrupts(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) },
@@ -487,14 +509,16 @@ extension KernelRwLock {
     thread: UInt64,
     context: UInt64,
     precedence: UInt32,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingAcquireEnd {
     let admission = readLock(
+      pause: pause,
       thread: thread, context: context, precedence: precedence,
       donate: { donation in machine.donateRw(donation) })
     return finishBlockingAdmission(
-      admission, kind: .read, deadline: deadline, machine: &machine)
+      admission, kind: .read, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe shared blocking acquisition.
@@ -503,17 +527,19 @@ extension KernelRwLock {
     thread: UInt64,
     context: UInt64,
     precedence: UInt32,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingAcquireEnd {
     let admission = readLockInterrupts(
+      pause: pause,
       thread: thread, context: context, precedence: precedence,
       donate: { donation in machine.donateRw(donation) },
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      admission, kind: .read, deadline: deadline, machine: &machine,
+      admission, kind: .read, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -524,14 +550,16 @@ extension KernelRwLock {
     thread: UInt64,
     context: UInt64,
     precedence: UInt32,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingAcquireEnd {
     let admission = writeLock(
+      pause: pause,
       thread: thread, context: context, precedence: precedence,
       donate: { donation in machine.donateRw(donation) })
     return finishBlockingAdmission(
-      admission, kind: .write, deadline: deadline, machine: &machine)
+      admission, kind: .write, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe exclusive blocking acquisition.
@@ -540,17 +568,19 @@ extension KernelRwLock {
     thread: UInt64,
     context: UInt64,
     precedence: UInt32,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingAcquireEnd {
     let admission = writeLockInterrupts(
+      pause: pause,
       thread: thread, context: context, precedence: precedence,
       donate: { donation in machine.donateRw(donation) },
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      admission, kind: .write, deadline: deadline, machine: &machine,
+      admission, kind: .write, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -558,7 +588,8 @@ extension KernelRwLock {
   private borrowing func finishBlockingUpgrade<M: RwLockBlockingMachine>(
     _ result: RwUpgradeResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingUpgradeEnd {
     switch result {
     case .upgraded: return .acquired
@@ -571,12 +602,14 @@ extension KernelRwLock {
         return .acquired
       case .timeout:
         let removed = cancel(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) })
         return removed ? .timeout : .acquired
       case .cancelled:
         let removed = cancel(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) })
@@ -590,6 +623,7 @@ extension KernelRwLock {
     _ result: RwUpgradeResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingUpgradeEnd {
@@ -604,6 +638,7 @@ extension KernelRwLock {
         return .acquired
       case .timeout:
         let removed = cancelInterrupts(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) },
@@ -611,6 +646,7 @@ extension KernelRwLock {
         return removed ? .timeout : .acquired
       case .cancelled:
         let removed = cancelInterrupts(
+          pause: pause,
           ticket,
           wake: { wake in machine.wakeRw(wake) },
           publishInheritance: { state in machine.publishRwInheritance(state) },
@@ -629,14 +665,17 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func upgradeReadBlocking<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingUpgradeEnd {
     let admission = upgradeRead(
+      pause: pause,
       thread: thread,
       donate: { donation in machine.donateRw(donation) },
       publishInheritance: { state in machine.publishRwInheritance(state) })
-    return finishBlockingUpgrade(admission, deadline: deadline, machine: &machine)
+    return finishBlockingUpgrade(
+      admission, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe blocking conversion. The primitive's admission and later
@@ -645,18 +684,20 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func upgradeReadBlockingInterrupts<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingUpgradeEnd {
     let admission = upgradeReadInterrupts(
+      pause: pause,
       thread: thread,
       donate: { donation in machine.donateRw(donation) },
       publishInheritance: { state in machine.publishRwInheritance(state) },
       mask: mask, restore: restore)
     return finishBlockingUpgradeInterrupts(
-      admission, deadline: deadline, machine: &machine,
+      admission, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -666,9 +707,10 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func unlockReadBlocking<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M
   ) -> RwUnlockResult {
-    unlockRead(thread: thread) { wake in machine.wakeRw(wake) }
+    unlockRead(pause: pause, thread: thread) { wake in machine.wakeRw(wake) }
   }
 
   /// Interrupt-safe shared release. As in the primitive, grant publication is
@@ -677,11 +719,13 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func unlockReadBlockingInterrupts<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> RwUnlockResult {
     unlockReadInterrupts(
+      pause: pause,
       thread: thread,
       wake: { wake in machine.wakeRw(wake) },
       mask: mask, restore: restore)
@@ -692,9 +736,10 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func unlockWriteBlocking<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M
   ) -> RwUnlockResult {
-    unlockWrite(thread: thread) { wake in machine.wakeRw(wake) }
+    unlockWrite(pause: pause, thread: thread) { wake in machine.wakeRw(wake) }
   }
 
   /// Interrupt-safe exclusive release with the same publication placement as
@@ -702,11 +747,13 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func unlockWriteBlockingInterrupts<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> RwUnlockResult {
     unlockWriteInterrupts(
+      pause: pause,
       thread: thread,
       wake: { wake in machine.wakeRw(wake) },
       mask: mask, restore: restore)
@@ -721,9 +768,11 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func downgradeWriteBlocking<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M
   ) -> RwDowngradeResult {
     downgradeWrite(
+      pause: pause,
       thread: thread,
       wake: { wake in machine.wakeRw(wake) },
       publishInheritance: { state in machine.publishRwInheritance(state) })
@@ -736,11 +785,13 @@ extension KernelRwLock {
   @_semantics("tarwin.context.any")
   public borrowing func downgradeWriteBlockingInterrupts<M: RwLockBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> RwDowngradeResult {
     downgradeWriteInterrupts(
+      pause: pause,
       thread: thread,
       wake: { wake in machine.wakeRw(wake) },
       publishInheritance: { state in machine.publishRwInheritance(state) },

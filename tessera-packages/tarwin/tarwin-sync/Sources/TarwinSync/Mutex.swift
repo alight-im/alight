@@ -160,6 +160,16 @@ public enum MutexUnlockResult: Equatable {
 /// can be interrupt-driven. Where interrupt context can enter the same mutex,
 /// use the `Interrupts` forms of every gate-protected operation; the unmasked
 /// forms are for callers that already hold outer interrupt exclusion.
+///
+/// The caller's bounded architecture `pause` has two narrow uses. During
+/// adaptive acquisition it shapes the bounded owner-word spin exactly as the
+/// acquisition contracts describe. In every ownership-moving operation it is
+/// also forwarded to the short internal state gate and therefore runs only
+/// for lost ticket admission or owner-ticket retries there. It never runs on
+/// an uncontended gate fast path, never represents scheduler parking and
+/// cannot change FIFO handoff. Interrupt forms run the gate use inside the
+/// caller's mask, so the closure remains bounded, non-sleeping, non-faulting,
+/// non-allocating fixed work.
 public struct KernelMutex: ~Copyable {
   private let ownerWord = Atomic<UInt64>(0)
   private let ownerBaseContext = Atomic<UInt64>(0)
@@ -316,9 +326,10 @@ public struct KernelMutex: ~Copyable {
 
   @_semantics("tarwin.context.any")
   private borrowing func finishLock(
-    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int
+    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int,
+    pause: () -> Void
   ) -> MutexAcquireResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = lockCritical(
       thread: thread, context: context, precedence: precedence, orderContext: orderContext)
     gate.unlock()
@@ -333,9 +344,10 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   private borrowing func finishLockInterrupts(
     thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int,
+    pause: () -> Void,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> MutexAcquireResult {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = lockCritical(
       thread: thread, context: context, precedence: precedence, orderContext: orderContext)
     gate.unlockInterrupts(interruptTicket, restore: restore)
@@ -367,10 +379,11 @@ public struct KernelMutex: ~Copyable {
   /// `thread` and `context` follow `lock`'s validation.
   @_semantics("tarwin.context.any")
   public borrowing func tryLock(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32
   ) -> MutexTryAcquireResult {
     guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = tryLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
       if result == .acquired { LockOrderDebug.hold(lockClass) }
@@ -384,11 +397,12 @@ public struct KernelMutex: ~Copyable {
   /// the same CPU, so the architecture mask wraps exactly that gate section.
   @_semantics("tarwin.context.any")
   public borrowing func tryLockInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> MutexTryAcquireResult {
     guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
       if result == .acquired { LockOrderDebug.hold(lockClass) }
@@ -465,7 +479,7 @@ public struct KernelMutex: ~Copyable {
     adaptiveSpinArchitectural(ownerRunning: ownerRunning, pause: pause)
     return finishLock(
       thread: thread, context: context, precedence: precedence,
-      orderContext: admission.orderContext)
+      orderContext: admission.orderContext, pause: pause)
   }
 
   /// Acquire with steal-time owner evidence but no directed-yield interface.
@@ -485,7 +499,7 @@ public struct KernelMutex: ~Copyable {
       yieldToOwner: { _ in }, yieldAvailable: false, pause: pause)
     return finishLock(
       thread: thread, context: context, precedence: precedence,
-      orderContext: admission.orderContext)
+      orderContext: admission.orderContext, pause: pause)
   }
 
   /// Acquire with steal-time owner evidence and the detected directed-yield
@@ -505,7 +519,7 @@ public struct KernelMutex: ~Copyable {
       yieldToOwner: yieldToOwner, yieldAvailable: true, pause: pause)
     return finishLock(
       thread: thread, context: context, precedence: precedence,
-      orderContext: admission.orderContext)
+      orderContext: admission.orderContext, pause: pause)
   }
 
   /// Interrupt-safe acquisition. The architecture mask starts immediately
@@ -528,7 +542,7 @@ public struct KernelMutex: ~Copyable {
     adaptiveSpinArchitectural(ownerRunning: ownerRunning, pause: pause)
     return finishLockInterrupts(
       thread: thread, context: context, precedence: precedence,
-      orderContext: admission.orderContext, mask: mask, restore: restore)
+      orderContext: admission.orderContext, pause: pause, mask: mask, restore: restore)
   }
 
   /// Interrupt-safe acquisition with steal-time evidence but no directed
@@ -547,7 +561,7 @@ public struct KernelMutex: ~Copyable {
       yieldToOwner: { _ in }, yieldAvailable: false, pause: pause)
     return finishLockInterrupts(
       thread: thread, context: context, precedence: precedence,
-      orderContext: admission.orderContext, mask: mask, restore: restore)
+      orderContext: admission.orderContext, pause: pause, mask: mask, restore: restore)
   }
 
   /// Interrupt-safe acquisition with steal-time evidence and the detected
@@ -568,7 +582,7 @@ public struct KernelMutex: ~Copyable {
       yieldToOwner: yieldToOwner, yieldAvailable: true, pause: pause)
     return finishLockInterrupts(
       thread: thread, context: context, precedence: precedence,
-      orderContext: admission.orderContext, mask: mask, restore: restore)
+      orderContext: admission.orderContext, pause: pause, mask: mask, restore: restore)
   }
 
   @_semantics("tarwin.context.any")
@@ -748,11 +762,12 @@ public struct KernelMutex: ~Copyable {
   /// re-enter this lock, sleep, fault or allocate in the kernel path.
   @_semantics("tarwin.context.any")
   public borrowing func cancel(
+    pause: () -> Void = {},
     _ ticket: MutexTicket,
     publishInheritance: (MutexOwnerState) -> Void = { _ in }
   ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
-    gate.lock()
+    gate.lock(pause: pause)
     let cancelled = cancelLocked(ticket, publishInheritance: publishInheritance)
     gate.unlock()
     return cancelled
@@ -765,12 +780,13 @@ public struct KernelMutex: ~Copyable {
   /// restored only after the gate is released.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: MutexTicket,
     publishInheritance: (MutexOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let cancelled = cancelLocked(ticket, publishInheritance: publishInheritance)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return cancelled
@@ -811,8 +827,10 @@ public struct KernelMutex: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public borrowing func unlock(thread: UInt64) -> MutexUnlockResult {
-    gate.lock()
+  public borrowing func unlock(
+    pause: () -> Void = {}, thread: UInt64
+  ) -> MutexUnlockResult {
+    gate.lock(pause: pause)
     let result = unlockLocked(thread: thread)
     gate.unlock()
     return result
@@ -824,10 +842,11 @@ public struct KernelMutex: ~Copyable {
   /// interrupted owner on the same CPU.
   @_semantics("tarwin.context.any")
   public borrowing func unlockInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> MutexUnlockResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = unlockLocked(thread: thread)
     gate.unlockInterrupts(ticket, restore: restore)
     return result

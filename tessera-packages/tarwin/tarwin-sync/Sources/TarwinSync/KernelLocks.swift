@@ -22,7 +22,7 @@ struct TicketSpin: ~Copyable, Sendable {
   // section is the later owner-ticket load. Wrapping is exact because ticket
   // and owner use the same modular number space.
   @_semantics("tarwin.context.any")
-  private borrowing func claimTicket() -> UInt64 {
+  private borrowing func claimTicket(pause: () -> Void = {}) -> UInt64 {
     while true {
       let ticket = nextTicket.load(ordering: .relaxed)
       if nextTicket.compareExchange(
@@ -30,6 +30,10 @@ struct TicketSpin: ~Copyable, Sendable {
       ).exchanged {
         return ticket
       }
+      // Losing the admission compare-exchange is contention even though this
+      // caller does not yet own a ticket. The pause cannot change FIFO order:
+      // ticket order still comes solely from the successful compare-exchange.
+      pause()
     }
   }
 
@@ -46,14 +50,17 @@ struct TicketSpin: ~Copyable, Sendable {
     lock(pause: {})
   }
 
-  /// FIFO acquisition with the caller's architecture relaxation hint in the
-  /// waiting loop. `pause` runs only after this caller already owns a ticket
-  /// and has observed that an earlier ticket owns the lock; it is never called
-  /// on the immediate acquisition path. It must be bounded, non-sleeping and
-  /// must not release interrupts or enter another synchronization primitive.
+  /// FIFO acquisition with the caller's architecture relaxation hint in
+  /// contended waiting. `pause` runs after a lost ticket-admission
+  /// compare-exchange or after this caller owns a ticket and observes that an
+  /// earlier ticket owns the lock. Admission itself is pause-free when the
+  /// first admission compare-exchange succeeds; that success says nothing
+  /// about whether an earlier owner already holds the lock. The hint must be
+  /// bounded, non-sleeping and must not release interrupts or enter another
+  /// synchronization primitive.
   @_semantics("tarwin.context.any")
   borrowing func lock(pause: () -> Void) {
-    let ticket = claimTicket()
+    let ticket = claimTicket(pause: pause)
     while ownerTicket.load(ordering: .acquiring) != ticket { pause() }
   }
 
@@ -128,10 +135,12 @@ public struct KernelSpinLock: ~Copyable, Sendable {
     tickets.lock()
   }
 
-  /// FIFO acquisition with the caller's architecture relaxation hint in the
-  /// waiting loop. The hint is not invoked when the ticket is immediately
-  /// owned, and it never changes FIFO order: it only shapes how this CPU
-  /// waits for earlier tickets. Use the architecture's bounded spin hint
+  /// FIFO acquisition with the caller's architecture relaxation hint in
+  /// contended waiting. Admission itself is pause-free when the first ticket
+  /// admission compare-exchange succeeds, and the hint never changes FIFO
+  /// order: admission order still comes only from the successful
+  /// compare-exchange, while the hint shapes both a lost admission retry and
+  /// waiting for earlier tickets. Use the architecture's bounded spin hint
   /// (`pause`, `yield` or the exact machine no-op where none exists).
   @_semantics("tarwin.context.any")
   public borrowing func lock(pause: () -> Void) {
@@ -166,10 +175,11 @@ public struct KernelSpinLock: ~Copyable, Sendable {
   }
 
   /// Interrupt-masking FIFO acquisition with the architecture relaxation
-  /// hint inside the masked waiting loop. The mask is taken before the ticket
-  /// claim, so a same-CPU interrupt cannot enter between mask and claim; the
-  /// pause runs with interrupts masked and therefore must be exactly the
-  /// architecture's non-sleeping hint, never a yield that re-enables them.
+  /// hint inside the masked contention loops. The mask is taken before the
+  /// ticket claim, so a same-CPU interrupt cannot enter between mask and
+  /// claim; the pause runs with interrupts masked and therefore must be
+  /// exactly the architecture's non-sleeping hint, never a yield that
+  /// re-enables them.
   @_semantics("tarwin.context.any")
   public borrowing func lockInterrupts(
     mask: () -> UInt64, pause: () -> Void

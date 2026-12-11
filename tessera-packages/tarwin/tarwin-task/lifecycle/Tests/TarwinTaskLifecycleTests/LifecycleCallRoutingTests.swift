@@ -129,12 +129,13 @@ final class LifecycleCallRoutingTests: XCTestCase {
         task: task,
         object: LifecycleThreadObjects(),
         launch: launch,
-        processDefaultStackSize: 1024 * 1024), task, launch)
+        processDefaultStackSize: 1024 * 1024,
+        threadSpawnISA: .aarch64), task, launch)
   }
 
   func testThreadYieldReachesTheTaskContext() {
     var (calls, task, _) = makeCalls()
-    var words: [UInt64] = []
+    let words: [UInt64] = []
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.threadYield, words: buffer)
     }
@@ -144,7 +145,7 @@ final class LifecycleCallRoutingTests: XCTestCase {
 
   func testProcessLaunchIsPartOfTheLifecycleSurface() {
     var (calls, _, launch) = makeCalls()
-    var words: [UInt64] = [11, 0, 22, 33]
+    let words: [UInt64] = [11, 0, 22, 33]
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processLaunch, words: buffer)
     }
@@ -178,7 +179,7 @@ final class LifecycleCallRoutingTests: XCTestCase {
 
   func testCrashReporterIsPartOfTheLifecycleSurface() {
     var (calls, task, _) = makeCalls()
-    var words: [UInt64] = [77]
+    let words: [UInt64] = [77]
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.crashSetReporter, words: buffer)
     }
@@ -189,7 +190,7 @@ final class LifecycleCallRoutingTests: XCTestCase {
 
   func testUnownedNumberFailsClosedWithoutTouchingContexts() {
     var (calls, task, launch) = makeCalls()
-    var words: [UInt64] = [1, 2, 3, 4]
+    let words: [UInt64] = [1, 2, 3, 4]
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.memoryCreate, words: buffer)
     }

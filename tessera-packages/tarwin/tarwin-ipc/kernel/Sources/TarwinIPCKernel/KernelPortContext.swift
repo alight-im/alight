@@ -462,7 +462,7 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
   @_semantics("tarwin.context.any")
   private func unblockCompletion(waiter: UInt64) {
     guard waiter != 0, let waits = unsafe completionWaits,
-      var boundary = calls.machine as? any PortCompletionLendingMachine
+      let boundary = calls.machine as? any PortCompletionLendingMachine
     else { return }
     _ = boundary.withPropagation { graph, baseClass, apply in
       unsafe waits.pointee.unblock(
@@ -488,7 +488,7 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
     let koid = unsafe port.pointee.koid
     var lendingWaiter: UInt64 = 0
     if let waits = unsafe completionWaits,
-      var boundary = calls.machine as? any PortCompletionLendingMachine
+      let boundary = calls.machine as? any PortCompletionLendingMachine
     {
       let waiter = boundary.thread
       // A composition that promised completion lending cannot represent an

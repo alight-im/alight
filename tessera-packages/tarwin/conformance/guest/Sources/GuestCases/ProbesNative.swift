@@ -1,8 +1,11 @@
 import GuestPlatform
 import GuestSuite
 import Synchronization
+import TarwinObject
 import TarwinProbe
 import TarwinProbeEntries
+import TarwinProbeVerified
+import TarwinSyscall
 
 // On-target cases of the §34.1 Probes suite that enter compiled probes
 // (§27.2 rules 3 and 4). build.sh has the probe compiler verify and link
@@ -54,6 +57,13 @@ public func guestProbeCurrentFrame() -> UnsafeMutableRawPointer? {
 private let kernelCpus: UInt64 = 4
 private let guardBytes = 64
 private let guardByte: UInt8 = 0xa5
+// Compiler-linked probes carry kernel stack-protector frame checks. The
+// guard is a boot secret in a real kernel; this conformance image is not a
+// production secret boundary, so it uses the same fixed nonzero low-byte-zero
+// value as the native probe harness. The failure address is never expected
+// to be reached; reaching it means the frame check itself has fired.
+private let probeVectorStackGuard: UInt64 = 0x5441_5257_494e_0000
+private let probeVectorStackFailure: UInt64 = 0x7000
 
 /// Heap blocks of one case, returned together.
 private struct Blocks {
@@ -223,7 +233,9 @@ private func mapText(_ blocks: inout Blocks, _ which: Compiled) -> MappedText? {
   let bytes = Int(probe.end &- probe.text)
   let mapped = blocks.take(page &+ (bytes &+ page &- 1) / page &* page, alignment: page)
   let vector = UnsafeMutableRawBufferPointer(rebasing: mapped[0..<page])
-  guard ProbeHelperVector.fill(vector, entry: probeHelperEntryAddress),
+  guard ProbeHelperVector.fill(
+    vector, stackGuard: probeVectorStackGuard, stackFailure: probeVectorStackFailure,
+    entry: probeHelperEntryAddress),
     let text = mapped.baseAddress.map({ $0 + page })
   else { return nil }
   text.copyMemory(from: first, byteCount: bytes)
@@ -707,24 +719,35 @@ private func helperIsolation(_ checks: inout Observations) {
     return
   }
 
-  // The helper vector holds the helpers' entries and nothing else.
+  // The helper vector holds the helpers' entries, the frame-check guard and
+  // failure entry, and nothing else.
   var vectorExact = true
   var slot: UInt64 = 0
   while slot < ProbeHelperVector.pageBytes / 8 {
     let word = filter.vector.loadUnaligned(fromByteOffset: Int(slot &* 8), as: UInt64.self)
     if let helper = ProbeHelper(rawValue: slot) {
       if word == 0 || word != probeHelperEntryAddress(helper) { vectorExact = false }
+    } else if slot == ProbeHelperVector.guardSlot {
+      if word != probeVectorStackGuard { vectorExact = false }
+    } else if slot == ProbeHelperVector.failureSlot {
+      if word != probeVectorStackFailure { vectorExact = false }
     } else if word != 0 {
       vectorExact = false
     }
     slot &+= 1
   }
-  checks.expect(vectorExact, "the helper vector holds each helper's entry and is otherwise zero")
+  checks.expect(
+    vectorExact,
+    "the helper vector holds each helper and frame-check entry exactly and is otherwise zero")
   let page = blocks.take(Int(ProbeHelperVector.pageBytes))
   checks.expect(
-    !ProbeHelperVector.fill(page, entry: { $0 == .ringEmit ? 0 : 1 })
+    !ProbeHelperVector.fill(
+      page, stackGuard: probeVectorStackGuard, stackFailure: probeVectorStackFailure,
+      entry: { $0 == .ringEmit ? 0 : 1 })
       && !ProbeHelperVector.fill(
-        UnsafeMutableRawBufferPointer(rebasing: page[0..<64]), entry: { _ in 1 }),
+        UnsafeMutableRawBufferPointer(rebasing: page[0..<64]),
+        stackGuard: probeVectorStackGuard, stackFailure: probeVectorStackFailure,
+        entry: { _ in 1 }),
     "a vector with a helper missing, or of another size, is not filled")
 
   // The compiled filter decides from its context lanes and the packet.
@@ -1588,6 +1611,611 @@ private func overhead(_ checks: inout Observations, figures: inout Figures) {
   checks.completeSegment(0)
 }
 
+// MARK: probes.signed-native and probes.resource
+
+@_silgen_name("guest_signed_probe_wire") nonisolated(unsafe) private var signedProbeWireStart: UInt8
+@_silgen_name("guest_signed_probe_wire_end") nonisolated(unsafe) private var signedProbeWireEnd: UInt8
+@_silgen_name("guest_signed_probe_keys") nonisolated(unsafe) private var signedProbeKeysStart: UInt8
+@_silgen_name("guest_signed_probe_keys_end") nonisolated(unsafe) private var signedProbeKeysEnd: UInt8
+
+private func fixtureBytes(_ start: UnsafePointer<UInt8>, _ end: UnsafePointer<UInt8>)
+  -> UnsafeRawBufferPointer
+{
+  UnsafeRawBufferPointer(start: UnsafeRawPointer(start), count: end - start)
+}
+
+/// The immutable resident `Probe.attach` wire emitted by the probe compiler.
+private func signedProbeWire() -> UnsafeRawBufferPointer {
+  fixtureBytes(&signedProbeWireStart, &signedProbeWireEnd)
+}
+
+/// The compile service's public identity halves, Ed25519 first and ML-DSA-65
+/// second, exactly as verification consumes them.
+private func signedProbeKeys() -> UnsafeRawBufferPointer {
+  fixtureBytes(&signedProbeKeysStart, &signedProbeKeysEnd)
+}
+
+private func signedProbeImageBytes() -> UnsafeRawBufferPointer? {
+  splitProbeAttachWire(signedProbeWire())?.image
+}
+
+private func guestProbeArchitecture() -> ProbeArchitecture {
+  #if arch(arm64)
+    return .aarch64
+  #elseif arch(x86_64)
+    return .x64
+  #else
+    return .rv64
+  #endif
+}
+
+private let signedProbeTrain = ProbeTrainVersion(year: 26, month: 11, week: 1)
+private let signedProbeHookIdentifier: UInt64 = 77
+// The compile service's public-identity output is exactly the Ed25519 public
+// key followed by the ML-DSA-65 public key.
+private let signedEd25519PublicKeyBytes = 32
+private let signedMLDSA65PublicKeyBytes = 1952
+private let signedPublicIdentityBytes = signedEd25519PublicKeyBytes + signedMLDSA65PublicKeyBytes
+
+nonisolated(unsafe) private var signedTrustLocal = true
+nonisolated(unsafe) private var signedTrustKeyRevoked = false
+nonisolated(unsafe) private var signedTrustImageRevoked = false
+nonisolated(unsafe) private var signedTrustTrainAvailable = true
+
+private func resetSignedTrust() {
+  signedTrustLocal = true
+  signedTrustKeyRevoked = false
+  signedTrustImageRevoked = false
+  signedTrustTrainAvailable = true
+}
+
+/// Immutable trust evidence for the compiler-signed fixture. The public-key
+/// bytes are in read-only kernel memory; revocations and train availability
+/// are varied only between complete verification attempts so each attempt
+/// still reads one consistent admission snapshot.
+private struct SignedProbeTrust: ProbeVerificationTrust {
+  func probeEd25519PublicKey() -> UnsafeRawBufferPointer {
+    let keys = signedProbeKeys()
+    guard keys.count == signedPublicIdentityBytes, let base = keys.baseAddress else {
+      return UnsafeRawBufferPointer(start: nil, count: 0)
+    }
+    return UnsafeRawBufferPointer(start: base, count: signedEd25519PublicKeyBytes)
+  }
+
+  func probeMLDSA65PublicKey() -> UnsafeRawBufferPointer {
+    let keys = signedProbeKeys()
+    guard keys.count == signedPublicIdentityBytes, let base = keys.baseAddress else {
+      return UnsafeRawBufferPointer(start: nil, count: 0)
+    }
+    return UnsafeRawBufferPointer(
+      start: base + signedEd25519PublicKeyBytes, count: signedMLDSA65PublicKeyBytes)
+  }
+
+  func probeDeviceKeyIsLocal() -> Bool { signedTrustLocal }
+  func probeDeviceKeyRevoked() -> Bool { signedTrustKeyRevoked }
+  func probeImageRevoked(_ identifier: ProbeBuildIdentifier) -> Bool {
+    signedTrustImageRevoked
+  }
+  func probeAdmissionTrain() -> ProbeTrainVersion? {
+    signedTrustTrainAvailable ? signedProbeTrain : nil
+  }
+  func probeAdmissionFacts(image identifier: ProbeBuildIdentifier) -> ProbeAdmissionFacts? {
+    guard signedTrustTrainAvailable else { return nil }
+    return ProbeAdmissionFacts(
+      train: signedProbeTrain, deviceKeyRevoked: signedTrustKeyRevoked,
+      imageRevoked: signedTrustImageRevoked)
+  }
+}
+
+private typealias SignedProbeVerifier = ProbeSignatureVerifier<SignedProbeTrust>
+
+private func installSignedVerifier(
+  _ blocks: inout Blocks, maximumImageBytes: UInt64
+) -> UnsafePointer<SignedProbeVerifier>? {
+  guard let layout = ProbeVerificationStorageLayout<SignedProbeTrust>(maximumImageBytes: maximumImageBytes)
+  else { return nil }
+  let backing = blocks.take(layout.totalBytes, alignment: 4096)
+  let object = blocks.take(
+    MemoryLayout<SignedProbeVerifier>.size, alignment: MemoryLayout<SignedProbeVerifier>.alignment
+  ).baseAddress!.bindMemory(to: SignedProbeVerifier.self, capacity: 1)
+  guard layout.install(storage: backing, verifierAt: object, trust: SignedProbeTrust()) != nil
+  else { return nil }
+  return UnsafePointer(object)
+}
+
+private let signedArrayShape = ProbeMapShape(kind: .arrayMap, capacity: 64, elementSize: 8)
+private let signedRingShape = ProbeMapShape(kind: .ring, capacity: 1024, elementSize: 16)
+private let signedHashShape = ProbeMapShape(
+  kind: .hashTable, capacity: 1024, elementSize: ProbeHashMap.entryBytes)
+private let signedMapByteQuota: UInt64 = 64 * 8 + 1024 * 16 + 1024 * ProbeHashMap.entryBytes
+
+private func signedManifestMapShape(_ index: UInt64) -> ProbeMapShape? {
+  switch index {
+  case 0: return signedArrayShape
+  case 1: return signedRingShape
+  case 2: return signedHashShape
+  default: return nil
+  }
+}
+
+/// The three maps `probes/signed.swift` declares, in manifest order.
+private struct SignedFixtureMaps {
+  let arrayBytes: UnsafeMutableRawBufferPointer
+  let ringBytes: UnsafeMutableRawBufferPointer
+  let hashBytes: UnsafeMutableRawBufferPointer
+  let ring: UnsafeMutablePointer<ProbeRingMap>
+  let hash: UnsafeMutablePointer<ProbeHashMap>
+  let head: UnsafeMutablePointer<Atomic<UInt64>>
+  let tail: UnsafeMutablePointer<Atomic<UInt64>>
+  let bindings: UnsafeMutablePointer<ProbeMapBinding>
+
+  init?(_ blocks: inout Blocks) {
+    guard let arrayPlan = ProbeMapBackingPlan(
+        shape: signedArrayShape, cpus: kernelCpus, byteQuota: 1 << 20),
+      let ringPlan = ProbeMapBackingPlan(
+        shape: signedRingShape, cpus: kernelCpus, byteQuota: 1 << 20),
+      let hashPlan = ProbeMapBackingPlan(
+        shape: signedHashShape, cpus: kernelCpus, byteQuota: 1 << 20)
+    else { return nil }
+    arrayBytes = blocks.guarded(Int(arrayPlan.bytes))
+    ringBytes = blocks.guarded(Int(ringPlan.bytes))
+    hashBytes = blocks.guarded(Int(hashPlan.bytes))
+    guard
+      let arrayMap = ProbeElementMap(
+        shape: signedArrayShape, cpus: kernelCpus, byteQuota: arrayPlan.bytes,
+        slots: arrayBytes),
+      let ringMap = ProbeRingMap(
+        shape: signedRingShape, byteQuota: ringPlan.bytes, slots: ringBytes),
+      let hashMap = ProbeHashMap(
+        capacity: signedHashShape.capacity, byteQuota: hashPlan.bytes, slots: hashBytes)
+    else { return nil }
+    let array = blocks.place(arrayMap)
+    ring = blocks.place(ringMap)
+    hash = blocks.place(hashMap)
+    head = blocks.place(Atomic<UInt64>(0))
+    tail = blocks.place(Atomic<UInt64>(0))
+    let locks = blocks.take(
+      3 &* MemoryLayout<ProbeMapLock>.stride, alignment: MemoryLayout<ProbeMapLock>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapLock.self, capacity: 3)
+    var index = 0
+    while index < 3 {
+      (locks + index).initialize(to: ProbeMapLock())
+      index &+= 1
+    }
+    bindings = blocks.take(
+      3 &* MemoryLayout<ProbeMapBinding>.stride,
+      alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 3)
+    bindings.initialize(to: ProbeMapBinding(map: .elements(array), lock: UnsafePointer(locks)))
+    (bindings + 1).initialize(
+      to: ProbeMapBinding(
+        map: .ring(ring, head: UnsafePointer(head), tail: UnsafePointer(tail)),
+        lock: UnsafePointer(locks + 1)))
+    (bindings + 2).initialize(
+      to: ProbeMapBinding(
+        map: .hash(hash, key: (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)),
+        lock: UnsafePointer(locks + 2)))
+  }
+
+  var bound: UnsafeBufferPointer<ProbeMapBinding> {
+    UnsafeBufferPointer(start: bindings, count: 3)
+  }
+
+  var guardsIntact: Bool {
+    guardIntact(arrayBytes) && guardIntact(ringBytes) && guardIntact(hashBytes)
+  }
+
+  func ringWord(slot: UInt64, word: Int) -> UInt64 {
+    ringBytes.loadUnaligned(fromByteOffset: Int(slot) &* 16 &+ word &* 8, as: UInt64.self)
+  }
+}
+
+/// §34.1 `probes.signed-native`: authenticate the exact compiler-emitted
+/// `Probe.attach` wire through the production hybrid verifier, inspect only
+/// the authenticated canonical ELF half, and enter that image through the
+/// production dispatcher against real maps. Negative admissions are decided
+/// before any byte is executed.
+private func signedNative(_ checks: inout Observations) {
+  var blocks = Blocks()
+  defer { blocks.release() }
+  let wire = signedProbeWire()
+  let architecture = guestProbeArchitecture()
+  let hardening = ProbeHardeningPolicy.minimumWord(for: architecture)
+  guard wire.count > Int(ProbeDeviceSignatureLayout.bytes),
+    let parts = splitProbeAttachWire(wire),
+    let verifier = installSignedVerifier(&blocks, maximumImageBytes: UInt64(parts.image.count)),
+    installDispatcher(&blocks)
+  else {
+    checks.fail("the signed probe wire, verifier and dispatcher are set up")
+    return
+  }
+
+  resetSignedTrust()
+  let positive = admitVerifiedProbeAttachWire(
+    wire, verifier: verifier.pointee, architecture: architecture,
+    hardening: hardening, train: signedProbeTrain)
+  guard case .admitted(let image) = positive else {
+    checks.fail("the compiler-signed probe wire is admitted")
+    return
+  }
+  checks.expect(
+    image.manifest.hook == .tracepoint
+      && image.manifest.hookIdentifier == signedProbeHookIdentifier
+      && image.manifest.mapCount == 3
+      && image.manifest.worstCaseCost != 0
+      && image.manifest.worstCaseCost <= ProbeLimit.instructions,
+    "the admitted image carries the fixture's signed hook, maps and cost")
+
+  var attachmentFacts = verifiedProbeImageMatchesAttachment(
+    image, hook: .tracepoint, hookIdentifier: signedProbeHookIdentifier, mapCount: 3)
+  attachmentFacts = attachmentFacts
+    && !verifiedProbeImageMatchesAttachment(
+      image, hook: .packet, hookIdentifier: signedProbeHookIdentifier, mapCount: 3)
+  attachmentFacts = attachmentFacts
+    && !verifiedProbeImageMatchesAttachment(
+      image, hook: .tracepoint, hookIdentifier: signedProbeHookIdentifier &+ 1, mapCount: 3)
+  attachmentFacts = attachmentFacts
+    && !verifiedProbeImageMatchesAttachment(
+      image, hook: .tracepoint, hookIdentifier: signedProbeHookIdentifier, mapCount: 2)
+  checks.expect(attachmentFacts, "attachment facts match only the signed hook and map list")
+
+  let exactMaps = verifiedProbeImageAcceptedForAttachment(
+    image, hook: .tracepoint, hookIdentifier: signedProbeHookIdentifier, mapCount: 3,
+    cpus: kernelCpus, byteQuota: signedMapByteQuota,
+    imageRead: { parts.image[Int($0)] }, attachmentMap: signedManifestMapShape)
+  let wrongMaps = verifiedProbeImageAcceptedForAttachment(
+    image, hook: .tracepoint, hookIdentifier: signedProbeHookIdentifier, mapCount: 3,
+    cpus: kernelCpus, byteQuota: signedMapByteQuota,
+    imageRead: { parts.image[Int($0)] },
+    attachmentMap: { index in
+      index == 1
+        ? ProbeMapShape(kind: .ring, capacity: signedRingShape.capacity &+ 1, elementSize: 16)
+        : signedManifestMapShape(index)
+    })
+  checks.expect(
+    exactMaps && !wrongMaps,
+    "the signed manifest accepts exactly the resolved map shapes inside the byte quota")
+
+  var negativeAdmissions = true
+  signedTrustLocal = false
+  if admitVerifiedProbeAttachWire(
+    wire, verifier: verifier.pointee, architecture: architecture,
+    hardening: hardening, train: signedProbeTrain) != .foreignDevice
+  { negativeAdmissions = false }
+  resetSignedTrust()
+  signedTrustKeyRevoked = true
+  if admitVerifiedProbeAttachWire(
+    wire, verifier: verifier.pointee, architecture: architecture,
+    hardening: hardening, train: signedProbeTrain) != .signerRevoked
+  { negativeAdmissions = false }
+  resetSignedTrust()
+  signedTrustImageRevoked = true
+  if admitVerifiedProbeAttachWire(
+    wire, verifier: verifier.pointee, architecture: architecture,
+    hardening: hardening, train: signedProbeTrain) != .imageRevoked(image.buildIdentifier)
+  { negativeAdmissions = false }
+  resetSignedTrust()
+  signedTrustTrainAvailable = false
+  if admitVerifiedProbeAttachWire(
+    wire, verifier: verifier.pointee, architecture: architecture,
+    hardening: hardening, train: signedProbeTrain) != .trainUnavailable
+  { negativeAdmissions = false }
+  resetSignedTrust()
+
+  let tampered = blocks.take(wire.count, alignment: Int(ProbeHelperVector.pageBytes))
+  if let target = tampered.baseAddress, let source = wire.baseAddress {
+    target.copyMemory(from: source, byteCount: wire.count)
+  }
+  tampered[min(parts.image.count / 2, wire.count &- 1)] ^= 1
+  if admitVerifiedProbeAttachWire(
+    UnsafeRawBufferPointer(tampered), verifier: verifier.pointee,
+    architecture: architecture, hardening: hardening, train: signedProbeTrain)
+    != .signatureInvalid
+  { negativeAdmissions = false }
+  checks.expect(
+    negativeAdmissions,
+    "foreign, revoked, trainless and byte-tampered wires are refused before execution")
+
+  guard let maps = SignedFixtureMaps(&blocks) else {
+    checks.fail("the signed probe's maps are set up")
+    return
+  }
+  let page = Int(ProbeHelperVector.pageBytes)
+  let mapped = blocks.take(
+    (wire.count &+ page &- 1) / page &* page, alignment: page)
+  guard let target = mapped.baseAddress, let source = wire.baseAddress else {
+    checks.fail("the production layout can hold the signed attach wire")
+    return
+  }
+  target.copyMemory(from: source, byteCount: wire.count)
+  let residentWire = UnsafeRawBufferPointer(start: target, count: wire.count)
+  // Match the production loader's order: authenticate and inspect the exact
+  // resident copy, then let the helper vector overwrite the first metadata
+  // page directly below the canonical text. ELF headers, sections and the
+  // detached signature never become executable image memory.
+  guard case .admitted(let residentImage) = admitVerifiedProbeAttachWire(
+    residentWire, verifier: verifier.pointee, architecture: architecture,
+    hardening: hardening, train: signedProbeTrain),
+    residentImage.layout == image.layout && residentImage.manifest == image.manifest
+  else {
+    checks.fail("the resident signed wire is admitted before execution")
+    return
+  }
+  let vector = UnsafeMutableRawBufferPointer(rebasing: mapped[0..<page])
+  guard ProbeHelperVector.fill(
+    vector, stackGuard: probeVectorStackGuard, stackFailure: probeVectorStackFailure,
+    entry: probeHelperEntryAddress),
+    let textPointer = mapped.baseAddress.map({ $0 + page })
+  else {
+    checks.fail("the admitted image is mapped below its helper vector")
+    return
+  }
+  let imageBase = UInt64(UInt(bitPattern: mapped.baseAddress!))
+  let textBase = UInt64(UInt(bitPattern: textPointer))
+  syncText(textPointer, UInt(image.layout.executableBytes))
+  let mappedImage = MappedText(
+    base: textBase, bytes: image.layout.executableBytes,
+    entry: imageBase &+ image.layout.entry, vector: vector)
+  guard let loadedImage = loaded(&blocks, mappedImage, hook: .tracepoint, maps: maps.bound)
+  else {
+    checks.fail("the admitted image is installed for the dispatcher")
+    return
+  }
+
+  let lanes = blocks.words(8)
+  lanes[0] = 4
+  lanes[1] = 9
+  lanes[2] = 2
+  lanes[3] = 50
+  lanes[4] = 70
+  lanes[5] = 0
+  lanes[6] = 0
+  lanes[7] = 0
+  guard let context = ProbeContext.tracepoint(
+    wordCount: lanes[0], word: { lanes[Int(1 + $0)] })
+  else {
+    checks.fail("the signed probe's tracepoint context is made")
+    return
+  }
+  let verdict = hit(loadedImage, cpu: 0, context)
+  checks.expect(verdict == noVerdict, "the admitted signed probe returns its source's verdict")
+
+  let array = maps.arrayBytes
+  let arrayMatches =
+    array.loadUnaligned(fromByteOffset: 0, as: UInt64.self) == 480
+    && array.loadUnaligned(fromByteOffset: 8 &* 8, as: UInt64.self) == 360
+    && array.loadUnaligned(fromByteOffset: 9 &* 8, as: UInt64.self) == 361
+    && array.loadUnaligned(fromByteOffset: 63 &* 8, as: UInt64.self) == 360
+  checks.expect(arrayMatches, "the signed probe's array stores exactly what its source stores")
+
+  var hashMatches = false
+  if var frame = ProbeHelperFrame(hook: .tracepoint, cpu: 0, maps: maps.bound) {
+    hashMatches = frame.hashLookup(2, 9, UInt64.max) == 120 && !frame.faulted
+  }
+  checks.expect(hashMatches, "the signed probe's hash insert is visible through the helper")
+  checks.expect(
+    maps.ring.pointee.head == 1 && maps.head.pointee.load(ordering: .acquiring) == 1
+      && maps.ring.pointee.dropped == 0
+      && maps.ringWord(slot: 0, word: 0) == 9
+      && maps.ringWord(slot: 0, word: 1) == 120,
+    "the signed probe publishes exactly its source's ring record")
+  checks.expect(maps.guardsIntact, "the signed probe wrote no byte outside its maps")
+}
+
+/// §34.1 `probes.resource`: native attach authority is the exact registered
+/// Probe resource object, the Probe object is the attachment's lifetime owner,
+/// declared map resources are pinned inside their byte quota and every failed
+/// attach rolls back what it pinned before publication.
+private func probeResources(_ checks: inout Observations) {
+  var blocks = Blocks()
+  defer { blocks.release() }
+  guard let image = signedProbeImageBytes() else {
+    checks.fail("the signed probe fixture has a canonical image half")
+    return
+  }
+  let architecture = guestProbeArchitecture()
+  let hardening = ProbeHardeningPolicy.minimumWord(for: architecture)
+
+  let ids = KoidSource()
+  guard
+    let probeResourceValue = ObjectHeader(
+      source: ids, ownerJob: 1, kind: TarwinKind.resource,
+      maximumRights: ResourceDirectory.maximumRights),
+    let debugResourceValue = ObjectHeader(
+      source: ids, ownerJob: 1, kind: TarwinKind.resource,
+      maximumRights: ResourceDirectory.maximumRights),
+    let lifetimeValue = ObjectHeader(
+      source: ids, ownerJob: 1, kind: TarwinKind.probe,
+      maximumRights: ProbeObjectRights.maximum),
+    let wrongTypeValue = ObjectHeader(
+      source: ids, ownerJob: 1, kind: TarwinKind.performanceSession,
+      maximumRights: ProbeObjectRights.maximum),
+    let prehandledValue = ObjectHeader(
+      source: ids, ownerJob: 1, kind: TarwinKind.probe,
+      maximumRights: ProbeObjectRights.maximum)
+  else {
+    checks.fail("probe resource and lifetime objects are created")
+    return
+  }
+  let probeResource = blocks.place(probeResourceValue)
+  let debugResource = blocks.place(debugResourceValue)
+  let lifetime = blocks.place(lifetimeValue)
+  let wrongType = blocks.place(wrongTypeValue)
+  let prehandled = blocks.place(prehandledValue)
+  let prehandledRetained = prehandled.pointee.retainHandle()
+
+  let slotPointer = blocks.take(
+    TarwinResourceKind.kindCount &* MemoryLayout<ResourceSlot>.stride,
+    alignment: MemoryLayout<ResourceSlot>.alignment
+  ).baseAddress!.bindMemory(to: ResourceSlot.self, capacity: TarwinResourceKind.kindCount)
+  var slotIndex = 0
+  while slotIndex < TarwinResourceKind.kindCount {
+    (slotPointer + slotIndex).initialize(to: ResourceSlot())
+    slotIndex &+= 1
+  }
+  let slotBuffer = UnsafeMutableBufferPointer(
+    start: slotPointer, count: TarwinResourceKind.kindCount)
+  guard var directory = ResourceDirectory(slots: slotBuffer) else {
+    checks.fail("the resource directory is created")
+    return
+  }
+  let registrations =
+    directory.register(probeResource.pointee, kind: .probe) == .created
+    && directory.register(debugResource.pointee, kind: .debug) == .created
+
+  var imageReads: UInt64 = 0
+  var pinCalls: UInt64 = 0
+  var unpinCalls: UInt64 = 0
+  var verifyCalls: UInt64 = 0
+  var publishCalls: UInt64 = 0
+  var imageUnpins: UInt64 = 0
+
+  func attach(
+    resource: borrowing ObjectHeader, probeObject: borrowing ObjectHeader,
+    quota: UInt64, duplicateMaps: Bool, publishSucceeds: Bool,
+    attachment: inout ProbeAttachment
+  ) -> Bool {
+    attachSignedProbeImage(
+      TarwinCall.probeAttach, &attachment,
+      resource: resource, resources: directory,
+      probeObject: probeObject,
+      module: 88, hookToken: signedProbeHookIdentifier, hook: .tracepoint,
+      imageLength: UInt64(image.count),
+      imageRead: { index in
+        imageReads &+= 1
+        return image[Int(index)]
+      },
+      architecture: architecture, hardening: hardening, train: signedProbeTrain,
+      cpus: kernelCpus, byteQuota: quota,
+      attachmentMap: { index in
+        guard let shape = signedManifestMapShape(index) else { return nil }
+        let object = duplicateMaps ? 201 : 201 &+ index
+        return ProbeMapObject(object: object, shape: shape)
+      },
+      pinMap: { object in
+        pinCalls &+= 1
+        return 5000 &+ object
+      },
+      unpinMap: { _ in unpinCalls &+= 1 },
+      verifyAndPin: { module, hook in
+        verifyCalls &+= 1
+        return module == 88 && hook == signedProbeHookIdentifier ? 777 : 0
+      },
+      publish: { _, _ in
+        publishCalls &+= 1
+        return publishSucceeds
+      },
+      unpin: { _ in imageUnpins &+= 1 })
+  }
+
+  let readsBeforeAuthority = imageReads
+  var wrongResourceAttachment = ProbeAttachment()
+  let wrongResource = attach(
+    resource: debugResource.pointee, probeObject: lifetime.pointee,
+    quota: signedMapByteQuota, duplicateMaps: false, publishSucceeds: true,
+    attachment: &wrongResourceAttachment)
+  var wrongObjectAttachment = ProbeAttachment()
+  let wrongObject = attach(
+    resource: probeResource.pointee, probeObject: wrongType.pointee,
+    quota: signedMapByteQuota, duplicateMaps: false, publishSucceeds: true,
+    attachment: &wrongObjectAttachment)
+  var prehandledAttachment = ProbeAttachment()
+  let prehandledRefused = attach(
+    resource: probeResource.pointee, probeObject: prehandled.pointee,
+    quota: signedMapByteQuota, duplicateMaps: false, publishSucceeds: true,
+    attachment: &prehandledAttachment)
+  checks.expect(
+    registrations && prehandledRetained && !wrongResource && !wrongObject && !prehandledRefused
+      && imageReads == readsBeforeAuthority && verifyCalls == 0 && pinCalls == 0,
+    "only the exact registered Probe resource and an unhandled Probe object reach image inspection")
+
+  var attachment = ProbeAttachment()
+  let attached = attach(
+    resource: probeResource.pointee, probeObject: lifetime.pointee,
+    quota: signedMapByteQuota, duplicateMaps: false, publishSucceeds: true,
+    attachment: &attachment)
+  checks.expect(
+    attached && attachment.image == 777 && attachment.hookToken == signedProbeHookIdentifier
+      && attachment.hook == .tracepoint && attachment.objectKoid == lifetime.pointee.koid
+      && attachment.verifiedCost != 0 && attachment.mapPinCount == 3
+      && imageReads > readsBeforeAuthority && verifyCalls == 1 && publishCalls == 1
+      && pinCalls == 3 && unpinCalls == 0 && imageUnpins == 0,
+    "the exact resource attaches the signed image and binds its Probe object")
+
+  let beforeQuotaPins = pinCalls
+  let beforeQuotaUnpins = unpinCalls
+  let beforeQuotaVerify = verifyCalls
+  var quotaAttachment = ProbeAttachment()
+  let quotaRefused = attach(
+    resource: probeResource.pointee, probeObject: lifetime.pointee,
+    quota: signedMapByteQuota &- 1, duplicateMaps: false, publishSucceeds: true,
+    attachment: &quotaAttachment)
+  checks.expect(
+    !quotaRefused && quotaAttachment.image == 0 && verifyCalls == beforeQuotaVerify
+      && pinCalls > beforeQuotaPins && unpinCalls &- beforeQuotaUnpins
+        == pinCalls &- beforeQuotaPins,
+    "a byte quota one byte too small refuses attachment and rolls back every map pin")
+
+  let beforeDuplicatePins = pinCalls
+  let beforeDuplicateUnpins = unpinCalls
+  let beforeDuplicateVerify = verifyCalls
+  var duplicateAttachment = ProbeAttachment()
+  let duplicateRefused = attach(
+    resource: probeResource.pointee, probeObject: lifetime.pointee,
+    quota: signedMapByteQuota, duplicateMaps: true, publishSucceeds: true,
+    attachment: &duplicateAttachment)
+  checks.expect(
+    !duplicateRefused && duplicateAttachment.image == 0 && verifyCalls == beforeDuplicateVerify
+      && unpinCalls &- beforeDuplicateUnpins == pinCalls &- beforeDuplicatePins,
+    "a repeated map object is refused and its partial pins are rolled back")
+
+  let beforePublishPins = pinCalls
+  let beforePublishUnpins = unpinCalls
+  let beforePublishVerify = verifyCalls
+  let beforePublishImageUnpins = imageUnpins
+  var unpublishedAttachment = ProbeAttachment()
+  let unpublishedRefused = attach(
+    resource: probeResource.pointee, probeObject: lifetime.pointee,
+    quota: signedMapByteQuota, duplicateMaps: false, publishSucceeds: false,
+    attachment: &unpublishedAttachment)
+  checks.expect(
+    !unpublishedRefused && unpublishedAttachment.image == 0
+      && verifyCalls == beforePublishVerify &+ 1
+      && imageUnpins == beforePublishImageUnpins &+ 1
+      && unpinCalls &- beforePublishUnpins == pinCalls &- beforePublishPins,
+    "a hook publication failure unpins image and maps before attach refuses")
+
+  var drainedHook: UInt64 = 0
+  var drainedImage: UInt64 = 0
+  let beforeCloseUnpins = unpinCalls
+  let beforeCloseImageUnpins = imageUnpins
+  let wrongClose = attachment.detachForLastHandleClose(
+    HandleCloseOutcome(
+      closed: true, lastHandle: true, koid: lifetime.pointee.koid &+ 1,
+      kind: TarwinKind.probe),
+    { hook, image in
+      drainedHook = hook
+      drainedImage = image
+      return true
+    }, { _ in imageUnpins &+= 1 }, { _ in unpinCalls &+= 1 })
+  let exactClose = attachment.detachForLastHandleClose(
+    HandleCloseOutcome(
+      closed: true, lastHandle: true, koid: lifetime.pointee.koid,
+      kind: TarwinKind.probe),
+    { hook, image in
+      drainedHook = hook
+      drainedImage = image
+      return true
+    }, { _ in imageUnpins &+= 1 }, { _ in unpinCalls &+= 1 })
+  checks.expect(
+    !wrongClose && exactClose && drainedHook == signedProbeHookIdentifier && drainedImage == 777
+      && attachment.image == 0 && attachment.objectKoid == 0
+      && imageUnpins == beforeCloseImageUnpins &+ 1
+      && unpinCalls == beforeCloseUnpins &+ 3,
+    "only the exact Probe object's last close drains and detaches the attachment")
+  _ = prehandled.pointee.releaseHandle()
+}
+
 func nativeProbeCases() -> [GuestCase] {
   [
     GuestCase("probes.maps-and-rings") { context in
@@ -1601,6 +2229,16 @@ func nativeProbeCases() -> [GuestCase] {
       measuredBehavior(
         &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
         behavior: "helper-isolation", helperIsolation)
+    },
+    GuestCase("probes.signed-native") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "signed-native-probe-loading", signedNative)
+    },
+    GuestCase("probes.resource") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "resource-limits", probeResources)
     },
     GuestCase("probes.overhead") { context in
       measuredBehaviorWithFigures(

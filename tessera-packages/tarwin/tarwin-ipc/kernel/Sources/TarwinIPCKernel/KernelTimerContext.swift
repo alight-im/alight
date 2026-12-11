@@ -94,9 +94,24 @@ public struct KernelTimerContext<M: TimerCallMachine> {
   @_semantics("tarwin.context.any")
   @discardableResult
   public func fire(shard: Int) -> UInt64? {
+    fireBounded(shard: shard, limit: .max).next
+  }
+
+  /// Fire at most `limit` due timers of `shard` now and report both the
+  /// number considered and the Monotonic instant the shard next needs
+  /// firing. A comparator interrupt uses this bounded form: when a backlog
+  /// remains, `next` is still due and the lane's final replan asks for one
+  /// following bounded pass rather than letting interrupt work grow with the
+  /// number of armed timers. The caller holds no handle-table or port lock.
+  // Invariant: The spaces are the pinned storage the initializer was
+  // promised.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func fireBounded(shard: Int, limit: Int) -> (fired: Int, next: UInt64?) {
     let machine = calls.machine
     var reach = unsafe KernelObserverPorts(objects: calls.space, ports: ports, machine: machine)
-    return unsafe timers.pointee.fire(shard: shard, now: machine.monotonic(), ports: &reach)
+    return unsafe timers.pointee.fireBounded(
+      shard: shard, now: machine.monotonic(), limit: limit, ports: &reach)
   }
 
   /// Take a timer from the pool for the caller's job and process, giving an

@@ -289,6 +289,16 @@ public struct KernelMpmcCell: ~Copyable, Sendable {
   public init() {}
 }
 
+/// Advance one contention invocation without letting a long-running retry
+/// loop wrap the shaping evidence back to zero. Saturating at `UInt32.max` is
+/// deliberate: the count is backoff evidence, not protocol state.
+@_semantics("tarwin.context.any")
+private func nextRingContentionInvocation(_ retries: inout UInt32) -> UInt32 {
+  if retries == UInt32.max { return retries }
+  retries += 1
+  return retries
+}
+
 /// Bounded lock-free multi-producer/single-consumer word ring.
 ///
 /// This is the fixed ring for interrupt publication, telemetry and machine
@@ -354,6 +364,23 @@ public struct KernelMpscWordRing: ~Copyable, Sendable {
   /// exact cell generation before returning.
   @_semantics("tarwin.context.any")
   public borrowing func enqueue(_ value: UInt64) -> KernelRingEnqueue {
+    enqueue(value, pause: { _ in })
+  }
+
+  /// Attempt to publish one word with the caller's architecture relaxation
+  /// hint shaping contention retries. `pause` receives the one-based
+  /// contention invocation within this call. It runs only after a position
+  /// claim compare-exchange fails or an already obsolete position sample is
+  /// observed, never before the first admission attempt and never for the
+  /// non-retried `.full` evidence. It must be bounded, non-sleeping,
+  /// non-faulting, non-allocating fixed work and must not enter another
+  /// synchronization primitive. A publication that becomes visible during the
+  /// hint is still acquired through the ordinary next position sample.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueue(
+    _ value: UInt64, pause: (UInt32) -> Void
+  ) -> KernelRingEnqueue {
+    var retries = UInt32(0)
     while true {
       let position = producerPosition.load(ordering: .relaxed)
       let index = Int(position & mask)
@@ -370,6 +397,7 @@ public struct KernelMpscWordRing: ~Copyable, Sendable {
       } else if difference < 0 {
         return .full
       }
+      pause(nextRingContentionInvocation(&retries))
     }
   }
 
@@ -521,6 +549,22 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
   /// consumption.
   @_semantics("tarwin.context.any")
   public borrowing func enqueue(_ value: UInt64) -> KernelRingEnqueue {
+    enqueue(value, pause: { _ in })
+  }
+
+  /// Attempt to publish one word with the caller's architecture relaxation
+  /// hint shaping contention retries. `pause` receives the one-based
+  /// contention invocation within this call. It runs only after a position
+  /// claim compare-exchange fails or an already obsolete position sample is
+  /// observed, never before the first admission attempt and never for the
+  /// non-retried `.full` evidence. It must be bounded, non-sleeping,
+  /// non-faulting, non-allocating fixed work and must not enter another
+  /// synchronization primitive.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueue(
+    _ value: UInt64, pause: (UInt32) -> Void
+  ) -> KernelRingEnqueue {
+    var retries = UInt32(0)
     while true {
       let position = producerPosition.load(ordering: .relaxed)
       let index = Int(position & mask)
@@ -537,6 +581,7 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
       } else if difference < 0 {
         return .full
       }
+      pause(nextRingContentionInvocation(&retries))
     }
   }
 
@@ -546,6 +591,21 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
   /// no later consumer can observe the same generation of that cell.
   @_semantics("tarwin.context.any")
   public borrowing func dequeue() -> KernelRingDequeue {
+    dequeue(pause: { _ in })
+  }
+
+  /// Attempt to consume one word with the caller's architecture relaxation
+  /// hint shaping contention retries. `pause` receives the one-based
+  /// contention invocation within this call. It runs only after a consumer
+  /// position claim compare-exchange fails or an already obsolete position
+  /// sample is observed, never before the first consumption attempt and never
+  /// for the non-retried `.empty` evidence. It has the same bounded
+  /// non-sleeping fixed-work contract as the producer hint. A consumption
+  /// opportunity lost to another consumer is exact contention, not FIFO
+  /// evidence: the ring never promises thread-fair service.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeue(pause: (UInt32) -> Void) -> KernelRingDequeue {
+    var retries = UInt32(0)
     while true {
       let position = consumerPosition.load(ordering: .relaxed)
       let index = Int(position & mask)
@@ -563,6 +623,7 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
       } else if difference < 0 {
         return .empty
       }
+      pause(nextRingContentionInvocation(&retries))
     }
   }
 

@@ -37,13 +37,15 @@ public struct LifecycleLaunchCalls<
     task: TaskContext,
     object: ObjectContext,
     launch: KernelLaunchContext<M>,
-    processDefaultStackSize: UInt64 = 0
+    processDefaultStackSize: UInt64 = 0,
+    threadSpawnISA: TaskISA
   ) {
     lifecycle = LifecycleCalls(
       task: task,
       object: object,
       launch: launch,
-      processDefaultStackSize: processDefaultStackSize)
+      processDefaultStackSize: processDefaultStackSize,
+      threadSpawnISA: threadSpawnISA)
     launchService = LaunchServiceCalls(context: launch)
   }
 
@@ -97,7 +99,7 @@ public struct LifecycleLaunchCalls<
       guard words.count == LaunchCompletionContract.argumentCount else {
         return CallResult(status: syscallStatus(1, 1))
       }
-      switch LaunchCompletionContract.assess(
+      switch unsafe LaunchCompletionContract.assess(
         launch: words[0], id: words[1], status: words[2],
         process: words[3], channel: words[4]) {
       case .valid: break

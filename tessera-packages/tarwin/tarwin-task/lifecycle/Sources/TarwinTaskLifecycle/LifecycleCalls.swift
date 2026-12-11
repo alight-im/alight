@@ -2,6 +2,7 @@ import TarwinABI
 import TarwinKernelCalls
 import TarwinObjectCalls
 import TarwinSyscall
+import TarwinTaskCore
 
 /// The process, job, thread and crash-reporter syscall surface of Tarwin §11
 /// as one allocation-free provider. The individual providers own wire validation and
@@ -33,27 +34,30 @@ public struct LifecycleCalls<
   private var processControl: ProcessControlCalls<TaskContext>
   private var processCreation: ProcessCreationCalls<LifecycleProcessCreationContext<TaskContext>>
   private var processLaunch: LifecycleProcessLaunchCalls<LaunchContext>
-  private var jobControl: JobControlCalls<TaskContext>
+  private var jobControl: LifecycleJobControlCalls<TaskContext>
   private var threadCurrent: ThreadCurrentCalls<TaskContext>
   private var threadObject: ThreadCalls<ObjectContext>
   private var threadExit: ThreadExitCalls<TaskContext>
   private var crashReporter: CrashReporterCalls<TaskContext>
-  private var threadCreation: ThreadCreationCalls<TaskContext>
-  private var threadManagement: ThreadManagementCalls<TaskContext>
-  private var threadControl: ThreadControlCalls<TaskContext>
-  private var threadSpawn: ThreadSpawnCalls<TaskContext>
+  private var threadCreation: ThreadCreationCalls<LifecycleThreadCreationContext<TaskContext>>
+  private var threadManagement: LifecycleThreadManagementCalls<TaskContext>
+  private var threadControl: ThreadControlCalls<LifecycleThreadControlContext<TaskContext>>
+  private var threadSpawn: LifecycleThreadSpawnCalls<TaskContext>
 
   /// Compose the lifecycle surface. `processDefaultStackSize` is the
-  /// system-information owner's nonzero default main-thread stack size; zero
-  /// means this composition has no default evidence, so wire input that uses
-  /// the zero-selects-default form fails closed rather than manufacturing a
-  /// geometry the machine cannot prove.
+  /// system-information owner's nonzero default thread-stack size; zero means
+  /// this composition has no default evidence, so wire input that uses the
+  /// zero-selects-default form fails closed rather than manufacturing a
+  /// geometry the machine cannot prove. `threadSpawnISA` is the exact
+  /// userspace ISA evidence used to resolve Thread.spawn's default guard
+  /// page; it is fixed by the kernel machine composition.
   @_semantics("tarwin.context.any")
   public init(
     task: TaskContext,
     object: ObjectContext,
     launch: LaunchContext,
-    processDefaultStackSize: UInt64 = 0
+    processDefaultStackSize: UInt64 = 0,
+    threadSpawnISA: TaskISA
   ) {
     processCurrent = ProcessCurrentCalls(context: task)
     processExit = ProcessExitCalls(context: task)
@@ -63,15 +67,18 @@ public struct LifecycleCalls<
         base: task, defaultStackSize: processDefaultStackSize))
     processLaunch = LifecycleProcessLaunchCalls(
       context: launch, defaultStackSize: processDefaultStackSize)
-    jobControl = JobControlCalls(context: task)
+    jobControl = LifecycleJobControlCalls(context: task)
     threadCurrent = ThreadCurrentCalls(context: task)
     threadObject = ThreadCalls(context: object)
     threadExit = ThreadExitCalls(context: task)
     crashReporter = CrashReporterCalls(context: task)
-    threadCreation = ThreadCreationCalls(context: task)
-    threadManagement = ThreadManagementCalls(context: task)
-    threadControl = ThreadControlCalls(context: task)
-    threadSpawn = ThreadSpawnCalls(context: task)
+    threadCreation = ThreadCreationCalls(
+      context: LifecycleThreadCreationContext(base: task))
+    threadManagement = LifecycleThreadManagementCalls(context: task)
+    threadControl = ThreadControlCalls(
+      context: LifecycleThreadControlContext(base: task))
+    threadSpawn = LifecycleThreadSpawnCalls(
+      context: task, isa: threadSpawnISA, defaultStackSize: processDefaultStackSize)
   }
 
   private func owner(of number: UInt64) -> UInt8 {

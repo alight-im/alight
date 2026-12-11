@@ -486,10 +486,10 @@ public struct KernelRingChannelComposition<C: KernelRingPollComposition>: RingPo
       calls: ports.calls, channels: composition.channels,
       transfers: composition.transfers(for: ports.calls))
     channels.routing = composition.routing
-    channels.buffers = composition.bufferAccount(for: ports.calls.process)
+    channels.buffers = unsafe composition.bufferAccount(for: ports.calls.process)
     var context = KernelRingPortContext(
       ports: ports, space: channels,
-      memory: composition.memory(for: ports.calls.process, machine: ports.calls.machine),
+      memory: unsafe composition.memory(for: ports.calls.process, machine: ports.calls.machine),
       lifecycle: channels.retirement(),
       transfers: composition.transfers(for: ports.calls))
     if let routing = composition.routing { context.join(routing) }

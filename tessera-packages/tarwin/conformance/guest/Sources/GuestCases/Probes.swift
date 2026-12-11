@@ -10,8 +10,9 @@ import TarwinProbe
 // compiler's; what the kernel owns, and what runs here, is the cost algebra
 // the verified bound is computed with, the attach-time comparison of the
 // signed manifest's facts, and the hook dispatcher that distrusts every
-// verdict. No signed native image is loaded: the probe entry is a closure of
-// the case and the instruction meter is the case's counter.
+// verdict. In the positive, negative and hook-semantics cases the probe entry
+// is a closure of the case and the instruction meter is the case's counter;
+// the compiler-signed native image evidence is `ProbesNative.swift`.
 
 private let limit = ProbeLimit.instructions
 

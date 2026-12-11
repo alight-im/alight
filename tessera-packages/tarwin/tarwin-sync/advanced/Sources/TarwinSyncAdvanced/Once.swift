@@ -205,6 +205,15 @@ public enum OnceConsumeResult: Equatable {
 /// All storage is caller-pinned. The primitive allocates nothing and performs
 /// no blocking transition itself. Interrupt-safe forms mask exactly the queue
 /// gate; the scheduler park remains outside the architecture mask.
+///
+/// Waiting on initialization is represented by fixed tickets and scheduler
+/// parking, not by spinning inside this primitive. The optional `pause` on
+/// state-moving operations is narrower: it is the caller's bounded
+/// architecture relaxation hint for contention on the short internal queue
+/// gate. It never runs on an uncontended gate fast path, never shapes the
+/// sleeping initialization wait and never changes FIFO admission or handoff.
+/// In interrupt forms it runs inside the caller's mask and must be
+/// non-sleeping, non-faulting, non-allocating fixed work.
 public struct KernelOnce: ~Copyable {
   private let gate = KernelSpinLock(class: .onceState)
   private let waiters: AdvancedPinnedSlab<OnceWaiter>
@@ -434,10 +443,11 @@ public struct KernelOnce: ~Copyable {
   /// for itself.
   @_semantics("tarwin.context.any")
   public borrowing func begin(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32
   ) -> OnceBeginResult {
     guard thread != 0, context != 0 else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = beginLocked(thread: thread, context: context, precedence: precedence)
     gate.unlock()
     return result
@@ -446,11 +456,12 @@ public struct KernelOnce: ~Copyable {
   /// Interrupt-safe form of `begin`; only the queue gate is inside the mask.
   @_semantics("tarwin.context.any")
   public borrowing func beginInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> OnceBeginResult {
     guard thread != 0, context != 0 else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = beginLocked(thread: thread, context: context, precedence: precedence)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -491,9 +502,10 @@ public struct KernelOnce: ~Copyable {
   /// state. The executor's initialization body is never inside this gate.
   @_semantics("tarwin.context.any")
   public borrowing func finish(
+    pause: () -> Void = {},
     thread: UInt64, wake: (OnceWake) -> Void = { _ in }
   ) -> OnceFinishResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = finishLocked(thread: thread, wake: wake)
     gate.unlock()
     return result
@@ -503,11 +515,12 @@ public struct KernelOnce: ~Copyable {
   /// wake publication remain inside the masked queue-gate section.
   @_semantics("tarwin.context.any")
   public borrowing func finishInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     wake: (OnceWake) -> Void = { _ in }
   ) -> OnceFinishResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = finishLocked(thread: thread, wake: wake)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -549,8 +562,10 @@ public struct KernelOnce: ~Copyable {
   /// queued, the oldest one becomes executor inside the same gate edge before
   /// its wake can be published; otherwise the once becomes idle.
   @_semantics("tarwin.context.any")
-  public borrowing func abandon(thread: UInt64) -> OnceAbandonResult {
-    gate.lock()
+  public borrowing func abandon(
+    pause: () -> Void = {}, thread: UInt64
+  ) -> OnceAbandonResult {
+    gate.lock(pause: pause)
     let result = abandonLocked(thread: thread)
     gate.unlock()
     return result
@@ -559,10 +574,11 @@ public struct KernelOnce: ~Copyable {
   /// Interrupt-safe abandonment and execution handoff.
   @_semantics("tarwin.context.any")
   public borrowing func abandonInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> OnceAbandonResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = abandonLocked(thread: thread)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -605,11 +621,12 @@ public struct KernelOnce: ~Copyable {
   /// the executor's exact post-removal inheritance inside the same gate.
   @_semantics("tarwin.context.any")
   public borrowing func cancel(
+    pause: () -> Void = {},
     _ ticket: OnceTicket,
     publishInheritance: (OnceOwnerState) -> Void = { _ in }
   ) -> OnceCancelResult {
     guard waiters.indices.contains(ticket.slot) else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = cancelLocked(ticket, publishInheritance: publishInheritance)
     gate.unlock()
     return result
@@ -618,12 +635,13 @@ public struct KernelOnce: ~Copyable {
   /// Interrupt-safe cancellation and grant consumption.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: OnceTicket,
     publishInheritance: (OnceOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> OnceCancelResult {
     guard waiters.indices.contains(ticket.slot) else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = cancelLocked(ticket, publishInheritance: publishInheritance)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -653,9 +671,11 @@ public struct KernelOnce: ~Copyable {
   /// notification and never disturbs a successor use because the serial is
   /// validated before the grant bits are read.
   @_semantics("tarwin.context.any")
-  public borrowing func consumeGrant(_ ticket: OnceTicket) -> OnceConsumeResult {
+  public borrowing func consumeGrant(
+    pause: () -> Void = {}, _ ticket: OnceTicket
+  ) -> OnceConsumeResult {
     guard waiters.indices.contains(ticket.slot) else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = consumeLocked(ticket)
     gate.unlock()
     return result
@@ -664,11 +684,12 @@ public struct KernelOnce: ~Copyable {
   /// Interrupt-safe owner-side grant consumption.
   @_semantics("tarwin.context.any")
   public borrowing func consumeGrantInterrupts(
+    pause: () -> Void = {},
     _ ticket: OnceTicket,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> OnceConsumeResult {
     guard waiters.indices.contains(ticket.slot) else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = consumeLocked(ticket)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -754,7 +775,8 @@ extension KernelOnce {
   private borrowing func finishBlockingAdmission<M: OnceBlockingMachine>(
     _ result: OnceBeginResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingOnceEnd {
     switch result {
     case .execute: return .execute
@@ -769,13 +791,13 @@ extension KernelOnce {
         // validates both the grant and the evidence kind rather than trusting
         // a stale or miscorrelated token; mismatch is machine/protocol
         // corruption and cannot be treated as timeout.
-        switch consumeGrant(ticket) {
+        switch consumeGrant(pause: pause, ticket) {
         case .complete: return kind == .complete ? .complete : .invalid
         case .execute: return kind == .execute ? .execute : .invalid
         case .notGranted, .stale, .invalid: return .invalid
         }
       case .timeout:
-        let outcome = cancel(ticket) { state in
+        let outcome = cancel(pause: pause, ticket) { state in
           machine.publishOnceInheritance(state)
         }
         switch outcome {
@@ -785,7 +807,7 @@ extension KernelOnce {
         case .stale, .invalid: return .invalid
         }
       case .cancelled:
-        let outcome = cancel(ticket) { state in
+        let outcome = cancel(pause: pause, ticket) { state in
           machine.publishOnceInheritance(state)
         }
         switch outcome {
@@ -803,6 +825,7 @@ extension KernelOnce {
     _ result: OnceBeginResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingOnceEnd {
@@ -815,13 +838,14 @@ extension KernelOnce {
       if let donation { machine.donateOnce(donation) }
       switch machine.parkOnce(ticket, deadline: deadline) {
       case .woken(let kind):
-        switch consumeGrantInterrupts(ticket, mask: mask, restore: restore) {
+        switch consumeGrantInterrupts(pause: pause, ticket, mask: mask, restore: restore) {
         case .complete: return kind == .complete ? .complete : .invalid
         case .execute: return kind == .execute ? .execute : .invalid
         case .notGranted, .stale, .invalid: return .invalid
         }
       case .timeout:
         let outcome = cancelInterrupts(
+          pause: pause,
           ticket,
           publishInheritance: { state in machine.publishOnceInheritance(state) },
           mask: mask, restore: restore)
@@ -833,6 +857,7 @@ extension KernelOnce {
         }
       case .cancelled:
         let outcome = cancelInterrupts(
+          pause: pause,
           ticket,
           publishInheritance: { state in machine.publishOnceInheritance(state) },
           mask: mask, restore: restore)
@@ -856,11 +881,14 @@ extension KernelOnce {
     thread: UInt64,
     context: UInt64,
     precedence: UInt32,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingOnceEnd {
-    let admission = begin(thread: thread, context: context, precedence: precedence)
-    return finishBlockingAdmission(admission, deadline: deadline, machine: &machine)
+    let admission = begin(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    return finishBlockingAdmission(
+      admission, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe admission/cancellation form of `beginBlocking`. The
@@ -870,16 +898,18 @@ extension KernelOnce {
     thread: UInt64,
     context: UInt64,
     precedence: UInt32,
+    pause: () -> Void = {},
     deadline: UInt64 = .max,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingOnceEnd {
     let admission = beginInterrupts(
+      pause: pause,
       thread: thread, context: context, precedence: precedence,
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      admission, deadline: deadline, machine: &machine,
+      admission, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -887,9 +917,10 @@ extension KernelOnce {
   @_semantics("tarwin.context.any")
   public borrowing func finishBlocking<M: OnceBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M
   ) -> OnceFinishResult {
-    finish(thread: thread) { wake in
+    finish(pause: pause, thread: thread) { wake in
       machine.wakeOnce(wake)
     }
   }
@@ -898,11 +929,12 @@ extension KernelOnce {
   @_semantics("tarwin.context.any")
   public borrowing func finishBlockingInterrupts<M: OnceBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> OnceFinishResult {
-    finishInterrupts(thread: thread, mask: mask, restore: restore) { wake in
+    finishInterrupts(pause: pause, thread: thread, mask: mask, restore: restore) { wake in
       machine.wakeOnce(wake)
     }
   }
@@ -913,9 +945,10 @@ extension KernelOnce {
   @_semantics("tarwin.context.any")
   public borrowing func abandonBlocking<M: OnceBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M
   ) -> OnceAbandonResult {
-    let result = abandon(thread: thread)
+    let result = abandon(pause: pause, thread: thread)
     if case .handedOff(let wake) = result { machine.wakeOnce(wake) }
     return result
   }
@@ -924,11 +957,13 @@ extension KernelOnce {
   @_semantics("tarwin.context.any")
   public borrowing func abandonBlockingInterrupts<M: OnceBlockingMachine>(
     thread: UInt64,
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> OnceAbandonResult {
-    let result = abandonInterrupts(thread: thread, mask: mask, restore: restore)
+    let result = abandonInterrupts(
+      pause: pause, thread: thread, mask: mask, restore: restore)
     if case .handedOff(let wake) = result { machine.wakeOnce(wake) }
     return result
   }

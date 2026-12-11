@@ -10,12 +10,13 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 probe=$(CDPATH= cd -- "$here/../.." && pwd)
 tarwin=$(CDPATH= cd -- "$probe/.." && pwd)
+. "$tarwin/conformance/swiftq.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 [ "$#" -gt 0 ] || set -- aarch64 x64 rv64
 
-nice -n 10 swift build -j 2 --package-path "$probe/compiler" --product tarwin-probe-build >&2
-build=$(swift build --package-path "$probe/compiler" --show-bin-path)/tarwin-probe-build
+tarwin_conformance_swiftq swift build -j 2 --package-path "$probe/compiler" --product tarwin-probe-build >&2
+build=$(tarwin_conformance_swiftq swift build --package-path "$probe/compiler" --show-bin-path)/tarwin-probe-build
 fixtures="$probe/compiler/tests/ProbeFrontendTests/Fixtures"
 
 for isa in "$@"; do
@@ -59,7 +60,7 @@ for isa in "$@"; do
     echo "};"
   }
   image() { # name, hook, hook-identifier, source
-    "$build" --architecture "$isa" --hook "$2" --kit "$probe/compiler/kit/ProbeKit.swift" \
+    tarwin_conformance_swiftq "$build" --architecture "$isa" --hook "$2" --kit "$probe/compiler/kit/ProbeKit.swift" \
       --map array:64:8 --map ring:1024:16 --map hash:1024:24 \
       --signed-output "$work/$1.wire" --device-seed "$work/device-seed" \
       --hook-identifier "$3" --train 26.1.1 --hardening minimum \
@@ -80,16 +81,20 @@ for isa in "$@"; do
   $cc -O1 -ffreestanding -fno-builtin -I "$work" -c "$here/Support.c" -o "$work/Support.o"
 
   # The kernel's language and flags for the probe package and what it imports.
-  compile="nice -n 10 swiftc -wmo -parse-as-library -target $triple \
-    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
-    -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
-    -enable-builtin-module -O -no-allocations $flags \
-    -Xfrontend -disable-stack-protector -Xfrontend -function-sections -I $work"
+  compile_probe_module() {
+    # `flags` is the target architecture's word-separated compiler flag list.
+    # shellcheck disable=SC2086
+    tarwin_conformance_swiftq swiftc -wmo -parse-as-library -target "$triple" \
+      -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+      -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
+      -enable-builtin-module -O -no-allocations $flags \
+      -Xfrontend -disable-stack-protector -Xfrontend -function-sections -I "$work" "$@"
+  }
   objects=
   module() { # name, sources
     name=$1
     shift
-    $compile -module-name "$name" -emit-module \
+    compile_probe_module -module-name "$name" -emit-module \
       -emit-module-path "$work/$name.swiftmodule" "$@" -c -o "$work/$name.o"
     objects="$objects $work/$name.o"
   }
@@ -98,6 +103,7 @@ for isa in "$@"; do
   module TarwinObject "$tarwin"/tarwin-object/Sources/TarwinObject/*.swift
   module TarwinSecurity "$tarwin"/tarwin-security/Sources/TarwinSecurity/*.swift
   module TarwinProbe "$probe"/Sources/TarwinProbe/*.swift
+  module TarwinProbeSecurity "$probe"/Sources/TarwinProbeSecurity/*.swift
   module TarwinProbeEntries "$probe"/Sources/TarwinProbeEntries/*.swift
   # Compile the production admission implementation itself. Only its
   # dependency-closed source files enter this bare machine; the rest of the

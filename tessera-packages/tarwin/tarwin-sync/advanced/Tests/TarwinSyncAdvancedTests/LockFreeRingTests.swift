@@ -115,6 +115,36 @@ private final class WordRecorder: @unchecked Sendable {
   }
 }
 
+/// Thread-safe invocation evidence for caller-shaped ring contention pauses.
+/// The production primitive passes only the per-call invocation number; this
+/// host object merely makes concurrent invocation observable.
+private final class RingPauseRecorder: @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+  private var malformed = 0
+
+  func record(_ invocation: UInt32) {
+    lock.lock()
+    count += 1
+    if invocation == 0 { malformed += 1 }
+    lock.unlock()
+  }
+
+  var invocationCount: Int {
+    lock.lock()
+    let value = count
+    lock.unlock()
+    return value
+  }
+
+  var malformedCount: Int {
+    lock.lock()
+    let value = malformed
+    lock.unlock()
+    return value
+  }
+}
+
 final class LockFreeRingTests: XCTestCase {
   func testPowerOfTwoCapacityShapeIsRequired() {
     XCTAssertNil(SpscRingFixture(capacity: 1))
@@ -126,6 +156,42 @@ final class LockFreeRingTests: XCTestCase {
     XCTAssertNil(MpmcRingFixture(capacity: 1))
     XCTAssertNil(MpmcRingFixture(capacity: 6))
     XCTAssertNotNil(MpmcRingFixture(capacity: 4))
+  }
+
+  /// Shaped contention is not ordinary work: immediate publication,
+  /// immediate consumption, a capacity refusal and an empty answer are all
+  /// terminal edges rather than retries. The hint must remain silent on every
+  /// one of them so architecture backoff cannot delay an uncontended fast
+  /// path or manufacture evidence of contention that never occurred.
+  func testRingContentionPausesAreSilentWithoutRetriedContention() throws {
+    let mpsc = try XCTUnwrap(MpscRingFixture(capacity: 2))
+    var producerPauses = 0
+    XCTAssertEqual(
+      mpsc.ring.enqueue(1, pause: { _ in producerPauses += 1 }), .enqueued)
+    XCTAssertEqual(
+      mpsc.ring.enqueue(2, pause: { _ in producerPauses += 1 }), .enqueued)
+    XCTAssertEqual(
+      mpsc.ring.enqueue(3, pause: { _ in producerPauses += 1 }), .full)
+    XCTAssertEqual(producerPauses, 0)
+    XCTAssertEqual(mpsc.ring.dequeue(), .value(1))
+    XCTAssertEqual(mpsc.ring.dequeue(), .value(2))
+    XCTAssertEqual(mpsc.ring.dequeue(), .empty)
+
+    let mpmc = try XCTUnwrap(MpmcRingFixture(capacity: 2))
+    var consumerPauses = 0
+    XCTAssertEqual(
+      mpmc.ring.dequeue(pause: { _ in consumerPauses += 1 }), .empty)
+    XCTAssertEqual(
+      mpmc.ring.enqueue(1, pause: { _ in producerPauses += 1 }), .enqueued)
+    XCTAssertEqual(
+      mpmc.ring.enqueue(2, pause: { _ in producerPauses += 1 }), .enqueued)
+    XCTAssertEqual(
+      mpmc.ring.enqueue(3, pause: { _ in producerPauses += 1 }), .full)
+    XCTAssertEqual(mpmc.ring.dequeue(pause: { _ in consumerPauses += 1 }), .value(1))
+    XCTAssertEqual(mpmc.ring.dequeue(pause: { _ in consumerPauses += 1 }), .value(2))
+    XCTAssertEqual(mpmc.ring.dequeue(pause: { _ in consumerPauses += 1 }), .empty)
+    XCTAssertEqual(producerPauses, 0)
+    XCTAssertEqual(consumerPauses, 0)
   }
 
   func testSpscFillDrainIsFifoAndFullEmptyAreNonDestructive() throws {
@@ -335,6 +401,50 @@ final class LockFreeRingTests: XCTestCase {
 
     XCTAssertEqual(recorder.observedCount, operations)
     XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// Caller-shaped producer contention is part of the admission protocol,
+  /// not a semantic token: every compare-exchange retry still publishes its
+  /// word exactly once, while full edges remain non-destructive. The pause
+  /// recorder proves the contended path really entered the shaped loop under
+  /// producer racing rather than merely compiling the closure through.
+  func testMpscShapedProducerContentionDeliversEveryWordExactlyOnceAtScale() throws {
+    let pauses = RingPauseRecorder()
+    var observedContention = false
+
+    for _ in 0..<4 where !observedContention {
+      let producers = 8
+      let perProducer = 1_024
+      let operations = producers * perProducer
+      let fixture = try XCTUnwrap(MpscRingFixture(capacity: 64))
+      let recorder = WordRecorder(expectedValues: operations)
+
+      DispatchQueue.concurrentPerform(iterations: producers + 1) { index in
+        if index < producers {
+          let base = index * perProducer
+          for local in 0..<perProducer {
+            let value = UInt64(base + local)
+            while fixture.ring.enqueue(
+              value,
+              pause: { invocation in pauses.record(invocation) }
+            ) != .enqueued {}
+          }
+        } else {
+          while recorder.observedCount < operations {
+            if case .value(let value) = fixture.ring.dequeue() {
+              recorder.record(value)
+            }
+          }
+        }
+      }
+
+      XCTAssertEqual(recorder.observedCount, operations)
+      XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+      observedContention = pauses.invocationCount != 0
+    }
+
+    XCTAssertTrue(observedContention, "the contended producer runs never entered a retry")
+    XCTAssertEqual(pauses.malformedCount, 0)
   }
 
   /// An empty edge must not consume or skip the generation that later becomes
@@ -628,6 +738,53 @@ final class LockFreeRingTests: XCTestCase {
 
     XCTAssertEqual(recorder.observedCount, operations)
     XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+  }
+
+  /// Producer and consumer claim retries in the general ring use the same
+  /// caller-shaped contention surface without changing ownership. The test
+  /// deliberately races both sides: a lost producer claim, a lost consumer
+  /// claim and an obsolete position sample are all implementation states
+  /// rather than user-visible loss, duplication or reordering of ownership.
+  func testMpmcShapedContentionDeliversEveryWordExactlyOnceAtScale() throws {
+    let pauses = RingPauseRecorder()
+    var observedContention = false
+
+    for _ in 0..<4 where !observedContention {
+      let producers = 4
+      let consumers = 4
+      let perProducer = 1_024
+      let operations = producers * perProducer
+      let fixture = try XCTUnwrap(MpmcRingFixture(capacity: 64))
+      let recorder = WordRecorder(expectedValues: operations)
+
+      DispatchQueue.concurrentPerform(iterations: producers + consumers) { index in
+        if index < producers {
+          let base = index * perProducer
+          for local in 0..<perProducer {
+            let value = UInt64(base + local)
+            while fixture.ring.enqueue(
+              value,
+              pause: { invocation in pauses.record(invocation) }
+            ) != .enqueued {}
+          }
+        } else {
+          while recorder.observedCount < operations {
+            if case .value(let value) = fixture.ring.dequeue(
+              pause: { invocation in pauses.record(invocation) }
+            ) {
+              recorder.record(value)
+            }
+          }
+        }
+      }
+
+      XCTAssertEqual(recorder.observedCount, operations)
+      XCTAssertTrue(recorder.validateExactlyOnce(expectedValues: operations))
+      observedContention = pauses.invocationCount != 0
+    }
+
+    XCTAssertTrue(observedContention, "the contended ring runs never entered a retry")
+    XCTAssertEqual(pauses.malformedCount, 0)
   }
 
   /// The singular-role ring must remain two word writes/reads around a slot

@@ -185,7 +185,7 @@ private func validLaunchMemory() -> [UInt8] {
 private func invokeLaunch(
   _ calls: inout LifecycleProcessLaunchCalls<LaunchBoundaryContext>
 ) -> CallResult {
-  var words: [UInt64] = [11, UInt64(BoundaryLayout.options), 22, 33]
+  let words: [UInt64] = [11, UInt64(BoundaryLayout.options), 22, 33]
   return words.withUnsafeBufferPointer { buffer in
     calls.invoke(number: TarwinCall.processLaunch, words: buffer)
   }
@@ -205,7 +205,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     putWire32(2, into: &memory, at: 180)
     context.memory = memory
     var calls = makeCreationCalls(context, defaultStackSize: 1024 * 1024)
-    var words: [UInt64] = [7, 9, 128]
+    let words: [UInt64] = [7, 9, 128]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processCreate, words: buffer)
@@ -239,7 +239,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     putWire32(9, into: &memory, at: 176)
     context.memory = memory
     var calls = makeCreationCalls(context, defaultStackSize: 1024)
-    var words: [UInt64] = [7, 9, 128]
+    let words: [UInt64] = [7, 9, 128]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processCreate, words: buffer)
@@ -260,7 +260,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     putWire32(0, into: &memory, at: 180)
     context.memory = memory
     var calls = makeCreationCalls(context, defaultStackSize: 1024)
-    var words: [UInt64] = [7, 9, 128]
+    let words: [UInt64] = [7, 9, 128]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processCreate, words: buffer)
@@ -279,7 +279,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     putWire32(1, into: &memory, at: 176)
     context.memory = memory
     var calls = makeCreationCalls(context, defaultStackSize: 1024)
-    var words: [UInt64] = [7, 9, 128]
+    let words: [UInt64] = [7, 9, 128]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processCreate, words: buffer)
@@ -298,7 +298,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     putWire32(1, into: &memory, at: 176)
     context.memory = memory
     var calls = makeCreationCalls(context, defaultStackSize: 0)
-    var words: [UInt64] = [7, 9, 128]
+    let words: [UInt64] = [7, 9, 128]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processCreate, words: buffer)
@@ -317,7 +317,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     putWire32(1, into: &memory, at: 176)
     context.memory = memory
     var calls = makeCreationCalls(context, defaultStackSize: 0)
-    var words: [UInt64] = [7, 9, 128]
+    let words: [UInt64] = [7, 9, 128]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processCreate, words: buffer)
@@ -330,7 +330,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
   func testProcessStartKeepsExactObjectOwnerMapping() {
     let context = CreationBoundaryContext()
     var calls = makeCreationCalls(context, defaultStackSize: 1024)
-    var words: [UInt64] = [77]
+    let words: [UInt64] = [77]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processStart, words: buffer)
@@ -486,7 +486,7 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
     context.memory = validLaunchMemory()
     context.preflightOutcome = .invalidHandle
     var calls = LifecycleProcessLaunchCalls(context: context, defaultStackSize: 1024)
-    var words: [UInt64] = [11, UInt64(BoundaryLayout.options), 22, 33]
+    let words: [UInt64] = [11, UInt64(BoundaryLayout.options), 22, 33]
 
     let result = words.withUnsafeBufferPointer { buffer in
       calls.invoke(number: TarwinCall.processLaunch, words: buffer)

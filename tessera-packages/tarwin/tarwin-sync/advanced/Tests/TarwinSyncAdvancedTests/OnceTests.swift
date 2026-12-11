@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 
 @testable import TarwinSyncAdvanced
@@ -58,6 +59,46 @@ private final class OnceMachine: OnceBlockingMachine, @unchecked Sendable {
 
   func publishOnceInheritance(_ state: OnceOwnerState) {
     inheritance.append(state)
+  }
+}
+
+/// Sendable host-test storage for one begin result produced on a contending
+/// thread. The primitive itself remains fixed noncopyable storage.
+private final class OnceBeginResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: OnceBeginResult?
+
+  func store(_ result: OnceBeginResult) {
+    lock.lock()
+    value = result
+    lock.unlock()
+  }
+
+  func load() -> OnceBeginResult? {
+    lock.lock()
+    let result = value
+    lock.unlock()
+    return result
+  }
+}
+
+/// Sendable host-test storage for handing a started thread back to the test
+/// after a scripted machine edge starts it.
+private final class OnceThreadBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var thread: Thread?
+
+  func store(_ value: Thread) {
+    lock.lock()
+    thread = value
+    lock.unlock()
+  }
+
+  func load() -> Thread? {
+    lock.lock()
+    let value = thread
+    lock.unlock()
+    return value
   }
 }
 
@@ -307,6 +348,105 @@ final class OnceTests: XCTestCase {
       .execute)
     XCTAssertEqual(events, ["mask1", "restore41"])
     XCTAssertEqual(depth, 0)
+  }
+
+  /// The caller-shaped pause belongs to the short internal queue gate, not to
+  /// initialization waiting. Starting the contender only after cancellation's
+  /// inheritance publication is already inside that gate makes the race exact:
+  /// its admission can make progress only through the shaped spinlock retry.
+  func testStateGatePauseShapesContentionOnly() throws {
+    let fixture = try XCTUnwrap(OnceFixture(capacity: 2))
+    var fastPauses = 0
+    XCTAssertEqual(
+      fixture.once.begin(
+        pause: { fastPauses += 1 },
+        thread: 1, context: 10, precedence: 2),
+      .execute)
+    XCTAssertEqual(fastPauses, 0)
+    let cancelledTicket = try XCTUnwrap(
+      queuedTicket(fixture.once.begin(thread: 2, context: 20, precedence: 5)))
+
+    let pauses = Atomic<Int>(0)
+    let result = OnceBeginResultBox()
+    let contender = Thread {
+      result.store(fixture.once.begin(
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        thread: 3, context: 30, precedence: 4))
+    }
+    var observedPauseInsideGate = false
+    XCTAssertEqual(
+      fixture.once.cancel(cancelledTicket) { _ in
+        contender.start()
+        var spins = 0
+        while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = pauses.load(ordering: .relaxed) != 0
+      },
+      .cancelled)
+    while !contender.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    guard case .queued(let contenderTicket, _) = try XCTUnwrap(result.load()) else {
+      return XCTFail("gate contender did not queue")
+    }
+    XCTAssertEqual(fixture.once.cancel(contenderTicket), .cancelled)
+    XCTAssertEqual(fixture.once.finish(thread: 1), .completed(woken: 0))
+  }
+
+  /// Blocking resolution re-enters the same primitive gate after the machine
+  /// returns a timeout. The adapter must carry the caller's architecture hint
+  /// through that re-entry rather than dropping it at the scheduler boundary.
+  /// An auxiliary cancellation holds the gate in its inheritance publication
+  /// until the timeout path's pause is observed, making the race deterministic.
+  func testBlockingCancellationForwardsPauseToStateGate() throws {
+    let fixture = try XCTUnwrap(OnceFixture(capacity: 3))
+    XCTAssertEqual(fixture.once.begin(thread: 1, context: 10, precedence: 2), .execute)
+    let auxiliaryTicket = try XCTUnwrap(
+      queuedTicket(fixture.once.begin(thread: 3, context: 30, precedence: 4)))
+
+    let pauses = Atomic<Int>(0)
+    let holderInsideGate = Atomic<Int>(0)
+    let observedPauseInsideGate = Atomic<Int>(0)
+    let holderBox = OnceThreadBox()
+    let machine = OnceMachine()
+    machine.end = .timeout
+    machine.parkAction = {
+      let holder = Thread {
+        _ = fixture.once.cancel(auxiliaryTicket) { _ in
+          holderInsideGate.store(1, ordering: .relaxed)
+          var spins = 0
+          while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+            spins += 1
+          }
+          if pauses.load(ordering: .relaxed) != 0 {
+            observedPauseInsideGate.store(1, ordering: .relaxed)
+          }
+        }
+      }
+      holderBox.store(holder)
+      holder.start()
+      var spins = 0
+      while holderInsideGate.load(ordering: .relaxed) == 0, spins < 10_000_000 {
+        spins += 1
+      }
+    }
+
+    var blockingMachine: OnceMachine = machine
+    XCTAssertEqual(
+      fixture.once.beginBlocking(
+        thread: 2, context: 20, precedence: 5,
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        machine: &blockingMachine),
+      .timeout)
+    let holder = try XCTUnwrap(holderBox.load())
+    while !holder.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertEqual(holderInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertEqual(observedPauseInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(fixture.once.finish(thread: 1), .completed(woken: 0))
   }
 
   /// Cancellation and re-admission at a large mixed-precedence population are

@@ -124,7 +124,7 @@ public enum StartupWritePlan {
     guard let byteCount = unsafe identity.encode(tags: tags, into: scratch) else {
       return .invalidShape
     }
-    guard let reservation = transport.reserve(byteCount: byteCount, handles: handles)
+    guard let reservation = unsafe transport.reserve(byteCount: byteCount, handles: handles)
     else { return .noSpace }
     for index in handles.indices {
       if unsafe !authority(handles[index]) {

@@ -183,14 +183,18 @@ final class CallDeadlineTests: XCTestCase {
 
     try withLane { oldLane in
       try withLane { newLane in
-        let source = try XCTUnwrap(registerKernelCallDeadlineSource(lane: &oldLane, token: 17))
+        guard var router = KernelCallDeadlineRouter(lane: &oldLane, token: 17) else {
+          XCTFail("valid asynchronous-call deadline router was refused")
+          return
+        }
+        let source = router.source
         XCTAssertTrue(
           publishKernelCallDeadline(
             lane: &oldLane, source: source, calls: UnsafePointer(kernel.space)))
-        let destination = try XCTUnwrap(
-          moveKernelCallDeadlineSource(
-            fromLane: &oldLane, source: source, toLane: &newLane, token: 17,
-            calls: UnsafePointer(kernel.space)))
+        XCTAssertTrue(
+          router.moveToLane(
+            fromLane: &oldLane, toLane: &newLane, calls: UnsafePointer(kernel.space)))
+        let destination = router.source
 
         XCTAssertNil(oldLane.deadlineSourceDomain(source))
         XCTAssertEqual(newLane.deadlineSourceDomain(destination), .monotonic)
@@ -314,6 +318,64 @@ final class CallDeadlineTests: XCTestCase {
         lane.finishComparatorInterrupt(clock: clock, hardware: &hardware),
         .idle(cancelled: false, uncertain: false))
       XCTAssertNil(hardware.programmed)
+    }
+
+    XCTAssertEqual(user.wait(port).done.map(\.error), [25])
+    XCTAssertEqual(kernel.space.pointee.boundCount, 0)
+    _ = b
+  }
+
+  /// The composition-facing router keeps the source and posting signal
+  /// together: the machine hook performs one bounded post, the lane worker
+  /// republishes the authoritative heap head, and only the router's own due
+  /// center root drains bounded exact-once expirations before the finish
+  /// pass's single comparator write.
+  func testCallDeadlineRouterRoutesItsHookAndDueDrain() throws {
+    let kernel = CallHost(channels: 2)
+    let host = kernel.host
+    host.manualClock.store(10, ordering: .relaxed)
+    let user = CallUser(kernel, host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 6, port: port, key: 1, deadline: 100), 0)
+
+    try withLane { lane in
+      guard let router = KernelCallDeadlineRouter(lane: &lane, token: 37) else {
+        XCTFail("valid asynchronous-call deadline router was refused")
+        return
+      }
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CallDeadlineHardware()
+      XCTAssertTrue(router.deadlineChanged())
+      XCTAssertFalse(router.deadlineChanged())
+      let pass = try XCTUnwrap(
+        router.programFromPost(
+          lane: &lane, calls: UnsafePointer(kernel.space), clock: clock, hardware: &hardware))
+      XCTAssertFalse(pass.again)
+      XCTAssertEqual(hardware.programmed, 100)
+      XCTAssertNil(
+        router.programFromPost(
+          lane: &lane, calls: UnsafePointer(kernel.space), clock: clock, hardware: &hardware))
+
+      host.manualClock.store(120, ordering: .relaxed)
+      hardware.counter = 120
+      var output = Array(
+        repeating: DeepTimerExpiration(
+          domain: .monotonic,
+          expiration: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)),
+        count: 1)
+      let batch = output.withUnsafeMutableBufferPointer { buffer in
+        unsafe lane.beginComparatorInterrupt(clock: clock, hardware: &hardware, into: buffer)
+      }
+      hardware.programmed = nil
+      let drained = try XCTUnwrap(
+        router.drainComparatorDeadline(
+          lane: &lane, batch: batch, machine: user.context.ports.calls.machine,
+          routing: kernel.routing))
+      XCTAssertEqual(drained, KernelCallDeadlineDrain(expired: 1, republished: true))
+      XCTAssertEqual(
+        lane.finishComparatorInterrupt(clock: clock, hardware: &hardware),
+        .idle(cancelled: false, uncertain: false))
     }
 
     XCTAssertEqual(user.wait(port).done.map(\.error), [25])

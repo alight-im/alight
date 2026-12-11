@@ -147,6 +147,29 @@ private func withExceptionMessage<T>(
   }
 }
 
+private func withBackingFailureEvidence<T>(
+  faultingAddress: UInt64 = 0xfeed_0000,
+  isa: TaskISA = .aarch64,
+  backtrace: [UInt64] = [0x100, 0x200],
+  _ body: (BackingFailureEvidence) throws -> T
+) rethrows -> T? {
+  var registers = [UInt64](
+    repeating: 0,
+    count: PublicCrashRegisterShape.wordCount(for: isa))
+  registers[0] = 0xaaaa
+  return try registers.withUnsafeBufferPointer { registerBuffer -> T? in
+    try backtrace.withUnsafeBufferPointer { backtraceBuffer -> T? in
+      guard let vector = PublicCrashRegisterVector(isa: isa, words: registerBuffer)
+      else { return nil }
+      let evidence = BackingFailureEvidence(
+        faultingAddress: faultingAddress,
+        registers: vector,
+        backtrace: backtraceBuffer)
+      return try body(evidence)
+    }
+  }
+}
+
 @Test func exceptionLanesFollowExactOrderAndResumeWithoutExecutionMutation() throws {
   try withExceptionLifecycle { lifecycle in
     try withExceptionJobs { jobs in
@@ -380,6 +403,129 @@ private func withExceptionMessage<T>(
         closeHandles: { _ in true }, releaseMemory: { _ in true },
         notifyObservers: { _ in true }, updateJobAccounting: { _ in true }
       ) == .awaitingThreadStop(activeThreads: 1))
+    }
+  }
+}
+
+@Test func backingFailureReportsMemoryErrorThenClaimsCrashWithTrapSafePointEvidence() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      guard case .admitted(let second) = lifecycle.admitThread(
+        id: 2,
+        contract: exceptionThread(id: 2),
+        runtime: exceptionRuntime(id: 2),
+        jobs: &jobs)
+      else {
+        Issue.record("second-thread admission failed")
+        return
+      }
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(startExceptionThread(&lifecycle, second))
+      #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
+
+      var events: [String] = []
+      let outcome = withBackingFailureEvidence { evidence in
+        lifecycle.terminateForBackingFailure(
+          evidence,
+          faulting: lifecycle.mainThread,
+          resources: exceptionResources(),
+          jobs: &jobs,
+          sendCrashReport: { reported in
+            #expect(reported.faultingAddress == 0xfeed_0000)
+            #expect(reported.registers.wordCount == PublicCrashRegisterShape.wordCount(for: .aarch64))
+            #expect(reported.backtrace.count == 2)
+            events.append("send")
+          },
+          recordCrashReport: { reported in
+            #expect(reported.faultingAddress == 0xfeed_0000)
+            events.append("record")
+            return true
+          },
+          alreadyAtSafePoint: { _ in
+            events.append("sweep")
+            return false
+          })
+      }
+
+      guard case .some(.processTerminated(let effects, let sweep, let reportRecorded)) = outcome else {
+        Issue.record("backing failure did not claim process crash")
+        return
+      }
+      #expect(reportRecorded)
+      // The reporter and system-record edges finish before death condemnation
+      // queries safe-point evidence, in the same canonical order as an
+      // unhandled exception. No exception lane delivery exists on this path.
+      #expect(events == ["send", "record", "sweep"])
+      #expect(effects.reason == .crashed)
+      #expect(effects.exitCode == 0)
+      #expect(sweep.visited == 2)
+      #expect(sweep.stoppedAtSafePoint == 1)
+      #expect(sweep.stopRequests == 1)
+      #expect(lifecycle.processExceptionChannel == 0)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.endCause == .processTerminationRequested)
+      #expect(lifecycle.threadSnapshot(of: second)?.phase == .stopping)
+    }
+  }
+}
+
+@Test func backingFailureRejectsWrongISAVectorBeforeAnyReportOrDeath() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      var events: [String] = []
+      let outcome = withBackingFailureEvidence(isa: .x64) { evidence in
+        lifecycle.terminateForBackingFailure(
+          evidence,
+          faulting: lifecycle.mainThread,
+          resources: exceptionResources(),
+          jobs: &jobs,
+          sendCrashReport: { _ in events.append("send") },
+          recordCrashReport: { _ in
+            events.append("record")
+            return true
+          })
+      }
+      #expect(outcome == .invalidEvidence)
+      #expect(events.isEmpty)
+      #expect(lifecycle.isTerminated == false)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .running)
+    }
+  }
+}
+
+@Test func backingFailureRequiresOwnedRunningFaultingThreadBeforeReports() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      var reports = 0
+      let notStarted = withBackingFailureEvidence { evidence in
+        lifecycle.terminateForBackingFailure(
+          evidence,
+          faulting: lifecycle.mainThread,
+          resources: exceptionResources(),
+          jobs: &jobs,
+          recordCrashReport: { _ in
+            reports += 1
+            return true
+          })
+      }
+      #expect(notStarted == .invalidFaultingState)
+      #expect(reports == 0)
+
+      let bogus = try #require(ThreadExecutionToken(id: 999, generation: 1))
+      let foreign = withBackingFailureEvidence { evidence in
+        lifecycle.terminateForBackingFailure(
+          evidence,
+          faulting: bogus,
+          resources: exceptionResources(),
+          jobs: &jobs,
+          recordCrashReport: { _ in
+            reports += 1
+            return true
+          })
+      }
+      #expect(foreign == .invalidToken)
+      #expect(reports == 0)
+      #expect(lifecycle.isTerminated == false)
     }
   }
 }

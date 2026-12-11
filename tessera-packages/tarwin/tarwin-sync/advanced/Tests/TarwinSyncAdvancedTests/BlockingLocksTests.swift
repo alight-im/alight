@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -229,6 +230,7 @@ private final class BlockingMachine:
   var events: EventLog?
 
   var gateMutexPark = false
+  var mutexParkAction: (() -> Void)?
   let mutexParked = DispatchSemaphore(value: 0)
   let mutexResume = DispatchSemaphore(value: 0)
   var gateRwPark = false
@@ -246,6 +248,7 @@ private final class BlockingMachine:
     mutexParks.append(ticket)
     events?.append("parkMutex")
     mutexParked.signal()
+    mutexParkAction?()
     if gateMutexPark { mutexResume.wait() }
     return nextEnd(&mutexEnds)
   }
@@ -455,6 +458,63 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &machine), .unlocked)
   }
 
+  /// Timeout resolution re-enters the mutex state gate after the machine's
+  /// park. The adapter carries the caller's architecture hint through that
+  /// re-entry rather than dropping it at the scheduler boundary. An auxiliary
+  /// cancellation holds the gate inside inheritance publication until the
+  /// timeout path's pause is observed, making the contention exact.
+  func testMutexBlockingCancellationForwardsPauseToStateGate() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 101, precedence: 4, ownerRunning: false),
+      .acquired)
+    guard case .queued(let auxiliaryTicket, _) = fixture.mutex.lock(
+      thread: 3, context: 303, precedence: 5, ownerRunning: false)
+    else { return XCTFail("auxiliary waiter did not queue") }
+
+    let pauses = Atomic<Int>(0)
+    let holderInsideGate = Atomic<Int>(0)
+    let observedPauseInsideGate = Atomic<Int>(0)
+    let holderBox = ResultBox<Thread>()
+    let machine = BlockingMachine()
+    machine.mutexEnds = [.timeout]
+    machine.mutexParkAction = {
+      let holder = Thread {
+        _ = fixture.mutex.cancel(auxiliaryTicket) { _ in
+          holderInsideGate.store(1, ordering: .relaxed)
+          var spins = 0
+          while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+            spins += 1
+          }
+          if pauses.load(ordering: .relaxed) != 0 {
+            observedPauseInsideGate.store(1, ordering: .relaxed)
+          }
+        }
+      }
+      holderBox.store(holder)
+      holder.start()
+      var spins = 0
+      while holderInsideGate.load(ordering: .relaxed) == 0, spins < 10_000_000 {
+        spins += 1
+      }
+    }
+
+    var blockingMachine = machine
+    XCTAssertEqual(
+      fixture.mutex.lockBlocking(
+        thread: 2, context: 202, precedence: 7, ownerRunning: false,
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        machine: &blockingMachine),
+      .timeout)
+    let holder = try XCTUnwrap(holderBox.load())
+    while !holder.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertEqual(holderInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertEqual(observedPauseInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
+  }
+
   /// Every paravirtual blocking entry preserves the same architectural
   /// relaxation surface. Negative evidence consumes the pause budget without
   /// manufacturing a yield; positive preemption evidence yields once without
@@ -602,6 +662,52 @@ final class BlockingLocksTests: XCTestCase {
         inheritedContext: 303, inheritedPrecedence: 6)
     ])
     XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
+  }
+
+  /// The blocking adapter passes the caller's architecture relaxation hint
+  /// into the primitive's internal state gate rather than treating queued
+  /// reader-writer ownership as spin waiting. Holding the gate inside direct
+  /// wake publication makes the race exact: the blocking admission can enter
+  /// only after its pause runs, after which the scripted machine's immediate
+  /// wake answer is deliberately retracted with the still-queued primitive
+  /// ticket during cleanup.
+  func testRwBlockingPassesArchitecturePauseThroughStateGate() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    XCTAssertEqual(fixture.lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+    guard case .queued = fixture.lock.writeLock(thread: 2, context: 202, precedence: 8)
+    else { return XCTFail("writer did not queue") }
+
+    let pauses = Atomic<Int>(0)
+    let machine = BlockingMachine()
+    let sharedMachine = machine
+    let result = ResultBox<BlockingAcquireEnd>()
+    let group = DispatchGroup()
+
+    var observedPauseInsideGate = false
+    XCTAssertEqual(
+      fixture.lock.unlockRead(thread: 1) { _ in
+        DispatchQueue.global().async(group: group) {
+          var machine = sharedMachine
+          result.store(fixture.lock.readLockBlocking(
+            thread: 3, context: 303, precedence: 6,
+            pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+            machine: &machine))
+        }
+        var spins = 0
+        while pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = pauses.load(ordering: .relaxed) != 0
+      },
+      .handedOff)
+    XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+    XCTAssertEqual(result.load(), .acquired)
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+
+    XCTAssertEqual(machine.rwParks.count, 1)
+    XCTAssertTrue(fixture.lock.cancel(machine.rwParks[0].0))
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
   }
 
   /// The scheduler-boundary downgrade performs no park because ownership is

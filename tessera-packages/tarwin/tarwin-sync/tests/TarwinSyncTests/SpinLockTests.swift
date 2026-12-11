@@ -26,6 +26,28 @@ private final class PauseProbe: @unchecked Sendable {
   let lock = KernelSpinLock()
 }
 
+/// One exactly paired admission race. With two single-use threads a pause
+/// observed while `next` is still 1 can only be the loser's pre-ticket
+/// compare-exchange retry: after that loser claims the second ticket `next`
+/// is 2 for every owner-waiting pause.
+private final class TicketAdmissionProbe: @unchecked Sendable {
+  let lock = KernelSpinLock()
+  let ready = Atomic<Int>(0)
+  let start = Atomic<Int>(0)
+  let sawPreTicketPause = Atomic<Int>(0)
+
+  func worker() {
+    ready.wrappingAdd(1, ordering: .relaxed)
+    while start.load(ordering: .relaxed) == 0 {}
+    lock.lock(pause: {
+      if lock.ticketSnapshot.next == 1 {
+        sawPreTicketPause.store(1, ordering: .relaxed)
+      }
+    })
+    lock.unlock()
+  }
+}
+
 private func ticketNextReaches(_ lock: borrowing KernelSpinLock, _ ticket: UInt64) -> Bool {
   for _ in 0..<1_000_000 {
     if lock.ticketSnapshot.next == ticket { return true }
@@ -165,6 +187,30 @@ final class SpinLockTests: XCTestCase {
     XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
     release.signal()
     XCTAssertEqual(finished.wait(timeout: .now() + 10), .success)
+  }
+
+  /// A lost ticket-admission compare-exchange is also shaped contention. The
+  /// two-thread probe makes that phase observable exactly: while `next` is 1
+  /// the loser has not yet claimed ticket 1, so the pause cannot be the later
+  /// owner-waiting loop. Repetition only bounds host scheduling noise; every
+  /// individual round is a fresh two-ticket race.
+  func testPauseShapesLostTicketAdmissionCompareExchange() {
+    var observed = false
+    for _ in 0..<128 where !observed {
+      let probe = TicketAdmissionProbe()
+      let group = DispatchGroup()
+      DispatchQueue.global().async(group: group) { probe.worker() }
+      DispatchQueue.global().async(group: group) { probe.worker() }
+
+      var spins = 0
+      while probe.ready.load(ordering: .relaxed) != 2, spins < 1_000_000 {
+        spins += 1
+      }
+      probe.start.store(1, ordering: .relaxed)
+      group.wait()
+      observed = probe.sawPreTicketPause.load(ordering: .relaxed) != 0
+    }
+    XCTAssertTrue(observed, "128 paired races never lost a ticket-admission compare-exchange")
   }
 
   /// Interrupt-safe try acquisition carries the token only on success. A

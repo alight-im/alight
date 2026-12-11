@@ -223,6 +223,15 @@ public struct RwOwnerState: Equatable, Sendable {
 /// enter the same lock, use the `Interrupts` forms of every gate-protected
 /// operation; the unmasked forms are for callers that already hold outer
 /// interrupt exclusion.
+///
+/// Ownership waiting is represented by tickets and scheduler parking, not by
+/// spinning inside this primitive. The optional `pause` on ownership-moving
+/// operations is narrower: it is the caller's bounded architecture relaxation
+/// hint for contention on the short internal state gate shared by admission,
+/// release, conversion and cancellation. It therefore never runs on an
+/// uncontended gate fast path and is not a sleeping-owner backoff or fairness
+/// policy. In interrupt forms it runs inside the caller's mask and must be
+/// non-sleeping, non-faulting, non-allocating fixed work.
 public struct KernelRwLock: ~Copyable {
   private let gate = KernelSpinLock(class: .rwLockState)
   private let state: PinnedCell<RwLockState>
@@ -775,10 +784,11 @@ public struct KernelRwLock: ~Copyable {
   /// caller enters its critical section; a failed try records nothing.
   @_semantics("tarwin.context.any")
   public borrowing func tryReadLock(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32
   ) -> RwTryAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = tryReadLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
       if result == .acquired { LockOrderDebug.hold(lockClass) }
@@ -791,11 +801,12 @@ public struct KernelRwLock: ~Copyable {
   /// critical section shared with any interrupted lower-priority context.
   @_semantics("tarwin.context.any")
   public borrowing func tryReadLockInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwTryAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryReadLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
       if result == .acquired { LockOrderDebug.hold(lockClass) }
@@ -809,10 +820,11 @@ public struct KernelRwLock: ~Copyable {
   /// fast path; any active ownership is contention and consumes no waiter.
   @_semantics("tarwin.context.any")
   public borrowing func tryWriteLock(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32
   ) -> RwTryAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = tryWriteLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
       if result == .acquired { LockOrderDebug.hold(lockClass) }
@@ -825,11 +837,12 @@ public struct KernelRwLock: ~Copyable {
   /// critical section.
   @_semantics("tarwin.context.any")
   public borrowing func tryWriteLockInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwTryAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryWriteLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
       if result == .acquired { LockOrderDebug.hold(lockClass) }
@@ -840,6 +853,7 @@ public struct KernelRwLock: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public borrowing func readLock(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     donate: (RwDonation) -> Void = { _ in }
   ) -> RwAcquireResult {
@@ -848,7 +862,7 @@ public struct KernelRwLock: ~Copyable {
     #if TARWIN_LOCK_ORDER
       orderContext = LockOrderDebug.acquire(lockClass)
     #endif
-    gate.lock()
+    gate.lock(pause: pause)
     let result = readLockCritical(
       thread: thread, context: context, precedence: precedence,
       orderContext: orderContext, donate: donate)
@@ -867,6 +881,7 @@ public struct KernelRwLock: ~Copyable {
   /// the masked section.
   @_semantics("tarwin.context.any")
   public borrowing func readLockInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     donate: (RwDonation) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
@@ -876,7 +891,7 @@ public struct KernelRwLock: ~Copyable {
     #if TARWIN_LOCK_ORDER
       orderContext = LockOrderDebug.acquire(lockClass)
     #endif
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = readLockCritical(
       thread: thread, context: context, precedence: precedence,
       orderContext: orderContext, donate: donate)
@@ -891,6 +906,7 @@ public struct KernelRwLock: ~Copyable {
 
   @_semantics("tarwin.context.any")
   public borrowing func writeLock(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     donate: (RwDonation) -> Void = { _ in }
   ) -> RwAcquireResult {
@@ -899,7 +915,7 @@ public struct KernelRwLock: ~Copyable {
     #if TARWIN_LOCK_ORDER
       orderContext = LockOrderDebug.acquire(lockClass)
     #endif
-    gate.lock()
+    gate.lock(pause: pause)
     let result = writeLockCritical(
       thread: thread, context: context, precedence: precedence,
       orderContext: orderContext, donate: donate)
@@ -917,6 +933,7 @@ public struct KernelRwLock: ~Copyable {
   /// gate critical section.
   @_semantics("tarwin.context.any")
   public borrowing func writeLockInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, precedence: UInt32,
     donate: (RwDonation) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
@@ -926,7 +943,7 @@ public struct KernelRwLock: ~Copyable {
     #if TARWIN_LOCK_ORDER
       orderContext = LockOrderDebug.acquire(lockClass)
     #endif
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = writeLockCritical(
       thread: thread, context: context, precedence: precedence,
       orderContext: orderContext, donate: donate)
@@ -964,12 +981,13 @@ public struct KernelRwLock: ~Copyable {
   /// a release nor a new acquisition edge.
   @_semantics("tarwin.context.any")
   public borrowing func upgradeRead(
+    pause: () -> Void = {},
     thread: UInt64,
     donate: (RwDonation) -> Void = { _ in },
     publishInheritance: (RwOwnerState) -> Void = { _ in }
   ) -> RwUpgradeResult {
     guard thread != 0 else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = upgradeReadCritical(
       thread: thread, donate: donate, publishInheritance: publishInheritance)
     gate.unlock()
@@ -981,13 +999,14 @@ public struct KernelRwLock: ~Copyable {
   /// inside the caller-supplied architecture mask around the state gate.
   @_semantics("tarwin.context.any")
   public borrowing func upgradeReadInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     donate: (RwDonation) -> Void = { _ in },
     publishInheritance: (RwOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwUpgradeResult {
     guard thread != 0 else { return .invalid }
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = upgradeReadCritical(
       thread: thread, donate: donate, publishInheritance: publishInheritance)
     gate.unlockInterrupts(ticket, restore: restore)
@@ -1002,11 +1021,12 @@ public struct KernelRwLock: ~Copyable {
   /// post-conversion writer state inside the gate.
   @_semantics("tarwin.context.any")
   public borrowing func tryUpgradeRead(
+    pause: () -> Void = {},
     thread: UInt64,
     publishInheritance: (RwOwnerState) -> Void = { _ in }
   ) -> RwTryUpgradeResult {
     guard thread != 0 else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     let result = tryUpgradeReadCritical(
       thread: thread, publishInheritance: publishInheritance)
     gate.unlock()
@@ -1017,12 +1037,13 @@ public struct KernelRwLock: ~Copyable {
   /// test, conversion and inheritance publication state-gate section.
   @_semantics("tarwin.context.any")
   public borrowing func tryUpgradeReadInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     publishInheritance: (RwOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwTryUpgradeResult {
     guard thread != 0 else { return .invalid }
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryUpgradeReadCritical(
       thread: thread, publishInheritance: publishInheritance)
     gate.unlockInterrupts(ticket, restore: restore)
@@ -1234,8 +1255,10 @@ public struct KernelRwLock: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public borrowing func unlockWrite(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
-    gate.lock()
+  public borrowing func unlockWrite(
+    pause: () -> Void = {}, thread: UInt64, wake: (RwWake) -> Void = { _ in }
+  ) -> RwUnlockResult {
+    gate.lock(pause: pause)
     let result = unlockWriteCritical(thread: thread, wake: wake)
     gate.unlock()
     return result
@@ -1246,10 +1269,11 @@ public struct KernelRwLock: ~Copyable {
   /// section exactly as they stayed inside the unmasked gate.
   @_semantics("tarwin.context.any")
   public borrowing func unlockWriteInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, wake: (RwWake) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwUnlockResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = unlockWriteCritical(thread: thread, wake: wake)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -1316,11 +1340,12 @@ public struct KernelRwLock: ~Copyable {
   /// conversion is neither a release nor a new acquisition edge.
   @_semantics("tarwin.context.any")
   public borrowing func downgradeWrite(
+    pause: () -> Void = {},
     thread: UInt64,
     wake: (RwWake) -> Void = { _ in },
     publishInheritance: (RwOwnerState) -> Void = { _ in }
   ) -> RwDowngradeResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = downgradeWriteCritical(
       thread: thread, wake: wake, publishInheritance: publishInheritance)
     gate.unlock()
@@ -1333,12 +1358,13 @@ public struct KernelRwLock: ~Copyable {
   /// caller-supplied architecture mask.
   @_semantics("tarwin.context.any")
   public borrowing func downgradeWriteInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     wake: (RwWake) -> Void = { _ in },
     publishInheritance: (RwOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwDowngradeResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = downgradeWriteCritical(
       thread: thread, wake: wake, publishInheritance: publishInheritance)
     gate.unlockInterrupts(ticket, restore: restore)
@@ -1373,8 +1399,10 @@ public struct KernelRwLock: ~Copyable {
   }
 
   @_semantics("tarwin.context.any")
-  public borrowing func unlockRead(thread: UInt64, wake: (RwWake) -> Void = { _ in }) -> RwUnlockResult {
-    gate.lock()
+  public borrowing func unlockRead(
+    pause: () -> Void = {}, thread: UInt64, wake: (RwWake) -> Void = { _ in }
+  ) -> RwUnlockResult {
+    gate.lock(pause: pause)
     let result = unlockReadCritical(thread: thread, wake: wake)
     gate.unlock()
     return result
@@ -1384,10 +1412,11 @@ public struct KernelRwLock: ~Copyable {
   /// reader grant or writer handoff publish inside the same masked section.
   @_semantics("tarwin.context.any")
   public borrowing func unlockReadInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, wake: (RwWake) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> RwUnlockResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = unlockReadCritical(thread: thread, wake: wake)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -1485,12 +1514,13 @@ public struct KernelRwLock: ~Copyable {
   /// this lock, sleep, fault or allocate in the kernel path.
   @_semantics("tarwin.context.any")
   public borrowing func cancel(
+    pause: () -> Void = {},
     _ ticket: RwTicket,
     wake: (RwWake) -> Void = { _ in },
     publishInheritance: (RwOwnerState) -> Void = { _ in }
   ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
-    gate.lock()
+    gate.lock(pause: pause)
     let cancelled = cancelLocked(
       ticket, wake: wake, publishInheritance: publishInheritance)
     gate.unlock()
@@ -1503,12 +1533,13 @@ public struct KernelRwLock: ~Copyable {
   /// section.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: RwTicket, wake: (RwWake) -> Void = { _ in },
     publishInheritance: (RwOwnerState) -> Void = { _ in },
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> Bool {
     guard waiters.indices.contains(ticket.slot) else { return false }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let cancelled = cancelLocked(
       ticket, wake: wake, publishInheritance: publishInheritance)
     gate.unlockInterrupts(interruptTicket, restore: restore)

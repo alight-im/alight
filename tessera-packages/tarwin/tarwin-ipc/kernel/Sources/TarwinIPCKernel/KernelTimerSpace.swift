@@ -322,11 +322,26 @@ public struct KernelTimerSpace: ~Copyable, @unchecked Sendable {
   @_semantics("tarwin.context.any")
   @discardableResult
   public func fire<P: SignalPorts & ~Copyable>(shard: Int, now: UInt64, ports: inout P) -> UInt64? {
+    fireBounded(shard: shard, now: now, limit: .max, ports: &ports).next
+  }
+
+  /// `fire` bounded to at most `limit` armed timers. `fired` is the number
+  /// considered, and `next` is the shard's post-pass earliest programmed
+  /// window. When the bound leaves due work behind, `next` is still due, so
+  /// a comparator interrupt can finish with another immediate bounded pass
+  /// rather than looping without a bound in one interrupt.
+  // Invariant: as `fire`; `ports` is valid under every port lock the table
+  // completes on.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func fireBounded<P: SignalPorts & ~Copyable>(
+    shard: Int, now: UInt64, limit: Int, ports: inout P
+  ) -> (fired: Int, next: UInt64?) {
     shards[shard].lock.lock()
-    tables[shard].fireDue(now, ports: &ports)
+    let fired = tables[shard].fireDue(now, limit: limit, ports: &ports)
     _ = refresh(shard)
     shards[shard].lock.unlock()
-    return nextDeadline(shard: shard)
+    return (fired, nextDeadline(shard: shard))
   }
 
   // MARK: System sleep. Work per shard: suspend and resume visit every CPU.

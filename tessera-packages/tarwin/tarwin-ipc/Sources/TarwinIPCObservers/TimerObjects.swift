@@ -563,11 +563,24 @@ public struct TimerTable: ~Copyable {
   /// possible when arithmetic saturates at the end of time) are reinserted
   /// after the turn, so each timer armed at entry is considered at most once.
   public mutating func fireDue<P: SignalPorts & ~Copyable>(_ now: UInt64, ports: inout P) {
+    _ = fireDue(now, limit: .max, ports: &ports)
+  }
+
+  /// `fireDue` bounded to at most `limit` armed timers, returning how many
+  /// were considered. A due timer left by the bound is still in its exact
+  /// heap, so the table's next deadline remains due and a later bounded pass
+  /// continues the backlog in deadline order. Periodic timers reinserted
+  /// after the pass are not considered a second time even when the bound is
+  /// not reached, exactly as in the unbounded form.
+  public mutating func fireDue<P: SignalPorts & ~Copyable>(
+    _ now: UInt64, limit: Int, ports: inout P
+  ) -> Int {
     let bootNow = now > .max - slept ? UInt64.max : now + slept
     var pendingMonotonic = heapCounts[Self.exactHeap(.monotonic)]
     var pendingBoot = heapCounts[Self.exactHeap(.boot)]
     var deferredHead = -1
-    while true {
+    var fired = 0
+    while fired < limit {
       var i = -1
       var instant = now
       if pendingMonotonic != 0, let head = top(Self.exactHeap(.monotonic)),
@@ -586,6 +599,7 @@ public struct TimerTable: ~Copyable {
       else { preconditionFailure("timer deadline heap and arming state disagree") }
       if slots[i].clock == .boot { pendingBoot -= 1 } else { pendingMonotonic -= 1 }
       dequeue(i)
+      fired += 1
       let port = slots[i].port
       let op = slots[i].operation!
       if slots[i].period == 0 {
@@ -649,5 +663,6 @@ public struct TimerTable: ~Copyable {
       slots[i].fireDeferredNext = -1
       enqueue(i)
     }
+    return fired
   }
 }

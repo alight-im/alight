@@ -305,6 +305,196 @@ final class KernelLockTests: XCTestCase {
     body(lock)
   }
 
+  /// Heap-pinned mutex for a deterministic gate-contention race. The
+  /// noncopyable primitive stays in pinned storage while the sendable test
+  /// object is captured by the contending thread.
+  private final class MutexGatePauseRig: @unchecked Sendable {
+    let state: UnsafeMutablePointer<MutexQueueState>
+    let waiters: UnsafeMutableBufferPointer<MutexWaiter>
+    let mutex: UnsafeMutablePointer<KernelMutex>
+    let pauses = Atomic<Int>(0)
+    let contenderSawContention = Atomic<Int>(0)
+
+    init?() {
+      state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
+      waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 3)
+      state.initialize(to: MutexQueueState())
+      waiters.initialize(repeating: MutexWaiter())
+      guard let value = KernelMutex(waiters: waiters, state: state) else {
+        state.deinitialize(count: 1)
+        state.deallocate()
+        waiters.deinitialize()
+        waiters.deallocate()
+        return nil
+      }
+      mutex = UnsafeMutablePointer<KernelMutex>.allocate(capacity: 1)
+      mutex.initialize(to: value)
+    }
+
+    deinit {
+      mutex.deinitialize(count: 1)
+      mutex.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+
+    func contendForGate() {
+      if mutex.pointee.tryLock(
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        thread: 3, context: 303, precedence: 6) == .contended
+      {
+        contenderSawContention.store(1, ordering: .relaxed)
+      }
+    }
+  }
+
+  /// The mutex's relaxation hint shapes both adaptive ownership spinning and
+  /// contention on the short internal state gate. Uncontended try admission
+  /// and release remain silent. Holding the gate inside cancellation's
+  /// inheritance publication makes the retry exact: the competing try cannot
+  /// enter except through the caller-shaped gate-contention path, and it then
+  /// observes the still-active owner rather than queueing.
+  func testMutexPauseShapesInternalGateContentionOnly() {
+    guard let rig = MutexGatePauseRig() else { return XCTFail("mutex pause rig setup") }
+    var fastPauses = 0
+    XCTAssertEqual(
+      rig.mutex.pointee.tryLock(
+        pause: { fastPauses += 1 },
+        thread: 4, context: 404, precedence: 2),
+      .acquired)
+    XCTAssertEqual(
+      rig.mutex.pointee.unlock(pause: { fastPauses += 1 }, thread: 4), .unlocked)
+    XCTAssertEqual(fastPauses, 0)
+
+    XCTAssertEqual(
+      rig.mutex.pointee.lock(thread: 1, context: 101, precedence: 4, ownerRunning: false),
+      .acquired)
+    guard case .queued(let ticket, _) = rig.mutex.pointee.lock(
+      thread: 2, context: 202, precedence: 7, ownerRunning: false)
+    else { return XCTFail("waiter did not queue") }
+
+    let contender = Thread { rig.contendForGate() }
+    var observedPauseInsideGate = false
+    XCTAssertTrue(
+      rig.mutex.pointee.cancel(ticket) { _ in
+        contender.start()
+        var spins = 0
+        while rig.pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = rig.pauses.load(ordering: .relaxed) != 0
+      })
+    while !contender.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(rig.pauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(rig.contenderSawContention.load(ordering: .relaxed), 1)
+    XCTAssertEqual(rig.mutex.pointee.unlock(thread: 1), .unlocked)
+  }
+
+  /// Heap-pinned reader-writer lock for a deterministic gate-contention race.
+  /// Foundation threads require a sendable capture; every thread is joined
+  /// before this storage is deinitialized.
+  private final class RwGatePauseRig: @unchecked Sendable {
+    let state: UnsafeMutablePointer<RwLockState>
+    let readers: UnsafeMutableBufferPointer<RwReader>
+    let waiters: UnsafeMutableBufferPointer<RwWaiter>
+    let lock: UnsafeMutablePointer<KernelRwLock>
+    let pauses = Atomic<Int>(0)
+    let contenderQueued = Atomic<Int>(0)
+
+    init?() {
+      state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+      readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 3)
+      waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 4)
+      state.initialize(to: RwLockState())
+      readers.initialize(repeating: RwReader())
+      waiters.initialize(repeating: RwWaiter())
+      guard let value = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+        state.deinitialize(count: 1)
+        state.deallocate()
+        readers.deinitialize()
+        readers.deallocate()
+        waiters.deinitialize()
+        waiters.deallocate()
+        return nil
+      }
+      lock = UnsafeMutablePointer<KernelRwLock>.allocate(capacity: 1)
+      lock.initialize(to: value)
+    }
+
+    deinit {
+      lock.deinitialize(count: 1)
+      lock.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+
+    func contendForGate() {
+      if case .queued = lock.pointee.readLock(
+        pause: { pauses.wrappingAdd(1, ordering: .relaxed) },
+        thread: 4, context: 404, precedence: 3)
+      {
+        contenderQueued.store(1, ordering: .relaxed)
+      }
+    }
+  }
+
+  /// The shaped hint belongs to the short internal state gate, not to
+  /// reader-writer ownership waiting. An uncontended admission, release and
+  /// even semantic queueing remain silent. Holding the gate inside wake
+  /// publication then makes the race exact: the competing admission cannot
+  /// enter except through the caller-shaped retry path.
+  func testRwLockPauseShapesInternalGateContentionOnly() {
+    guard let rig = RwGatePauseRig() else { return XCTFail("rwlock pause rig setup") }
+    var fastPauses = 0
+    XCTAssertEqual(
+      rig.lock.pointee.readLock(
+        pause: { fastPauses += 1 },
+        thread: 5, context: 505, precedence: 2),
+      .acquired)
+    XCTAssertEqual(
+      rig.lock.pointee.unlockRead(pause: { fastPauses += 1 }, thread: 5), .unlocked)
+    XCTAssertEqual(fastPauses, 0)
+
+    XCTAssertEqual(rig.lock.pointee.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+    var queuedPauses = 0
+    guard case .queued = rig.lock.pointee.writeLock(
+      pause: { queuedPauses += 1 },
+      thread: 3, context: 303, precedence: 8)
+    else { return XCTFail("writer did not queue") }
+    XCTAssertEqual(queuedPauses, 0)
+
+    let contender = Thread { rig.contendForGate() }
+    var observedPauseInsideGate = false
+    XCTAssertEqual(
+      rig.lock.pointee.unlockRead(thread: 1) { _ in
+        contender.start()
+        var spins = 0
+        while rig.pauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = rig.pauses.load(ordering: .relaxed) != 0
+      },
+      .handedOff)
+    while !contender.isFinished { Thread.sleep(forTimeInterval: 0.001) }
+
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(rig.pauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(rig.contenderQueued.load(ordering: .relaxed), 1)
+
+    var wakes: [RwWake] = []
+    XCTAssertEqual(rig.lock.pointee.unlockWrite(thread: 3, wake: { wakes.append($0) }), .handedOff)
+    XCTAssertEqual(wakes.map(\.thread), [4])
+    XCTAssertEqual(rig.lock.pointee.unlockRead(thread: 4), .unlocked)
+  }
+
   /// Nonblocking shared admission uses the same fixed owner storage as a
   /// sleeping fast-path reader, reports capacity separately from contention
   /// and then honors writer preference instead of overtaking the writer.

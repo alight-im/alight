@@ -2,24 +2,24 @@ import Synchronization
 import TarwinTime
 import TarwinTimeDeep
 
-/// Coalesced posting state for asynchronous `Channel.call` deadline
-/// republication.
+/// Coalesced posting state for deadline republication across a lock
+/// boundary.
 ///
-/// `ChannelCallMachine.callDeadlineChanged` is invoked with a handle-table
-/// lock and a channel lock held, so it cannot enter a deep timer lane or
-/// program an architectural comparator. It also does not need to carry the
-/// deadline value across that boundary: `KernelCallSpace.nextDeadline` is
-/// already the authoritative atomic publication. The hook therefore only
-/// posts this signal. The worker that owns the lane claims it with `begin`,
-/// republishes from the call space, and finishes with `finish`; a post that
-/// arrives while the worker runs is never lost.
+/// IPC's deadline-change hooks are invoked with handle-table, channel, port
+/// or timer-shard locks held, so they cannot enter a deep timer lane or
+/// program an architectural comparator. They also do not need to carry the
+/// deadline value across that boundary: the owning space's atomic earliest
+/// deadline is already the authoritative publication. The hook therefore
+/// only posts this signal. The worker that owns the lane claims it with
+/// `begin`, republishes from that space, and finishes with `finish`; a post
+/// that arrives while the worker runs is never lost.
 ///
 /// The result of `post` is true exactly for the transition that makes the
 /// signal posted from idle. The machine schedules its serialized lane worker
 /// then. Posts made while one is posted or running are coalesced: one more
-/// authoritative read of `nextDeadline` subsumes every earlier value.
+/// authoritative read of the space subsumes every earlier value.
 @safe
-public struct KernelCallDeadlineSignal: ~Copyable, Sendable {
+public struct KernelDeadlineSignal: ~Copyable, Sendable {
   // 0: idle; 1: posted; 2: a worker owns the posted state; 3: as 2, with
   // another post coalesced behind it.
   private let state = Atomic<UInt64>(0)
@@ -55,7 +55,7 @@ public struct KernelCallDeadlineSignal: ~Copyable, Sendable {
           return false
         }
       default:
-        preconditionFailure("corrupt asynchronous-call deadline signal")
+        preconditionFailure("corrupt kernel deadline signal")
       }
     }
   }
@@ -67,6 +67,18 @@ public struct KernelCallDeadlineSignal: ~Copyable, Sendable {
     state.compareExchange(
       expected: 1, desired: 2, ordering: .sequentiallyConsistent
     ).exchanged
+  }
+
+  /// Whether a lane worker currently owns the posted state. CPU-offline
+  /// migration must observe false after the old lane's worker has been
+  /// drained: moving registration routing while a worker owns the signal
+  /// would strand that ownership when the retired worker never calls
+  /// `finish`, dropping every later post behind it. A post in state 1 is
+  /// safe to carry across the move; only worker ownership is not.
+  @_semantics("tarwin.context.any")
+  public borrowing func workerOwned() -> Bool {
+    let current = state.load(ordering: .sequentiallyConsistent)
+    return current == 2 || current == 3
   }
 
   /// Finish one lane-worker publication. True means a post arrived while the
@@ -90,9 +102,133 @@ public struct KernelCallDeadlineSignal: ~Copyable, Sendable {
           return true
         }
       default:
-        preconditionFailure("asynchronous-call deadline publication finished without a worker")
+        preconditionFailure("kernel deadline publication finished without a worker")
       }
     }
+  }
+}
+
+/// The posting state of the kernel-global asynchronous `Channel.call` heap.
+public typealias KernelCallDeadlineSignal = KernelDeadlineSignal
+/// The posting state of one kernel timer-object shard.
+public typealias KernelTimerDeadlineSignal = KernelDeadlineSignal
+
+/// The registration, hook posting and split-interrupt routing of the
+/// kernel-global asynchronous `Channel.call` deadline heap in one deep lane.
+///
+/// Boot makes one router beside the lane that owns the heap's registration,
+/// with a stable nonzero diagnostic token distinct from every other source
+/// token in that lane. A machine implements `callDeadlineChanged` as
+/// `router.deadlineChanged()`: that hook can be raised with handle-table and
+/// channel locks held, so it only posts the router's coalesced signal. True
+/// is the exact transition on which the machine schedules the lane worker;
+/// the worker calls `programFromPost`. When a lane begin pass identifies
+/// this registration as its pre-drain root, the interrupt owner calls
+/// `drainComparatorDeadline` before `finishComparatorInterrupt`.
+///
+/// The router adds no call state of its own. It keeps the source/signal
+/// pairing together so a due foreign center key cannot be routed into call
+/// expiration and a lane worker cannot publish a signal for a different
+/// registration. CPU offline moves the registration through the router's
+/// `moveToLane`; its posting signal survives because it carries no lane or
+/// deadline state.
+@safe
+public struct KernelCallDeadlineRouter: ~Copyable, @unchecked Sendable {
+  /// The asynchronous-call heap's deadline-center registration in its
+  /// current owning lane. CPU-offline migration replaces it through
+  /// `moveToLane` alone.
+  public private(set) var source: DeepDeadlineKey
+  /// The stable diagnostic token every registration of this heap uses.
+  public let token: UInt64
+  private let signal = KernelCallDeadlineSignal()
+
+  /// Register the asynchronous-call heap in `lane`. Nil means the token is
+  /// zero or the lane cannot take another source.
+  // Invariant: the caller uses the returned value only under the lane's
+  // deadline serialization and keeps it for no longer than the registration.
+  @_semantics("tarwin.context.any")
+  public init?(lane: inout DeepTimerLane, token: UInt64) {
+    guard token != 0, let source = registerKernelCallDeadlineSource(lane: &lane, token: token)
+    else { return nil }
+    self.source = source
+    self.token = token
+  }
+
+  /// Move the heap's registration between lanes during a CPU-offline
+  /// rendezvous, exactly `moveKernelCallDeadlineSource` with the router's
+  /// token. True replaces the router's key with the destination
+  /// registration; false leaves the old registration and this key intact.
+  /// The double publication of the underlying move is what carries a call
+  /// that races the rendezvous into the destination center.
+  // Invariant: as `moveKernelCallDeadlineSource`; the rendezvous also
+  // retires every lane worker and updates the machine's posting routing
+  // before the old CPU stops servicing asynchronous-call posts.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func moveToLane(
+    fromLane: inout DeepTimerLane, toLane: inout DeepTimerLane,
+    calls: UnsafePointer<KernelCallSpace>
+  ) -> Bool {
+    // The rendezvous must first drain the old lane worker. Moving with a
+    // claimed signal would strand its ownership when that worker never
+    // finishes on the retired lane; a still-posted but unclaimed signal is
+    // carried safely and republishes the destination's authoritative head.
+    guard !signal.workerOwned(),
+      let destination = unsafe moveKernelCallDeadlineSource(
+        fromLane: &fromLane, source: source, toLane: &toLane, token: token,
+        calls: calls)
+    else { return false }
+    source = destination
+    return true
+  }
+
+  /// The machine hook for a possibly earlier asynchronous-call deadline.
+  /// The deadline value is deliberately not stored: the call heap's atomic
+  /// head is authoritative, so cancellation, answer or a still earlier call
+  /// cannot be overwritten by stale hook data. True means the machine must
+  /// schedule this lane's serialized worker.
+  // Invariant: lock-free and bounded by contention alone; callable under
+  // handle-table and channel locks and from interrupt context.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func deadlineChanged() -> Bool {
+    signal.post()
+  }
+
+  /// Run this router's claimed lane-worker publication when its signal was
+  /// posted. Nil means no post is outstanding.
+  // Invariant: as `programKernelCallDeadlineFromPost`.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func programFromPost<Hardware: DeepDeadlineTimerHardware>(
+    lane: inout DeepTimerLane, calls: UnsafePointer<KernelCallSpace>,
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> KernelCallDeadlinePublicationPass? {
+    unsafe programKernelCallDeadlineFromPost(
+      signal: signal, lane: &lane, source: source, calls: calls,
+      clock: clock, hardware: &hardware)
+  }
+
+  /// Drain this router's asynchronous-call source when the lane begin pass's
+  /// pre-drain root is its due registration. The result is nil when the root
+  /// belongs to another subsystem or is not due; the router deliberately
+  /// does not scan other sources because the center root is the bounded
+  /// interrupt's dispatch evidence. Otherwise this is exactly
+  /// `drainKernelCallDeadline`, including bounded exact-once expiration and
+  /// post-drain republication before the lane finish pass's one comparator
+  /// write.
+  // Invariant: as `drainKernelCallDeadline`; the caller holds the lane
+  // serialization from the begin pass until the finish pass.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func drainComparatorDeadline<M: PortCallMachine>(
+    lane: inout DeepTimerLane, batch: DeepTimerInterruptBatch,
+    machine: M, routing: KernelCallRouting, limit: Int = 64
+  ) -> KernelCallDeadlineDrain? {
+    guard kernelCallDeadlineSourceDue(batch: batch, source: source) else { return nil }
+    return drainKernelCallDeadline(
+      lane: &lane, source: source, batch: batch, machine: machine,
+      routing: routing, limit: limit)
   }
 }
 
@@ -127,8 +263,9 @@ public func registerKernelCallDeadlineSource(
 /// Move the kernel-global asynchronous-call deadline source between two deep
 /// lanes during a CPU-offline rendezvous. The destination is registered and
 /// given the heap's current authoritative head before the source registration
-/// is withdrawn, so no live call deadline has a missing center publication in
-/// the rendezvous. A brief duplicate publication is deliberate and safe: the
+/// is withdrawn, and once more after it, so no live call deadline has a
+/// missing center publication in the rendezvous even when an arming races
+/// the move. A brief duplicate publication is deliberate and safe: the
 /// call heap itself ends every call exactly once. No comparator is written
 /// here; both lanes are serialized by the offline transition, whose ordinary
 /// rendezvous replanning establishes the final hardware state.
@@ -160,6 +297,14 @@ public func moveKernelCallDeadlineSource(
     _ = toLane.unregisterDeadlineSource(destination)
     return nil
   }
+  // A new call can race the registration move from another CPU even though
+  // both lanes themselves are rendezvous-serialized. Publish once more after
+  // the old key is gone: a change made before this point is in the
+  // destination center even when the worker its hook posted can no longer
+  // publish the retired old key. A change made after it is carried by the
+  // composition's post-move worker routing, which the offline rendezvous
+  // establishes with this move.
+  _ = unsafe publishKernelCallDeadline(lane: &toLane, source: destination, calls: calls)
   return destination
 }
 

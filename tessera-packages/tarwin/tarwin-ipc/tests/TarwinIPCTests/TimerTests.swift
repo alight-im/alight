@@ -225,6 +225,11 @@ private final class TimerScaleFixture: SignalPorts {
     timers.fireDue(now, ports: &ports)
   }
 
+  func fireDue(_ now: UInt64, limit: Int) -> Int {
+    var ports = self
+    return timers.fireDue(now, limit: limit, ports: &ports)
+  }
+
   func withPort<R>(_ id: UInt64, _ body: (inout CompletionPort) -> R) -> R? {
     id == portKoid ? body(&queue) : nil
   }
@@ -602,6 +607,50 @@ final class TimerTests: XCTestCase {
     }
     XCTAssertEqual(fired, [100, 200, 400, 500, 600, 700, 800])
     XCTAssertNil(f.timers.nextDeadline)
+  }
+
+  /// A bounded pass is a prefix of the same deadline-ordered turn, not a
+  /// destructive sample of it. The work left behind is still due, so the next
+  /// bounded pass continues exactly where the first stopped.
+  func testBoundedFireDrainsABacklogInDeadlineOrderAcrossPasses() {
+    let f = TimerScaleFixture(capacity: 8)!
+    let deadlines: [UInt64] = [500, 300, 700, 200, 600, 100, 400, 800]
+    for (index, deadline) in deadlines.enumerated() {
+      guard f.addTimer() != nil else { return XCTFail("timer object \(index) did not register") }
+      XCTAssertEqual(f.arm(index: index, deadline: deadline), .armed)
+    }
+
+    XCTAssertEqual(f.fireDue(1000, limit: 0), 0)
+    XCTAssertNil(f.take())
+    XCTAssertEqual(f.timers.nextDeadline, 100)
+
+    XCTAssertEqual(f.fireDue(1000, limit: 3), 3)
+    XCTAssertEqual((0..<3).compactMap { _ in f.take()?.key }, [100, 200, 300])
+    XCTAssertEqual(f.timers.nextDeadline, 400)
+
+    XCTAssertEqual(f.fireDue(1000, limit: 8), 5)
+    XCTAssertEqual((0..<5).compactMap { _ in f.take()?.key }, [400, 500, 600, 700, 800])
+    XCTAssertNil(f.timers.nextDeadline)
+  }
+
+  /// A periodic timer whose next exact deadline cannot pass the end of time
+  /// is reinserted only after the turn. Even without a caller-imposed bound
+  /// it is considered once in that turn rather than making the pass diverge.
+  func testASaturatingPeriodicTimerIsConsideredOnceInOneFirePass() {
+    let f = TimerScaleFixture(capacity: 2)!
+    guard f.addTimer() != nil else { return XCTFail("timer object did not register") }
+    var ports = f
+    XCTAssertEqual(
+      f.timers.arm(
+        process: f.process, source: f.timerNames[0], first: .max - 1, period: 1,
+        slack: 0, wake: false, wakeEntitled: false, destination: f.portName,
+        key: 77, table: f.table, at: f.now, ports: &ports), .armed)
+
+    XCTAssertEqual(f.fireDue(.max, limit: .max), 1)
+    guard let fired = f.take() else { return XCTFail("saturating periodic timer did not fire") }
+    XCTAssertEqual([fired.key, fired.result0, fired.result1], [77, 2, UInt64.max])
+    XCTAssertNil(f.take())
+    XCTAssertEqual(f.timers.nextDeadline, .max)
   }
 
   /// A free registration slot can share its physical index with live heap
