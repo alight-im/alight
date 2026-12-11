@@ -7,7 +7,9 @@ import PackageDescription
 // real host-thread parking, exact tickets, monotonic timeouts and cancellation,
 // including the opaque ticket protocols of scheduler-composed thread parking
 // and wait-on-address admission, plus the hosted installation that binds real
-// host threads to dense debug lock-order validator contexts.
+// host threads to dense debug lock-order validator contexts, and the hosted
+// epoch owner that pins reader storage, binds participant slots and drives
+// bounded reclamation passes from retirement/timer evidence.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],
