@@ -66,8 +66,12 @@ public protocol ConditionBlockingMachine: MutexBlockingMachine, WaitQueueBlockin
 /// queue. The condition itself adds no allocation and no additional waiter
 /// nodes. Wake and cancellation remain exactly-once operations of
 /// `KernelWaitQueue`; mutex reacquisition remains the FIFO, donation and
-/// handoff protocol of `KernelMutex`. A condition can be used with a
-/// different mutex only when the composition proves there is no overlapping
+/// handoff protocol of `KernelMutex`. The queue gate's architecture relaxation
+/// hint is deliberately independent of the mutex reacquisition hint: both are
+/// bounded non-sleeping machine hints, but one shapes contention on condition
+/// queue mutation while the other shapes adaptive ownership admission. Neither
+/// is condition waiting and neither can alter FIFO order. A condition can be
+/// used with a different mutex only when the composition proves there is no overlapping
 /// wait, because the primitive deliberately does not pay for a global
 /// mutex-association table.
 public struct KernelCondition: ~Copyable {
@@ -97,9 +101,11 @@ public struct KernelCondition: ~Copyable {
   /// half of the condition wait for compositions that need to control the
   /// release/park/reacquire sequence themselves. The caller must release the
   /// mutex before parking and must reacquire it before reporting any wait
-  /// outcome through the normal condition-variable contract.
+  /// outcome through the normal condition-variable contract. `pause` shapes
+  /// only a lost retry of the queue gate, never the later scheduler park.
   @_semantics("tarwin.context.any")
   public borrowing func prepareForWait(
+    pause: () -> Void = {},
     mutex: borrowing KernelMutex,
     thread: UInt64,
     context: UInt64
@@ -107,7 +113,7 @@ public struct KernelCondition: ~Copyable {
     guard validWaiter(mutex: mutex, thread: thread, context: context) else {
       return .invalid
     }
-    guard let ticket = queue.prepare(thread: thread, context: context) else {
+    guard let ticket = queue.prepare(pause: pause, thread: thread, context: context) else {
       return .full
     }
     return .queued(ticket)
@@ -118,6 +124,7 @@ public struct KernelCondition: ~Copyable {
   /// the caller's architecture mask. No scheduler parking is performed here.
   @_semantics("tarwin.context.any")
   public borrowing func prepareForWaitInterrupts(
+    pause: () -> Void = {},
     mutex: borrowing KernelMutex,
     thread: UInt64,
     context: UInt64,
@@ -127,48 +134,58 @@ public struct KernelCondition: ~Copyable {
     guard validWaiter(mutex: mutex, thread: thread, context: context)
     else { return .invalid }
     guard let ticket = queue.prepareInterrupts(
-      thread: thread, context: context, mask: mask, restore: restore)
+      pause: pause, thread: thread, context: context, mask: mask, restore: restore)
     else { return .full }
     return .queued(ticket)
   }
 
   /// Cancel a queued condition wait. This is primitive evidence for custom
   /// scheduler compositions; the blocking adapter normally performs it after
-  /// the machine resumes for timeout or cancellation.
+  /// the machine resumes for timeout or cancellation. `pause` shapes only a
+  /// lost retry of the queue gate and cannot revive an already woken ticket.
   @_semantics("tarwin.context.any")
-  public borrowing func cancel(_ ticket: WaitTicket) -> Bool {
-    queue.cancel(ticket)
+  public borrowing func cancel(
+    pause: () -> Void = {}, _ ticket: WaitTicket
+  ) -> Bool {
+    queue.cancel(pause: pause, ticket)
   }
 
   /// Interrupt-safe form of `cancel`.
   @_semantics("tarwin.context.any")
   public borrowing func cancelInterrupts(
+    pause: () -> Void = {},
     _ ticket: WaitTicket,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> Bool {
-    queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+    queue.cancelInterrupts(pause: pause, ticket, mask: mask, restore: restore)
   }
 
   /// Wake up to `count` queued waiters in FIFO order without validating a
   /// mutex owner. This is the primitive surface for compositions that have
   /// their own proof that condition publication is serialized with waiting;
   /// most callers should use `signalBlocking` or `broadcastBlocking`, which
-  /// validate ownership of the associated mutex.
+  /// validate ownership of the associated mutex. `pause` shapes only a lost
+  /// retry of the queue gate; the FIFO publication order remains the order
+  /// serialized inside that gate.
   @_semantics("tarwin.context.any")
-  public borrowing func wake(count: UInt32, ready: (WaitWake) -> Void) -> UInt32 {
-    queue.wake(count: count, ready: ready)
+  public borrowing func wake(
+    pause: () -> Void = {}, count: UInt32, ready: (WaitWake) -> Void
+  ) -> UInt32 {
+    queue.wake(pause: pause, count: count, ready: ready)
   }
 
   /// Interrupt-safe form of `wake`.
   @_semantics("tarwin.context.any")
   public borrowing func wakeInterrupts(
+    pause: () -> Void = {},
     count: UInt32,
     ready: (WaitWake) -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> UInt32 {
-    queue.wakeInterrupts(count: count, ready: ready, mask: mask, restore: restore)
+    queue.wakeInterrupts(
+      pause: pause, count: count, ready: ready, mask: mask, restore: restore)
   }
 
   /// Exact number of waiters currently queued. Like the underlying wait
@@ -190,15 +207,16 @@ public struct KernelCondition: ~Copyable {
   @_semantics("tarwin.context.any")
   private borrowing func waitOutcome(
     _ ticket: WaitTicket,
-    parkEnd: BlockingParkEnd
+    parkEnd: BlockingParkEnd,
+    queuePause: () -> Void
   ) -> ConditionWaitOutcome {
     switch parkEnd {
     case .woken:
       return .signalled
     case .timeout:
-      return queue.cancel(ticket) ? .timeout : .signalled
+      return queue.cancel(pause: queuePause, ticket) ? .timeout : .signalled
     case .cancelled:
-      return queue.cancel(ticket) ? .cancelled : .signalled
+      return queue.cancel(pause: queuePause, ticket) ? .cancelled : .signalled
     }
   }
 
@@ -206,6 +224,7 @@ public struct KernelCondition: ~Copyable {
   private borrowing func waitOutcomeInterrupts(
     _ ticket: WaitTicket,
     parkEnd: BlockingParkEnd,
+    queuePause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> ConditionWaitOutcome {
@@ -213,10 +232,12 @@ public struct KernelCondition: ~Copyable {
     case .woken:
       return .signalled
     case .timeout:
-      return queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      return queue.cancelInterrupts(
+        pause: queuePause, ticket, mask: mask, restore: restore)
         ? .timeout : .signalled
     case .cancelled:
-      return queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      return queue.cancelInterrupts(
+        pause: queuePause, ticket, mask: mask, restore: restore)
         ? .cancelled : .signalled
     }
   }
@@ -238,9 +259,13 @@ public struct KernelCondition: ~Copyable {
   /// `deadline` bounds the condition wait. `reacquireDeadline` independently
   /// bounds the later mutex acquisition; making it infinite does not make
   /// the condition wait infinite. `pause` is the caller's non-sleeping
-  /// architectural relaxation hint for that reacquisition's adaptive mutex
-  /// spin. It is not used for the initial condition queue admission or the
-  /// scheduler park, and a satisfied fast-path reacquisition never invokes it.
+  /// architectural relaxation hint for mutex ownership-moving operations: the
+  /// release state gate and the later reacquisition's adaptive spin and state
+  /// gate. It is not used for the initial condition queue admission or the
+  /// scheduler park, and satisfied fast paths never invoke it.
+  /// `queuePause` is the independent relaxation hint for contention on the
+  /// condition queue gate during admission and timeout/cancellation retraction;
+  /// it never represents the condition wait and cannot change FIFO order.
   /// A timeout or cancellation that loses the queue race is a signal, because
   /// the wake edge had already removed the ticket. A mutex acquisition timeout
   /// or cancellation that loses the handoff race is ownership for the same
@@ -253,27 +278,30 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M
   ) -> ConditionWaitEnd {
-    let prepared = prepareForWait(mutex: mutex, thread: thread, context: context)
+    let prepared = prepareForWait(
+      pause: queuePause, mutex: mutex, thread: thread, context: context)
     guard case .queued(let ticket) = prepared else {
       return prepared == .full ? .full : .invalid
     }
 
-    switch mutex.unlockBlocking(thread: thread, machine: &machine) {
+    switch mutex.unlockBlocking(thread: thread, pause: pause, machine: &machine) {
     case .unlocked, .handedOff:
       break
     case .invalid:
       // The ownership check and release are one logical caller edge, so this
       // is unreachable in a correct composition. Retract the unstarted wait
       // when possible rather than leaving scheduler storage pinned.
-      _ = queue.cancel(ticket)
+      _ = queue.cancel(pause: queuePause, ticket)
       return .invalid
     }
 
-    let outcome = waitOutcome(ticket, parkEnd: machine.parkWait(ticket, deadline: deadline))
+    let outcome = waitOutcome(
+      ticket, parkEnd: machine.parkWait(ticket, deadline: deadline), queuePause: queuePause)
     let acquisition = mutex.lockBlocking(
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
@@ -285,7 +313,8 @@ public struct KernelCondition: ~Copyable {
   /// mutex state-gate operations and release are individually masked; the
   /// actual scheduler park and any mutex adaptive spin, including every
   /// `pause` invocation, remain outside the architecture mask because they are
-  /// thread-context operations.
+  /// thread-context operations. `queuePause` is different: it runs only inside
+  /// the masked queue-gate retry when that gate is contended.
   @_semantics("tarwin.context.any")
   public borrowing func waitBlockingInterrupts<M: ConditionBlockingMachine>(
     mutex: borrowing KernelMutex,
@@ -294,6 +323,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -301,24 +331,26 @@ public struct KernelCondition: ~Copyable {
     restore: (UInt64) -> Void
   ) -> ConditionWaitEnd {
     let prepared = prepareForWaitInterrupts(
-      mutex: mutex, thread: thread, context: context,
+      pause: queuePause, mutex: mutex, thread: thread, context: context,
       mask: mask, restore: restore)
     guard case .queued(let ticket) = prepared else {
       return prepared == .full ? .full : .invalid
     }
 
     switch mutex.unlockBlockingInterrupts(
-      thread: thread, machine: &machine, mask: mask, restore: restore) {
+      thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore) {
     case .unlocked, .handedOff:
       break
     case .invalid:
-      _ = queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      _ = queue.cancelInterrupts(
+        pause: queuePause, ticket, mask: mask, restore: restore)
       return .invalid
     }
 
     let outcome = waitOutcomeInterrupts(
       ticket,
       parkEnd: machine.parkWait(ticket, deadline: deadline),
+      queuePause: queuePause,
       mask: mask, restore: restore)
     let acquisition = mutex.lockBlockingInterrupts(
       thread: thread, context: context, precedence: precedence,
@@ -341,25 +373,28 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> ConditionWaitEnd {
-    let prepared = prepareForWait(mutex: mutex, thread: thread, context: context)
+    let prepared = prepareForWait(
+      pause: queuePause, mutex: mutex, thread: thread, context: context)
     guard case .queued(let ticket) = prepared else {
       return prepared == .full ? .full : .invalid
     }
 
-    switch mutex.unlockBlocking(thread: thread, machine: &machine) {
+    switch mutex.unlockBlocking(thread: thread, pause: pause, machine: &machine) {
     case .unlocked, .handedOff:
       break
     case .invalid:
-      _ = queue.cancel(ticket)
+      _ = queue.cancel(pause: queuePause, ticket)
       return .invalid
     }
 
-    let outcome = waitOutcome(ticket, parkEnd: machine.parkWait(ticket, deadline: deadline))
+    let outcome = waitOutcome(
+      ticket, parkEnd: machine.parkWait(ticket, deadline: deadline), queuePause: queuePause)
     let acquisition = mutex.lockBlockingParavirtual(
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
@@ -378,6 +413,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -386,24 +422,26 @@ public struct KernelCondition: ~Copyable {
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> ConditionWaitEnd {
     let prepared = prepareForWaitInterrupts(
-      mutex: mutex, thread: thread, context: context,
+      pause: queuePause, mutex: mutex, thread: thread, context: context,
       mask: mask, restore: restore)
     guard case .queued(let ticket) = prepared else {
       return prepared == .full ? .full : .invalid
     }
 
     switch mutex.unlockBlockingInterrupts(
-      thread: thread, machine: &machine, mask: mask, restore: restore) {
+      thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore) {
     case .unlocked, .handedOff:
       break
     case .invalid:
-      _ = queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      _ = queue.cancelInterrupts(
+        pause: queuePause, ticket, mask: mask, restore: restore)
       return .invalid
     }
 
     let outcome = waitOutcomeInterrupts(
       ticket,
       parkEnd: machine.parkWait(ticket, deadline: deadline),
+      queuePause: queuePause,
       mask: mask, restore: restore)
     let acquisition = mutex.lockBlockingParavirtualInterrupts(
       thread: thread, context: context, precedence: precedence,
@@ -424,26 +462,29 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
     paravirtualOwner: MutexParavirtualOwnerProbe,
     yieldToOwner: MutexParavirtualYield
   ) -> ConditionWaitEnd {
-    let prepared = prepareForWait(mutex: mutex, thread: thread, context: context)
+    let prepared = prepareForWait(
+      pause: queuePause, mutex: mutex, thread: thread, context: context)
     guard case .queued(let ticket) = prepared else {
       return prepared == .full ? .full : .invalid
     }
 
-    switch mutex.unlockBlocking(thread: thread, machine: &machine) {
+    switch mutex.unlockBlocking(thread: thread, pause: pause, machine: &machine) {
     case .unlocked, .handedOff:
       break
     case .invalid:
-      _ = queue.cancel(ticket)
+      _ = queue.cancel(pause: queuePause, ticket)
       return .invalid
     }
 
-    let outcome = waitOutcome(ticket, parkEnd: machine.parkWait(ticket, deadline: deadline))
+    let outcome = waitOutcome(
+      ticket, parkEnd: machine.parkWait(ticket, deadline: deadline), queuePause: queuePause)
     let acquisition = mutex.lockBlockingParavirtualYield(
       thread: thread, context: context, precedence: precedence,
       ownerRunning: ownerRunning, pause: pause, deadline: reacquireDeadline,
@@ -462,6 +503,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -471,24 +513,26 @@ public struct KernelCondition: ~Copyable {
     yieldToOwner: MutexParavirtualYield
   ) -> ConditionWaitEnd {
     let prepared = prepareForWaitInterrupts(
-      mutex: mutex, thread: thread, context: context,
+      pause: queuePause, mutex: mutex, thread: thread, context: context,
       mask: mask, restore: restore)
     guard case .queued(let ticket) = prepared else {
       return prepared == .full ? .full : .invalid
     }
 
     switch mutex.unlockBlockingInterrupts(
-      thread: thread, machine: &machine, mask: mask, restore: restore) {
+      thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore) {
     case .unlocked, .handedOff:
       break
     case .invalid:
-      _ = queue.cancelInterrupts(ticket, mask: mask, restore: restore)
+      _ = queue.cancelInterrupts(
+        pause: queuePause, ticket, mask: mask, restore: restore)
       return .invalid
     }
 
     let outcome = waitOutcomeInterrupts(
       ticket,
       parkEnd: machine.parkWait(ticket, deadline: deadline),
+      queuePause: queuePause,
       mask: mask, restore: restore)
     let acquisition = mutex.lockBlockingParavirtualYieldInterrupts(
       thread: thread, context: context, precedence: precedence,
@@ -516,6 +560,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -534,6 +579,7 @@ public struct KernelCondition: ~Copyable {
         precedence: precedence,
         ownerRunning: ownerRunning,
         pause: pause,
+        queuePause: queuePause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine)
@@ -553,6 +599,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -572,6 +619,7 @@ public struct KernelCondition: ~Copyable {
         precedence: precedence,
         ownerRunning: ownerRunning,
         pause: pause,
+        queuePause: queuePause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine,
@@ -594,6 +642,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -612,6 +661,7 @@ public struct KernelCondition: ~Copyable {
         precedence: precedence,
         ownerRunning: ownerRunning,
         pause: pause,
+        queuePause: queuePause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine,
@@ -630,6 +680,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -650,6 +701,7 @@ public struct KernelCondition: ~Copyable {
         precedence: precedence,
         ownerRunning: ownerRunning,
         pause: pause,
+        queuePause: queuePause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine,
@@ -672,6 +724,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -691,6 +744,7 @@ public struct KernelCondition: ~Copyable {
         precedence: precedence,
         ownerRunning: ownerRunning,
         pause: pause,
+        queuePause: queuePause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine,
@@ -710,6 +764,7 @@ public struct KernelCondition: ~Copyable {
     precedence: UInt32,
     ownerRunning: Bool,
     pause: () -> Void = {},
+    queuePause: () -> Void = {},
     deadline: UInt64 = .max,
     reacquireDeadline: UInt64 = .max,
     machine: inout M,
@@ -731,6 +786,7 @@ public struct KernelCondition: ~Copyable {
         precedence: precedence,
         ownerRunning: ownerRunning,
         pause: pause,
+        queuePause: queuePause,
         deadline: deadline,
         reacquireDeadline: reacquireDeadline,
         machine: &machine,
@@ -746,15 +802,17 @@ public struct KernelCondition: ~Copyable {
   /// Validate that `thread` owns `mutex` and wake the oldest waiter, if one
   /// is queued. The mutex validation is part of the condition contract: it
   /// proves that condition publication cannot overlap the queue-before-release
-  /// edge in a way that loses this signal.
+  /// edge in a way that loses this signal. `pause` shapes only contention on
+  /// the underlying queue gate while this publication enters it.
   @_semantics("tarwin.context.any")
   public borrowing func signalBlocking<M: ConditionBlockingMachine>(
+    pause: () -> Void = {},
     mutex: borrowing KernelMutex,
     thread: UInt64,
     machine: inout M
   ) -> ConditionSignalResult {
     guard thread != 0, mutex.currentOwner() == thread else { return .invalid }
-    return .woken(queue.wakeBlocking(count: 1, machine: &machine))
+    return .woken(queue.wakeBlocking(pause: pause, count: 1, machine: &machine))
   }
 
   /// Interrupt-safe mutex-validated signal. The scheduler ready operation is
@@ -762,6 +820,7 @@ public struct KernelCondition: ~Copyable {
   /// publishes exact FIFO evidence.
   @_semantics("tarwin.context.any")
   public borrowing func signalBlockingInterrupts<M: ConditionBlockingMachine>(
+    pause: () -> Void = {},
     mutex: borrowing KernelMutex,
     thread: UInt64,
     machine: inout M,
@@ -772,7 +831,7 @@ public struct KernelCondition: ~Copyable {
       mutex.currentOwner() == thread
     else { return .invalid }
     return .woken(queue.wakeBlockingInterrupts(
-      count: 1, machine: &machine, mask: mask, restore: restore))
+      pause: pause, count: 1, machine: &machine, mask: mask, restore: restore))
   }
 
   /// Validate mutex ownership and wake every currently queued waiter in FIFO
@@ -780,17 +839,20 @@ public struct KernelCondition: ~Copyable {
   /// generation, matching the underlying queue's exact edge.
   @_semantics("tarwin.context.any")
   public borrowing func broadcastBlocking<M: ConditionBlockingMachine>(
+    pause: () -> Void = {},
     mutex: borrowing KernelMutex,
     thread: UInt64,
     machine: inout M
   ) -> ConditionSignalResult {
     guard thread != 0, mutex.currentOwner() == thread else { return .invalid }
-    return .woken(queue.wakeBlocking(count: .max, machine: &machine))
+    return .woken(queue.wakeBlocking(
+      pause: pause, count: .max, machine: &machine))
   }
 
   /// Interrupt-safe mutex-validated broadcast.
   @_semantics("tarwin.context.any")
   public borrowing func broadcastBlockingInterrupts<M: ConditionBlockingMachine>(
+    pause: () -> Void = {},
     mutex: borrowing KernelMutex,
     thread: UInt64,
     machine: inout M,
@@ -801,6 +863,6 @@ public struct KernelCondition: ~Copyable {
       mutex.currentOwner() == thread
     else { return .invalid }
     return .woken(queue.wakeBlockingInterrupts(
-      count: .max, machine: &machine, mask: mask, restore: restore))
+      pause: pause, count: .max, machine: &machine, mask: mask, restore: restore))
   }
 }

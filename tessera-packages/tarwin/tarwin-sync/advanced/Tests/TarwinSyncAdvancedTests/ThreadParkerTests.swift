@@ -1,8 +1,10 @@
+import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSyncAdvanced
 
-private final class ParkerRig {
+private final class ParkerRig: @unchecked Sendable {
   let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
   let head: UnsafeMutablePointer<Int>
   let tail: UnsafeMutablePointer<Int>
@@ -27,6 +29,24 @@ private final class ParkerRig {
     head.deallocate()
     tail.deallocate()
     sleepers.deallocate()
+  }
+}
+
+
+private final class ParkValueBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Value?
+
+  func store(_ newValue: Value) {
+    lock.lock()
+    value = newValue
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
   }
 }
 
@@ -270,6 +290,88 @@ final class ThreadParkerTests: XCTestCase {
         restore: { events.append("restore:\($0)") }),
       .ended(tokenLeft: false))
     XCTAssertEqual(events, ["mask", "restore:85"])
+  }
+
+  /// The caller-shaped pause is not parking policy. An uncontended admission
+  /// is silent, while a second unpark that has already published its coalesced
+  /// token invokes it only when the first unpark's in-gate ready publication
+  /// makes the edge queue gate contended.
+  func testGatePauseShapesUnparkPublicationContentionOnly() throws {
+    let rig = ParkerRig()
+    var fastPauses = 0
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(
+      pause: { fastPauses += 1 }, thread: 7, context: 8)))
+    XCTAssertEqual(fastPauses, 0)
+
+    let unparkPauses = Atomic<Int>(0)
+    let contenderOutcome = ParkValueBox<ParkUnparkOutcome>()
+    let contender = Thread {
+      contenderOutcome.store(rig.parker.pointee.unpark(
+        pause: { unparkPauses.wrappingAdd(1, ordering: .relaxed) }) { _ in })
+    }
+
+    var observedPauseInsideGate = false
+    var wakes: [EdgeWake] = []
+    let outcome = rig.parker.pointee.unpark { wake in
+      wakes.append(wake)
+      contender.start()
+      var spins = 0
+      while unparkPauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+        spins += 1
+      }
+      observedPauseInsideGate = unparkPauses.load(ordering: .relaxed) != 0
+    }
+    while !contender.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertEqual(wakes.count, 1)
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(unparkPauses.load(ordering: .relaxed), 0)
+    let second = try XCTUnwrap(contenderOutcome.load())
+    XCTAssertTrue(second.tokenWasPresent)
+    XCTAssertEqual(second.woken, 0)
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(consumption.edge, .consumed(wakes[0].snapshot))
+    XCTAssertTrue(consumption.tokenConsumed)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
+  /// Timeout resolution is another state-moving user of the same edge queue
+  /// gate. Holding that gate inside wake publication proves the hint shapes
+  /// the retraction attempt without changing the already-woken exact race.
+  func testGatePauseShapesFinishContentionWithoutChangingWakeRace() throws {
+    let rig = ParkerRig()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+
+    let finishPauses = Atomic<Int>(0)
+    let finishResult = ParkValueBox<ParkFinish>()
+    let finisher = Thread {
+      finishResult.store(rig.parker.pointee.finish(
+        pause: { finishPauses.wrappingAdd(1, ordering: .relaxed) },
+        ticket, as: .timeout))
+    }
+
+    var observedPauseInsideGate = false
+    XCTAssertEqual(
+      rig.parker.pointee.unpark { _ in
+        finisher.start()
+        var spins = 0
+        while finishPauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        observedPauseInsideGate = finishPauses.load(ordering: .relaxed) != 0
+      }.woken,
+      1)
+    while !finisher.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertTrue(observedPauseInsideGate)
+    XCTAssertGreaterThan(finishPauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(finishResult.load(), .notified(tokenConsumed: true))
+    XCTAssertFalse(rig.parker.pointee.hasToken())
   }
 
   func testInvalidOwnerIdentityIsRefused() {

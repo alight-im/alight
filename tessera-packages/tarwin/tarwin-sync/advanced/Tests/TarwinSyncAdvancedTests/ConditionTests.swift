@@ -1,3 +1,5 @@
+import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -117,6 +119,23 @@ private final class ConditionMachine: ConditionBlockingMachine, @unchecked Senda
   func wakeWait(_ wake: WaitWake) {
     events.append("wakeWait")
     wakes.append(wake)
+  }
+}
+
+private final class ConditionValueBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Value?
+
+  func store(_ newValue: Value) {
+    lock.lock()
+    value = newValue
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
   }
 }
 
@@ -241,8 +260,8 @@ final class ConditionTests: XCTestCase {
       restore: { token in eventLog.events.append("restore\(token)") })
     XCTAssertEqual(end, .reacquireFailed(.signalled, .timeout))
 
-    let parkIndex = try XCTUnwrap(machine.events.firstIndex(of: "parkWait"))
-    let following = machine.events[(parkIndex + 1)...]
+    let parkIndex = try XCTUnwrap(eventLog.events.firstIndex(of: "parkWait"))
+    let following = eventLog.events[(parkIndex + 1)...]
     let firstPause = try XCTUnwrap(following.firstIndex(of: "pause"))
     let nextMask = try XCTUnwrap(following[firstPause...].firstIndex {
       $0.hasPrefix("mask")
@@ -250,6 +269,168 @@ final class ConditionTests: XCTestCase {
     XCTAssertLessThan(firstPause, nextMask)
     XCTAssertGreaterThan(following.filter { $0 == "pause" }.count, 0)
     XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Timeout resolution re-enters the same wait-queue gate as admission. The
+  /// retraction hint is independent of the mutex reacquisition hint: here the
+  /// mutex fast path is uncontended and remains silent while a wake publisher
+  /// holding the queue gate forces timeout retraction through the shaped retry.
+  func testQueuePauseShapesTimeoutRetractionContentionDistinctFromMutexPause() throws {
+    let fixture = try fixture(capacity: 2)
+    var machine = ConditionMachine()
+    acquireFixtureMutex(fixture)
+
+    guard case .queued = fixture.condition.prepareForWait(
+      mutex: fixture.mutex, thread: 1, context: 1001)
+    else { return XCTFail("sacrifice admission did not queue") }
+
+    let queuePauses = Atomic<Int>(0)
+    let holderInsideGate = Atomic<Int>(0)
+    let observedPauseInsideGate = Atomic<Int>(0)
+    let holderWoken = ConditionValueBox<UInt32>()
+    let holder = Thread {
+      let woken = fixture.condition.wake(count: 1) { _ in
+        holderInsideGate.store(1, ordering: .relaxed)
+        var spins = 0
+        while queuePauses.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+          spins += 1
+        }
+        if queuePauses.load(ordering: .relaxed) != 0 {
+          observedPauseInsideGate.store(1, ordering: .relaxed)
+        }
+      }
+      holderWoken.store(woken)
+    }
+
+    machine.onParkWait = { _, _ in
+      holder.start()
+      var spins = 0
+      while holderInsideGate.load(ordering: .relaxed) == 0, spins < 200_000_000 {
+        spins += 1
+      }
+      return .timeout
+    }
+
+    var mutexPauses = 0
+    var maskSerial = 0
+    let eventLog = machine
+    let end = fixture.condition.waitBlockingInterrupts(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      pause: { mutexPauses += 1 },
+      queuePause: {
+        queuePauses.wrappingAdd(1, ordering: .relaxed)
+        eventLog.events.append("queuePause")
+      },
+      machine: &machine,
+      mask: {
+        maskSerial += 1
+        eventLog.events.append("mask\(maskSerial)")
+        return UInt64(maskSerial)
+      },
+      restore: { token in eventLog.events.append("restore\(token)") })
+    XCTAssertEqual(end, .complete(.timeout))
+    while !holder.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertEqual(holderWoken.load(), 1)
+    XCTAssertEqual(observedPauseInsideGate.load(ordering: .relaxed), 1)
+    XCTAssertGreaterThan(queuePauses.load(ordering: .relaxed), 0)
+    let firstQueuePause = try XCTUnwrap(eventLog.events.firstIndex(of: "queuePause"))
+    let maskBefore = try XCTUnwrap(eventLog.events[..<firstQueuePause].lastIndex {
+      $0.hasPrefix("mask")
+    })
+    let restoreAfter = try XCTUnwrap(eventLog.events[firstQueuePause...].firstIndex {
+      $0.hasPrefix("restore")
+    })
+    XCTAssertLessThan(maskBefore, firstQueuePause)
+    XCTAssertLessThan(firstQueuePause, restoreAfter)
+    XCTAssertEqual(mutexPauses, 0)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
+  }
+
+  /// Publication and admission share the queue gate but remain exact FIFO
+  /// operations. A wake publisher can therefore hold that gate deterministically
+  /// while contenders prove that admission and mutex-validated publication use
+  /// their caller-shaped pause only after losing the gate retry.
+  func testQueueGatePauseShapesAdmissionAndSignalPublicationContentionOnly() throws {
+    let fixture = try fixture(capacity: 4)
+    var machine = ConditionMachine()
+    acquireFixtureMutex(fixture)
+
+    var fastPauses = 0
+    guard case .queued = fixture.condition.prepareForWait(
+      pause: { fastPauses += 1 },
+      mutex: fixture.mutex, thread: 1, context: 1001)
+    else { return XCTFail("first admission did not queue") }
+    guard case .queued = fixture.condition.prepareForWait(
+      mutex: fixture.mutex, thread: 1, context: 1002)
+    else { return XCTFail("second admission did not queue") }
+    XCTAssertEqual(fastPauses, 0)
+
+    var invalidSignalPauses = 0
+    XCTAssertEqual(
+      fixture.condition.signalBlocking(
+        pause: { invalidSignalPauses += 1 },
+        mutex: fixture.mutex, thread: 2, machine: &machine),
+      .invalid)
+    XCTAssertEqual(invalidSignalPauses, 0)
+
+    let admissionPauses = Atomic<Int>(0)
+    let signalPauses = Atomic<Int>(0)
+    let admissionResult = ConditionValueBox<ConditionPrepareResult>()
+    let signalResult = ConditionValueBox<ConditionSignalResult>()
+    let signalMachine = ConditionMachine()
+    let admission = Thread {
+      admissionResult.store(fixture.condition.prepareForWait(
+        pause: { admissionPauses.wrappingAdd(1, ordering: .relaxed) },
+        mutex: fixture.mutex, thread: 1, context: 1003))
+    }
+    let signaller = Thread {
+      var contenderMachine = signalMachine
+      signalResult.store(fixture.condition.signalBlocking(
+        pause: { signalPauses.wrappingAdd(1, ordering: .relaxed) },
+        mutex: fixture.mutex, thread: 1, machine: &contenderMachine))
+    }
+
+    var observedAdmissionPauseInsideGate = false
+    var observedSignalPauseInsideGate = false
+    XCTAssertEqual(
+      fixture.condition.wake(count: 1) { _ in
+        admission.start()
+        signaller.start()
+        var spins = 0
+        while (admissionPauses.load(ordering: .relaxed) == 0
+          || signalPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+        {
+          spins += 1
+        }
+        observedAdmissionPauseInsideGate = admissionPauses.load(ordering: .relaxed) != 0
+        observedSignalPauseInsideGate = signalPauses.load(ordering: .relaxed) != 0
+      },
+      1)
+    while !admission.isFinished || !signaller.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertTrue(observedAdmissionPauseInsideGate)
+    XCTAssertTrue(observedSignalPauseInsideGate)
+    XCTAssertEqual(signalResult.load(), .woken(1))
+    guard case .queued(let admitted)? = admissionResult.load() else {
+      return XCTFail("gate contender did not queue")
+    }
+    XCTAssertGreaterThan(admissionPauses.load(ordering: .relaxed), 0)
+    XCTAssertGreaterThan(signalPauses.load(ordering: .relaxed), 0)
+    XCTAssertEqual(signalMachine.wakes.count, 1)
+    XCTAssertTrue(fixture.condition.cancel(admitted))
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
   }
 
   /// Paravirtual condition reacquisition consults steal-time evidence for the

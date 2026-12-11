@@ -103,6 +103,16 @@ public struct ParkWakeConsumption: Equatable, Sendable {
 /// may consume the owner's token. The queue itself is caller-pinned and
 /// fixed-capacity, normally one sleeper. The scheduler performs the actual
 /// block and ready transitions.
+///
+/// The caller's bounded architecture `pause` shapes only real non-sleeping
+/// contention retries: a lost lock-free token compare-exchange and a lost edge
+/// queue gate retry. It never represents parking, never runs on an uncontended
+/// fast path and cannot alter token coalescing, FIFO wake order or the
+/// exactly-once terminal race. Interrupt forms keep queue-gate retries inside
+/// the caller's mask. Token retries keep the token sample's existing position:
+/// the first atomic-token fast path remains outside the mask, while a sample
+/// already belonging to the edge queue's masked two-phase admission remains
+/// inside that bounded section.
 public struct ThreadParker: ~Copyable {
   /// Publication generation in bits 1...63 and presence in bit zero. Keeping
   /// the generation in the consumed state means the next unpark after
@@ -122,13 +132,14 @@ public struct ThreadParker: ~Copyable {
   /// this form because it is the owner observing a notification, not resolving
   /// the terminal race of one already-published wake.
   @_semantics("tarwin.context.any")
-  private borrowing func consumeToken() -> Bool {
+  private borrowing func consumeToken(pause: () -> Void) -> Bool {
     while true {
       let current = token.load(ordering: .acquiring)
       guard current & 1 != 0 else { return false }
       if token.compareExchange(
         expected: current, desired: current & ~UInt64(1), ordering: .acquiringAndReleasing
       ).exchanged { return true }
+      pause()
     }
   }
 
@@ -150,7 +161,9 @@ public struct ThreadParker: ~Copyable {
   /// consumption, so the next publication is distinct without a second word or
   /// allocation.
   @_semantics("tarwin.context.any")
-  private borrowing func publishToken() -> (alreadyPresent: Bool, generation: UInt64) {
+  private borrowing func publishToken(
+    pause: () -> Void
+  ) -> (alreadyPresent: Bool, generation: UInt64) {
     while true {
       let current = token.load(ordering: .acquiring)
       if current & 1 != 0 {
@@ -161,21 +174,26 @@ public struct ThreadParker: ~Copyable {
       if token.compareExchange(
         expected: current, desired: desired, ordering: .acquiringAndReleasing
       ).exchanged { return (false, generation) }
+      pause()
     }
   }
 
   /// Park unless a coalesced unpark token is present. `context` is the
-  /// scheduling context the queue hands back to the scheduler on wake.
+  /// scheduling context the queue hands back to the scheduler on wake. `pause`
+  /// shapes only token compare-exchange or queue-gate contention, never the
+  /// scheduler block that follows `.queued`.
   @_semantics("tarwin.context.any")
-  public borrowing func park(thread: UInt64, context: UInt64) -> ParkAdmission {
+  public borrowing func park(
+    pause: () -> Void = {}, thread: UInt64, context: UInt64
+  ) -> ParkAdmission {
     guard thread != 0, context != 0 else { return .invalid }
     // Fast path only. A miss proves nothing because admission below samples
     // again while the queue gate serializes it against unpark's wake scan.
-    if consumeToken() { return .notified }
+    if consumeToken(pause: pause) { return .notified }
     switch queue.prepare(
-      thread: thread, context: context, selector: 0,
+      pause: pause, thread: thread, context: context, selector: 0,
       sample: {
-        if consumeToken() { return UInt64(1) }
+        if consumeToken(pause: pause) { return UInt64(1) }
         return nil
       }
     ) {
@@ -193,16 +211,17 @@ public struct ThreadParker: ~Copyable {
   /// exactly the same token/insertion/commit ordering as `park`.
   @_semantics("tarwin.context.any")
   public borrowing func parkInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> ParkAdmission {
     guard thread != 0, context != 0 else { return .invalid }
-    if consumeToken() { return .notified }
+    if consumeToken(pause: pause) { return .notified }
     switch queue.prepareInterrupts(
-      thread: thread, context: context, selector: 0,
+      pause: pause, thread: thread, context: context, selector: 0,
       mask: mask, restore: restore,
       sample: {
-        if consumeToken() { return UInt64(1) }
+        if consumeToken(pause: pause) { return UInt64(1) }
         return nil
       }
     ) {
@@ -221,14 +240,15 @@ public struct ThreadParker: ~Copyable {
   /// After `.queued`, the timer uses `finish(_:as:)` exactly as for `park`.
   @_semantics("tarwin.context.any")
   public borrowing func parkTimed(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, deadline: UInt64, now: () -> UInt64
   ) -> ParkAdmission {
     guard thread != 0, context != 0 else { return .invalid }
-    if consumeToken() { return .notified }
+    if consumeToken(pause: pause) { return .notified }
     switch queue.prepareTimed(
-      thread: thread, context: context, selector: 0, deadline: deadline, now: now,
+      pause: pause, thread: thread, context: context, selector: 0, deadline: deadline, now: now,
       sample: {
-        if consumeToken() { return UInt64(1) }
+        if consumeToken(pause: pause) { return UInt64(1) }
         return nil
       }
     ) {
@@ -246,17 +266,18 @@ public struct ThreadParker: ~Copyable {
   /// inside the same bounded commit.
   @_semantics("tarwin.context.any")
   public borrowing func parkTimedInterrupts(
+    pause: () -> Void = {},
     thread: UInt64, context: UInt64, deadline: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     now: () -> UInt64
   ) -> ParkAdmission {
     guard thread != 0, context != 0 else { return .invalid }
-    if consumeToken() { return .notified }
+    if consumeToken(pause: pause) { return .notified }
     switch queue.prepareTimedInterrupts(
-      thread: thread, context: context, selector: 0, deadline: deadline,
+      pause: pause, thread: thread, context: context, selector: 0, deadline: deadline,
       mask: mask, restore: restore, now: now,
       sample: {
-        if consumeToken() { return UInt64(1) }
+        if consumeToken(pause: pause) { return UInt64(1) }
         return nil
       }
     ) {
@@ -270,11 +291,16 @@ public struct ThreadParker: ~Copyable {
 
   /// Publish one coalesced token and wake one queued owner, if admission had
   /// already committed one. The ready callback is the scheduler's exact wake
-  /// transition; this function does not itself switch threads.
+  /// transition; this function does not itself switch threads. `pause` shapes
+  /// only token-publication or queue-gate contention and cannot alter FIFO
+  /// order or notification coalescing.
   @_semantics("tarwin.context.any")
-  public borrowing func unpark(ready: (EdgeWake) -> Void) -> ParkUnparkOutcome {
-    let publication = publishToken()
-    let woken = queue.wake(count: 1, snapshot: publication.generation, ready: ready)
+  public borrowing func unpark(
+    pause: () -> Void = {}, ready: (EdgeWake) -> Void
+  ) -> ParkUnparkOutcome {
+    let publication = publishToken(pause: pause)
+    let woken = queue.wake(
+      pause: pause, count: 1, snapshot: publication.generation, ready: ready)
     return ParkUnparkOutcome(tokenWasPresent: publication.alreadyPresent, woken: woken)
   }
 
@@ -283,17 +309,21 @@ public struct ThreadParker: ~Copyable {
   /// FIFO wake and the scheduler ready edge it publishes.
   @_semantics("tarwin.context.any")
   public borrowing func unparkInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void,
     ready: (EdgeWake) -> Void
   ) -> ParkUnparkOutcome {
-    let publication = publishToken()
+    let publication = publishToken(pause: pause)
     let woken = queue.wakeInterrupts(
-      count: 1, snapshot: publication.generation, mask: mask, restore: restore, ready: ready)
+      pause: pause, count: 1, snapshot: publication.generation,
+      mask: mask, restore: restore, ready: ready)
     return ParkUnparkOutcome(tokenWasPresent: publication.alreadyPresent, woken: woken)
   }
 
   /// Consume both halves of the wake after the scheduler has resumed the
-  /// owner. The edge ticket's slot must not become another wait before this
+  /// owner. `pause` shapes only a contended queue-gate entry; exact-generation
+  /// token consumption remains one atomic compare-exchange. The edge ticket's
+  /// slot must not become another wait before this
   /// edge, and the unpark token must be consumed exactly once. Splitting those
   /// consumes would either leak the fixed queue slot or leave a completed
   /// notification indistinguishable from one belonging to the next park.
@@ -308,8 +338,10 @@ public struct ThreadParker: ~Copyable {
   /// after re-arming the ticket can no longer prove that a token belongs to
   /// its own wake rather than to the successor park.
   @_semantics("tarwin.context.any")
-  public borrowing func consumeWake(_ ticket: ParkTicket) -> ParkWakeConsumption {
-    let edge = queue.consumeWake(ticket.edge)
+  public borrowing func consumeWake(
+    pause: () -> Void = {}, _ ticket: ParkTicket
+  ) -> ParkWakeConsumption {
+    let edge = queue.consumeWake(pause: pause, ticket.edge)
     let consumedToken: Bool
     switch edge {
     case .consumed(let snapshot):
@@ -327,10 +359,12 @@ public struct ThreadParker: ~Copyable {
   /// this wake.
   @_semantics("tarwin.context.any")
   public borrowing func consumeWakeInterrupts(
+    pause: () -> Void = {},
     _ ticket: ParkTicket,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> ParkWakeConsumption {
-    let edge = queue.consumeWakeInterrupts(ticket.edge, mask: mask, restore: restore)
+    let edge = queue.consumeWakeInterrupts(
+      pause: pause, ticket.edge, mask: mask, restore: restore)
     let consumedToken: Bool
     switch edge {
     case .consumed(let snapshot):
@@ -341,14 +375,17 @@ public struct ThreadParker: ~Copyable {
     return ParkWakeConsumption(edge: edge, tokenConsumed: consumedToken)
   }
 
-  /// Resolve a deadline or cancellation for a live ticket. The edge queue's
-  /// gate linearizes this against wake publication. A lost race consumes the
+  /// Resolve a deadline or cancellation for a live ticket. `pause` shapes
+  /// only a contended queue-gate entry. The edge queue's gate linearizes this
+  /// against wake publication. A lost race consumes the
   /// notification token now; a won race deliberately leaves any token whose
   /// unpark publication lost the queue race, because that notification belongs
   /// to the owner's next park rather than to this completed one.
   @_semantics("tarwin.context.any")
-  public borrowing func finish(_ ticket: ParkTicket, as end: EdgeWaitEnd) -> ParkFinish {
-    switch queue.finish(ticket.edge, as: end) {
+  public borrowing func finish(
+    pause: () -> Void = {}, _ ticket: ParkTicket, as end: EdgeWaitEnd
+  ) -> ParkFinish {
+    switch queue.finish(pause: pause, ticket.edge, as: end) {
     case .ended:
       return .ended(tokenLeft: token.load(ordering: .acquiring) & 1 != 0)
     case .alreadyWoken(let snapshot):
@@ -363,10 +400,12 @@ public struct ThreadParker: ~Copyable {
   /// stays outside the gate and follows the same won/lost-race ownership rule.
   @_semantics("tarwin.context.any")
   public borrowing func finishInterrupts(
+    pause: () -> Void = {},
     _ ticket: ParkTicket, as end: EdgeWaitEnd,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> ParkFinish {
-    switch queue.finishInterrupts(ticket.edge, as: end, mask: mask, restore: restore) {
+    switch queue.finishInterrupts(
+      pause: pause, ticket.edge, as: end, mask: mask, restore: restore) {
     case .ended:
       return .ended(tokenLeft: token.load(ordering: .acquiring) & 1 != 0)
     case .alreadyWoken(let snapshot):
