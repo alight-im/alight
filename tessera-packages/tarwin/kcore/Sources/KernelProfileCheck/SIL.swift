@@ -75,6 +75,11 @@ struct SILValue: Equatable {
   /// can contribute the call edge it statically denotes without making the
   /// context proof any less conservative.
   var indirectOrigin: SILOrigin? = nil
+  /// A compile-time integer or scalar pack-index value when the instruction
+  /// spells it literally. This is layout evidence rather than function-body
+  /// provenance: it never makes unknown memory provenance-bearing, but exact
+  /// pack projections use it to name the one child slot the index denotes.
+  var integerValue: Int? = nil
   /// The SSA result that introduced this provenance node, or -1 for an
   /// unknown or synthesized value. It is identity for capture-graph traversal
   /// only; equality deliberately remains semantic so two aliases of one
@@ -93,6 +98,7 @@ struct SILValue: Equatable {
       && left.isDeclaredNonEscapingParameter == right.isDeclaredNonEscapingParameter
       && left.indirectOrigin == right.indirectOrigin
       && left.possibleOrigins == right.possibleOrigins
+      && left.integerValue == right.integerValue
   }
 }
 
@@ -115,6 +121,7 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
     merged.captures = mergedSILCaptures(left.captures, right.captures)
     merged.isDeclaredNonEscapingParameter = false
     merged.indirectOrigin = nil
+    merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
     return merged
   }
   guard left.elements == nil, right.elements == nil else {
@@ -133,6 +140,7 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   merged.captures = mergedSILCaptures(left.captures, right.captures)
   merged.isDeclaredNonEscapingParameter = false
   merged.indirectOrigin = nil
+  merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
   merged.provenanceID = -1
   return merged
 }
@@ -663,12 +671,15 @@ struct SILParser {
           position: position, hasBody: true)
         var probeMemoryBases: [Int: SILMemoryLocation] = [:]
         var probeMemoryContents: [SILMemoryLocation: SILMemoryContent] = [:]
+        var probeBorrowTargets: [SILMemoryLocation: SILMemoryLocation] = [:]
+        var probeConflictedBorrowTargets: Set<SILMemoryLocation> = []
         for lineIndex in (start + 1)..<bodyEnd {
           let text = lines[lineIndex].trimmed
           if text.isEmpty || text.hasPrefix("//") || text.hasPrefix("bb") { continue }
           instruction(
             text, into: &probe, values: &probeValues, memoryBases: &probeMemoryBases,
-            memoryContents: &probeMemoryContents, recordEvents: false)
+            memoryContents: &probeMemoryContents, borrowTargets: &probeBorrowTargets,
+            conflictedBorrowTargets: &probeConflictedBorrowTargets, recordEvents: false)
         }
 
         unstable = false
@@ -730,6 +741,13 @@ struct SILParser {
     // has no fact.
     var memoryBases: [Int: SILMemoryLocation] = [:]
     var memoryContents: [SILMemoryLocation: SILMemoryContent] = [:]
+    /// The exact target each memory-resident `Builtin.Borrow` is initialized
+    /// with. A conflicting second write is not a union the checker may choose
+    /// between for address identity: unlike function-body provenance, taking
+    /// the wrong address would be unsound, so the location moves into the
+    /// conflict set and later dereference fails closed.
+    var borrowTargets: [SILMemoryLocation: SILMemoryLocation] = [:]
+    var conflictedBorrowTargets: Set<SILMemoryLocation> = []
     var index = start + 1
     var firstBlock = true
     var blockLabel: String?
@@ -791,7 +809,8 @@ struct SILParser {
       }
       instruction(
         text, into: &result, values: &values, memoryBases: &memoryBases,
-        memoryContents: &memoryContents)
+        memoryContents: &memoryContents, borrowTargets: &borrowTargets,
+        conflictedBorrowTargets: &conflictedBorrowTargets)
     }
     closeBlock(end: result.events.count)
     functions.append(result)
@@ -1071,9 +1090,23 @@ struct SILParser {
       "end_unpaired_access", "destroy_addr", "dealloc_stack", "unchecked_addr_cast",
       "copy_value", "begin_borrow", "end_borrow", "move_value", "mark_dependence",
       "explicit_copy_value", "borrowed", "debug_value", "debug_value_addr",
-      "struct_element_addr", "tuple_element_addr", "index_addr",
+      "struct_element_addr", "tuple_element_addr", "index_addr", "tail_addr",
+      "tuple_pack_element_addr", "vector_base_addr",
       "init_enum_data_addr", "inject_enum_addr", "unchecked_take_enum_data_addr",
-      "unchecked_inplace_enum_data_addr", "mark_uninitialized", "extend_lifetime",
+      "unchecked_borrow_enum_data_addr", "unchecked_inplace_enum_data_addr",
+      "select_enum", "select_enum_addr", "select_value", "switch_enum", "switch_enum_addr",
+      "init_existential_addr", "open_existential_addr", "deinit_existential_addr",
+      "init_existential_value", "open_existential_value", "deinit_existential_value",
+      "init_existential_ref", "open_existential_ref",
+      "alloc_existential_box", "project_existential_box", "open_existential_box",
+      "open_existential_box_value", "dealloc_existential_box",
+      "make_borrow", "dereference_borrow", "make_addr_borrow", "dereference_addr_borrow",
+      "init_borrow_addr", "dereference_borrow_addr", "tuple_addr_constructor",
+      "alloc_pack", "dealloc_pack", "pack_element_get", "pack_element_set",
+      "scalar_pack_index", "pack_pack_index", "dynamic_pack_index",
+      "mark_uninitialized", "extend_lifetime", "end_lifetime", "mark_dependence_addr",
+      "is_unique", "begin_cow_mutation", "end_cow_mutation", "end_cow_mutation_addr",
+      "bind_memory", "rebind_memory", "destroy_not_escaped_closure", "debug_step",
       "fix_lifetime", "ignored_use", "mark_unresolved_non_copyable_value",
       "copyable_to_moveonlywrapper", "copyable_to_moveonlywrapper_addr",
       "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable",
@@ -1088,6 +1121,8 @@ struct SILParser {
     _ text: Line, into function: inout SILFunction, values: inout [Int: SILValue],
     memoryBases: inout [Int: SILMemoryLocation],
     memoryContents: inout [SILMemoryLocation: SILMemoryContent],
+    borrowTargets: inout [SILMemoryLocation: SILMemoryLocation],
+    conflictedBorrowTargets: inout Set<SILMemoryLocation>,
     recordEvents: Bool = true
   ) {
     // Result ids, then the opcode.
@@ -1146,6 +1181,57 @@ struct SILParser {
       }
       return any ? value : nil
     }
+    /// Parse an integer literal in the bounded source range. SIL uses Swift's
+    /// integer literal spelling, including radix prefixes and underscores as
+    /// digit separators; both are spelling rather than separate values.
+    func integerLiteral(in range: Range<Int>) -> Int? {
+      var cursor = range.lowerBound
+      var negative = false
+      if cursor < range.upperBound, text.bytes[cursor] == 0x2D {
+        negative = true
+        cursor += 1
+      }
+      var base = 10
+      if cursor + 1 < range.upperBound, text.bytes[cursor] == 0x30 {
+        let marker = text.bytes[cursor + 1]
+        if marker == 0x78 || marker == 0x58 {
+          base = 16
+          cursor += 2
+        } else if marker == 0x6F || marker == 0x4F {
+          base = 8
+          cursor += 2
+        } else if marker == 0x62 || marker == 0x42 {
+          base = 2
+          cursor += 2
+        }
+      }
+      var value = 0
+      var any = false
+      while cursor < range.upperBound {
+        let byte = text.bytes[cursor]
+        if byte == 0x5F {
+          cursor += 1
+          continue
+        }
+        let digit: Int
+        if byte >= 0x30, byte <= 0x39 {
+          digit = Int(byte - 0x30)
+        } else if byte >= 0x61, byte <= 0x66 {
+          digit = Int(byte - 0x61) + 10
+        } else if byte >= 0x41, byte <= 0x46 {
+          digit = Int(byte - 0x41) + 10
+        } else {
+          break
+        }
+        guard digit < base else { break }
+        value = value * base + digit
+        any = true
+        cursor += 1
+      }
+      guard any else { return nil }
+      return negative ? -value : value
+    }
+
     /// Whether the pointee type spelled by a `load` is itself a noescape
     /// function type. The attribute may occur inside a tuple or struct pointee
     /// type without making the aggregate a function value, so this deliberately
@@ -1162,10 +1248,33 @@ struct SILParser {
       }
       return values[id] ?? SILValue(origin: .unknown, noEscape: false)
     }
+    /// The callee evidence one call-like instruction may execute. Applying a
+    /// formed function value erases its direct origin for context discipline,
+    /// while retaining that origin as indirect evidence for the closed-world
+    /// recursion graph and keeping captures visible to the proof.
+    func applicationCallee(_ calleeID: Int) -> SILValue {
+      let callee = values[calleeID] ?? SILValue(origin: .unknown, noEscape: false)
+      guard callee.isFunctionValue else { return callee }
+      var indirect = SILValue(origin: .unknown, noEscape: callee.noEscape)
+      indirect.isDeclaredNonEscapingParameter = callee.isDeclaredNonEscapingParameter
+      indirect.indirectOrigin = callee.origin
+      indirect.possibleOrigins = callee.possibleOrigins ?? [callee.origin]
+      indirect.captures = callee.captures
+      return indirect
+    }
+
     func memoryBase(of id: Int) -> SILMemoryLocation? {
       if let base = memoryBases[id] { return base }
       let root = SILMemoryLocation(root: id)
       return memoryContents[root] != nil ? root : nil
+    }
+    /// Pack components use negative projection labels so a flattened dynamic
+    /// pack element can never collide with the non-negative field and tuple
+    /// positions used by static aggregate projections. The labels need only be
+    /// stable identity: SIL pack indices already carry the type equality that
+    /// makes two uses denote the same element.
+    func packProjection(_ component: Int) -> Int {
+      -1 - component
     }
     /// If this instruction's first operand is a local address, make every
     /// result an alias of the same slot. Access operations and address-carrying
@@ -1176,6 +1285,27 @@ struct SILParser {
         let base = memoryBase(of: id)
       else { return }
       for result in results { memoryBases[result] = base }
+    }
+
+    /// The exact value local memory is known to contain at `base`, following
+    /// the nearest provenance-bearing aggregate ancestor when the projected
+    /// field was never stored independently. Explicit unknown or uninitialized
+    /// evidence at the requested location is newer overwrite evidence and
+    /// deliberately blocks that reconstruction.
+    func storedValue(at base: SILMemoryLocation) -> SILValue? {
+      if case .some(.value(let stored)) = memoryContents[base] { return stored }
+      guard memoryContents[base] == nil, !base.projection.isEmpty else { return nil }
+      var ancestorLength = base.projection.count - 1
+      while ancestorLength >= 0 {
+        var ancestor = base
+        ancestor.projection = Array(base.projection.prefix(ancestorLength))
+        if case .some(.value(let stored)) = memoryContents[ancestor] {
+          let suffix = Array(base.projection.suffix(base.projection.count - ancestorLength))
+          if let projected = projectedValue(stored, projection: suffix) { return projected }
+        }
+        ancestorLength -= 1
+      }
+      return nil
     }
 
     func opaqueMemoryContent(_ existing: SILMemoryContent) -> SILMemoryContent {
@@ -1196,6 +1326,64 @@ struct SILParser {
     func invalidateMemory(root: Int) {
       for location in Array(memoryContents.keys) where location.root == root {
         memoryContents[location] = .unknown
+      }
+      // An escaped borrow cell may be reinitialized through the escape. Its
+      // old target is never evidence again; because the dataflow does not
+      // know whether a later explicit initialization dominates the opaque
+      // one, the cell stays conflicted rather than choosing either side.
+      for location in Array(borrowTargets.keys) where location.root == root {
+        borrowTargets.removeValue(forKey: location)
+        conflictedBorrowTargets.insert(location)
+      }
+    }
+
+    /// Remove borrow state whose storage was destroyed or deallocated. A
+    /// later initialization of the same storage is a new borrow, so unlike an
+    /// escape this does not leave permanent conflict evidence.
+    func removeBorrowState(root: Int) {
+      for location in Array(borrowTargets.keys) where location.root == root {
+        borrowTargets.removeValue(forKey: location)
+      }
+      conflictedBorrowTargets = conflictedBorrowTargets.filter { $0.root != root }
+    }
+
+    /// Remove exactly the borrow cells overlapped by a destruction. Unlike
+    /// deallocation of the whole allocation this keeps state for sibling
+    /// projections of the same aggregate.
+    func removeBorrowState(inside location: SILMemoryLocation) {
+      for borrow in Array(borrowTargets.keys)
+      where borrow.root == location.root && (location.contains(borrow) || borrow.contains(location))
+      {
+        borrowTargets.removeValue(forKey: borrow)
+      }
+      conflictedBorrowTargets = conflictedBorrowTargets.filter {
+        $0.root != location.root || !(location.contains($0) || $0.contains(location))
+      }
+    }
+
+    /// Mark borrow cells overwritten by a write the interpreter cannot copy
+    /// exactly. The write may not dominate a later dereference, so even a
+    /// known old target becomes conflict rather than being silently dropped.
+    func conflictBorrowState(inside location: SILMemoryLocation) {
+      for borrow in Array(borrowTargets.keys)
+      where borrow.root == location.root && (location.contains(borrow) || borrow.contains(location))
+      {
+        borrowTargets.removeValue(forKey: borrow)
+        conflictedBorrowTargets.insert(borrow)
+      }
+    }
+
+    /// Record one initialization of a memory-resident borrow. Two different
+    /// targets that may reach a dereference are not alternatives the checker
+    /// may choose between: choosing the wrong address would invent aliasing
+    /// evidence, so the cell becomes conflicted and fails closed.
+    func writeBorrowTarget(_ target: SILMemoryLocation, to borrow: SILMemoryLocation) {
+      if conflictedBorrowTargets.contains(borrow) { return }
+      if let existing = borrowTargets[borrow], existing != target {
+        borrowTargets.removeValue(forKey: borrow)
+        conflictedBorrowTargets.insert(borrow)
+      } else {
+        borrowTargets[borrow] = target
       }
     }
 
@@ -1245,6 +1433,7 @@ struct SILParser {
     /// overwritten too; scalar stores make them opaque, while aggregate stores
     /// replace the exact positions their elements name.
     func storeMemory(_ source: SILValue, to destination: SILMemoryLocation) {
+      conflictBorrowState(inside: destination)
       for location in Array(memoryContents.keys)
       where location.root == destination.root && location != destination
         && (destination.contains(location) || location.contains(destination))
@@ -1263,6 +1452,7 @@ struct SILParser {
     /// fields live; ancestors are overlapped by the destruction and therefore
     /// lose exact whole-aggregate provenance.
     func destroyMemory(at location: SILMemoryLocation) {
+      removeBorrowState(inside: location)
       for child in Array(memoryContents.keys)
       where child.root == location.root && child != location && location.contains(child)
       {
@@ -1287,6 +1477,28 @@ struct SILParser {
     }
 
     switch opcode {
+    case "integer_literal":
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if let comma = text.find(",", from: opcodeEnd) {
+        let end = text.find(", loc", from: comma + 1) ?? commentStart
+        var start = comma + 1
+        while start < end, text.bytes[start] == 0x20 { start += 1 }
+        var literalEnd = end
+        while literalEnd > start, text.bytes[literalEnd - 1] == 0x20 { literalEnd -= 1 }
+        value.integerValue = integerLiteral(in: start..<literalEnd)
+      }
+      define(value)
+    case "scalar_pack_index":
+      // A scalar pack index is not an SSA operand: the component number is
+      // spelled in the instruction itself. Preserving it is what makes the
+      // pack projection below positional rather than dynamically opaque.
+      var value = SILValue(origin: .unknown, noEscape: false)
+      var start = opcodeEnd
+      while start < commentStart, text.bytes[start] == 0x20 { start += 1 }
+      var end = start
+      while end < commentStart, text.bytes[end] != 0x20 { end += 1 }
+      value.integerValue = integerLiteral(in: start..<end)
+      define(value)
     case "function_ref", "dynamic_function_ref", "prev_dynamic_function_ref":
       guard let at = text.find("@", from: opcodeEnd) else { return }
       var end = at + 1
@@ -1309,13 +1521,14 @@ struct SILParser {
       guard let hash = text.find(", #", from: opcodeEnd), let keyEnd = text.find(" : ", from: hash)
       else { return }
       define(SILValue(origin: .classMethod(key: text.string((hash + 3)..<keyEnd)), noEscape: false))
-    case "alloc_stack", "alloc_box":
+    case "alloc_stack", "alloc_box", "alloc_existential_box", "alloc_pack":
       // A local cell starts uninitialized. Its key being present is what
       // makes the storage local; its unknown value is what keeps an early
-      // load from acquiring provenance. For `alloc_box` the first result is
-      // the box reference rather than the stored-value address, but treating
-      // it as an alias is deliberate: if the reference escapes, the cell can
-      // be projected and written elsewhere, so the escape rule must apply.
+      // load from acquiring provenance. For `alloc_box` and a boxed
+      // existential the first result is the box reference rather than the
+      // stored-value address, but treating it as an alias is deliberate: if
+      // the reference escapes, the cell can be projected and written
+      // elsewhere, so the escape rule must apply.
       for result in results {
         let location = SILMemoryLocation(root: result)
         memoryBases[result] = location
@@ -1327,6 +1540,17 @@ struct SILParser {
       // same mutable cell. Uses of either one therefore participate in the
       // same escape invalidation and store/load provenance as a stack slot.
       propagateMemoryAlias()
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "project_existential_box", "open_existential_box":
+      // A boxed existential's payload is one exact child cell of the box.
+      // The projection is dependent on the box reference, so it participates
+      // in the same escape invalidation as the allocation itself.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        let payload = base.projected(0)
+        for result in results { memoryBases[result] = payload }
+      }
       define(SILValue(origin: .unknown, noEscape: false))
     case "store", "store_borrow", "assign":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
@@ -1347,29 +1571,22 @@ struct SILParser {
     case "load", "load_borrow":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       var value = SILValue(origin: .unknown, noEscape: false)
-      if let address = ids.first, let base = memoryBase(of: address) {
-        if case .some(.value(let stored)) = memoryContents[base] {
-          value = stored
-        } else if memoryContents[base] == nil, !base.projection.isEmpty {
-          // A projected field is often never stored independently: the whole
-          // aggregate was stored once, after which SIL loads one element
-          // address. Reconstruct that exact projection from the nearest
-          // provenance-bearing ancestor. An explicit unknown/uninitialized
-          // fact at the requested location is newer overwrite evidence and
-          // deliberately blocks this fallback.
-          var ancestorLength = base.projection.count - 1
-          while ancestorLength >= 0 {
-            var ancestor = base
-            ancestor.projection = Array(base.projection.prefix(ancestorLength))
-            if case .some(.value(let stored)) = memoryContents[ancestor] {
-              let suffix = Array(base.projection.suffix(base.projection.count - ancestorLength))
-              if let projected = projectedValue(stored, projection: suffix) {
-                value = projected
-                break
-              }
-            }
-            ancestorLength -= 1
-          }
+      if let address = ids.first, let base = memoryBase(of: address),
+        let stored = storedValue(at: base)
+      {
+        value = stored
+      }
+      if opcode == "load_borrow" {
+        // A `value_hint` is not a heuristic: SIL states that the loaded value
+        // is exactly that operand even when ownership or memory dataflow can
+        // no longer prove the fact from the address. It therefore restores
+        // exact provenance rather than forming another alternatives merge.
+        let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
+        let operands = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
+        if operands.count >= 2, let hintID = operands.last,
+          let hint = values[hintID], silValueHasProvenance(hint)
+        {
+          value = hint
         }
       }
       // Even when provenance is unknown, the loaded type still says whether
@@ -1423,6 +1640,117 @@ struct SILParser {
           destroyMemory(at: source)
         }
       }
+    case "tuple_addr_constructor":
+      // The memory form of positional tuple construction. Its operand vector
+      // is the leaf explosion of the tuple type, so it is exact only when the
+      // printed pointee type has the same number of top-level elements and no
+      // element is itself tuple-shaped; otherwise operand positions cannot be
+      // correlated without reimplementing tuple layout and the write remains
+      // fail-closed evidence.
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      if let destinationID = ids.first, let destination = memoryBase(of: destinationID) {
+        func tupleElementRanges() -> [Range<Int>]? {
+          guard let marker = text.find("$*(", from: typeStart) else { return nil }
+          let open = marker + 2
+          var parentheses = 0
+          var brackets = 0
+          var angles = 0
+          var elementStart = open + 1
+          var ranges: [Range<Int>] = []
+          var cursor = open
+          var close: Int?
+          while cursor < text.bytes.endIndex {
+            let byte = text.bytes[cursor]
+            if byte == 0x28 {
+              parentheses += 1
+            } else if byte == 0x29 {
+              parentheses -= 1
+              if parentheses == 0 {
+                close = cursor
+                break
+              }
+            } else if byte == 0x5B {
+              brackets += 1
+            } else if byte == 0x5D {
+              brackets = max(0, brackets - 1)
+            } else if byte == 0x3C {
+              angles += 1
+            } else if byte == 0x3E, cursor == 0 || text.bytes[cursor - 1] != 0x2D {
+              angles = max(0, angles - 1)
+            } else if byte == 0x2C, parentheses == 1, brackets == 0, angles == 0 {
+              ranges.append(elementStart..<cursor)
+              elementStart = cursor + 1
+            }
+            cursor += 1
+          }
+          guard let close else { return nil }
+          var last = elementStart
+          while last < close, text.bytes[last] == 0x20 { last += 1 }
+          if last < close { ranges.append(elementStart..<close) }
+          return ranges
+        }
+        func operandsInConstructor() -> [Int]? {
+          guard let with = text.find(" with", from: typeStart),
+            let open = text.find("(", from: with)
+          else { return nil }
+          var depth = 0
+          var close = open
+          while close < text.bytes.endIndex {
+            if text.bytes[close] == 0x28 { depth += 1 }
+            if text.bytes[close] == 0x29 {
+              depth -= 1
+              if depth == 0 { break }
+            }
+            close += 1
+          }
+          guard close < text.bytes.endIndex else { return nil }
+          return SILParser.valueIDs(in: text, from: open, to: close)
+        }
+        var constructed: SILValue?
+        if let ranges = tupleElementRanges(), let operands = operandsInConstructor(),
+          ranges.count == operands.count
+        {
+          var flat = true
+          for range in ranges {
+            var start = range.lowerBound
+            while start < range.upperBound, text.bytes[start] == 0x20 { start += 1 }
+            // A tuple element label precedes its type. Other uses of `:` are
+            // inside nested type punctuation, which this scan skips.
+            var cursor = start
+            var brackets = 0
+            var angles = 0
+            while cursor < range.upperBound {
+              let byte = text.bytes[cursor]
+              if byte == 0x5B { brackets += 1 }
+              if byte == 0x5D { brackets = max(0, brackets - 1) }
+              if byte == 0x3C { angles += 1 }
+              if byte == 0x3E, cursor == 0 || text.bytes[cursor - 1] != 0x2D {
+                angles = max(0, angles - 1)
+              }
+              if byte == 0x3A, brackets == 0, angles == 0 {
+                start = cursor + 1
+                while start < range.upperBound, text.bytes[start] == 0x20 { start += 1 }
+                break
+              }
+              cursor += 1
+            }
+            if start < range.upperBound, text.bytes[start] == 0x28 { flat = false }
+          }
+          if flat {
+            var aggregate = SILValue(origin: .unknown, noEscape: false)
+            aggregate.elements = operands.map { operand in
+              if let base = memoryBase(of: operand), let stored = storedValue(at: base) {
+                return stored
+              }
+              return values[operand] ?? SILValue(origin: .unknown, noEscape: false)
+            }
+            constructed = aggregate
+          }
+        }
+        storeMemory(
+          constructed ?? SILValue(origin: .unknown, noEscape: false), to: destination)
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
     case "tuple", "struct":
       // Positional aggregate construction. Scalar fields carry unknown
       // provenance; function-typed fields keep the exact SSA value written
@@ -1450,6 +1778,21 @@ struct SILParser {
         value = elements[index]
       }
       value.noEscape = value.noEscape || text.find("@noescape", from: opcodeEnd) != nil
+      define(value)
+    case "tuple_pack_extract":
+      // The value form of a pack projection. Its index operand is exact when
+      // it is a scalar pack index preserved by the dataflow. The extraction is
+      // positional only for a flat tuple: in a nested tuple the pack index is
+      // a leaf-explosion position rather than an immediate `elements` index,
+      // and guessing that layout would invent provenance.
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if ids.count >= 2, let component = values[ids[0]]?.integerValue,
+        let elements = values[ids[1]]?.elements, component >= 0, component < elements.count,
+        elements.allSatisfy({ $0.elements == nil })
+      {
+        value = elements[component]
+      }
       define(value)
     case "unchecked_enum_data":
       // The payload of an exactly constructed enum is already positional
@@ -1481,32 +1824,85 @@ struct SILParser {
       }
       define(value)
     case "begin_access", "begin_unpaired_access", "unchecked_addr_cast", "struct_element_addr",
-      "tuple_element_addr", "index_addr":
-      // Static element projections name exact child slots. Dynamic indices
-      // and projections of undeclared resilient layouts conservatively alias
-      // the whole object rather than inventing an element position.
-      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
-        let base = memoryBase(of: id)
-      {
+      "tuple_element_addr", "index_addr", "tail_addr", "tuple_pack_element_addr",
+      "vector_base_addr":
+      // Static element projections name exact child slots. Dynamic indices,
+      // pack element selection, tail allocation and vector element projection
+      // conservatively alias the whole object rather than inventing an
+      // element position.
+      // `index_addr` interposes the base type before its index operand, so
+      // the ordinary first-type boundary would hide the index. The other
+      // projections place all SSA operands before that boundary.
+      let operandScanEnd = opcode == "index_addr"
+        ? (text.find(", loc", from: opcodeEnd) ?? commentStart) : typeStart
+      let operands = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandScanEnd)
+      let operandPosition = opcode == "tuple_pack_element_addr" ? 1 : 0
+      if operands.count > operandPosition, let base = memoryBase(of: operands[operandPosition]) {
         var target = base
         if opcode == "struct_element_addr", let field = structFieldIndex(in: text) {
           target = base.projected(field)
         } else if opcode == "tuple_element_addr", let field = trailingPositionalIndex() {
           target = base.projected(field)
+        } else if opcode == "index_addr", operands.count >= 2,
+          let element = values[operands[1]]?.integerValue
+        {
+          // `index_addr` is defined only for contiguous same-element storage,
+          // so a literal builtin index is an exact positional child projection
+          // rather than a dynamic alias of the whole object.
+          target = base.projected(element)
+        } else if opcode == "tuple_pack_element_addr", let index = operands.first,
+          let component = values[index]?.integerValue
+        {
+          target = base.projected(packProjection(component))
         }
         for result in results { memoryBases[result] = target }
       }
       define(SILValue(origin: .unknown, noEscape: false))
+    case "pack_element_get":
+      // A scalar pack index names exactly one component. Negative projection
+      // labels keep that component distinct from static tuple fields even when
+      // the pack is induced by a tuple type. A dynamic index cannot be unioned
+      // as an address identity, so it aliases the whole pack and fails closed
+      // for element provenance while still participating in escape writes.
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      if ids.count >= 2, let base = memoryBase(of: ids[1]) {
+        var target = base
+        if let component = values[ids[0]]?.integerValue {
+          target = base.projected(packProjection(component))
+        }
+        for result in results { memoryBases[result] = target }
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "pack_element_set":
+      // The operand order is value, pack index, pack. The first type begins
+      // immediately after the value operand, so the ordinary type boundary
+      // would hide the two later operands; scan to the debug location just as
+      // the other multi-operand memory instructions do.
+      let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
+      if ids.count >= 3, let base = memoryBase(of: ids[2]) {
+        if let escaped = memoryBase(of: ids[0]) { invalidateMemory(root: escaped.root) }
+        let source = values[ids[0]] ?? SILValue(origin: .unknown, noEscape: false)
+        if let component = values[ids[1]]?.integerValue {
+          storeMemory(source, to: base.projected(packProjection(component)))
+        } else {
+          // A dynamic index writes one component the fragment cannot name.
+          // Treating the pack root as overwritten is deliberately coarse: no
+          // later exact component read may assume the write did not select it.
+          storeMemory(source, to: base)
+        }
+      }
     case "destroy_addr":
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
         destroyMemory(at: base)
       }
-    case "dealloc_stack", "dealloc_box":
+    case "dealloc_stack", "dealloc_box", "dealloc_existential_box", "dealloc_pack":
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
+        removeBorrowState(root: base.root)
         for location in Array(memoryContents.keys) where location.root == base.root {
           memoryContents.removeValue(forKey: location)
         }
@@ -1516,6 +1912,33 @@ struct SILParser {
           memoryBases.removeValue(forKey: ssa)
         }
       }
+    case "init_borrow_addr":
+      // The indirect form of borrow formation stores a borrow of the target
+      // address in the borrow cell. The target itself is only borrowed, not
+      // written or escaped; the cell gets the exact target identity until a
+      // conflicting write or an escape makes it unknowable.
+      let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
+      let operands = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
+      if operands.count >= 2, let borrow = memoryBase(of: operands[0]),
+        let target = memoryBase(of: operands[1])
+      {
+        writeBorrowTarget(target, to: borrow)
+        // The borrow object itself carries no function-body provenance the
+        // context proof can use; only its exact target identity matters.
+        memoryContents[borrow] = .unknown
+      }
+    case "dereference_borrow_addr":
+      // This form reads the borrow indirectly from memory. Only one exact
+      // target may be used: merging two possibilities as if either address
+      // were provenance of the same slot would invent writes that neither
+      // target necessarily receives.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let borrow = memoryBase(of: id), !conflictedBorrowTargets.contains(borrow),
+        let target = borrowTargets[borrow]
+      {
+        for result in results { memoryBases[result] = target }
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
     // Ownership and borrow operations do not change what an SSA value is.
     // They are aliases, so a direct callee remains direct through them. When
     // they carry an address, they alias its local slot as well.
@@ -1531,7 +1954,14 @@ struct SILParser {
     case "copy_value", "begin_borrow", "move_value", "mark_dependence", "explicit_copy_value",
       "borrowed", "mark_uninitialized", "mark_unresolved_non_copyable_value",
       "copyable_to_moveonlywrapper", "copyable_to_moveonlywrapper_addr",
-      "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable", "drop_deinit":
+      "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable", "drop_deinit",
+      "begin_cow_mutation", "end_cow_mutation",
+      "make_borrow", "dereference_borrow", "make_addr_borrow", "dereference_addr_borrow":
+      // The borrow forms are lifetime names of their target rather than a
+      // transformation of the target. Keeping their SSA/memory provenance is
+      // what lets the matching dereference recover the same exact value or
+      // address; a borrow object is never itself interpreted as a callable
+      // function value.
       propagateMemoryAlias()
       define(operand())
     // These operations create or convert a function value. Its origin remains
@@ -1579,6 +2009,31 @@ struct SILParser {
         value.noEscape = true
       }
       define(value)
+    case "assign_or_init":
+      // This raw-SIL instruction is call evidence even though it has no
+      // `apply` opcode: DI later chooses the init accessor or the setter, and
+      // either choice passes the same value operand. Before DI chooses, both
+      // partially applied accessors are bounded alternatives; after it does,
+      // only the spelled one can execute. The instance or local is already a
+      // capture of that partial application, so it is not repeated as an
+      // argument here.
+      let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
+      if recordEvents, ids.count >= 4 {
+        let input = values[ids[1]] ?? SILValue(origin: .unknown, noEscape: false)
+        var accessors: [Int] = []
+        if text.find("[init]", from: opcodeEnd) != nil {
+          accessors = [ids[2]]
+        } else if text.find("[assign]", from: opcodeEnd) != nil {
+          accessors = [ids[3]]
+        } else {
+          accessors = [ids[2], ids[3]]
+        }
+        for accessor in accessors {
+          function.events.append(
+            .apply(callee: applicationCallee(accessor), arguments: [input], position: position))
+        }
+      }
     case "select_enum", "select_enum_addr", "select_value":
       // The first SSA operand is the scrutinized value; every later SSA
       // operand is an alternative the instruction may select. Unlike the
@@ -1602,6 +2057,29 @@ struct SILParser {
       } else {
         define(SILValue(origin: .unknown, noEscape: false))
       }
+      // A select whose alternatives are addresses is itself an address
+      // projection. The memory model has no union of distinct address
+      // identities: two different cells cannot be represented as one exact
+      // slot without making later writes ambiguous. When every alternative is
+      // nevertheless the same local slot — commonly two access spellings of
+      // one allocation — the result remains exact. Distinct or unknown
+      // alternatives simply carry no memory fact and later uses fail closed.
+      var selectedMemory: SILMemoryLocation?
+      var exactMemory = !ids.dropFirst().isEmpty
+      for id in ids.dropFirst() {
+        guard let base = memoryBase(of: id) else {
+          exactMemory = false
+          break
+        }
+        if let existing = selectedMemory, existing != base {
+          exactMemory = false
+          break
+        }
+        selectedMemory = base
+      }
+      if exactMemory, let selectedMemory {
+        for result in results { memoryBases[result] = selectedMemory }
+      }
     case "apply", "try_apply", "begin_apply":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       guard let calleeID = ids.first else { return }
@@ -1611,15 +2089,7 @@ struct SILParser {
       let arguments = SILParser.valueIDs(in: text, from: open, to: typeStart).map {
         values[$0] ?? SILValue(origin: .unknown, noEscape: false)
       }
-      var callee = values[calleeID] ?? SILValue(origin: .unknown, noEscape: false)
-      if callee.isFunctionValue {
-        var indirect = SILValue(origin: .unknown, noEscape: callee.noEscape)
-        indirect.isDeclaredNonEscapingParameter = callee.isDeclaredNonEscapingParameter
-        indirect.indirectOrigin = callee.origin
-        indirect.possibleOrigins = callee.possibleOrigins ?? [callee.origin]
-        indirect.captures = callee.captures
-        callee = indirect
-      }
+      let callee = applicationCallee(calleeID)
       if recordEvents {
         function.events.append(
           .apply(
@@ -1627,6 +2097,62 @@ struct SILParser {
             arguments: arguments, position: position))
       }
       define(SILValue(origin: .unknown, noEscape: false))
+    case "init_existential_addr":
+      // The concrete value of an opaque existential is one exact child cell
+      // of the container. The preparation write starts with uninitialized
+      // payload storage; the store or copy that completes the container then
+      // writes through the returned projection.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        destroyMemory(at: base)
+        let payload = base.projected(0)
+        memoryContents[payload] = .uninitialized
+        for result in results { memoryBases[result] = payload }
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "open_existential_addr":
+      // Opening the container projects the same concrete payload cell; the
+      // opened archetype changes only the type algebra, not which memory the
+      // address denotes.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        let payload = base.projected(0)
+        for result in results { memoryBases[result] = payload }
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "deinit_existential_addr":
+      // The container shell may remain while its partially initialized value
+      // is removed. Destroying only the payload keeps any sibling container
+      // facts conservatively intact through the ancestor invalidation in
+      // `destroyMemory`.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        destroyMemory(at: base.projected(0))
+      }
+    case "init_existential_value", "init_existential_ref":
+      // A loadable existential is an aggregate whose one relevant element for
+      // provenance is the concrete value or reference it carries.
+      var container = SILValue(origin: .unknown, noEscape: false)
+      container.elements = [operand()]
+      define(container)
+    case "open_existential_value", "open_existential_ref":
+      var opened = SILValue(origin: .unknown, noEscape: false)
+      if let elements = operand().elements, elements.count == 1 { opened = elements[0] }
+      define(opened)
+    case "open_existential_box_value":
+      // The value form of a boxed-existential open reads the payload cell
+      // rather than projecting its address. If the cell is exact, the opened
+      // value is exactly what was stored there.
+      var opened = SILValue(origin: .unknown, noEscape: false)
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id), let stored = storedValue(at: base.projected(0))
+      {
+        opened = stored
+      }
+      define(opened)
     case "init_enum_data_addr":
       // The result is the exact address of the payload storage inside the
       // enum allocation: a static child projection, exactly as a stored
@@ -1644,12 +2170,15 @@ struct SILParser {
         for result in results { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
-    case "unchecked_inplace_enum_data_addr", "unchecked_take_enum_data_addr":
-      // Both reads project the same payload child slot; the take form is
+    case "unchecked_inplace_enum_data_addr", "unchecked_take_enum_data_addr",
+      "unchecked_borrow_enum_data_addr":
+      // These reads project the same payload child slot; the take form is
       // destructive but the taken payload remains readable through the result
       // address — that read is the move — so the child facts are deliberately
-      // preserved either way. The whole-enum fact needs no invalidation for
-      // the take: a whole-enum load after it is undefined rather than a
+      // preserved either way. The borrow form may bitwise-copy the enum into
+      // scratch storage, but a bitwise copy is the same payload value, so its
+      // provenance remains exact. The whole-enum fact needs no invalidation
+      // for the take: a whole-enum load after it is undefined rather than a
       // defined read of stale provenance, so every defined execution that
       // still reads the root took a path where the take did not happen.
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
