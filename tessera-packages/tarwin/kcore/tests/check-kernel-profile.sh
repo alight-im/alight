@@ -59,6 +59,10 @@ refused passed TARWIN-K0001 "'closure #1 in breaksPassedClosure(_:)' runs in @An
 fixture storedclosure -DSTORED_CLOSURE
 refused storedclosure TARWIN-K0001 "runs in @AnyContext but calls 'sleeps()'"
 
+fixture enummemory -DENUM_MEMORY_CLOSURE
+refused enummemory TARWIN-K0001 \
+  "'closure #1 in breaksEnumMemoryClosure(_:)' runs in @AnyContext but calls 'sleeps()'"
+
 fixture flags -DSLEEPING_FLAGS
 refused flags TARWIN-K0001 "'breaksFlags()' runs in @AnyContext but allocates with sleeping flags"
 

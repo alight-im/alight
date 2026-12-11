@@ -724,7 +724,33 @@ public struct KernelContextChecker {
                 "a function value passed to @AnyContext '\(calleeName)' captures a non-escaping function value whose context is not declared"
             )))
       }
+      // Exact aggregate construction is part of the capture graph too. A
+      // reabstraction context can carry the closure as a tuple or struct
+      // element rather than as the capture SSA value itself; treating that
+      // container as a scalar would make packing a sleeping closure into an
+      // aggregate a way out of the context proof.
+      if let elements = capture.elements { pending.append(contentsOf: elements) }
       pending.append(contentsOf: capture.captures)
+    }
+    return result
+  }
+
+  /// Every non-escaping function value exactly embedded in a handoff argument.
+  /// The top-level SSA value is the common case, but SIL can carry one or more
+  /// noescape closures as positional elements of a tuple or struct. Such an
+  /// aggregate is not itself callable; its elements are nevertheless part of
+  /// the same non-escaping handoff and the section 8.1 proof applies to the
+  /// bodies written there. SSA provenance is acyclic and exact construction is
+  /// already bounded, while the identity guard keeps shared capture DAGs from
+  /// being rewalked exponentially through a large aggregate.
+  private func nonEscapingFunctionValues(in argument: SILValue) -> [SILValue] {
+    var result: [SILValue] = []
+    var pending = [argument]
+    var seen: Set<Int> = []
+    while let value = pending.popLast() {
+      if value.provenanceID >= 0, !seen.insert(value.provenanceID).inserted { continue }
+      if value.noEscape { result.append(value) }
+      if let elements = value.elements { pending.append(contentsOf: elements.reversed()) }
     }
     return result
   }
@@ -748,7 +774,7 @@ public struct KernelContextChecker {
           case .classMethod(let key): "class method '\(key)'"
           case .parameter, .unknown: "a function value"
           }
-        for argument in arguments where argument.noEscape {
+        for argument in arguments.flatMap({ nonEscapingFunctionValues(in: $0) }) {
           // A declared non-escaping parameter of an @AnyContext function is
           // not a new opaque body at a forwarding call: its caller-side proof
           // was already required where the parameter entered this boundary,
@@ -1241,6 +1267,10 @@ public struct KernelContextChecker {
               // reinvoke. Following those captures is conservative and, unlike
               // trusting the generated thunk alone, keeps a reabstracted local
               // recursive closure visible to the closed-world call graph.
+              // Exact aggregate capture construction is part of the same
+              // graph: the closure may be one field of the captured context
+              // rather than the capture SSA value itself.
+              if let elements = value.elements { provenance.append(contentsOf: elements) }
               provenance.append(contentsOf: value.captures)
             }
             for target in targets {

@@ -1070,7 +1070,13 @@ struct SILParser {
       "end_unpaired_access", "destroy_addr", "dealloc_stack", "unchecked_addr_cast",
       "copy_value", "begin_borrow", "end_borrow", "move_value", "mark_dependence",
       "explicit_copy_value", "borrowed", "debug_value", "debug_value_addr",
-      "struct_element_addr", "tuple_element_addr", "index_addr":
+      "struct_element_addr", "tuple_element_addr", "index_addr",
+      "init_enum_data_addr", "inject_enum_addr", "unchecked_take_enum_data_addr",
+      "unchecked_inplace_enum_data_addr", "mark_uninitialized", "extend_lifetime",
+      "fix_lifetime", "ignored_use", "mark_unresolved_non_copyable_value",
+      "copyable_to_moveonlywrapper", "copyable_to_moveonlywrapper_addr",
+      "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable",
+      "drop_deinit", "dealloc_box":
       return true
     default:
       return false
@@ -1139,8 +1145,18 @@ struct SILParser {
       }
       return any ? value : nil
     }
+    /// Whether the pointee type spelled by a `load` is itself a noescape
+    /// function type. The attribute may occur inside a tuple or struct pointee
+    /// type without making the aggregate a function value, so this deliberately
+    /// recognizes it only at the root immediately after `$*`.
+    func loadedPointeeIsNoEscapeFunction() -> Bool {
+      guard let marker = text.find(" : $*", from: opcodeEnd) else { return false }
+      let typeStart = marker + 5
+      return text.find("@noescape", from: typeStart) == typeStart
+    }
+
     func operand() -> SILValue {
-      guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first else {
+      guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first else {
         return SILValue(origin: .unknown, noEscape: false)
       }
       return values[id] ?? SILValue(origin: .unknown, noEscape: false)
@@ -1155,7 +1171,7 @@ struct SILParser {
     /// ownership operations share this path; value-carrying operations simply
     /// find no memory base and only use the ordinary SSA alias above.
     func propagateMemoryAlias() {
-      guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first,
+      guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       else { return }
       for result in results { memoryBases[result] = base }
@@ -1352,7 +1368,7 @@ struct SILParser {
       // Even when provenance is unknown, the loaded type still says whether
       // the value is non-escaping. Keeping that fact separate is what lets the
       // context check refuse a closure it cannot name instead of losing it.
-      value.noEscape = value.noEscape || text.find("@noescape", from: opcodeEnd) != nil
+      value.noEscape = value.noEscape || loadedPointeeIsNoEscapeFunction()
       define(value)
     case "copy_addr":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
@@ -1389,7 +1405,7 @@ struct SILParser {
       // provenance; function-typed fields keep the exact SSA value written
       // there. The aggregate itself is deliberately not a function origin.
       var value = SILValue(origin: .unknown, noEscape: false)
-      value.elements = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).map {
+      value.elements = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).map {
         values[$0] ?? SILValue(origin: .unknown, noEscape: false)
       }
       define(value)
@@ -1446,7 +1462,7 @@ struct SILParser {
       // Static element projections name exact child slots. Dynamic indices
       // and projections of undeclared resilient layouts conservatively alias
       // the whole object rather than inventing an element position.
-      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first,
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
         var target = base
@@ -1464,7 +1480,7 @@ struct SILParser {
       {
         destroyMemory(at: base)
       }
-    case "dealloc_stack":
+    case "dealloc_stack", "dealloc_box":
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
@@ -1480,8 +1496,19 @@ struct SILParser {
     // Ownership and borrow operations do not change what an SSA value is.
     // They are aliases, so a direct callee remains direct through them. When
     // they carry an address, they alias its local slot as well.
+    // `mark_uninitialized` joins this family deliberately: it is how SIL
+    // names the self storage of an initializer or a captured variable's box
+    // before definite initialization, never a write through it. Treating the
+    // use as an escape would destroy member provenance inside every
+    // initializer the proof reads. The noncopyable-ownership markers and the
+    // move-only wrapper conversions are the same kind of annotation: they
+    // rename the value or the address for the ownership checker without
+    // moving, copying or writing anything, and they appear around nearly
+    // every noncopyable kernel primitive in compiled output.
     case "copy_value", "begin_borrow", "move_value", "mark_dependence", "explicit_copy_value",
-      "borrowed":
+      "borrowed", "mark_uninitialized", "mark_unresolved_non_copyable_value",
+      "copyable_to_moveonlywrapper", "copyable_to_moveonlywrapper_addr",
+      "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable":
       propagateMemoryAlias()
       define(operand())
     // These operations create or convert a function value. Its origin remains
@@ -1529,6 +1556,29 @@ struct SILParser {
         value.noEscape = true
       }
       define(value)
+    case "select_enum", "select_enum_addr", "select_value":
+      // The first SSA operand is the scrutinized value; every later SSA
+      // operand is an alternative the instruction may select. Unlike the
+      // instructions above, the first ` : $` is the scrutinee's type rather
+      // than the end of the operand list, so scan to the debug location (or
+      // trailing comment) instead. Exactly as at a branch phi, the result is
+      // the bounded union of the alternatives because any selected arm may
+      // execute. An alternative whose provenance is opaque contributes that
+      // unknown alternative to the merge; it is not dropped merely because
+      // another alternative is exact.
+      let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
+      var selected: SILValue?
+      for id in ids.dropFirst() {
+        let alternative = values[id] ?? SILValue(origin: .unknown, noEscape: false)
+        selected = selected.map { mergedSILValue($0, alternative) } ?? alternative
+      }
+      if var value = selected {
+        value.noEscape = value.noEscape || text.find("@noescape", from: opcodeEnd) != nil
+        define(value)
+      } else {
+        define(SILValue(origin: .unknown, noEscape: false))
+      }
     case "apply", "try_apply", "begin_apply":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       guard let calleeID = ids.first else { return }
@@ -1554,6 +1604,38 @@ struct SILParser {
             arguments: arguments, position: position))
       }
       define(SILValue(origin: .unknown, noEscape: false))
+    case "init_enum_data_addr":
+      // The result is the exact address of the payload storage inside the
+      // enum allocation: a static child projection, exactly as a stored
+      // struct field is. Initializing payload storage is only defined on an
+      // enum whose previous contents are gone, so every fact the allocation
+      // carried is destruction evidence rather than a value the new payload
+      // could still hold. The payload slot itself starts uninitialized; the
+      // store that necessarily follows writes through the projected address.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        destroyMemory(at: base)
+        let payload = base.projected(0)
+        memoryContents[payload] = .uninitialized
+        for result in results { memoryBases[result] = payload }
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "unchecked_inplace_enum_data_addr", "unchecked_take_enum_data_addr":
+      // Both reads project the same payload child slot; the take form is
+      // destructive but the taken payload remains readable through the result
+      // address — that read is the move — so the child facts are deliberately
+      // preserved either way. The whole-enum fact needs no invalidation for
+      // the take: a whole-enum load after it is undefined rather than a
+      // defined read of stale provenance, so every defined execution that
+      // still reads the root took a path where the take did not happen.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+        let base = memoryBase(of: id)
+      {
+        let payload = base.projected(0)
+        for result in results { memoryBases[result] = payload }
+      }
+      define(SILValue(origin: .unknown, noEscape: false))
     case "enum", "inject_enum_addr":
       if recordEvents,
         text.find("#KernelAllocationContext.sleepable!enumelt", from: opcodeEnd) != nil
@@ -1571,6 +1653,27 @@ struct SILParser {
         value.elements = [values[payloadID] ?? SILValue(origin: .unknown, noEscape: false)]
       } else if opcode == "enum" {
         value.elements = []
+      } else {
+        // `inject_enum_addr` writes the tag of an enum built in place: the
+        // payload was already stored through the address `init_enum_data_addr`
+        // projected, and the injection is what makes the whole enum a value.
+        // Seeding the root with exactly that payload is what lets a later
+        // whole-enum load or a destructive take hand the closure written
+        // there to the context proof instead of losing it inside memory the
+        // SSA graph never names. A case without payload storage leaves the
+        // slot without facts; an opaque single element is the fail-closed
+        // shape because the fragment does not state which cases carry one.
+        if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
+          let base = memoryBase(of: id)
+        {
+          var injected = SILValue(origin: .unknown, noEscape: false)
+          if case .some(.value(let payload)) = memoryContents[base.projected(0)] {
+            injected.elements = [payload]
+          } else {
+            injected.elements = [SILValue(origin: .unknown, noEscape: false)]
+          }
+          storeMemory(injected, to: base)
+        }
       }
       define(value)
     default:

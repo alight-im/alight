@@ -55,8 +55,9 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
   let c = space.allocate()
   #expect(c == 0)
   let outOfRange = space.release(200)
+  let valid = space.validate()
   #expect(!outOfRange)
-  #expect(space.validate())
+  #expect(valid)
 
   let rejectedStorage = allocateContextIDSpaceStorage(capacity: 4)
   defer {
@@ -77,9 +78,10 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
     bits: smallStorage.bits, summary: smallStorage.summary, capacity: 4)
   else { return }
   while let id = small.allocate() { ids.append(id) }
+  let smallValid = small.validate()
   #expect(ids == [0, 1, 2, 3])
   #expect(small.activeCount == 4)
-  #expect(small.validate())
+  #expect(smallValid)
 
   // A 16-bit aarch64/rv64 ASID space has 65,536 identities, one more than
   // UInt16.max; the space capacity therefore cannot itself be a UInt16.
@@ -100,10 +102,11 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
     seen += 1
     last = id
   }
+  let wideValid = wide.validate()
   #expect(seen == 65536)
   #expect(last == UInt16.max)
   #expect(wide.activeCount == 65536)
-  #expect(wide.validate())
+  #expect(wideValid)
 }
 
 @Test func contextIDSpaceRefusesForeignLeafGeometry() {
@@ -145,9 +148,11 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
     Issue.record("preserving formation refused")
     return
   }
+  let initiallyValid = space.validate()
+  let initiallyContainsZero = space.contains(0)
   #expect(space.activeCount == 1)
-  #expect(space.contains(0))
-  #expect(space.validate())
+  #expect(initiallyContainsZero)
+  #expect(initiallyValid)
 
   let first = space.allocate()
   #expect(first == 1)
@@ -156,7 +161,8 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
   let outOfRange = space.reserve(65)
   #expect(reserved)
   #expect(!repeated)
+  let finallyValid = space.validate()
   #expect(!outOfRange)
   #expect(space.activeCount == 3)
-  #expect(space.validate())
+  #expect(finallyValid)
 }

@@ -67,8 +67,9 @@ private struct SplitMix {
       steps += 1
     }
     let liveCount = live.count
+    let valid = space.validate()
     #expect(space.activeCount == liveCount)
-    #expect(space.validate())
+    #expect(valid)
   }
 }
 
@@ -153,6 +154,7 @@ private struct SplitMix {
   #expect(releasedHigh)
   #expect(refilled == 64)
   let exhaustedAgain = space.allocate()
+  let validAfterExhaustion = space.validate()
   #expect(exhaustedAgain == nil)
-  #expect(space.validate())
+  #expect(validAfterExhaustion)
 }

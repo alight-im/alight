@@ -165,6 +165,26 @@ public func bounded(_ depth: Int) -> Int { depth >= 7 ? 0 : bounded(depth &+ 1) 
   }
 #endif
 
+// An optional-carried closure is built in memory in compiled code: the
+// payload is written through the address `init_enum_data_addr` projects and
+// the tag follows in `inject_enum_addr`, then the `if let` reads it back
+// through the destructive take. None of that memory construction changes the
+// context the body runs in, so the clean build keeping the profile here is
+// what proves the handoff exact rather than merely fail-closed.
+public func optionalCarriedCleanClosure(_ spin: inout Spin) {
+  let body: ((inout UInt64) -> Void)? = { word in word &+= 1 }
+  if let body { spin.withLock(body) }
+}
+
+#if ENUM_MEMORY_CLOSURE
+  // The same memory construction carrying a sleeping body is the violation
+  // the exactness exists to name.
+  public func breaksEnumMemoryClosure(_ spin: inout Spin) {
+    let body: ((inout UInt64) -> Void)? = { _ in sleeps() }
+    if let body { spin.withLock(body) }
+  }
+#endif
+
 #if SLEEPING_FLAGS
   @_semantics("tarwin.context.any")
   public func breaksFlags() -> KernelAllocationContext { .sleepable }
