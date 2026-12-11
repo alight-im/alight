@@ -394,10 +394,30 @@ final class PortRingPinTests: XCTestCase {
     bytes.storeBytes(of: 21, toByteOffset: 0, as: UInt64.self)
     XCTAssertEqual(host.read(handle, pageBytes), 21)
     // The worker is woken once for the release, and not for a stale token.
+    XCTAssertFalse(rings.needsDrain)
     rings.unpin(pin)
     rings.unpin(pin)
+    XCTAssertTrue(rings.needsDrain)
     XCTAssertEqual(gate.woken, 1)
-    XCTAssertEqual(host.drain(), 1)
+    XCTAssertEqual(rings.drain(), 1)
+    XCTAssertFalse(rings.needsDrain)
+    XCTAssertEqual(gate.entered, 2)
+
+    // A later pin of the same range is a new use of the table: its release
+    // wakes the worker again and drains independently of the first use.
+    let remade = rings.pin(
+      memory: UnsafePointer(header), offset: UInt64(pageBytes), length: UInt64(3 * pageBytes))
+    guard case .pinned(_, let secondPin) = remade else { return XCTFail("refused") }
+    XCTAssertEqual(gate.entered, 3)
+    rings.unpin(pin)
+    XCTAssertFalse(rings.needsDrain)
+    XCTAssertEqual(gate.woken, 1)
+    rings.unpin(secondPin)
+    XCTAssertTrue(rings.needsDrain)
+    XCTAssertEqual(gate.woken, 2)
+    XCTAssertEqual(rings.drain(), 1)
+    XCTAssertFalse(rings.needsDrain)
+    XCTAssertEqual(gate.entered, 4)
     XCTAssertTrue(host.memory.destroyObject(handle))
   }
 }

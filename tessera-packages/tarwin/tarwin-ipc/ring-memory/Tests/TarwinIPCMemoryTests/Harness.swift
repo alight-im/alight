@@ -194,5 +194,9 @@ final class Gate: PortRingMemoryGate {
     entered += 1
     return body(host.memory)
   }
+  func withMemoryDrain(_ body: (borrowing MemoryComposition) -> Int) -> Int {
+    entered += 1
+    return body(host.memory)
+  }
   func memoryNeedsDrain() { woken += 1 }
 }

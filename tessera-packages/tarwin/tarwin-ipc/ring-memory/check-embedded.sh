@@ -33,10 +33,14 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinABI tarwin-syscall/Sources/TarwinABI
     compile_module TarwinSyscall tarwin-syscall/Sources/TarwinSyscall
     compile_module KCore kcore/Sources/KCore
+    compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity
+    compile_module TarwinSecurityKernel tarwin-security/security-kernel/Sources/TarwinSecurityKernel
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
+    compile_module TarwinTimeDeep tarwin-time/deep/Sources/TarwinTimeDeep
     compile_module TarwinObject tarwin-object/Sources/TarwinObject
     compile_module TarwinSync tarwin-sync/Sources/TarwinSync
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
+    compile_module TarwinSchedEnergy tarwin-sched/energy/Sources/TarwinSchedEnergy
     compile_module TarwinSchedKernel tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
     compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
     compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
@@ -46,8 +50,14 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls
     compile_module TarwinCallKernel tarwin-syscall/providers/Sources/TarwinCallKernel
     compile_module TarwinChannelCalls tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
+    compile_module TarwinIPCServices tarwin-ipc/services/Sources/TarwinIPCServices
     compile_module TarwinIPCKernel tarwin-ipc/kernel/Sources/TarwinIPCKernel
     compile_module TarwinMM tarwin-mm/Sources/TarwinMM
+    compile_module TarwinMMVirt tarwin-mm/virt/Sources/TarwinMMVirt
+    compile_module TarwinMMReclaim tarwin-mm/reclaim/Sources/TarwinMMReclaim
+    compile_module TarwinMMVirtReclaim tarwin-mm/virt/Sources/TarwinMMVirtReclaim
+    compile_module TarwinMMCalls tarwin-mm/calls/Sources/TarwinMMCalls
+    compile_module TarwinMemoryKernel tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel
     compile_module TarwinIPCMemory tarwin-ipc/ring-memory/Sources/TarwinIPCMemory
     echo "Compiled TarwinIPCMemory: $target"
 done

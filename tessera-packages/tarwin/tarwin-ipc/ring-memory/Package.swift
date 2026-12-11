@@ -12,7 +12,9 @@ let package = Package(
   products: [.library(name: "TarwinIPCMemory", targets: ["TarwinIPCMemory"])],
   dependencies: [
     .package(name: "TarwinIPCKernel", path: "../kernel"),
+    .package(path: "../../kcore"),
     .package(name: "TarwinMM", path: "../../tarwin-mm"),
+    .package(name: "TarwinMemoryKernel", path: "../../tarwin-mm/memory-kernel"),
     .package(path: "../../tarwin-object"),
   ],
   targets: [
@@ -20,7 +22,9 @@ let package = Package(
       name: "TarwinIPCMemory",
       dependencies: [
         .product(name: "TarwinIPCKernel", package: "TarwinIPCKernel"),
+        .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
         .product(name: "TarwinObject", package: "tarwin-object"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
