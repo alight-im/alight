@@ -42,7 +42,10 @@ thermal devices firmware describes answer nothing.
     taken, and an explicit `finish()` before the real driver starts so the
     two owners can never interleave a command. `ECRegionHost`
     canonicalizes the table's unpadded namespace path when the boot owner
-    is attached.
+    is attached. `EmbeddedControllerBootRuntime` composes that handoff:
+    the boot owner serves firmware until the single-shot transition, is
+    finished before driver startup is invoked, and only a successfully
+    started driver's endpoint replaces it in the region host.
   - The EC-based SMBus host controller (`ACPI0001` or `ACPI0005`) is
     carried too. `EmbeddedControllerSMBus` is the register protocol of
     ACPI 6.4 section 12.9: the flat forty-byte block at the `_EC` offset,
@@ -53,13 +56,17 @@ thermal devices firmware describes answer nothing.
     `_EC` attributes through its environment, connects to the provider
     controller's family and offers the serialized endpoint as
     `EmbeddedControllerSMBusFamily`. `EmbeddedControllerFirmware` finds
-    those nodes, decodes `_EC`, translates the thirty-four-byte SMBus
-    operation-region buffer of ACPI 6.4 section 13 into that endpoint, and
-    attaches it to `ECRegionHost` for operation regions declared below the
-    host controller. `serveEmbeddedControllerEvents` serves the host
-    query's two independent halves: it takes a pending host alarm and runs
-    firmware's `_Qxx` method when one exists, while completion-only queries
-    are consumed without being reported upward.
+    those nodes, decodes `_EC`, and translates the thirty-four-byte SMBus
+    operation-region buffer of ACPI 6.4 section 13 into that endpoint.
+    `EmbeddedControllerACPIRuntime` is the platform-process composition:
+    it binds a published host node's slot to its namespace path, evaluates
+    `_EC` for the driver, attaches the endpoint to `ECRegionHost` for
+    exactly the driver's lifetime, and routes each alarm taken while events
+    are served to the consumer registered for its exact host and address.
+    `serveEmbeddedControllerEvents` serves the host query's two independent
+    halves: it takes a pending host alarm and runs firmware's `_Qxx` method
+    when one exists, while completion-only queries are consumed without
+    being reported upward.
 - `EmbeddedControllerSimulation` is a register-level Swift model of a
   controller, with virtual time, a latency between a byte arriving and the
   controller taking it, ways to misbehave, and an oracle (`findings`: a
@@ -115,8 +122,9 @@ read its events.
 - `SMBusTests` runs every SMBus transfer shape through the model, the
   operation-region buffer translation, bus errors as status answers rather
   than endpoint failures, bounded waiting when a host never completes,
-  alarm taking and clearing, query-event alarm service, and the DeviceKit
-  child driver's provider connection and lifecycle.
+  alarm taking and clearing, query-event alarm service, exact alarm routing,
+  runtime `_EC` evaluation and region attachment, and the DeviceKit child
+  driver's provider connection and lifecycle.
 - Benchmarks (`testByteCostStaysFlat`, `testEventCostStaysFlat`,
   `testInterruptCostStaysFlat`,
   `testServingAnEventCostsTheSameHoweverManyCameBefore`) hold the port
@@ -131,14 +139,11 @@ the interface.
 
 ## Not implemented
 
-- SMBus alarm events can be taken through `serveEmbeddedControllerEvents`,
-  but no driver process yet uses that service or turns a smart-battery
-  alarm into the battery client's notification; the runtime composition is
-  still missing.
-- The driver runtime does not yet evaluate `_EC` for
-  `ECSMBusDriverEnvironment` or attach an `EmbeddedControllerSMBusFamily`
-  client to `ECRegionHost`; both pieces and their tests are here, but the
-  process composition is not.
+- SMBus alarm events can be taken through `serveEmbeddedControllerEvents`
+  and routed by `EmbeddedControllerACPIRuntime`, but nothing yet interprets
+  a smart-battery alarm's device-specific data or turns one into the
+  battery client's notification.
 - Using the controller before its driver starts still requires the boot
-  process to map the ECDT registers and finish `ECBootController` before
-  driver startup; no driver runtime performs that handoff yet.
+  process to map the ECDT registers and construct `ECBootController`;
+  `EmbeddedControllerBootRuntime` performs the ownership handoff after
+  that, but no system boot or driver runtime invokes the composition yet.

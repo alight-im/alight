@@ -282,7 +282,7 @@ final class FirmwareTests: XCTestCase {
     let resources = try XCTUnwrap(ECBootResources(table: bootTable()))
     let boot = try ECBootController(resources: resources, ports: model, delay: model)
     let host = ECRegionHost()
-    host.attachBootController(boot)
+    let runtime = EmbeddedControllerBootRuntime(bootController: boot, regionHost: host)
     let platform = try ACPIPlatform.make(
       definitionBlocks: [Laptop.definitionBlock], host: host
     ).get()
@@ -292,21 +292,34 @@ final class FirmwareTests: XCTestCase {
     XCTAssertEqual(try platform.namespace.evaluate(Laptop.lid + "._LID").get(), .integer(1))
     model.raise(0x10)
     XCTAssertEqual(try boot.takeQueries().get(), [0x10])
-    _ = try boot.finish().get()
+
+    // The composition finishes early ownership before it lets the real
+    // driver start, then attaches only the successfully started endpoint.
+    let bench = Bench(model: model)
+    let handoff = try await runtime.handoff { _ async
+      -> Result<any EmbeddedControllerEndpoint, DriverError> in
+      switch await bench.driver.start(context: DriverContext(backend: bench.manager), restart: nil) {
+      case .failure(let error): return .failure(error)
+      case .success:
+        guard let endpoint = bench.manager.endpoint else {
+          return .failure(.invalidRequest("the driver registered no controller endpoint"))
+        }
+        return .success(endpoint)
+      }
+    }.get()
+    XCTAssertNil(handoff.quiesceError)
     switch boot.read(offset: 0, count: 1) {
     case .failure(.deviceRemoved): break
     case let other: XCTFail("boot endpoint stayed usable after handoff: \(other)")
     }
-    XCTAssertNil(host.read(space: 3, region: Laptop.controller + ".ERAM", address: 0, bytes: 1))
 
-    // The real driver starts only after early ownership ended, then serves
-    // the same controller without a byte of the two owners interleaving.
-    let bench = Bench(model: model)
-    try await bench.start()
-    host.attach(Laptop.controller, try bench.endpoint)
     XCTAssertNil(platform.connectEmbeddedController(Laptop.controller).error)
     model[0] = 0
     XCTAssertEqual(try platform.namespace.evaluate(Laptop.lid + "._LID").get(), .integer(0))
+    switch await runtime.handoff({ _ in .failure(.invalidRequest("must not start again")) }) {
+    case .failure(.invalidRequest): break
+    case let other: XCTFail("boot ownership was handed off twice: \(other)")
+    }
     XCTAssertEqual(model.findings, [])
   }
 

@@ -2,6 +2,7 @@ import EmbeddedController
 import EmbeddedControllerFirmware
 import EmbeddedControllerSimulation
 @testable import PlatformDevices
+import Synchronization
 import TarwinDeviceKit
 import XCTest
 
@@ -100,6 +101,12 @@ private final class SMBusChildEnvironment: ECSMBusDriverEnvironment, @unchecked 
     return .success(attributes)
   }
   func clock() -> any ECSMBusClock { model }
+}
+
+private final class SMBusAlarmRecorder: Sendable {
+  private let recorded = Mutex<[ECSMBusAlarm]>([])
+  func record(_ alarm: ECSMBusAlarm) { recorded.withLock { $0.append(alarm) } }
+  var alarms: [ECSMBusAlarm] { recorded.withLock { $0 } }
 }
 
 private final class SMBusChildManager: DriverContextBackend, @unchecked Sendable {
@@ -474,6 +481,101 @@ final class SMBusTests: XCTestCase {
     case .failure(.deviceRemoved): break
     case let other: XCTFail("stopped host answered a transaction: \(other)")
     }
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testTheRuntimeEvaluatesECAndAttachesTheDriverEndpointForItsLifetime() async throws {
+    let bench = Bench()
+    try await bench.start()
+    bench.model.attachSMBusHost(offset: 0x20, query: 0x31)
+    var device = SimulatedSMBusDevice()
+    device.bytes[0x09] = 0x42
+    bench.model.setSMBusDevice(device, address: 0x0b, host: 0x20)
+
+    let host = ECRegionHost()
+    let platform = try ACPIPlatform.make(definitionBlocks: [smbusFirmwareTable()], host: host).get()
+    let runtime = EmbeddedControllerACPIRuntime(platform: platform, regionHost: host, clock: bench.model)
+    let path = "\\_SB_.EC0_.SMB0"
+    let slot = try XCTUnwrap(DeviceSlotHandle(rawValue: 23))
+    try runtime.bindSMBus(path, slot: slot).get()
+    XCTAssertEqual(
+      try runtime.attributes(slot).get(), try XCTUnwrap(ECSMBusAttributes(value: 0x2031)))
+
+    let manager = SMBusChildManager(parent: try bench.endpoint)
+    let driver = EmbeddedControllerSMBusDriver(environment: runtime)
+    try await driver.start(context: DriverContext(backend: manager), restart: nil).get()
+    guard case .success(.buffer(let running)) = platform.namespace.evaluate(
+      "\\_SB_.EC0_.SMB0.RBYT")
+    else { return XCTFail("the running SMBus host did not serve its operation region") }
+    XCTAssertEqual(Array(running[0..<4]), [0, 0, 0x42, 0])
+
+    try await driver.stop(reason: .shutdown).get()
+    if case .success = platform.namespace.evaluate("\\_SB_.EC0_.SMB0.RBYT") {
+      XCTFail("a stopped SMBus host still served its operation region")
+    }
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testRuntimeBindingRefusesNodesThatAreNotDistinctWellFormedHosts() throws {
+    let host = ECRegionHost()
+    let platform = try ACPIPlatform.make(definitionBlocks: [smbusFirmwareTable()], host: host).get()
+    let runtime = EmbeddedControllerACPIRuntime(
+      platform: platform, regionHost: host, clock: SimulatedEmbeddedController())
+    let path = "\\_SB_.EC0_.SMB0"
+    let first = try XCTUnwrap(DeviceSlotHandle(rawValue: 23))
+    let second = try XCTUnwrap(DeviceSlotHandle(rawValue: 24))
+
+    switch runtime.bindSMBus("\\_SB_.EC0_", slot: first) {
+    case .failure(.invalidRequest): break
+    case let other: XCTFail("the embedded controller itself bound as an SMBus host: \(other)")
+    }
+    switch runtime.bindSMBus("\\_SB_.NONE", slot: first) {
+    case .failure(.invalidRequest): break
+    case let other: XCTFail("an unknown node bound as an SMBus host: \(other)")
+    }
+    try runtime.bindSMBus(path, slot: first).get()
+    switch runtime.bindSMBus(path, slot: second) {
+    case .failure(.invalidRequest): break
+    case let other: XCTFail("one SMBus node gained a second slot: \(other)")
+    }
+    XCTAssertEqual(runtime.unbindSMBus(first), path)
+    try runtime.bindSMBus(path, slot: second).get()
+  }
+
+  func testRuntimeServingRoutesExactSMBusAlarmsOnceTheyAreTaken() async throws {
+    var bench = Bench()
+    try await bench.start()
+    bench.model.attachSMBusHost(offset: 0x20, query: 0x31)
+    let host = ECRegionHost()
+    let platform = try ACPIPlatform.make(definitionBlocks: [smbusFirmwareTable()], host: host).get()
+    let runtime = EmbeddedControllerACPIRuntime(platform: platform, regionHost: host, clock: bench.model)
+    let path = "\\_SB_.EC0_.SMB0"
+    let smbus = EmbeddedControllerSMBus(
+      endpoint: try bench.endpoint, clock: bench.model, offset: 0x20, query: 0x31)
+    host.attachSMBus(path, smbus)
+
+    let recorder = SMBusAlarmRecorder()
+    runtime.routeSMBusAlarm(hostPath: path, address: 0x0b) { recorder.record($0) }
+    let data = ECSMBusAlarmData(first: 0x34, second: 0x12)
+    bench.model.raiseSMBusAlarm(host: 0x20, address: 0x0b, data: data)
+    XCTAssertTrue(bench.deliver())
+    let first = try runtime.serveEmbeddedController("\\_SB_.EC0_", endpoint: try bench.endpoint).get()
+    XCTAssertEqual(first.count, 1)
+    XCTAssertEqual(recorder.alarms, [ECSMBusAlarm(path: path, address: 0x0b, data: data)])
+
+    // Another address on the same segment is another device. Removing the
+    // exact route leaves the alarm in the returned events but delivers it
+    // nowhere.
+    bench.model.raiseSMBusAlarm(host: 0x20, address: 0x09, data: data)
+    XCTAssertTrue(bench.deliver())
+    _ = try runtime.serveEmbeddedController("\\_SB_.EC0_", endpoint: try bench.endpoint).get()
+    XCTAssertEqual(recorder.alarms.count, 1)
+    runtime.removeSMBusAlarmRoute(hostPath: path, address: 0x0b)
+    bench.model.raiseSMBusAlarm(host: 0x20, address: 0x0b, data: data)
+    XCTAssertTrue(bench.deliver())
+    let unrouted = try runtime.serveEmbeddedController("\\_SB_.EC0_", endpoint: try bench.endpoint).get()
+    XCTAssertEqual(unrouted.count, 1)
+    XCTAssertEqual(recorder.alarms.count, 1)
     XCTAssertEqual(bench.model.findings, [])
   }
 

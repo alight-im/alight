@@ -16,6 +16,18 @@ public protocol ECSMBusDriverEnvironment: Sendable {
   func clock() -> any ECSMBusClock
 }
 
+/// The optional firmware-region attachment of the host driver's runtime.
+/// ACPI composition implements this beside `ECSMBusDriverEnvironment`; a
+/// runtime with no AML operation regions to serve need not. Attachment is
+/// part of the driver's lifecycle because the region host must never keep
+/// using an endpoint whose driver has been stopped or removed.
+public protocol ECSMBusRegionAttachment: Sendable {
+  func attachSMBus(
+    _ slot: DeviceSlotHandle, endpoint: any EmbeddedControllerSMBusEndpoint
+  ) -> Result<Void, DriverError>
+  func detachSMBus(_ slot: DeviceSlotHandle)
+}
+
 /// The registered family endpoint with the driver's lifecycle around the
 /// otherwise stateless host register protocol.
 final class ECSMBusCore: EmbeddedControllerSMBusEndpoint {
@@ -27,8 +39,12 @@ final class ECSMBusCore: EmbeddedControllerSMBusEndpoint {
   }
 
   private let state: Mutex<State>
+  let slot: DeviceSlotHandle
 
-  init(host: EmbeddedControllerSMBus) { state = Mutex(State(host: host)) }
+  init(host: EmbeddedControllerSMBus, slot: DeviceSlotHandle) {
+    state = Mutex(State(host: host))
+    self.slot = slot
+  }
 
   var query: UInt8 { state.withLock { $0.host.query } }
 
@@ -155,10 +171,15 @@ public final class EmbeddedControllerSMBusDriver: Driver {
     let host = EmbeddedControllerSMBus(
       endpoint: controller, clock: environment.clock(), offset: attributes.offset,
       query: attributes.query)
-    let core = ECSMBusCore(host: host)
+    let core = ECSMBusCore(host: host, slot: slot)
+    let attachment = environment as? any ECSMBusRegionAttachment
+    if let attachment, case .failure(let error) = attachment.attachSMBus(slot, endpoint: core) {
+      return .failure(error)
+    }
     if case .failure(let error) = context.register(
       node: own, implementation: core, as: EmbeddedControllerSMBusFamily.self)
     {
+      attachment?.detachSMBus(slot)
       return .failure(error)
     }
     running.withLock { $0 = core }
@@ -175,6 +196,7 @@ public final class EmbeddedControllerSMBusDriver: Driver {
     guard let core = running.withLock({ $0 }) else { return .success(()) }
     running.withLock { $0 = nil }
     core.close(to: reason == .removed ? .removed : .stopped)
+    (environment as? any ECSMBusRegionAttachment)?.detachSMBus(core.slot)
     return .success(())
   }
 
@@ -201,6 +223,7 @@ public final class EmbeddedControllerSMBusDriver: Driver {
       return .failure(.invalidRequest("driver is not started"))
     }
     core.close(to: .leaving)
+    (environment as? any ECSMBusRegionAttachment)?.detachSMBus(core.slot)
     return .success(())
   }
 
