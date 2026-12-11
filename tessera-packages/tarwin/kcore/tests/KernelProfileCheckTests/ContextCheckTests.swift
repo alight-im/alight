@@ -1267,6 +1267,283 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     ])
 }
 
+@Test func branchMergedClosureAlternativesAreEachChecked() {
+  let sil = """
+    sil_stage raw
+
+    // sleeps(), loc "b.swift":1:6, scope 1
+    sil [ossa] @$s1B6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "b.swift":1:20, scope 1
+      return %0, loc "b.swift":1:20, scope 1
+    } // end sil function '$s1B6sleepsyyF'
+
+    // run(_:), loc "b.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1B3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "b.swift":4:3, scope 2
+      %2 = tuple (), loc "b.swift":5:1, scope 2
+      return %2, loc "b.swift":5:1, scope 2
+    } // end sil function '$s1B3runyyyyXEF'
+
+    // first(), loc "b.swift":7:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1B5firstyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "b.swift":7:20, scope 3
+      return %0, loc "b.swift":7:20, scope 3
+    } // end sil function '$s1B5firstyyF'
+
+    // second(), loc "b.swift":9:6, scope 4
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1B6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1B6sleepsyyF : $@convention(thin) () -> (), loc "b.swift":10:3, scope 4
+      %1 = apply %0() : $@convention(thin) () -> (), loc "b.swift":10:3, scope 4
+      %2 = tuple (), loc "b.swift":11:1, scope 4
+      return %2, loc "b.swift":11:1, scope 4
+    } // end sil function '$s1B6secondyyF'
+
+    // caller(), loc "b.swift":13:6, scope 5
+    sil [ossa] @$s1B6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = integer_literal $Builtin.Int1, 0, loc "b.swift":14:7, scope 5
+      %1 = function_ref @$s1B5firstyyF : $@convention(thin) () -> (), loc "b.swift":15:14, scope 5
+      %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "b.swift":15:14, scope 5
+      %3 = function_ref @$s1B6secondyyF : $@convention(thin) () -> (), loc "b.swift":16:14, scope 5
+      %4 = thin_to_thick_function %3 to $@noescape @callee_guaranteed () -> (), loc "b.swift":16:14, scope 5
+      cond_br %0, bb1(%2), bb2, loc "b.swift":17:3, scope 5
+
+    bb1(%8 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      br bb3(%8), loc "b.swift":18:5, scope 5
+
+    bb2:
+      br bb3(%4), loc "b.swift":20:5, scope 5
+
+    bb3(%9 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %10 = function_ref @$s1B3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "b.swift":22:3, scope 5
+      %11 = apply %10(%9) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "b.swift":22:3, scope 5
+      %12 = tuple (), loc "b.swift":23:1, scope 5
+      return %12, loc "b.swift":23:1, scope 5
+    } // end sil function '$s1B6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "b.swift:10:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+@Test func switchEnumPayloadKeepsClosureProvenance() {
+  let sil = """
+    sil_stage raw
+
+    // sleeps(), loc "e.swift":1:6, scope 1
+    sil [ossa] @$s1E6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "e.swift":1:20, scope 1
+      return %0, loc "e.swift":1:20, scope 1
+    } // end sil function '$s1E6sleepsyyF'
+
+    // run(_:), loc "e.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1E3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "e.swift":4:3, scope 2
+      %2 = tuple (), loc "e.swift":5:1, scope 2
+      return %2, loc "e.swift":5:1, scope 2
+    } // end sil function '$s1E3runyyyyXEF'
+
+    // second(), loc "e.swift":7:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1E6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1E6sleepsyyF : $@convention(thin) () -> (), loc "e.swift":8:3, scope 3
+      %1 = apply %0() : $@convention(thin) () -> (), loc "e.swift":8:3, scope 3
+      %2 = tuple (), loc "e.swift":9:1, scope 3
+      return %2, loc "e.swift":9:1, scope 3
+    } // end sil function '$s1E6secondyyF'
+
+    // caller(), loc "e.swift":11:6, scope 4
+    sil [ossa] @$s1E6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1E6secondyyF : $@convention(thin) () -> (), loc "e.swift":12:14, scope 4
+      %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> (), loc "e.swift":12:14, scope 4
+      %2 = enum $Optional<@noescape @callee_guaranteed () -> ()>, #Optional.some!enumelt, %1 : $@noescape @callee_guaranteed () -> (), loc "e.swift":12:7, scope 4
+      switch_enum %2 : $Optional<@noescape @callee_guaranteed () -> ()>, case #Optional.some!enumelt: bb1, case #Optional.none!enumelt: bb2, loc "e.swift":13:3, scope 4
+
+    bb1(%8 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %9 = function_ref @$s1E3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "e.swift":14:5, scope 4
+      %10 = apply %9(%8) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "e.swift":14:5, scope 4
+      %11 = tuple (), loc "e.swift":15:5, scope 4
+      return %11, loc "e.swift":15:5, scope 4
+
+    bb2:
+      %12 = tuple (), loc "e.swift":17:1, scope 4
+      return %12, loc "e.swift":17:1, scope 4
+    } // end sil function '$s1E6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "e.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+@Test func multiPayloadEnumKeepsPositionalClosureProvenance() {
+  let sil = """
+    sil_stage raw
+
+    // benign(), loc "m.swift":1:6, scope 1
+    sil [ossa] @$s1M6benignyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "m.swift":1:20, scope 1
+      return %0, loc "m.swift":1:20, scope 1
+    } // end sil function '$s1M6benignyyF'
+
+    // sleeps(), loc "m.swift":3:6, scope 2
+    sil [ossa] @$s1M6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "m.swift":3:20, scope 2
+      return %0, loc "m.swift":3:20, scope 2
+    } // end sil function '$s1M6sleepsyyF'
+
+    // run(_:), loc "m.swift":5:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "m.swift":6:3, scope 3
+      %2 = tuple (), loc "m.swift":7:1, scope 3
+      return %2, loc "m.swift":7:1, scope 3
+    } // end sil function '$s1M3runyyyyXEF'
+
+    // second(), loc "m.swift":9:6, scope 4
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1M6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1M6sleepsyyF : $@convention(thin) () -> (), loc "m.swift":10:3, scope 4
+      %1 = apply %0() : $@convention(thin) () -> (), loc "m.swift":10:3, scope 4
+      %2 = tuple (), loc "m.swift":11:1, scope 4
+      return %2, loc "m.swift":11:1, scope 4
+    } // end sil function '$s1M6secondyyF'
+
+    // caller(), loc "m.swift":13:6, scope 5
+    sil [ossa] @$s1M6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1M6benignyyF : $@convention(thin) () -> (), loc "m.swift":14:14, scope 5
+      %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> (), loc "m.swift":14:14, scope 5
+      %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "m.swift":14:24, scope 5
+      %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "m.swift":14:24, scope 5
+      %4 = tuple (%1, %3), loc "m.swift":14:7, scope 5
+      %5 = enum $E, #E.pair!enumelt, %4, loc "m.swift":14:7, scope 5
+      switch_enum %5, case #E.pair!enumelt: bb1, case #E.none!enumelt: bb2, loc "m.swift":15:3, scope 5
+
+    bb1(%8 : $(@noescape @callee_guaranteed () -> (), @noescape @callee_guaranteed () -> ())):
+      %9 = tuple_extract %8, 1, loc "m.swift":16:14, scope 5
+      %10 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "m.swift":16:3, scope 5
+      %11 = apply %10(%9) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "m.swift":16:3, scope 5
+      br bb3, loc "m.swift":17:3, scope 5
+
+    bb2:
+      br bb3, loc "m.swift":18:3, scope 5
+
+    bb3:
+      %12 = tuple (), loc "m.swift":19:1, scope 5
+      return %12, loc "m.swift":19:1, scope 5
+    } // end sil function '$s1M6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "m.swift:10:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+@Test func enumPayloadExtractionKeepsClosureProvenance() {
+  let sil = """
+    sil_stage raw
+
+    // sleeps(), loc "x.swift":1:6, scope 1
+    sil [ossa] @$s1X6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "x.swift":1:20, scope 1
+      return %0, loc "x.swift":1:20, scope 1
+    } // end sil function '$s1X6sleepsyyF'
+
+    // run(_:), loc "x.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1X3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "x.swift":4:3, scope 2
+      %2 = tuple (), loc "x.swift":5:1, scope 2
+      return %2, loc "x.swift":5:1, scope 2
+    } // end sil function '$s1X3runyyyyXEF'
+
+    // second(), loc "x.swift":7:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1X6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1X6sleepsyyF : $@convention(thin) () -> (), loc "x.swift":8:3, scope 3
+      %1 = apply %0() : $@convention(thin) () -> (), loc "x.swift":8:3, scope 3
+      %2 = tuple (), loc "x.swift":9:1, scope 3
+      return %2, loc "x.swift":9:1, scope 3
+    } // end sil function '$s1X6secondyyF'
+
+    // caller(), loc "x.swift":11:6, scope 4
+    sil [ossa] @$s1X6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1X6secondyyF : $@convention(thin) () -> (), loc "x.swift":12:14, scope 4
+      %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> (), loc "x.swift":12:14, scope 4
+      %2 = enum $Optional<@noescape @callee_guaranteed () -> ()>, #Optional.some!enumelt, %1 : $@noescape @callee_guaranteed () -> (), loc "x.swift":12:7, scope 4
+      %3 = unchecked_enum_data %2 : $Optional<@noescape @callee_guaranteed () -> ()>, #Optional.some!enumelt, loc "x.swift":13:14, scope 4
+      %4 = function_ref @$s1X3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "x.swift":13:3, scope 4
+      %5 = apply %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "x.swift":13:3, scope 4
+      %6 = tuple (), loc "x.swift":14:1, scope 4
+      return %6, loc "x.swift":14:1, scope 4
+    } // end sil function '$s1X6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "x.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+@Test func singleFieldStructExtractionKeepsClosureProvenance() {
+  let sil = """
+    sil_stage raw
+
+    // sleeps(), loc "f.swift":1:6, scope 1
+    sil [ossa] @$s1F6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "f.swift":1:20, scope 1
+      return %0, loc "f.swift":1:20, scope 1
+    } // end sil function '$s1F6sleepsyyF'
+
+    // run(_:), loc "f.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1F3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "f.swift":4:3, scope 2
+      %2 = tuple (), loc "f.swift":5:1, scope 2
+      return %2, loc "f.swift":5:1, scope 2
+    } // end sil function '$s1F3runyyyyXEF'
+
+    // second(), loc "f.swift":7:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1F6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1F6sleepsyyF : $@convention(thin) () -> (), loc "f.swift":8:3, scope 3
+      %1 = apply %0() : $@convention(thin) () -> (), loc "f.swift":8:3, scope 3
+      %2 = tuple (), loc "f.swift":9:1, scope 3
+      return %2, loc "f.swift":9:1, scope 3
+    } // end sil function '$s1F6secondyyF'
+
+    // caller(), loc "f.swift":11:6, scope 4
+    sil [ossa] @$s1F6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1F6secondyyF : $@convention(thin) () -> (), loc "f.swift":12:14, scope 4
+      %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> (), loc "f.swift":12:14, scope 4
+      %2 = struct $Box (%1 : $@noescape @callee_guaranteed () -> ()), loc "f.swift":12:7, scope 4
+      %3 = struct_extract %2 : $Box, #Box.body, loc "f.swift":13:14, scope 4
+      %4 = function_ref @$s1F3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "f.swift":13:3, scope 4
+      %5 = apply %4(%3) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "f.swift":13:3, scope 4
+      %6 = tuple (), loc "f.swift":14:1, scope 4
+      return %6, loc "f.swift":14:1, scope 4
+    } // end sil function '$s1F6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "f.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
 @Test func reabstractedNonEscapingClosureCapturesAreChecked() {
   let sil = """
     // sleeps(), loc "r.swift":1:6, scope 1

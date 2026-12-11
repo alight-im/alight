@@ -183,6 +183,28 @@ enum SILMemoryContent: Equatable {
   case unknown
 }
 
+/// One value that may feed a basic-block parameter. Most operands are SSA
+/// values named directly by `br` or `cond_br`; a `switch_enum` payload is the
+/// payload carried by the scrutinized enum value when the edge carrying it is
+/// a payload case.
+enum SILBranchInput: Equatable {
+  case value(Int)
+  case enumPayload(source: Int, position: Int, count: Int)
+}
+
+/// Whether a phi value is still the fixed-point bottom: no edge value has
+/// reached it yet. Bottom is neutral for merging, unlike `.unknown`, which is
+/// real opaque evidence that must stay in the resulting alternative set.
+func isSILProvenanceBottom(_ value: SILValue) -> Bool {
+  value.possibleOrigins?.isEmpty == true
+}
+
+func mergedSILBranchInput(_ left: SILValue, _ right: SILValue) -> SILValue {
+  if isSILProvenanceBottom(left) { return right }
+  if isSILProvenanceBottom(right) { return left }
+  return mergedSILValue(left, right)
+}
+
 enum SILEvent {
   /// A `function_ref`; `closure` is true when nothing but this body can name it.
   case reference(symbol: String, position: SourcePosition?)
@@ -514,6 +536,145 @@ struct SILParser {
       return start + 1
     }
 
+    // SSA block parameters are the phi nodes of SIL. A closure selected on
+    // two control-flow edges reaches the consumer as one of these parameters,
+    // not as a memory load. Discover the function's labels and explicit
+    // branch operands before the emitting pass, then solve those phi facts
+    // with the same instruction interpreter used for ordinary SSA values.
+    // The emitting pass stays linear; only the small subset of functions that
+    // actually has explicit branch operands pays for the bounded fixed-point
+    // probe, and that probe is linear for each iteration.
+    var bodyEnd = start + 1
+    while bodyEnd < lines.count, !lines[bodyEnd].hasPrefix("} // end sil function") {
+      bodyEnd += 1
+    }
+
+    var entryValues: [Int: SILValue] = [:]
+    var blockParameters: [String: [(id: Int, noEscape: Bool)]] = [:]
+    var nonEntryParameterNoEscape: [Int: Bool] = [:]
+    var seenFirstBlock = false
+    for lineIndex in (start + 1)..<bodyEnd {
+      let text = lines[lineIndex].trimmed
+      guard text.hasPrefix("bb"), let label = SILParser.basicBlockLabel(in: text) else { continue }
+      let parameters = SILParser.blockParameters(in: text)
+      blockParameters[label] = parameters
+      if seenFirstBlock {
+        for parameter in parameters { nonEntryParameterNoEscape[parameter.id] = parameter.noEscape }
+      } else {
+        for parameter in parameters {
+          var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
+          value.isDeclaredNonEscapingParameter = parameter.noEscape
+          value.provenanceID = parameter.id
+          entryValues[parameter.id] = value
+        }
+        seenFirstBlock = true
+      }
+    }
+
+    var branchInputs: [Int: [SILBranchInput]] = [:]
+    for lineIndex in (start + 1)..<bodyEnd {
+      let text = lines[lineIndex].trimmed
+      if text.isEmpty || text.hasPrefix("//") || text.hasPrefix("bb") { continue }
+      let opcode = SILParser.opcode(in: text)
+      if opcode == "br" || opcode == "cond_br" {
+        for destination in SILParser.branchDestinations(in: text) {
+          guard let parameters = blockParameters[destination.label] else { continue }
+          for (position, argument) in destination.arguments.enumerated() where position < parameters.count {
+            branchInputs[parameters[position].id, default: []].append(.value(argument))
+          }
+        }
+      } else if opcode == "switch_enum" {
+        let commentStart = text.find(" // ") ?? text.bytes.endIndex
+        var opcodeEnd = text.bytes.startIndex
+        while opcodeEnd < commentStart, text.bytes[opcodeEnd] != 0x20 { opcodeEnd += 1 }
+        let typeStart = text.find(" : $", from: opcodeEnd) ?? commentStart
+        guard let source = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first else {
+          continue
+        }
+        for destination in SILParser.enumPayloadDestinations(in: text) {
+          guard let parameters = blockParameters[destination], !parameters.isEmpty else { continue }
+          for (position, parameter) in parameters.enumerated() {
+            branchInputs[parameter.id, default: []].append(
+              .enumPayload(source: source, position: position, count: parameters.count))
+          }
+        }
+      }
+    }
+
+    var solvedBlockParameters: [Int: SILValue] = [:]
+    if !branchInputs.isEmpty {
+      for parameterID in branchInputs.keys {
+        var bottom = SILValue(
+          origin: .unknown, noEscape: nonEntryParameterNoEscape[parameterID] ?? false)
+        bottom.possibleOrigins = []
+        solvedBlockParameters[parameterID] = bottom
+      }
+      var unstable = false
+      for _ in 0..<8 {
+        var probeValues = entryValues
+        for (id, value) in solvedBlockParameters { probeValues[id] = value }
+        var probe = SILFunction(
+          symbol: symbol, name: name, attributes: attributes, semantics: semantics,
+          position: position, hasBody: true)
+        var probeMemoryBases: [Int: Int] = [:]
+        var probeMemoryContents: [Int: SILMemoryContent] = [:]
+        for lineIndex in (start + 1)..<bodyEnd {
+          let text = lines[lineIndex].trimmed
+          if text.isEmpty || text.hasPrefix("//") || text.hasPrefix("bb") { continue }
+          instruction(
+            text, into: &probe, values: &probeValues, memoryBases: &probeMemoryBases,
+            memoryContents: &probeMemoryContents, recordEvents: false)
+        }
+
+        unstable = false
+        for parameterID in branchInputs.keys.sorted() {
+          var merged: SILValue?
+          for branchInput in branchInputs[parameterID] ?? [] {
+            let input: SILValue
+            switch branchInput {
+            case .value(let inputID):
+              input = probeValues[inputID] ?? SILValue(origin: .unknown, noEscape: false)
+            case .enumPayload(let sourceID, let position, let count):
+              if let elements = probeValues[sourceID]?.elements, elements.count == 1 {
+                let payload = elements[0]
+                if count > 1 {
+                  if let payloadElements = payload.elements, payloadElements.count == count {
+                    input = payloadElements[position]
+                  } else {
+                    input = SILValue(origin: .unknown, noEscape: false)
+                  }
+                } else {
+                  input = payload
+                }
+              } else {
+                input = SILValue(origin: .unknown, noEscape: false)
+              }
+            }
+            merged = merged.map { mergedSILBranchInput($0, input) } ?? input
+          }
+          var next = merged ?? SILValue(origin: .unknown, noEscape: false)
+          next.noEscape = next.noEscape || (nonEntryParameterNoEscape[parameterID] ?? false)
+          if next != solvedBlockParameters[parameterID] {
+            solvedBlockParameters[parameterID] = next
+            unstable = true
+          }
+        }
+        if !unstable { break }
+      }
+      if unstable {
+        // The lattice of possible origins is finite, so reaching the bound
+        // means cyclic provenance did not stabilize. Keep every alternative
+        // already found beside explicit opaque evidence rather than trusting
+        // a partly solved cycle.
+        for parameterID in branchInputs.keys.sorted() {
+          guard let current = solvedBlockParameters[parameterID] else { continue }
+          var opaque = SILValue(origin: .unknown, noEscape: current.noEscape)
+          opaque.isFunctionValue = current.isFunctionValue
+          solvedBlockParameters[parameterID] = mergedSILValue(opaque, current)
+        }
+      }
+    }
+
     var values: [Int: SILValue] = [:]
     // Local memory is part of closure provenance. A non-escaping closure is
     // commonly formed once, stored in a stack slot and loaded at the call;
@@ -559,12 +720,17 @@ struct SILParser {
         }
         if firstBlock {
           for parameter in SILParser.blockParameters(in: text) {
-            var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
-            value.isDeclaredNonEscapingParameter = parameter.noEscape
-            value.provenanceID = parameter.id
-            values[parameter.id] = value
+            values[parameter.id] = entryValues[parameter.id]
+              ?? SILValue(origin: .parameter, noEscape: parameter.noEscape)
           }
           firstBlock = false
+        } else {
+          for parameter in SILParser.blockParameters(in: text) {
+            var value = solvedBlockParameters[parameter.id]
+              ?? SILValue(origin: .unknown, noEscape: parameter.noEscape)
+            value.noEscape = value.noEscape || parameter.noEscape
+            values[parameter.id] = value
+          }
         }
         continue
       }
@@ -627,11 +793,12 @@ struct SILParser {
     }
   }
 
-  /// Basic-block labels referenced by a terminator, in the order printed.
-  /// Labels in SIL are numeric `bbN` tokens; restricting the scan to that
-  /// shape keeps type and identifier text from becoming control flow.
-  static func basicBlockReferences(in line: Line) -> [String] {
-    var result: [String] = []
+  /// Basic-block labels referenced by a terminator, in the order printed,
+  /// together with their byte ranges. Labels in SIL are numeric `bbN` tokens;
+  /// restricting the scan to that shape keeps type and identifier text from
+  /// becoming control flow.
+  static func basicBlockReferenceRanges(in line: Line) -> [(label: String, range: Range<Int>)] {
+    var result: [(label: String, range: Range<Int>)] = []
     let end = line.find(" // ") ?? line.bytes.endIndex
     var cursor = line.bytes.startIndex
     while cursor + 2 < end {
@@ -656,9 +823,73 @@ struct SILParser {
         cursor = targetEnd + 1
         continue
       }
-      let label = line.string(cursor..<targetEnd)
-      if !result.contains(label) { result.append(label) }
+      result.append((label: line.string(cursor..<targetEnd), range: cursor..<targetEnd))
       cursor = targetEnd
+    }
+    return result
+  }
+
+  /// Distinct basic-block labels referenced by a terminator, in the order printed.
+  static func basicBlockReferences(in line: Line) -> [String] {
+    var result: [String] = []
+    for reference in basicBlockReferenceRanges(in: line) where !result.contains(reference.label) {
+      result.append(reference.label)
+    }
+    return result
+  }
+
+  /// Explicit destination operands of a `br` or `cond_br`. SIL prints the
+  /// operand vector immediately after its destination label, for example
+  /// `br bb2(%4 : $T)`. Parentheses inside a parameter type are balanced;
+  /// SSA identifiers are the only percent-number tokens in that vector.
+  static func branchDestinations(in line: Line) -> [(label: String, arguments: [Int])] {
+    basicBlockReferenceRanges(in: line).map { reference in
+      var cursor = reference.range.upperBound
+      while cursor < line.bytes.endIndex, line.bytes[cursor] == 0x20 { cursor += 1 }
+      guard cursor < line.bytes.endIndex, line.bytes[cursor] == 0x28 else {
+        return (label: reference.label, arguments: [])
+      }
+      let argumentsStart = cursor
+      var depth = 0
+      var end = cursor
+      while end < line.bytes.endIndex {
+        if line.bytes[end] == 0x28 {
+          depth += 1
+        } else if line.bytes[end] == 0x29 {
+          depth -= 1
+          if depth == 0 {
+            end += 1
+            break
+          }
+        }
+        end += 1
+      }
+      return (
+        label: reference.label,
+        arguments: SILParser.valueIDs(in: line, from: argumentsStart, to: end)
+      )
+    }
+  }
+
+  /// Destinations of `switch_enum` cases that can carry the enum payload.
+  /// A `default` edge carries no destructured payload; ordinary case edges do.
+  /// Whether a particular case has a payload is decided by the destination
+  /// block's own parameter list, which the caller knows from the printed SIL.
+  static func enumPayloadDestinations(in line: Line) -> [String] {
+    var result: [String] = []
+    for reference in basicBlockReferenceRanges(in: line) {
+      var end = reference.range.lowerBound
+      while end > line.bytes.startIndex,
+        line.bytes[end - 1] == 0x20 || line.bytes[end - 1] == 0x09
+      {
+        end -= 1
+      }
+      var start = end
+      while start > line.bytes.startIndex, isIdentifierByte(line.bytes[start - 1]) {
+        start -= 1
+      }
+      guard line.string(start..<end) != "default" else { continue }
+      result.append(reference.label)
     }
     return result
   }
@@ -803,7 +1034,8 @@ struct SILParser {
 
   private func instruction(
     _ text: Line, into function: inout SILFunction, values: inout [Int: SILValue],
-    memoryBases: inout [Int: Int], memoryContents: inout [Int: SILMemoryContent]
+    memoryBases: inout [Int: Int], memoryContents: inout [Int: SILMemoryContent],
+    recordEvents: Bool = true
   ) {
     // Result ids, then the opcode.
     var cursor = text.bytes.startIndex
@@ -819,7 +1051,7 @@ struct SILParser {
     let opcode = text.string(cursor..<opcodeEnd)
     let isLiteral = opcode == "string_literal"
     let position = SILParser.position(in: text)
-    if !isLiteral, SILParser.mentionsFloatingPoint(text) {
+    if recordEvents, !isLiteral, SILParser.mentionsFloatingPoint(text) {
       function.events.append(
         .floatingPoint(
           position: position ?? function.position,
@@ -899,7 +1131,9 @@ struct SILParser {
       while end < text.bytes.endIndex, text.bytes[end] != 0x20 { end += 1 }
       let symbol = text.string((at + 1)..<end)
       define(SILValue(origin: .function(symbol), noEscape: false))
-      function.events.append(.reference(symbol: symbol, position: position))
+      if recordEvents {
+        function.events.append(.reference(symbol: symbol, position: position))
+      }
     case "witness_method":
       guard let dollar = text.find("$", from: opcodeEnd), let hash = text.find(", #", from: dollar),
         let keyEnd = text.find(" : ", from: hash)
@@ -1005,6 +1239,31 @@ struct SILParser {
       }
       value.noEscape = value.noEscape || text.find("@noescape", from: opcodeEnd) != nil
       define(value)
+    case "unchecked_enum_data":
+      // The payload of an exactly constructed enum is already positional
+      // provenance. A case-checked extraction selects that payload; it does
+      // not union it with any other case or field.
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if let sourceID = ids.first, let elements = values[sourceID]?.elements,
+        elements.count == 1
+      {
+        value = elements[0]
+      }
+      define(value)
+    case "struct_extract":
+      // A one-field struct has only one value a field extraction can denote.
+      // Multi-field extractions need the type's field order, which the SIL
+      // fragment does not reliably state at the instruction; those remain
+      // opaque rather than guessing by operand order.
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if let sourceID = ids.first, let elements = values[sourceID]?.elements,
+        elements.count == 1
+      {
+        value = elements[0]
+      }
+      define(value)
     case "begin_access", "unchecked_addr_cast", "struct_element_addr", "tuple_element_addr",
       "index_addr":
       // Because element slots are not modelled separately, a projection
@@ -1096,16 +1355,32 @@ struct SILParser {
         indirect.captures = callee.captures
         callee = indirect
       }
-      function.events.append(
-        .apply(
-          callee: callee,
-          arguments: arguments, position: position))
-      define(SILValue(origin: .unknown, noEscape: false))
-    case "enum", "inject_enum_addr":
-      if text.find("#KernelAllocationContext.sleepable!enumelt", from: opcodeEnd) != nil {
-        function.events.append(.sleepingFlags(position: position))
+      if recordEvents {
+        function.events.append(
+          .apply(
+            callee: callee,
+            arguments: arguments, position: position))
       }
       define(SILValue(origin: .unknown, noEscape: false))
+    case "enum", "inject_enum_addr":
+      if recordEvents,
+        text.find("#KernelAllocationContext.sleepable!enumelt", from: opcodeEnd) != nil
+      {
+        function.events.append(.sleepingFlags(position: position))
+      }
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if opcode == "enum",
+        let payloadID = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first
+      {
+        // A payload enum is a sum container. The one positional payload is
+        // retained so a `switch_enum` edge can hand exactly that value to the
+        // destination block parameter; the enum itself remains no function
+        // origin. No-payload cases carry an empty container shape.
+        value.elements = [values[payloadID] ?? SILValue(origin: .unknown, noEscape: false)]
+      } else if opcode == "enum" {
+        value.elements = []
+      }
+      define(value)
     default:
       define(SILValue(origin: .unknown, noEscape: false))
     }

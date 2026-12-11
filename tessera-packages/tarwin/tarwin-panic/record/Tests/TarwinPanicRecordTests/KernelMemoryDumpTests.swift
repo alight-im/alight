@@ -129,6 +129,90 @@ final class KernelMemoryDumpTests: XCTestCase {
     XCTAssertEqual(device.writes, 0)
   }
 
+  /// The boot-time composition subtracts writer-owned memory before the
+  /// panic writer starts. The payload therefore jumps directly over the
+  /// reserved transfer/context range rather than copying bytes the writer is
+  /// mutating, while the committed image still validates whole.
+  func testBootMemoryPlanSubtractsWriterReservationsBeforeWriting() throws {
+    let entries: [DumpInventoryFixture.Entry] = [(0x1000, 0x1000, 0, 0)]
+    let reservations = [DumpExtent(base: 0x1400, bytes: 0x400)]
+    let inventoryStorage = UnsafeMutableBufferPointer<DumpExtent>.allocate(capacity: 2)
+    let planStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 16)
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 0x2000, alignment: 4096)
+    defer {
+      backing.deallocate()
+      planStorage.deallocate()
+      inventoryStorage.deallocate()
+    }
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    for index in 0..<0x1000 {
+      backing[0x1000 + index] = UInt8((index * 37 + (index >> 3)) & 0xff)
+    }
+    let virtual = UInt64(UInt(bitPattern: backing.baseAddress!))
+    guard let plan = KernelDumpBootMemoryPlan(
+      entryCount: UInt64(entries.count),
+      entry: { index in index < UInt64(entries.count) ? entries[Int(index)] : nil },
+      reservationCount: UInt64(reservations.count),
+      reservation: { index in index < UInt64(reservations.count) ? reservations[Int(index)] : nil },
+      inventoryStorage: inventoryStorage,
+      planStorage: planStorage,
+      directMapPhysicalBase: 0,
+      directMapPhysicalBytes: 0x2000,
+      directMapVirtualBase: virtual)
+    else {
+      XCTFail("valid writer-reservation evidence refused a boot memory plan")
+      return
+    }
+    XCTAssertEqual(plan.extentCount, 2)
+    XCTAssertEqual(plan.extent(0), DumpExtent(base: 0x1000, bytes: 0x400))
+    XCTAssertEqual(plan.extent(1), DumpExtent(base: 0x1800, bytes: 0x800))
+
+    var device = MemoryDumpDevice()
+    let result = writePanicKernelMemoryDump(
+      debugImage: true,
+      device: &device,
+      context: DumpContext(
+        architecture: .aarch64, imageBase: 0, directMapBase: 0, translationRoot: 0, monotonic: 0),
+      memoryPlan: plan)
+    XCTAssertEqual(result, .written)
+    let evidence = try XCTUnwrap(validateKernelDumpEvidence(
+      capacity: UInt64(device.medium.count),
+      byte: { index in device.medium[Int(index)] }))
+    XCTAssertEqual(evidence.header.extentCount, 2)
+    XCTAssertEqual(evidence.header.payloadBytes, 0xc00)
+    let payload = Int(evidence.header.payloadBlock * evidence.header.blockBytes)
+    XCTAssertEqual(device.medium[payload], backing[0x1000])
+    XCTAssertEqual(device.medium[payload + 0x400], backing[0x1800])
+    XCTAssertNotEqual(device.medium[payload + 0x400], backing[0x1400])
+  }
+
+  /// Reservation subtraction is conservative at the composition boundary:
+  /// a writer reservation outside kernel memory evidence cannot be proved to
+  /// exclude mutation of the copied image, so there is no panic-time plan.
+  func testWriterReservationOutsideKernelMemoryIsNoBootMemoryPlan() {
+    let entries: [DumpInventoryFixture.Entry] = [(0x1000, 0x1000, 0, 0)]
+    let reservations = [DumpExtent(base: 0x4000, bytes: 0x1000)]
+    let inventoryStorage = UnsafeMutableBufferPointer<DumpExtent>.allocate(capacity: 2)
+    let planStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 16)
+    defer {
+      planStorage.deallocate()
+      inventoryStorage.deallocate()
+    }
+    if KernelDumpBootMemoryPlan(
+      entryCount: UInt64(entries.count),
+      entry: { index in index < UInt64(entries.count) ? entries[Int(index)] : nil },
+      reservationCount: UInt64(reservations.count),
+      reservation: { index in index < UInt64(reservations.count) ? reservations[Int(index)] : nil },
+      inventoryStorage: inventoryStorage,
+      planStorage: planStorage,
+      directMapPhysicalBase: 0,
+      directMapPhysicalBytes: 0x2000,
+      directMapVirtualBase: 0x1000) != nil
+    {
+      XCTFail("a writer reservation outside kernel memory became a boot memory plan")
+    }
+  }
+
   func testTheInventoryWritesACommittedDumpThroughTheRealWriter() throws {
     let fixture = DumpInventoryFixture(entries: [(0x1000, 0x200, 0, 0)])
     for index in 0..<0x200 { fixture.backing[0x1000 + index] = UInt8(index & 0xff) }

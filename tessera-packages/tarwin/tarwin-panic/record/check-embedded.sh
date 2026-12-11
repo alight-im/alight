@@ -48,7 +48,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     # The dump writer and polled device boundary are the debug-image files
     # the record module joins; hardware-specific drivers remain outside it.
     compile "$target" TarwinDebugImage \
-        "$debugimage/PolledStorage.swift" "$debugimage/KernelDump.swift"
+        "$debugimage/PolledStorage.swift" "$debugimage/KernelDump.swift" \
+        "$debugimage/KernelDumpMemoryPlan.swift"
     compile "$target" TarwinPanicRecord -strict-memory-safety \
         "$here"/Sources/TarwinPanicRecord/*.swift 2>"$out/$target/record.log" || {
         cat "$out/$target/record.log" >&2; exit 1; }

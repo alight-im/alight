@@ -248,6 +248,93 @@ public func memoryMapTypeIsKernelDumpEvidence(_ type: UInt32) -> Bool {
   }
 }
 
+/// The boot-time join of a validated memory inventory and the debug image's
+/// writer-reservation memory plan.
+///
+/// The writer needs memory for its transfer buffer, queues and fixed panic
+/// context. That memory is still ordinary kernel RAM in the raw boot map,
+/// so dumping the inventory without subtraction would copy the very bytes
+/// the writer is mutating while it writes them. This composition performs
+/// both transformations while the boot services are still available: first
+/// the boot memory map becomes the inventory's sorted kernel evidence, then
+/// caller-supplied writer reservations are subtracted in the debug image's
+/// fixed extent storage. Panic time only reads the result; it never sorts,
+/// subtracts or allocates.
+///
+/// Reservation evidence follows `TarwinDebugImage.KernelDumpMemoryPlan`:
+/// sorted by base, non-empty, non-overlapping and non-wrapping. A
+/// reservation need not itself be marked as a memory-map entry because the
+/// writer may reuse ordinary RAM; subtraction of any intersecting part of a
+/// dumpable extent is the proof that the copied image cannot observe writer
+/// mutation. Reservations outside kernel memory are conservatively invalid.
+///
+/// `inventoryStorage` and `planStorage` are separate pinned allocations with
+/// the exact ownership rules of `KernelDumpMemoryInventory` and
+/// `TarwinDebugImage.KernelDumpMemoryPlan`. The inventory buffer needs room
+/// for raw input plus parallel sort metadata; the plan buffer needs sixteen
+/// bytes for every post-subtraction extent, at most twice the inventory's
+/// extent count plus one. Copying this composition copies no ownership of
+/// either allocation.
+@safe public struct KernelDumpBootMemoryPlan: ~Copyable, @unchecked Sendable {
+  private let inventory: KernelDumpMemoryInventory
+  private let memoryPlan: KernelDumpMemoryPlan
+
+  /// Build the complete boot-time dump-memory plan. Nil means either the
+  /// memory inventory, the writer reservations or the fixed extent storage
+  /// failed their exact evidence rules; no partial panic-time plan is kept.
+  // Invariant: both caller-pinned buffers are handed over exclusively and
+  // remain pinned for the composition's life; closures are nonescaping boot
+  // input and copied extent snapshots only.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    entryCount: UInt64,
+    entry: (UInt64) -> (base: UInt64, length: UInt64, type: UInt32, attributes: UInt32)?,
+    reservationCount: UInt64,
+    reservation: (UInt64) -> DumpExtent?,
+    inventoryStorage: UnsafeMutableBufferPointer<DumpExtent>,
+    planStorage: UnsafeMutableRawBufferPointer,
+    directMapPhysicalBase: UInt64,
+    directMapPhysicalBytes: UInt64,
+    directMapVirtualBase: UInt64
+  ) {
+    guard let bootInventory = unsafe KernelDumpMemoryInventory(
+      entryCount: entryCount,
+      entry: entry,
+      storage: inventoryStorage,
+      directMapPhysicalBase: directMapPhysicalBase,
+      directMapPhysicalBytes: directMapPhysicalBytes,
+      directMapVirtualBase: directMapVirtualBase),
+      let bootMemoryPlan = unsafe KernelDumpMemoryPlan(
+        memoryCount: bootInventory.extentCount,
+        memoryRegion: { bootInventory.extent($0) },
+        reservedCount: reservationCount,
+        reservedRegion: reservation,
+        storage: planStorage)
+    else { return nil }
+    inventory = bootInventory
+    memoryPlan = consume bootMemoryPlan
+  }
+
+  /// The number of writer-subtracted extents in the committed dump image.
+  @_semantics("tarwin.context.any")
+  public var extentCount: UInt64 { memoryPlan.extentCount }
+
+  /// Extent `index` after writer reservations have been subtracted, or nil
+  /// outside the validated extent table.
+  @_semantics("tarwin.context.any")
+  public func extent(_ index: UInt64) -> DumpExtent? {
+    memoryPlan.extent(index)
+  }
+
+  /// The direct-map address of one whole writer-subtracted extent, or nil
+  /// when any byte lies outside the composition's declared readable physical
+  /// map.
+  @_semantics("tarwin.context.any")
+  public func map(_ extent: DumpExtent) -> UnsafeRawPointer? {
+    unsafe inventory.map(extent)
+  }
+}
+
 /// Write the debug image's kernel memory dump using one validated inventory.
 /// The result is exactly `TarwinDebugImage.writeKernelDump`'s result: the
 /// inventory adds provenance and mapping discipline but no second storage
@@ -266,4 +353,25 @@ public func writePanicKernelMemoryDump<Device: PolledBlockDevice & ~Copyable>(
     extentCount: inventory.extentCount,
     extent: { inventory.extent($0) },
     map: { unsafe inventory.map($0) })
+}
+
+/// Write the debug image's kernel memory dump using the complete boot-time
+/// writer-subtracted memory plan. This is the panic-time half of the same
+/// fixed composition: it performs no memory-map interpretation, reservation
+/// subtraction or allocation, and its result is exactly
+/// `TarwinDebugImage.writeKernelDump`'s result.
+@_semantics("tarwin.context.any")
+public func writePanicKernelMemoryDump<Device: PolledBlockDevice & ~Copyable>(
+  debugImage: Bool,
+  device: inout Device,
+  context: DumpContext,
+  memoryPlan: borrowing KernelDumpBootMemoryPlan
+) -> KernelDumpResult {
+  unsafe writeKernelDump(
+    debugImage: debugImage,
+    device: &device,
+    context: context,
+    extentCount: memoryPlan.extentCount,
+    extent: { memoryPlan.extent($0) },
+    map: { unsafe memoryPlan.map($0) })
 }
