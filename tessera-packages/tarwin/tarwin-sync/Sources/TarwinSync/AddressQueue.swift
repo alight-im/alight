@@ -20,7 +20,7 @@ public struct AddressBucket: ~Copyable {
       if second {
         LockOrderDebug.holdUnordered(LockClass.waitBucket.raw)
       } else {
-        LockOrderDebug.acquire(LockClass.waitBucket.raw)
+        LockOrderDebug.acquire(LockClass.waitBucket.raw, pause: pause)
       }
     #endif
     gate.lock(pause: pause)

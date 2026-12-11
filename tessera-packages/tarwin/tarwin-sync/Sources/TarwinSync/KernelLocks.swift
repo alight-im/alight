@@ -145,18 +145,21 @@ public struct KernelSpinLock: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   public borrowing func lock(pause: () -> Void) {
     #if TARWIN_LOCK_ORDER
-      LockOrderDebug.acquire(lockClass)
+      LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     tickets.lock(pause: pause)
   }
 
   /// Try-locking is valid only when the ticket queue is empty; the shared
   /// ticket mechanism refuses rather than consuming a ticket behind a waiter.
+  /// The ticket admission itself has no retry; in a lock-order debug image
+  /// `pause` shapes only contention inside validation's first-edge gate after
+  /// a successful try.
   @_semantics("tarwin.context.any")
-  public borrowing func tryLock() -> Bool {
+  public borrowing func tryLock(pause: () -> Void = {}) -> Bool {
     guard tickets.tryLock() else { return false }
     #if TARWIN_LOCK_ORDER
-      LockOrderDebug.hold(lockClass)
+      LockOrderDebug.hold(lockClass, pause: pause)
     #endif
     return true
   }
@@ -192,13 +195,15 @@ public struct KernelSpinLock: ~Copyable, Sendable {
   /// Interrupt-safe nonblocking acquisition. Success returns the exact mask
   /// token that must accompany `unlockInterrupts`. Contention restores that
   /// token before returning nil, consumes no ticket and cannot overtake a
-  /// queued waiter.
+  /// queued waiter. `pause` has the same debug-validation-only meaning as in
+  /// `tryLock` and runs inside the exact mask lifetime.
   @_semantics("tarwin.context.any")
   public borrowing func tryLockInterrupts(
+    pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> SpinInterruptTicket? {
     let token = mask()
-    guard tryLock() else {
+    guard tryLock(pause: pause) else {
       restore(token)
       return nil
     }

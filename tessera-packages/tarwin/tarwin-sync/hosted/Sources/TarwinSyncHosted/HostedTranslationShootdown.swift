@@ -97,10 +97,12 @@ public final class HostedTranslationShootdown: @unchecked Sendable {
   /// the only form that permits backing reuse, while `.pending` requires a
   /// later completion poll. `.failed` means no such evidence exists; it is
   /// never a licence to reuse backing even though some CPUs may already have
-  /// invalidated.
+  /// invalidated. `pause` shapes only coordinator scratch-gate contention,
+  /// never cache invalidation, remote delivery or completion waiting.
   @unsafe
   @discardableResult
   public func beginRangeInvalidation(
+    pause: () -> Void = {},
     identifier: UInt16, address: UInt64, pageCount: Int,
     initiatingCpu: Int, targets: UnsafeBufferPointer<Int>
   ) -> TranslationShootdownStart {
@@ -110,6 +112,7 @@ public final class HostedTranslationShootdown: @unchecked Sendable {
       return .invalid
     }
     return unsafe coordinator.pointee.beginInterrupts(
+      pause: pause,
       initiatingCpu: initiatingCpu,
       targets: targets,
       broadcastAvailable: unit.hasBroadcast,
@@ -137,16 +140,18 @@ public final class HostedTranslationShootdown: @unchecked Sendable {
 
   /// Start invalidating every cached translation of one address-space
   /// identifier on exactly the supplied target CPUs. The same completion
-  /// contract as `beginRangeInvalidation` applies.
+  /// contract and gate-relaxation scoping as `beginRangeInvalidation` apply.
   @unsafe
   @discardableResult
   public func beginIdentifierInvalidation(
+    pause: () -> Void = {},
     identifier: UInt16, initiatingCpu: Int, targets: UnsafeBufferPointer<Int>
   ) -> TranslationShootdownStart {
     guard machine.currentCPU == initiatingCpu, Int(identifier) < unit.identifierCount else {
       return .invalid
     }
     return unsafe coordinator.pointee.beginInterrupts(
+      pause: pause,
       initiatingCpu: initiatingCpu,
       targets: targets,
       broadcastAvailable: unit.hasBroadcast,
@@ -171,18 +176,21 @@ public final class HostedTranslationShootdown: @unchecked Sendable {
   }
 
   /// Poll the active generation. The scan is the coordinator's captured
-  /// target list, never unrelated CPUs.
-  public func completion() -> TranslationShootdownCompletion {
+  /// target list, never unrelated CPUs. `pause` shapes only a contended
+  /// scratch-gate entry; it is not a completion wait policy.
+  public func completion(pause: () -> Void = {}) -> TranslationShootdownCompletion {
     coordinator.pointee.completionInterrupts(
+      pause: pause,
       mask: { machine.maskInterrupts() }, restore: { machine.restoreInterrupts($0) })
   }
 
   /// Withdraw a published generation that machine ownership has proved
   /// cannot finish. This is recovery evidence, never invalidation evidence:
   /// backing depending on the abandoned ticket remains unsafe until a repair
-  /// generation completes.
-  public func abandon() -> TranslationShootdownAbandonment {
+  /// generation completes. `pause` shapes only scratch-gate contention.
+  public func abandon(pause: () -> Void = {}) -> TranslationShootdownAbandonment {
     coordinator.pointee.abandonInterrupts(
+      pause: pause,
       mask: { machine.maskInterrupts() }, restore: { machine.restoreInterrupts($0) })
   }
 }

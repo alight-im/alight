@@ -791,7 +791,7 @@ public struct KernelRwLock: ~Copyable {
     gate.lock(pause: pause)
     let result = tryReadLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
-      if result == .acquired { LockOrderDebug.hold(lockClass) }
+      if result == .acquired { LockOrderDebug.hold(lockClass, pause: pause) }
     #endif
     gate.unlock()
     return result
@@ -809,7 +809,7 @@ public struct KernelRwLock: ~Copyable {
     let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryReadLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
-      if result == .acquired { LockOrderDebug.hold(lockClass) }
+      if result == .acquired { LockOrderDebug.hold(lockClass, pause: pause) }
     #endif
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -827,7 +827,7 @@ public struct KernelRwLock: ~Copyable {
     gate.lock(pause: pause)
     let result = tryWriteLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
-      if result == .acquired { LockOrderDebug.hold(lockClass) }
+      if result == .acquired { LockOrderDebug.hold(lockClass, pause: pause) }
     #endif
     gate.unlock()
     return result
@@ -845,7 +845,7 @@ public struct KernelRwLock: ~Copyable {
     let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryWriteLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
-      if result == .acquired { LockOrderDebug.hold(lockClass) }
+      if result == .acquired { LockOrderDebug.hold(lockClass, pause: pause) }
     #endif
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -860,7 +860,7 @@ public struct KernelRwLock: ~Copyable {
     guard valid(thread: thread, context: context) else { return .invalid }
     var orderContext = -1
     #if TARWIN_LOCK_ORDER
-      orderContext = LockOrderDebug.acquire(lockClass)
+      orderContext = LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     gate.lock(pause: pause)
     let result = readLockCritical(
@@ -889,7 +889,7 @@ public struct KernelRwLock: ~Copyable {
     guard valid(thread: thread, context: context) else { return .invalid }
     var orderContext = -1
     #if TARWIN_LOCK_ORDER
-      orderContext = LockOrderDebug.acquire(lockClass)
+      orderContext = LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = readLockCritical(
@@ -913,7 +913,7 @@ public struct KernelRwLock: ~Copyable {
     guard valid(thread: thread, context: context) else { return .invalid }
     var orderContext = -1
     #if TARWIN_LOCK_ORDER
-      orderContext = LockOrderDebug.acquire(lockClass)
+      orderContext = LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     gate.lock(pause: pause)
     let result = writeLockCritical(
@@ -941,7 +941,7 @@ public struct KernelRwLock: ~Copyable {
     guard valid(thread: thread, context: context) else { return .invalid }
     var orderContext = -1
     #if TARWIN_LOCK_ORDER
-      orderContext = LockOrderDebug.acquire(lockClass)
+      orderContext = LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = writeLockCritical(

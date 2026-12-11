@@ -151,6 +151,44 @@ private final class EdgeFixture: @unchecked Sendable {
   }
 }
 
+private final class ThreadParkerFixture: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let parker: ThreadParker
+
+  init?(capacity: Int = 1) {
+    let sleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: EdgeWaitSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    guard let queue = KernelEdgeWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      return nil
+    }
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.parker = ThreadParker(queue: consume queue)
+  }
+
+  deinit {
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+  }
+}
+
 private final class OnceFixture: @unchecked Sendable {
   let waiters: UnsafeMutableBufferPointer<OnceWaiter>
   let state: UnsafeMutablePointer<OnceQueueState>
@@ -1059,6 +1097,80 @@ final class HostedBlockingMachineTests: XCTestCase {
     XCTAssertEqual(finish(producer), .closed)
     XCTAssertEqual(fixture.queue.tryDequeue(), .value(71))
     XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  /// A parked thread is readied by unpark through exact opaque ticket
+  /// evidence. The hosted machine never sees the edge ticket underneath the
+  /// parker, while owner-side consumption in the blocking adapter releases
+  /// the one-slot edge storage before the park operation returns.
+  func testThreadParkerBlockingUnparkUsesHostedParking() throws {
+    let fixture = try XCTUnwrap(ThreadParkerFixture())
+    let machine = HostedBlockingMachine()
+
+    let parked = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(14))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.parker.parkBlocking(thread: 14, context: 141, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 14) })
+    var mainMachine = machine
+    let outcome = fixture.parker.unparkBlocking(machine: &mainMachine)
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertFalse(outcome.tokenWasPresent)
+    XCTAssertEqual(finish(parked), .notified)
+    XCTAssertEqual(fixture.parker.queuedCount(), 0)
+    XCTAssertFalse(fixture.parker.hasToken())
+    XCTAssertTrue(machine.events().contains { event in
+      if case .parkWake(let wake) = event {
+        return wake.thread == 14 && wake.context == 141 && wake.publicationGeneration == 1
+      }
+      return false
+    })
+  }
+
+  /// Scheduler cancellation resumes the host thread, but only the primitive
+  /// gate decides whether that cancellation retracted the ticket. A winning
+  /// cancellation leaves no queued edge slot and no token behind.
+  func testThreadParkerBlockingCancellationUsesHostedParking() throws {
+    let fixture = try XCTUnwrap(ThreadParkerFixture())
+    let machine = HostedBlockingMachine()
+
+    let parked = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(15))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.parker.parkBlocking(thread: 15, context: 151, machine: &machine)
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 15) })
+    machine.cancelPark(thread: 15)
+    XCTAssertEqual(finish(parked), .cancelled)
+    XCTAssertEqual(fixture.parker.queuedCount(), 0)
+    XCTAssertFalse(fixture.parker.hasToken())
+  }
+
+  /// A committed timed park uses the host monotonic deadline after admission
+  /// and retracts the exact primitive ticket before returning timeout.
+  func testThreadParkerBlockingTimeoutUsesHostedParking() throws {
+    let fixture = try XCTUnwrap(ThreadParkerFixture())
+    let machine = HostedBlockingMachine()
+    let deadline = HostedBlockingMachine.monotonicNow() + 20_000_000
+
+    let parked = runAsync {
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(16))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.parker.parkTimedBlocking(
+        thread: 16, context: 161, deadline: deadline, machine: &machine,
+        now: { HostedBlockingMachine.monotonicNow() })
+    }
+
+    XCTAssertTrue(waitFor { machine.isParked(thread: 16) })
+    XCTAssertEqual(finish(parked), .timeout)
+    XCTAssertEqual(fixture.parker.queuedCount(), 0)
+    XCTAssertFalse(fixture.parker.hasToken())
   }
 
 }

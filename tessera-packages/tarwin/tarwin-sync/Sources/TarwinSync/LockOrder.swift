@@ -43,7 +43,9 @@ public enum LockOrderEntry: Equatable, Sendable {
 /// depend on how many classes, contexts or unrelated recorded edges exist.
 /// Only the first time a pair of classes nests does the validator take its
 /// gate and search the graph, and there are at most `classCount * classCount`
-/// such first times in the life of an image.
+/// such first times in the life of an image. Entry points accept a bounded
+/// non-sleeping relaxation hint for that gate alone; the warm recorded-edge
+/// path takes no gate and never invokes it.
 public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   private let gate = KernelSpinLock()
   private let edges: PinnedSlab<LockOrderEdge>
@@ -125,8 +127,14 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     return false
   }
 
+  /// Enter one class in `context`. `pause` shapes only lost retries of the
+  /// short gate that serializes a first class-pair graph insertion; the warm
+  /// recorded-edge path takes no gate and never invokes it, and the hint does
+  /// not represent lock waiting or alter validation order.
   @_semantics("tarwin.context.any")
-  public borrowing func enter(context: Int, class lockClass: Int) -> LockOrderEntry {
+  public borrowing func enter(
+    context: Int, class lockClass: Int, pause: () -> Void = {}
+  ) -> LockOrderEntry {
     guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
       return .invalid
     }
@@ -136,7 +144,7 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     if depth != 0 {
       let outer = Int(stacks[base &+ depth &- 1])
       if !known(outer, lockClass) {
-        gate.lock()
+        gate.lock(pause: pause)
         // Another context may have recorded the same edge meanwhile; the
         // search then finds no path back and the store is idempotent.
         if reaches(lockClass, outer) {
@@ -174,8 +182,10 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   /// before entering the critical section, so a violation cannot already be
   /// a deadlock.
   @_semantics("tarwin.context.any")
-  public borrowing func hold(context: Int, class lockClass: Int) -> LockOrderEntry {
-    enter(context: context, class: lockClass)
+  public borrowing func hold(
+    context: Int, class lockClass: Int, pause: () -> Void = {}
+  ) -> LockOrderEntry {
+    enter(context: context, class: lockClass, pause: pause)
   }
 
   /// Hold a class inside another instance of the same class when the
@@ -237,9 +247,10 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   /// composition can write the `TARWIN-P0004` panic record before the trap.
   @_semantics("tarwin.context.any")
   public borrowing func enterOrPanic(
-    context: Int, class lockClass: Int, report: (_ held: Int, _ acquiring: Int) -> Void = { _, _ in }
+    context: Int, class lockClass: Int, pause: () -> Void = {},
+    report: (_ held: Int, _ acquiring: Int) -> Void = { _, _ in }
   ) {
-    switch enter(context: context, class: lockClass) {
+    switch enter(context: context, class: lockClass, pause: pause) {
     case .entered: return
     case .cycle(let held, let acquiring): report(held, acquiring)
     case .depthExceeded, .invalid: break

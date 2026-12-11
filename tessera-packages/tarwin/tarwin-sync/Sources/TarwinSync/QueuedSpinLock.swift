@@ -286,7 +286,7 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     // after admission but before tail insertion, and therefore covers every
     // acquisition that can actually wait.
     #if TARWIN_LOCK_ORDER
-      LockOrderDebug.acquire(lockClass)
+      LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     arm(node)
     return .acquired(enqueueAndWait(node: node, serial: serial, pause: pause))
@@ -295,8 +295,11 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
   /// Try to acquire without queueing or spinning. `.contended` means the
   /// tail was nonempty at the atomic admission edge; the lock may become free
   /// immediately afterwards, but nothing belonging to this caller was queued.
+  /// The tail admission itself has no retry; in a lock-order debug image
+  /// `pause` shapes only contention inside validation's first-edge gate after
+  /// a successful try.
   @_semantics("tarwin.context.any")
-  public borrowing func tryLock(node: Int) -> KernelMcsTryAcquireResult {
+  public borrowing func tryLock(node: Int, pause: () -> Void = {}) -> KernelMcsTryAcquireResult {
     guard valid(node) else { return .invalid }
     guard let serial = claim(node) else { return .contextBusy }
     arm(node)
@@ -308,7 +311,7 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
       return .contended
     }
     #if TARWIN_LOCK_ORDER
-      LockOrderDebug.hold(lockClass)
+      LockOrderDebug.hold(lockClass, pause: pause)
     #endif
     return .acquired(KernelMcsTicket(node: node, serial: serial))
   }
@@ -426,15 +429,17 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
   /// Interrupt-safe nonblocking acquisition. The mask covers the tail
   /// compare-exchange and the caller's subsequent critical section when the
   /// attempt succeeds. Contention or invalid admission restores the exact
-  /// token before returning.
+  /// token before returning. `pause` has the same debug-validation-only
+  /// meaning as in `tryLock` and runs inside the exact mask lifetime.
   @_semantics("tarwin.context.any")
   public borrowing func tryLockInterrupts(
     node: Int,
+    pause: () -> Void = {},
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> KernelMcsInterruptTryAcquireResult {
     let token = mask()
-    switch tryLock(node: node) {
+    switch tryLock(node: node, pause: pause) {
     case .acquired(let ticket):
       return .acquired(KernelMcsInterruptTicket(ticket: ticket, token: token))
     case .contended:

@@ -229,7 +229,9 @@ final class SpinLockTests: XCTestCase {
 
     lock.lock()
     let ownerSnapshot = lock.ticketSnapshot
-    XCTAssertNil(lock.tryLockInterrupts(mask: mask, restore: restore))
+    var pauses = 0
+    XCTAssertNil(lock.tryLockInterrupts(pause: { pauses += 1 }, mask: mask, restore: restore))
+    XCTAssertEqual(pauses, 0)
     XCTAssertEqual(events, ["mask:1", "restore:1"])
     XCTAssertEqual(lock.ticketSnapshot.owner, ownerSnapshot.owner)
     XCTAssertEqual(lock.ticketSnapshot.next, ownerSnapshot.next)

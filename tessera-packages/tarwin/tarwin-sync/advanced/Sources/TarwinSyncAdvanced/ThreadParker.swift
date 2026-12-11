@@ -19,10 +19,10 @@ public enum ParkAdmission: Equatable {
 /// implementation; equality is still exact for scheduler and timer paths.
 public struct ParkTicket: Equatable, Sendable {
   public let slot: Int
-  fileprivate let edge: EdgeWaitTicket
+  let edge: EdgeWaitTicket
 
   @_semantics("tarwin.context.any")
-  fileprivate init(_ edge: EdgeWaitTicket) {
+  init(_ edge: EdgeWaitTicket) {
     self.slot = edge.slot
     self.edge = edge
   }

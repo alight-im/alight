@@ -304,7 +304,9 @@ public struct KernelMutex: ~Copyable {
   /// before any adaptive spinning. The context is -1 outside lock-order
   /// debug images; `valid` distinguishes that from a refusal.
   @_semantics("tarwin.context.any")
-  private borrowing func admissionOrder(thread: UInt64, context: UInt64) -> (
+  private borrowing func admissionOrder(
+    thread: UInt64, context: UInt64, pause: () -> Void
+  ) -> (
     valid: Bool, orderContext: Int
   ) {
     guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else {
@@ -319,7 +321,7 @@ public struct KernelMutex: ~Copyable {
       // validator before the adaptive spin, stays in the sleeping thread's
       // held stack while it is queued, and is removed by cancellation only
       // after the queue gate proves no handoff happened.
-      orderContext = LockOrderDebug.acquire(lockClass)
+      orderContext = LockOrderDebug.acquire(lockClass, pause: pause)
     #endif
     return (true, orderContext)
   }
@@ -386,7 +388,7 @@ public struct KernelMutex: ~Copyable {
     gate.lock(pause: pause)
     let result = tryLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
-      if result == .acquired { LockOrderDebug.hold(lockClass) }
+      if result == .acquired { LockOrderDebug.hold(lockClass, pause: pause) }
     #endif
     gate.unlock()
     return result
@@ -405,7 +407,7 @@ public struct KernelMutex: ~Copyable {
     let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryLockCritical(thread: thread, context: context, precedence: precedence)
     #if TARWIN_LOCK_ORDER
-      if result == .acquired { LockOrderDebug.hold(lockClass) }
+      if result == .acquired { LockOrderDebug.hold(lockClass, pause: pause) }
     #endif
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -474,7 +476,7 @@ public struct KernelMutex: ~Copyable {
     thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
     pause: () -> Void = {}
   ) -> MutexAcquireResult {
-    let admission = admissionOrder(thread: thread, context: context)
+    let admission = admissionOrder(thread: thread, context: context, pause: pause)
     guard admission.valid else { return .invalid }
     adaptiveSpinArchitectural(ownerRunning: ownerRunning, pause: pause)
     return finishLock(
@@ -492,7 +494,7 @@ public struct KernelMutex: ~Copyable {
     pause: () -> Void = {},
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> MutexAcquireResult {
-    let admission = admissionOrder(thread: thread, context: context)
+    let admission = admissionOrder(thread: thread, context: context, pause: pause)
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
@@ -512,7 +514,7 @@ public struct KernelMutex: ~Copyable {
     paravirtualOwner: MutexParavirtualOwnerProbe,
     yieldToOwner: MutexParavirtualYield
   ) -> MutexAcquireResult {
-    let admission = admissionOrder(thread: thread, context: context)
+    let admission = admissionOrder(thread: thread, context: context, pause: pause)
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
@@ -537,7 +539,7 @@ public struct KernelMutex: ~Copyable {
     pause: () -> Void = {},
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> MutexAcquireResult {
-    let admission = admissionOrder(thread: thread, context: context)
+    let admission = admissionOrder(thread: thread, context: context, pause: pause)
     guard admission.valid else { return .invalid }
     adaptiveSpinArchitectural(ownerRunning: ownerRunning, pause: pause)
     return finishLockInterrupts(
@@ -554,7 +556,7 @@ public struct KernelMutex: ~Copyable {
     mask: () -> UInt64, restore: (UInt64) -> Void,
     paravirtualOwner: MutexParavirtualOwnerProbe
   ) -> MutexAcquireResult {
-    let admission = admissionOrder(thread: thread, context: context)
+    let admission = admissionOrder(thread: thread, context: context, pause: pause)
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
@@ -575,7 +577,7 @@ public struct KernelMutex: ~Copyable {
     paravirtualOwner: MutexParavirtualOwnerProbe,
     yieldToOwner: MutexParavirtualYield
   ) -> MutexAcquireResult {
-    let admission = admissionOrder(thread: thread, context: context)
+    let admission = admissionOrder(thread: thread, context: context, pause: pause)
     guard admission.valid else { return .invalid }
     adaptiveSpinParavirtual(
       ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,

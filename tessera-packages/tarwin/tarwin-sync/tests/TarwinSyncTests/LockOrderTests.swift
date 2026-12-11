@@ -146,6 +146,58 @@ final class LockOrderTests: XCTestCase {
     XCTAssertTrue(order.hasEdge(outer: 3, nested: last))
   }
 
+  /// Once a class-pair edge is recorded the validator intentionally takes no
+  /// gate, so the caller's machine relaxation hint must remain silent on that
+  /// hot path rather than becoming a cost of every validated acquisition.
+  func testRecordedEdgeFastPathDoesNotInvokePause() {
+    let order = Order(classes: 2, contexts: 1, depth: 2)
+    XCTAssertEqual(order.enter(context: 0, class: 0), .entered)
+    XCTAssertEqual(order.enter(context: 0, class: 1), .entered)
+    XCTAssertTrue(order.exit(context: 0, class: 1))
+    XCTAssertTrue(order.exit(context: 0, class: 0))
+
+    var pauses = 0
+    XCTAssertEqual(
+      order.validator.enter(context: 0, class: 0, pause: { pauses += 1 }), .entered)
+    XCTAssertEqual(
+      order.validator.enter(context: 0, class: 1, pause: { pauses += 1 }), .entered)
+    XCTAssertEqual(pauses, 0)
+    XCTAssertTrue(order.exit(context: 0, class: 1))
+    XCTAssertTrue(order.exit(context: 0, class: 0))
+  }
+
+  /// A first class-pair insertion is the one validation path serialized by
+  /// the validator gate. Two contexts closing the same long recorded chain
+  /// overlap in that search; the loser must receive the caller's bounded
+  /// machine hint rather than tight-spinning at the gate.
+  func testFirstEdgeGateContentionInvokesPause() {
+    let classes = 2048
+    let order = Order(classes: classes, contexts: 2, depth: 2)
+    for index in 0..<(classes - 1) {
+      XCTAssertEqual(order.enter(context: 0, class: index), .entered)
+      XCTAssertEqual(order.enter(context: 0, class: index + 1), .entered)
+      XCTAssertTrue(order.exit(context: 0, class: index + 1))
+      XCTAssertTrue(order.exit(context: 0, class: index))
+    }
+    XCTAssertEqual(order.enter(context: 0, class: classes - 1), .entered)
+    XCTAssertEqual(order.enter(context: 1, class: classes - 1), .entered)
+
+    let pauses = Atomic<Int>(0)
+    let cycles = Atomic<Int>(0)
+    DispatchQueue.concurrentPerform(iterations: 2) { context in
+      let result = order.validator.enter(context: context, class: 0, pause: {
+        pauses.wrappingAdd(1, ordering: .relaxed)
+      })
+      if result == .cycle(held: classes - 1, acquiring: 0) {
+        cycles.wrappingAdd(1, ordering: .relaxed)
+      }
+    }
+    XCTAssertEqual(cycles.load(ordering: .relaxed), 2)
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    XCTAssertTrue(order.exit(context: 0, class: classes - 1))
+    XCTAssertTrue(order.exit(context: 1, class: classes - 1))
+  }
+
   /// Contexts racing to record opposite orders can never both succeed, and
   /// contexts that agree on an order are never refused.
   func testConcurrentOppositeOrdersNeverBothRecord() {

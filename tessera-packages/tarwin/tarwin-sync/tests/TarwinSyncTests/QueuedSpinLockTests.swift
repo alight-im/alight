@@ -316,12 +316,15 @@ final class QueuedSpinLockTests: XCTestCase {
     let token = UInt64(0x5A)
     let restore: (UInt64) -> Void = { restored = $0 }
 
+    var pauses = 0
     XCTAssertEqual(
       fixture.lock.tryLockInterrupts(
         node: 1,
+        pause: { pauses += 1 },
         mask: { token },
         restore: restore),
       .contended)
+    XCTAssertEqual(pauses, 0)
     XCTAssertEqual(restored, token)
     XCTAssertEqual(fixture.lock.unlock(owner), .released)
 

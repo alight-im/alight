@@ -1,4 +1,6 @@
+import Dispatch
 import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
@@ -226,9 +228,11 @@ final class LockOrderDebugTests: XCTestCase {
         guard case .acquired(let outerTicket) = outer.lock(node: 0) else {
           return XCTFail("outer MCS acquisition failed")
         }
-        guard case .acquired(let innerTicket) = inner.tryLock(node: 1) else {
+        var pauses = 0
+        guard case .acquired(let innerTicket) = inner.tryLock(node: 1, pause: { pauses += 1 }) else {
           return XCTFail("inner MCS try acquisition failed")
         }
+        XCTAssertEqual(pauses, 0)
         XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
         XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 54, nested: 55))
         XCTAssertEqual(inner.unlock(innerTicket), .released)
@@ -236,6 +240,38 @@ final class LockOrderDebugTests: XCTestCase {
         XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
       }
     }
+  }
+
+  /// Validation receives the same architecture hint as the shaped lock entry
+  /// that reached it. The two inner locks below are distinct instances, so
+  /// their ticket admissions never contend; observed pauses can come only
+  /// from the validator gate shared by the two first-edge insertions.
+  func testShapedLockAcquisitionForwardsPauseToValidation() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let classes = 2048
+    let installed = Installed(classes: classes, contexts: 4, depth: 2)
+    for index in 1..<(classes - 2) {
+      XCTAssertEqual(installed.validator.pointee.enter(context: 0, class: index), .entered)
+      XCTAssertEqual(installed.validator.pointee.enter(context: 0, class: index + 1), .entered)
+      XCTAssertTrue(installed.validator.pointee.exit(context: 0, class: index + 1))
+      XCTAssertTrue(installed.validator.pointee.exit(context: 0, class: index))
+    }
+
+    let pauses = Atomic<Int>(0)
+    DispatchQueue.concurrentPerform(iterations: 2) { context in
+      becomeContext(context + 1)
+      defer { becomeContext(nil) }
+      let outer = KernelSpinLock(class: LockClass(UInt16(classes - 1)))
+      let inner = KernelSpinLock(class: LockClass(1))
+      outer.lock()
+      inner.lock(pause: {
+        pauses.wrappingAdd(1, ordering: .relaxed)
+      })
+      inner.unlock()
+      outer.unlock()
+    }
+    XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
+    XCTAssertTrue(installed.validator.pointee.hasEdge(outer: classes - 1, nested: 1))
   }
 
   /// A successful try-lock is held and ordered before its critical section.
@@ -247,8 +283,10 @@ final class LockOrderDebugTests: XCTestCase {
     let second = KernelSpinLock(class: LockClass(31))
     let third = KernelSpinLock(class: LockClass(32))
     first.lock()
-    XCTAssertTrue(second.tryLock())
-    XCTAssertFalse(second.tryLock())
+    var pauses = 0
+    XCTAssertTrue(second.tryLock(pause: { pauses += 1 }))
+    XCTAssertFalse(second.tryLock(pause: { pauses += 1 }))
+    XCTAssertEqual(pauses, 0)
     XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 2)
     XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 30, nested: 31))
     third.withLock {}

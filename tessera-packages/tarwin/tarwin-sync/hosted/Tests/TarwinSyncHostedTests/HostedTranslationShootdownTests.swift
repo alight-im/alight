@@ -259,8 +259,10 @@ final class HostedTranslationShootdownTests: XCTestCase {
       XCTAssertEqual(unit.staleTranslationCount, 1)
       XCTAssertEqual(shootdown.completion(), .idle)
 
+      var pauses = 0
       let valid = targets.withUnsafeBufferPointer { targetList in
         unsafe shootdown.beginRangeInvalidation(
+          pause: { pauses += 1 },
           identifier: 1, address: user, pageCount: 1,
           initiatingCpu: 0, targets: targetList)
       }
@@ -268,6 +270,7 @@ final class HostedTranslationShootdownTests: XCTestCase {
         XCTFail("valid invalidation did not complete: \(valid)")
         return
       }
+      XCTAssertEqual(pauses, 0, "an uncontended hosted shootdown fast path remains silent")
       XCTAssertEqual(unit.staleTranslationCount, 0)
     }
     XCTAssertEqual(entered != nil, true)

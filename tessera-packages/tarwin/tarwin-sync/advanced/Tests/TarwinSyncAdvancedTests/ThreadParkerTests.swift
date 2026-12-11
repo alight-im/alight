@@ -50,6 +50,27 @@ private final class ParkValueBox<Value>: @unchecked Sendable {
   }
 }
 
+private final class ThreadParkerMachine: ThreadParkerBlockingMachine, @unchecked Sendable {
+  var end: BlockingParkEnd = .woken
+  var parks: [ParkTicket] = []
+  var deadlines: [UInt64] = []
+  var wakes: [ParkWake] = []
+  var onPark: ((ThreadParkerMachine, ParkTicket) -> BlockingParkEnd)?
+  var onWake: ((ThreadParkerMachine, ParkWake) -> Void)?
+
+  func parkThreadParker(_ ticket: ParkTicket, deadline: UInt64) -> BlockingParkEnd {
+    parks.append(ticket)
+    deadlines.append(deadline)
+    if let onPark { return onPark(self, ticket) }
+    return end
+  }
+
+  func wakeThreadParker(_ wake: ParkWake) {
+    wakes.append(wake)
+    onWake?(self, wake)
+  }
+}
+
 final class ThreadParkerTests: XCTestCase {
   private func queuedTicket(_ admission: ParkAdmission) -> ParkTicket? {
     if case .queued(let ticket) = admission { return ticket }
@@ -372,6 +393,166 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertGreaterThan(finishPauses.load(ordering: .relaxed), 0)
     XCTAssertEqual(finishResult.load(), .notified(tokenConsumed: true))
     XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
+  /// The scheduler boundary receives the parker's opaque ticket rather than
+  /// the edge ticket beneath it, and a winning machine wake makes the adapter
+  /// consume both the edge slot and the exact-generation token before return.
+  func testBlockingWakeConsumesExactTicketEdgeAndToken() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.onPark = { machine, _ in
+      _ = rig.parker.pointee.unpark { wake in
+        machine.wakeThreadParker(ParkWake(wake))
+      }
+      return .woken
+    }
+
+    let result = rig.parker.pointee.parkBlocking(
+      thread: 7, context: 8, deadline: 4_321, machine: &machine)
+
+    XCTAssertEqual(result, .notified)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(machine.deadlines, [4_321])
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].ticket, machine.parks[0])
+    XCTAssertEqual(machine.wakes[0].thread, 7)
+    XCTAssertEqual(machine.wakes[0].context, 8)
+    XCTAssertEqual(machine.wakes[0].publicationGeneration, 1)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
+  /// Wake forwarding is an exact translation at the primitive boundary: the
+  /// scheduler never sees the underlying edge ticket, but equality of the
+  /// opaque parker ticket remains sufficient to match fixed-slot reuse.
+  func testUnparkBlockingForwardsOpaqueExactTicketEvidence() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+
+    let outcome = rig.parker.pointee.unparkBlocking(machine: &machine)
+
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertFalse(outcome.tokenWasPresent)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].ticket, ticket)
+    XCTAssertEqual(machine.wakes[0].thread, 7)
+    XCTAssertEqual(machine.wakes[0].context, 8)
+    XCTAssertEqual(machine.wakes[0].publicationGeneration, 1)
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(consumption.edge, .consumed(1))
+    XCTAssertTrue(consumption.tokenConsumed)
+  }
+
+  func testBlockingTimeoutWinningRetractsTicketWithoutConsumingLaterToken() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.end = .timeout
+
+    XCTAssertEqual(
+      rig.parker.pointee.parkBlocking(thread: 7, context: 8, machine: &machine),
+      .timeout)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+
+    // A publication after the winning timeout belongs to the successor park.
+    _ = rig.parker.pointee.unpark { _ in }
+    XCTAssertEqual(rig.parker.pointee.park(thread: 7, context: 8), .notified)
+  }
+
+  /// Cancellation that loses to unpark still leaves owner-side edge
+  /// consumption to the adapter. Without that second half the one-slot parker
+  /// would remain permanently occupied even though the notification token had
+  /// already been consumed by terminal resolution.
+  func testBlockingCancellationLosingToUnparkConsumesEdgeSlot() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.onPark = { machine, _ in
+      _ = rig.parker.pointee.unpark { wake in
+        machine.wakeThreadParker(ParkWake(wake))
+      }
+      return .cancelled
+    }
+
+    XCTAssertEqual(
+      rig.parker.pointee.parkBlocking(thread: 7, context: 8, machine: &machine),
+      .notified)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+
+    let successor = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.finish(successor, as: .timeout), .ended(tokenLeft: false))
+  }
+
+  func testTimedBlockingPreCommitDeadlineNeverReachesMachine() {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+
+    XCTAssertEqual(
+      rig.parker.pointee.parkTimedBlocking(
+        thread: 7, context: 8, deadline: 10, machine: &machine, now: { 11 }),
+      .timeout)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
+  /// Interrupt-safe blocking composition masks only primitive admission and
+  /// terminal re-entry; scheduler parking remains outside the machine token's
+  /// lifetime exactly as in the other synchronization adapters.
+  func testInterruptBlockingMasksAdmissionAndTimeoutResolutionSeparately() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.end = .timeout
+    var events: [String] = []
+
+    let result = rig.parker.pointee.parkBlockingInterrupts(
+      thread: 7, context: 8, machine: &machine,
+      mask: {
+        events.append("mask")
+        return 91
+      },
+      restore: { events.append("restore:\($0)") })
+
+    XCTAssertEqual(result, .timeout)
+    XCTAssertEqual(events, ["mask", "restore:91", "mask", "restore:91"])
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
+  func testBlockingUnparkBeforeParkSkipsMachine() {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    _ = rig.parker.pointee.unpark { _ in }
+
+    XCTAssertEqual(
+      rig.parker.pointee.parkBlocking(thread: 7, context: 8, machine: &machine),
+      .notified)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
+  /// Interrupt-safe unpark forwarding keeps exact scheduler publication
+  /// inside the same mask lifetime as the edge queue's FIFO wake.
+  func testUnparkBlockingInterruptsKeepsSchedulerPublicationInsideMask() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    var events: [String] = []
+    machine.onWake = { _, _ in events.append("machine") }
+
+    let outcome = rig.parker.pointee.unparkBlockingInterrupts(
+      machine: &machine,
+      mask: {
+        events.append("mask")
+        return 92
+      },
+      restore: { events.append("restore:\($0)") })
+
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertEqual(machine.wakes.map(\.ticket), [ticket])
+    XCTAssertEqual(events, ["mask", "machine", "restore:92"])
+    XCTAssertEqual(rig.parker.pointee.consumeWake(ticket).edge, .consumed(1))
   }
 
   func testInvalidOwnerIdentityIsRefused() {

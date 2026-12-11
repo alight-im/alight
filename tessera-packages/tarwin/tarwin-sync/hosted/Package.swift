@@ -4,7 +4,8 @@ import PackageDescription
 // Hosted synchronization compositions: exact cross-CPU translation-shootdown
 // evidence bound to the hosted translation hardware, and the hosted
 // scheduler-boundary machine that runs advanced blocking synchronization with
-// real host-thread parking, exact tickets, monotonic timeouts and cancellation.
+// real host-thread parking, exact tickets, monotonic timeouts and cancellation,
+// including the opaque ticket protocol of scheduler-composed thread parking.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

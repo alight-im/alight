@@ -87,6 +87,7 @@ public enum HostedBlockingEvent: Equatable, Sendable {
   case onceDonation(OnceDonation)
   case onceInheritance(OnceOwnerState)
   case onceWake(OnceWake)
+  case parkWake(ParkWake)
 }
 
 private enum HostedMachineParkOutcome<Wake: Sendable>: Sendable {
@@ -167,7 +168,7 @@ private final class HostedParkTable<Ticket: Equatable & Sendable, Wake: Sendable
 public final class HostedBlockingMachine:
   MutexBlockingMachine, RwLockBlockingMachine, WaitQueueBlockingMachine,
   EdgeWaitBlockingMachine, OnceBlockingMachine, ConditionBlockingMachine,
-  @unchecked Sendable
+  ThreadParkerBlockingMachine, @unchecked Sendable
 {
   private let monitor = HostedBlockingMonitor()
   private var bindings: [UInt64: UInt64] = [:]
@@ -180,6 +181,7 @@ public final class HostedBlockingMachine:
   private let waitTable = HostedParkTable<WaitTicket, WaitWake>()
   private let edgeTable = HostedParkTable<EdgeWaitTicket, EdgeWake>()
   private let onceTable = HostedParkTable<OnceTicket, OnceWake>()
+  private let parkTable = HostedParkTable<ParkTicket, ParkWake>()
 
   private var eventStorage: [HostedBlockingEvent?]
   private var eventHead = 0
@@ -298,7 +300,7 @@ public final class HostedBlockingMachine:
   private func hasParkedThreadLocked(_ thread: UInt64) -> Bool {
     mutexTable.waiters[thread] != nil || rwTable.waiters[thread] != nil
       || waitTable.waiters[thread] != nil || edgeTable.waiters[thread] != nil
-      || onceTable.waiters[thread] != nil
+      || onceTable.waiters[thread] != nil || parkTable.waiters[thread] != nil
   }
 
   /// True while the kernel thread has an unparked primitive ticket in any of
@@ -316,7 +318,7 @@ public final class HostedBlockingMachine:
     monitor.lock()
     defer { monitor.unlock() }
     return mutexTable.waiters.count + rwTable.waiters.count + waitTable.waiters.count
-      + edgeTable.waiters.count + onceTable.waiters.count
+      + edgeTable.waiters.count + onceTable.waiters.count + parkTable.waiters.count
   }
 
   /// Publish one cancellation edge for a kernel thread. The edge wakes a live
@@ -568,5 +570,19 @@ public final class HostedBlockingMachine:
 
   public func publishOnceInheritance(_ state: OnceOwnerState) {
     record(.onceInheritance(state))
+  }
+
+  public func parkThreadParker(_ ticket: ParkTicket, deadline: UInt64) -> BlockingParkEnd {
+    switch park(parkTable, ticket: ticket, deadline: deadline) {
+    case .woken: return .woken
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    }
+  }
+
+  public func wakeThreadParker(_ wake: ParkWake) {
+    publish(
+      parkTable, thread: wake.thread, ticket: wake.ticket, wake: wake,
+      event: .parkWake(wake))
   }
 }

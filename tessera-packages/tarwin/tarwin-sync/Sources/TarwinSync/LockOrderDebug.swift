@@ -164,9 +164,9 @@ public enum LockOrderDebug {
     /// `.entered` when nothing validates it.
     // Invariant: `current` returned the installed, pinned validator.
     @_semantics("tarwin.context.any")
-    static func enter(_ lockClass: UInt16) -> LockOrderEntry {
+    static func enter(_ lockClass: UInt16, pause: () -> Void = {}) -> LockOrderEntry {
       guard lockClass != 0, let (validator, context) = unsafe current() else { return .entered }
-      return unsafe validator.pointee.enter(context: context, class: Int(lockClass))
+      return unsafe validator.pointee.enter(context: context, class: Int(lockClass), pause: pause)
     }
 
     /// Before a classed lock is waited for. Does not return on a violation.
@@ -178,11 +178,11 @@ public enum LockOrderDebug {
     // this type before the validator word that made `enter` validate.
     @_semantics("tarwin.context.any")
     @discardableResult
-    static func acquire(_ lockClass: UInt16) -> Int {
+    static func acquire(_ lockClass: UInt16, pause: () -> Void = {}) -> Int {
       // Invariant: `current` returned the installed, pinned validator.
       guard lockClass != 0, let (validator, context) = unsafe current() else { return -1 }
       // Invariant: `validator` is that pinned validator.
-      switch unsafe validator.pointee.enter(context: context, class: Int(lockClass)) {
+      switch unsafe validator.pointee.enter(context: context, class: Int(lockClass), pause: pause) {
       case .entered: return context
       case .cycle(let held, let acquiring):
         // Invariant: The report word was stored by `install` from a function
@@ -202,9 +202,9 @@ public enum LockOrderDebug {
     /// the caller enters the forbidden critical section.
     // Invariant: `current` returned the installed, pinned validator.
     @_semantics("tarwin.context.any")
-    static func hold(_ lockClass: UInt16) {
+    static func hold(_ lockClass: UInt16, pause: () -> Void = {}) {
       guard lockClass != 0, let (validator, context) = unsafe current() else { return }
-      switch unsafe validator.pointee.hold(context: context, class: Int(lockClass)) {
+      switch unsafe validator.pointee.hold(context: context, class: Int(lockClass), pause: pause) {
       case .entered: return
       case .cycle(let held, let acquiring):
         // Invariant: The report word was stored by `install` from a function
