@@ -1,7 +1,8 @@
 // §28.5 polled network endpoint for the kernel debugger. While the machine is
 // stopped this endpoint speaks enough Ethernet/IPv4/TCP to carry the GDB byte
 // stream: one fixed listening port, one connection, no allocation, one data
-// segment in flight, bounded retransmission and canonical refusal of wire
+// segment in flight, ordered peer-window flow control with zero-window
+// persistence, bounded retransmission and canonical refusal of wire
 // forms the endpoint did not negotiate. The network stack of the stopped
 // kernel is never touched.
 
@@ -55,10 +56,16 @@ private func debugTCPSequenceAfter(_ left: UInt32, _ right: UInt32) -> Bool {
   return distance != 0 && distance < 0x8000_0000
 }
 
-/// A source Ethernet address is station evidence only when it is nonzero and
-/// not a group address. The integer spelling's first wire byte is bits 40–47.
+/// TCP sequence ordering modulo 2^32: `left` is equal to or before `right`.
+private func debugTCPSequenceAtOrBefore(_ left: UInt32, _ right: UInt32) -> Bool {
+  left == right || debugTCPSequenceAfter(right, left)
+}
+
+/// A source Ethernet address is station evidence only when it is a canonical
+/// 48-bit nonzero unicast address. The integer spelling's first wire byte is
+/// bits 40–47; bits above the wire width cannot ever match a parsed frame.
 private func debugNetworkUnicastMAC(_ address: DebugMacAddress) -> Bool {
-  address != 0 && address & (UInt64(1) << 40) == 0
+  address != 0 && address < (UInt64(1) << 48) && address & (UInt64(1) << 40) == 0
 }
 
 /// The endpoint has no DHCP, loopback or multicast semantics. Without a
@@ -93,6 +100,9 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var peerNext: UInt32 = 0
   private var localNext: UInt32 = 0
   private var maximumSegmentBytes: UInt64 = 536
+  private var peerWindowBytes: UInt32 = 0
+  private var peerWindowUpdateSequence: UInt32 = 0
+  private var peerWindowUpdateAcknowledgement: UInt32 = 0
   private var acknowledgementPending = false
   private var finPending = false
   private var peerInputClosed = false
@@ -104,6 +114,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var inFlightEnd: UInt32 = 0
   private var inFlightAt: UInt64 = 0
   private var inFlightRetries: UInt64 = 0
+  private var inFlightZeroWindowProbe = false
   private var hasInFlight = false
 
   private static let maximumFrameBytes: UInt64 = 1514
@@ -239,6 +250,9 @@ public struct DebugNetworkEndpoint: ~Copyable {
     peerNext = 0
     localNext = 0
     maximumSegmentBytes = 536
+    peerWindowBytes = 0
+    peerWindowUpdateSequence = 0
+    peerWindowUpdateAcknowledgement = 0
     acknowledgementPending = false
     finPending = false
     peerInputClosed = false
@@ -249,6 +263,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightEnd = 0
     inFlightAt = 0
     inFlightRetries = 0
+    inFlightZeroWindowProbe = false
   }
 
   private mutating func receiveArp(
@@ -389,6 +404,9 @@ public struct DebugNetworkEndpoint: ~Copyable {
     peerNext = tcp.sequence &+ 1
     localNext = configuration.initialSequence
     maximumSegmentBytes = max(1, optionsMSS)
+    peerWindowBytes = UInt32(tcp.window)
+    peerWindowUpdateSequence = tcp.sequence
+    peerWindowUpdateAcknowledgement = 0
     acknowledgementPending = false
     finPending = false
     disconnectReported = false
@@ -445,6 +463,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
       tcp.sequence == peerNext, tcp.acknowledgement == inFlightEnd
     else { return }
 
+    updatePeerWindow(tcp)
     clearInFlight()
     phase = .established
     guard connect() else {
@@ -508,11 +527,24 @@ public struct DebugNetworkEndpoint: ~Copyable {
       return
     }
     guard tcp.flags & DebugTCPFlag.ack != 0 else { return }
+    // A zero-window probe is retransmitted to learn whether the peer can
+    // accept its sequence-consuming byte or FIN; a duplicate ACK at its first
+    // sequence number is the expected live refusal, not silence or loss.
+    // Refreshing the deadline and starting a new silence streak keeps
+    // recovery bounded while preventing a responsive zero-window peer from
+    // exhausting loss retries.
+    if inFlightZeroWindowProbe, acknowledgementState == .duplicate,
+      tcp.acknowledgement == inFlightStart
+    {
+      inFlightAt = now
+      inFlightRetries = 0
+    }
     // A FIN-completing acknowledgement may itself carry the peer's remaining
     // input or FIN in simultaneous close. Sequence input must therefore be
     // consumed and acknowledged before returning the endpoint to listen.
     let completedClose = acknowledgementState == .complete && phase == .lastAck
     if acknowledgementState == .complete { clearInFlight() }
+    updatePeerWindow(tcp)
 
     var acceptedBytes = false
     if tcp.sequence == peerNext {
@@ -555,6 +587,24 @@ public struct DebugNetworkEndpoint: ~Copyable {
   }
 
 
+  /// RFC 9293 send-window update ordering. SEG.SEQ is the peer's generation
+  /// order and SEG.ACK breaks ties for pure acknowledgements; accepting the
+  /// pair only in that order prevents a retransmitted or reordered segment
+  /// from reopening or retracting the send window with stale evidence. The
+  /// update is independent of input acceptance because a future segment can
+  /// be unusable reassembly input here while still carrying fresh flow-control
+  /// evidence for the reverse direction.
+  private mutating func updatePeerWindow(_ tcp: DebugTCPSegment) {
+    guard debugTCPSequenceAfter(tcp.sequence, peerWindowUpdateSequence)
+      || (tcp.sequence == peerWindowUpdateSequence
+        && debugTCPSequenceAtOrBefore(
+          peerWindowUpdateAcknowledgement, tcp.acknowledgement))
+    else { return }
+    peerWindowBytes = UInt32(tcp.window)
+    peerWindowUpdateSequence = tcp.sequence
+    peerWindowUpdateAcknowledgement = tcp.acknowledgement
+  }
+
   private mutating func reportDisconnect(_ disconnect: () -> Void) {
     guard !disconnectReported else { return }
     disconnectReported = true
@@ -589,6 +639,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightStart = 0
     inFlightEnd = 0
     inFlightRetries = 0
+    inFlightZeroWindowProbe = false
   }
 
   private mutating func eraseInFlightFrame() {
@@ -623,18 +674,26 @@ public struct DebugNetworkEndpoint: ~Copyable {
     }
 
     if phase == .established || phase == .closeWait, stream.count != 0 {
-      let amount = min(stream.count, maximumSegmentBytes)
-      sendData(bytes: amount, stream: stream, now: now, emitFrame: emitFrame)
+      let probingZeroWindow = peerWindowBytes == 0
+      let amount = probingZeroWindow
+        ? 1 : min(stream.count, maximumSegmentBytes, UInt64(peerWindowBytes))
+      sendData(
+        bytes: amount, zeroWindowProbe: probingZeroWindow, stream: stream,
+        now: now, emitFrame: emitFrame)
       stream.dropFirst(amount)
       acknowledgementPending = false
       return
     }
 
+    // FIN consumes one sequence number. When the window is zero it is still
+    // the connection's persist probe: the same FIN, never invented payload,
+    // is retransmitted until the peer accepts or silence exhausts recovery.
     if finPending, stream.count == 0, phase == .closeWait || phase == .established {
       finPending = false
       phase = .lastAck
       sendTrackedControl(
         flags: DebugTCPFlag.fin | DebugTCPFlag.ack, sequenceBytes: 1,
+        zeroWindowProbe: peerWindowBytes == 0,
         now: now, emitFrame: emitFrame)
       acknowledgementPending = false
       return
@@ -648,6 +707,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
 
   private mutating func sendData(
     bytes amount: UInt64,
+    zeroWindowProbe: Bool,
     stream: borrowing DebugOutputBuffer,
     now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
@@ -686,6 +746,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     hasInFlight = true
     inFlightAt = now
     inFlightRetries = 0
+    inFlightZeroWindowProbe = zeroWindowProbe
     // Emit Ethernet's 60-byte minimum before the FCS; bytes past the IPv4
     // total length are zero padding because the frame storage started zeroed.
     emitFrame(max(total, 60)) { frame[Int($0)] }
@@ -694,6 +755,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private mutating func sendTrackedControl(
     flags: UInt8,
     sequenceBytes: UInt32,
+    zeroWindowProbe: Bool = false,
     now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
@@ -708,6 +770,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     hasInFlight = true
     inFlightAt = now
     inFlightRetries = 0
+    inFlightZeroWindowProbe = zeroWindowProbe
     emitFrame(max(total, 60)) { frame[Int($0)] }
   }
 

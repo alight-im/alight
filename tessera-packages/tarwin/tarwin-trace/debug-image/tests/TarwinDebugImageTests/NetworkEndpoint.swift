@@ -65,7 +65,7 @@ private func peerTCPFrame(
   options: [UInt8] = [], sourcePort: UInt16 = endpointPeerPort,
   sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
   destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP,
-  controlLowBits: UInt8 = 0, urgent: UInt16 = 0
+  controlLowBits: UInt8 = 0, urgent: UInt16 = 0, window: UInt16 = 4096
 ) -> [UInt8] {
   var tcp = [UInt8](repeating: 0, count: 20 + options.count + payload.count)
   tcp[0] = UInt8(sourcePort >> 8)
@@ -82,8 +82,8 @@ private func peerTCPFrame(
   tcp[11] = UInt8(acknowledgement & 0xff)
   tcp[12] = UInt8(((20 + options.count) / 4) << 4) | controlLowBits
   tcp[13] = flags
-  tcp[14] = 16
-  tcp[15] = 0
+  tcp[14] = UInt8(window >> 8)
+  tcp[15] = UInt8(window & 0xff)
   tcp[18] = UInt8(urgent >> 8)
   tcp[19] = UInt8(urgent & 0xff)
   for index in 0..<options.count { tcp[20 + index] = options[index] }
@@ -1672,6 +1672,13 @@ func networkEndpointRefusesNonUnicastPeerEvidenceAndInvalidConfiguration() {
     peerTCPFrame(
       sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn,
       destinationMAC: endpointMac(0x03, 0, 0, 0, 0, 1)))
+  let wideMAC = EndpointHarness()
+  wideMAC.endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointLocalMAC | (UInt64(1) << 48), localIPv4: endpointLocalIP,
+      port: endpointPort, initialSequence: 5000, retransmitNanoseconds: 200))
+  wideMAC.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
   let invalidIP = EndpointHarness()
   invalidIP.endpoint = DebugNetworkEndpoint(
     configuration: DebugNetworkConfiguration(
@@ -1684,6 +1691,7 @@ func networkEndpointRefusesNonUnicastPeerEvidenceAndInvalidConfiguration() {
   let invalidConfigurationRejected = invalidConfiguration.endpoint.phase == .listen
     && invalidConfiguration.emitted.isEmpty
     && invalidMAC.endpoint.phase == .listen && invalidMAC.emitted.isEmpty
+    && wideMAC.endpoint.phase == .listen && wideMAC.emitted.isEmpty
     && invalidIP.endpoint.phase == .listen && invalidIP.emitted.isEmpty
   #expect(invalidConfigurationRejected)
 }
@@ -1731,4 +1739,205 @@ func networkEndpointDoesNotAnswerArpFromNonUnicastEvidence() {
   mismatched[11] = 3
   harness.receive(mismatched)
   #expect(harness.emitted.isEmpty)
+}
+
+@Test
+func networkEndpointPeerWindowBoundsAndRestartsOutput() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.reply = { byte in byte == 97 ? [120, 121, 122, 123] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97], window: 1))
+  #expect(harness.emitted.count == 1)
+  guard let first = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("first windowed reply did not parse")
+    return
+  }
+  #expect(first.tcp.payloadBytes == 1)
+  #expect(harness.emitted[0][first.payloadOffset] == 120)
+  #expect(first.tcp.sequence == 5001)
+
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5002, flags: DebugTCPFlag.ack, window: 1))
+  #expect(harness.emitted.count == 2)
+  guard let second = parseEndpointFrame(harness.emitted[1]) else {
+    Issue.record("second windowed reply did not parse")
+    return
+  }
+  #expect(second.tcp.payloadBytes == 1)
+  #expect(harness.emitted[1][second.payloadOffset] == 121)
+  #expect(second.tcp.sequence == 5002)
+
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.ack, window: 0))
+  #expect(harness.emitted.count == 3)
+  guard let probe = parseEndpointFrame(harness.emitted[2]) else {
+    Issue.record("zero-window probe did not parse")
+    return
+  }
+  #expect(probe.tcp.payloadBytes == 1)
+  #expect(harness.emitted[2][probe.payloadOffset] == 122)
+  #expect(probe.tcp.sequence == 5003)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.ack, window: 0),
+    now: 100)
+  harness.poll(now: 299)
+  #expect(harness.emitted.count == 3)
+  harness.poll(now: 300)
+  #expect(harness.emitted.count == 4)
+  guard let retransmittedProbe = parseEndpointFrame(harness.emitted[3]) else {
+    Issue.record("retransmitted zero-window probe did not parse")
+    return
+  }
+  #expect(retransmittedProbe.tcp.sequence == 5003)
+  #expect(retransmittedProbe.tcp.payloadBytes == 1)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5004, flags: DebugTCPFlag.ack, window: 2),
+    now: 300)
+  #expect(harness.emitted.count == 5)
+  guard let restarted = parseEndpointFrame(harness.emitted[4]) else {
+    Issue.record("window-opened reply did not parse")
+    return
+  }
+  #expect(restarted.tcp.payloadBytes == 1)
+  #expect(harness.emitted[4][restarted.payloadOffset] == 123)
+  #expect(restarted.tcp.sequence == 5004)
+}
+
+@Test
+func networkEndpointZeroWindowFINProbePersistsUntilAccepted() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0))
+  harness.close()
+  #expect(harness.emitted.count == 1)
+  guard let fin = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("zero-window FIN probe did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(fin.tcp.sequence == 5001)
+  #expect(harness.endpoint.phase == .lastAck)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0),
+    now: 100)
+  harness.poll(now: 299)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 300)
+  #expect(harness.emitted.count == 2)
+  guard let retransmittedFIN = parseEndpointFrame(harness.emitted[1]) else {
+    Issue.record("retransmitted FIN probe did not parse")
+    return
+  }
+  #expect(retransmittedFIN.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(retransmittedFIN.tcp.sequence == 5001)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5002, flags: DebugTCPFlag.ack, window: 0),
+    now: 300)
+  #expect(harness.endpoint.phase == .listen)
+}
+
+@Test
+func networkEndpointRetransmittedWindowEvidenceDoesNotRetractPeerWindow() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97], window: 4))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [98], window: 4))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97], window: 1))
+  harness.emitted.removeAll()
+
+  for byte in [130, 131, 132, 133] as [UInt8] { harness.stream.write(byte) }
+  harness.poll(now: 1)
+  #expect(harness.emitted.count == 1)
+  guard let data = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("output after retransmitted window evidence did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes == 4)
+}
+
+@Test
+func networkEndpointOlderAcknowledgementDoesNotRetractPeerWindow() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = { byte in byte == 97 ? [120, 121, 122, 123] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97], window: 4))
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.ack, window: 4))
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 1))
+  harness.emitted.removeAll()
+
+  for byte in [130, 131, 132, 133] as [UInt8] { harness.stream.write(byte) }
+  harness.poll(now: 1)
+  #expect(harness.emitted.count == 1)
+  guard let data = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("output after older acknowledgement evidence did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes == 4)
+}
+
+@Test
+func networkEndpointFutureInputCarriesFreshWindowEvidence() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97], window: 0))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [98], window: 4))
+  harness.emitted.removeAll()
+
+  for byte in [130, 131, 132, 133] as [UInt8] { harness.stream.write(byte) }
+  harness.poll(now: 1)
+  #expect(harness.emitted.count == 1)
+  guard let data = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("output after future window evidence did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes == 4)
+  #expect(data.tcp.acknowledgement == 1002)
+}
+
+@Test
+func networkEndpointLiveZeroWindowRefusalsRestartSilenceRetries() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0))
+  harness.close()
+  var now: UInt64 = 0
+  for _ in 0..<9 {
+    now += 200
+    harness.poll(now: now)
+    now += 50
+    harness.receive(
+      peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0),
+      now: now)
+  }
+  #expect(harness.endpoint.phase == .lastAck)
+  #expect(harness.emitted.count == 10)
 }

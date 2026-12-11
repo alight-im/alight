@@ -394,6 +394,29 @@ final class PumpDatagramChainStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one pump's raw/ICMP tap demultiplexing chains
+/// (decision NET-152). Kernel composition measures `PumpRawChains` inside
+/// its fixed pump image; this owner lets the hosted pump use exact fixed
+/// memory rather than one dictionary of growing arrays per exact key.
+final class PumpRawChainStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let chains: PumpRawChains
+
+  init?(capacity: Int, key: (UInt64, UInt64)) {
+    guard let needed = PumpRawChains.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let chains = PumpRawChains(formatting: words, capacity: capacity, key: key) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.chains = chains
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's fixed listener-object table (decision
 /// NET-144). Kernel composition measures the object bytes and index words
 /// inside its fixed pump image; this owner lets the hosted pump place every

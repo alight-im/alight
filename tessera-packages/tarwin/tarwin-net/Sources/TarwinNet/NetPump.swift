@@ -119,25 +119,16 @@ public final class NetPump {
   private var mailboxes: [UInt64: UdpMailbox] = [:]
   private let datagramChainStore: PumpDatagramChainStore
   private let datagramChains: PumpDatagramChains
-  /// Exact input tuple of one raw tap registration. Local is the bound
-  /// address itself; all-zero is the wildcard binding by endpoint contract.
-  private struct RawDemuxKey: Hashable {
-    let family: UInt8
-    let protocolNumber: UInt8
-    let interface: UInt32
-    let epoch: UInt64
-    let local: [UInt8]
-  }
-  private static let rawWildcardV4: [UInt8] = [0, 0, 0, 0]
-  private static let rawWildcardV6: [UInt8] = Array(repeating: 0, count: 16)
   /// Registered raw/ICMP endpoint mailboxes. These are independent taps:
   /// every matching endpoint receives a copy and normal protocol demux
   /// always continues afterward. Input indexes candidates by family,
-  /// interface generation, transport protocol and bound local; registration
-  /// ordinals merge the exact/wildcard buckets in the original binding order
-  /// without scanning unrelated taps.
+  /// interface generation, transport protocol and bound local in fixed
+  /// owner memory (decision NET-152); registration ordinals merge the
+  /// exact/wildcard buckets in the original binding order without scanning
+  /// unrelated taps. The hosted store only retains that memory.
   private var rawMailboxes: [UInt64: RawMailbox] = [:]
-  private var rawDemuxIndex: [RawDemuxKey: [(order: UInt64, koid: UInt64)]] = [:]
+  private let rawChainStore: PumpRawChainStore
+  private let rawChains: PumpRawChains
   private var nextRawMailboxOrdinal: UInt64 = 0
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
@@ -392,12 +383,17 @@ public final class NetPump {
   /// admission exactly, so endpoint geometry makes registration failure
   /// impossible; direct hosted composition must pass its measured mailbox
   /// population and observe `addMailbox`'s refusal.
+  ///
+  /// `rawCapacity` is the fixed simultaneous-tap geometry of raw/ICMP
+  /// demultiplexing (decision NET-152), under the same worker geometry as
+  /// the datagram chains: direct hosted composition must pass its measured
+  /// tap population and observe `addRawMailbox`'s refusal.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
     connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
     loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
-    listenerCapacity: Int = 1024, datagramCapacity: Int = 1024
+    listenerCapacity: Int = 1024, datagramCapacity: Int = 1024, rawCapacity: Int = 1024
   ) {
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
@@ -437,6 +433,10 @@ public final class NetPump {
     else { preconditionFailure("pump datagram-chain memory does not format") }
     self.datagramChainStore = datagramChainStore
     datagramChains = datagramChainStore.chains
+    guard let rawChainStore = PumpRawChainStore(capacity: rawCapacity, key: demuxKey)
+    else { preconditionFailure("pump raw-chain memory does not format") }
+    self.rawChainStore = rawChainStore
+    rawChains = rawChainStore.chains
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
@@ -2618,145 +2618,69 @@ public final class NetPump {
     return count
   }
 
-  private func rawDemuxKey(
-    family: IpFamily, protocolNumber: UInt8, interface: UInt32, epoch: UInt64, local: [UInt8]
-  ) -> RawDemuxKey {
-    RawDemuxKey(
-      family: family == .v4 ? 0 : 1, protocolNumber: protocolNumber,
-      interface: interface, epoch: epoch, local: local)
-  }
-
-  private func rawDemuxKey(for mailbox: RawMailbox) -> RawDemuxKey {
-    let protocolNumber: UInt8
+  /// The effective demultiplexing protocol of one tap: a raw endpoint's
+  /// own selector, where zero is the wildcard bucket by endpoint contract,
+  /// or the family-fixed ICMP protocol an ICMP endpoint taps.
+  private func rawDemuxProtocol(for mailbox: RawMailbox) -> UInt8 {
     switch mailbox.kind {
-    case .raw:
-      // Zero is the wildcard bucket by the endpoint contract.
-      protocolNumber = mailbox.protocolNumber
-    case .icmp:
-      protocolNumber = mailbox.family == .v4 ? 1 : 58
+    case .raw: return mailbox.protocolNumber
+    case .icmp: return mailbox.family == .v4 ? 1 : 58
     }
-    return rawDemuxKey(
-      family: mailbox.family, protocolNumber: protocolNumber,
-      interface: mailbox.interface, epoch: mailbox.epoch, local: mailbox.local)
   }
 
-  private func insertRawMailboxInDemuxIndex(_ mailbox: RawMailbox, order: UInt64) {
-    let key = rawDemuxKey(for: mailbox)
-    var entries = rawDemuxIndex[key] ?? []
-    let position = entries.firstIndex { $0.order > order } ?? entries.count
-    entries.insert((order: order, koid: mailbox.koid), at: position)
-    rawDemuxIndex[key] = entries
-  }
-
-  private func removeRawMailboxFromDemuxIndex(_ mailbox: RawMailbox) {
-    let key = rawDemuxKey(for: mailbox)
-    guard var entries = rawDemuxIndex[key], let position = entries.firstIndex(where: { $0.koid == mailbox.koid })
-    else { return }
-    entries.remove(at: position)
-    if entries.isEmpty { rawDemuxIndex.removeValue(forKey: key) } else { rawDemuxIndex[key] = entries }
+  private func rawLocal(for mailbox: RawMailbox) -> NetAddress? {
+    NetAddress(mailbox.local)
   }
 
   /// Register/remove raw endpoint taps in worker binding order. Replacement
   /// retains the original registration ordinal exactly as the former order
   /// array did, even if the replacement object selects another protocol key.
-  public func addRawMailbox(_ mailbox: RawMailbox) {
+  /// False, changing nothing, means fixed tap memory is full: worker
+  /// endpoint geometry makes that impossible, so a refusal is a direct
+  /// composition's own undersizing.
+  @discardableResult
+  public func addRawMailbox(_ mailbox: RawMailbox) -> Bool {
+    guard let local = rawLocal(for: mailbox) else { return false }
     let order: UInt64
-    if let existing = rawMailboxes[mailbox.koid],
-      let entries = rawDemuxIndex[rawDemuxKey(for: existing)],
-      let position = entries.firstIndex(where: { $0.koid == mailbox.koid })
-    {
-      order = entries[position].order
-      removeRawMailboxFromDemuxIndex(existing)
+    if let existing = rawChains.order(of: mailbox.koid) {
+      order = existing
+      _ = rawChains.remove(mailbox.koid)
     } else {
       nextRawMailboxOrdinal &+= 1
       order = nextRawMailboxOrdinal
     }
+    guard
+      rawChains.insert(
+        mailbox.koid, v6: mailbox.family == .v6,
+        protocolNumber: rawDemuxProtocol(for: mailbox), interface: mailbox.interface,
+        epoch: mailbox.epoch, local: local, order: order)
+    else { return false }
     rawMailboxes[mailbox.koid] = mailbox
-    insertRawMailboxInDemuxIndex(mailbox, order: order)
+    return true
   }
 
   public func removeRawMailbox(_ koid: UInt64) {
     guard let mailbox = rawMailboxes[koid] else { return }
-    removeRawMailboxFromDemuxIndex(mailbox)
+    _ = rawChains.remove(koid)
     mailbox.close()
     rawMailboxes[koid] = nil
   }
 
   /// Visit the exact/wildcard protocol and exact/wildcard local-address
-  /// candidate buckets in original registration order. Interface, epoch,
-  /// family, protocol and local binding facts are all immutable, so endpoints
+  /// candidates in original registration order. Interface, epoch, family,
+  /// protocol and local binding facts are all immutable, so endpoints
   /// outside this input tuple are never even cursor inputs. The four-way
-  /// merge is constant-width; its cost is linear only in endpoints that can
-  /// actually receive this packet.
+  /// merge is constant-width inside the chains mechanism; its cost is
+  /// linear only in endpoints that can actually receive this packet.
   private func forEachRawCandidate(
     family: IpFamily, protocolNumber: UInt8, interface: UInt32, epoch: UInt64,
     destination: [UInt8], body: (UInt64) -> Void
   ) {
-    let wildcardLocal = family == .v4 ? Self.rawWildcardV4 : Self.rawWildcardV6
-    let destinationIsWildcard = destination == wildcardLocal
-    func key(_ proto: UInt8, _ local: [UInt8]) -> RawDemuxKey {
-      rawDemuxKey(
-        family: family, protocolNumber: proto, interface: interface, epoch: epoch, local: local)
-    }
-    let exactProtocolExactLocal =
-      rawDemuxIndex[key(protocolNumber, destination)] ?? []
-    let exactProtocolWildcardLocal =
-      destinationIsWildcard ? [] : rawDemuxIndex[key(protocolNumber, wildcardLocal)] ?? []
-    // Protocol zero is already the wildcard selector. When the input itself
-    // names zero the exact and wildcard protocol buckets are the same key;
-    // the same collapsing applies when destination is the wildcard address.
-    let wildcardProtocolExactLocal =
-      protocolNumber == 0 ? [] : rawDemuxIndex[key(0, destination)] ?? []
-    let wildcardProtocolWildcardLocal =
-      protocolNumber == 0 || destinationIsWildcard
-      ? [] : rawDemuxIndex[key(0, wildcardLocal)] ?? []
-
-    var exactExactIndex = 0, exactWildcardIndex = 0
-    var wildcardExactIndex = 0, wildcardWildcardIndex = 0
-    while true {
-      var bestOrder = UInt64.max
-      var bestBucket = -1
-      if exactExactIndex < exactProtocolExactLocal.count,
-        exactProtocolExactLocal[exactExactIndex].order < bestOrder
-      {
-        bestOrder = exactProtocolExactLocal[exactExactIndex].order
-        bestBucket = 0
-      }
-      if exactWildcardIndex < exactProtocolWildcardLocal.count,
-        exactProtocolWildcardLocal[exactWildcardIndex].order < bestOrder
-      {
-        bestOrder = exactProtocolWildcardLocal[exactWildcardIndex].order
-        bestBucket = 1
-      }
-      if wildcardExactIndex < wildcardProtocolExactLocal.count,
-        wildcardProtocolExactLocal[wildcardExactIndex].order < bestOrder
-      {
-        bestOrder = wildcardProtocolExactLocal[wildcardExactIndex].order
-        bestBucket = 2
-      }
-      if wildcardWildcardIndex < wildcardProtocolWildcardLocal.count,
-        wildcardProtocolWildcardLocal[wildcardWildcardIndex].order < bestOrder
-      {
-        bestOrder = wildcardProtocolWildcardLocal[wildcardWildcardIndex].order
-        bestBucket = 3
-      }
-      switch bestBucket {
-      case 0:
-        body(exactProtocolExactLocal[exactExactIndex].koid)
-        exactExactIndex += 1
-      case 1:
-        body(exactProtocolWildcardLocal[exactWildcardIndex].koid)
-        exactWildcardIndex += 1
-      case 2:
-        body(wildcardProtocolExactLocal[wildcardExactIndex].koid)
-        wildcardExactIndex += 1
-      case 3:
-        body(wildcardProtocolWildcardLocal[wildcardWildcardIndex].koid)
-        wildcardWildcardIndex += 1
-      default:
-        return
-      }
-    }
+    guard let destinationAddress = NetAddress(destination), destinationAddress.family == family
+    else { return }
+    rawChains.forEachCandidate(
+      v6: family == .v6, protocolNumber: protocolNumber, interface: interface, epoch: epoch,
+      destination: destinationAddress, body)
   }
 
   public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
@@ -2790,7 +2714,7 @@ public final class NetPump {
     permit: (UInt64, UInt32, [UInt8]) -> Bool,
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) {
-    guard !rawDemuxIndex.isEmpty else { return }
+    guard rawChains.count != 0 else { return }
     packet.withPacketBytes { wire in
       guard let view = rawPacketView(wire), let payloadView = view.payload(in: wire) else { return }
       forEachRawCandidate(

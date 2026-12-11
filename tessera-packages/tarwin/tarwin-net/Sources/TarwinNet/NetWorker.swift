@@ -252,7 +252,7 @@ public final class NetWorker {
     pump = NetPump(
       capacity: capacity, demuxKey: (word(), word()),
       loopbackPackets: 64, loopbackBytes: 64 * loopbackFrameBytes,
-      datagramCapacity: endpointLimit)
+      datagramCapacity: endpointLimit, rawCapacity: endpointLimit)
     // Every promoted stream occupies one connection-table slot until it is
     // accepted or reset, so the table capacity is the exact worst-case accept
     // queue size. Sizing it once makes the worker's promotion memory fixed
@@ -2780,7 +2780,7 @@ public final class NetWorker {
         protocolNumber: UInt8(port), interface: interface, epoch: epoch,
         packets: packets, bytes: mailboxBytes)
     else { return .invalidTuple }
-    pump.addRawMailbox(mailbox)
+    guard pump.addRawMailbox(mailbox) else { return .tableFull }
     setBoundTuple(koid, local: local, port: port)
     endpoints[koid] = .raw
     markSignalDirty(koid)
