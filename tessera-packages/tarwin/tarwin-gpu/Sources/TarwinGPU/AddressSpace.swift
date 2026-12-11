@@ -299,8 +299,9 @@ public struct GpuAddressSpace: ~Copyable {
   /// address that no admitted range covers stays invalid although the
   /// device could translate it. The mapping must belong to this space's
   /// process, cover the whole charged allocation, and permit what the
-  /// device is asked to do: device reads and fetches need a CPU-readable
-  /// mapping, device writes a CPU-writable one.
+  /// device is asked to do: device reads need a CPU-readable mapping,
+  /// device writes a CPU-writable one and device fetches a CPU-executable
+  /// one.
   public mutating func mapShared(
     allocation: borrowing GpuAllocation,
     memory: UnsafePointer<ObjectHeader>, memoryBytes: UInt64,
@@ -314,7 +315,8 @@ public struct GpuAddressSpace: ~Copyable {
       memory.pointee.kind == TarwinKind.memory, mapping.memory == memory.pointee.koid,
       backingAligned(backingBase: mapping.address, allocationOffset: allocationOffset),
       backingAligned(backingBase: mapping.offset, allocationOffset: allocationOffset),
-      !(access.read || access.execute) || mapping.read, !access.write || mapping.write
+      !access.read || mapping.read, !access.write || mapping.write,
+      !access.execute || mapping.execute
     else { return nil }
     let translation = GpuTranslation(
       gpuAddress: mapping.address + allocationOffset, bytes: bytes, allocation: allocation.id,

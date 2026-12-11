@@ -65,8 +65,10 @@ final class SharedHost {
   }
 
   /// A Memory object of four pages with the header a handle would name.
-  func object() -> (handle: MemoryObjectHandle, header: UnsafePointer<ObjectHeader>) {
-    let (koid, handle) = memory.object()
+  func object(
+    kind: MemoryObjectKind = .anonymous, seal: Bool = false
+  ) -> (handle: MemoryObjectHandle, header: UnsafePointer<ObjectHeader>) {
+    let (koid, handle) = memory.object(kind: kind, seal: seal)
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     // The header carries the koid the composition bound: draw until the
     // source reaches it.
@@ -92,7 +94,7 @@ final class SharedHost {
       space: memory.memory.objects, object: object, objectOffset: UInt64(from * pageBytes),
       size: UInt64(pages * pageBytes), fixedBase: nil,
       dynamicBase: sharedBase + UInt64(at * pageBytes), protection: protection,
-      writeRight: true, executeRight: false,
+      writeRight: true, executeRight: protection == .readExecute,
       options: isPrivate ? UInt32(MemoryCallConstants.mapPrivate) : 0)
   }
 

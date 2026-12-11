@@ -44,8 +44,16 @@ final class Harness {
   }
 
   /// A Memory object of the composition, bound to a koid as a call makes it.
-  func object() -> (koid: UInt64, handle: MemoryObjectHandle) {
-    let handle = memory.objects.create(kind: .anonymous, pages: objectPages)!
+  func object(
+    kind: MemoryObjectKind = .anonymous, seal: Bool = false
+  ) -> (koid: UInt64, handle: MemoryObjectHandle) {
+    let handle = memory.objects.create(kind: kind, pages: objectPages)!
+    if seal {
+      for page in 0..<objectPages {
+        XCTAssertTrue(write(handle, page * pageBytes, 0), "sealable backing was not resident")
+      }
+      XCTAssertTrue(memory.objects.seal(handle))
+    }
     nextKoid += 1
     XCTAssertTrue(memory.bind(koid: nextKoid, object: handle, options: 0))
     return (nextKoid, handle)

@@ -87,14 +87,26 @@ public struct GpuProcessMappingFacts: Equatable {
   public let process: ProcessKey
   public let memory: UInt64
   public let address: UInt64, offset: UInt64, bytes: UInt64
-  public let read: Bool, write: Bool
+  public let read: Bool, write: Bool, execute: Bool
 
+  /// Facts of the older two-permission form. Execute means the same as read
+  /// there because the form cannot separate them; the memory manager's
+  /// exact path uses the three-permission initializer below.
   public init?(
     process: ProcessKey, memory: UInt64, address: UInt64, offset: UInt64, bytes: UInt64,
     read: Bool, write: Bool
   ) {
+    self.init(
+      process: process, memory: memory, address: address, offset: offset, bytes: bytes,
+      read: read, write: write, execute: read)
+  }
+
+  public init?(
+    process: ProcessKey, memory: UInt64, address: UInt64, offset: UInt64, bytes: UInt64,
+    read: Bool, write: Bool, execute: Bool
+  ) {
     guard memory != 0, bytes != 0, bytes - 1 <= UInt64.max - address,
-      bytes - 1 <= UInt64.max - offset, read || write
+      bytes - 1 <= UInt64.max - offset, read || write || execute, !(write && execute)
     else { return nil }
     self.process = process
     self.memory = memory
@@ -103,6 +115,7 @@ public struct GpuProcessMappingFacts: Equatable {
     self.bytes = bytes
     self.read = read
     self.write = write
+    self.execute = execute
   }
 }
 

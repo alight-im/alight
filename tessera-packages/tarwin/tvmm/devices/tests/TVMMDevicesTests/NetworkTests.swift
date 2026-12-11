@@ -19,19 +19,23 @@ private final class NetworkBackend: VirtioNetworkBackend, @unchecked Sendable {
 }
 
 final class NetworkTests: XCTestCase {
-  private func layout(driverArea: UInt64 = 0x2000, deviceArea: UInt64 = 0x3000) -> SplitVirtqueueLayout {
+  private func layout(
+    driverArea: UInt64 = 0x2000, deviceArea: UInt64 = 0x3000,
+    descriptorTable: UInt64 = 0x1000
+  ) -> SplitVirtqueueLayout {
     guard let layout = SplitVirtqueueLayout(
-      queueSize: 4, descriptorTable: 0x1000, driverArea: driverArea, deviceArea: deviceArea)
+      queueSize: 4, descriptorTable: descriptorTable,
+      driverArea: driverArea, deviceArea: deviceArea)
     else { fatalError("test layout is architectural") }
     return layout
   }
 
   private func descriptor(
     _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
-    flags: UInt16, next: UInt16 = 0
+    flags: UInt16, next: UInt16 = 0, table: UInt64 = 0x1000
   ) throws {
     try memory.writeBytes(
-      at: 0x1000 + UInt64(index) * 16,
+      at: table + UInt64(index) * 16,
       bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(flags) + bytesLE16(next))
   }
 
@@ -41,7 +45,8 @@ final class NetworkTests: XCTestCase {
     guestTso6: Bool = false, guestEcn: Bool = false,
     hostTso4: Bool = false, hostTso6: Bool = false, hostEcn: Bool = false,
     guestUso4: Bool = false, guestUso6: Bool = false, hostUso: Bool = false,
-    guestHeaderLength: Bool = false, controlVLAN: Bool = true
+    guestHeaderLength: Bool = false, controlVLAN: Bool = true,
+    multiQueue: Bool = true, rss: Bool = false
   ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
@@ -68,6 +73,8 @@ final class NetworkTests: XCTestCase {
     if hostUso { accepted |= VirtioNetworkFeature.hostUso }
     if guestHeaderLength { accepted |= VirtioNetworkFeature.guestHeaderLength }
     if mergeable { accepted |= VirtioNetworkFeature.mergeableReceiveBuffers }
+    if !multiQueue { accepted &= ~VirtioNetworkFeature.multiQueue }
+    if rss { accepted |= VirtioNetworkFeature.rss }
     try device.selectFeatures(accepted)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
@@ -79,7 +86,8 @@ final class NetworkTests: XCTestCase {
   }
 
   private func publish(
-    _ memory: ByteMemory, layout: SplitVirtqueueLayout, readable: [UInt8], writable: Int = 0
+    _ memory: ByteMemory, layout: SplitVirtqueueLayout, readable: [UInt8],
+    writable: Int = 0, slot: Int = 0
   ) throws {
     try memory.writeBytes(at: 0x4000, bytes: readable)
     if writable == 0 {
@@ -89,13 +97,80 @@ final class NetworkTests: XCTestCase {
         memory, index: 0, address: 0x4000, length: UInt32(readable.count), flags: 1, next: 1)
       try descriptor(memory, index: 1, address: 0x5000, length: UInt32(writable), flags: 2)
     }
-    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
-    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+    try memory.writeUInt16(at: layout.availableRingAddress(slot), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: UInt16(slot + 1))
   }
 
   private func frame() -> [UInt8] {
     [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0]
       + [UInt8](repeating: 0x55, count: 46)
+  }
+
+  private var rssVectorKey: [UInt8] {
+    [
+      0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2,
+      0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0,
+      0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4,
+      0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30, 0xf2, 0x0c,
+      0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
+    ]
+  }
+
+  /// The IPv4/TCP frame of the first Intel 82599 RSS verification vector,
+  /// carried as an Ethernet frame to this device's station address.
+  private func rssVectorFrame(mark: UInt8 = 0) -> [UInt8] {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x00]
+    frame += [0x45, 0, 0, 48, 0, 0, 0, 0, 64, 6, 0, 0]
+    frame += [66, 9, 149, 187, 161, 142, 100, 80]
+    frame += [UInt8(2794 >> 8), UInt8(2794 & 255), UInt8(1766 >> 8), UInt8(1766 & 255)]
+    frame += [UInt8](repeating: 0, count: 8)
+    frame += [0x50, 0x10, 0x20, 0, 0, 0, 0, 0]
+    frame += [UInt8](repeating: mark, count: 8)
+    return frame
+  }
+
+  private func appendControlWord(_ bytes: inout [UInt8], _ value: Int, _ width: Int) {
+    for index in 0..<width { bytes.append(UInt8(truncatingIfNeeded: value >> (index * 8))) }
+  }
+
+  /// Canonical little-endian VIRTIO_NET_CTRL_MQ_RSS_CONFIG data. Receive
+  /// queue ids are bits 1...16 of the virtqueue index. Receive pair n is
+  /// virtqueue index 2n, so its wire id is n.
+  private func rssPayload(
+    hashTypes: UInt32 = 2, entries: [Int] = [1, 0], unclassified: Int = 0,
+    maximumTransmit: Int = 2, key: [UInt8]? = nil
+  ) -> [UInt8] {
+    let key = key ?? rssVectorKey
+    var bytes: [UInt8] = []
+    appendControlWord(&bytes, Int(hashTypes), 4)
+    appendControlWord(&bytes, entries.count - 1, 2)
+    appendControlWord(&bytes, unclassified, 2)
+    for pair in entries { appendControlWord(&bytes, pair, 2) }
+    appendControlWord(&bytes, maximumTransmit, 2)
+    bytes.append(UInt8(key.count))
+    bytes += key
+    return bytes
+  }
+
+  private func controlAck(
+    _ device: inout VirtioNetworkDevice, memory: ByteMemory,
+    layout: SplitVirtqueueLayout, controlClass: UInt8 = 4,
+    command: UInt8, payload: [UInt8], slot: Int
+  ) throws -> UInt8 {
+    try publish(
+      memory, layout: layout, readable: [controlClass, command] + payload,
+      writable: 1, slot: slot)
+    _ = try XCTUnwrap(device.processControl(layout: layout, memory: memory))
+    return try memory.readUInt8(at: 0x5000)
+  }
+
+  private func rssReceiveLayouts() -> (
+    zero: SplitVirtqueueLayout, one: SplitVirtqueueLayout
+  ) {
+    (
+      layout(driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000),
+      layout(driverArea: 0xb000, deviceArea: 0xc000, descriptorTable: 0xa000)
+    )
   }
 
   private func checksumSum(_ bytes: ArraySlice<UInt8>, initial: UInt32 = 0) -> UInt32 {
@@ -130,7 +205,9 @@ final class NetworkTests: XCTestCase {
     _ memory: ByteMemory, layout: SplitVirtqueueLayout,
     index: Int, address: UInt64, length: UInt32
   ) throws {
-    try descriptor(memory, index: index, address: address, length: length, flags: 2)
+    try descriptor(
+      memory, index: index, address: address, length: length, flags: 2,
+      table: layout.descriptorTable)
     try memory.writeUInt16(at: layout.availableRingAddress(index), value: UInt16(index))
     try memory.writeUInt16(at: layout.availableIndexAddress, value: UInt16(index + 1))
   }
@@ -1107,5 +1184,222 @@ final class NetworkTests: XCTestCase {
     try receiveBuffer(memory, layout: layout, index: 0, address: 0x5000, length: 1600)
 
     XCTAssertNil(try device.processReceive(queuePair: 0, layout: layout, memory: memory))
+  }
+
+  func testToeplitzHashMatchesIntelRssVerificationVectors() {
+    let keyBits = VirtioNetworkRssState.keyBits(rssVectorKey)
+    let addresses: [UInt8] = [66, 9, 149, 187, 161, 142, 100, 80]
+    let ports: [UInt8] = [
+      UInt8(2794 >> 8), UInt8(2794 & 255), UInt8(1766 >> 8), UInt8(1766 & 255),
+    ]
+
+    XCTAssertEqual(VirtioNetworkToeplitz.hash(addresses, keyBits: keyBits), 0x323e8fc2)
+    XCTAssertEqual(VirtioNetworkToeplitz.hash(addresses + ports, keyBits: keyBits), 0x51ccc178)
+    XCTAssertEqual(
+      VirtioNetworkToeplitz.classify(rssVectorFrame(), enabled: 2, keyBits: keyBits),
+      VirtioNetworkRssHash(value: 0x51ccc178, report: 2))
+  }
+
+  func testToeplitzByteTableMatchesReferenceCompression() {
+    let keyBits = VirtioNetworkRssState.keyBits(rssVectorKey)
+    let table = VirtioNetworkToeplitz.byteTable(keyBits)
+    var state: UInt32 = 0x9e37_79b9
+    for length in [8, 12, 36] {
+      for _ in 0..<40 {
+        var input: [UInt8] = []
+        for _ in 0..<length {
+          state ^= state << 13
+          state ^= state >> 17
+          state ^= state << 5
+          input.append(UInt8(truncatingIfNeeded: state))
+        }
+        XCTAssertEqual(
+          VirtioNetworkToeplitz.hash(input, keyBits: keyBits, hashTable: table),
+          VirtioNetworkToeplitz.hash(input, keyBits: keyBits))
+      }
+    }
+  }
+
+  func testRssCapabilitiesAndExactControlValidation() throws {
+    var rejectingDevice = try device(rss: true)
+    let configuration = rejectingDevice.configurationBytes()
+    XCTAssertEqual(configuration.count, 28)
+    XCTAssertEqual(configuration[17], UInt8(VirtioNetworkRssState.keyByteLimit))
+    XCTAssertEqual(
+      le16(configuration[18..<20]), UInt16(VirtioNetworkRssState.indirectionLimit))
+    XCTAssertEqual(le32(configuration[20..<24]), VirtioNetworkRssState.supportedHashTypes)
+    XCTAssertEqual(le32(configuration[24..<28]), 0)
+
+    let memory = ByteMemory(size: 0x8000)
+    let controlLayout = layout()
+    XCTAssertEqual(
+      try controlAck(
+        &rejectingDevice, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(hashTypes: 0x40), slot: 0), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &rejectingDevice, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(entries: [0, 1, 0]), slot: 1), 1)
+    var reservedUnclassified = rssPayload()
+    reservedUnclassified[7] = 0x80
+    XCTAssertEqual(
+      try controlAck(
+        &rejectingDevice, memory: memory, layout: controlLayout,
+        command: 1, payload: reservedUnclassified, slot: 2), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &rejectingDevice, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(entries: [2, 0]), slot: 3), 1)
+
+    var device = try device(rss: true)
+    var longKey = rssPayload()
+    longKey[14] = 41
+    longKey += [0]
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: longKey, slot: 0), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: Array(rssPayload().dropLast()), slot: 1), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(), slot: 2), 0)
+    XCTAssertEqual(device.rss?.hashTypes, 2)
+    XCTAssertEqual(device.activeTransmitPairs, 2)
+
+    // A later malformed command leaves the working configuration untouched.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(hashTypes: 0x40), slot: 3), 1)
+    XCTAssertEqual(device.rss?.hashTypes, 2)
+  }
+
+  func testRssFeatureRequiresControlQueue() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 2, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.rss)
+    ) { error in
+      XCTAssertEqual(error as? VirtioDeviceStateError, .unofferedFeature)
+    }
+  }
+
+  func testRssSteersClassifiedAndUnclassifiedFramesAndLastCommandWins() throws {
+    var device = try device(rss: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayouts = rssReceiveLayouts()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(), slot: 0), 0)
+
+    // The vector's low hash bit is zero, so indirection entry zero selects
+    // pair one. ARP has no enabled IP tuple and uses the unclassified pair.
+    let vector = rssVectorFrame(mark: 8)
+    try receiveBuffer(
+      memory, layout: receiveLayouts.one, index: 0, address: 0xd000, length: 1600)
+    device.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(
+      try device.processReceive(queuePair: 1, layout: receiveLayouts.one, memory: memory))
+    var count = Int(try memory.readUInt32(at: receiveLayouts.one.usedRingAddress(0) + 4))
+    var written = try memory.readBytes(at: 0xd000, count: count)
+    XCTAssertEqual(Array(written.dropFirst(12)), vector)
+
+    let arp: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x06]
+      + [UInt8](repeating: 3, count: 28)
+    try receiveBuffer(
+      memory, layout: receiveLayouts.zero, index: 0, address: 0x9000, length: 1600)
+    device.enqueueReceive(.plain(arp))
+    XCTAssertNotNil(
+      try device.processReceive(queuePair: 0, layout: receiveLayouts.zero, memory: memory))
+    count = Int(try memory.readUInt32(at: receiveLayouts.zero.usedRingAddress(0) + 4))
+    written = try memory.readBytes(at: 0x9000, count: count)
+    XCTAssertEqual(Array(written.dropFirst(12)), arp)
+
+    // VQ_PAIRS_SET returns steering to automatic mode. The same flow has no
+    // transmit evidence in this test, so automatic steering uses pair zero.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: bytesLE16(2), slot: 1), 0)
+    try receiveBuffer(
+      memory, layout: receiveLayouts.zero, index: 1, address: 0x9800, length: 1600)
+    device.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(
+      try device.processReceive(queuePair: 0, layout: receiveLayouts.zero, memory: memory))
+    count = Int(try memory.readUInt32(at: receiveLayouts.zero.usedRingAddress(1) + 4))
+    written = try memory.readBytes(at: 0x9800, count: count)
+    XCTAssertEqual(Array(written.dropFirst(12)), vector)
+
+    // A later RSS command selects configurable steering again and replaces
+    // the retained wire state atomically.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(), slot: 2), 0)
+    try receiveBuffer(
+      memory, layout: receiveLayouts.one, index: 1, address: 0xd800, length: 1600)
+    device.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(
+      try device.processReceive(queuePair: 1, layout: receiveLayouts.one, memory: memory))
+    count = Int(try memory.readUInt32(at: receiveLayouts.one.usedRingAddress(1) + 4))
+    written = try memory.readBytes(at: 0xd800, count: count)
+    XCTAssertEqual(Array(written.dropFirst(12)), vector)
+  }
+
+  func testAutomaticSteeringFollowsTheFlowsLastTransmitPair() throws {
+    var device = try device()
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayouts = rssReceiveLayouts()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: bytesLE16(2), slot: 0), 0)
+    XCTAssertEqual(device.activeTransmitPairs, 2)
+
+    let backend = NetworkBackend()
+    let frame = [UInt8](repeating: 0, count: 12) + rssVectorFrame(mark: 19)
+    try publish(memory, layout: controlLayout, readable: frame)
+    _ = try device.processTransmit(
+      queuePair: 1, layout: controlLayout, memory: memory, backend: backend)
+    XCTAssertEqual(backend.frames.first?.0, 1)
+
+    try receiveBuffer(
+      memory, layout: receiveLayouts.one, index: 0, address: 0xd000, length: 1600)
+    device.enqueueReceive(.plain(rssVectorFrame(mark: 20)))
+    XCTAssertNotNil(
+      try device.processReceive(queuePair: 1, layout: receiveLayouts.one, memory: memory))
+    let count = Int(try memory.readUInt32(at: receiveLayouts.one.usedRingAddress(0) + 4))
+    let written = try memory.readBytes(at: 0xd000, count: count)
+    XCTAssertEqual(Array(written.dropFirst(12)), rssVectorFrame(mark: 20))
+  }
+
+  func testRssDoesNotDependOnAutomaticMultiqueueAndResetDiscardsIt() throws {
+    var device = try device(multiQueue: false, rss: true)
+    let memory = ByteMemory(size: 0x8000)
+    let controlLayout = layout()
+
+    // VQ_PAIRS_SET belongs to automatic steering and is refused, while the
+    // RSS command still selects among the receive queues the transport has.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: bytesLE16(2), slot: 0), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(), slot: 1), 0)
+    XCTAssertEqual(device.activeQueuePairs, 1)
+    XCTAssertEqual(device.activeTransmitPairs, 2)
+
+    device.reset()
+    XCTAssertNil(device.rss)
+    XCTAssertEqual(device.activeQueuePairs, 1)
+    XCTAssertEqual(device.activeTransmitPairs, 1)
   }
 }

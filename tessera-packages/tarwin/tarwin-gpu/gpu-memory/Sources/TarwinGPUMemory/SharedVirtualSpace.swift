@@ -165,14 +165,16 @@ public struct GpuSharedVirtualSpace: ~Copyable {
     address: UInt64, allocationOffset: UInt64, bytes: UInt64, access: GpuTranslationAccess,
     userSpace: borrowing UserAddressSpace, memory: borrowing MemoryComposition
   ) -> GpuTranslation? {
-    guard !began, let found = userSpace.lookup(address, write: false, execute: false),
+    guard !began,
+      let found = userSpace.lookup(address, write: access.write, execute: access.execute),
       found.options & UInt32(MemoryCallConstants.mapPrivate) == 0,
       let koid = memory.koid(forObject: found.object), unsafe koid == header.pointee.koid,
       let object = memory.objects.info(found.object),
       allocation.bytes <= found.size - (address - found.base),
       let facts = GpuProcessMappingFacts(
         process: space.process, memory: koid, address: address, offset: found.objectOffset,
-        bytes: allocation.bytes, read: true, write: found.protection == .readWrite)
+        bytes: allocation.bytes, read: true, write: found.protection == .readWrite,
+        execute: found.protection == .readExecute)
     else { return nil }
     return unsafe space.mapShared(
       allocation: allocation, memory: header,
@@ -191,14 +193,17 @@ public struct GpuSharedVirtualSpace: ~Copyable {
   /// with the address space of the process the request names). The exact
   /// nonzero page-table epoch is copied from the memory manager's live
   /// binding, so a request queued across unbind and a later rebind of the
-  /// same device, PASID and process is stale instead of valid again. Nil
-  /// when the PASID has no binding or its binding is retiring: the request
-  /// is failed back to the device.
+  /// same device, PASID and process is stale instead of valid again. A
+  /// writable-executable request is malformed under Tarwin's memory
+  /// permissions rather than servable as either half. Nil when the PASID
+  /// has no binding or its binding is retiring: the request is failed back
+  /// to the device.
   public static func pageRequest(
     _ request: SvaPageRequest, kind: DevicePageRequestKind, domain: borrowing SvaDomain,
     bindings: borrowing SharedVirtualAddressingTable
   ) -> DevicePageRequest? {
     guard case .service(let process, let address, let access) = domain.verdict(for: request),
+      !(access.contains(.write) && access.contains(.execute)),
       let epoch = bindings.pageTableEpoch(device: domain.group, pasid: request.pasid, process: process)
     else { return nil }
     return DevicePageRequest(

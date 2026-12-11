@@ -5,8 +5,10 @@ import TarwinMM
 import TarwinObject
 import XCTest
 
-private func access(read: Bool = false, write: Bool = false) -> GpuTranslationAccess {
-  GpuTranslationAccess(read: read, write: write, execute: false)!
+private func access(read: Bool = false, write: Bool = false, execute: Bool = false)
+  -> GpuTranslationAccess
+{
+  GpuTranslationAccess(read: read, write: write, execute: execute)!
 }
 private let page = UInt64(pageBytes)
 
@@ -20,9 +22,11 @@ final class SharedVirtualSpaceTests: XCTestCase {
       let (writable, writableHeader) = host.object()
       let (readOnly, readOnlyHeader) = host.object()
       let (copied, copiedHeader) = host.object()
+      let (code, codeHeader) = host.object(kind: .code, seal: true)
       XCTAssertNotNil(host.map(writable, at: 0))
       XCTAssertNotNil(host.map(readOnly, at: 8, .read))
       XCTAssertNotNil(host.map(copied, at: 16, private: true))
+      XCTAssertNotNil(host.map(code, at: 24, .readExecute))
       guard var space = try? host.open(client) else { return XCTFail("the space was refused") }
       XCTAssertEqual(host.iommu.attached[space.pasid], client.id, "the IOMMU was not programmed")
       XCTAssertEqual(host.domain.pointee.binding(forProcess: client.id)?.pasid, space.pasid)
@@ -44,6 +48,9 @@ final class SharedVirtualSpaceTests: XCTestCase {
         map(readOnlyHeader, at: 8, access(read: true, write: true)),
         "the device could write where the process cannot")
       XCTAssertNil(map(copiedHeader, at: 16), "a private copy stood in for the Memory object")
+      XCTAssertNil(
+        map(writableHeader, at: 1, access(execute: true)),
+        "the device could fetch where the process cannot execute")
       XCTAssertEqual(space.space.count, 0)
 
       // The allocation starts at the object's second page, which the process
@@ -56,6 +63,9 @@ final class SharedVirtualSpaceTests: XCTestCase {
         .processMapping(
           memory: writableHeader.pointee.koid, address: sharedBase + page, bytes: 2 * page))
       XCTAssertNotNil(map(readOnlyHeader, at: 8), "a read through a readable mapping")
+      XCTAssertNotNil(
+        map(codeHeader, at: 24, access(execute: true)),
+        "a fetch through the process's executable mapping")
       XCTAssertNotNil(
         space.space.resolve(gpuAddress: sharedBase + 2 * page, bytes: page, access: access(write: true)))
       XCTAssertNil(
@@ -75,7 +85,12 @@ final class SharedVirtualSpaceTests: XCTestCase {
       XCTAssertEqual(executeRequest.pageTableEpoch, writeRequest.pageTableEpoch)
       XCTAssertNotNil(host.service(pasid: space.pasid, page: 0, .deviceWrite))
       XCTAssertNotNil(host.service(pasid: space.pasid, page: 8, .deviceRead))
+      XCTAssertNotNil(host.service(pasid: space.pasid, page: 24, .execute))
+      XCTAssertNil(host.service(pasid: space.pasid, page: 0, .execute), "a fetch from a data page")
       XCTAssertNil(host.service(pasid: space.pasid, page: 8, .both), "a write to a read-only page")
+      XCTAssertNil(
+        host.request(pasid: space.pasid, page: 24, [.read, .write, .execute]),
+        "a writable-executable request was authenticated")
       XCTAssertNil(host.service(pasid: space.pasid, page: 40, .deviceRead), "an unmapped page")
       XCTAssertNil(host.service(pasid: space.pasid + 1, page: 0, .deviceRead), "an unbound PASID")
 

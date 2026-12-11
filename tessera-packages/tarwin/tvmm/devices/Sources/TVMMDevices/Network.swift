@@ -23,6 +23,7 @@ public enum VirtioNetworkFeature {
   public static let guestUso4: UInt64 = 1 << 54
   public static let guestUso6: UInt64 = 1 << 55
   public static let hostUso: UInt64 = 1 << 56
+  public static let rss: UInt64 = 1 << 60
   public static let speedDuplex: UInt64 = 1 << 63
 }
 
@@ -153,10 +154,11 @@ private struct RetainedNetworkTransmit: Equatable, Sendable {
 /// TCP/IPv4 and TCP/IPv6 receive segmentation offload with negotiated ECN
 /// marking, UDP_L4 receive segmentation split by IP family exactly as
 /// GUEST_USO4/GUEST_USO6 are, exact transmit header-length publication,
-/// mergeable receive buffers, multi-queue automatic steering,
+/// mergeable receive buffers, multi-queue automatic steering, configurable
+/// receive-side scaling with exact last-command-wins mode selection,
 /// status/announce, MAC/RX/VLAN filtering and speed/duplex reporting. It
-/// deliberately does not offer fragmentation, RSS or notification
-/// coalescing.
+/// deliberately does not offer fragmentation, hash reporting or
+/// notification coalescing.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
 
@@ -168,6 +170,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public private(set) var linkUp: Bool
   public private(set) var announceRequested: Bool
   public private(set) var activeQueuePairs: Int
+  /// The number of transmit queue pairs the driver said it may use. The
+  /// multiqueue command sets receive and transmit use together; the RSS
+  /// command's `max_tx_vq` field sets this side alone.
+  public private(set) var activeTransmitPairs: Int
   public let maximumQueuePairs: Int
   public let mtu: UInt16
   public let speed: UInt32
@@ -190,6 +196,12 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// to complete the whole packet together. Each chain is one virtio receive
   /// buffer; the descriptor elements inside it are that buffer's scatterlist.
   private var pendingReceiveBuffers: [[VirtioDescriptorChain]]
+  private var automaticSteering = VirtioNetworkAutomaticSteering()
+  /// The last accepted steering command chooses the mode. `rss` retains the
+  /// accepted key and table even if a later multiqueue command returns
+  /// receive steering to automatic mode; only device reset discards it.
+  private var steeringUsesRss = false
+  private(set) var rss: VirtioNetworkRssState?
 
   public init(
     mac: [UInt8], maximumQueuePairs: Int = 1, mtu: UInt16 = 1500,
@@ -211,7 +223,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
       | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
       | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.controlMACAddress
-      | VirtioNetworkFeature.speedDuplex
+      | VirtioNetworkFeature.rss | VirtioNetworkFeature.speedDuplex
     if maximumQueuePairs > 1 { features |= VirtioNetworkFeature.multiQueue }
     state = VirtioDeviceState(offeredFeatures: features)
     receiveQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: maximumQueuePairs)
@@ -221,6 +233,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     linkUp = true
     announceRequested = false
     activeQueuePairs = 1
+    activeTransmitPairs = 1
     self.maximumQueuePairs = maximumQueuePairs
     self.mtu = mtu
     self.speed = speed
@@ -236,6 +249,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     for i in transmitQueues.indices { transmitQueues[i].reset() }
     controlQueue.reset()
     activeQueuePairs = 1
+    activeTransmitPairs = 1
+    automaticSteering.clear()
+    steeringUsesRss = false
+    rss = nil
     promiscuous = false; allMulticast = false; allUnicast = false
     noMulticast = false; noUnicast = false; noBroadcast = false
     unicastFilter = []; multicastFilter = []; vlanFilter = []
@@ -266,6 +283,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       (VirtioNetworkFeature.guestAnnounce, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.multiQueue, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlMACAddress, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.rss, VirtioNetworkFeature.controlQueue),
     ]
     for (dependent, required) in pairs where selection & dependent != 0 && selection & required == 0 {
       throw VirtioDeviceStateError.unofferedFeature
@@ -290,10 +308,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     bytes += bytesLE16(mtu)
     bytes += bytesLE32(speed)
     bytes.append(duplex)
-    bytes.append(0) // rss_max_key_size: RSS is not offered
-    bytes += bytesLE16(0) // rss_max_indirection_table_length
-    bytes += bytesLE32(0) // supported_hash_types
-    bytes += bytesLE32(0) // supported_tunnel_types
+    bytes.append(UInt8(VirtioNetworkRssState.keyByteLimit))
+    bytes += bytesLE16(UInt16(VirtioNetworkRssState.indirectionLimit))
+    bytes += bytesLE32(VirtioNetworkRssState.supportedHashTypes)
+    bytes += bytesLE32(0) // supported_tunnel_types: tunnelling is not offered
     return bytes
   }
 
@@ -407,7 +425,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioNetworkBackend
   ) throws -> VirtioNetworkQueueResult {
-    guard queuePair >= 0 && queuePair < activeQueuePairs else {
+    guard queuePair >= 0 && queuePair < activeTransmitPairs else {
       throw VirtioNetworkError.invalidQueuePair
     }
     do {
@@ -430,6 +448,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
         // Completion failure after ownership moved cannot be retried as a
         // transmit: the link already has the packet exactly once.
         retainedTransmit[queuePair] = nil
+        automaticSteering.sent(request.packet.frame, pair: queuePair)
         let interrupt = try transmitQueues[queuePair].complete(
           request.chain, bytesWritten: 0, layout: layout, memory: memory,
           features: state.acceptedFeatures)
@@ -525,14 +544,46 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     return [packet]
   }
 
-  /// Enqueue a host frame for an automatic-steering queue pair. Packets the
-  /// active filters reject are consumed by the virtual link and never become
-  /// device-visible receive work.
+  /// Enqueue a host packet for one explicitly selected queue pair. This is
+  /// the link-level injection primitive used by tests and transports that
+  /// already resolved queue placement themselves; the normal device path is
+  /// the steering overload below. Packets the active filters reject are
+  /// consumed by the virtual link and never become device-visible receive
+  /// work.
   public mutating func enqueueReceive(_ packet: VirtioNetworkRxPacket, queuePair: Int, vlan: UInt16? = nil) {
-    guard queuePair >= 0 && queuePair < activeQueuePairs,
+    let queueLimit = steeringUsesRss ? maximumQueuePairs : activeQueuePairs
+    guard queuePair >= 0 && queuePair < queueLimit,
       acceptsForReceive(packet.frame, vlan: vlan)
     else { return }
     pendingReceive[queuePair].append(contentsOf: normalizedForReceive(packet))
+  }
+
+  /// The queue virtio's active steering mode selects for one frame. In RSS
+  /// mode a selected queue is authoritative: when it is broken the packet is
+  /// dropped rather than reclassified onto queue zero. In automatic mode a
+  /// broken remembered or fallback queue falls back exactly as the reference
+  /// steering contract permits.
+  private func steeredQueuePair(for frame: [UInt8]) -> Int? {
+    if steeringUsesRss, let rss {
+      let pair = rss.pair(for: frame)
+      guard pair >= 0 && pair < maximumQueuePairs, !receiveQueues[pair].broken
+      else { return nil }
+      return pair
+    }
+    let pair = automaticSteering.pair(for: frame, active: activeQueuePairs)
+    if pair >= 0 && pair < maximumQueuePairs, !receiveQueues[pair].broken { return pair }
+    return maximumQueuePairs > 0 && !receiveQueues[0].broken ? 0 : nil
+  }
+
+  /// Enqueue a host packet through the device's negotiated receive steering.
+  /// This is the device-visible path: automatic steering follows the flow's
+  /// last transmit queue, while an accepted RSS configuration classifies the
+  /// frame with its exact key, hash types and indirection table.
+  public mutating func enqueueReceive(_ packet: VirtioNetworkRxPacket, vlan: UInt16? = nil) {
+    guard acceptsForReceive(packet.frame, vlan: vlan),
+      let pair = steeredQueuePair(for: packet.frame)
+    else { return }
+    pendingReceive[pair].append(contentsOf: normalizedForReceive(packet))
   }
 
   /// Fill receive buffers with the packet at the head of the host link.
@@ -546,7 +597,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public mutating func processReceive(
     queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
-    guard queuePair >= 0 && queuePair < activeQueuePairs else {
+    let queueLimit = steeringUsesRss ? maximumQueuePairs : activeQueuePairs
+    guard queuePair >= 0 && queuePair < queueLimit else {
       throw VirtioNetworkError.invalidQueuePair
     }
     guard let packet = pendingReceive[queuePair].first else { return nil }
@@ -706,6 +758,55 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       let pairs = Int(le16(data[0..<2]))
       guard pairs >= 1 && pairs <= maximumQueuePairs else { break }
       activeQueuePairs = pairs
+      activeTransmitPairs = pairs
+      // Virtio's steering mode is last-command-wins whenever both automatic
+      // steering and configurable RSS are negotiated.
+      steeringUsesRss = false
+      ack = 0
+    case (4, 1):
+      guard state.acceptedFeatures & VirtioNetworkFeature.rss != 0,
+        data.count >= 12 else { break }
+      let hashTypes = le32(data[0..<4])
+      guard hashTypes & ~VirtioNetworkRssState.supportedHashTypes == 0 else { break }
+      let tableEntries = Int(le16(data[4..<6])) + 1
+      guard tableEntries <= VirtioNetworkRssState.indirectionLimit,
+        tableEntries & (tableEntries - 1) == 0,
+        data.count >= 8 + tableEntries * 2 + 3
+      else { break }
+      // `rss_rq_id` carries bits 1...16 of the receive virtqueue index as
+      // the low fifteen bits of the wire word; bit 15 is reserved. Because
+      // receive pair p is virtqueue index 2p, the wire value is p itself.
+      let encodedUnclassified = Int(le16(data[6..<8]))
+      guard encodedUnclassified & 0x8000 == 0 else { break }
+      var table: [UInt16] = []
+      table.reserveCapacity(tableEntries)
+      var queueIdentifiersValid = true
+      for index in 0..<tableEntries {
+        let at = 8 + index * 2
+        let encoded = Int(le16(data[at..<(at + 2)]))
+        if encoded & 0x8000 != 0 { queueIdentifiersValid = false }
+        table.append(UInt16(encoded & 0x7fff))
+      }
+      let transmitAt = 8 + tableEntries * 2
+      let maximumTransmit = Int(le16(data[transmitAt..<(transmitAt + 2)]))
+      let keyLength = Int(data[transmitAt + 2])
+      guard queueIdentifiersValid,
+        keyLength <= VirtioNetworkRssState.keyByteLimit,
+        data.count == transmitAt + 3 + keyLength
+      else { break }
+      let key = keyLength == 0 ? [] : Array(data[(transmitAt + 3)..<(transmitAt + 3 + keyLength)])
+      func queueUsable(_ pair: Int) -> Bool {
+        pair >= 0 && pair < maximumQueuePairs && !receiveQueues[pair].broken
+      }
+      guard queueUsable(encodedUnclassified), table.allSatisfy({ queueUsable(Int($0)) }),
+        let acceptedRss = VirtioNetworkRssState(
+          hashTypes: hashTypes, key: key, unclassifiedPair: encodedUnclassified,
+          indirection: table, maximumTransmitPairs: maximumTransmit,
+          pairLimit: maximumQueuePairs)
+      else { break }
+      rss = acceptedRss
+      activeTransmitPairs = maximumTransmit
+      steeringUsesRss = true
       ack = 0
     default:
       ack = 1

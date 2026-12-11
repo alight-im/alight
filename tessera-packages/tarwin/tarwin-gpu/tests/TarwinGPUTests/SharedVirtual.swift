@@ -66,11 +66,12 @@ final class GpuSharedVirtualTests: XCTestCase {
       else { return XCTFail("space rejected") }
       func facts(
         process: ProcessKey? = nil, memory id: UInt64? = nil, address: UInt64 = base + 0x4000,
-        bytes: UInt64 = 8192, read: Bool = true, write: Bool = false
+        bytes: UInt64 = 8192, read: Bool = true, write: Bool = false,
+        execute: Bool = false
       ) -> GpuProcessMappingFacts {
         GpuProcessMappingFacts(
           process: process ?? client.member, memory: id ?? memory.pointee.koid, address: address,
-          offset: 4096, bytes: bytes, read: read, write: write)!
+          offset: 4096, bytes: bytes, read: read, write: write, execute: execute)!
       }
       func map(
         _ mapping: GpuProcessMappingFacts, offset: UInt64 = 0, bytes: UInt64 = 4096,
@@ -102,9 +103,26 @@ final class GpuSharedVirtualTests: XCTestCase {
       XCTAssertNil(
         map(facts(read: false, write: true), access(execute: true)),
         "the device could fetch through an unreadable CPU mapping")
+      XCTAssertNil(
+        map(facts(), access(execute: true)),
+        "the device could fetch through a CPU mapping with no execute permission")
+      XCTAssertNil(
+        GpuProcessMappingFacts(
+          process: client.member, memory: memory.pointee.koid, address: base, offset: 0,
+          bytes: 4096, read: false, write: true, execute: true),
+        "a CPU mapping fact was writable and executable at once")
+      XCTAssertEqual(
+        GpuProcessMappingFacts(
+          process: client.member, memory: memory.pointee.koid, address: base, offset: 0,
+          bytes: 4096, read: true, write: false)?.execute,
+        true, "the two-permission form kept its execute-means-read meaning")
       XCTAssertNil(map(facts(), offset: 4096, bytes: 8192), "a range left its allocation")
       XCTAssertEqual(space.count, 0)
 
+      guard let executable = map(facts(execute: true), access(execute: true)) else {
+        return XCTFail("the process's executable mapping was refused")
+      }
+      XCTAssertEqual(executable.access, access(execute: true))
       guard let admitted = map(facts(), offset: 4096) else {
         return XCTFail("the process's own mapping was refused")
       }
