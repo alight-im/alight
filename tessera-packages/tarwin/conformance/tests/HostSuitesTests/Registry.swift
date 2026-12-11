@@ -798,10 +798,11 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(!swiftTestHasSkippedTests(in: "✔ Test logFilterSkipsWork() passed after 0.001 seconds."))
 }
 
-// A package's on-target probe is a `run.sh` beside its sources under the
-// package's test folder. Every one is an entry of its own, or is run by a
-// conformance script that is, so a probe a package adds cannot stay outside
-// the runner.
+// A package's on-target probe is a `run.sh` beside its sources. Most sit in
+// a probe directory below the package's test folder; a subsystem probe can
+// also live beside the subsystem it exercises, as the live recovery probe
+// does. Every one is an entry of its own, or is run by a conformance script
+// that is, so a probe a package adds cannot stay outside the runner.
 @Test func registryCoversEveryOnTargetProbeScript() throws {
   let root = tarwinRoot()
   var wired: Set<String> = []
@@ -827,13 +828,22 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   }
   for case let script as URL in enumerator where script.lastPathComponent == "run.sh" {
     let path = script.path.replacingOccurrences(of: root.path + "/", with: "")
+    let probeDirectory = script.deletingLastPathComponent().lastPathComponent
     let folders = path.split(separator: "/").dropLast(2)
     guard !path.hasPrefix("conformance/"), let folder = folders.last,
-      folder == "tests" || folder == "Tests"
+      probeDirectory.contains("Probe") || folder == "tests" || folder == "Tests"
     else { continue }
     if !wired.contains(path) { missing.append(path) }
   }
   #expect(missing.isEmpty, Comment(rawValue: missing.sorted().joined(separator: ",")))
+}
+
+@Test func liveRecoveryProbeIsWiredWithItsEmulatorRequirements() throws {
+  let entry = try #require(hostSuiteEntry(id: "probe.panic.live-recovery"))
+  #expect(
+    entry.suite == "boot-update" && entry.packagePath == "tarwin-panic/recovery/LiveRecoveryProbe"
+      && entry.filter == "run.sh" && entry.relatedCases == ["boot.recovery", "trace.crash-report"]
+      && entry.additionalSuites.isEmpty && entry.requirements == [.qemu, .timeout])
 }
 
 @Test func scriptShellFollowsTheScriptsFirstLine() {

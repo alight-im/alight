@@ -1696,6 +1696,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["trace.panic-warm-reset", "trace.stop-all"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.panic.live-recovery", suite: "boot-update",
+    path: "tarwin-panic/recovery/LiveRecoveryProbe/run.sh",
+    relatedCases: ["boot.recovery", "trace.crash-report"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.sched.aarch64", suite: "scheduling",
     path: "tarwin-sched/tests/Aarch64SchedulingProbe/run.sh",
     relatedCases: ["sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget"],
