@@ -129,26 +129,19 @@ public struct PortRingDrainBatch: Equatable, Sendable {
     self.pages = pages
     self.remaining = remaining
   }
-
-  /// The empty batch. `remaining` is answered separately by the caller when
-  /// it needs the list state without entering the memory serialization.
-  public static var empty: PortRingDrainBatch {
-    @_semantics("tarwin.context.any") get { PortRingDrainBatch(pins: 0, pages: 0, remaining: false) }
-  }
 }
 
 /// Exact evidence of one bounded memory-worker pass. A pass is one or more
 /// serialized drain batches up to its pin and page budgets. `pending` means the
 /// released-pin list was still nonempty after the pass. It is exact list
-/// evidence, not proof that no release is between its state compare-exchange
-/// and its list push: such a release has not yet performed its worker wake,
-/// so the worker's ordinary sleep/wake serialization orders that wake as the
-/// start of another pass rather than losing it.
+/// evidence. It is not proof that no release is between its state
+/// compare-exchange and its list push: such a release has not yet performed
+/// its worker wake, so the worker's ordinary sleep/wake serialization orders
+/// that wake as the start of another pass rather than losing it.
 public struct PortRingDrainPass: Equatable, Sendable {
   public let pins: Int
   public let pages: Int
-  /// Serialized drain batches entered, including one that split off no pin
-  /// because a concurrent release was still completing its list push.
+  /// Serialized drain batches entered.
   public let batches: Int
   public let pending: Bool
 
@@ -514,8 +507,8 @@ public struct PortRingPins: @unchecked Sendable {
       ).exchanged
     else { return false }
     // Only this call holds the slot between the exchange above and the push:
-    // the worker reaches it through the list alone, and takes the whole list
-    // at once, so no entry is ever seen at an address it left.
+    // the worker reaches it through the list alone and detaches an exact
+    // prefix, so no detached entry is ever followed past that prefix.
     var head = unsafe index.pointee.released.load(ordering: .relaxed)
     while true {
       unsafe slots[at].nextReleased.store(head, ordering: .relaxed)

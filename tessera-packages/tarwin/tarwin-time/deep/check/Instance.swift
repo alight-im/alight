@@ -741,6 +741,7 @@ public func checkSystemClockRefreshInstance(
   let stateStride = MemoryLayout<DeepClockRefreshCpuState>.stride
   let referenceStride = MemoryLayout<DeepClockRefreshCpuReference>.stride
   let intStride = MemoryLayout<Int>.stride
+  let expirationStride = MemoryLayout<TimerExpiration>.stride
   let stateBase = unsafe cursor.bindMemory(to: DeepClockRefreshCpuState.self, capacity: 1)
   unsafe cursor = unsafe cursor + stateStride
   let referenceBase = unsafe cursor.bindMemory(
@@ -751,6 +752,7 @@ public func checkSystemClockRefreshInstance(
   unsafe cursor = unsafe cursor + intStride
   let expirationBase = unsafe cursor.bindMemory(to: TimerExpiration.self, capacity: 1)
   let expirations = unsafe UnsafeMutableBufferPointer(start: expirationBase, count: 1)
+  unsafe cursor = unsafe cursor + expirationStride
   for index in 0..<slotCount {
     unsafe monotonicSlots.initializeElement(at: index, to: TimerSlot())
     unsafe bootSlots.initializeElement(at: index, to: TimerSlot())

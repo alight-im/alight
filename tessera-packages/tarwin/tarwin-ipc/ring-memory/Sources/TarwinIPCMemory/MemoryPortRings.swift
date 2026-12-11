@@ -13,34 +13,15 @@ public protocol PortRingMemoryGate {
   /// so it may wait for the serialization and `body` for backing storage.
   func withMemory(_ body: (borrowing MemoryComposition) -> PortRingPin) -> PortRingPin
   /// Run `body` inside the same serialization from the memory worker and
-  /// answer how many released pins it drained. The worker may wait for the
-  /// serialization; `body` unmaps and settles window translations before it
-  /// unpins their frames, exactly as `PortRingPins.drain` specifies.
-  func withMemoryDrain(_ body: (borrowing MemoryComposition) -> Int) -> Int
+  /// answer its exact drain batch. The worker may wait for the serialization;
+  /// `body` unmaps and settles window translations before it unpins their
+  /// frames, exactly as `PortRingPins.drain` specifies.
+  func withMemoryDrain(
+    _ body: (borrowing MemoryComposition) -> PortRingDrainBatch
+  ) -> PortRingDrainBatch
   /// A pin was released and waits for `PortRingPins.drain` in the memory
   /// worker. Any context: it wakes the worker and does nothing else.
   @_semantics("tarwin.context.any") func memoryNeedsDrain()
-}
-
-extension PortRingMemoryGate {
-  /// Run `body` as one memory-worker drain and carry its exact batch
-  /// evidence out through the gate's count-shaped serialization operation.
-  /// The operation is synchronous by the protocol's contract, so the local
-  /// batch is complete when the count-shaped call returns; no closure or
-  /// batch storage escapes the serialization.
-  // Invariant: `body` runs inside `withMemoryDrain` exactly once; the local
-  // is written only on that serialized edge and read after it.
-  @_semantics("tarwin.context.sleepable")
-  func withMemoryDrainBatch(
-    _ body: (borrowing MemoryComposition) -> PortRingDrainBatch
-  ) -> PortRingDrainBatch {
-    var batch = PortRingDrainBatch.empty
-    _ = withMemoryDrain { memory in
-      batch = body(memory)
-      return batch.pins
-    }
-    return batch
-  }
 }
 
 /// The memory manager's side of a ring-backed port (Tarwin §10.5 rule 1):
@@ -94,7 +75,9 @@ public struct MemoryPortRings<Gate: PortRingMemoryGate> {
   /// the drain rather than treating zero as a stable snapshot.
   @_semantics("tarwin.context.sleepable")
   public func drain() -> Int {
-    gate.withMemoryDrain { memory in pins.drain(memory: memory) }
+    gate.withMemoryDrain { memory in
+      pins.drain(memory: memory, pinLimit: .max, pageLimit: .max)
+    }.pins
   }
 
   /// Drain released pins within `pinLimit` and `pageLimit` in one entry
@@ -114,7 +97,7 @@ public struct MemoryPortRings<Gate: PortRingMemoryGate> {
     guard pinLimit > 0, pageLimit > 0 else {
       return PortRingDrainBatch(pins: 0, pages: 0, remaining: pins.needsDrain)
     }
-    return gate.withMemoryDrainBatch { memory in
+    return gate.withMemoryDrain { memory in
       pins.drain(memory: memory, pinLimit: pinLimit, pageLimit: pageLimit)
     }
   }
@@ -136,7 +119,7 @@ public struct MemoryPortRings<Gate: PortRingMemoryGate> {
   /// is explicit in the returned page count.
   ///
   /// A zero budget enters no serialization and performs no drain. A pass can
-  /// also split off an empty batch while a release is between its state
+  /// finish with `pending` false while a release is between its state
   /// compare-exchange and its list push. The release completes the push before
   /// it performs the worker wake, so the worker's ordinary sleep/wake
   /// serialization is the ordering edge that makes a later pass observe it;

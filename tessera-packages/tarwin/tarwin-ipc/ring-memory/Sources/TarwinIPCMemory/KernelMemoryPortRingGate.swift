@@ -69,7 +69,9 @@ public struct KernelMemoryPortRingGate<Lock: KernelSleepLockBackend>: PortRingMe
   /// worker believes they were reclaimed.
   // Invariant: as for `withMemory`.
   @_semantics("tarwin.context.sleepable")
-  public func withMemoryDrain(_ body: (borrowing MemoryComposition) -> Int) -> Int {
+  public func withMemoryDrain(
+    _ body: (borrowing MemoryComposition) -> PortRingDrainBatch
+  ) -> PortRingDrainBatch {
     let space = unsafe self.space
     guard
       let drained = unsafe space.pointee.serialized({

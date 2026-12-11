@@ -43,10 +43,10 @@ final class Harness {
     _modify { yield &composition.pointee }
   }
 
-  /// A Memory object of the composition, bound to a koid as a call makes it.
+  /// A Memory object of the composition, bound to `koid` as a call makes it.
   func object(
-    kind: MemoryObjectKind = .anonymous, seal: Bool = false
-  ) -> (koid: UInt64, handle: MemoryObjectHandle) {
+    koid: UInt64, kind: MemoryObjectKind = .anonymous, seal: Bool = false
+  ) -> MemoryObjectHandle {
     let handle = memory.objects.create(kind: kind, pages: objectPages)!
     if seal {
       for page in 0..<objectPages {
@@ -54,9 +54,16 @@ final class Harness {
       }
       XCTAssertTrue(memory.objects.seal(handle))
     }
+    XCTAssertTrue(memory.bind(koid: koid, object: handle, options: 0))
+    return handle
+  }
+
+  /// A Memory object of the composition, bound to a fresh test koid.
+  func object(
+    kind: MemoryObjectKind = .anonymous, seal: Bool = false
+  ) -> (koid: UInt64, handle: MemoryObjectHandle) {
     nextKoid += 1
-    XCTAssertTrue(memory.bind(koid: nextKoid, object: handle, options: 0))
-    return (nextKoid, handle)
+    return (nextKoid, object(koid: nextKoid, kind: kind, seal: seal))
   }
 
   func pin(_ koid: UInt64, _ offset: UInt64) -> (word: UnsafeMutablePointer<Atomic<UInt64>>, pin: UInt64)? {
