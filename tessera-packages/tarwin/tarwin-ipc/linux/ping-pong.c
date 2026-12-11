@@ -9,8 +9,9 @@
 //   ping-pong pipe|unix-socket|futex [--cpu N] [--warmup N] [--rounds N]
 //
 // Prints the trial as tab-separated lines; `microseconds` is the value, to
-// the picosecond, rounded down. Exits nonzero without that line when any
-// call failed.
+// the picosecond, rounded down. Exits nonzero without printing a capture when
+// any call failed, the server did not finish cleanly, or the complete capture
+// could not be written.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <inttypes.h>
@@ -127,12 +128,19 @@ static int call(enum workload workload, int in, int out, struct shared *shared, 
 }
 
 static uint64_t number(const char *text) {
-  char *end;
-  errno = 0;
-  unsigned long long value = strtoull(text, &end, 10);
-  if (errno != 0 || *end != 0 || end == text) {
+  // Measurement options use the same canonical positional decimal spelling
+  // as the capture: no sign, whitespace, grouping or empty digit string.
+  if (text[0] < '0' || text[0] > '9') {
     fprintf(stderr, "not a number: %s\n", text);
     exit(2);
+  }
+  uint64_t value = 0;
+  for (const char *at = text; *at != 0; at++) {
+    if (*at < '0' || *at > '9' || value > (UINT64_MAX - (uint64_t)(*at - '0')) / 10) {
+      fprintf(stderr, "not a number: %s\n", text);
+      exit(2);
+    }
+    value = value * 10 + (uint64_t)(*at - '0');
   }
   return value;
 }
@@ -150,7 +158,14 @@ int main(int argc, char **argv) {
   int cpu = sched_getcpu();
   uint64_t warmup = 10000, rounds = 200000;
   for (int index = 2; index + 1 < argc; index += 2) {
-    if (strcmp(argv[index], "--cpu") == 0) cpu = (int)number(argv[index + 1]);
+    if (strcmp(argv[index], "--cpu") == 0) {
+      uint64_t named = number(argv[index + 1]);
+      if (named >= CPU_SETSIZE) {
+        fprintf(stderr, "cpu outside the affinity mask: %s\n", argv[index + 1]);
+        return 2;
+      }
+      cpu = (int)named;
+    }
     else if (strcmp(argv[index], "--warmup") == 0) warmup = number(argv[index + 1]);
     else if (strcmp(argv[index], "--rounds") == 0) rounds = number(argv[index + 1]);
     else {
@@ -160,6 +175,11 @@ int main(int argc, char **argv) {
   }
   if ((argc - 2) % 2 != 0 || rounds == 0) {
     fprintf(stderr, "an option needs a value, and --rounds at least 1\n");
+    return 2;
+  }
+
+  if (cpu < 0 || cpu >= CPU_SETSIZE) {
+    fprintf(stderr, "cpu outside the affinity mask: %d\n", cpu);
     return 2;
   }
 
@@ -219,15 +239,27 @@ int main(int argc, char **argv) {
   else if (workload == over_socket) shutdown(toServer[1], SHUT_RDWR);
   else close(toServer[1]);
   int status = 0;
-  while (waitpid(server, &status, 0) < 0 && errno == EINTR) {}
+  pid_t waited = -1;
+  while ((waited = waitpid(server, &status, 0)) < 0 && errno == EINTR) {}
+  if (waited != server || failures != 0 || nanoseconds == 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0)
+    return 1;
+  unsigned __int128 picoseconds = (unsigned __int128)nanoseconds * 1000 / rounds;
+  if (picoseconds > UINT64_MAX) return 1;
 
+  // The capture is evidence only when it is complete and durable. Validate
+  // every condition before the first output byte, then make a stdio or
+  // backing-store error a failed trial rather than silently trusting a
+  // truncated canonical record.
   printf("tarwin-ipc-round-trip\tv1\n");
   printf("system\tlinux\nworkload\t%s\ncpu\t%d\nbytes\t%d\n", name, cpu, message_bytes);
   printf("warmup\t%" PRIu64 "\nrounds\t%" PRIu64 "\n", warmup, rounds);
   printf("nanoseconds\t%" PRIu64 "\nfailures\t%" PRIu64 "\n", nanoseconds, failures);
-  if (failures != 0 || nanoseconds == 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
-  unsigned __int128 picoseconds = (unsigned __int128)nanoseconds * 1000 / rounds;
   printf("microseconds\t%" PRIu64 ".%06" PRIu64 "\n", (uint64_t)(picoseconds / 1000000),
          (uint64_t)(picoseconds % 1000000));
+  if (fflush(stdout) != 0 || ferror(stdout)) {
+    fprintf(stderr, "could not write the complete capture\n");
+    return 1;
+  }
   return 0;
 }

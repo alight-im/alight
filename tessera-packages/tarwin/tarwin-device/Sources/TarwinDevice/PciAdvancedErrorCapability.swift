@@ -12,12 +12,33 @@ public enum PciAdvancedErrorArchitecture {
   public static let correctableValidBits: UInt32 = 0x0000_f1c1
   public static let uncorrectableValidBits: UInt32 = 0xffff_f030
 
+  /// Uncorrectable errors whose first-error record carries a TLP header log
+  /// whenever one is available. Completion Timeout is deliberately absent:
+  /// the architecture logs it only when the Advanced Error Capabilities and
+  /// Control dword says the function has completion-timeout logging.
+  public static let tlpLoggedUncorrectableBits: UInt32 =
+    (1 << 12) | (1 << 26) | (1 << 19) | (1 << 20) | (1 << 15) | (1 << 16)
+      | (1 << 21) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 31) | (1 << 25)
+      | (1 << 18) | (1 << 28) | (1 << 29) | (1 << 30)
+
   public static func correctableBitsAreValid(_ rawValue: UInt32) -> Bool {
     rawValue & ~correctableValidBits == 0
   }
 
   public static func uncorrectableBitsAreValid(_ rawValue: UInt32) -> Bool {
     rawValue & ~uncorrectableValidBits == 0
+  }
+
+  /// Whether the captured raw uncorrectable status means the Header Log
+  /// registers hold first-error TLP evidence. Raw status is used rather than
+  /// the unmasked driver-visible subset because masking controls reporting,
+  /// not hardware logging ownership.
+  public static func tlpIsLogged(
+    uncorrectableStatus: UInt32, capabilities: PciAdvancedErrorCapabilities
+  ) -> Bool {
+    if uncorrectableStatus & tlpLoggedUncorrectableBits != 0 { return true }
+    return uncorrectableStatus & PciUncorrectableErrors.completionTimeout.rawValue != 0
+      && capabilities.completionTimeoutLogCapable
   }
 }
 
@@ -59,6 +80,8 @@ public struct PciAdvancedErrorCapabilityFacts: Equatable, Sendable {
   public var uncorrectableSeverityOffset: UInt32 { offset + 12 }
   public var correctableStatusOffset: UInt32 { offset + 16 }
   public var correctableMaskOffset: UInt32 { offset + 20 }
+  public var advancedCapabilitiesOffset: UInt32 { offset + 24 }
+  public var headerLogOffset: UInt32 { offset + 28 }
 }
 
 /// The validated AER discovery result of one function. A valid chain with no
@@ -73,9 +96,9 @@ public struct PciAdvancedErrorConfigurationFacts: Equatable, Sendable {
 
   /// Decode AER entries in an already validated extended-capability list.
   /// `read` is a synchronous mediated little-endian dword read; nil means no
-  /// completion. Every status, mask and severity register needed by error
-  /// service is read once during the same enumeration serialization, and all
-  /// reserved bits must be zero. The dynamic values are deliberately not
+  /// completion. Every status, mask, severity and capabilities/control
+  /// register needed by error service is read once during the same enumeration serialization, and
+  /// all reserved bits must be zero. The dynamic values are deliberately not
   /// retained: error service rereads them under the PCI family's serialized
   /// configuration access when an event arrives.
   public static func decode(
@@ -102,13 +125,15 @@ public struct PciAdvancedErrorConfigurationFacts: Equatable, Sendable {
         let uncorrectableMask = read(facts.uncorrectableMaskOffset),
         let uncorrectableSeverity = read(facts.uncorrectableSeverityOffset),
         let correctableStatus = read(facts.correctableStatusOffset),
-        let correctableMask = read(facts.correctableMaskOffset)
+        let correctableMask = read(facts.correctableMaskOffset),
+        let capabilities = read(facts.advancedCapabilitiesOffset)
       else { return .failure(.malformedConfigurationRead) }
       guard PciAdvancedErrorArchitecture.uncorrectableBitsAreValid(uncorrectableStatus),
         PciAdvancedErrorArchitecture.uncorrectableBitsAreValid(uncorrectableMask),
         PciAdvancedErrorArchitecture.uncorrectableBitsAreValid(uncorrectableSeverity),
         PciAdvancedErrorArchitecture.correctableBitsAreValid(correctableStatus),
-        PciAdvancedErrorArchitecture.correctableBitsAreValid(correctableMask)
+        PciAdvancedErrorArchitecture.correctableBitsAreValid(correctableMask),
+        PciAdvancedErrorCapabilities(rawValue: capabilities) != nil
       else { return .failure(.malformedAdvancedErrorCapability) }
       discovered = facts
     }

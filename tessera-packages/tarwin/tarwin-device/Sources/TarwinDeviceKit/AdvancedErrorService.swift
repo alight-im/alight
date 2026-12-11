@@ -81,6 +81,15 @@ public struct PciAdvancedErrorService<Access: PciAdvancedErrorConfigAccess & ~Co
   /// Whether a captured sample still needs acknowledgement completion.
   public var acknowledgementPending: Bool { pendingSample != nil }
 
+  /// Apply ECRC policy through the same serialized reporter ownership. The
+  /// caller chooses enumeration, reset or recovery timing; this machine only
+  /// guarantees the exact control transaction and validated readback.
+  public mutating func applyEcrcPolicy(
+    _ policy: PciAdvancedErrorEcrcPolicy
+  ) -> PciAdvancedErrorEcrcWrite {
+    reporter.applyEcrcPolicy(policy)
+  }
+
   /// Service one root-error or function error interrupt. The interrupt owner
   /// must already have masked or otherwise serialized the hardware source;
   /// this machine does not re-enable it.

@@ -312,6 +312,70 @@ final class DirectedFaultTests: XCTestCase {
     XCTAssertEqual(client.read(object, count: 1), [77])
   }
 
+  /// Proof returned by a device owner that never ran the shared-table
+  /// closure — or ran it twice — is malformed evidence, not a publication.
+  /// The director must fail closed: no reverse-index relation is committed
+  /// for a translation that was never written, and a second well-formed
+  /// attempt still resolves the same backing afterward.
+  func testDirectedDeviceProofWithoutExactlyOneTableEditIsRefused() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      host.memory.pointee.bindDeviceMemory(device: 9, pasid: 4, ofAddressSpace: map) != nil
+    else { return XCTFail("bind") }
+
+    withDirectedFaultDirector { director in
+      let epoch = host.memory.pointee.devicePageTableEpoch(device: 9, pasid: 4, process: map) ?? 0
+      func request() -> DevicePageRequest {
+        DevicePageRequest(
+          kind: .pageRequestInterface, device: 9, pasid: 4, process: map,
+          address: base, write: true, execute: false, pageTableEpoch: epoch)
+      }
+      // Proof without the table edit: nothing may be indexed or written.
+      let skipped = host.memory.pointee.directedDeviceFault(
+        request(), translations: host.translations, director: director,
+        publishDevice: { publication, _ in
+          DirectedDevicePublicationProof(
+            consumer: publication.consumer, pageBase: publication.pageBase,
+            permission: publication.permission)
+        },
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        })
+      XCTAssertEqual(skipped?.resolution, .exception)
+      XCTAssertNil(
+        host.translation(client.process, base),
+        "proof without the shared-table edit committed a translation")
+      // Proof after two table edits is not the exactly-once joint operation.
+      let doubled = host.memory.pointee.directedDeviceFault(
+        request(), translations: host.translations, director: director,
+        publishDevice: { publication, publishSharedTable in
+          guard publishSharedTable() else { return nil }
+          _ = publishSharedTable()
+          return DirectedDevicePublicationProof(
+            consumer: publication.consumer, pageBase: publication.pageBase,
+            permission: publication.permission)
+        },
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        })
+      XCTAssertEqual(doubled?.resolution, .exception)
+      // The refused attempts consumed neither backing nor reverse-index
+      // capacity permanently: a well-formed joint publication still resolves.
+      let attempt = directedDevice(
+        host, process: map, address: base, write: true, director: director)
+      XCTAssertEqual(attempt?.resolution, .mapWritable)
+    }
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the well-formed device publication wrote no shared-table entry")
+    }
+    XCTAssertTrue(leaf.writable)
+  }
+
   /// Device restoration uses the same backing transaction as a CPU fault:
   /// the compressed frame returns before publication and the bytes visible
   /// through the shared table are exactly those written before reclamation.
@@ -338,6 +402,77 @@ final class DirectedFaultTests: XCTestCase {
       return XCTFail("directed device restoration published nothing")
     }
     XCTAssertEqual(host.load(leaf), 5)
+  }
+
+  /// MM-242 at the unbind edge: once the joint device publication is live,
+  /// the reverse index counts exactly the device consumer and its CPU
+  /// companion. Unbinding through the director cancels in-flight faults,
+  /// invalidates and drops the device consumer — but the CPU companion
+  /// relation survives, because the shared process table entry belongs to
+  /// the processor's own translation lifetime.
+  func testDirectedUnbindDropsDeviceRelationAndKeepsCPUCompanion() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      let binding = host.memory.pointee.bindDeviceMemory(device: 9, pasid: 4, ofAddressSpace: map)
+    else { return XCTFail("bind") }
+
+    withDirectedFaultDirector { director in
+      let attempt = directedDevice(
+        host, process: map, address: base, write: true, director: director)
+      XCTAssertEqual(attempt?.resolution, .mapWritable)
+      XCTAssertEqual(
+        director.shares.activeCount(), 2,
+        "device publication must index the device consumer and its CPU companion")
+      withUnsafePointer(to: director) { directorPointer in
+        XCTAssertTrue(
+          host.memory.pointee.unbindDeviceMemory(
+            binding, director: directorPointer
+          ) { device, pasid, process in
+            host.machine().invalidateDeviceTranslations(
+              device: device, pasid: pasid, base: 0, size: UInt64(1) << 47)
+          })
+      }
+      XCTAssertEqual(
+        director.shares.activeCount(), 1,
+        "unbind dropped more than the device consumer, or nothing at all")
+    }
+    XCTAssertNotNil(
+      host.translation(client.process, base),
+      "the CPU companion translation must survive the device unbind")
+  }
+
+  /// MM-242 at process teardown: the dying space's in-flight faults are
+  /// cancelled before the wholesale table and PASID invalidation, and every
+  /// consumer's reverse-index relations — CPU companion included — are
+  /// dropped with the same serialization, so frames being reused never
+  /// count a dead process's translations as backing consumers.
+  func testDirectedProcessTeardownDropsEveryConsumerRelation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      host.memory.pointee.bindDeviceMemory(device: 9, pasid: 4, ofAddressSpace: map) != nil
+    else { return XCTFail("bind") }
+
+    withDirectedFaultDirector { director in
+      let attempt = directedDevice(
+        host, process: map, address: base, write: true, director: director)
+      XCTAssertEqual(attempt?.resolution, .mapWritable)
+      XCTAssertEqual(director.shares.activeCount(), 2)
+      XCTAssertTrue(host.memory.pointee.releaseAddressSpace(map))
+      withUnsafePointer(to: director) { directorPointer in
+        KernelMemorySpace.settleDirected(
+          UnsafePointer(host.memory), machine: host.machine(), director: directorPointer)
+      }
+      XCTAssertEqual(
+        director.shares.activeCount(), 0,
+        "process teardown left reverse-index relations of the dead consumers")
+    }
+    XCTAssertNil(host.translation(client.process, base))
   }
 
   /// Scale behavior of the synchronous composition: repeated faults through

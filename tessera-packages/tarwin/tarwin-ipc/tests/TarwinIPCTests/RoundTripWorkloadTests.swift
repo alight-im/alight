@@ -188,4 +188,23 @@ final class RoundTripWorkloadTests: XCTestCase {
     XCTAssertEqual(made.count, 0)
     XCTAssertTrue(made.untouchedTail)
   }
+
+  func testCaptureWritesOnlyTheCanonicalSystemAndWorkloadTokens() {
+    let valid = RoundTripResult(rounds: 3, nanoseconds: 1, failures: 0)
+    for system in ["tarwin", "linux"] {
+      for workload in ["pipe", "unix-socket", "futex"] {
+        XCTAssertNotEqual(capture(valid, system: system, workload: workload).count, 0)
+      }
+    }
+    for system in ["", "darwin", "Tarwin", "linux\0"] {
+      let made = capture(valid, system: system)
+      XCTAssertEqual(made.count, 0)
+      XCTAssertTrue(made.untouchedTail)
+    }
+    for workload in ["", "unix", "pipe-pair", "futex\0"] {
+      let made = capture(valid, workload: workload)
+      XCTAssertEqual(made.count, 0)
+      XCTAssertTrue(made.untouchedTail)
+    }
+  }
 }

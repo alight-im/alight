@@ -101,6 +101,50 @@ final class RoundTripCaptureReadingTests: XCTestCase {
     XCTAssertEqual(measurement?.picoseconds, result.picosecondsEach)
   }
 
+  private func typedCapture(
+    _ result: RoundTripResult, system: RoundTripCaptureSystem,
+    workload: RoundTripCaptureWorkload
+  ) -> String {
+    let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 512, alignment: 1)
+    defer { output.deallocate() }
+    let count = RoundTripCapture.write(
+      result: result, system: system, workload: workload, cpu: 3, warmup: 17, into: output)
+    return String(decoding: UnsafeRawBufferPointer(rebasing: output[..<count]), as: UTF8.self)
+  }
+
+  func testTypedWriterProducesExactlyTheCanonicalRawTokenCaptures() {
+    let result = RoundTripResult(rounds: 200_000, nanoseconds: 87_400_000, failures: 0)
+    for (system, systemToken) in [(RoundTripCaptureSystem.tarwin, "tarwin"), (.linux, "linux")] {
+      for (workload, workloadToken) in [
+        (RoundTripCaptureWorkload.pipe, "pipe"), (.unixSocket, "unix-socket"), (.futex, "futex"),
+      ] {
+        let raw = linuxPipe
+          .replacingOccurrences(of: "system\tlinux", with: "system\t\(systemToken)")
+          .replacingOccurrences(of: "workload\tpipe", with: "workload\t\(workloadToken)")
+          .replacingOccurrences(of: "cpu\t2", with: "cpu\t3")
+          .replacingOccurrences(of: "warmup\t10000", with: "warmup\t17")
+        XCTAssertEqual(typedCapture(result, system: system, workload: workload), raw)
+      }
+    }
+  }
+
+  func testCaptureByteCountIsExactForEveryIdentityAndAbsentForAFailedTrial() {
+    let result = RoundTripResult(rounds: 200_000, nanoseconds: 87_400_000, failures: 0)
+    for system in [RoundTripCaptureSystem.tarwin, .linux] {
+      for workload in [RoundTripCaptureWorkload.pipe, .unixSocket, .futex] {
+        let written = typedCapture(result, system: system, workload: workload)
+        XCTAssertEqual(
+          RoundTripCapture.byteCount(
+            result: result, system: system, workload: workload, cpu: 3, warmup: 17),
+          written.utf8.count)
+      }
+    }
+    XCTAssertNil(
+      RoundTripCapture.byteCount(
+        result: RoundTripResult(rounds: 200_000, nanoseconds: 0, failures: 1),
+        system: .tarwin, workload: .pipe, cpu: 3, warmup: 17))
+  }
+
   private func measurement(
     _ picoseconds: UInt64, system: RoundTripCaptureSystem = .tarwin,
     workload: RoundTripCaptureWorkload = .pipe, warmup: UInt64 = 10, rounds: UInt64 = 1_000
@@ -143,6 +187,28 @@ final class RoundTripCaptureReadingTests: XCTestCase {
     let fasterLinux = Array(repeating: measurement(.max - 1, system: .linux), count: 10)
     XCTAssertEqual(compare(tarwin: tarwin, linux: equalLinux), .equal)
     XCTAssertEqual(compare(tarwin: tarwin, linux: fasterLinux), .greater)
+  }
+
+  func testProductOrderingMatchesAnIndependentWideProduct() {
+    func product(_ values: [UInt64]) -> UInt128 {
+      var answer: UInt128 = 1
+      for value in values { answer *= UInt128(value) }
+      return answer
+    }
+
+    // Ten values near 2^12 make a product near 2^120: wide enough to need
+    // many carry propagations while still fitting the test's independent
+    // UInt128 product exactly.
+    var measured = Array(repeating: UInt64(4_095), count: 10)
+    let baseline = Array(repeating: UInt64(4_095), count: 10)
+    measured[0] = 4_094
+    let tarwin = measured.map { measurement($0) }
+    let linux = baseline.map { measurement($0, system: .linux) }
+    let expected = product(measured) == product(baseline)
+      ? RoundTripProductOrdering.equal
+      : product(measured) < product(baseline) ? .less : .greater
+    XCTAssertEqual(compare(tarwin: tarwin, linux: linux), expected)
+    XCTAssertEqual(expected, .less)
   }
 
   func testRejectsEvidenceThatIsNotTenHomogeneousTrialsOnTheRightSides() {

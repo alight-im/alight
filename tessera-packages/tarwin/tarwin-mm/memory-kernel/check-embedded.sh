@@ -128,6 +128,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     imported "$target" TarwinMM "$root/tarwin-mm/Sources/TarwinMM"
     imported "$target" TarwinMMVirt "$root/tarwin-mm/virt/Sources/TarwinMMVirt"
     imported "$target" TarwinMMReclaim "$root/tarwin-mm/reclaim/Sources/TarwinMMReclaim"
+    imported "$target" TarwinMMVirtReclaim "$root/tarwin-mm/virt/Sources/TarwinMMVirtReclaim"
     imported "$target" TarwinMMCalls "$root/tarwin-mm/calls/Sources/TarwinMMCalls"
     held "$target"
     echo "TarwinMemoryKernel kernel profile holds: $target"

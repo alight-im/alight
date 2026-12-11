@@ -13,6 +13,8 @@ private final class AerConfigMachine {
   var refusedWrites: Set<UInt32> = []
   var keepUncorrectableBits = false
   var poisonUncorrectableReadback = false
+  var keepEcrcEnableBits = false
+  var poisonCapabilitiesReadback = false
 
   func set32(_ offset: UInt32, _ value: UInt32) {
     words[Int(offset / 4)] = value
@@ -33,6 +35,13 @@ private final class AerConfigMachine {
       }
       if offset == 0x104 && poisonUncorrectableReadback {
         words[Int(offset / 4)] |= 1
+      }
+    } else if offset == 0x118 {
+      let enables = PciAdvancedErrorCapabilities.ecrcEnableBits
+      let old = words[Int(offset / 4)]
+      words[Int(offset / 4)] = keepEcrcEnableBits ? (value & ~enables) | (old & enables) : value
+      if poisonCapabilitiesReadback {
+        words[Int(offset / 4)] |= 1 << 13
       }
     } else {
       words[Int(offset / 4)] = value
@@ -158,7 +167,7 @@ final class PciAdvancedErrorServiceTests: XCTestCase {
     guard case .success(let sample) = reporter.sample() else {
       return XCTFail("valid sample rejected")
     }
-    XCTAssertEqual(machine.reads, [0x104, 0x108, 0x10c, 0x110, 0x114])
+    XCTAssertEqual(machine.reads, [0x104, 0x108, 0x10c, 0x110, 0x114, 0x118])
     XCTAssertEqual(sample.uncorrectableStatus, .completionTimeout)
     XCTAssertEqual(sample.correctableStatus, .badTlp)
     let actions = pciAdvancedErrorActions(sample: sample)
@@ -261,6 +270,210 @@ final class PciAdvancedErrorServiceTests: XCTestCase {
       poisonedReporter.acknowledge(sample: aerSample(uncorrectableStatus: bit)),
       .malformedStatus(offset: 0x104, rawValue: 1))
   }
+
+  func testCapabilitiesValidationAndExactEcrcPolicyArithmetic() {
+    let capable = PciAdvancedErrorCapabilities(
+      rawValue: 14 | PciAdvancedErrorCapabilities.ecrcGenerationCapableBit
+        | PciAdvancedErrorCapabilities.ecrcCheckCapableBit
+        | PciAdvancedErrorCapabilities.completionTimeoutLogCapableBit)
+    XCTAssertNotNil(capable)
+    XCTAssertEqual(capable?.firstErrorPointer, 14)
+    XCTAssertEqual(
+      capable?.ecrcEnableBits(for: .enableSupported),
+      PciAdvancedErrorCapabilities.ecrcEnableBits)
+    XCTAssertEqual(capable?.ecrcEnableBits(for: .disable), 0)
+    XCTAssertNotNil(
+      PciAdvancedErrorCapabilities(
+        rawValue: PciAdvancedErrorCapabilities.tlpLoggedInFlitModeBit
+          | PciAdvancedErrorCapabilities.loggedTlpSizeMask))
+    XCTAssertNil(PciAdvancedErrorCapabilities(rawValue: 1 << 13))
+    XCTAssertNil(
+      PciAdvancedErrorCapabilities(
+        rawValue: PciAdvancedErrorCapabilities.ecrcGenerationEnableBit))
+    XCTAssertNotNil(
+      PciAdvancedErrorCapabilities(
+        rawValue: PciAdvancedErrorCapabilities.multipleHeaderRecordingCapableBit
+          | PciAdvancedErrorCapabilities.multipleHeaderRecordingEnableBit))
+    XCTAssertNil(
+      PciAdvancedErrorCapabilities(
+        rawValue: PciAdvancedErrorCapabilities.multipleHeaderRecordingEnableBit))
+
+    let validControl = PciAdvancedErrorCapabilities(rawValue: 0)!
+    let log = PciAdvancedErrorTlpLog(word0: 1, word1: 2, word2: 3, word3: 4)
+    XCTAssertNil(
+      PciAdvancedErrorSample(
+        correctableStatus: 0, correctableMask: 0,
+        uncorrectableStatus: PciUncorrectableErrors.internalError.rawValue,
+        uncorrectableMask: 0, uncorrectableSeverity: 0,
+        capabilities: validControl, tlpLog: log))
+  }
+
+  func testDiscoveryRejectsMalformedCapabilitiesAndControl() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x118, 1 << 13)
+    if case .failure(let rejection) = PciAdvancedErrorConfigurationFacts.discover(
+      read: machine.read32)
+    {
+      XCTAssertEqual(rejection, .malformedAdvancedErrorCapability)
+    } else { XCTFail("reserved capabilities/control bit accepted at discovery") }
+  }
+
+  func testSampleCapturesFirstErrorHeaderLogBeforeAcknowledgement() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.unsupportedRequest.rawValue)
+    machine.set32(0x118, 20)
+    machine.set32(0x11c, 0x4000_0001)
+    machine.set32(0x120, 0x8000_0002)
+    machine.set32(0x124, 0x0000_4003)
+    machine.set32(0x128, 0xcafe_babe)
+    var reporter = makeReporter(machine)
+    machine.reads.removeAll()
+
+    guard case .success(let sample) = reporter.sample() else {
+      return XCTFail("logged unsupported-request sample rejected")
+    }
+    XCTAssertEqual(
+      machine.reads,
+      [0x104, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128])
+    XCTAssertEqual(sample.firstError, .unsupportedRequest)
+    XCTAssertEqual(
+      sample.tlpLog,
+      PciAdvancedErrorTlpLog(
+        word0: 0x4000_0001, word1: 0x8000_0002,
+        word2: 0x0000_4003, word3: 0xcafe_babe))
+  }
+
+  func testNonloggingAndConditionalCompletionTimeoutLogReadsStopAtCapabilities() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.internalError.rawValue)
+    var reporter = makeReporter(machine)
+    machine.reads.removeAll()
+    guard case .success(let sample) = reporter.sample() else {
+      return XCTFail("non-logging internal-error sample rejected")
+    }
+    XCTAssertEqual(machine.reads, [0x104, 0x108, 0x10c, 0x110, 0x114, 0x118])
+    XCTAssertNil(sample.tlpLog)
+
+    let timeout = AerConfigMachine()
+    timeout.aer()
+    timeout.set32(0x104, PciUncorrectableErrors.completionTimeout.rawValue)
+    var timeoutReporter = makeReporter(timeout)
+    guard case .success(let timeoutSample) = timeoutReporter.sample() else {
+      return XCTFail("completion-timeout sample without log capability rejected")
+    }
+    XCTAssertNil(timeoutSample.tlpLog)
+  }
+
+  func testCompletionTimeoutLogCapabilityCausesExactLogCapture() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.completionTimeout.rawValue)
+    machine.set32(
+      0x118, 14 | PciAdvancedErrorCapabilities.completionTimeoutLogCapableBit)
+    machine.set32(0x11c, 0x1111_2222)
+    var reporter = makeReporter(machine)
+
+    guard case .success(let sample) = reporter.sample() else {
+      return XCTFail("capable completion-timeout log sample rejected")
+    }
+    XCTAssertEqual(sample.firstError, .completionTimeout)
+    XCTAssertEqual(sample.tlpLog?.word0, 0x1111_2222)
+    XCTAssertEqual(
+      machine.reads,
+      [0x104, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128])
+  }
+
+  func testDroppedCapabilitiesOrHeaderLogReadCarriesExactOffset() {
+    let droppedCapabilities = AerConfigMachine()
+    droppedCapabilities.aer()
+    droppedCapabilities.droppedReads.insert(0x118)
+    var capabilitiesReporter = makeReporter(droppedCapabilities)
+    if case .failure(let failure) = capabilitiesReporter.sample() {
+      XCTAssertEqual(failure, .readFailed(offset: 0x118))
+    } else { XCTFail("dropped capabilities read sampled") }
+
+    let droppedLog = AerConfigMachine()
+    droppedLog.aer()
+    droppedLog.set32(0x104, PciUncorrectableErrors.ecrc.rawValue)
+    droppedLog.droppedReads.insert(0x124)
+    var logReporter = makeReporter(droppedLog)
+    if case .failure(let failure) = logReporter.sample() {
+      XCTAssertEqual(failure, .readFailed(offset: 0x124))
+    } else { XCTFail("dropped header-log read sampled") }
+  }
+
+  func testEcrcEnableSupportedWritesOnlyChangedEnableBits() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(
+      0x118,
+      PciAdvancedErrorCapabilities.ecrcGenerationCapableBit
+        | PciAdvancedErrorCapabilities.ecrcCheckCapableBit)
+    var reporter = makeReporter(machine)
+    machine.writes.removeAll()
+
+    XCTAssertEqual(reporter.applyEcrcPolicy(.enableSupported), .complete)
+    XCTAssertEqual(machine.writes.map(\.offset), [0x118])
+    XCTAssertEqual(
+      machine.writes.map(\.value),
+      [PciAdvancedErrorCapabilities.ecrcGenerationCapableBit
+        | PciAdvancedErrorCapabilities.ecrcCheckCapableBit
+        | PciAdvancedErrorCapabilities.ecrcEnableBits])
+
+    machine.writes.removeAll()
+    XCTAssertEqual(reporter.applyEcrcPolicy(.disable), .complete)
+    XCTAssertEqual(
+      machine.writes.map(\.value),
+      [PciAdvancedErrorCapabilities.ecrcGenerationCapableBit
+        | PciAdvancedErrorCapabilities.ecrcCheckCapableBit])
+  }
+
+  func testEcrcPolicyIsSupportedOnlyAndIdempotentWhenAlreadyExact() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x118, PciAdvancedErrorCapabilities.ecrcCheckCapableBit)
+    var reporter = makeReporter(machine)
+
+    XCTAssertEqual(reporter.applyEcrcPolicy(.enableSupported), .complete)
+    XCTAssertEqual(
+      machine.read32(0x118)!,
+      PciAdvancedErrorCapabilities.ecrcCheckCapableBit
+        | PciAdvancedErrorCapabilities.ecrcCheckEnableBit)
+
+    machine.writes.removeAll()
+    XCTAssertEqual(reporter.applyEcrcPolicy(.enableSupported), .complete)
+    XCTAssertTrue(machine.writes.isEmpty)
+  }
+
+  func testEcrcWriteFailureMalformedReadbackAndUncertainEnableAreExact() {
+    let refused = AerConfigMachine()
+    refused.aer()
+    refused.set32(0x118, PciAdvancedErrorCapabilities.ecrcGenerationCapableBit)
+    refused.refusedWrites.insert(0x118)
+    var refusedReporter = makeReporter(refused)
+    XCTAssertEqual(
+      refusedReporter.applyEcrcPolicy(.enableSupported), .transactionFault(offset: 0x118))
+
+    let uncertain = AerConfigMachine()
+    uncertain.aer()
+    uncertain.set32(0x118, PciAdvancedErrorCapabilities.ecrcGenerationCapableBit)
+    uncertain.keepEcrcEnableBits = true
+    var uncertainReporter = makeReporter(uncertain)
+    XCTAssertEqual(
+      uncertainReporter.applyEcrcPolicy(.enableSupported), .uncertain(offset: 0x118))
+
+    let poisoned = AerConfigMachine()
+    poisoned.aer()
+    poisoned.set32(0x118, PciAdvancedErrorCapabilities.ecrcGenerationCapableBit)
+    poisoned.poisonCapabilitiesReadback = true
+    var poisonedReporter = makeReporter(poisoned)
+    XCTAssertEqual(
+      poisonedReporter.applyEcrcPolicy(.enableSupported),
+      .malformedControl(offset: 0x118, rawValue: 0x2060))
+  }
 }
 
 private func makeService(
@@ -341,6 +554,45 @@ final class PciAdvancedErrorServiceCompositionTests: XCTestCase {
     XCTAssertFalse(batch.effects.contains(.requestDriverRecovery))
   }
 
+  func testFirstErrorAndTlpLogTravelWithTheExactDriverEvent() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x104, PciUncorrectableErrors.unsupportedRequest.rawValue)
+    machine.set32(0x118, 20)
+    machine.set32(0x11c, 0x4000_0001)
+    machine.set32(0x120, 0x8000_0002)
+    machine.set32(0x124, 0x0000_4003)
+    machine.set32(0x128, 0xcafe_babe)
+    var service = makeService(machine)
+
+    let batch = service.interrupt()
+    XCTAssertEqual(batch.effects.count, 2)
+    guard case .deliverEvent(let event) = batch.effects[0] else {
+      return XCTFail("logged unsupported request did not deliver its exact event")
+    }
+    XCTAssertEqual(event.nonfatalUncorrectable, .unsupportedRequest)
+    XCTAssertEqual(event.firstError, .unsupportedRequest)
+    XCTAssertEqual(
+      event.tlpLog,
+      PciAdvancedErrorTlpLog(
+        word0: 0x4000_0001, word1: 0x8000_0002,
+        word2: 0x0000_4003, word3: 0xcafe_babe))
+    XCTAssertEqual(batch.effects[1], .requestDriverRecovery)
+  }
+
+  func testServiceExposesExactEcrcPolicyControl() {
+    let machine = AerConfigMachine()
+    machine.aer()
+    machine.set32(0x118, PciAdvancedErrorCapabilities.ecrcGenerationCapableBit)
+    var service = makeService(machine)
+
+    XCTAssertEqual(service.applyEcrcPolicy(.enableSupported), .complete)
+    XCTAssertEqual(
+      machine.writes.map(\.value),
+      [PciAdvancedErrorCapabilities.ecrcGenerationCapableBit
+        | PciAdvancedErrorCapabilities.ecrcGenerationEnableBit])
+  }
+
   func testMaskedStatusIsAcknowledgedWithoutDriverEvidence() {
     let machine = AerConfigMachine()
     machine.aer()
@@ -414,7 +666,8 @@ final class PciAdvancedErrorServiceCompositionTests: XCTestCase {
     let machine = AerConfigMachine()
     machine.aer()
     // Populate unrelated configuration dwords. AER service must still read
-    // and write only the function's five fixed sample registers and the exact
+    // only the function's fixed sample registers (plus the four header-log
+    // registers when their architectural predicate holds) and write the exact
     // captured status registers, never scan configuration space.
     for offset in stride(from: UInt32(0x200), through: 0xffc, by: 4) {
       machine.set32(offset, UInt32(offset))

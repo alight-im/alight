@@ -1,25 +1,8 @@
-/// The operating system a round-trip capture was taken on (Tarwin section
-/// 34.2). The gate compares Tarwin with the Linux comparator of the same
-/// workload; anything else is not evidence for that budget.
-public enum RoundTripCaptureSystem: Equatable {
-  case tarwin
-  case linux
-}
-
-/// The fixed workload identity of a round-trip capture. The three names are
-/// the baseline implementations of section 34.2: one pipe pair, one Unix
-/// socket pair, and the futex word pair.
-public enum RoundTripCaptureWorkload: Equatable {
-  case pipe
-  case unixSocket
-  case futex
-}
-
 /// One complete round-trip capture, parsed and cross-checked. Every value is
 /// the value the capture carries; `picoseconds` is additionally checked
 /// against `nanoseconds` and `rounds` exactly, so a truncated or edited
 /// microseconds line cannot stand for the trial's measured interval.
-public struct RoundTripCaptureMeasurement: Equatable {
+public struct RoundTripCaptureMeasurement: Equatable, Sendable {
   public var system: RoundTripCaptureSystem
   public var workload: RoundTripCaptureWorkload
   public var cpu: UInt64
@@ -50,7 +33,7 @@ public struct RoundTripCaptureMeasurement: Equatable {
 /// Ordering of the exact products of ten round-trip measurements. The
 /// products are integers in picoseconds; no floating-point or decimal
 /// rounding participates in the comparison.
-public enum RoundTripProductOrdering: Equatable {
+public enum RoundTripProductOrdering: Equatable, Sendable {
   case less
   case equal
   case greater

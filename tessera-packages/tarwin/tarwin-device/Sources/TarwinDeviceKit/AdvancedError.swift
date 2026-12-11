@@ -10,6 +10,9 @@ import TarwinDevice
 public typealias PciCorrectableErrors = TarwinDevice.PciCorrectableErrors
 public typealias PciUncorrectableErrors = TarwinDevice.PciUncorrectableErrors
 public typealias PciAdvancedErrorSample = TarwinDevice.PciAdvancedErrorSample
+public typealias PciAdvancedErrorTlpLog = TarwinDevice.PciAdvancedErrorTlpLog
+public typealias PciAdvancedErrorEcrcPolicy = TarwinDevice.PciAdvancedErrorEcrcPolicy
+public typealias PciAdvancedErrorEcrcWrite = TarwinDevice.PciAdvancedErrorEcrcWrite
 
 /// The exact unmasked errors in one delivered event. Correctable and
 /// uncorrectable errors can be signalled together; neither half is folded
@@ -18,15 +21,27 @@ public struct PciAdvancedErrorEvent: Equatable, Sendable {
   public let correctable: PciCorrectableErrors
   public let nonfatalUncorrectable: PciUncorrectableErrors
   public let fatalUncorrectable: PciUncorrectableErrors
+  /// The uncorrectable bit hardware's First Error Pointer named while the
+  /// sample was captured. Nil means the reporter evidence was synthetic or
+  /// the pointer no longer named a set valid error bit.
+  public let firstError: PciUncorrectableErrors?
+  /// The first-error TLP header bytes captured before acknowledgement.
+  /// Presence is architectural logging evidence, not another error bit; a
+  /// synthetic sample or an error class without TLP logging carries nil.
+  public let tlpLog: PciAdvancedErrorTlpLog?
 
   public init(
     correctable: PciCorrectableErrors,
     nonfatalUncorrectable: PciUncorrectableErrors,
-    fatalUncorrectable: PciUncorrectableErrors
+    fatalUncorrectable: PciUncorrectableErrors,
+    firstError: PciUncorrectableErrors? = nil,
+    tlpLog: PciAdvancedErrorTlpLog? = nil
   ) {
     self.correctable = correctable
     self.nonfatalUncorrectable = nonfatalUncorrectable
     self.fatalUncorrectable = fatalUncorrectable
+    self.firstError = firstError
+    self.tlpLog = tlpLog
   }
 }
 
@@ -66,7 +81,8 @@ public func pciAdvancedErrorActions(
   guard !correctable.isEmpty || !signalled.isEmpty else { return [] }
   let event = PciAdvancedErrorEvent(
     correctable: correctable, nonfatalUncorrectable: nonfatal,
-    fatalUncorrectable: fatal)
+    fatalUncorrectable: fatal, firstError: sample.firstError,
+    tlpLog: sample.tlpLog)
   if !fatal.isEmpty { return [.deliverEvent(event), .restartDriver] }
   if !nonfatal.isEmpty { return [.deliverEvent(event), .requestDriverRecovery] }
   return [.deliverEvent(event)]

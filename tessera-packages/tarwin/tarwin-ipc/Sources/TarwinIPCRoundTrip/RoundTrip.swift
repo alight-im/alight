@@ -152,6 +152,22 @@ public struct RoundTripResult: Equatable, Sendable {
   }
 }
 
+/// The operating system a round-trip capture was taken on (Tarwin section
+/// 34.2). The gate compares Tarwin with the Linux comparator of the same
+/// workload; anything else is not evidence for that budget.
+public enum RoundTripCaptureSystem: Equatable, Sendable {
+  case tarwin
+  case linux
+}
+
+/// The fixed workload identity of a round-trip capture. The three names are
+/// the baseline implementations of section 34.2: one pipe pair, one Unix
+/// socket pair, and the futex word pair.
+public enum RoundTripCaptureWorkload: Equatable, Sendable {
+  case pipe
+  case unixSocket
+  case futex
+}
 
 /// The canonical `.log` capture of one IPC round-trip trial. This is the
 /// Tarwin-side counterpart of the capture `linux/ping-pong.c` prints: the
@@ -232,23 +248,83 @@ public enum RoundTripCapture {
     unsafe append(output, at: &position, UInt8(ascii: "\n"))
   }
 
-  private static func tokenValid(_ token: UnsafeRawBufferPointer) -> Bool {
-    if unsafe token.isEmpty { return false }
-    for index in 0..<token.count {
-      let byte = unsafe token[index]
-      if byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\n")
-        || byte == UInt8(ascii: "\r") {
-        return false
-      }
+  private static func tokenIs(_ bytes: UnsafeRawBufferPointer, _ text: StaticString) -> Bool {
+    guard bytes.count == text.utf8CodeUnitCount else { return false }
+    for index in 0..<bytes.count {
+      let actual = unsafe bytes[index]
+      let expected = unsafe text.utf8Start[index]
+      if actual != expected { return false }
     }
     return true
   }
 
-  /// Serialize one successful trial. `system` and `workload` are raw capture
-  /// tokens (`tarwin` or `linux`; `pipe`, `unix-socket` or `futex`) without
-  /// horizontal whitespace or line endings; they are evidence metadata the
-  /// capture reader parses back exactly. `cpu` is the processor both sides were
-  /// pinned to and `warmup` the untimed rounds the measurement used.
+  /// Whether a token is one of the workload identities section 34.2 seals.
+  /// The capture is comparative evidence, not a free-form log: a differently
+  /// spelled system or workload is malformed even when it contains no
+  /// separator character.
+  private static func systemTokenValid(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    let tarwin = unsafe tokenIs(bytes, "tarwin")
+    let linux = unsafe tokenIs(bytes, "linux")
+    return tarwin || linux
+  }
+
+  private static func workloadTokenValid(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    let pipe = unsafe tokenIs(bytes, "pipe")
+    let socket = unsafe tokenIs(bytes, "unix-socket")
+    let futex = unsafe tokenIs(bytes, "futex")
+    return pipe || socket || futex
+  }
+
+  private static func systemToken(_ system: RoundTripCaptureSystem) -> StaticString {
+    system == .tarwin ? "tarwin" : "linux"
+  }
+
+  private static func workloadToken(_ workload: RoundTripCaptureWorkload) -> StaticString {
+    switch workload {
+    case .pipe: return "pipe"
+    case .unixSocket: return "unix-socket"
+    case .futex: return "futex"
+    }
+  }
+
+  /// The exact byte count of the capture a measurable trial serializes to.
+  /// The count depends on every decimal field, so fixed-storage callers use
+  /// this rather than reserving a guessed capacity. Nil is the writer's
+  /// valueless-trial answer: no capture exists for it at any capacity.
+  public static func byteCount(
+    result: RoundTripResult, system: RoundTripCaptureSystem,
+    workload: RoundTripCaptureWorkload, cpu: UInt64, warmup: UInt64
+  ) -> Int? {
+    guard let picoseconds = result.picosecondsEach else { return nil }
+    return captureByteCount(
+      picoseconds: picoseconds, systemBytes: systemToken(system).utf8CodeUnitCount,
+      workloadBytes: workloadToken(workload).utf8CodeUnitCount,
+      cpu: cpu, warmup: warmup, result: result)
+  }
+
+  private static func captureByteCount(
+    picoseconds: UInt64, systemBytes: Int, workloadBytes: Int,
+    cpu: UInt64, warmup: UInt64, result: RoundTripResult
+  ) -> Int {
+    let wholeDigits = digits(picoseconds / 1_000_000)
+    let decimalCount = wholeDigits + 7
+    // Field-name lengths include their tab and newline.
+    return 25  // capture header
+      + 8 + systemBytes  // "system\t?\n"
+      + 10 + workloadBytes  // "workload\t?\n"
+      + 5 + digits(cpu)  // "cpu\t?\n"
+      + 7 + digits(UInt64(RoundTripMessage.byteCount))  // "bytes\t?\n"
+      + 8 + digits(warmup)  // "warmup\t?\n"
+      + 8 + digits(result.rounds)  // "rounds\t?\n"
+      + 13 + digits(result.nanoseconds)  // "nanoseconds\t?\n"
+      + 10 + digits(result.failures)  // "failures\t?\n"
+      + 14 + decimalCount  // "microseconds\t?\n"
+  }
+
+  /// Serialize one successful trial. `system` is exactly `tarwin` or `linux`
+  /// and `workload` exactly `pipe`, `unix-socket` or `futex`, the evidence
+  /// metadata the capture reader parses back. `cpu` is the processor both
+  /// sides were pinned to and `warmup` the untimed rounds the measurement used.
   ///
   /// Returns the exact byte count written. A malformed metadata token,
   /// a valueless trial or insufficient output is not a partial capture: the
@@ -259,25 +335,15 @@ public enum RoundTripCapture {
     into output: UnsafeMutableRawBufferPointer
   ) -> Int {
     guard let picoseconds = result.picosecondsEach,
-      unsafe tokenValid(system), unsafe tokenValid(workload)
+      unsafe systemTokenValid(system), unsafe workloadTokenValid(workload)
     else { return 0 }
-    let wholeDigits = digits(picoseconds / 1_000_000)
-    let decimalCount = wholeDigits + 7
-
-    // Field-name lengths include their tab and newline. This fixed sum is
-    // computed before the first write, preserving the capture's
-    // write-nothing boundary.
-    let fixed = 25  // "tarwin-ipc-round-trip\tv1\n"
-      + 8 + system.count  // "system\t?\n"
-      + 10 + workload.count  // "workload\t?\n"
-      + 5 + digits(cpu)  // "cpu\t?\n"
-      + 7 + digits(UInt64(RoundTripMessage.byteCount))  // "bytes\t?\n"
-      + 8 + digits(warmup)  // "warmup\t?\n"
-      + 8 + digits(result.rounds)  // "rounds\t?\n"
-      + 13 + digits(result.nanoseconds)  // "nanoseconds\t?\n"
-      + 10 + digits(result.failures)  // "failures\t?\n"
-      + 14 + decimalCount  // "microseconds\t?\n"
+    // This fixed sum is computed before the first write, preserving the
+    // capture's write-nothing boundary.
+    let fixed = captureByteCount(
+      picoseconds: picoseconds, systemBytes: system.count, workloadBytes: workload.count,
+      cpu: cpu, warmup: warmup, result: result)
     guard output.count >= fixed else { return 0 }
+    let wholeDigits = digits(picoseconds / 1_000_000)
 
     var position = 0
     unsafe append(output, at: &position, "tarwin-ipc-round-trip\tv1\n")
@@ -309,6 +375,26 @@ public enum RoundTripCapture {
     position += 6
     unsafe append(output, at: &position, UInt8(ascii: "\n"))
     return position
+  }
+
+  private static func tokenBytes(_ text: StaticString) -> UnsafeRawBufferPointer {
+    unsafe UnsafeRawBufferPointer(start: text.utf8Start, count: text.utf8CodeUnitCount)
+  }
+
+  /// Serialize one successful trial with the system and workload identities
+  /// typed rather than supplied as unchecked bytes. This is the canonical
+  /// writer for Swift measurement code; the raw-token entry point remains
+  /// for capture-producing code that already carries validated token bytes.
+  public static func write(
+    result: RoundTripResult, system: RoundTripCaptureSystem,
+    workload: RoundTripCaptureWorkload, cpu: UInt64, warmup: UInt64,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Int {
+    let systemBytes = unsafe tokenBytes(systemToken(system))
+    let workloadBytes = unsafe tokenBytes(workloadToken(workload))
+    return unsafe write(
+      result: result, system: systemBytes, workload: workloadBytes,
+      cpu: cpu, warmup: warmup, into: output)
   }
 }
 

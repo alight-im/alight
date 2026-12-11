@@ -66,22 +66,152 @@ public struct PciUncorrectableErrors: OptionSet, Equatable, Sendable {
   }
 }
 
+/// The Advanced Error Capabilities and Control dword. The First Error
+/// Pointer and TLP-logging evidence are architecture-owned dynamic bits;
+/// ECRC generation/checking capability bits are static hardware evidence;
+/// the two enable bits are the only writable policy state this package
+/// mediates. Reserved bits reject the whole sample fail-closed. An enable
+/// bit set without its capability bit is malformed rather than meaningful
+/// policy: the architecture makes that writable state conditional on the
+/// capability being present.
+public struct PciAdvancedErrorCapabilities: Equatable, Sendable {
+  public static let firstErrorPointerMask: UInt32 = 0x0000_001f
+  public static let ecrcGenerationCapableBit: UInt32 = 1 << 5
+  public static let ecrcGenerationEnableBit: UInt32 = 1 << 6
+  public static let ecrcCheckCapableBit: UInt32 = 1 << 7
+  public static let ecrcCheckEnableBit: UInt32 = 1 << 8
+  public static let multipleHeaderRecordingCapableBit: UInt32 = 1 << 9
+  public static let multipleHeaderRecordingEnableBit: UInt32 = 1 << 10
+  public static let tlpPrefixLogPresentBit: UInt32 = 1 << 11
+  public static let completionTimeoutLogCapableBit: UInt32 = 1 << 12
+  public static let tlpLoggedInFlitModeBit: UInt32 = 1 << 18
+  public static let loggedTlpSizeMask: UInt32 = 0x00f8_0000
+  public static let validBits: UInt32 = 0x00fc_1fff
+  public static let ecrcEnableBits: UInt32 =
+    ecrcGenerationEnableBit | ecrcCheckEnableBit
+
+  public let rawValue: UInt32
+
+  public init?(rawValue: UInt32) {
+    guard rawValue & ~Self.validBits == 0 else { return nil }
+    if rawValue & Self.ecrcGenerationEnableBit != 0,
+      rawValue & Self.ecrcGenerationCapableBit == 0
+    { return nil }
+    if rawValue & Self.ecrcCheckEnableBit != 0,
+      rawValue & Self.ecrcCheckCapableBit == 0
+    { return nil }
+    if rawValue & Self.multipleHeaderRecordingEnableBit != 0,
+      rawValue & Self.multipleHeaderRecordingCapableBit == 0
+    { return nil }
+    self.rawValue = rawValue
+  }
+
+  /// The uncorrectable-error bit position hardware recorded as the first
+  /// error. It is architectural evidence only while the matching status bit
+  /// is still set; this type deliberately does not invent validity.
+  public var firstErrorPointer: UInt8 {
+    UInt8(rawValue & Self.firstErrorPointerMask)
+  }
+  public var ecrcGenerationCapable: Bool {
+    rawValue & Self.ecrcGenerationCapableBit != 0
+  }
+  public var ecrcGenerationEnabled: Bool {
+    rawValue & Self.ecrcGenerationEnableBit != 0
+  }
+  public var ecrcCheckCapable: Bool { rawValue & Self.ecrcCheckCapableBit != 0 }
+  public var ecrcCheckEnabled: Bool { rawValue & Self.ecrcCheckEnableBit != 0 }
+  public var multipleHeaderRecordingCapable: Bool {
+    rawValue & Self.multipleHeaderRecordingCapableBit != 0
+  }
+  public var multipleHeaderRecordingEnabled: Bool {
+    rawValue & Self.multipleHeaderRecordingEnableBit != 0
+  }
+  public var tlpPrefixLogPresent: Bool {
+    rawValue & Self.tlpPrefixLogPresentBit != 0
+  }
+  public var completionTimeoutLogCapable: Bool {
+    rawValue & Self.completionTimeoutLogCapableBit != 0
+  }
+  public var tlpLoggedInFlitMode: Bool {
+    rawValue & Self.tlpLoggedInFlitModeBit != 0
+  }
+  /// The architecture's encoded logged-TLP-size field in Flit mode. It is
+  /// preserved exactly rather than converted into bytes, because the size
+  /// encoding belongs to the TLP-log format rather than AER ownership.
+  public var loggedTlpSize: UInt8 {
+    UInt8((rawValue & Self.loggedTlpSizeMask) >> 19)
+  }
+
+  /// The ECRC enable state exact policy asks the hardware to hold.
+  public func ecrcEnableBits(for policy: PciAdvancedErrorEcrcPolicy) -> UInt32 {
+    switch policy {
+    case .disable: return 0
+    case .enableSupported:
+      return (ecrcGenerationCapable ? Self.ecrcGenerationEnableBit : 0)
+        | (ecrcCheckCapable ? Self.ecrcCheckEnableBit : 0)
+    }
+  }
+}
+
+/// The four Header Log dwords captured before status acknowledgement. These
+/// bytes are a TLP image or architectural zero fill; they have no reserved
+/// bits for the owner to validate away. They are meaningful only when the
+/// accompanying sample's first-error evidence says a TLP was logged.
+public struct PciAdvancedErrorTlpLog: Equatable, Sendable {
+  public let word0: UInt32
+  public let word1: UInt32
+  public let word2: UInt32
+  public let word3: UInt32
+
+  public init(word0: UInt32, word1: UInt32, word2: UInt32, word3: UInt32) {
+    self.word0 = word0
+    self.word1 = word1
+    self.word2 = word2
+    self.word3 = word3
+  }
+
+  public var isZero: Bool {
+    word0 == 0 && word1 == 0 && word2 == 0 && word3 == 0
+  }
+}
+
+/// ECRC policy the PCI family chooses for a function. This package owns the
+/// exact conditional enable arithmetic and configuration transaction; the
+/// composition owns when integrity policy is applied during enumeration or
+/// restart.
+public enum PciAdvancedErrorEcrcPolicy: Equatable, Sendable {
+  /// Enable generation and checking exactly where the corresponding
+  /// capability bit is present. Unsupported controls remain clear.
+  case enableSupported
+  /// Clear both enable controls exactly. Unsupported controls were already
+  /// clear in the validated control, so they remain clear.
+  case disable
+}
+
 /// One sampled AER state. Statuses and masks are raw dwords read under the
 /// PCI family composition's serialized configuration access; severity is the
 /// effective severity dword. Mask bit one means the corresponding error is
 /// not signalled. Reserved bits in any input reject the whole sample: they are
 /// composition or device corruption, not errors to infer meaning from.
+/// Capabilities and a TLP log are absent only in a synthetic policy sample;
+/// every reporter-produced sample carries capabilities, and carries the log
+/// exactly when the architecture says the first uncorrectable error logged a
+/// TLP.
 public struct PciAdvancedErrorSample: Equatable, Sendable {
   public let correctableStatus: PciCorrectableErrors
   public let correctableMask: PciCorrectableErrors
   public let uncorrectableStatus: PciUncorrectableErrors
   public let uncorrectableMask: PciUncorrectableErrors
   public let uncorrectableSeverity: PciUncorrectableErrors
+  public let capabilities: PciAdvancedErrorCapabilities?
+  public let tlpLog: PciAdvancedErrorTlpLog?
 
   public init?(
     correctableStatus: UInt32, correctableMask: UInt32,
     uncorrectableStatus: UInt32, uncorrectableMask: UInt32,
-    uncorrectableSeverity: UInt32
+    uncorrectableSeverity: UInt32,
+    capabilities: PciAdvancedErrorCapabilities? = nil,
+    tlpLog: PciAdvancedErrorTlpLog? = nil
   ) {
     guard let correctableStatus = PciCorrectableErrors.validated(correctableStatus),
       let correctableMask = PciCorrectableErrors.validated(correctableMask),
@@ -89,11 +219,29 @@ public struct PciAdvancedErrorSample: Equatable, Sendable {
       let uncorrectableMask = PciUncorrectableErrors.validated(uncorrectableMask),
       let uncorrectableSeverity = PciUncorrectableErrors.validated(uncorrectableSeverity)
     else { return nil }
+    guard capabilities != nil || tlpLog == nil else { return nil }
+    if let capabilities, tlpLog != nil {
+      guard PciAdvancedErrorArchitecture.tlpIsLogged(
+        uncorrectableStatus: uncorrectableStatus.rawValue, capabilities: capabilities)
+      else { return nil }
+    }
     self.correctableStatus = correctableStatus
     self.correctableMask = correctableMask
     self.uncorrectableStatus = uncorrectableStatus
     self.uncorrectableMask = uncorrectableMask
     self.uncorrectableSeverity = uncorrectableSeverity
+    self.capabilities = capabilities
+    self.tlpLog = tlpLog
+  }
+
+  /// The error bit the First Error Pointer names while that bit remains in
+  /// the captured uncorrectable status. A pointer at a clear or architecturally
+  /// undefined bit is not promoted into error evidence.
+  public var firstError: PciUncorrectableErrors? {
+    guard let capabilities else { return nil }
+    let bit = UInt32(1) << capabilities.firstErrorPointer
+    guard uncorrectableStatus.rawValue & bit != 0 else { return nil }
+    return PciUncorrectableErrors(rawValue: bit)
   }
 }
 
@@ -128,6 +276,20 @@ public enum PciAdvancedErrorAcknowledgement: Equatable, Sendable {
   case transactionFault(offset: UInt32)
   /// The acknowledgement readback itself carried reserved or undefined bits.
   case malformedStatus(offset: UInt32, rawValue: UInt32)
+}
+
+public enum PciAdvancedErrorEcrcWrite: Equatable, Sendable {
+  /// The validated control already held, or now observably holds, exactly
+  /// the enable state the policy requires.
+  case complete
+  /// The write completed but the enable bits read back differently. The
+  /// exact policy write is idempotent and may be retried.
+  case uncertain(offset: UInt32)
+  /// A configuration transaction did not complete.
+  case transactionFault(offset: UInt32)
+  /// The capabilities/control read or readback carried reserved or
+  /// architecturally inconsistent bits.
+  case malformedControl(offset: UInt32, rawValue: UInt32)
 }
 
 /// One serialized AER sampling and acknowledgement machine for one function.
@@ -172,9 +334,13 @@ public struct PciAdvancedErrorReporter<Access: PciAdvancedErrorConfigAccess & ~C
     return value
   }
 
-  /// Read one exact AER state sample. The five fixed registers are read in
-  /// architectural order under the caller's serialization. Hardware may of
-  /// course report a newer error after the sample; acknowledgement below is
+  /// Read one exact AER state sample. The five status/mask/severity
+  /// registers and Advanced Error Capabilities and Control are read in
+  /// architectural order under the caller's serialization. The four Header
+  /// Log dwords follow immediately when raw uncorrectable status and the
+  /// capability dword say first-error TLP evidence exists; no status bit can
+  /// be acknowledged before the evidence it owns has been copied. Hardware
+  /// may report a newer error after the sample; acknowledgement below is
   /// therefore limited to the captured bits and newer bits remain owned by a
   /// later sample.
   public mutating func sample() -> Result<PciAdvancedErrorSample, PciAdvancedErrorSamplingFailure> {
@@ -194,12 +360,34 @@ public struct PciAdvancedErrorReporter<Access: PciAdvancedErrorConfigAccess & ~C
       let correctableMask = try readRequired(
         capability.correctableMaskOffset,
         valid: PciAdvancedErrorArchitecture.correctableBitsAreValid)
+      let capabilitiesValue = try readRequired(
+        capability.advancedCapabilitiesOffset,
+        valid: { PciAdvancedErrorCapabilities(rawValue: $0) != nil })
+      guard let capabilities = PciAdvancedErrorCapabilities(rawValue: capabilitiesValue)
+      else {
+        return .failure(
+          .malformedRegister(
+            offset: capability.advancedCapabilitiesOffset, rawValue: capabilitiesValue))
+      }
+
+      var tlpLog: PciAdvancedErrorTlpLog?
+      if PciAdvancedErrorArchitecture.tlpIsLogged(
+        uncorrectableStatus: uncorrectableStatus, capabilities: capabilities)
+      {
+        let word0 = try readRequired(capability.headerLogOffset, valid: { _ in true })
+        let word1 = try readRequired(capability.headerLogOffset + 4, valid: { _ in true })
+        let word2 = try readRequired(capability.headerLogOffset + 8, valid: { _ in true })
+        let word3 = try readRequired(capability.headerLogOffset + 12, valid: { _ in true })
+        tlpLog = PciAdvancedErrorTlpLog(word0: word0, word1: word1, word2: word2, word3: word3)
+      }
       guard let sample = PciAdvancedErrorSample(
         correctableStatus: correctableStatus,
         correctableMask: correctableMask,
         uncorrectableStatus: uncorrectableStatus,
         uncorrectableMask: uncorrectableMask,
-        uncorrectableSeverity: uncorrectableSeverity)
+        uncorrectableSeverity: uncorrectableSeverity,
+        capabilities: capabilities,
+        tlpLog: tlpLog)
       else {
         // The per-register validation above is the same predicate the sample
         // applies, so this is unreachable evidence corruption rather than a
@@ -212,6 +400,34 @@ public struct PciAdvancedErrorReporter<Access: PciAdvancedErrorConfigAccess & ~C
     } catch {
       return .failure(error)
     }
+  }
+
+  /// Apply the PCI family's ECRC policy to the two writable enable bits of
+  /// Advanced Error Capabilities and Control. All other bits are preserved
+  /// exactly in the value written because First Error Pointer and the
+  /// logging/capability bits are architecture-owned state in the same dword.
+  /// Only the enable bits are compared after the transaction: first-error
+  /// evidence may change while the serialized owner performs the write, and
+  /// that change is newer error evidence rather than a failed ECRC control
+  /// write.
+  public mutating func applyEcrcPolicy(
+    _ policy: PciAdvancedErrorEcrcPolicy
+  ) -> PciAdvancedErrorEcrcWrite {
+    let offset = capability.advancedCapabilitiesOffset
+    guard let raw = access.read32(offset) else { return .transactionFault(offset: offset) }
+    guard let capabilities = PciAdvancedErrorCapabilities(rawValue: raw) else {
+      return .malformedControl(offset: offset, rawValue: raw)
+    }
+    let enableBits = PciAdvancedErrorCapabilities.ecrcEnableBits
+    let required = capabilities.ecrcEnableBits(for: policy)
+    guard raw & enableBits != required else { return .complete }
+    let updated = (raw & ~enableBits) | required
+    guard access.write32(offset, updated) else { return .transactionFault(offset: offset) }
+    guard let readback = access.read32(offset) else { return .transactionFault(offset: offset) }
+    guard PciAdvancedErrorCapabilities(rawValue: readback) != nil else {
+      return .malformedControl(offset: offset, rawValue: readback)
+    }
+    return readback & enableBits == required ? .complete : .uncertain(offset: offset)
   }
 
   private mutating func acknowledgeHalf(

@@ -17,13 +17,20 @@ out=${1:?usage: run.sh <output directory> [ping-pong options]}
 shift
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p "$out"
+trials=${TRIALS:-10}
+case $trials in
+    ''|*[!0-9]*|0)
+        echo "TRIALS must be a positive decimal integer" >&2
+        exit 2
+        ;;
+esac
 "${CC:-cc}" -O2 -Wall -Wextra -o "$out/ping-pong" "$here/ping-pong.c"
 
 for workload in pipe unix-socket futex; do
     key=ipc.$workload
     mkdir -p "$out/$key"
     trial=1
-    while [ "$trial" -le "${TRIALS:-10}" ]; do
+    while [ "$trial" -le "$trials" ]; do
         log=$out/$key/linux-$trial.log
         if ! "$out/ping-pong" "$workload" "$@" >"$log"; then
             echo "$key trial $trial failed; see $log" >&2

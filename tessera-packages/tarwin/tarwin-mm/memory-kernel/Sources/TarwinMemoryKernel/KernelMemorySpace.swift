@@ -1452,6 +1452,55 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     } ?? false
   }
 
+  /// `unbindDeviceMemory` for a kernel whose faults run through the section
+  /// 13.5 virt fault director (MM-242). In-flight PRI/ATS faults of both
+  /// device consumer kinds of this exact binding are cancelled before the
+  /// device layer's detach and invalidation run, so a backing operation
+  /// that re-enters afterward can never publish into the PASID being torn
+  /// down. Once the binding is gone, both consumers' exact reverse-index
+  /// relations are dropped in the same memory-owner serialization; the CPU
+  /// companion relations of the shared process table are not touched —
+  /// they belong to the processor's own translation lifetime, which
+  /// survives the unbind. If the device layer refuses the invalidation the
+  /// binding stays usable and no relation is dropped; the cancellation is
+  /// harmless because a cancelled transaction simply never publishes and
+  /// the device faults again.
+  // Invariant: `director` is the pinned coordinator of the kernel's
+  // directed fault entries, used only under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func unbindDeviceMemory(
+    _ handle: SharedVirtualBindingHandle,
+    director: UnsafePointer<VirtFaultDirector>,
+    invalidate: (UInt64, UInt32, UInt64) -> Bool
+  ) -> Bool {
+    let deviceBindingCount = unsafe deviceBindingStorage.count
+    guard deviceBindingCount != 0 else { return false }
+    return serialized {
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      var tornDevice: UInt64 = 0
+      var tornPasid: UInt32 = 0
+      var tornProcess: UInt64 = 0
+      let unbound = table.unbind(handle) { device, pasid, process in
+        _ = unsafe director.pointee.cancelFaults(
+          consumer: .devicePageRequest(device: device, pasid: pasid, addressSpace: process))
+        _ = unsafe director.pointee.cancelFaults(
+          consumer: .deviceTranslatedAccess(device: device, pasid: pasid, addressSpace: process))
+        tornDevice = device
+        tornPasid = pasid
+        tornProcess = process
+        return invalidate(device, pasid, process)
+      }
+      if unbound, tornProcess != 0 {
+        _ = unsafe director.pointee.dropConsumer(
+          .devicePageRequest(device: tornDevice, pasid: tornPasid, addressSpace: tornProcess))
+        _ = unsafe director.pointee.dropConsumer(
+          .deviceTranslatedAccess(device: tornDevice, pasid: tornPasid, addressSpace: tornProcess))
+      }
+      return unbound
+    } ?? false
+  }
+
   /// One device-fault service attempt. The attempt is nil only when the
   /// caller is not a thread that may sleep. `waitForMemory` distinguishes
   /// backing-frame exhaustion from a permission, binding or backing failure
@@ -1561,7 +1610,33 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         || space.pointee.pendingSpaces.load(ordering: .acquiring) != 0
     else { return }
     _ = unsafe space.pointee.serialized {
-      unsafe space.pointee.settleAddressSpaces(at: space, machine: machine)
+      unsafe space.pointee.settleAddressSpaces(at: space, machine: machine, director: nil)
+      unsafe space.pointee.settleObjects()
+    }
+  }
+
+  /// `settle` for a kernel whose faults run through the section 13.5 virt
+  /// fault director. `director` is the pinned coordinator the kernel's
+  /// directed fault entries use. Before one dying address space's tables
+  /// are torn down, every in-flight fault of its CPU consumer and of every
+  /// device consumer bound to it is cancelled, so a backing operation that
+  /// re-enters after teardown can never publish a translation into storage
+  /// being reused; after the wholesale CPU invalidation and each device
+  /// binding's invalidation, the consumer's exact reverse-index relations
+  /// are dropped with the same serialization as the table edits (MM-242).
+  // Invariant: `director` is pinned for the call and used only under the
+  // memory lock, the same serialization directed fault service runs in.
+  @_semantics("tarwin.context.sleepable")
+  public static func settleDirected<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace>, machine: M,
+    director: UnsafePointer<VirtFaultDirector>
+  ) where M.MemoryLock == Lock {
+    guard
+      unsafe space.pointee.pending.load(ordering: .acquiring) != 0
+        || space.pointee.pendingSpaces.load(ordering: .acquiring) != 0
+    else { return }
+    _ = unsafe space.pointee.serialized {
+      unsafe space.pointee.settleAddressSpaces(at: space, machine: machine, director: director)
       unsafe space.pointee.settleObjects()
     }
   }
@@ -1598,7 +1673,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   // Invariant: The slot was taken off the work chain by this thread, so the
   // address space and its storage are this thread's alone.
   private func settleAddressSpaces<M: MemoryCallMachine>(
-    at pointer: UnsafePointer<KernelMemorySpace>, machine: M
+    at pointer: UnsafePointer<KernelMemorySpace>, machine: M,
+    director: UnsafePointer<VirtFaultDirector>?
   ) where M.MemoryLock == Lock {
     while true {
       gate.lock()
@@ -1606,6 +1682,31 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       if slot != -1 { spaceWorkHead.store(spaceRecords[slot].next, ordering: .relaxed) }
       gate.unlock()
       guard slot != -1 else { return }
+      gate.lock()
+      let generation = spaceRecords[slot].generation
+      gate.unlock()
+      let process = UInt64(generation) << 32 | UInt64(slot + 1)
+      let deviceBindingCount = unsafe deviceBindingStorage.count
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      // MM-242: in-flight directed faults of every consumer being torn down
+      // are cancelled before any translation is invalidated. Cancellation
+      // never undoes backing work already done — a started operation still
+      // finishes its handoff — but the cancelled transaction can never
+      // publish into the tables and PASIDs being removed here. A dying
+      // space fails `slot(ofAddressSpace:)`, so no new transaction of its
+      // consumers can begin after this point either.
+      if let director {
+        _ = unsafe director.pointee.cancelFaults(consumer: .cpu(addressSpace: process))
+        if deviceBindingCount != 0 {
+          _ = table.forEachActiveBinding(process: process) { device, pasid in
+            _ = unsafe director.pointee.cancelFaults(
+              consumer: .devicePageRequest(device: device, pasid: pasid, addressSpace: process))
+            _ = unsafe director.pointee.cancelFaults(
+              consumer: .deviceTranslatedAccess(device: device, pasid: pasid, addressSpace: process))
+          }
+        }
+      }
       // No thread of the process runs again: its translations go at once,
       // so the unmapping below revokes nothing table by table. Devices
       // bound to the process's tables get the same wholesale invalidation:
@@ -1616,17 +1717,27 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       // the device layer's.
       machine.translations.addressSpaceEnded(slot: slot)
       syncTranslationTableMemory(slot: slot, translations: machine.translations)
-      let deviceBindingCount = unsafe deviceBindingStorage.count
+      if let director {
+        // The CPU context's translations are all gone. The reverse index's
+        // exact consumer relations go with them in the same serialization,
+        // including the CPU companions device publications created.
+        _ = unsafe director.pointee.dropConsumer(.cpu(addressSpace: process))
+      }
       if deviceBindingCount != 0 {
-        gate.lock()
-        let generation = spaceRecords[slot].generation
-        gate.unlock()
-        let process = UInt64(generation) << 32 | UInt64(slot + 1)
-        let table = unsafe SharedVirtualAddressingTable(
-          continuing: deviceBindingStorage, index: deviceBindingIndex)
         _ = table.dropAll(process: process) { device, pasid, _ in
-          machine.invalidateDeviceTranslations(
+          let invalidated = machine.invalidateDeviceTranslations(
             device: device, pasid: pasid, base: 0, size: UInt64(1) << UInt64(userBits))
+          if let director {
+            // This binding's ATC/PRI lifetime ends here whether or not the
+            // device context still answers: the frames are being reused
+            // either way, so neither device consumer may keep reverse-index
+            // relations that would count them as backing consumers.
+            _ = unsafe director.pointee.dropConsumer(
+              .devicePageRequest(device: device, pasid: pasid, addressSpace: process))
+            _ = unsafe director.pointee.dropConsumer(
+              .deviceTranslatedAccess(device: device, pasid: pasid, addressSpace: process))
+          }
+          return invalidated
         }
       }
       let page = spaces[slot].pageSize

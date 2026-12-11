@@ -195,8 +195,25 @@ extension KernelMemorySpace {
               consumer: consumer, pageBase: pageBase, object: object,
               objectPage: backing.page, permission: publication.permission,
               cachePolicy: liveCachePolicy, largePage: largePage)
-            if let proof = publishDevice(devicePublication, publishSharedTable) {
-              published = proof.consumer == consumer && proof.pageBase == pageBase
+            // Completion evidence is meaningful only of the joint operation
+            // it proves: the shared-table closure must have run exactly once
+            // and succeeded, with the proof echoing the same consumer, page
+            // and permission. A proof returned without the table edit — or
+            // after a failed or repeated edit — is malformed evidence, never
+            // a partial publication the director may commit.
+            var sharedPublishCalls = 0
+            var sharedPublishSucceeded = false
+            let countedPublishSharedTable = {
+              sharedPublishCalls += 1
+              if publishSharedTable() {
+                sharedPublishSucceeded = true
+                return true
+              }
+              return false
+            }
+            if let proof = publishDevice(devicePublication, countedPublishSharedTable) {
+              published = sharedPublishCalls == 1 && sharedPublishSucceeded
+                && proof.consumer == consumer && proof.pageBase == pageBase
                 && proof.permission == publication.permission
             }
           }
