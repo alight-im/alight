@@ -30,6 +30,18 @@ public enum KernelSemantics {
   public static let recursionBoundPrefix = "tarwin.recursion.bound."
 }
 
+private struct ParameterUseKey: Hashable {
+  var function: String
+  var position: Int
+}
+
+private struct ParameterForwardEdge: Hashable {
+  var caller: String
+  var callerPosition: Int
+  var callee: String
+  var calleePosition: Int
+}
+
 public struct KernelDiagnostic: Equatable, Hashable, Sendable {
   public var code: String
   public var position: SourcePosition?
@@ -993,16 +1005,148 @@ public struct KernelContextChecker {
     return result
   }
 
+  /// Entry-parameter positions carried anywhere in a value's capture or
+  /// aggregate provenance. The graph is acyclic; the identity guard keeps a
+  /// shared capture DAG linear rather than exponential.
+  private static func transitiveParameterPositions(of value: SILValue) -> Set<Int> {
+    var result = value.parameterPositions
+    var pending = value.captures + (value.elements ?? [])
+    var seen: Set<Int> = []
+    while let current = pending.popLast() {
+      if current.provenanceID >= 0, !seen.insert(current.provenanceID).inserted { continue }
+      result.formUnion(current.parameterPositions)
+      pending.append(contentsOf: current.captures)
+      if let elements = current.elements { pending.append(contentsOf: elements) }
+    }
+    return result
+  }
+
+  /// Function bodies an application may reach, including the closed-world
+  /// implementations of witness and class dispatches. Indirect erasure still
+  /// matters to context discipline; here the question is only which body the
+  /// edge can execute, so every static alternative contributes.
+  private func applicationTargetSymbols(of callee: SILValue, in function: SILFunction) -> [String] {
+    var result = Self.applicationFunctionTargets(of: callee)
+    var pending = [callee]
+    var seen: Set<Int> = []
+    while let value = pending.popLast() {
+      if value.provenanceID >= 0, !seen.insert(value.provenanceID).inserted { continue }
+      var origins = value.provenanceOrigins
+      if let indirect = value.indirectOrigin { origins.append(indirect) }
+      for origin in origins {
+        let targets: [String]
+        switch origin {
+        case .function:
+          targets = []
+        case .witness(let key, let type):
+          targets = witnessTargets(key: key, type: type, in: function)
+        case .classMethod(let key):
+          targets = program.classMethods[key] ?? []
+        case .parameter, .unknown:
+          targets = []
+        }
+        for target in targets where !result.contains(target) { result.append(target) }
+      }
+      pending.append(contentsOf: value.captures)
+      if let elements = value.elements { pending.append(contentsOf: elements) }
+    }
+    return result
+  }
+
+  /// Least fixed point of the entry parameters each function may invoke in
+  /// its dynamic extent. A direct use is an application whose callee carries
+  /// the parameter's positional provenance. Forwarding edges are exact by
+  /// argument position: when caller parameter `q` is passed as callee
+  /// parameter `i`, every use of `i` in the callee is a use of `q` in the
+  /// caller. Reverse edges keep propagation proportional to the printed
+  /// higher-order call graph rather than quadratic in module size.
+  private func invokedParameterPositions() -> [String: Set<Int>] {
+    var used: [String: Set<Int>] = [:]
+    var edges: Set<ParameterForwardEdge> = []
+    for (symbol, function) in program.functions where function.hasBody {
+      for case .apply(let callee, let arguments, _) in function.events {
+        for position in Self.transitiveParameterPositions(of: callee) {
+          used[symbol, default: []].insert(position)
+        }
+        for target in applicationTargetSymbols(of: callee, in: function) {
+          guard let targetFunction = program.functions[target] else { continue }
+          for (position, argument) in arguments.enumerated()
+          where position < targetFunction.entryParameters.count {
+            for callerPosition in Self.transitiveParameterPositions(of: argument) {
+              edges.insert(
+                ParameterForwardEdge(
+                  caller: symbol, callerPosition: callerPosition,
+                  callee: target, calleePosition: position))
+            }
+          }
+        }
+      }
+    }
+
+    var dependents: [ParameterUseKey: [ParameterForwardEdge]] = [:]
+    for edge in edges {
+      dependents[ParameterUseKey(function: edge.callee, position: edge.calleePosition), default: []]
+        .append(edge)
+    }
+    var work: [ParameterUseKey] = []
+    for (symbol, positions) in used {
+      for position in positions { work.append(ParameterUseKey(function: symbol, position: position)) }
+    }
+    while let key = work.popLast() {
+      for edge in dependents[key] ?? [] {
+        guard used[edge.caller, default: []].insert(edge.callerPosition).inserted else { continue }
+        work.append(ParameterUseKey(function: edge.caller, position: edge.callerPosition))
+      }
+    }
+    return used
+  }
+
+  /// Whether this application can execute one of `closures` because that
+  /// closure is passed at a parameter position the callee may invoke. The
+  /// caller-edge test is intentionally positional: passing a vector closure
+  /// to a different, unused function parameter is not itself vector use. A
+  /// callee whose body or parameter shape is not statically available is
+  /// fail-closed evidence, because nothing proves that it does not invoke the
+  /// function value it receives.
+  private func applicationPassesFloatingPointClosure(
+    callee: SILValue,
+    arguments: [SILValue],
+    in function: SILFunction,
+    closures: Set<String>,
+    invokedParameters: [String: Set<Int>]
+  ) -> Bool {
+    func carriesVectorClosure(_ value: SILValue) -> Bool {
+      Self.applicationFunctionTargets(of: value).contains(where: { closures.contains($0) })
+    }
+    let targets = applicationTargetSymbols(of: callee, in: function)
+    if targets.isEmpty { return arguments.contains(where: carriesVectorClosure) }
+    var unanalyzedTarget = false
+    for target in targets {
+      guard let targetFunction = program.functions[target], targetFunction.hasBody,
+        targetFunction.entryParameters.count >= arguments.count
+      else {
+        unanalyzedTarget = true
+        continue
+      }
+      let invoked = invokedParameters[target] ?? []
+      for (position, argument) in arguments.enumerated()
+      where position < targetFunction.entryParameters.count && invoked.contains(position) {
+        if carriesVectorClosure(argument) { return true }
+      }
+    }
+    return unanalyzedTarget && arguments.contains(where: carriesVectorClosure)
+  }
+
   /// Closures whose execution can use floating-point or vector state. The
   /// source-level rule lets a closure written inside `@KernelFloatingPoint`
   /// mention those types, so execution of that closure is part of the outer
   /// function's bracketed use. Direct floating-point events count whether
-  /// they are ordinary instructions or a floating-point return terminator;
-  /// unlike the enclosing function's own return edge, entering the closure is
-  /// the execution whose position in the bracket matters. Uses propagate
-  /// through statically denoted closure-to-closure applications so wrapping
-  /// the vector body in one more closure cannot move it outside the proof.
-  private static func floatingPointClosures(in program: SILProgram) -> Set<String> {
+  /// they are ordinary instructions or a floating-point return terminator.
+  /// Uses propagate through statically denoted closure applications and
+  /// through exact positional forwarding into helpers that invoke the
+  /// parameter receiving the closure; neither a forwarding closure nor a
+  /// small non-escaping helper can move vector execution outside the proof.
+  private func floatingPointClosures(invokedParameters: [String: Set<Int>]) -> Set<String> {
     var result: Set<String> = []
     var dependents: [String: Set<String>] = [:]
     for (symbol, function) in program.functions where KernelContextChecker.isClosure(function) {
@@ -1011,9 +1155,35 @@ public struct KernelContextChecker {
         switch event {
         case .floatingPoint:
           direct = true
-        case .apply(let callee, _, _):
-          for target in applicationFunctionTargets(of: callee) {
+        case .apply(let callee, let arguments, _):
+          for target in Self.applicationFunctionTargets(of: callee) {
             dependents[target, default: []].insert(symbol)
+          }
+          let targets = applicationTargetSymbols(of: callee, in: function)
+          var unanalyzedTarget = targets.isEmpty
+          for target in targets {
+            guard let targetFunction = program.functions[target], targetFunction.hasBody,
+              targetFunction.entryParameters.count >= arguments.count
+            else {
+              unanalyzedTarget = true
+              continue
+            }
+            let invoked = invokedParameters[target] ?? []
+            for (position, argument) in arguments.enumerated()
+            where position < targetFunction.entryParameters.count && invoked.contains(position) {
+              for dependency in Self.applicationFunctionTargets(of: argument)
+              where dependency != symbol {
+                dependents[dependency, default: []].insert(symbol)
+              }
+            }
+          }
+          if unanalyzedTarget {
+            for argument in arguments {
+              for dependency in Self.applicationFunctionTargets(of: argument)
+              where dependency != symbol {
+                dependents[dependency, default: []].insert(symbol)
+              }
+            }
           }
         case .reference, .sleepingFlags:
           break
@@ -1022,9 +1192,6 @@ public struct KernelContextChecker {
       if direct { result.insert(symbol) }
     }
 
-    // One reverse edge is recorded per application target, so propagation is
-    // proportional to the printed closure-call graph rather than rescanning
-    // the whole module once per forwarding closure.
     var work = Array(result)
     while let target = work.popLast() {
       for dependent in dependents[target] ?? [] where result.insert(dependent).inserted {
@@ -1041,14 +1208,15 @@ public struct KernelContextChecker {
   /// after a restore, or some path returns while a save remains unrestored.
   /// Merges keep every reaching state rather than choosing one; a violation
   /// on any feasible control-flow path is a violation of the function.
-  private static func floatingPointBracketObservation(
+  private func floatingPointBracketObservation(
     of function: SILFunction,
     saves: Set<String>,
     restores: Set<String>,
-    floatingPointClosures: Set<String>
+    floatingPointClosures: Set<String>,
+    invokedParameters: [String: Set<Int>]
   ) -> FloatingPointBracketObservation {
     func invokedBracketTarget(of callee: SILValue) -> String? {
-      invokedFunctionTarget(of: callee)
+      Self.invokedFunctionTarget(of: callee)
     }
 
     var observation = FloatingPointBracketObservation()
@@ -1080,8 +1248,12 @@ public struct KernelContextChecker {
       switch event {
       case .reference:
         return state
-      case .apply(let callee, _, _):
-        if applicationFunctionTargets(of: callee).contains(where: { floatingPointClosures.contains($0) }) {
+      case .apply(let callee, let arguments, _):
+        if Self.applicationFunctionTargets(of: callee).contains(where: { floatingPointClosures.contains($0) })
+          || applicationPassesFloatingPointClosure(
+            callee: callee, arguments: arguments, in: function,
+            closures: floatingPointClosures, invokedParameters: invokedParameters)
+        {
           switch state {
           case .beforeSave:
             observation.useBeforeSave = true
@@ -1210,7 +1382,8 @@ public struct KernelContextChecker {
         work.append(target)
       }
     }
-    let closuresUsingFloatingPoint = Self.floatingPointClosures(in: program)
+    let invokedParameters = invokedParameterPositions()
+    let closuresUsingFloatingPoint = floatingPointClosures(invokedParameters: invokedParameters)
     var result: [KernelDiagnostic] = []
     for symbol in program.order {
       guard let function = program.functions[symbol], function.hasBody else { continue }
@@ -1234,9 +1407,10 @@ public struct KernelContextChecker {
           ))
         continue
       }
-      let bracket = Self.floatingPointBracketObservation(
+      let bracket = floatingPointBracketObservation(
         of: function, saves: saves, restores: restores,
-        floatingPointClosures: closuresUsingFloatingPoint)
+        floatingPointClosures: closuresUsingFloatingPoint,
+        invokedParameters: invokedParameters)
       if !bracket.sawSave {
         result.append(
           KernelDiagnostic(

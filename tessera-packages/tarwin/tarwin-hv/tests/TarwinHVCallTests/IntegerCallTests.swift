@@ -636,6 +636,59 @@ private func writeContext(
   }
 }
 
+@Test func aarch64ScalableVectorSetTransfersMachineLengthState() throws {
+  let configuration = try #require(
+    ArmScalableVectorConfiguration(maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 128))
+  let count = ArmScalableVectorState.wordCount(configuration: configuration)
+  let vector = ArmScalableVectorState.activeVectorImageRange(configuration: configuration)
+  let za = try #require(ArmScalableVectorState.zaImageRange(configuration: configuration))
+  withFixture(.aarch64, userWords: count) { p, name, _ in
+    // Selector seven is unavailable until the aarch64 backing supplies both
+    // the storage and the machine-fixed length evidence.
+    call(get, name, &p, selector: 7, count: UInt64(count), error: 10)
+    call(get, name, &p, selector: 7, count: UInt64(count - 1), error: 10)
+
+    var backing = [UInt64](repeating: 0, count: count)
+    backing.withUnsafeMutableBufferPointer { storage in
+      // The stopped vCPU begins at architectural reset; the restore below
+      // atomically changes it into streaming mode with ZA active.
+      ArmScalableVectorState.reset(into: storage, configuration: configuration)
+      p.context.armScalableVector = storage.baseAddress
+      p.context.armScalableConfiguration = configuration
+
+      call(get, name, &p, selector: 7, count: UInt64(count))
+      #expect(p.context.memory[vector.lowerBound / 8] == 16)
+      #expect(p.context.memory[za.lowerBound / 8] == 0)
+      #expect(p.context.memory[ArmScalableVectorState.svcr] == 0)
+
+      // Payload data migrates bit for bit across the mode transition. The
+      // first z byte begins at byte 64 of the canonical image; byte offset
+      // 96 of the whole surface is therefore word twelve.
+      for index in 0..<count { p.context.memory[index] = 0 }
+      p.context.memory[vector.lowerBound / 8] = 16
+      p.context.memory[za.lowerBound / 8] = 16
+      p.context.memory[ArmScalableVectorState.zcr] = 0
+      p.context.memory[ArmScalableVectorState.smcr] = ArmScalableVectorState.smcrEZT0
+      p.context.memory[12] = 0x1122_3344_5566_7788
+      p.context.memory[ArmScalableVectorState.svcr] = 3
+      call(set, name, &p, selector: 7, count: UInt64(count))
+      #expect(storage[12] == 0x1122_3344_5566_7788)
+      #expect(storage[ArmScalableVectorState.svcr] == 3)
+
+      // A length word disagreeing with machine evidence is malformed input;
+      // the transactional call leaves the whole installed image untouched.
+      p.context.memory[vector.lowerBound / 8] = 32
+      call(set, name, &p, selector: 7, count: UInt64(count), error: 1)
+      #expect(storage[12] == 0x1122_3344_5566_7788)
+      #expect(storage[vector.lowerBound / 8] == 16)
+
+      // Once offered, the exact machine-fixed width is enforced before the
+      // caller's buffer is pinned.
+      call(get, name, &p, selector: 7, count: UInt64(count - 1), error: 1)
+    }
+  }
+}
+
 @Test func aarch64InterruptControllerSetTransfersTheRedistributorSlice() throws {
   withFixture(.aarch64, userWords: ArmGicv3CpuState.wordCount) { p, name, _ in
     // Without a vGIC backing the selector is unavailable; with one its

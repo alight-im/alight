@@ -40,10 +40,12 @@
 // above the encoding's VLMAX is not a state vsetvl produces, and reserved
 // bits have no meaning to preserve.
 extension GuestRegisterSet {
-  /// rv64 only: the length-variable vector-unit state. rv64.base includes
+  /// On rv64, the length-variable vector-unit state. rv64.base includes
   /// RVV, so this surface exists independently of the optional vector-crypto
   /// closure. Sets 4, 5 and 6 remain the extended, interrupt-file and scalar
-  /// floating-point surfaces. The word count of this set is machine
+  /// floating-point surfaces. Selector seven is architecture-specific and
+  /// names aarch64's separate scalable-vector surface on aarch64. The word
+  /// count of this set is machine
   /// evidence rather than an architecture constant, so
   /// the backing answers it through `registerSetWordCount` before any
   /// caller buffer is validated.

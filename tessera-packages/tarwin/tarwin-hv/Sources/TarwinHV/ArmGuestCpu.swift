@@ -122,12 +122,37 @@ public protocol ArmProcessor {
   /// refused, so false is hardware/context inconsistency rather than a guest
   /// validation result.
   mutating func loadSystem(from words: UnsafeBufferPointer<UInt64>) -> Bool
-  /// Capture or install the complete 130-word AdvSIMD/floating-point image
+  /// Capture or install the complete 66-word AdvSIMD/floating-point image
   /// of register set six. The implementation may use the hardware's lazy
   /// vector machinery internally, but the stopped image it reports is always
   /// the architectural non-lazy register contents.
   mutating func captureVector(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
   mutating func loadVector(from words: UnsafeBufferPointer<UInt64>) -> Bool
+  /// Capture or install register set seven, the machine-fixed scalable-vector
+  /// image. `configuration` carries the machine's exact maximum-length
+  /// evidence and `words.count` the machine-fixed word count. Canonical image
+  /// bytes use the layout validated by `ArmScalableVectorState`; lazy SVE/SME
+  /// storage is internal to the implementation, while the stopped image is always
+  /// the architectural register contents. The default refuses the surface:
+  /// a machine exposing SVE2 needs both directions before its complete
+  /// stopped state can be captured or restored.
+  mutating func captureScalableVector(
+    into words: UnsafeMutableBufferPointer<UInt64>,
+    configuration: ArmScalableVectorConfiguration
+  ) -> Bool
+  mutating func loadScalableVector(
+    from words: UnsafeBufferPointer<UInt64>, configuration: ArmScalableVectorConfiguration
+  ) -> Bool
+}
+
+extension ArmProcessor {
+  public mutating func captureScalableVector(
+    into words: UnsafeMutableBufferPointer<UInt64>,
+    configuration: ArmScalableVectorConfiguration
+  ) -> Bool { false }
+  public mutating func loadScalableVector(
+    from words: UnsafeBufferPointer<UInt64>, configuration: ArmScalableVectorConfiguration
+  ) -> Bool { false }
 }
 
 /// Immutable machine facts of one aarch64 virtual CPU.
@@ -153,6 +178,12 @@ public struct ArmGuestConfiguration: Sendable {
   public var stealTimeRecord: UInt64
   /// The instruction-set groups the machine was created with.
   public var features: ArmGuestFeatures
+  /// Machine-fixed scalable-vector maximum-length evidence. It is present
+  /// exactly when `features` offers SVE2; a nonzero streaming maximum is
+  /// present exactly when it offers SME2. These bounds size register set
+  /// seven; the guest's current ZCR/SMCR lengths are architectural state
+  /// inside that register image.
+  public var scalableVector: ArmScalableVectorConfiguration?
   /// True when stage-two translations are tagged with VMIDs. Entry is then
   /// possible only through the allocator-taking `run` overload; the older
   /// overload fails closed rather than inventing a machine-wide translation
@@ -162,7 +193,8 @@ public struct ArmGuestConfiguration: Sendable {
   public init(
     index: Int, cpuCount: Int, physicalBits: UInt8, listRegisterCount: Int,
     counterHz: UInt64, counterOffset: UInt64, clockOrigin: UInt64,
-    stealTimeRecord: UInt64 = 0, features: ArmGuestFeatures = .all, vmid: Bool = false
+    stealTimeRecord: UInt64 = 0, features: ArmGuestFeatures = .all, vmid: Bool = false,
+    scalableVector: ArmScalableVectorConfiguration? = nil
   ) {
     self.index = index
     self.cpuCount = cpuCount
@@ -173,6 +205,7 @@ public struct ArmGuestConfiguration: Sendable {
     self.clockOrigin = clockOrigin
     self.stealTimeRecord = stealTimeRecord
     self.features = features
+    self.scalableVector = scalableVector
     self.vmid = vmid
   }
 }
@@ -249,6 +282,11 @@ public struct ArmGuestCpu {
         || (configuration.stealTimeRecord & 63 == 0
           && configuration.stealTimeRecord >> UInt64(configuration.physicalBits) == 0)
     else { return nil }
+    let scalable = configuration.scalableVector
+    guard !configuration.features.contains(.sme2) || configuration.features.contains(.sve2),
+      configuration.features.contains(.sve2) == (scalable != nil),
+      configuration.features.contains(.sme2) == (scalable?.streaming == true)
+    else { return nil }
     self.configuration = configuration
     self.registers = registers
     self.spEL1 = spEL1
@@ -298,7 +336,7 @@ public struct ArmGuestCpu {
     return controller.highestInterrupt(for: configuration.index) != nil
   }
 
-  // MARK: Stopped context transfer (register sets 4 and 6)
+  // MARK: Stopped context transfer (register sets 4, 6 and 7)
 
   /// True when `words` can be installed as this vCPU's extended state. In
   /// addition to the machine-independent architecture validation, the Arm
@@ -383,6 +421,37 @@ public struct ArmGuestCpu {
     precondition(words.count == ArmVectorState.wordCount)
     guard !completion.owed, !failed, ArmVectorState.valid(words) else { return false }
     return p.loadVector(from: words)
+  }
+
+  /// True when `words` is this machine's restorable scalable-vector image.
+  public func validScalableVector(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
+    guard let configuration = configuration.scalableVector else { return false }
+    return ArmScalableVectorState.valid(words, configuration: configuration)
+  }
+
+  /// Capture register set seven, the machine-fixed scalable-vector state.
+  /// The surface is absent on machines without SVE2; a machine with SVE2
+  /// whose processor port lacks either direction fails closed rather than
+  /// reporting a partial stopped state.
+  public mutating func captureScalableVector<P: ArmProcessor>(
+    _ p: inout P, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    guard let configuration = configuration.scalableVector else { return false }
+    precondition(words.count == ArmScalableVectorState.wordCount(configuration: configuration))
+    return !completion.owed && !failed
+      && p.captureScalableVector(into: words, configuration: configuration)
+  }
+
+  /// Install a validated scalable-vector image atomically at the processor
+  /// boundary. Validation is repeated here because direct kernel callers
+  /// share the syscall contract: false changes no architectural state.
+  @discardableResult
+  public mutating func loadScalableVector<P: ArmProcessor>(
+    _ p: inout P, from words: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    guard let configuration = configuration.scalableVector else { return false }
+    guard !completion.owed, !failed, validScalableVector(words) else { return false }
+    return p.loadScalableVector(from: words, configuration: configuration)
   }
 
   /// Resume the stolen-time account from the restored guest record once the

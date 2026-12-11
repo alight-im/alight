@@ -17,6 +17,14 @@ private func validArm(
   }
 }
 
+private func validArmScalable(
+  _ storage: [UInt64], configuration: ArmScalableVectorConfiguration
+) -> Bool {
+  storage.withUnsafeBufferPointer {
+    ArmScalableVectorState.valid($0, configuration: configuration)
+  }
+}
+
 private func validRV(
   _ storage: [UInt64], physicalBits: UInt8 = 40, sv57: Bool = false, stimecmp: Bool = true,
   pmm: Bool = false, pmm16: Bool = false, asidBits: UInt8 = 0
@@ -167,17 +175,21 @@ private func validX64(_ storage: [UInt64]) -> Bool {
 // MARK: - aarch64 set 6
 
 @Test func armVectorStateRoundTripsEveryRegisterLane() {
+  #expect(ArmVectorState.byteCount == 528)
+  #expect(ArmVectorState.wordCount * 8 == ArmVectorState.byteCount)
+  #expect(ArmVectorState.fpcr == 64)
+  #expect(ArmVectorState.fpsr == 65)
   var storage = words(ArmVectorState.wordCount)
   for register in 0..<32 {
-    for lane in 0..<4 {
-      storage[register * 4 + lane] = UInt64(register) << 32 | UInt64(lane)
+    for lane in 0..<2 {
+      storage[register * 2 + lane] = UInt64(register) << 32 | UInt64(lane)
     }
   }
   #expect(
     storage.withUnsafeBufferPointer { ArmVectorState.valid($0) })
   // Lane addressing is the architectural little-endian 64-bit order.
-  #expect(ArmVectorState.laneRange(register: 0) == 0..<4)
-  #expect(ArmVectorState.laneRange(register: 31) == 124..<128)
+  #expect(ArmVectorState.laneRange(register: 0) == 0..<2)
+  #expect(ArmVectorState.laneRange(register: 31) == 62..<64)
   #expect(ArmVectorState.laneRange(register: 32) == nil)
   #expect(ArmVectorState.laneRange(register: -1) == nil)
 }
@@ -189,7 +201,7 @@ private func validX64(_ storage: [UInt64]) -> Bool {
   }
   #expect(valid())
   // Every defined FPCR control is accepted.
-  storage[ArmVectorState.fpcr] = 0x0788_9f07
+  storage[ArmVectorState.fpcr] = 0x07c8_9f07
   #expect(valid())
   // Bit 18 has no meaning in the architecture.
   storage[ArmVectorState.fpcr] = 1 << 18
@@ -200,6 +212,184 @@ private func validX64(_ storage: [UInt64]) -> Bool {
   #expect(valid())
   storage[ArmVectorState.fpsr] = 1 << 8
   #expect(!valid())
+}
+
+// MARK: - aarch64 set 7
+
+@Test func armScalableVectorConfigurationIsExactArchitecturalLengthEvidence() {
+  #expect(ArmScalableVectorConfiguration(maximumVectorLengthBits: 128) != nil)
+  #expect(ArmScalableVectorConfiguration(maximumVectorLengthBits: 2048) != nil)
+  #expect(ArmScalableVectorConfiguration(maximumVectorLengthBits: 127) == nil)
+  #expect(ArmScalableVectorConfiguration(maximumVectorLengthBits: 192) == nil)
+  #expect(ArmScalableVectorConfiguration(maximumVectorLengthBits: 4096) == nil)
+  #expect(
+    ArmScalableVectorConfiguration(maximumVectorLengthBits: 256, maximumStreamingVectorLengthBits: 128) != nil)
+  #expect(
+    ArmScalableVectorConfiguration(maximumVectorLengthBits: 256, maximumStreamingVectorLengthBits: 96) == nil)
+}
+
+@Test func armScalableVectorSurfaceHasMachineFixedCanonicalSectionLayout() {
+  let sveOnly = ArmScalableVectorConfiguration(maximumVectorLengthBits: 128)!
+  #expect(ArmScalableVectorState.activeVectorImageRange(configuration: sveOnly) == 32..<648)
+  #expect(ArmScalableVectorState.zaImageRange(configuration: sveOnly) == nil)
+  #expect(ArmScalableVectorState.wordCount(configuration: sveOnly) == 81)
+
+  let sme = ArmScalableVectorConfiguration(
+    maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 128)!
+  // Non-streaming and streaming images are alternative representations of
+  // the same z/p lane in one fixed vector area. The ZA area is also fixed;
+  // mode bits decide whether its bytes are canonical state or reserved zero.
+  #expect(ArmScalableVectorState.activeVectorImageRange(configuration: sme) == 32..<648)
+  #expect(ArmScalableVectorState.zaImageRange(configuration: sme) == 648..<1032)
+  #expect(ArmScalableVectorState.wordCount(configuration: sme) == 129)
+  #expect(ArmScalableVectorState.maximumWordCount(configuration: sme) == 129)
+
+  // Independent machine maxima size one fixed surface; the vector area uses
+  // the larger alternative lane image and the ZA area the streaming maximum.
+  let independent = ArmScalableVectorConfiguration(
+    maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 256)!
+  #expect(
+    ArmScalableVectorState.activeVectorImageRange(configuration: independent) == 32..<1184)
+  #expect(ArmScalableVectorState.zaImageRange(configuration: independent) == 1184..<2336)
+  #expect(ArmScalableVectorState.wordCount(configuration: independent) == 292)
+
+  // A wider non-streaming machine length changes the machine-sized surface;
+  // it is never a per-call buffer choice.
+  let wider = ArmScalableVectorConfiguration(maximumVectorLengthBits: 256)!
+  #expect(ArmScalableVectorState.wordCount(configuration: wider) == 149)
+}
+
+@Test func armScalableVectorResetAndValidationFollowTheCanonicalImages() {
+  let configuration = ArmScalableVectorConfiguration(
+    maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 128)!
+  var storage = words(ArmScalableVectorState.wordCount(configuration: configuration))
+  storage.withUnsafeMutableBufferPointer {
+    ArmScalableVectorState.reset(into: $0, configuration: configuration)
+  }
+  #expect(validArmScalable(storage, configuration: configuration))
+  #expect(storage[ArmScalableVectorState.svcr] == 0)
+  #expect(storage[ArmScalableVectorState.zcr] == 0)
+  #expect(storage[ArmScalableVectorState.smcr] == ArmScalableVectorState.smcrEZT0)
+
+  // Both architectural SVCR mode bits are state; reserved bits are not.
+  storage[ArmScalableVectorState.svcr] = ArmScalableVectorState.zaEnabled
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage[ArmScalableVectorState.svcr] = 4
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage[ArmScalableVectorState.svcr] = 0
+
+  // The active canonical image must agree with the current ZCR length exactly.
+  let vector = ArmScalableVectorState.activeVectorImageRange(configuration: configuration)
+  let za = ArmScalableVectorState.zaImageRange(configuration: configuration)!
+  #expect(storage[vector.lowerBound / 8] == 16)
+  storage[vector.lowerBound / 8] = 32
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage[vector.lowerBound / 8] = 16
+
+  // Reserved canonical header bytes and padding fail closed; z/p payload
+  // bytes themselves are arbitrary architectural data.
+  storage[vector.lowerBound / 8 + 1] = 1
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage[vector.lowerBound / 8 + 1] = 0
+  storage.withUnsafeMutableBytes { bytes in
+    bytes[vector.lowerBound
+      + ArmScalableVectorState.nonStreamingImageBytes(vectorLengthBytes: 16)] = 1
+  }
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage.withUnsafeMutableBytes { bytes in
+    bytes[vector.lowerBound
+      + ArmScalableVectorState.nonStreamingImageBytes(vectorLengthBytes: 16)] = 0
+    bytes[vector.lowerBound + 64] = 0xa5
+  }
+  #expect(validArmScalable(storage, configuration: configuration))
+
+  // Inactive ZA has no matrix state. Every byte of its fixed area must be
+  // reserved zero rather than a preserved stale matrix.
+  storage[za.lowerBound / 8] = 16
+  #expect(!validArmScalable(storage, configuration: configuration))
+}
+
+@Test func armScalableVectorStreamingAndZaSectionsFollowTheirModes() {
+  let configuration = ArmScalableVectorConfiguration(
+    maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 128)!
+  var storage = words(ArmScalableVectorState.wordCount(configuration: configuration))
+  storage[ArmScalableVectorState.svcr] = 3
+  storage[ArmScalableVectorState.zcr] = 0
+  storage[ArmScalableVectorState.smcr] = ArmScalableVectorState.smcrEZT0
+  let vector = ArmScalableVectorState.activeVectorImageRange(configuration: configuration)
+  let za = ArmScalableVectorState.zaImageRange(configuration: configuration)!
+  storage[vector.lowerBound / 8] = 16
+  storage[za.lowerBound / 8] = 16
+  #expect(validArmScalable(storage, configuration: configuration))
+
+  // Streaming payload and ZA/ZT0 payload are architectural data. In this
+  // mode the streaming canonical image is shorter than the non-streaming
+  // form, so the remaining vector-area tail is padding.
+  storage.withUnsafeMutableBytes { bytes in
+    bytes[vector.lowerBound + 64] = 0x31
+    bytes[za.upperBound - 8] = 0x71
+    bytes[vector.lowerBound
+      + ArmScalableVectorState.streamingImageBytes(vectorLengthBytes: 16)] = 1
+  }
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage.withUnsafeMutableBytes { bytes in
+    bytes[vector.lowerBound
+      + ArmScalableVectorState.streamingImageBytes(vectorLengthBytes: 16)] = 0
+  }
+  #expect(validArmScalable(storage, configuration: configuration))
+
+  // Clearing ZA while its bytes remain present is not a representation of
+  // inactive state: the transition zero-fills the matrix architecturally.
+  storage[ArmScalableVectorState.svcr] = ArmScalableVectorState.streamingMode
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage[ArmScalableVectorState.svcr] = 3
+
+  // Both canonical length headers must agree with control state, including
+  // the ZA image whose matrix size is the streaming vector length.
+  storage[za.lowerBound / 8] = 32
+  #expect(!validArmScalable(storage, configuration: configuration))
+}
+
+@Test func armScalableVectorCurrentLengthsAreGuestStateBoundedByMachineMaxima() {
+  let configuration = ArmScalableVectorConfiguration(maximumVectorLengthBits: 256)!
+  var storage = words(ArmScalableVectorState.wordCount(configuration: configuration))
+  storage.withUnsafeMutableBufferPointer {
+    ArmScalableVectorState.reset(into: $0, configuration: configuration)
+  }
+  #expect(storage[ArmScalableVectorState.zcr] == 1)
+  #expect(validArmScalable(storage, configuration: configuration))
+
+  // A 128-bit current ZCR length is architecturally selectable on a
+  // 256-bit machine. The canonical image and control word must agree, and
+  // all bytes belonging to the wider maximum-length form remain padding.
+  let vector = ArmScalableVectorState.activeVectorImageRange(configuration: configuration)
+  storage[ArmScalableVectorState.zcr] = 0
+  storage[vector.lowerBound / 8] = 16
+  #expect(validArmScalable(storage, configuration: configuration))
+
+  // Lengths above implementation evidence and reserved control bits are not
+  // virtualizable state.
+  storage[ArmScalableVectorState.zcr] = 2
+  storage[vector.lowerBound / 8] = 48
+  #expect(!validArmScalable(storage, configuration: configuration))
+  storage[ArmScalableVectorState.zcr] = 1 << 4
+  #expect(!validArmScalable(storage, configuration: configuration))
+}
+
+@Test func armScalableVectorWithoutSmeHasNoStreamingOrMatrixState() {
+  let configuration = ArmScalableVectorConfiguration(maximumVectorLengthBits: 128)!
+  var storage = words(ArmScalableVectorState.wordCount(configuration: configuration))
+  storage.withUnsafeMutableBufferPointer {
+    ArmScalableVectorState.reset(into: $0, configuration: configuration)
+  }
+  #expect(validArmScalable(storage, configuration: configuration))
+  storage[ArmScalableVectorState.svcr] = ArmScalableVectorState.streamingMode
+  #expect(!validArmScalable(storage, configuration: configuration))
+
+  // The SVE-only surface ends after its fixed vector area. Extra words
+  // cannot be interpreted as inactive streaming or matrix state.
+  let extra = words(storage.count + 1)
+  #expect(!validArmScalable(extra, configuration: configuration))
 }
 
 // MARK: - rv64 set 4

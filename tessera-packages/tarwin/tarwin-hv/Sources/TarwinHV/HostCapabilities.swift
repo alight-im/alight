@@ -59,6 +59,14 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
   /// machine-wide answer because the RVA23 baseline still exposes disabled
   /// and PMLEN=7 exactly.
   public let rv64PointerMask16: Bool
+  /// Maximum implemented non-streaming aarch64 SVE vector length in bits,
+  /// or zero when the processor has no coherent SVE length evidence. The
+  /// value is a maximum rather than fixed-width evidence: every architectural
+  /// 128-bit-granular length up to it is exact after a write/read witness.
+  public let arm64SVEVectorLengthBits: UInt16
+  /// Maximum implemented aarch64 SME streaming vector length in bits, or
+  /// zero when SME2 or coherent length evidence is absent.
+  public let arm64SMEStreamingVectorLengthBits: UInt16
 
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool,
@@ -66,7 +74,8 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
     addressBits: UInt64, cpuFeatures: UInt64,
     nestedArchitecture: NestedArchitecture? = nil,
     rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64ASIDBits: UInt8 = 0,
-    rv64PointerMask16: Bool = false
+    rv64PointerMask16: Bool = false,
+    arm64SVEVectorLengthBits: UInt16 = 0, arm64SMEStreamingVectorLengthBits: UInt16 = 0
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -80,6 +89,8 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
     self.rv64VectorUnit = rv64VectorUnit
     self.rv64ASIDBits = rv64ASIDBits
     self.rv64PointerMask16 = rv64PointerMask16
+    self.arm64SVEVectorLengthBits = arm64SVEVectorLengthBits
+    self.arm64SMEStreamingVectorLengthBits = arm64SMEStreamingVectorLengthBits
   }
 }
 
@@ -109,6 +120,12 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
 ///   architectural behavior rather than state width, so a machine that cannot
 ///   prove it everywhere simply does not expose that mode; the mandatory
 ///   disabled and PMLEN=7 modes remain exact.
+/// - aarch64 SVE and SME streaming lengths are minima of exact maximum
+///   implemented lengths. Unlike rv64's fixed machine width, the architecture
+///   makes every 128-bit-granular length up to that maximum selectable, so a
+///   narrower machine-wide maximum remains exact on wider processors. Zero
+///   or malformed evidence means the corresponding feature cannot be admitted
+///   even if its independent CPU-feature bit survived the conjunction.
 /// - `nestedConfidential` is the combination's isolation evidence, itself
 ///   conjuncted, and only when both modes survive their own intersections;
 ///   independent support for an unusable combination is not a capability.
@@ -141,6 +158,12 @@ public func composeGuestCapabilities(
   var vectorUnitUniform = true
   var asidBits = first.rv64ASIDBits <= 16 ? first.rv64ASIDBits : 0
   var pointerMask16 = first.rv64PointerMask16
+  var sveLengthBits =
+    ArmScalableVectorConfiguration.validVectorLengthBits(first.arm64SVEVectorLengthBits)
+    ? first.arm64SVEVectorLengthBits : 0
+  var smeLengthBits =
+    ArmScalableVectorConfiguration.validVectorLengthBits(first.arm64SMEStreamingVectorLengthBits)
+    ? first.arm64SMEStreamingVectorLengthBits : 0
   var index = 1
   while index < processors.count {
     let processor = processors[index]
@@ -160,6 +183,14 @@ public func composeGuestCapabilities(
     let processorASIDBits = processor.rv64ASIDBits <= 16 ? processor.rv64ASIDBits : 0
     asidBits = processorASIDBits < asidBits ? processorASIDBits : asidBits
     pointerMask16 = pointerMask16 && processor.rv64PointerMask16
+    let processorSVE =
+      ArmScalableVectorConfiguration.validVectorLengthBits(processor.arm64SVEVectorLengthBits)
+      ? processor.arm64SVEVectorLengthBits : 0
+    let processorSME =
+      ArmScalableVectorConfiguration.validVectorLengthBits(processor.arm64SMEStreamingVectorLengthBits)
+      ? processor.arm64SMEStreamingVectorLengthBits : 0
+    sveLengthBits = processorSVE < sveLengthBits ? processorSVE : sveLengthBits
+    smeLengthBits = processorSME < smeLengthBits ? processorSME : smeLengthBits
     index += 1
   }
   let machineNestedArchitecture = nested && nestedArchitectureConsistent
@@ -173,5 +204,7 @@ public func composeGuestCapabilities(
     addressBits: addressBits, cpuFeatures: cpuFeatures,
     nestedArchitecture: machineNestedArchitecture,
     rv64VectorUnit: vectorUnitUniform ? vectorUnit : nil,
-    rv64ASIDBits: asidBits, rv64PointerMask16: pointerMask16)
+    rv64ASIDBits: asidBits, rv64PointerMask16: pointerMask16,
+    arm64SVEVectorLengthBits: sveLengthBits,
+    arm64SMEStreamingVectorLengthBits: smeLengthBits)
 }

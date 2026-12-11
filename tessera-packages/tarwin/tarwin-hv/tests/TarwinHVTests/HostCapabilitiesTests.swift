@@ -9,7 +9,8 @@ private func evidence(
   addressBits: UInt64 = 48, cpuFeatures: UInt64 = .max,
   nestedArchitecture: NestedArchitecture? = nil,
   rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64ASIDBits: UInt8 = 0,
-  rv64PointerMask16: Bool = false
+  rv64PointerMask16: Bool = false,
+  arm64SVEVectorLengthBits: UInt16 = 0, arm64SMEStreamingVectorLengthBits: UInt16 = 0
 ) -> ProcessorVirtualizationEvidence {
   ProcessorVirtualizationEvidence(
     stageTwo: stageTwo, interruptController: interruptController,
@@ -17,7 +18,9 @@ private func evidence(
     nestedConfidentialIsolation: isolation, addressBits: addressBits, cpuFeatures: cpuFeatures,
     nestedArchitecture: nestedArchitecture ?? (nested ? .x64VMX : nil),
     rv64VectorUnit: rv64VectorUnit, rv64ASIDBits: rv64ASIDBits,
-    rv64PointerMask16: rv64PointerMask16)
+    rv64PointerMask16: rv64PointerMask16,
+    arm64SVEVectorLengthBits: arm64SVEVectorLengthBits,
+    arm64SMEStreamingVectorLengthBits: arm64SMEStreamingVectorLengthBits)
 }
 
 private func compose(
@@ -88,6 +91,69 @@ func rv64ASIDWidthComposesToTheNarrowestValidMachineContract() {
     evidence(rv64ASIDBits: 16), evidence(rv64ASIDBits: 0),
   ]).rv64ASIDBits == 0)
   #expect(compose([evidence(rv64ASIDBits: 17)]).rv64ASIDBits == 0)
+}
+
+@Test
+func aarch64ScalableVectorLengthsComposeToTheirNarrowestValidMaximum() {
+  let capabilities = compose([
+    evidence(arm64SVEVectorLengthBits: 512, arm64SMEStreamingVectorLengthBits: 256),
+    evidence(arm64SVEVectorLengthBits: 256, arm64SMEStreamingVectorLengthBits: 512),
+  ])
+  #expect(capabilities.arm64SVEVectorLengthBits == 256)
+  #expect(capabilities.arm64SMEStreamingVectorLengthBits == 256)
+
+  // Zero is absence of evidence, not the architectural minimum. Malformed
+  // granularity likewise fails closed rather than becoming a length the
+  // control register cannot encode exactly.
+  #expect(
+    compose([
+      evidence(arm64SVEVectorLengthBits: 512), evidence(),
+    ]).arm64SVEVectorLengthBits == 0)
+  #expect(
+    compose([
+      evidence(arm64SVEVectorLengthBits: 192),
+    ]).arm64SVEVectorLengthBits == 0)
+}
+
+@Test
+func aarch64VectorFeatureAdmissionRequiresCoherentLengthEvidence() {
+  func host(sveBits: UInt16, smeBits: UInt16 = 0) -> GuestCapabilities {
+    GuestCapabilities(
+      stageTwo: true, interruptController: true, architecturalTimer: true,
+      nested: false, confidential: false, attestation: false, nestedConfidential: false,
+      addressBits: 40, cpuFeatures: ArmGuestFeatures.all.rawValue,
+      arm64SVEVectorLengthBits: sveBits, arm64SMEStreamingVectorLengthBits: smeBits)
+  }
+  func configuration(_ features: ArmGuestFeatures) -> VirtualMachineConfiguration {
+    VirtualMachineConfiguration(
+      architecture: .aarch64, interruptController: .vGicv3Its, addressBits: 40,
+      cpuFeatures: features.rawValue, nested: false, confidential: false)!
+  }
+
+  #expect(
+    admitGuest(host(sveBits: 256), configuration(.sve2), true, true, 0) == .ok)
+  // The independent feature conjunction can survive while the state sizing
+  // evidence is absent or malformed; the complete feature still cannot be
+  // admitted because its register surface would have no exact width.
+  #expect(
+    admitGuest(host(sveBits: 0), configuration(.sve2), true, true, 0)
+      == .featureUnavailable)
+  #expect(
+    admitGuest(host(sveBits: 192), configuration(.sve2), true, true, 0)
+      == .featureUnavailable)
+  #expect(
+    admitGuest(host(sveBits: 256, smeBits: 256), configuration([.sve2, .sme2]), true, true, 0)
+      == .ok)
+  let admitted = ArmScalableVectorConfiguration(
+    admittedFeatures: [.sve2, .sme2], host: host(sveBits: 256, smeBits: 128))
+  #expect(admitted?.maximumVectorLengthBits == 256 && admitted?.maximumStreamingVectorLengthBits == 128)
+  #expect(
+    ArmScalableVectorConfiguration(admittedFeatures: .sve2, host: host(sveBits: 0)) == nil)
+  #expect(
+    admitGuest(host(sveBits: 256), configuration([.sve2, .sme2]), true, true, 0)
+      == .featureUnavailable)
+  // A machine that does not offer the feature does not need the evidence.
+  #expect(admitGuest(host(sveBits: 0), configuration(.mte2), true, true, 0) == .ok)
 }
 
 @Test

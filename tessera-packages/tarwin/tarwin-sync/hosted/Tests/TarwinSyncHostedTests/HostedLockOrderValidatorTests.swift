@@ -104,19 +104,21 @@ final class HostedLockOrderValidatorTests: XCTestCase {
       var unbound: Bool
     }
 
-    let worker: @Sendable (UInt64) -> BindingOutcome = { thread in
-      guard order.bindCurrentThread(thread) else {
+    let bound = DispatchSemaphore(value: 0)
+    let workerHeld = DispatchSemaphore(value: 0)
+    let workerRelease = DispatchSemaphore(value: 0)
+    let worker = runHostedOrderAsync { () -> BindingOutcome in
+      guard order.bindCurrentThread(52) else {
         return BindingOutcome(context: nil, depthAfterUnlock: nil, unbound: false)
       }
       let context = order.currentContext()
-      let deadline = Date().addingTimeInterval(2)
-      while order.boundContextCount < 2, Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.0001)
-      }
+      bound.signal()
       let outer = KernelSpinLock(class: LockClass(40))
       let inner = KernelSpinLock(class: LockClass(41))
       outer.lock()
       inner.lock()
+      workerHeld.signal()
+      _ = workerRelease.wait(timeout: .now() + 2)
       inner.unlock()
       outer.unlock()
       let depth = order.withValidator { validator in
@@ -127,23 +129,38 @@ final class HostedLockOrderValidatorTests: XCTestCase {
         unbound: order.unbindCurrentThread())
     }
 
-    let first = runHostedOrderAsync { worker(51) }
-    let second = runHostedOrderAsync { worker(52) }
-    guard let firstOutcome = finishHostedOrder(first),
-      let secondOutcome = finishHostedOrder(second)
-    else { return }
+    XCTAssertTrue(order.bindCurrentThread(51))
+    let mainContext = order.currentContext()
+    XCTAssertEqual(bound.wait(timeout: .now() + 2), .success)
+    XCTAssertEqual(order.boundContextCount, 2)
+    XCTAssertEqual(workerHeld.wait(timeout: .now() + 2), .success)
 
-    XCTAssertNotNil(firstOutcome.context)
-    XCTAssertNotNil(secondOutcome.context)
-    XCTAssertNotEqual(firstOutcome.context, secondOutcome.context)
-    XCTAssertEqual(firstOutcome.depthAfterUnlock, 0)
-    XCTAssertEqual(secondOutcome.depthAfterUnlock, 0)
-    XCTAssertTrue(firstOutcome.unbound)
-    XCTAssertTrue(secondOutcome.unbound)
+    // Both dense contexts are live and the worker is inside its nested
+    // critical section while the main thread executes the same class order in
+    // independent lock instances. Main-thread participation avoids depending
+    // on Dispatch creating two concurrent workers in a small test process.
+    let outer = KernelSpinLock(class: LockClass(40))
+    let inner = KernelSpinLock(class: LockClass(41))
+    outer.lock()
+    inner.lock()
+    inner.unlock()
+    outer.unlock()
+    order.withValidator { validator in
+      XCTAssertEqual(mainContext.map { validator.heldDepth(context: $0) } ?? -1, 0)
+    }
+    workerRelease.signal()
+    XCTAssertTrue(order.unbindCurrentThread())
+
+    guard let workerOutcome = finishHostedOrder(worker) else { return }
+    XCTAssertNotNil(mainContext)
+    XCTAssertNotNil(workerOutcome.context)
+    XCTAssertNotEqual(mainContext, workerOutcome.context)
+    XCTAssertEqual(workerOutcome.depthAfterUnlock, 0)
+    XCTAssertTrue(workerOutcome.unbound)
     order.withValidator { validator in
       XCTAssertTrue(validator.hasEdge(outer: 40, nested: 41))
-      XCTAssertEqual(validator.heldDepth(context: firstOutcome.context!), 0)
-      XCTAssertEqual(validator.heldDepth(context: secondOutcome.context!), 0)
+      XCTAssertEqual(mainContext.map { validator.heldDepth(context: $0) } ?? -1, 0)
+      XCTAssertEqual(workerOutcome.context.map { validator.heldDepth(context: $0) } ?? -1, 0)
     }
     XCTAssertEqual(order.boundContextCount, 0)
   }
@@ -157,12 +174,18 @@ final class HostedLockOrderValidatorTests: XCTestCase {
       HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
     defer { order.close() }
 
+    let ownerBound = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
     let bound = runHostedOrderAsync { () -> Bool in
-      guard order.bindCurrentThread(61) else { return false }
+      guard order.bindCurrentThread(61) else {
+        ownerBound.signal()
+        return false
+      }
+      ownerBound.signal()
       _ = release.wait(timeout: .now() + 2)
       return order.unbindCurrentThread()
     }
+    XCTAssertEqual(ownerBound.wait(timeout: .now() + 2), .success)
     struct Probe: Sendable { var duplicateAccepted: Bool }
     let probe = runHostedOrderAsync { () -> Probe in
       Probe(duplicateAccepted: order.bindCurrentThread(61))

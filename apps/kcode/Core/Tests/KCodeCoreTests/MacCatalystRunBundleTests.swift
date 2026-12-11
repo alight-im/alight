@@ -71,6 +71,38 @@ struct MacCatalystRunBundleTests {
     #expect(!SwiftPMDriver.usesApplicationRunBundle(for: host))
   }
 
+  @Test func runBundleMetadataUsesThePackageInfoKlistUnlessTheRequestOverridesIt() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-run-metadata-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try Data(
+      """
+      <?xml version="1.0" encoding="UTF-8"?>
+      <klist version="1">
+      <dict>
+          <string key="BundleIdentifier">im.alight.harmony.catalyst</string>
+          <string key="Version">4.2</string>
+          <number key="BuildNumber">18</number>
+      </dict>
+      </klist>
+      """.utf8
+    ).write(to: root.appending(path: "Info.klist"))
+
+    let metadata = try SwiftPMDriver.applicationBundleMetadata(for: BuildRequest(package: root))
+    #expect(metadata.identifier == "im.alight.harmony.catalyst")
+    #expect(metadata.version == "4.2")
+    #expect(metadata.buildNumber == "18")
+
+    var explicit = BuildRequest(package: root)
+    explicit.applicationBundleIdentifier = "explicit.Harmony"
+    explicit.applicationVersion = "9.0"
+    explicit.applicationBuildNumber = "99"
+    let overridden = try SwiftPMDriver.applicationBundleMetadata(for: explicit)
+    #expect(overridden.identifier == "explicit.Harmony")
+    #expect(overridden.version == "9.0")
+    #expect(overridden.buildNumber == "99")
+  }
+
   @Test func installCopiesTheExecutableAndWritesSceneApplicationMetadata() throws {
     let root = scratchRoot("kcode-catalyst-bundle")
     defer {

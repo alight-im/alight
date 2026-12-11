@@ -37,6 +37,7 @@ private struct ReplayArmProcessor: ArmProcessor {
   var vpeCurrentPendingBase: UInt64 = 0
   var vpeParkReadback: UInt64 = 0
   var vpeParkFails = false
+  var scalableVector: [UInt64]?
 
   mutating func read(_ field: UInt32) -> UInt64 { fields[field] ?? 0 }
 
@@ -120,6 +121,29 @@ private struct ReplayArmProcessor: ArmProcessor {
     for index in words.indices { fields[UInt32(0x2000 + index)] = words[index] }
     return true
   }
+
+  mutating func captureScalableVector(
+    into words: UnsafeMutableBufferPointer<UInt64>,
+    configuration: ArmScalableVectorConfiguration
+  ) -> Bool {
+    if scalableVector == nil {
+      scalableVector = [UInt64](repeating: 0, count: words.count)
+      scalableVector!.withUnsafeMutableBufferPointer {
+        ArmScalableVectorState.reset(into: $0, configuration: configuration)
+      }
+    }
+    guard let scalableVector, scalableVector.count == words.count else { return false }
+    for index in words.indices { words[index] = scalableVector[index] }
+    return true
+  }
+
+  mutating func loadScalableVector(
+    from words: UnsafeBufferPointer<UInt64>, configuration: ArmScalableVectorConfiguration
+  ) -> Bool {
+    scalableVector = [UInt64](repeating: 0, count: words.count)
+    for index in words.indices { scalableVector![index] = words[index] }
+    return true
+  }
 }
 
 private func oneCpuGic() -> VGicv3 {
@@ -173,7 +197,9 @@ private final class ArmFixture {
     let configuration = ArmGuestConfiguration(
       index: 0, cpuCount: 1, physicalBits: 40, listRegisterCount: 4,
       counterHz: 24_000_000, counterOffset: 0, clockOrigin: 0,
-      stealTimeRecord: stealRecord, vmid: vmid)
+      stealTimeRecord: stealRecord, vmid: vmid,
+      scalableVector: ArmScalableVectorConfiguration(
+        maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 128))
     cpu = ArmGuestCpu(configuration: configuration, registers: registers, spEL1: sp)!
     processor = ReplayArmProcessor(
       traps: traps, deviceBase: deviceBase, record: record, recordAddress: stealRecord)
@@ -714,4 +740,86 @@ private func vpeTarget(cpu: UInt32, redistributor: UInt64) -> GICv4VpeTarget {
     fixture.cpu.captureVector(&fixture.processor, into: $0)
   })
   #expect(vectorOut == vector)
+}
+
+@Test func armGuestConfigurationRequiresScalableEvidenceCoherentWithFeatures() {
+  let registers = UnsafeMutablePointer<UInt64>.allocate(capacity: ArmGuestCpu.registerWords)
+  let sp = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+  registers.initialize(repeating: 0, count: ArmGuestCpu.registerWords)
+  sp.initialize(to: 0)
+  defer {
+    registers.deallocate()
+    sp.deallocate()
+  }
+  let scalable = ArmScalableVectorConfiguration(
+    maximumVectorLengthBits: 128, maximumStreamingVectorLengthBits: 128)
+  func configuration(
+    _ features: ArmGuestFeatures, _ vector: ArmScalableVectorConfiguration?
+  ) -> ArmGuestConfiguration {
+    ArmGuestConfiguration(
+      index: 0, cpuCount: 1, physicalBits: 40, listRegisterCount: 4,
+      counterHz: 24_000_000, counterOffset: 0, clockOrigin: 0,
+      features: features, scalableVector: vector)
+  }
+  func cpu(
+    _ features: ArmGuestFeatures, _ vector: ArmScalableVectorConfiguration?
+  ) -> ArmGuestCpu? {
+    ArmGuestCpu(configuration: configuration(features, vector), registers: registers, spEL1: sp)
+  }
+
+  #expect(cpu([], nil) != nil)
+  #expect(cpu([.sve2, .sme2], scalable) != nil)
+  #expect(cpu(.sve2, nil) == nil)
+  #expect(cpu(.sve2, ArmScalableVectorConfiguration(maximumVectorLengthBits: 128)) != nil)
+  #expect(
+    cpu([.sve2, .sme2], ArmScalableVectorConfiguration(maximumVectorLengthBits: 128)) == nil)
+  #expect(cpu(.sme2, scalable) == nil)
+  #expect(cpu([], scalable) == nil)
+}
+
+@Test func armStoppedScalableVectorContextRoundTripsTransactionally() {
+  let fixture = ArmFixture(traps: [])
+  let configuration = fixture.cpu.configuration.scalableVector!
+  let mode = ArmScalableVectorState.zaEnabled
+  var image = [UInt64](
+    repeating: 0,
+    count: ArmScalableVectorState.wordCount(configuration: configuration))
+  image[ArmScalableVectorState.svcr] = mode
+  image[ArmScalableVectorState.zcr] = 0
+  image[ArmScalableVectorState.smcr] = ArmScalableVectorState.smcrEZT0
+  let vector = ArmScalableVectorState.activeVectorImageRange(
+    configuration: configuration)
+  let za = ArmScalableVectorState.zaImageRange(configuration: configuration)!
+  image[vector.lowerBound / 8] = 16
+  image[za.lowerBound / 8] = 16
+  image.withUnsafeMutableBytes { bytes in
+    bytes[vector.lowerBound + 64] = 0x31
+    bytes[za.upperBound - 8] = 0x71
+  }
+  #expect(image.withUnsafeBufferPointer { fixture.cpu.validScalableVector($0) })
+  #expect(
+    image.withUnsafeBufferPointer {
+      fixture.cpu.loadScalableVector(&fixture.processor, from: $0)
+    })
+
+  var captured = [UInt64](repeating: 0, count: image.count)
+  #expect(
+    captured.withUnsafeMutableBufferPointer {
+      fixture.cpu.captureScalableVector(&fixture.processor, into: $0)
+    })
+  #expect(captured == image)
+
+  // A malformed input changes none of the previously installed state.
+  var malformed = image
+  malformed[ArmScalableVectorState.svcr] = 4
+  #expect(
+    !malformed.withUnsafeBufferPointer {
+      fixture.cpu.loadScalableVector(&fixture.processor, from: $0)
+    })
+  var after = [UInt64](repeating: 0, count: image.count)
+  #expect(
+    after.withUnsafeMutableBufferPointer {
+      fixture.cpu.captureScalableVector(&fixture.processor, into: $0)
+    })
+  #expect(after == image)
 }

@@ -87,6 +87,14 @@ public struct GuestCapabilities {
   /// least one processor; the mandatory disabled and PMLEN=7 modes remain
   /// part of the admitted rv64 baseline either way.
   public let rv64PointerMask16: Bool
+  /// Maximum machine-wide implemented non-streaming aarch64 SVE vector
+  /// length in bits, or zero without coherent evidence. SVE2 admission uses
+  /// this maximum as the bound of the guest's architectural ZCR length.
+  public let arm64SVEVectorLengthBits: UInt16
+  /// Maximum machine-wide implemented aarch64 SME streaming vector length in
+  /// bits, or zero without coherent evidence. SME2 admission uses it as the
+  /// bound of the SMCR length governing streaming z/p, ZA and ZT0 state.
+  public let arm64SMEStreamingVectorLengthBits: UInt16
   /// The one nested-virtualization control architecture every processor
   /// implements. It is nil when nesting is absent, unclassified, or not
   /// uniform machine-wide; a machine admitted as nested through the composed
@@ -98,7 +106,8 @@ public struct GuestCapabilities {
     confidential: Bool, attestation: Bool, nestedConfidential: Bool, addressBits: UInt64,
     cpuFeatures: UInt64, nestedArchitecture: NestedArchitecture? = nil,
     rv64VectorUnit: RVVectorUnitConfiguration? = nil, rv64ASIDBits: UInt8 = 0,
-    rv64PointerMask16: Bool = false
+    rv64PointerMask16: Bool = false,
+    arm64SVEVectorLengthBits: UInt16 = 0, arm64SMEStreamingVectorLengthBits: UInt16 = 0
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -112,6 +121,8 @@ public struct GuestCapabilities {
     self.rv64VectorUnit = rv64VectorUnit
     self.rv64ASIDBits = rv64ASIDBits
     self.rv64PointerMask16 = rv64PointerMask16
+    self.arm64SVEVectorLengthBits = arm64SVEVectorLengthBits
+    self.arm64SMEStreamingVectorLengthBits = arm64SMEStreamingVectorLengthBits
     self.nestedArchitecture = nestedArchitecture
   }
 }
@@ -152,6 +163,25 @@ public func admitGuest(
   // can even have a well-defined stopped-state layout.
   if configuration.architecture == .rv64, host.rv64VectorUnit == nil {
     return .featureUnavailable
+  }
+  // On aarch64 the feature bits are never partial instruction evidence:
+  // SVE2 and SME2 include their lazy register state, whose maximum surface
+  // size and control bounds are machine vector-length evidence. A surviving
+  // feature bit without coherent machine-wide length evidence therefore
+  // cannot be admitted.
+  if configuration.architecture == .aarch64 {
+    let features = ArmGuestFeatures(rawValue: configuration.cpuFeatures)
+    if features.contains(.sve2),
+      !ArmScalableVectorConfiguration.validVectorLengthBits(host.arm64SVEVectorLengthBits)
+    {
+      return .featureUnavailable
+    }
+    if features.contains(.sme2),
+      !ArmScalableVectorConfiguration.validVectorLengthBits(
+        host.arm64SMEStreamingVectorLengthBits)
+    {
+      return .featureUnavailable
+    }
   }
   guard configuration.nested else { return .ok }
   guard let nestedArchitecture = host.nestedArchitecture else { return .featureUnavailable }

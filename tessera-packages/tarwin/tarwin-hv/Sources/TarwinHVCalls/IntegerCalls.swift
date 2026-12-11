@@ -21,12 +21,13 @@ public protocol RegisterCallContext {
   /// offered here.
   func offersRegisterSet(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool
   /// The exact word count of an offered architecture-specific context set
-  /// (x64 sets four through six, rv64 sets four through seven), or nil when
-  /// this backing does not offer it. The default is the x64 layout. rv64
-  /// interrupt files use selector five with the IMSIC state width and the
-  /// vector unit uses selector seven with the machine's length evidence;
-  /// the backing's answer must agree with `offersRegisterSet` and its
-  /// transfer implementation.
+  /// (x64 sets four through six, rv64 and aarch64 sets four through seven),
+  /// or nil when this backing does not offer it. The default is the x64
+  /// layout. rv64 interrupt files use selector five with the IMSIC state
+  /// width; rv64's vector unit and aarch64's scalable-vector surface use
+  /// selector seven with their machine's maximum-length evidence. The
+  /// backing's answer must agree with `offersRegisterSet` and its transfer
+  /// implementation.
   func registerSetWordCount(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Int?
   /// Hold the same lock as run's begin/finish transitions for the entire body.
   mutating func withStateLocked(
@@ -47,14 +48,17 @@ public protocol RegisterCallContext {
   ) -> HvError
   /// The same lock, for architecture context sets at and above selector 4
   /// (x64 sets 4, 5 and 6 are HV-028; rv64 additionally has the
-  /// length-variable vector-unit set 7). `pin` holds the set's whole word
+  /// length-variable vector-unit set 7, and aarch64 uses the same
+  /// architecture-specific selector for scalable-vector/SME state). `pin`
+  /// holds the set's whole word
   /// count. The implementation,
   /// with the lock held: refuses a running vCPU and one whose exit is still
   /// owed its completion as `.busy`; for a read brings its state up to date
   /// and copies it to the caller; for a write copies the caller's words
   /// into storage of its own first, then validates that copy
   /// (`X64ExtendedRegisters.valid`, `X64LocalApicRegisters.restore`,
-  /// `X64VectorState.valid`, `RVVectorUnitState.valid`) and installs it or
+  /// `X64VectorState.valid`, `RVVectorUnitState.valid`,
+  /// `ArmScalableVectorState.valid`) and installs it or
   /// returns `.invalid` with nothing changed. The default refuses the sets:
   /// other architectures,
   /// or a backing without them.
@@ -98,7 +102,8 @@ extension RegisterCallContext {
 /// (`GuestRegisterSet`), sets 4 to 6 the rest of an x64 vCPU's context
 /// (extended state, local APIC, vector state) and the architecture context
 /// surfaces other ISAs expose through the same selectors. rv64 set 7 is the
-/// machine-length vector-unit surface.
+/// machine-length vector-unit surface; on aarch64 it is the maximum-length
+/// scalable-vector/SME surface.
 public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
   public var context: C
   public init(_ context: C) { self.context = context }

@@ -1,10 +1,12 @@
 import TarwinSyscall
 
-// §23.3 register sets 4 and 6 on aarch64, the remainder of a stopped
-// vCPU's context after sets 0, 1 and 2. Set 5 is the virtual interrupt
-// controller's CPU-interface and redistributor state (GICv3.swift). With
-// the integer bank and the program state these sets are what §24.4
-// snapshots and migration carry for an aarch64 machine.
+// §23.3 register sets 4 and 6 on aarch64, the fixed-size remainder of a
+// stopped vCPU's context after sets 0, 1 and 2. Set 5 is the virtual
+// interrupt controller's CPU-interface and redistributor state
+// (GICv3.swift); a machine offering SVE2 additionally has the machine-sized
+// scalable-vector surface of set 7 (ArmScalableVectorState.swift). With the
+// integer bank and the program state these sets are what §24.4 snapshots
+// and migration carry for an aarch64 machine.
 //
 // Unlike x64, guest entry on aarch64 does not architecturally refuse any
 // system-register bit pattern: an RES0 bit a guest wrote does not fault
@@ -32,9 +34,11 @@ import TarwinSyscall
 // counter and CNTVOFF are already the architectural clock authority. PV_TIME
 // contributes only the machine-fixed steal-time record address.
 //
-// Set 6, 130 words, the AdvSIMD and floating-point state: V0...V31 as
-// four little-endian words each (128 bits, word 4r + lane) in words
-// 0...127, word 128 the FPCR and word 129 the FPSR.
+// Set 6, 66 words, the AdvSIMD and floating-point state: V0...V31 as
+// two little-endian words each (128 bits, word 2r + lane) in words
+// 0...63, word 64 the FPCR and word 65 the FPSR. In memory this is the
+// architecture's canonical 528-byte q0...q31/FPCR/FPSR transfer image;
+// it is not a widened or machine-specific encoding.
 
 /// The aarch64 extended register file of one stopped vCPU (register set 4).
 public enum ArmExtendedRegisters {
@@ -148,15 +152,17 @@ public enum ArmExtendedRegisters {
 }
 
 /// Register set 6 on aarch64: the AdvSIMD and floating-point state of one
-/// vCPU. Every bit pattern is a legal vector-register value, so validation
-/// falls on the two control words: FPCR's defined bits are the rounding
-/// mode, the flush/denormal controls and the exception enables of the base
-/// architecture plus the FEAT_AFP bits when the machine offers them; FPSR's
-/// defined bits are the seven exception flags, QC, the cumulative
-/// saturation and exception-trap status bits of the base architecture.
+/// vCPU in the architecture's canonical transfer shape. Every bit pattern
+/// is a legal vector-register value, so validation falls on the two control
+/// words: FPCR's defined bits are the rounding mode, the flush/denormal
+/// controls and the exception enables of the base architecture plus the
+/// FEAT_AFP bits when the machine offers them; FPSR's defined bits are the
+/// seven exception flags, QC, the cumulative saturation and exception-trap
+/// status bits of the base architecture.
 public enum ArmVectorState {
-  public static let wordCount = 130
-  public static let fpcr = 128, fpsr = 129
+  public static let byteCount = 528
+  public static let wordCount = 66
+  public static let fpcr = 64, fpsr = 65
 
   /// The state after power-on: vectors zero, round-to-nearest, no accrued
   /// exception.
@@ -165,18 +171,17 @@ public enum ArmVectorState {
     for i in words.indices { words[i] = 0 }
   }
 
-  /// One 128-bit vector register as four little-endian 64-bit lanes.
+  /// One 128-bit vector register as two little-endian 64-bit lanes.
   public static func laneRange(register: Int) -> Range<Int>? {
     guard register >= 0, register < 32 else { return nil }
-    return (register * 4)..<(register * 4 + 4)
+    return (register * 2)..<(register * 2 + 2)
   }
 
   /// True when the control words of `state` are ones the kernel can load.
-  /// FPCR defined bits: IDE/IXE/UFE/OFE/DZE/IOE trap enables in 15:8 and 4,
-  /// RMode 23:22, FZ16/FZ/AHP/DN 25:24,19,26 and the SIMD FZ bit 24; FPSR
-  /// defined bits: the exception flags 6:0 plus IDC bit 7, QC bit 27 and
-  /// the cumulative bits 31:28 carry no constraint (they are guest-visible
-  /// flag state, restored exactly).
+  /// FPCR defined bits are the exception-trap enables, both rounding-mode
+  /// bits, flush/denormal controls and the FEAT_AFP bits. FPSR's defined
+  /// bits are the cumulative exception flags, IDC and QC; everything else
+  /// is reserved rather than migration data.
   public static func valid(_ state: UnsafeBufferPointer<UInt64>) -> Bool {
     guard state.count == wordCount else { return false }
     // FPCR bits 31:27 and 7:5 and bits 21:20 are RES0 in the base
@@ -187,7 +192,7 @@ public enum ArmVectorState {
     // AHP(26), DN(25), FZ(24), RMode(23:22), FZ16(19), the six trap
     // enables IDE/IXE/UFE/OFE/DZE/IOE in bits 15:8 and the FEAT_AFP bits
     // NEP/AH/FIZ in 2:0.
-    let fpcrMask: UInt64 = 0x0788_9f00 | 7
+    let fpcrMask: UInt64 = 0x07c8_9f00 | 7
     guard state[fpcr] & ~fpcrMask == 0 else { return false }
     // FPSR: the cumulative exception flags IOC/DZC/OFC/UFC/IXC in 4:0,
     // IDC in bit 7 and QC in bit 27.

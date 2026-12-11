@@ -80,6 +80,12 @@ struct SILValue: Equatable {
   /// provenance: it never makes unknown memory provenance-bearing, but exact
   /// pack projections use it to name the one child slot the index denotes.
   var integerValue: Int? = nil
+  /// Positions of entry-block parameters this value may representationally
+  /// be. Control-flow merging forms a bounded union because either supplied
+  /// parameter may be the value on the edge actually taken. Unlike
+  /// `provenanceID`, this survives SSA redefinition and function conversions:
+  /// it is semantic caller-input provenance, not the name of one instruction.
+  var parameterPositions: Set<Int> = []
   /// The SSA result that introduced this provenance node, or -1 for an
   /// unknown or synthesized value. It is identity for capture-graph traversal
   /// only; equality deliberately remains semantic so two aliases of one
@@ -99,6 +105,7 @@ struct SILValue: Equatable {
       && left.indirectOrigin == right.indirectOrigin
       && left.possibleOrigins == right.possibleOrigins
       && left.integerValue == right.integerValue
+      && left.parameterPositions == right.parameterPositions
   }
 }
 
@@ -122,6 +129,7 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
     merged.isDeclaredNonEscapingParameter = false
     merged.indirectOrigin = nil
     merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
+    merged.parameterPositions = left.parameterPositions.union(right.parameterPositions)
     return merged
   }
   // A shapeless opaque value can stand for an aggregate of the same type when
@@ -138,7 +146,9 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
     return mergedSILValue(opaqueSILValue(matching: right), right)
   }
   guard left.elements == nil, right.elements == nil else {
-    return SILValue(origin: .unknown, noEscape: left.noEscape && right.noEscape)
+    var unknown = SILValue(origin: .unknown, noEscape: left.noEscape && right.noEscape)
+    unknown.parameterPositions = left.parameterPositions.union(right.parameterPositions)
+    return unknown
   }
 
   var origins: [SILOrigin] = []
@@ -154,6 +164,7 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   merged.isDeclaredNonEscapingParameter = false
   merged.indirectOrigin = nil
   merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
+  merged.parameterPositions = left.parameterPositions.union(right.parameterPositions)
   merged.provenanceID = -1
   return merged
 }
@@ -358,6 +369,11 @@ public struct SILFunction {
   public var position: SourcePosition?
   public var hasBody: Bool
   var genericParameters: [String] = []
+  /// SSA identifiers of the entry block's parameters in positional order.
+  /// Function values and arguments retain positions from this table through
+  /// conversions, so higher-order analysis need not guess which caller input
+  /// a later application uses.
+  var entryParameters: [Int] = []
   var events: [SILEvent] = []
   var basicBlocks: [SILBasicBlock] = []
 
@@ -694,9 +710,11 @@ struct SILParser {
       if seenFirstBlock {
         for parameter in parameters { nonEntryParameterNoEscape[parameter.id] = parameter.noEscape }
       } else {
-        for parameter in parameters {
+        result.entryParameters = parameters.map(\.id)
+        for (position, parameter) in parameters.enumerated() {
           var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
           value.isDeclaredNonEscapingParameter = parameter.noEscape
+          value.parameterPositions = [position]
           value.provenanceID = parameter.id
           entryValues[parameter.id] = value
         }
@@ -910,8 +928,15 @@ struct SILParser {
         }
         if firstBlock {
           for parameter in SILParser.blockParameters(in: text) {
-            values[parameter.id] = entryValues[parameter.id]
-              ?? SILValue(origin: .parameter, noEscape: parameter.noEscape)
+            if let entry = entryValues[parameter.id] {
+              values[parameter.id] = entry
+            } else {
+              var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
+              if let position = result.entryParameters.firstIndex(of: parameter.id) {
+                value.parameterPositions = [position]
+              }
+              values[parameter.id] = value
+            }
           }
           firstBlock = false
         } else {

@@ -1127,6 +1127,196 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     ])
 }
 
+/// A vector-using closure handed to a non-escaping helper is used at the
+/// helper-call edge when the callee body invokes exactly that parameter. The
+/// proof is positional and interprocedural: a helper that merely accepts the
+/// closure, or invokes another parameter, is not itself vector use.
+@Test func floatingPointClosureUseFollowsInvokedHelperParameters() {
+  func module(invoker: String, call: String) -> String {
+    """
+    sil_stage raw
+
+    // save(), loc "h.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "h.swift":1:20, scope 1
+      return %0, loc "h.swift":1:20, scope 1
+    } // end sil function '$s1F4saveyyF'
+
+    // restore(), loc "h.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "h.swift":1:20, scope 1
+      return %0, loc "h.swift":1:20, scope 1
+    } // end sil function '$s1F7restoreyyF'
+
+    // closure #1 in bracketed(), loc "h.swift":10:9, scope 3
+    sil private [ossa] @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> () {
+    bb0:
+      %40 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "h.swift":10:16, scope 3
+      %41 = tuple (), loc "h.swift":11:3, scope 3
+      return %41, loc "h.swift":11:3, scope 3
+    } // end sil function '$s1F9bracketedyyXEfU_'
+
+    // closure #2 in bracketed(), loc "h.swift":11:9, scope 4
+    sil private [ossa] @$s1F9bracketedyyXEfU0_ : $@convention(thin) () -> () {
+    bb0:
+      %45 = tuple (), loc "h.swift":11:16, scope 4
+      return %45, loc "h.swift":11:16, scope 4
+    } // end sil function '$s1F9bracketedyyXEfU0_'
+
+    \(invoker)
+
+    // bracketed(), loc "h.swift":2:6, scope 2
+    sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+    bb0:
+      %20 = function_ref @$s1F9bracketedyyXEfU_ : $@convention(thin) () -> (), loc "h.swift":3:3, scope 2
+      %21 = thin_to_thick_function %20 to $@callee_guaranteed () -> (), loc "h.swift":3:4, scope 2
+    \(call)
+      %90 = tuple (), loc "h.swift":8:1, scope 2
+      return %90, loc "h.swift":8:1, scope 2
+    } // end sil function '$s1F9bracketedyyF'
+    """
+  }
+
+  let invoke = """
+    // invoke(_:), loc "h.swift":12:6, scope 5
+    sil hidden @$s1F6invokeyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed @callee_guaranteed () -> ()):
+      %60 = apply %0() : $@callee_guaranteed () -> (), loc "h.swift":12:25, scope 5
+      %61 = tuple (), loc "h.swift":12:30, scope 5
+      return %61, loc "h.swift":12:30, scope 5
+    } // end sil function '$s1F6invokeyyyyXEF'
+    """
+  let forwardAndInvoke = """
+    // forward(_:), loc "h.swift":13:6, scope 6
+    sil hidden @$s1F7forwardyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed @callee_guaranteed () -> ()):
+      %50 = function_ref @$s1F6invokeyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":13:10, scope 6
+      %51 = apply %50(%0) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":13:11, scope 6
+      %52 = tuple (), loc "h.swift":13:30, scope 6
+      return %52, loc "h.swift":13:30, scope 6
+    } // end sil function '$s1F7forwardyyyyXEF'
+
+    // invoke(_:), loc "h.swift":12:6, scope 5
+    sil hidden @$s1F6invokeyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed @callee_guaranteed () -> ()):
+      %60 = apply %0() : $@callee_guaranteed () -> (), loc "h.swift":12:25, scope 5
+      %61 = tuple (), loc "h.swift":12:30, scope 5
+      return %61, loc "h.swift":12:30, scope 5
+    } // end sil function '$s1F6invokeyyyyXEF'
+    """
+  let invokeSecond = """
+    // invokeSecond(_:_:), loc "h.swift":15:6, scope 8
+    sil hidden @$s1F12invokeSecondyyyyXE_yyyXEtF : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed @callee_guaranteed () -> (), %1 : @guaranteed @callee_guaranteed () -> ()):
+      %80 = apply %1() : $@callee_guaranteed () -> (), loc "h.swift":15:35, scope 8
+      %81 = tuple (), loc "h.swift":15:40, scope 8
+      return %81, loc "h.swift":15:40, scope 8
+    } // end sil function '$s1F12invokeSecondyyyyXE_yyyXEtF'
+    """
+  let inactive = """
+    // inactive(_:), loc "h.swift":14:6, scope 7
+    sil hidden @$s1F8inactiveyyyyXEF : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed @callee_guaranteed () -> ()):
+      %70 = tuple (), loc "h.swift":14:30, scope 7
+      return %70, loc "h.swift":14:30, scope 7
+    } // end sil function '$s1F8inactiveyyyyXEF'
+    """
+
+  func diagnostics(of sil: String) -> [String] {
+    var program = SILProgram()
+    program.add(sil: sil)
+    return KernelContextChecker(program: program, modules: ["F"])
+      .floatingPointDiagnostics().map(\.rendered)
+  }
+  func save() -> String {
+    """
+      %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "h.swift":4:3, scope 2
+      %11 = apply %10() : $@convention(thin) () -> (), loc "h.swift":4:3, scope 2
+    """
+  }
+  func restore() -> String {
+    """
+      %30 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "h.swift":6:3, scope 2
+      %31 = apply %30() : $@convention(thin) () -> (), loc "h.swift":6:3, scope 2
+    """
+  }
+  func call(_ target: String) -> String {
+    """
+      %22 = function_ref @\(target) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":5:3, scope 2
+      %23 = apply %22(%21) : $@convention(thin) (@guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":5:3, scope 2
+    """
+  }
+  let vectorFirstCall = """
+    %24 = function_ref @$s1F9bracketedyyXEfU0_ : $@convention(thin) () -> (), loc "h.swift":5:2, scope 2
+    %25 = thin_to_thick_function %24 to $@callee_guaranteed () -> (), loc "h.swift":5:2, scope 2
+    %22 = function_ref @$s1F12invokeSecondyyyyXE_yyyXEtF : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":5:3, scope 2
+    %23 = apply %22(%21, %25) : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":5:3, scope 2
+    """
+  let vectorSecondCall = """
+    %24 = function_ref @$s1F9bracketedyyXEfU0_ : $@convention(thin) () -> (), loc "h.swift":5:2, scope 2
+    %25 = thin_to_thick_function %24 to $@callee_guaranteed () -> (), loc "h.swift":5:2, scope 2
+    %22 = function_ref @$s1F12invokeSecondyyyyXE_yyyXEtF : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":5:3, scope 2
+    %23 = apply %22(%25, %21) : $@convention(thin) (@guaranteed @callee_guaranteed () -> (), @guaranteed @callee_guaranteed () -> ()) -> (), loc "h.swift":5:3, scope 2
+    """
+
+  #expect(
+    diagnostics(of: module(invoker: invoke, call: """
+    \(save())
+    \(call("$s1F6invokeyyyyXEF"))
+    \(restore())
+    """)).isEmpty)
+  #expect(
+    diagnostics(of: module(invoker: invoke, call: """
+    \(call("$s1F6invokeyyyyXEF"))
+    \(save())
+    \(restore())
+    """)) == [
+      "h.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+  #expect(
+    diagnostics(of: module(invoker: invoke, call: """
+    \(save())
+    \(restore())
+    \(call("$s1F6invokeyyyyXEF"))
+    """)) == [
+      "h.swift:2:6: error: 'bracketed()' uses floating-point or vector state after the final restore of the user state it saved"
+    ])
+  #expect(
+    diagnostics(of: module(invoker: forwardAndInvoke, call: """
+    \(call("$s1F7forwardyyyyXEF"))
+    \(save())
+    \(restore())
+    """)) == [
+      "h.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+  #expect(
+    diagnostics(of: module(invoker: inactive, call: """
+    \(call("$s1F8inactiveyyyyXEF"))
+    \(save())
+    \(restore())
+    """)).isEmpty)
+
+  // Positions are exact. `invokeSecond` invokes only its second parameter:
+  // the vector closure in the first parameter is inert, while moving it to
+  // the invoked second parameter makes the same call edge a bracket violation.
+  #expect(
+    diagnostics(of: module(invoker: invokeSecond, call: """
+    \(vectorFirstCall)
+    \(save())
+    \(restore())
+    """)).isEmpty)
+  #expect(
+    diagnostics(of: module(invoker: invokeSecond, call: """
+    \(vectorSecondCall)
+    \(save())
+    \(restore())
+    """)) == [
+      "h.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+}
+
 /// A return that hands a floating-point result to the caller is use the rule
 /// counts everywhere, but it is not evidence of bracket misordering: the
 /// restore correctly stands before it in a bracketed body.

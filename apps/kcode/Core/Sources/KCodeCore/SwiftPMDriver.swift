@@ -1205,6 +1205,20 @@ public struct SwiftPMDriver: Sendable {
     return library
   }
 
+  /// The application identity a run bundle uses. Explicit request metadata
+  /// (normally an Xcode target's build settings) wins; a plain SwiftPM
+  /// package's conventional `Info.klist` is next, exactly as in `kcode bundle`.
+  static func applicationBundleMetadata(
+    for request: BuildRequest
+  ) throws -> (identifier: String?, version: String?, buildNumber: String?) {
+    let packageMetadata = try Bundler.infoKlistMetadata(in: request.package)
+    return (
+      identifier: request.applicationBundleIdentifier ?? packageMetadata?.identifier,
+      version: request.applicationVersion ?? packageMetadata?.version,
+      buildNumber: request.applicationBuildNumber ?? packageMetadata?.buildNumber
+    )
+  }
+
   /// Builds and runs the package's executable, streaming output to
   /// `console`. The program inherits the terminal. Application runs build
   /// first and start the copied executable from an application bundle: UIKit's
@@ -1246,14 +1260,15 @@ public struct SwiftPMDriver: Sendable {
       guard FileManager.default.isExecutableFile(atPath: builtExecutable.path) else {
         throw KCodeError.artifactMissing("the executable `\(plan.executableName)` at \(builtExecutable.path)")
       }
+      let applicationMetadata = try Self.applicationBundleMetadata(for: runRequest)
       let bundleDescription = MacCatalystRunBundle(
         executableName: plan.executableName,
         destination: runRequest.destination,
         infoPlistTemplate: runRequest.applicationInfoPlist ??
           Bundler.infoPlistTemplate(in: runRequest.package, destination: runRequest.destination),
-        bundleIdentifier: runRequest.applicationBundleIdentifier,
-        version: runRequest.applicationVersion,
-        buildNumber: runRequest.applicationBuildNumber)
+        bundleIdentifier: applicationMetadata.identifier,
+        version: applicationMetadata.version,
+        buildNumber: applicationMetadata.buildNumber)
       let applications = derivedData(for: runRequest)
         .appending(path: "Applications", directoryHint: .isDirectory)
       let installedBundle = try bundleDescription.install(executable: builtExecutable, in: applications)

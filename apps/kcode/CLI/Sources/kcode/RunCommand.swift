@@ -12,12 +12,24 @@ struct Run: AsyncParsableCommand {
 
   @OptionGroup var options: BuildOptions
 
+  @Option(help: "Application bundle identifier for a bundled run (default: the target, Info.klist, then kcode.<name>).")
+  var identifier: String?
+
+  @Option(help: "Application version string for a bundled run (default: the target, Info.klist, then 1.0).")
+  var version: String?
+
+  @Option(help: "Application build number for a bundled run (default: the target, Info.klist, then 1).")
+  var buildNumber: String?
+
   @Argument(parsing: .remaining, help: "Arguments passed to the program, after --.")
   var programArguments: [String] = []
 
   func run() async throws {
     let driver = SwiftPMDriver()
-    let request = try await options.resolvedRequest(driver: driver)
+    var request = try await options.resolvedRequest(driver: driver)
+    if let identifier { request.applicationBundleIdentifier = identifier }
+    if let version { request.applicationVersion = version }
+    if let buildNumber { request.applicationBuildNumber = buildNumber }
     // `.remaining` keeps `--help` a command-line help request and leaves the
     // `--` separator out of the captured input; SwiftPM adds its own
     // separator for a plain run and a bundled executable receives the

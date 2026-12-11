@@ -20,8 +20,10 @@ public enum GuestRegisterSet {
   public static let completionWordCount = 1
   /// x64 only (X64SystemState.swift); other architectures refuse it.
   /// Selectors above three are architecture-specific context surfaces:
-  /// X64ContextState.swift assigns x64 sets 4 through 6, and
-  /// RVVectorUnitState.swift assigns the rv64 length-variable set 7.
+  /// X64ContextState.swift assigns x64 sets 4 through 6,
+  /// RVVectorUnitState.swift assigns the rv64 length-variable set 7, and
+  /// ArmScalableVectorState.swift uses the same architecture-specific
+  /// selector for aarch64 SVE/SME state.
   public static let system: UInt64 = 3
 }
 

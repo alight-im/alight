@@ -38,9 +38,13 @@ struct RegisterFixture: RegisterCallContext {
   /// aarch64 vGIC backing for register set 5, per vCPU zero. Mutually
   /// exclusive with the other interrupt-controller fixtures.
   var gic: VGicv3?
-  /// aarch64 context storage: 32 words of extended state then 130 of
+  /// aarch64 context storage: 32 words of extended state then 66 of
   /// AdvSIMD/floating-point state; nil models a backing without those sets.
   var armContext: UnsafeMutablePointer<UInt64>?
+  /// aarch64 scalable-vector backing for register set 7; nil models a
+  /// machine without SVE2 or a backing that has not implemented the surface.
+  var armScalableVector: UnsafeMutablePointer<UInt64>?
+  var armScalableConfiguration: ArmScalableVectorConfiguration?
   /// Machine facts the aarch64 validation is run against.
   var armPhysicalBits: UInt8 = 40
   var armFeatures: ArmGuestFeatures = .all
@@ -84,7 +88,7 @@ struct RegisterFixture: RegisterCallContext {
     case GuestRegisterSet.extended, GuestRegisterSet.vector:
       return context != nil || rvContext != nil || armContext != nil
     case GuestRegisterSet.vectorUnit:
-      return rvVectorUnit != nil
+      return rvVectorUnit != nil || (armScalableVector != nil && armScalableConfiguration != nil)
     case GuestRegisterSet.interruptController:
       return interruptFile != nil || gic != nil || (context != nil && apic != nil)
     default: return false
@@ -110,7 +114,9 @@ struct RegisterFixture: RegisterCallContext {
       if armContext != nil { return ArmVectorState.wordCount }
       return context == nil ? nil : X64VectorState.wordCount
     case GuestRegisterSet.vectorUnit:
-      return rvVectorUnit == nil ? nil : RVVectorUnitState.wordCount(vlenb: rvVectorVlenb)
+      if rvVectorUnit != nil { return RVVectorUnitState.wordCount(vlenb: rvVectorVlenb) }
+      guard let configuration = armScalableConfiguration, armScalableVector != nil else { return nil }
+      return ArmScalableVectorState.wordCount(configuration: configuration)
     default: return nil
     }
   }
@@ -214,6 +220,25 @@ struct RegisterFixture: RegisterCallContext {
       }
       event(.write)
       for index in 0..<pin { memory[index] = rvVectorUnit[index] }
+      return .ok
+    }
+    if let armScalableVector, let configuration = armScalableConfiguration,
+      set == GuestRegisterSet.vectorUnit
+    {
+      if write {
+        event(.read)
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: pin) { staging in
+          for index in 0..<pin { staging[index] = memory[index] }
+          guard
+            ArmScalableVectorState.valid(
+              UnsafeBufferPointer(staging), configuration: configuration)
+          else { return .invalid }
+          for index in 0..<pin { armScalableVector[index] = staging[index] }
+          return .ok
+        }
+      }
+      event(.write)
+      for index in 0..<pin { memory[index] = armScalableVector[index] }
       return .ok
     }
     if let armContext, set == GuestRegisterSet.extended || set == GuestRegisterSet.vector {
