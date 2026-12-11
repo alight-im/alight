@@ -106,6 +106,39 @@ extension ProtectedBootResourceAdmission: GateRefusable {
   }
 }
 
+/// The first boot-resource input triple violating the recording policy, or
+/// nil when every triple is recordable: each kind is defined by the train,
+/// each object identifier is nonzero, each rights word is within the
+/// directory maximum and neither a kind nor an object is duplicated. The
+/// policy is pure in the input bytes and the directory layout — it reads no
+/// protected or mutable state — so a composition boundary can evaluate the
+/// same policy before any constructor writes and know the later recording
+/// pass cannot fail validation. The count bound is not part of this proof
+/// because the input's byte extent governs memory disjointness proofs a
+/// caller must make first.
+func protectedBootResourceContentRefusal(
+  _ bootResources: UnsafeBufferPointer<ProtectedBootResource>,
+  layout: ResourceRightsDirectoryLayout
+) -> ProtectedBootResourceAdmission? {
+  var index = 0
+  while index < bootResources.count {
+    let resource = bootResources[index]
+    guard resource.kind < layout.kindCount, resource.object != 0,
+      resource.rights & ~layout.maximumRights == 0
+    else { return .invalidInput(index: index) }
+    var earlier = 0
+    while earlier < index {
+      let before = bootResources[earlier]
+      guard before.kind != resource.kind, before.object != resource.object else {
+        return .duplicateInput(index: index)
+      }
+      earlier += 1
+    }
+    index += 1
+  }
+  return nil
+}
+
 @inline(__always)
 private func protectedControlBuffersDisjoint<Element, Other>(
   _ first: UnsafeMutableBufferPointer<Element>,
@@ -663,24 +696,11 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
         UnsafeRawPointer(bootResources.baseAddress),
         bootResources.count * MemoryLayout<ProtectedBootResource>.stride)
       else { return .inputOverlapsProtectedRun }
-      var index = 0
-      while index < bootResources.count {
-        let resource = bootResources[index]
-        guard resource.kind < resources.layout.kindCount, resource.object != 0,
-          resource.rights & ~resources.layout.maximumRights == 0
-        else { return .invalidInput(index: index) }
-        var earlier = 0
-        while earlier < index {
-          let before = bootResources[earlier]
-          guard before.kind != resource.kind, before.object != resource.object else {
-            return .duplicateInput(index: index)
-          }
-          earlier += 1
-        }
-        index += 1
-      }
+      if let refusal = protectedBootResourceContentRefusal(
+        bootResources, layout: resources.layout
+      ) { return refusal }
 
-      index = 0
+      var index = 0
       while index < bootResources.count {
         let resource = bootResources[index]
         let creation = resources.createDetailed(

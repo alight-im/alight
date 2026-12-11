@@ -179,6 +179,9 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// The train of the canonical revocation member installed into protected
   /// storage by this boot boundary, or nil when the boot carried no member.
   public let bootRevocationTrain: TarwinTrainVersion?
+  /// The number of boot resources recorded and sealed into the resource
+  /// directory by this boot boundary, or nil when the boot carried none.
+  public let bootResourceCount: Int?
 
   /// Admit the machine and construct its protected data as one boundary.
   /// Every refusal returns nil with none of the supplied pinned backing
@@ -222,6 +225,28 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// which is fatal machine evidence rather than a degraded machine without
   /// revocation state. Construction runs on the boot processor whose gated
   /// writer opens the protected pages.
+  ///
+  /// `bootResources` is the machine's boot resource population when the
+  /// boot carries one: the fixed kinds, nonzero kernel object identifiers
+  /// and maximum handle-rights ceilings section 25.2 has the kernel create
+  /// before user code runs. Recording and sealing them is part of this
+  /// boundary rather than a separate operation the boot sequence must
+  /// remember to perform, for the same reason as the revocation member: a
+  /// composition that constructed the whole admitted machine and never
+  /// recorded its resources would run with an unsealed empty directory.
+  /// The recording policy — count within the directory's kinds, every kind
+  /// defined, every object nonzero, every rights word within the maximum,
+  /// no duplicate kind or object — is pure in the input bytes and the
+  /// directory layout, so it is proved completely before the first
+  /// initialization write alongside the same disjointness proofs the
+  /// revocation input receives. Input overlapping the protected run or any
+  /// pinned mutable backing is one boot refusal with every backing byte
+  /// still the caller's. After construction the triples are recorded and
+  /// the directory sealed exactly once through `admitBootResources`; every
+  /// policy refusal is already excluded at that point and a fresh directory
+  /// is empty, so the only remaining failure is a creation or seal gate
+  /// failure, which is fatal machine evidence rather than a degraded
+  /// machine that runs user code with unrecorded boot authority.
   public init?(
     securityByte: UInt8,
     architecture: CpuArchitecture,
@@ -244,7 +269,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     revocationPageCount: Int = 0,
     protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
     protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
-    bootRevocations: UnsafeRawBufferPointer? = nil
+    bootRevocations: UnsafeRawBufferPointer? = nil,
+    bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil
   ) {
     // The evidence arrays, protected writer array and activation proof must
     // all describe the same processor population. Admitting hardening or
@@ -345,6 +371,51 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
       }
     }
 
+    // Boot-carried resource evidence is proved completely before the first
+    // initialization write by the same argument as the revocation member
+    // above: the constructors overwrite their pinned backing, so input
+    // overlapping one of those arrays would be replaced between this proof
+    // and the recording pass performed after construction, recording
+    // triples the policy proof never saw. The count proof runs first
+    // because the input's byte extent governs every memory disjointness
+    // multiplication below; once bounded by the kind count it cannot
+    // overflow, because a UInt32 number of fixed-stride triples is far
+    // inside a machine word on every supported architecture. The content
+    // policy is exactly the one `admitBootResources`
+    // repeats under the store lock, so a refusal here and a refusal there
+    // are the same policy rather than two drift-prone copies.
+    if let resources = bootResources {
+      guard resources.count <= Int(directoryLayout.kindCount),
+        protectedBootResourceContentRefusal(resources, layout: directoryLayout) == nil
+      else { return nil }
+      let resourceByteCount = resources.count * MemoryLayout<ProtectedBootResource>.stride
+      let resourceInput = UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(resources.baseAddress), count: resourceByteCount)
+      guard let protectedRun = port.protectedRunBytes,
+        memoryRegionsDisjoint(
+          protectedRun.baseAddress, protectedRun.count,
+          resourceInput.baseAddress, resourceInput.count)
+      else { return nil }
+      guard machineBootInputDisjoint(keyringStorage, from: resourceInput),
+        machineBootInputDisjoint(keyObjectReferenceStorage, from: resourceInput),
+        machineBootInputDisjoint(keyObjectStorage, from: resourceInput),
+        machineBootInputDisjoint(keyObjectBackendOwnerStorage, from: resourceInput),
+        machineBootInputDisjoint(imageLinks, from: resourceInput),
+        machineBootInputDisjoint(processLinks, from: resourceInput),
+        machineBootInputDisjoint(writers, from: resourceInput),
+        memoryRegionsDisjoint(
+          resourceInput.baseAddress, resourceInput.count,
+          UnsafeRawPointer(protectedState), MemoryLayout<ProtectedDataState>.stride)
+      else { return nil }
+      if let bitmap = activationBitmap, let control = activationControl {
+        guard machineBootInputDisjoint(bitmap, from: resourceInput),
+          memoryRegionsDisjoint(
+            resourceInput.baseAddress, resourceInput.count,
+            UnsafeRawPointer(control), MemoryLayout<KernelAtomicUInt64>.stride)
+        else { return nil }
+      }
+    }
+
     guard
       let admission = KernelSecurityBoot(
         securityByte: securityByte,
@@ -391,9 +462,23 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
       installedTrain = train
     }
 
+    var admittedResources: Int? = nil
+    if let resources = bootResources {
+      // Every policy refusal is excluded by the pre-construction proofs and
+      // a fresh resource directory is empty, so the only outcomes still
+      // possible here are creation and seal gate failures. Either is fatal
+      // machine evidence — a partially recorded or unsealed boot resource
+      // population is not a machine that may run user code — rather than a
+      // refusal the boot sequence could retry or degrade around.
+      guard case .admitted(let count) = protectedData.admitBootResources(resources)
+      else { return nil }
+      admittedResources = count
+    }
+
     self.admission = admission
     self.protectedData = protectedData
     protectionKeyAdmission = keyAdmission
     bootRevocationTrain = installedTrain
+    bootResourceCount = admittedResources
   }
 }

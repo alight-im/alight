@@ -163,7 +163,8 @@ private func admitMachineSecurityBoot(
   protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
   protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
   revocationPages: Int = 0,
-  bootRevocations: UnsafeRawBufferPointer? = nil
+  bootRevocations: UnsafeRawBufferPointer? = nil,
+  bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil
 ) -> KernelSecurityMachineBoot<ModelPort>? {
   let keyring = keyringStorage ?? backing.keyringStorage
   let references = referenceStorage ?? backing.referenceStorage
@@ -200,7 +201,8 @@ private func admitMachineSecurityBoot(
         revocationPageCount: revocationPages,
         protectionKeyBitmap: activationBitmap,
         protectionKeyControl: activationControl,
-        bootRevocations: bootRevocations)
+        bootRevocations: bootRevocations,
+        bootResources: bootResources)
     }
   }
   return result
@@ -223,7 +225,7 @@ private func machineBootPort(
 ) -> ModelPort {
   let layout = ProtectedDataLayout(
     imageCapacity: images, processCapacity: processes, pageWordCount: 512,
-    revocationPageCount: revocationPages)!
+    pageTablePageCount: 0, revocationPageCount: revocationPages)!
   return ModelPort(
     cpuCount: cpus, pageWordCount: 512, pageCount: layout.wordCount / 512,
     requiresProtectionKeyAdmission: keyed)
@@ -625,6 +627,156 @@ final class MachineSecurityBootTests: XCTestCase {
       let refused = machineBootWasRefused(
         admitMachineSecurityBoot(
           backing: backing, port: port, revocationPages: 1, bootRevocations: overlapping))
+      XCTAssertTrue(refused)
+      // No constructor ran, so the only bytes in the keyring backing are
+      // the test's own copy; clearing them restores the untouched proof.
+      for index in keyringBytes.indices { keyringBytes[index] = 0 }
+      XCTAssertTrue(backing.untouched)
+    }
+  }
+
+  /// Boot-carried resources are recorded and the directory sealed inside
+  /// the same machine boundary: the admitted composition answers the exact
+  /// recorded triples and no other creation is possible afterwards.
+  func testBootResourcesInstallInsideTheMachineBoundary() throws {
+    let backing = MachineSecurityBootBacking()
+    let port = machineBootPort()
+    let triples = [
+      ProtectedBootResource(kind: 1, object: 7, rights: 0x3),
+      ProtectedBootResource(kind: 2, object: 9, rights: 0xff),
+    ]
+    // The recording pass stores through the boot processor's gated writer.
+    var boot: KernelSecurityMachineBoot<ModelPort>? = nil
+    triples.withUnsafeBufferPointer { buffer in
+      port.run(cpu: 0) {
+        boot = admitMachineSecurityBoot(backing: backing, port: port, bootResources: buffer)
+      }
+    }
+    guard let boot else { return XCTFail("machine carrying boot resources was refused") }
+
+    XCTAssertEqual(boot.bootResourceCount, 2)
+    XCTAssertTrue(boot.protectedData.resourcesSealed)
+    XCTAssertEqual(boot.protectedData.resourceObject(kind: 1), 7)
+    XCTAssertEqual(boot.protectedData.resourceObject(kind: 2), 9)
+    XCTAssertEqual(boot.protectedData.resourceObject(kind: 3), 0)
+    XCTAssertEqual(boot.protectedData.resourceRights(kind: 1, object: 7), 0x3)
+    XCTAssertTrue(boot.protectedData.resourcePermits(
+      kind: 1, object: 7, handleRights: 0x3, required: 0x2))
+    XCTAssertFalse(boot.protectedData.resourcePermits(
+      kind: 1, object: 7, handleRights: 0x3, required: 0x4))
+    XCTAssertEqual(port.refusedStores, 0)
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
+    backing.deinitializeControlMemory()
+  }
+
+  /// A boot that carries no resources records none and seals nothing: the
+  /// directory remains exactly as construction left it rather than being
+  /// sealed empty by an operation the machine never named.
+  func testBootWithoutResourcesAdmitsNoResources() throws {
+    let backing = MachineSecurityBootBacking()
+    let port = machineBootPort()
+    guard let boot = admitMachineSecurityBoot(backing: backing, port: port) else {
+      return XCTFail("complete machine evidence was refused")
+    }
+
+    XCTAssertNil(boot.bootResourceCount)
+    XCTAssertFalse(boot.protectedData.resourcesSealed)
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
+    backing.deinitializeControlMemory()
+  }
+
+  /// Resource input violating the recording policy — an undefined kind, a
+  /// zero object, rights outside the directory maximum, a duplicate or more
+  /// triples than the train defines kinds — is one boot refusal before the
+  /// first initialization write, with every backing byte still the caller's.
+  func testInvalidBootResourcesRefuseBeforeWriting() {
+    func refuseBeforeWriting(
+      _ triples: [ProtectedBootResource], file: StaticString = #filePath, line: UInt = #line
+    ) {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      let refused = triples.withUnsafeBufferPointer { buffer in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(backing: backing, port: port, bootResources: buffer))
+      }
+      XCTAssertTrue(refused, file: file, line: line)
+      XCTAssertTrue(backing.untouched, file: file, line: line)
+    }
+
+    refuseBeforeWriting([ProtectedBootResource(kind: 4, object: 7, rights: 0x3)])
+    refuseBeforeWriting([ProtectedBootResource(kind: 1, object: 0, rights: 0x3)])
+    refuseBeforeWriting([ProtectedBootResource(kind: 1, object: 7, rights: 0x100)])
+    refuseBeforeWriting([
+      ProtectedBootResource(kind: 1, object: 7, rights: 0x3),
+      ProtectedBootResource(kind: 1, object: 9, rights: 0x3),
+    ])
+    refuseBeforeWriting([
+      ProtectedBootResource(kind: 1, object: 7, rights: 0x3),
+      ProtectedBootResource(kind: 2, object: 7, rights: 0x3),
+    ])
+    refuseBeforeWriting([
+      ProtectedBootResource(kind: 0, object: 1, rights: 0x1),
+      ProtectedBootResource(kind: 1, object: 2, rights: 0x1),
+      ProtectedBootResource(kind: 2, object: 3, rights: 0x1),
+      ProtectedBootResource(kind: 3, object: 4, rights: 0x1),
+      ProtectedBootResource(kind: 0, object: 5, rights: 0x1),
+    ])
+  }
+
+  /// Resource input overlapping the protected run or any pinned mutable
+  /// backing is refused before the first initialization write: the
+  /// recording pass must copy exactly the triples the policy proof read.
+  func testOverlappingBootResourcesRefuseBeforeWriting() throws {
+    // Input inside the protected run itself.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      let triples = [ProtectedBootResource(kind: 1, object: 7, rights: 0x3)]
+      let protectedRun = try XCTUnwrap(port.protectedRunBytes)
+      let byteCount = MemoryLayout<ProtectedBootResource>.stride
+      XCTAssertLessThan(byteCount, protectedRun.count)
+      // Copy a valid triple in so the overlap proof, not the policy proof,
+      // is what can refuse.
+      triples.withUnsafeBufferPointer { buffer in
+        let mutable = UnsafeMutableRawBufferPointer(
+          start: UnsafeMutableRawPointer(mutating: protectedRun.baseAddress), count: byteCount)
+        mutable.copyMemory(
+          from: UnsafeRawBufferPointer(
+            start: UnsafeRawPointer(buffer.baseAddress), count: byteCount))
+      }
+      let overlapping = UnsafeBufferPointer<ProtectedBootResource>(
+        start: protectedRun.baseAddress!.assumingMemoryBound(to: ProtectedBootResource.self),
+        count: 1)
+      let refused = machineBootWasRefused(
+        admitMachineSecurityBoot(backing: backing, port: port, bootResources: overlapping))
+      XCTAssertTrue(refused)
+      XCTAssertTrue(backing.untouched)
+      let mutable = UnsafeMutableRawBufferPointer(
+        start: UnsafeMutableRawPointer(mutating: protectedRun.baseAddress), count: byteCount)
+      for index in mutable.indices { mutable[index] = 0 }
+    }
+
+    // Input overlapping key-custody backing: construction would overwrite
+    // the triples between the policy proof and the recording pass.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      let triples = [ProtectedBootResource(kind: 1, object: 7, rights: 0x3)]
+      let keyringBytes = UnsafeMutableRawBufferPointer(backing.keyringStorage)
+      let byteCount = MemoryLayout<ProtectedBootResource>.stride
+      XCTAssertLessThan(byteCount, keyringBytes.count)
+      triples.withUnsafeBufferPointer { buffer in
+        keyringBytes.copyMemory(
+          from: UnsafeRawBufferPointer(
+            start: UnsafeRawPointer(buffer.baseAddress), count: byteCount))
+      }
+      let overlapping = UnsafeBufferPointer<ProtectedBootResource>(
+        start: keyringBytes.baseAddress!.assumingMemoryBound(to: ProtectedBootResource.self),
+        count: 1)
+      let refused = machineBootWasRefused(
+        admitMachineSecurityBoot(backing: backing, port: port, bootResources: overlapping))
       XCTAssertTrue(refused)
       // No constructor ran, so the only bytes in the keyring backing are
       // the test's own copy; clearing them restores the untouched proof.

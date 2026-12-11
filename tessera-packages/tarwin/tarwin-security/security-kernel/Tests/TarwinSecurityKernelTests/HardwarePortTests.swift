@@ -270,7 +270,10 @@ final class HardwarePortTests: XCTestCase {
       XCTAssertFalse(hardware.interruptsMasked)
     }
     // What was stored is in the frames, read through the read-only mapping.
-    XCTAssertNotEqual(fixture.port.load(0), 0)
+    // Backing slot zero is the permanently empty sacrificial record, so the
+    // first image named occupies backing slot one: its first word — state,
+    // source and train — is the first word of that record.
+    XCTAssertNotEqual(fixture.port.load(CodeSigningRecord.wordCount), 0)
     XCTAssertFalse(hardware.writable(run))
     // Every alias opened was withdrawn: nothing is mapped at either CPU's
     // alias address and both entries are empty.
