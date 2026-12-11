@@ -271,6 +271,19 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     XCTAssertEqual(
       energy[1], try XCTUnwrap(CPUEnergyPoint(frequencyHz: 1_500_000_000, powerMicrowatts: 130_000)))
 
+    let directEnergy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: operating.count)
+    defer { directEnergy.deallocate() }
+    let directCount = try XCTUnwrap(
+      operating.withUnsafeBufferPointer { points in
+        maskStorage.withUnsafeBufferPointer { masks in
+          deviceTreeSupportedOperatingPointEnergy(
+            blob, operating: points, hardwareMasks: masks, hardwareLevels: 2,
+            dynamicPowerCoefficient: 100, into: directEnergy)
+        }
+      })
+    XCTAssertEqual(directCount, energyCount)
+    XCTAssertEqual(Array(directEnergy[0..<directCount]), Array(energy[0..<energyCount]))
+
     let inPlace = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: operating.count)
     defer { inPlace.deallocate() }
     for index in 0..<operating.count {
@@ -318,6 +331,163 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     XCTAssertNil(
       operating[0].supportsHardware(
         blob, masks: UnsafeBufferPointer(start: nil, count: 0), levels: 0))
+  }
+
+  func testSupportedHardwareEnergyModelSharesOneFilteredSlice() throws {
+    let root = machine(
+      cpus: [
+        cpu(0, table: [1], coefficient: 100),
+        cpu(1, table: [1], coefficient: 100),
+        cpu(2),
+      ],
+      before: [
+        table("opp-table", handle: 1, [
+          point(500_000_000, microvolts: [600_000], level: 1, supportedHardware: [1, 1]),
+          point(1_000_000_000, microwatts: [70_000], level: 2, supportedHardware: [2, 1]),
+          point(1_500_000_000, microwatts: [130_000], level: 3),
+          point(2_000_000_000, level: 4),
+        ])
+      ])
+    let blob = flatten(root)
+    let decoded = try decode(blob, hardwareIDs: [0, 1, 2]).get()
+    let maskStorage = [UInt32(1), 1]
+
+    func build(
+      energyCapacity: Int, cpuRows: [DeviceTreeCPUOperatingPoints]? = nil
+    ) -> (count: Int?, energy: [CPUEnergyPoint], ranges: [CPUEnergyRange]) {
+      let rows = cpuRows ?? decoded.cpus
+      let memos = UnsafeMutableBufferPointer<DeviceTreeOperatingPointEnergyMemo>.allocate(
+        capacity: decoded.tables.count)
+      for index in 0..<decoded.tables.count {
+        memos.initializeElement(at: index, to: DeviceTreeOperatingPointEnergyMemo())
+      }
+      let energy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: energyCapacity)
+      let ranges = UnsafeMutableBufferPointer<CPUEnergyRange>.allocate(capacity: rows.count)
+      defer {
+        memos.deallocate()
+        energy.deallocate()
+        ranges.deallocate()
+      }
+      let count = maskStorage.withUnsafeBufferPointer { masks in
+        decoded.tables.withUnsafeBufferPointer { tables in
+          decoded.points.withUnsafeBufferPointer { points in
+            rows.withUnsafeBufferPointer { cpus in
+              deviceTreeSupportedOperatingPointEnergyModel(
+                blob, tables: tables, points: points, cpus: cpus,
+                hardwareMasks: masks, hardwareLevels: 2, memos: memos,
+                energyPoints: energy, energyRanges: ranges)
+            }
+          }
+        }
+      }
+      guard let count else { return (nil, [], []) }
+      return (count, Array(energy[0..<count]), Array(ranges[0..<rows.count]))
+    }
+
+    let built = build(energyCapacity: 4)
+    let model = try XCTUnwrap(built.count.map { ($0, built.energy, built.ranges) })
+    XCTAssertEqual(model.0, 2)
+    XCTAssertEqual(
+      model.1,
+      [
+        try XCTUnwrap(CPUEnergyPoint(frequencyHz: 500_000_000, powerMicrowatts: 18_000)),
+        try XCTUnwrap(CPUEnergyPoint(frequencyHz: 1_500_000_000, powerMicrowatts: 130_000)),
+      ])
+    XCTAssertEqual(model.2.map(\.start), [0, 0, 2])
+    XCTAssertEqual(model.2.map(\.count), [2, 2, 0])
+    model.1.withUnsafeBufferPointer { points in
+      model.2.withUnsafeBufferPointer { ranges in
+        XCTAssertTrue(CPUEnergyModelSet(points: points, ranges: ranges) != nil)
+      }
+    }
+
+    var alternating = decoded.cpus
+    alternating[1].dynamicPowerCoefficient = 200
+    alternating.append(alternating[0])
+    let coefficients = build(energyCapacity: 6, cpuRows: alternating)
+    XCTAssertEqual(coefficients.count, 6)
+    XCTAssertEqual(coefficients.ranges.map(\.start), [0, 2, 4, 4])
+    XCTAssertEqual(coefficients.ranges.map(\.count), [2, 2, 0, 2])
+    XCTAssertEqual(
+      coefficients.energy.map(\.powerMicrowatts),
+      [18_000, 130_000, 36_000, 130_000, 18_000, 130_000])
+
+    XCTAssertNil(build(energyCapacity: 1).count)
+
+    var reversed = decoded.points
+    if reversed.count >= 2 { reversed.swapAt(0, 1) }
+    let reversedEnergy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: reversed.count)
+    defer { reversedEnergy.deallocate() }
+    reversed.withUnsafeBufferPointer { points in
+      maskStorage.withUnsafeBufferPointer { masks in
+        XCTAssertNil(
+          deviceTreeSupportedOperatingPointEnergy(
+            blob, operating: points, hardwareMasks: masks, hardwareLevels: 2,
+            dynamicPowerCoefficient: 100, into: reversedEnergy))
+      }
+    }
+  }
+
+  func testSupportedHardwareCPUProjectionCorrectsCapacityMaximum() throws {
+    let root = machine(
+      cpus: [
+        cpu(0, table: [1], coefficient: 100, capacity: 2),
+        cpu(1),
+      ],
+      before: [
+        table("opp-table", handle: 1, [
+          point(500_000_000, microvolts: [600_000], supportedHardware: [1, 1]),
+          point(1_000_000_000),
+          point(1_500_000_000, microwatts: [130_000], supportedHardware: [2, 1]),
+        ])
+      ])
+    let blob = flatten(root)
+    let decoded = try decode(blob, hardwareIDs: [0, 1]).get()
+    let rows = UnsafeMutableBufferPointer<DeviceTreeCPUOperatingPoints>.allocate(
+      capacity: decoded.cpus.count)
+    let maximums = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: decoded.tables.count)
+    maximums.initialize(repeating: 0)
+    defer {
+      rows.deallocate()
+      maximums.deallocate()
+    }
+    let count = try XCTUnwrap(
+      [UInt32(1), 1].withUnsafeBufferPointer { masks in
+        decoded.tables.withUnsafeBufferPointer { tables in
+          decoded.points.withUnsafeBufferPointer { points in
+            decoded.cpus.withUnsafeBufferPointer { cpus in
+              deviceTreeSupportedCPUOperatingPoints(
+                blob, tables: tables, points: points, cpus: cpus,
+                hardwareMasks: masks, hardwareLevels: 2,
+                into: rows, scratchMaximums: maximums)
+            }
+          }
+        }
+      })
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(rows[0].maximumFrequencyHz, 1_000_000_000)
+    XCTAssertEqual(rows[0].pointStart, decoded.cpus[0].pointStart)
+    XCTAssertEqual(rows[0].dynamicPowerCoefficient, 100)
+    XCTAssertEqual(
+      rows[0].firmwareCapacity,
+      CPUFirmwareCapacity.deviceTreeCapacity(
+        capacityDmipsMHz: 2, maximumFrequencyHz: 1_000_000_000))
+    XCTAssertEqual(rows[1].maximumFrequencyHz, 0)
+    XCTAssertNil(rows[1].firmwareCapacity)
+
+    XCTAssertNil(
+      [UInt32(1)].withUnsafeBufferPointer { masks in
+        decoded.tables.withUnsafeBufferPointer { tables in
+          decoded.points.withUnsafeBufferPointer { points in
+            decoded.cpus.withUnsafeBufferPointer { cpus in
+              deviceTreeSupportedCPUOperatingPoints(
+                blob, tables: tables, points: points, cpus: cpus,
+                hardwareMasks: masks, hardwareLevels: 2,
+                into: rows, scratchMaximums: maximums)
+            }
+          }
+        }
+      })
   }
 
   func testMalformedSupportedHardwareEvidenceFailsClosed() throws {

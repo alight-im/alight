@@ -381,6 +381,59 @@ final class LatchTests: XCTestCase {
     XCTAssertEqual(fixture.latch.wait(thread: 3, context: 103), .open)
   }
 
+  /// The scheduler-forwarding batch form publishes exactly the release batch
+  /// of the primitive edge. Prefix consumption still stops at opening, and
+  /// the machine receives the committed waiters in FIFO order rather than one
+  /// synthetic batch token.
+  func testCountDownBatchBlockingForwardsExactFifoReleaseBatch() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 3, count: 4))
+    for thread in UInt64(1)...UInt64(3) {
+      guard case .queued = fixture.latch.wait(thread: thread, context: 300 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+    var machine = LatchMachine()
+
+    XCTAssertEqual(
+      fixture.latch.countDownBatchBlocking(count: 2, machine: &machine),
+      .counted(consumed: 2, remaining: 2))
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(
+      fixture.latch.countDownBatchBlocking(count: 5, machine: &machine),
+      .opened(consumed: 2, releases: 3))
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2, 3])
+    XCTAssertEqual(machine.wakes.map(\.context), [301, 302, 303])
+    XCTAssertEqual(machine.events, ["wake1", "wake2", "wake3"])
+  }
+
+  /// The interrupt-safe scheduler-forwarding batch keeps one exact mask pair
+  /// around the complete prefix/open/release edge while still forwarding each
+  /// waiter's exact evidence.
+  func testCountDownBatchBlockingInterruptsForwardsInsideOneMaskPair() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 2, count: 2))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.latch.wait(thread: thread, context: 400 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+    var machine = LatchMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      fixture.latch.countDownBatchBlockingInterrupts(
+        count: 4, machine: &machine, mask: mask, restore: restore),
+      .opened(consumed: 2, releases: 2))
+    XCTAssertEqual(events, ["mask", "restore:77"])
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+  }
+
   /// Mixed single and batch countdowns behave exactly as an independent
   /// prefix-consumption reference model over the same operation sequence.
   /// The comparison is behavioral: remaining count, open edge, release count

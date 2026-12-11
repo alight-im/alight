@@ -1615,6 +1615,33 @@ extension KernelLatch {
       mask: mask, restore: restore,
       release: { wake in machine.wakeWait(wake) })
   }
+
+  /// Consume a serialized count-down batch and forward every exact waiter
+  /// release to the scheduler when the batch's consumed prefix opens the
+  /// latch. Events after the open edge remain unneeded exactly as they do in
+  /// the primitive's nonblocking batch form.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDownBatchBlocking<M: WaitQueueBlockingMachine>(
+    count: UInt32,
+    machine: inout M
+  ) -> LatchCountDownBatchResult {
+    return countDownBatch(count: count) { wake in machine.wakeWait(wake) }
+  }
+
+  /// Interrupt-safe batch count-down publication and scheduler forwarding.
+  /// One architecture mask covers prefix consumption, permanent opening and
+  /// the complete FIFO release batch.
+  @_semantics("tarwin.context.any")
+  public borrowing func countDownBatchBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    count: UInt32,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> LatchCountDownBatchResult {
+    return countDownBatchInterrupts(
+      count: count, mask: mask, restore: restore,
+      release: { wake in machine.wakeWait(wake) })
+  }
 }
 
 extension KernelEvent {

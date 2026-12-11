@@ -2,7 +2,7 @@
 # Builds the devicetree idle-state, thermal-zone, thermal-cooling,
 # operating-point, operating-point-dependency, clock, assigned-clock,
 # basic-clock, GPIO-controlled-clock and basic-clock-rate resolution, interconnect, wake-source,
-# power-domain, regulator, system-power decoders and terminal-handler chain projections
+# power-domain, regulator, system-power decoders, terminal-handler chain projections and hardware-variant energy/frequency projections
 # (Sources/TarwinPowerFirmware) as
 # non-allocating Embedded Swift for the three ISAs, with
 # profile/FirmwareProfile.swift instantiating them over a

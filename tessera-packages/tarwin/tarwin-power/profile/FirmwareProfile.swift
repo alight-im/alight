@@ -22,7 +22,19 @@ public func firmwareProfile(
   _ cpuPoints: UnsafeMutablePointer<DeviceTreeCPUOperatingPoints>,
   _ energyPoints: UnsafeMutablePointer<CPUEnergyPoint>, _ energyCount: Int,
   _ energyRanges: UnsafeMutablePointer<CPUEnergyRange>,
-  _ schedulerStates: UnsafeMutablePointer<CPUFirmwarePowerState>
+  _ schedulerStates: UnsafeMutablePointer<CPUFirmwarePowerState>,
+  _ variantEnergyPoints: UnsafeMutablePointer<CPUEnergyPoint>, _ variantEnergyCount: Int,
+  _ variantEnergyRanges: UnsafeMutablePointer<CPUEnergyRange>,
+  _ energyMemos: UnsafeMutablePointer<DeviceTreeOperatingPointEnergyMemo>,
+  _ hardwareMasks: UnsafePointer<UInt32>, _ hardwareLevels: Int,
+  _ frequencyClusters: UnsafeMutablePointer<FrequencyClusterDescription>,
+  _ frequencyCPUClusters: UnsafeMutablePointer<UInt32>,
+  _ frequencyControlPoints: UnsafeMutablePointer<FrequencyControlPoint>,
+  _ frequencyTableClusters: UnsafeMutablePointer<Int>,
+  _ frequencyControlStarts: UnsafeMutablePointer<Int>,
+  _ frequencyControlCounts: UnsafeMutablePointer<Int>,
+  _ supportedCPURows: UnsafeMutablePointer<DeviceTreeCPUOperatingPoints>,
+  _ supportedMaximums: UnsafeMutablePointer<UInt64>
 ) -> Int {
   let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
   var total = 0
@@ -55,6 +67,43 @@ public func firmwareProfile(
       deviceTreeSchedulerPowerStates(
         UnsafeBufferPointer(start: energyPoints, count: read.energyPointCount),
         into: UnsafeMutableBufferPointer(start: schedulerStates, count: energyCount)) ?? 0
+    total +=
+      deviceTreeSupportedOperatingPointEnergyModel(
+        tree,
+        tables: UnsafeBufferPointer(start: tables, count: read.tableCount),
+        points: UnsafeBufferPointer(start: points, count: read.pointCount),
+        cpus: UnsafeBufferPointer(start: cpuPoints, count: read.cpuCount),
+        hardwareMasks: UnsafeBufferPointer(start: hardwareMasks, count: hardwareLevels),
+        hardwareLevels: hardwareLevels,
+        memos: UnsafeMutableBufferPointer(start: energyMemos, count: read.tableCount),
+        energyPoints: UnsafeMutableBufferPointer(start: variantEnergyPoints, count: variantEnergyCount),
+        energyRanges: UnsafeMutableBufferPointer(start: variantEnergyRanges, count: cpus)) ?? 0
+    total +=
+      deviceTreeSupportedCPUOperatingPoints(
+        tree,
+        tables: UnsafeBufferPointer(start: tables, count: read.tableCount),
+        points: UnsafeBufferPointer(start: points, count: read.pointCount),
+        cpus: UnsafeBufferPointer(start: cpuPoints, count: read.cpuCount),
+        hardwareMasks: UnsafeBufferPointer(start: hardwareMasks, count: hardwareLevels),
+        hardwareLevels: hardwareLevels,
+        into: UnsafeMutableBufferPointer(start: supportedCPURows, count: cpus),
+        scratchMaximums: UnsafeMutableBufferPointer(start: supportedMaximums, count: tableCount)) ?? 0
+    if let formed = deviceTreeSupportedFrequencyClusters(
+      tree,
+      tables: UnsafeBufferPointer(start: tables, count: read.tableCount),
+      cpus: UnsafeBufferPointer(start: cpuPoints, count: read.cpuCount),
+      operatingPoints: UnsafeBufferPointer(start: points, count: read.pointCount),
+      hardwareMasks: UnsafeBufferPointer(start: hardwareMasks, count: hardwareLevels),
+      hardwareLevels: hardwareLevels,
+      into: UnsafeMutableBufferPointer(start: frequencyClusters, count: cpus),
+      cpuClusters: UnsafeMutableBufferPointer(start: frequencyCPUClusters, count: cpus),
+      controlPoints: UnsafeMutableBufferPointer(start: frequencyControlPoints, count: pointCount),
+      scratchClusters: UnsafeMutableBufferPointer(start: frequencyTableClusters, count: tableCount),
+      scratchControlStarts: UnsafeMutableBufferPointer(start: frequencyControlStarts, count: tableCount),
+      scratchControlCounts: UnsafeMutableBufferPointer(start: frequencyControlCounts, count: tableCount))
+    {
+      total += formed.clusterCount + formed.controlPointCount
+    }
     if cpuPoints[0].firmwareCapacity != nil { total += 1 }
   }
   if case .success(let form) = deviceTreeMachineForm(tree), form.isHandheld { total += 1 }

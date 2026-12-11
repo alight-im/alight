@@ -1311,4 +1311,121 @@ extension KernelBoundedWordQueue {
       }
     }
   }
+
+  /// Nonblocking publication with exact scheduler forwarding for any direct
+  /// consumer handoff. The operation still never parks; `Blocking` in the
+  /// name denotes the scheduler-boundary composition rather than a sleeping
+  /// admission.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueBlocking<M: EdgeWaitBlockingMachine>(
+    _ value: UInt64,
+    machine: inout M
+  ) -> BoundedWordTryEnqueueResult {
+    tryEnqueue(value) { wake in machine.wakeEdgeWait(wake) }
+  }
+
+  /// Interrupt-safe nonblocking publication and exact scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    _ value: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordTryEnqueueResult {
+    tryEnqueueInterrupts(
+      value,
+      ready: { wake in machine.wakeEdgeWait(wake) },
+      mask: mask, restore: restore)
+  }
+
+  /// Serialized batch publication with exact scheduler forwarding for every
+  /// direct consumer handoff. Batch admission remains nonblocking: words at
+  /// or beyond `report.accepted` stay unpublished and caller-owned.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueBatchBlocking<M: EdgeWaitBlockingMachine>(
+    _ input: UnsafeBufferPointer<UInt64>,
+    machine: inout M
+  ) -> KernelBoundedWordQueueEnqueueBatchReport {
+    unsafe tryEnqueueBatch(input) { wake in machine.wakeEdgeWait(wake) }
+  }
+
+  /// Interrupt-safe serialized batch publication and scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueBatchBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    _ input: UnsafeBufferPointer<UInt64>,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> KernelBoundedWordQueueEnqueueBatchReport {
+    unsafe tryEnqueueBatchInterrupts(
+      input,
+      ready: { wake in machine.wakeEdgeWait(wake) },
+      mask: mask, restore: restore)
+  }
+
+  /// Nonblocking consumption with exact scheduler forwarding for the oldest
+  /// producer grant created by the freed circular position.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueBlocking<M: EdgeWaitBlockingMachine>(
+    machine: inout M
+  ) -> BoundedWordTryDequeueResult {
+    tryDequeue { wake in machine.wakeEdgeWait(wake) }
+  }
+
+  /// Interrupt-safe nonblocking consumption and exact scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordTryDequeueResult {
+    tryDequeueInterrupts(
+      ready: { wake in machine.wakeEdgeWait(wake) },
+      mask: mask, restore: restore)
+  }
+
+  /// Serialized batch consumption with exact scheduler forwarding for every
+  /// retained-producer transfer caused by positions the batch frees.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueBatchBlocking<M: EdgeWaitBlockingMachine>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    machine: inout M
+  ) -> KernelBoundedWordQueueDequeueBatchReport {
+    unsafe tryDequeueBatch(into: output) { wake in machine.wakeEdgeWait(wake) }
+  }
+
+  /// Interrupt-safe serialized batch consumption and scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueBatchBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> KernelBoundedWordQueueDequeueBatchReport {
+    unsafe tryDequeueBatchInterrupts(
+      into: output,
+      ready: { wake in machine.wakeEdgeWait(wake) },
+      mask: mask, restore: restore)
+  }
+
+  /// Close future publication and forward every exact producer/consumer
+  /// termination edge to the scheduler in the primitive's FIFO order.
+  @_semantics("tarwin.context.any")
+  public borrowing func closeBlocking<M: EdgeWaitBlockingMachine>(
+    machine: inout M
+  ) -> BoundedWordCloseResult {
+    close { wake in machine.wakeEdgeWait(wake) }
+  }
+
+  /// Interrupt-safe close publication and exact scheduler forwarding.
+  @_semantics("tarwin.context.any")
+  public borrowing func closeBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordCloseResult {
+    closeInterrupts(
+      ready: { wake in machine.wakeEdgeWait(wake) },
+      mask: mask, restore: restore)
+  }
 }

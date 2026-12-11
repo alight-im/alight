@@ -166,7 +166,8 @@ private final class HostedParkTable<Ticket: Equatable & Sendable, Wake: Sendable
 /// are the scheduler behavior the hosted composition can truthfully provide.
 public final class HostedBlockingMachine:
   MutexBlockingMachine, RwLockBlockingMachine, WaitQueueBlockingMachine,
-  EdgeWaitBlockingMachine, OnceBlockingMachine, @unchecked Sendable
+  EdgeWaitBlockingMachine, OnceBlockingMachine, ConditionBlockingMachine,
+  @unchecked Sendable
 {
   private let monitor = HostedBlockingMonitor()
   private var bindings: [UInt64: UInt64] = [:]

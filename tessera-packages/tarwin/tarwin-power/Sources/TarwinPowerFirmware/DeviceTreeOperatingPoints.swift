@@ -379,11 +379,23 @@ public func deviceTreeCopySupportedOperatingPoints<Tree: ByteSource>(
     if matches { count += 1 }
   }
   guard supported.count >= count else { return nil }
+  // In the documented in-place form the output prefix is the initialized
+  // input storage, so those elements are assigned rather than initialized a
+  // second time. A disjoint output remains caller-pinned uninitialized
+  // storage, as the package's other fixed-output operations require.
+  var writesInitialized = false
+  if let inputBase = operating.baseAddress, let outputBase = supported.baseAddress {
+    writesInitialized = UInt(bitPattern: inputBase) == UInt(bitPattern: outputBase)
+  }
   var written = 0
   for point in operating {
     guard point.supportsHardware(tree, masks: hardwareMasks, levels: hardwareLevels) == true
     else { continue }
-    supported.initializeElement(at: written, to: point)
+    if writesInitialized {
+      supported[written] = point
+    } else {
+      supported.initializeElement(at: written, to: point)
+    }
     written += 1
   }
   return written
@@ -441,6 +453,281 @@ public func deviceTreeOperatingPointEnergy(
     written += 1
   }
   return written
+}
+
+/// Number of certified energy points in the hardware-supported slice of one
+/// ascending operating-point table. Nil means the input is not ascending or
+/// the hardware hierarchy cannot evaluate a validated `opp-supported-hw`
+/// property.
+private func supportedOperatingPointEnergyCount<Tree: ByteSource>(
+  _ tree: Tree, operating: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  hardwareMasks: UnsafeBufferPointer<UInt32>, hardwareLevels: Int,
+  dynamicPowerCoefficient: UInt32
+) -> Int? {
+  var count = 0
+  var previousFrequency: UInt64 = 0
+  for point in operating {
+    guard point.frequencyHz > previousFrequency else { return nil }
+    previousFrequency = point.frequencyHz
+    guard let supported = point.supportsHardware(
+      tree, masks: hardwareMasks, levels: hardwareLevels)
+    else { return nil }
+    guard supported else { continue }
+    let power = operatingPointPowerMicrowatts(
+      point, dynamicPowerCoefficient: dynamicPowerCoefficient)
+    if CPUEnergyPoint(frequencyHz: point.frequencyHz, powerMicrowatts: power) != nil {
+      count += 1
+    }
+  }
+  return count
+}
+
+/// Convert the hardware-supported slice of one ascending operating-point
+/// table directly into certified energy points.
+///
+/// This is the energy-model form of `deviceTreeCopySupportedOperatingPoints`
+/// followed by `deviceTreeOperatingPointEnergy`, without materializing the
+/// compacted operating-point slice: unsupported points never reach the model,
+/// supported points keep their input order, and points with no certified
+/// power remain unmodelled. Nil means the input is not strictly ascending,
+/// the hierarchy cannot evaluate a point, or the output cannot hold the
+/// modelled points; nothing is written on failure.
+public func deviceTreeSupportedOperatingPointEnergy<Tree: ByteSource>(
+  _ tree: Tree, operating: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  hardwareMasks: UnsafeBufferPointer<UInt32>, hardwareLevels: Int,
+  dynamicPowerCoefficient: UInt32,
+  into energy: UnsafeMutableBufferPointer<CPUEnergyPoint>
+) -> Int? {
+  guard
+    let count = supportedOperatingPointEnergyCount(
+      tree, operating: operating, hardwareMasks: hardwareMasks,
+      hardwareLevels: hardwareLevels, dynamicPowerCoefficient: dynamicPowerCoefficient),
+    energy.count >= count
+  else { return nil }
+  var written = 0
+  for point in operating {
+    guard point.supportsHardware(tree, masks: hardwareMasks, levels: hardwareLevels) == true
+    else { continue }
+    let power = operatingPointPowerMicrowatts(
+      point, dynamicPowerCoefficient: dynamicPowerCoefficient)
+    guard let model = CPUEnergyPoint(frequencyHz: point.frequencyHz, powerMicrowatts: power)
+    else { continue }
+    energy.initializeElement(at: written, to: model)
+    written += 1
+  }
+  return written
+}
+
+/// Scratch memoization for one operating-point table in
+/// `deviceTreeSupportedOperatingPointEnergyModel`. Initialize one element for
+/// every table and leave the contents to the model builder. The single-entry
+/// cache mirrors the boot decoder: a table slice is shared while the same
+/// coefficient key remains current, and a different coefficient replaces the
+/// memo rather than inventing a policy about how many coefficient variants a
+/// machine may carry.
+public struct DeviceTreeOperatingPointEnergyMemo {
+  var coefficient: UInt32 = 0
+  var start = -1
+  var count = 0
+
+  public init() {}
+}
+
+private func resetOperatingPointEnergyMemos(
+  _ memos: UnsafeMutableBufferPointer<DeviceTreeOperatingPointEnergyMemo>, count: Int
+) {
+  for index in 0..<count {
+    memos[index] = DeviceTreeOperatingPointEnergyMemo()
+  }
+}
+
+/// Build one CPU-indexed energy model containing only operating points
+/// supported by the hardware variant `hardwareMasks` names.
+///
+/// `tables`, `points` and `cpus` are the initialized leading rows decoded by
+/// `deviceTreeOperatingPoints`. The decoder's unfiltered energy output remains
+/// exact for a tree with no `opp-supported-hw`; on a hardware-variant tree it
+/// is evidence about the complete firmware table, not the model the machine
+/// may charge from. This builder performs the variant projection in fixed
+/// storage: a table with no supported certified point produces an empty range,
+/// a CPU without a table produces an empty range, and CPUs naming one table
+/// share the same energy slice while the same coefficient key remains current,
+/// as the boot decoder's slices do.
+///
+/// `memos` must have one initialized element per table. `energyRanges` must
+/// hold every CPU. `energyPoints` is uninitialized caller-pinned storage whose
+/// worst case is one slice per CPU/table/coefficient transition in CPU order;
+/// the function first computes the exact requirement and returns nil without
+/// writing output when it, a table reference or the hardware hierarchy is
+/// invalid. On success the returned count and initialized `energyRanges` form
+/// a valid `CPUEnergyModelSet` over `energyPoints`.
+public func deviceTreeSupportedOperatingPointEnergyModel<Tree: ByteSource>(
+  _ tree: Tree,
+  tables: UnsafeBufferPointer<DeviceTreeOperatingTable>,
+  points: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  cpus: UnsafeBufferPointer<DeviceTreeCPUOperatingPoints>,
+  hardwareMasks: UnsafeBufferPointer<UInt32>, hardwareLevels: Int,
+  memos: UnsafeMutableBufferPointer<DeviceTreeOperatingPointEnergyMemo>,
+  energyPoints: UnsafeMutableBufferPointer<CPUEnergyPoint>,
+  energyRanges: UnsafeMutableBufferPointer<CPUEnergyRange>
+) -> Int? {
+  guard !cpus.isEmpty, memos.count >= tables.count, energyRanges.count >= cpus.count
+  else { return nil }
+
+  // First pass: validate every CPU/table reference and compute the exact
+  // storage requirement in the same coefficient-memoization order the write
+  // pass uses. Only scratch memos are written here.
+  resetOperatingPointEnergyMemos(memos, count: tables.count)
+  var required = 0
+  for cpu in cpus {
+    guard cpu.table >= -1 else { return nil }
+    if cpu.table == -1 {
+      guard cpu.pointCount == 0 else { return nil }
+      continue
+    }
+    guard cpu.table < tables.count else { return nil }
+    let table = tables[cpu.table]
+    guard table.start >= 0, table.count >= 0, table.start <= points.count,
+      table.count <= points.count - table.start,
+      cpu.pointStart == table.start, cpu.pointCount == table.count
+    else { return nil }
+    let key = table.usesCoefficient ? cpu.dynamicPowerCoefficient : 0
+    if memos[cpu.table].start >= 0, memos[cpu.table].coefficient == key { continue }
+    let tablePoints = UnsafeBufferPointer(
+      rebasing: points[table.start..<table.start + table.count])
+    guard
+      let count = supportedOperatingPointEnergyCount(
+        tree, operating: tablePoints, hardwareMasks: hardwareMasks,
+        hardwareLevels: hardwareLevels, dynamicPowerCoefficient: key)
+    else { return nil }
+    memos[cpu.table].coefficient = key
+    memos[cpu.table].start = required
+    memos[cpu.table].count = count
+    let (next, overflow) = required.addingReportingOverflow(count)
+    guard !overflow else { return nil }
+    required = next
+  }
+  guard energyPoints.count >= required else { return nil }
+
+  // Second pass: the first pass made every later failure impossible for
+  // immutable input, so output publication is contiguous and exact.
+  resetOperatingPointEnergyMemos(memos, count: tables.count)
+  var used = 0
+  for cpuIndex in cpus.indices {
+    let cpu = cpus[cpuIndex]
+    var rangeStart = used
+    var rangeCount = 0
+    if cpu.table != -1 {
+      let table = tables[cpu.table]
+      let key = table.usesCoefficient ? cpu.dynamicPowerCoefficient : 0
+      if memos[cpu.table].start >= 0, memos[cpu.table].coefficient == key {
+        rangeStart = memos[cpu.table].start
+        rangeCount = memos[cpu.table].count
+      } else {
+        let tablePoints = UnsafeBufferPointer(
+          rebasing: points[table.start..<table.start + table.count])
+        let output = UnsafeMutableBufferPointer(rebasing: energyPoints[used...])
+        guard
+          let written = deviceTreeSupportedOperatingPointEnergy(
+            tree, operating: tablePoints, hardwareMasks: hardwareMasks,
+            hardwareLevels: hardwareLevels, dynamicPowerCoefficient: key,
+            into: output)
+        else { return nil }
+        memos[cpu.table].coefficient = key
+        memos[cpu.table].start = used
+        memos[cpu.table].count = written
+        rangeStart = used
+        rangeCount = written
+        used += written
+      }
+    }
+    guard let range = CPUEnergyRange(start: rangeStart, count: rangeCount) else { return nil }
+    energyRanges.initializeElement(at: cpuIndex, to: range)
+  }
+  guard used == required,
+    CPUEnergyModelSet(
+      points: UnsafeBufferPointer(rebasing: energyPoints[0..<used]),
+      ranges: UnsafeBufferPointer(rebasing: energyRanges[0..<cpus.count])) != nil
+  else { return nil }
+  return used
+}
+
+/// Project the decoded CPU operating-point rows onto one hardware variant,
+/// correcting each row's maximum frequency to the highest supported point.
+///
+/// `capacity-dmips-mhz` is defined by the binding against the maximum OPP
+/// frequency. When the complete firmware table carries points for another
+/// silicon variant, the unfiltered `maximumFrequencyHz` is exact table
+/// evidence but is not the frequency at which this machine can run. This
+/// projection copies every CPU row into caller-pinned storage with the same
+/// table references, point ranges and coefficients, while replacing the
+/// maximum with the highest frequency whose `opp-supported-hw` evidence
+/// supports the variant. A tableless CPU and a table with no supported point
+/// have a zero maximum, so `firmwareCapacity` remains absent rather than
+/// gaining an invented capacity. Power evidence plays no part: a supported
+/// point without certified power is still a supported frequency.
+///
+/// The first pass validates every table slice, frequency ordering, hardware
+/// hierarchy and CPU/table reference once before any output write.
+/// `supportedCPUs` must hold every CPU and `scratchMaximums` one initialized
+/// element per table; the scratch contents are clobbered. The returned count
+/// is how many rows have a nonzero supported maximum. Nil means inconsistent
+/// input or storage too small; no output is written then.
+public func deviceTreeSupportedCPUOperatingPoints<Tree: ByteSource>(
+  _ tree: Tree,
+  tables: UnsafeBufferPointer<DeviceTreeOperatingTable>,
+  points: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  cpus: UnsafeBufferPointer<DeviceTreeCPUOperatingPoints>,
+  hardwareMasks: UnsafeBufferPointer<UInt32>, hardwareLevels: Int,
+  into supportedCPUs: UnsafeMutableBufferPointer<DeviceTreeCPUOperatingPoints>,
+  scratchMaximums: UnsafeMutableBufferPointer<UInt64>
+) -> Int? {
+  guard !cpus.isEmpty, supportedCPUs.count >= cpus.count,
+    scratchMaximums.count >= tables.count
+  else { return nil }
+
+  for tableIndex in tables.indices {
+    let table = tables[tableIndex]
+    guard table.start >= 0, table.count >= 0, table.start <= points.count,
+      table.count <= points.count - table.start
+    else { return nil }
+    var previousFrequency: UInt64 = 0
+    var maximum: UInt64 = 0
+    for pointIndex in table.start..<table.start + table.count {
+      let point = points[pointIndex]
+      guard point.frequencyHz > previousFrequency else { return nil }
+      previousFrequency = point.frequencyHz
+      guard
+        let supported = point.supportsHardware(
+          tree, masks: hardwareMasks, levels: hardwareLevels)
+      else { return nil }
+      if supported { maximum = point.frequencyHz }
+    }
+    scratchMaximums[tableIndex] = maximum
+  }
+  for cpu in cpus {
+    guard cpu.table >= -1, cpu.table < tables.count else { return nil }
+    if cpu.table == -1 {
+      guard cpu.pointCount == 0, cpu.maximumFrequencyHz == 0 else { return nil }
+    } else {
+      let table = tables[cpu.table]
+      let maximum = table.count == 0 ? 0 : points[table.start + table.count - 1].frequencyHz
+      guard cpu.pointStart == table.start, cpu.pointCount == table.count,
+        cpu.maximumFrequencyHz == maximum
+      else { return nil }
+    }
+  }
+
+  var rowsWithMaximum = 0
+  for cpuIndex in cpus.indices {
+    var row = cpus[cpuIndex]
+    if row.table != -1 {
+      row.maximumFrequencyHz = scratchMaximums[row.table]
+      if row.maximumFrequencyHz != 0 { rowsWithMaximum += 1 }
+    }
+    supportedCPUs.initializeElement(at: cpuIndex, to: row)
+  }
+  return rowsWithMaximum
 }
 
 /// The energy slice of a table for one coefficient: the slice last written

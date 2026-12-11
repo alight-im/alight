@@ -1022,6 +1022,129 @@ final class BoundedWordQueueTests: XCTestCase {
     XCTAssertEqual(Array(transferred[..<drained.dequeued]), [3, 4])
   }
 
+  /// Scheduler-forwarding nonblocking publication and batch publication use
+  /// the primitive's exact direct-transfer edges. Neither operation parks;
+  /// the machine receives one frozen wake for each satisfied consumer in
+  /// input order.
+  func testEnqueueBlockingFormsForwardExactConsumerWakes() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 4))
+    guard case .queued(let first) = fixture.queue.dequeue(thread: 1, context: 101) else {
+      return XCTFail("first consumer did not queue")
+    }
+    var machine = BoundedQueueMachine()
+
+    XCTAssertEqual(fixture.queue.tryEnqueueBlocking(61, machine: &machine), .transferred)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 1)
+    XCTAssertEqual(machine.wakes[0].snapshot, 61)
+    XCTAssertEqual(fixture.queue.consumeWake(first), .consumed(.transferred(61)))
+
+    guard case .queued(let second) = fixture.queue.dequeue(thread: 2, context: 102) else {
+      return XCTFail("second consumer did not queue")
+    }
+    let input: [UInt64] = [62, 63]
+    let report = input.withUnsafeBufferPointer { words in
+      fixture.queue.tryEnqueueBatchBlocking(words, machine: &machine)
+    }
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 2, stored: 1, transferred: 1, stop: .complete))
+    XCTAssertEqual(machine.wakes.count, 2)
+    XCTAssertEqual(machine.wakes[1].thread, 2)
+    XCTAssertEqual(machine.wakes[1].snapshot, 62)
+    XCTAssertEqual(fixture.queue.consumeWake(second), .consumed(.transferred(62)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(63))
+  }
+
+  /// Scheduler-forwarding consumption and batch consumption publish retained
+  /// producer grants only after the freed positions have received their exact
+  /// words. The machine therefore cannot ready a producer for a position a
+  /// faster producer could still steal.
+  func testDequeueBlockingFormsForwardExactProducerWakes() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(71), .stored)
+    XCTAssertEqual(fixture.queue.tryEnqueue(72), .stored)
+    guard case .queued(let first) = fixture.queue.enqueue(
+      73, thread: 3, context: 103)
+    else { return XCTFail("first producer did not queue") }
+    var machine = BoundedQueueMachine()
+
+    XCTAssertEqual(fixture.queue.tryDequeueBlocking(machine: &machine), .value(71))
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 3)
+    XCTAssertEqual(machine.wakes[0].snapshot, 2)
+    XCTAssertEqual(fixture.queue.consumeWake(first), .consumed(.transferred(2)))
+
+    guard case .queued(let second) = fixture.queue.enqueue(
+      74, thread: 4, context: 104)
+    else { return XCTFail("second producer did not queue") }
+    var output = [UInt64](repeating: 0, count: 1)
+    let report = output.withUnsafeMutableBufferPointer { destination in
+      fixture.queue.tryDequeueBatchBlocking(into: destination, machine: &machine)
+    }
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 1, producerTransfers: 1, stop: .complete))
+    XCTAssertEqual(output[0], 72)
+    XCTAssertEqual(machine.wakes.count, 2)
+    XCTAssertEqual(machine.wakes[1].thread, 4)
+    XCTAssertEqual(fixture.queue.consumeWake(second), .consumed(.transferred(2)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(73))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(74))
+  }
+
+  /// Close is itself a publication edge: the scheduler-forwarding form wakes
+  /// a queued producer with exact terminal evidence and does not publish its
+  /// retained word into circular storage.
+  func testCloseBlockingForwardsTerminalProducerEvidence() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.tryEnqueue(81), .stored)
+    guard case .queued(let ticket) = fixture.queue.enqueue(
+      82, thread: 5, context: 105)
+    else { return XCTFail("producer did not queue") }
+    var machine = BoundedQueueMachine()
+
+    XCTAssertEqual(
+      fixture.queue.closeBlocking(machine: &machine),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 1, closedProducers: 1, closedConsumers: 0)))
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 5)
+    XCTAssertEqual(machine.wakes[0].snapshot, 0)
+    XCTAssertEqual(fixture.queue.consumeWake(ticket), .consumed(.closed))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(81))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  /// Interrupt-safe scheduler forwarding preserves the primitive's exact
+  /// mask token around close while delivering the same terminal evidence.
+  func testCloseBlockingInterruptsForwardsInsideOneMaskPair() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.tryEnqueue(91), .stored)
+    guard case .queued = fixture.queue.enqueue(92, thread: 6, context: 106) else {
+      return XCTFail("producer did not queue")
+    }
+    var machine = BoundedQueueMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 66
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertEqual(
+      fixture.queue.closeBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore),
+      .closed(KernelBoundedWordQueueCloseReport(
+        occupancy: 1, closedProducers: 1, closedConsumers: 0)))
+    XCTAssertEqual(events, ["mask", "restore:66"])
+    XCTAssertEqual(machine.wakes.map(\.thread), [6])
+  }
+
   /// A batch without interleaving is behaviorally equivalent to the same
   /// sequence of single-word operations on an independent reference queue.
   /// This is parity of observable ownership transfer, not constant matching.

@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, control-method battery and power-source firmware evidence, validated runtime ACPI device/power-resource control and system-power transition surfaces, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, control-method battery and power-source firmware evidence, validated runtime ACPI device/power-resource control and system-power transition surfaces, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -165,11 +165,26 @@ actuator's `FrequencyControlPoint` table without inventing a control value
 point; `deviceTreeCopySupportedOperatingPoints` compacts the slice available
 to one hardware variant under the binding's per-level subgroup mask rule, and
 `deviceTreeOperatingPointEnergy` converts such an ascending slice with the
-same stated/dynamic power arithmetic as the boot decoder (PW-209). Run
+same stated/dynamic power arithmetic as the boot decoder (PW-209). On a tree
+that uses the property, the boot decoder's complete energy output is evidence
+about every firmware point rather than the chargeable model of one silicon
+variant. `deviceTreeSupportedOperatingPointEnergyModel` performs that
+variant projection into CPU-indexed ranges in two fixed-storage passes:
+it validates every table reference and exact output requirement first,
+filters unsupported points without materializing them, leaves powerless
+supported frequencies unmodelled, gives tabless CPUs empty ranges and shares
+one table slice while the same coefficient key remains current.
+`deviceTreeSupportedOperatingPointEnergy` is the single-slice primitive
+(PW-210). `deviceTreeSupportedCPUOperatingPoints` is the corresponding CPU-row
+projection for capacity formation: it preserves table, point and coefficient
+evidence while replacing the maximum frequency with the highest supported
+frequency, so `capacity-dmips-mhz` is never scaled by a point available only
+to another variant; powerless but supported frequencies still count as
+frequency evidence (PW-212). Run
 `swift test --filter DeviceTreeOperatingPointTests` (encoded
 trees checked against `CPUEnergyModelSet`, tarwin-sched's dynamic-power
 formula and its capacity and frequency model builders, hardware-variant
-filtering, malformed subgroup evidence, control conversion
+filtering and model formation, malformed subgroup evidence, control conversion
 measured at 256 and 4,096 points, and the read measured on 16 and 4,096 CPUs)
 and `SWIFTC=swiftc sh check-firmware-profile.sh`.
 
@@ -476,7 +491,14 @@ operating-point read: one cluster for the CPUs of an `opp-shared` table
 enough, so every member conservatively writes), one cluster per CPU when
 the table is shared only as data, one copied control-point slice per used
 table, and `noCluster` for a CPU with no table or whose table cannot be
-requested because a point states no `opp-level` (PW-159). The formation
+requested because a point states no `opp-level` (PW-159). When the tree uses
+`opp-supported-hw`, `deviceTreeSupportedFrequencyClusters` applies that
+variant projection before control formation: unsupported points are absent
+and cannot make a table undriven by lacking a level, while a supported
+level-less point or a table with no supported points remains `noCluster`.
+Usable tables are still copied once, shared clocks still conservatively use
+every-CPU writes and unshared users remain independent clusters over the
+copied slice (PW-211). The formation
 validates before writing, copies no shared table twice and stays proportional to the
 CPUs, tables and points at 4,096 independent CPUs.
 
