@@ -352,7 +352,42 @@ tarwin_soft_reboot_trampoline:
     msr s3_5_c2_c5_1, xzr         /* GCSPR_EL12: the dormant non-host register */
     msr s3_3_c2_c5_1, xzr         /* GCSPR_EL0 */
     isb
-3:  /* PAN is the same class of inherited security control: section 6.7 has
+3:  /* Thread-identity registers are memory-naming residue of the same
+     * ownership class as the FS/GS bases of the x64 boundary.  TPIDR_EL1 is
+     * the host kernel's per-CPU base in Tarwin's fixed virtualized-host
+     * regime: thread-identity registers are not part of VHE's EL1
+     * redirection, so the plain encoding is the live host word rather than
+     * an alias of TPIDR_EL2.  TPIDR_EL2 is the machine's separate
+     * hypervisor-identity word, while TPIDR_EL0 and TPIDRRO_EL0 are the
+     * stopped user thread's writable and read-only identity words.
+     * TPIDR2_EL0 is the SME lazy-ZA identity word where the machine
+     * implements SME, and architectural zero padding where it does not.
+     * None is ordinary integer state cleared by the final register sweep,
+     * and each can otherwise continue to name per-CPU, thread-local or
+     * lazy-vector memory whose ownership ended with the machine being
+     * replaced.  The first four registers are architectural on every admitted
+     * aarch64 machine, so erase them unconditionally before the final
+     * serialization edge.  Zero is inert
+     * handoff state: the entered kernel publishes its own per-CPU base and
+     * every new thread's identity. */
+    msr tpidr_el2, xzr
+    msr tpidr_el1, xzr
+    msr tpidr_el0, xzr
+    msr tpidrro_el0, xzr
+    mrs x4, id_aa64pfr1_el1
+    ubfx x4, x4, #24, #4          /* SME */
+    cbz x4, 5f
+    msr tpidr2_el0, xzr
+5:  /* CONTEXTIDR_EL2 is the live host context identifier in Tarwin's VHE
+     * regime; CONTEXTIDR_EL12 names the dormant non-host half.  Neither is
+     * an ASID in the erased TTBR pair: the register independently names the
+     * process/context composition visible to trace and debug
+     * context matching.  The admitted VHE profile makes both encodings
+     * architectural. */
+    msr contextidr_el2, xzr
+    msr s3_5_c13_c0_1, xzr          /* CONTEXTIDR_EL12 */
+    isb
+    /* PAN is the same class of inherited security control: section 6.7 has
      * the entered kernel enable it in its own order, before any other kernel
      * code, rather than execute its entry shim under the replaced kernel's
      * access policy. */
@@ -412,7 +447,20 @@ tarwin_soft_reboot_trampoline:
     isb
     .inst 0xd509729f               /* BRB IALL */
     isb
-87: /* Trace-buffer ownership is the same memory-safety boundary as SPE but
+87: /* Trace filtering is execution-history control independent of the TRBE
+     * memory sink: with nonzero residue the entered kernel's first host
+     * instructions can be attributed or timestamped under the replaced
+     * kernel's trace composition.  Where ID_AA64DFR0_EL1.TraceFilt enumerates
+     * the architecture, TRFCR_EL2 is the live host control and TRFCR_EL12
+     * the dormant non-host half.  Zero closes both host trace enables in the
+     * live word and the lower trace enables in the dormant word. */
+    mrs x4, id_aa64dfr0_el1
+    ubfx x4, x4, #40, #4           /* TraceFilt */
+    cbz x4, 86f
+    msr s3_4_c1_c2_1, xzr          /* TRFCR_EL2 */
+    msr s3_5_c1_c2_1, xzr          /* TRFCR_EL12 */
+    isb
+86: /* Trace-buffer ownership is the same memory-safety boundary as SPE but
      * stronger: TRBE is a hardware engine which writes execution trace into a
      * kernel memory ring.  Where ID_AA64DFR0_EL1.TraceBuffer (bits [47:44])
      * enumerates it, close the buffer while translation is still live,
@@ -494,6 +542,19 @@ tarwin_soft_reboot_trampoline:
     bic x4, x4, #(1 << 57)        /* EPAN */
     msr sctlr_el2, x4
     isb
+    /* TFSR is sticky asynchronous tag-fault evidence, not a control whose
+     * effect is erased by clearing TCF.  Now that the host checking modes are
+     * closed, synchronize any indirect fault write in the replaced kernel's
+     * machine before clearing the live host register and dormant non-host
+     * half.  The encodings exist only where ID_AA64PFR1_EL1.MTE enumerates
+     * memory tagging. */
+    mrs x4, id_aa64pfr1_el1
+    ubfx x4, x4, #8, #4           /* MTE */
+    cbz x4, .Lmte_tfsr_done
+    dsb ish
+    msr s3_4_c5_c6_0, xzr         /* TFSR_EL2 */
+    msr s3_5_c5_c6_0, xzr         /* TFSR_EL12 */
+.Lmte_tfsr_done:
     /* Hypervisor and vector trap controls are likewise the replaced kernel's
      * composition state.  Tarwin's architectural mode is not neutral zero:
      * it is the fixed EL2&0 host regime, HCR_EL2.E2H/RW/TGE with every
@@ -514,7 +575,7 @@ tarwin_soft_reboot_trampoline:
     isb
     /* Host stage-one translation composition is dormant-machine residue of
      * the same kind as the stage-two composition below.  Translation is off
-     * and the exact EL2&0 regime has just been re-established, so these four
+     * and the exact EL2&0 regime has just been re-established, so these five
      * writes are behind the architecture's break-before-make boundary and
      * both TTBR registers exist.  Zero is not a useful translation
      * configuration; it is the fail-closed absence of the replaced kernel's
@@ -527,14 +588,19 @@ tarwin_soft_reboot_trampoline:
     msr s3_4_c2_c0_1, xzr         /* TTBR1_EL2 */
     msr tcr_el2, xzr
     msr mair_el2, xzr
+    /* AMAIR_EL2 is the mandatory auxiliary half of the same host memory-
+     * attribute composition.  Its reset value is exactly zero; it is not an
+     * optional extension register even though its attributes are
+     * implementation-defined. */
+    msr amair_el2, xzr
     /* Optional translation extensions are residue for the same reason.  The
-     * fields are ID_AA64MMFR3_EL1.TCR2, S1PIE and S1POE, each with encoding
-     * one for implementation.  Access only the register whose own feature is
-     * enumerated: an unconditional write to a nonexistent optional register
+     * fields are ID_AA64MMFR3_EL1.TCR2, S1PIE, S2PIE and S1POE, each with
+     * encoding one for implementation.  Access only the register whose own
+     * feature is enumerated: an unconditional write to a nonexistent optional register
      * would turn the trampoline itself into the exception it is trying to
      * make fail closed.  Zero TCR2 closes every extension control.  Zero
-     * PIR/PIRE0 and POR policy is deliberately fail closed rather than the
-     * unrestricted index-zero value: the entered kernel publishes its own
+     * PIR/PIRE0, S2PIR and POR policy is deliberately fail closed rather
+     * than the unrestricted index-zero value: the entered kernel publishes its own
      * complete permission composition before enabling either mechanism.
      * POR_EL0 is included because the thread whose user-writable overlay it
      * carried did not survive the kernel replacement. */
@@ -548,7 +614,12 @@ tarwin_soft_reboot_trampoline:
     b.ne 82f
     msr s3_4_c10_c2_3, xzr        /* PIR_EL2 */
     msr s3_4_c10_c2_2, xzr        /* PIRE0_EL2 */
-82: ubfx x5, x4, #16, #4          /* S1POE */
+82: ubfx x5, x4, #12, #4          /* S2PIE */
+    cmp x5, #1
+    b.ne .Ls2pir_done
+    msr s3_4_c10_c2_5, xzr        /* S2PIR_EL2 */
+.Ls2pir_done:
+    ubfx x5, x4, #16, #4          /* S1POE */
     cmp x5, #1
     b.ne 83f
     msr s3_4_c10_c2_4, xzr        /* POR_EL2 */
@@ -571,6 +642,86 @@ tarwin_soft_reboot_trampoline:
     msr hstr_el2, xzr
     msr hacr_el2, xzr
     msr cntvoff_el2, xzr
+    /* HPFAR_EL2 is machine-level exception evidence: when valid it names the
+     * intermediate physical address of a stage-two fault in the stopped
+     * virtual machine.  It is not per-guest state because the guest machine
+     * never observes or owns it; a nonzero residue can only disclose the old
+     * machine's memory layout to whoever first enables virtualization. */
+    msr hpfar_el2, xzr
+    /* VPIDR_EL2 and VMPIDR_EL2 are the virtual processor-identity half of
+     * the dormant machine.  Their architectural reset values are the host's
+     * physical MIDR_EL1 and MPIDR_EL1, not zero; restoring that pair erases
+     * whichever identity the replaced hypervisor last presented while keeping
+     * the handoff tarboot-equivalent. */
+    mrs x4, midr_el1
+    msr vpidr_el2, x4
+    mrs x4, mpidr_el1
+    msr vmpidr_el2, x4
+    /* RAS virtual error state is the same dormant-machine ownership class.
+     * A surviving VDISR/VSESR pair is exception evidence the last virtual
+     * machine consumed, not state of the entered kernel.  The encodings
+     * exist only when ID_AA64PFR0_EL1.RAS enumerates an architectural RAS
+     * train; zero is the exact no-pending/virtual-error boundary. */
+    mrs x4, id_aa64pfr0_el1
+    ubfx x4, x4, #28, #4          /* RAS */
+    cbz x4, 94f
+    msr s3_4_c12_c1_1, xzr        /* VDISR_EL2 */
+    msr s3_4_c5_c2_3, xzr         /* VSESR_EL2 */
+94: /* VNCR_EL2 is a memory cursor even while HCR_EL2.NV2 is closed: a later
+     * nested-virtualization publication would translate redirected register
+     * accesses through whatever base survived.  FEAT_NV2 is exactly the
+     * presence evidence of the register; zero is the no-redirection-window
+     * boundary. */
+    mrs x4, id_aa64mmfr2_el1
+    ubfx x4, x4, #24, #4          /* NV */
+    cmp x4, #2                    /* FEAT_NV2 */
+    b.lo 95f
+    msr s3_4_c2_c2_0, xzr         /* VNCR_EL2 */
+95: /* HCRX_EL2 is the extended half of the same hypervisor-control file:
+     * translation-extension, nested-virtualization, cache-operation,
+     * interrupt, memory-system and optional instruction enables survive the
+     * master HCR write unless they are erased explicitly.  Its encodings
+     * exist only when ID_AA64MMFR1_EL1.HCX enumerates FEAT_HCX.  Zero is the
+     * fail-closed boundary; the entered kernel enables exactly the machine
+     * surfaces its own composition admits. */
+    mrs x4, id_aa64mmfr1_el1
+    ubfx x4, x4, #40, #4          /* HCX */
+    cbz x4, 93f
+    msr s3_4_c1_c2_2, xzr         /* HCRX_EL2 */
+93: isb
+    /* Fine-grained hypervisor traps are dormant machine policy of the same
+     * class as HSTR/HACR.  They decide whether the entered kernel's first
+     * user or virtual-machine composition can execute or access architected
+     * instructions and system registers, so the replaced kernel must not
+     * leave a permissive or idiosyncratic trap file behind.  Zero is the
+     * fail-closed boundary of the file: positive-polarity trap enables are
+     * inactive, negative-polarity permissions are not granted and no
+     * replaced-kernel selection survives.  ID_AA64MMFR0_EL1.FGT enumerates
+     * the first fine-grained-trap
+     * architecture and value two the second-generation register file.  The
+     * activity-monitor trap register exists only when FEAT_AMUv1 also
+     * exists; every encoding is numeric here because the assembler's base
+     * profile predates the feature spellings. */
+    mrs x4, id_aa64mmfr0_el1
+    ubfx x4, x4, #56, #4          /* FGT */
+    cbz x4, 92f
+    msr s3_4_c1_c1_4, xzr         /* HFGRTR_EL2 */
+    msr s3_4_c1_c1_5, xzr         /* HFGWTR_EL2 */
+    msr s3_4_c1_c1_6, xzr         /* HFGITR_EL2 */
+    msr s3_4_c3_c1_4, xzr         /* HDFGRTR_EL2 */
+    msr s3_4_c3_c1_5, xzr         /* HDFGWTR_EL2 */
+    mrs x5, id_aa64pfr0_el1
+    ubfx x5, x5, #44, #4          /* AMU */
+    cbz x5, 90f
+    msr s3_4_c3_c1_6, xzr         /* HAFGRTR_EL2 */
+90: cmp x4, #2                    /* FEAT_FGT2 */
+    b.lo 92f
+    msr s3_4_c3_c1_0, xzr         /* HDFGRTR2_EL2 */
+    msr s3_4_c3_c1_1, xzr         /* HDFGWTR2_EL2 */
+    msr s3_4_c3_c1_2, xzr         /* HFGRTR2_EL2 */
+    msr s3_4_c3_c1_3, xzr         /* HFGWTR2_EL2 */
+    msr s3_4_c3_c1_7, xzr         /* HFGITR2_EL2 */
+92: isb
     /* The GIC's virtual CPU-interface file is hypervisor machine state of
      * the same ownership class as the stage-two tuple above: ICH_HCR_EL2's
      * maintenance/trap controls can interrupt this physical CPU, VMCR is the

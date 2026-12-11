@@ -69,6 +69,47 @@ public enum SoftRebootTrampolineEntryControl {
     gcsprEL2 == 0 && gcsprEL1 == 0 && gcsprEL0 == 0
   }
 
+  /// aarch64: whether inherited thread-identity register state is neutral.
+  ///
+  /// `tpidrEL1` is the host kernel's thread-identity word in Tarwin's fixed
+  /// virtualized-host regime, `tpidrEL2` the hypervisor identity word of the
+  /// same machine, and `tpidrEL0` and `tpidrroEL0` the stopped user thread's
+  /// writable and read-only identity words at the entered kernel's first
+  /// instruction. `tpidr2EL0` is the SME lazy-ZA identity word where
+  /// ID_AA64PFR1_EL1.SME is implemented, and zero padding where the feature
+  /// is absent. The first four registers are architectural on every admitted
+  /// aarch64 machine. Every word must be exactly zero. The host kernel relies
+  /// on TPIDR_EL1 as its per-CPU memory base, while the EL2 word is
+  /// hypervisor composition the machine preserves across power transitions
+  /// and exposes to nested virtualization. Thread-identity registers are not
+  /// part of VHE's EL1 redirection, so the plain TPIDR_EL1 encoding is the
+  /// live host word rather than an alias of TPIDR_EL2. The lower-exception
+  /// words can continue to name thread-local or lazy-vector memory whose
+  /// ownership ended with the machine being replaced. Zero is inert handoff
+  /// state: the entered kernel publishes its own per-CPU base and each new
+  /// thread's identity rather than inheriting either half of the old system.
+  public static func aarch64ThreadIdentityNeutral(
+    tpidrEL2: UInt64, tpidrEL1: UInt64, tpidrEL0: UInt64, tpidrroEL0: UInt64,
+    tpidr2EL0: UInt64
+  ) -> Bool {
+    tpidrEL2 == 0 && tpidrEL1 == 0 && tpidrEL0 == 0 && tpidrroEL0 == 0 && tpidr2EL0 == 0
+  }
+
+  /// aarch64: whether inherited context-identifier state is neutral.
+  ///
+  /// `contextidrEL2` is the live host context identifier in Tarwin's VHE
+  /// regime and `contextidrEL12` the dormant non-host register at the entered
+  /// kernel's first instruction. Both are architectural in the admitted VHE
+  /// profile and both must be exactly zero. The identifier is independent of
+  /// the ASID fields in the erased TTBR pair: it names process/context
+  /// composition visible to trace and debug context matching, so no
+  /// half of the replaced system's identity may survive the handoff.
+  public static func aarch64ContextIdentityNeutral(
+    contextidrEL2: UInt64, contextidrEL12: UInt64
+  ) -> Bool {
+    contextidrEL2 == 0 && contextidrEL12 == 0
+  }
+
   /// aarch64: whether inherited speculative-store-bypass control is fail
   /// closed.
   ///
@@ -225,15 +266,16 @@ public enum SoftRebootTrampolineEntryControl {
   /// aarch64: whether inherited host stage-one translation composition is
   /// neutral.
   ///
-  /// The four samples are the two translation-table base registers, the
-  /// translation-control register and the memory-attribute indirection
-  /// register of the fixed EL2&0 host regime at the entered kernel's first
-  /// instruction. All four must be exactly zero. SCTLR_EL2.M being clear does
+  /// The five samples are the two translation-table base registers, the
+  /// translation-control register and the mandatory primary and auxiliary
+  /// memory-attribute indirection registers of the fixed EL2&0 host regime at
+  /// the entered kernel's first instruction. All five must be exactly zero.
+  /// SCTLR_EL2.M being clear does
   /// not make these words neutral: the table roots, ASIDs, input-size,
   /// granule, cacheability, shareability, tagged-pointer, hardware-update and
   /// memory-attribute policy they encode become live again when the entered
   /// kernel next enables stage-one translation. That kernel composes the
-  /// complete TCR/MAIR/TTBR tuple from machine-wide evidence before its first
+  /// complete TCR/MAIR/AMAIR/TTBR tuple from machine-wide evidence before its first
   /// translation write; no part of the replaced kernel's tuple is therefore
   /// tarboot-equivalent handoff state. Zero is fail closed while translation
   /// is off rather than a useful translation configuration. The admitted
@@ -243,21 +285,38 @@ public enum SoftRebootTrampolineEntryControl {
   /// host regime, because rewriting live translation-control state would be
   /// an architectural break-before-make violation.
   public static func aarch64HostTranslationControlNeutral(
-    ttbr0EL2: UInt64, ttbr1EL2: UInt64, tcrEL2: UInt64, mairEL2: UInt64
+    ttbr0EL2: UInt64, ttbr1EL2: UInt64, tcrEL2: UInt64, mairEL2: UInt64, amairEL2: UInt64
   ) -> Bool {
-    ttbr0EL2 == 0 && ttbr1EL2 == 0 && tcrEL2 == 0 && mairEL2 == 0
+    ttbr0EL2 == 0 && ttbr1EL2 == 0 && tcrEL2 == 0 && mairEL2 == 0 && amairEL2 == 0
+  }
+
+  /// aarch64: whether inherited memory-tag fault status is neutral.
+  ///
+  /// `tfsrEL2` is the live host sticky asynchronous tag-fault status in
+  /// Tarwin's VHE regime and `tfsrEL12` the dormant non-host half at the
+  /// entered kernel's first instruction. Both are zero padding where
+  /// ID_AA64PFR1_EL1.MTE says memory tagging is absent; where present both
+  /// must be exactly zero. Closing the TCF control fields does not retract a
+  /// sticky fault already recorded in the old machine, so the trampoline
+  /// synchronizes indirect fault writes after closing host checking and then
+  /// writes both architectural words zero.
+  public static func aarch64TagFaultStatusNeutral(
+    tfsrEL2: UInt64, tfsrEL12: UInt64
+  ) -> Bool {
+    tfsrEL2 == 0 && tfsrEL12 == 0
   }
 
   /// aarch64: whether inherited optional extended translation composition is
   /// neutral.
   ///
-  /// The five samples are TCR2_EL2, the two permission-indirection registers
-  /// and the kernel/user permission-overlay registers at the entered kernel's
+  /// The six samples are TCR2_EL2, the two stage-one permission-indirection
+  /// registers, the stage-two permission-indirection register and the
+  /// kernel/user permission-overlay registers at the entered kernel's
   /// first instruction. A sample is zero padding where the feature that makes
   /// its register architectural is absent; where the register exists it must
   /// have been written exactly zero. TCR2's zero value closes permission
   /// indirection, permission overlays and later extension controls together.
-  /// Zero PIR/PIRE0 and POR values are fail-closed policy rather than a useful
+  /// Zero PIR/PIRE0, S2PIR and POR values are fail-closed policy rather than a useful
   /// process or kernel configuration: ordinary memory's index zero cannot be
   /// unrestricted until the entered kernel deliberately publishes its own
   /// complete permission composition before enabling the mechanism. POR_EL0
@@ -265,10 +324,10 @@ public enum SoftRebootTrampolineEntryControl {
   /// owned it did not survive the kernel replacement, so its overlay policy is
   /// residue of the old system rather than initial state of the next one.
   public static func aarch64ExtendedTranslationControlNeutral(
-    tcr2EL2: UInt64, pirEL2: UInt64, pire0EL2: UInt64,
+    tcr2EL2: UInt64, pirEL2: UInt64, pire0EL2: UInt64, s2pirEL2: UInt64,
     porEL2: UInt64, porEL0: UInt64
   ) -> Bool {
-    tcr2EL2 == 0 && pirEL2 == 0 && pire0EL2 == 0 && porEL2 == 0 && porEL0 == 0
+    tcr2EL2 == 0 && pirEL2 == 0 && pire0EL2 == 0 && s2pirEL2 == 0 && porEL2 == 0 && porEL0 == 0
   }
 
   /// aarch64: whether inherited Statistical Profiling Extension composition
@@ -301,6 +360,22 @@ public enum SoftRebootTrampolineEntryControl {
     return pmscrEL2 == 0 && pmsicrEL1 == 0 && pmsirrEL1 == 0 && pmsfcrEL1 == 0
       && pmsevfrEL1 == 0 && pmslatfrEL1 == 0 && pmsnevfrEL1 == 0 && pmsdsfrEL1 == 0
       && pmblimitrEL1 == 0 && pmbptrEL1 == 0 && pmbsrEL1 & 0xffff_ffff == 0
+  }
+
+  /// aarch64: whether inherited trace-filter control is neutral.
+  ///
+  /// `trfcrEL2` is the live host trace-filter register in Tarwin's VHE
+  /// regime and `trfcrEL12` the dormant non-host half at the entered kernel's
+  /// first instruction. Each is zero padding where ID_AA64DFR0_EL1.TraceFilt
+  /// says the feature is absent; where present both words must be exactly
+  /// zero. Trace filtering decides whether host or lower-exception execution
+  /// is attributed, timestamped and traced independently of whether a TRBE
+  /// memory sink survives, so no part of the replaced kernel's execution-
+  /// history composition may cross the handoff.
+  public static func aarch64TraceFilterNeutral(
+    trfcrEL2: UInt64, trfcrEL12: UInt64
+  ) -> Bool {
+    trfcrEL2 == 0 && trfcrEL12 == 0
   }
 
   /// aarch64: whether inherited Embedded Trace Buffer state is neutral.
@@ -424,6 +499,118 @@ public enum SoftRebootTrampolineEntryControl {
   ) -> Bool {
     vtcrEL2 == 1 << 31 && vttbrEL2 == 0 && hstrEL2 == 0 && hacrEL2 == 0
       && cntvoffEL2 == 0
+  }
+
+  /// aarch64: whether inherited virtual processor identity is exactly the
+  /// tarboot-equivalent reset handoff.
+  ///
+  /// VPIDR_EL2 and VMPIDR_EL2 are hypervisor composition a stopped virtual
+  /// machine observed as its processor identity. Their architectural reset
+  /// values are the host's physical MIDR_EL1 and MPIDR_EL1, not zero. The
+  /// entered kernel therefore requires exact equality of the virtual and
+  /// physical pairs: identity written by the replaced hypervisor must not
+  /// survive, while the physical identity itself remains machine evidence.
+  public static func aarch64ProcessorIdentityControlNeutral(
+    vpidrEL2: UInt64, vmpidrEL2: UInt64, midrEL1: UInt64, mpidrEL1: UInt64
+  ) -> Bool {
+    vpidrEL2 == midrEL1 && vmpidrEL2 == mpidrEL1
+  }
+
+  /// aarch64: whether inherited hypervisor stage-two fault-address evidence
+  /// is neutral.
+  ///
+  /// `hpfarEL2` is HPFAR_EL2 at the entered kernel's first instruction. The
+  /// encoding is unconditional on the aarch64 EL2 machines this contract
+  /// admits, so there is no padding case beyond the represented word itself.
+  /// It must be exactly zero. HPFAR is machine-level evidence of the stopped
+  /// virtual machine's memory layout, not guest architectural state, and the
+  /// entered kernel must not be able to infer it by publishing virtualization.
+  public static func aarch64HypervisorFaultAddressNeutral(hpfarEL2: UInt64) -> Bool {
+    hpfarEL2 == 0
+  }
+
+  /// aarch64: whether inherited hardware dirty-state tracking is neutral.
+  ///
+  /// `hdbssbrEL2` is the memory base/size composition of FEAT_HDBSS's dirty-
+  /// page record ring and `hdbssprodEL2` its producer/status cursor at the
+  /// entered kernel's first instruction. Both are zero padding where
+  /// ID_AA64MMFR2_EL1.HAFDBS does not encode HDBSS; where present both must
+  /// be exactly zero. The exact VTCR_EL2 handoff closes the tracker, but it
+  /// does not erase the memory ring or cursor it owned. A surviving base can
+  /// continue to name memory whose ownership ended with the replaced kernel,
+  /// and a surviving producer index can become visible when the entered
+  /// kernel first publishes hardware dirty-state tracking.
+  public static func aarch64HardwareDirtyTrackingNeutral(
+    hdbssbrEL2: UInt64, hdbssprodEL2: UInt64
+  ) -> Bool {
+    hdbssbrEL2 == 0 && hdbssprodEL2 == 0
+  }
+
+  /// aarch64: whether inherited RAS virtual error state is neutral.
+  ///
+  /// `vdisrEL2` and `vsesrEL2` are the hypervisor's virtual deferred-error
+  /// and virtual SError syndrome registers at the entered kernel's first
+  /// instruction, or architectural zero padding where ID_AA64PFR0_EL1.RAS
+  /// says the architectural RAS mechanism is absent. Both words must be
+  /// exactly zero: they are exception evidence of a machine hypervisor
+  /// quiesce ended, not composition the entered kernel may inherit.
+  public static func aarch64VirtualErrorControlNeutral(
+    vdisrEL2: UInt64, vsesrEL2: UInt64
+  ) -> Bool {
+    vdisrEL2 == 0 && vsesrEL2 == 0
+  }
+
+  /// aarch64: whether inherited nested-virtualization redirection memory
+  /// cursor state is neutral.
+  ///
+  /// `vncrEL2` is VNCR_EL2 at the entered kernel's first instruction, or
+  /// architectural zero padding unless ID_AA64MMFR2_EL1.NV enumerates
+  /// FEAT_NV2. The word must be exactly zero. Closing HCR_EL2.NV2 makes the
+  /// redirection machinery inactive but does not erase the base through
+  /// which a later accidental nested-virtualization publication would
+  /// redirect system-register accesses into memory the handoff released.
+  public static func aarch64NestedVirtualizationControlNeutral(vncrEL2: UInt64) -> Bool {
+    vncrEL2 == 0
+  }
+
+  /// aarch64: whether inherited extended hypervisor control is neutral.
+  ///
+  /// `hcrxEL2` is HCRX_EL2 at the entered kernel's first instruction, or
+  /// architectural zero padding where ID_AA64MMFR1_EL1.HCX says FEAT_HCX is
+  /// absent. The word must be exactly zero. HCRX carries translation-extension,
+  /// nested-virtualization, cache-operation, interrupt, memory-system and
+  /// optional instruction enables that the master HCR_EL2 baseline does not
+  /// erase; zero is the fail-closed boundary until the entered kernel
+  /// republishes the machine surfaces it admits.
+  public static func aarch64ExtendedHypervisorControlNeutral(hcrxEL2: UInt64) -> Bool {
+    hcrxEL2 == 0
+  }
+
+  /// aarch64: whether inherited fine-grained hypervisor trap policy is
+  /// neutral.
+  ///
+  /// The first six parameters are the first-generation system-register,
+  /// instruction, debug and activity-monitor trap controls; the final five
+  /// are the second-generation register file. Every sample is exactly zero
+  /// at the entered kernel's first instruction. Registers whose feature is
+  /// absent contribute architectural zero padding: the first-generation file
+  /// exists only when ID_AA64MMFR0_EL1.FGT is nonzero, HAFGRTR_EL2 only when
+  /// FEAT_AMUv1 also exists, and the second-generation file only when the
+  /// FGT field enumerates FEAT_FGT2. Zero is the fail-closed boundary of
+  /// the file and erases the replaced kernel's trap-selection policy.
+  /// Positive-polarity trap enables are inactive, negative-polarity
+  /// permissions are not granted, and no old selection can affect the first
+  /// user or virtual-machine composition the entered kernel publishes.
+  public static func aarch64FineGrainedTrapControlNeutral(
+    hfgrtrEL2: UInt64, hfgwtrEL2: UInt64, hfgitrEL2: UInt64,
+    hdfgrtrEL2: UInt64, hdfgwtrEL2: UInt64, hafgrtrEL2: UInt64,
+    hfgrtr2EL2: UInt64, hfgwtr2EL2: UInt64, hfgitr2EL2: UInt64,
+    hdfgrtr2EL2: UInt64, hdfgwtr2EL2: UInt64
+  ) -> Bool {
+    hfgrtrEL2 == 0 && hfgwtrEL2 == 0 && hfgitrEL2 == 0
+      && hdfgrtrEL2 == 0 && hdfgwtrEL2 == 0 && hafgrtrEL2 == 0
+      && hfgrtr2EL2 == 0 && hfgwtr2EL2 == 0 && hfgitr2EL2 == 0
+      && hdfgrtr2EL2 == 0 && hdfgwtr2EL2 == 0
   }
 
   /// aarch64: whether inherited GIC virtual CPU-interface state is neutral.

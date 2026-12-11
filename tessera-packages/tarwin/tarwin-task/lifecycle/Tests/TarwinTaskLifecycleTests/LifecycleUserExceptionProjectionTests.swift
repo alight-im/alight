@@ -74,7 +74,15 @@ final class LifecycleUserExceptionProjectionTests: XCTestCase {
         kind: .dataAbort,
         syndrome: memoryAbortSyndrome(.dataAbortLower, status: 0x11),
         interruptedPC: 0x1000, trapCodeAt: noTrap),
-      .memoryOwnerRequired)
+      .invalidMachineEvidence)
+    let guardedAbort = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x0c
+        | UInt64(1) << 40)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .dataAbort, syndrome: guardedAbort,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectAarch64(
         kind: .instructionAbort,
@@ -153,9 +161,17 @@ final class LifecycleUserExceptionProjectionTests: XCTestCase {
       .synchronousFault(.shadowStack))
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectAarch64(
-        kind: .tagCheck, syndrome: syndrome(.dataAbortLower),
+        kind: .tagCheck, syndrome: memoryAbortSyndrome(.dataAbortLower, status: 0x11),
         interruptedPC: 0x1000, trapCodeAt: noTrap),
-      .synchronousFault(.tagCheck))
+      .memoryOwnerRequired)
+    let guardedDataAbort = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x0c
+        | UInt64(1) << 40)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .shadowStack, syndrome: guardedDataAbort,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .memoryOwnerRequired)
 
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectX64(
@@ -164,9 +180,14 @@ final class LifecycleUserExceptionProjectionTests: XCTestCase {
       .synchronousFault(.forwardEdgeIntegrity))
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectX64(
-        kind: .shadowStack, vector: .pageFault,
+        kind: .shadowStack, vector: .controlProtection,
         interruptedPC: 0x1000, trapCodeAt: noTrap),
       .synchronousFault(.shadowStack))
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectX64(
+        kind: .shadowStack, vector: .pageFault,
+        interruptedPC: 0x1000, trapCodeAt: noTrap),
+      .memoryOwnerRequired)
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectRv64(
         kind: .controlFlow, cause: .softwareCheck,
@@ -263,6 +284,24 @@ final class LifecycleUserExceptionProjectionTests: XCTestCase {
     XCTAssertEqual(
       LifecycleUserExceptionProjection.projectAarch64(
         kind: .debug, syndrome: syndrome(.breakpointLower),
+        interruptedPC: 0x5000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .tagCheck, syndrome: memoryAbortSyndrome(.dataAbortLower, status: 0x0c),
+        interruptedPC: 0x5000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .shadowStack, syndrome: memoryAbortSyndrome(.dataAbortLower, status: 0x0c),
+        interruptedPC: 0x5000, trapCodeAt: noTrap),
+      .invalidMachineEvidence)
+    let mixedTagAndGuard = ArmExceptionSyndrome(
+      rawValue: UInt64(ArmExceptionClass.dataAbortLower.rawValue) << 26 | 0x11
+        | UInt64(1) << 40)
+    XCTAssertEqual(
+      LifecycleUserExceptionProjection.projectAarch64(
+        kind: .shadowStack, syndrome: mixedTagAndGuard,
         interruptedPC: 0x5000, trapCodeAt: noTrap),
       .invalidMachineEvidence)
     XCTAssertEqual(

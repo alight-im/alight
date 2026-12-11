@@ -110,6 +110,23 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(
         gcsprEL2: probe_evidence(192), gcsprEL1: probe_evidence(193),
         gcsprEL0: probe_evidence(194))
+      // TPIDR_EL1 is the live host kernel identity word under VHE,
+      // TPIDR_EL2 the separate hypervisor word and the EL0 words stopped
+      // user identity. The old kernel poisons all four; zero at entry proves
+      // no per-CPU or thread-local memory identity crossed the handoff.
+      && SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: probe_evidence(195), tpidrEL1: probe_evidence(196),
+        tpidrEL0: probe_evidence(197), tpidrroEL0: probe_evidence(198),
+        tpidr2EL0: probe_evidence(199))
+      // CONTEXTIDR_EL2 is the live host process/context identity under VHE;
+      // the EL12 word is the dormant non-host half of the same residue.
+      && SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(
+        contextidrEL2: probe_evidence(223), contextidrEL12: probe_evidence(224))
+      // TFSR_EL2 is live host sticky asynchronous tag-fault evidence and
+      // TFSR_EL12 the dormant non-host half. The probe poisons both where
+      // memory tagging exists; absence supplies architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
+        tfsrEL2: probe_evidence(230), tfsrEL12: probe_evidence(231))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
       // Speculative-store-bypass control is fail-closed residue of the
       // opposite polarity from the ordinary enables: current SSBS and the
@@ -119,20 +136,24 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64HostControlNeutral(
         hcrEL2: probe_evidence(50), cptrEL2: probe_evidence(51), cpacrEL1: probe_evidence(52))
       // The old kernel's own MAIR/TCR/TTBR0 tuple is necessarily nonzero
-      // while it runs. TTBR0, TTBR1, TCR and MAIR must nevertheless all be
+      // while it runs. The probe writes AMAIR residue in its final scalar
+      // instructions, positive only on implementations whose auxiliary
+      // attribute bits are writeable rather than architectural constant zero.
+      // TTBR0, TTBR1, TCR, MAIR and AMAIR must all be
       // zero at entry: translation being off does not erase the dormant
       // composition a later first translation enable would otherwise inherit.
       && SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
         ttbr0EL2: probe_evidence(146), ttbr1EL2: probe_evidence(147),
-        tcrEL2: probe_evidence(148), mairEL2: probe_evidence(149))
+        tcrEL2: probe_evidence(148), mairEL2: probe_evidence(149),
+        amairEL2: probe_evidence(220))
       // Permission indirection and overlay tables are dormant policy even
       // while TCR2's enable bits are closed. The probe poisons only those
       // inert tables; a machine lacking a feature supplies zero padding
       // because the optional register cannot architecturally exist there.
       && SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
         tcr2EL2: probe_evidence(150), pirEL2: probe_evidence(151),
-        pire0EL2: probe_evidence(152), porEL2: probe_evidence(153),
-        porEL0: probe_evidence(154))
+        pire0EL2: probe_evidence(152), s2pirEL2: probe_evidence(227),
+        porEL2: probe_evidence(153), porEL0: probe_evidence(154))
       // SPE is asynchronous memory-writing profiling machinery. The probe
       // arms nonzero host-enable, interval/filter and buffer composition with
       // the buffer itself disabled; absence leaves architectural zero padding.
@@ -150,6 +171,11 @@ func busyWait(nanoseconds wait: UInt64) {
         brbcrEL2: probe_evidence(166), brbcrEL12: probe_evidence(167),
         brbfcrEL1: probe_evidence(168), brbtsEL1: probe_evidence(169),
         brbeEvidence: probe_evidence(170))
+      // TRFCR_EL2 is the live host trace-filter control and TRFCR_EL12 the
+      // dormant non-host half. Absent FEAT_TRF leaves architectural zero
+      // padding; where present the old kernel poisons both before jumping.
+      && SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(
+        trfcrEL2: probe_evidence(225), trfcrEL12: probe_evidence(226))
       // TRBE is a hardware memory-writing engine. The positive ring is kept
       // disabled before the jump, but all ownership words are nonzero; the
       // drain/erase ordering is therefore exercised without depending on an
@@ -173,6 +199,44 @@ func busyWait(nanoseconds wait: UInt64) {
         vtcrEL2: probe_evidence(135), vttbrEL2: probe_evidence(136),
         hstrEL2: probe_evidence(137), hacrEL2: probe_evidence(138),
         cntvoffEL2: probe_evidence(145))
+      // HPFAR_EL2 is unconditional machine-level evidence of the stopped
+      // virtual machine's memory layout.
+      && SoftRebootTrampolineEntryControl.aarch64HypervisorFaultAddressNeutral(
+        hpfarEL2: probe_evidence(219))
+      // HDBSSBR/HDBSSPROD are the dirty-page record ring and producer cursor
+      // owned by hardware dirty-state tracking. Absent FEAT_HDBSS leaves
+      // architectural zero padding; where present the old kernel poisons both.
+      && SoftRebootTrampolineEntryControl.aarch64HardwareDirtyTrackingNeutral(
+        hdbssbrEL2: probe_evidence(228), hdbssprodEL2: probe_evidence(229))
+      // VPIDR/VMPIDR are virtual processor identity, but their neutral
+      // boundary is the physical identity pair rather than zero. The old
+      // kernel writes exact complements before jumping.
+      && SoftRebootTrampolineEntryControl.aarch64ProcessorIdentityControlNeutral(
+        vpidrEL2: probe_evidence(212), vmpidrEL2: probe_evidence(213),
+        midrEL1: probe_evidence(214), mpidrEL1: probe_evidence(215))
+      // RAS virtual error syndrome is dormant exception evidence of the
+      // stopped machine; absent RAS leaves architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64VirtualErrorControlNeutral(
+        vdisrEL2: probe_evidence(216), vsesrEL2: probe_evidence(217))
+      // VNCR_EL2 is a dormant memory cursor for nested register redirection;
+      // absent FEAT_NV2 leaves architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64NestedVirtualizationControlNeutral(
+        vncrEL2: probe_evidence(218))
+      // HCRX_EL2 is the extended hypervisor-control half of the same dormant
+      // machine file; absent FEAT_HCX leaves architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64ExtendedHypervisorControlNeutral(
+        hcrxEL2: probe_evidence(211))
+      // Fine-grained trap controls are machine-wide hypervisor policy even
+      // though no lower-exception-level machine survives the handoff. The
+      // old kernel poisons every implemented word; absent FGT, AMU or FGT2
+      // surfaces remain architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64FineGrainedTrapControlNeutral(
+        hfgrtrEL2: probe_evidence(200), hfgwtrEL2: probe_evidence(201),
+        hfgitrEL2: probe_evidence(202), hdfgrtrEL2: probe_evidence(203),
+        hdfgwtrEL2: probe_evidence(204), hafgrtrEL2: probe_evidence(205),
+        hfgrtr2EL2: probe_evidence(206), hfgwtr2EL2: probe_evidence(207),
+        hfgitr2EL2: probe_evidence(208), hdfgrtr2EL2: probe_evidence(209),
+        hdfgwtr2EL2: probe_evidence(210))
       // The virtual CPU-interface file is physical hypervisor state even
       // though its contents describe a stopped virtual machine. Its control,
       // list and active-priority words therefore cross the handoff exactly

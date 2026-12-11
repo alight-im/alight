@@ -193,6 +193,44 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// aarch64 thread/context-identity neutrality is a fixed seven-word
+// first-instruction sample. The proof is independent of which per-CPU,
+// thread-local or process memory the replaced kernel's identity words named.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline thread/context-identity residue, \(samples) samples",
+    units: samples * 7, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0, tpidrEL1: 0, tpidrEL0: 0, tpidrroEL0: 0, tpidr2EL0: 0),
+        SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0, contextidrEL12: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// aarch64 sticky memory-tag fault neutrality is a fixed two-register
+// first-instruction sample across the live host and dormant non-host halves.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline tag-fault residue, \(samples) samples",
+    units: samples * 2, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 0, tfsrEL12: 0) {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // aarch64 countdown-timer neutrality is a fixed four-register sample: the
 // hypervisor and architectural physical/virtual timer controls the entered
 // kernel checks before trusting its first unmasked interrupt window.
@@ -500,6 +538,39 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// aarch64 hypervisor-control neutrality is a fixed twenty-two-word
+// first-instruction sample across virtual processor identity, HPFAR, HDBSS,
+// RAS virtual error state, VNCR, HCRX and the first-generation and FGT2 trap
+// register files. Zero padding represents optional surfaces the machine
+// lacks.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline hypervisor-control residue, \(samples) samples",
+    units: samples * 22, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64ProcessorIdentityControlNeutral(
+        vpidrEL2: 0x410f_d080, vmpidrEL2: 0x8000_0001,
+        midrEL1: 0x410f_d080, mpidrEL1: 0x8000_0001),
+        SoftRebootTrampolineEntryControl.aarch64HypervisorFaultAddressNeutral(hpfarEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64HardwareDirtyTrackingNeutral(hdbssbrEL2: 0, hdbssprodEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64VirtualErrorControlNeutral(vdisrEL2: 0, vsesrEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64NestedVirtualizationControlNeutral(vncrEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64ExtendedHypervisorControlNeutral(hcrxEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64FineGrainedTrapControlNeutral(
+          hfgrtrEL2: 0, hfgwtrEL2: 0, hfgitrEL2: 0,
+          hdfgrtrEL2: 0, hdfgwtrEL2: 0, hafgrtrEL2: 0,
+          hfgrtr2EL2: 0, hfgwtr2EL2: 0, hfgitr2EL2: 0,
+          hdfgrtr2EL2: 0, hdfgwtr2EL2: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // aarch64 virtual-interrupt neutrality is fixed-width after the entered
 // kernel's implementation-width OR-reductions of list and active-priority
 // registers. The measured predicate itself does not walk variable banks.
@@ -545,8 +616,8 @@ for samples in [1_024, 16_384] {
 
 // Counter, translation and vector-control neutrality is another fixed
 // first-instruction sample: the live aarch64 host counter control and dormant
-// non-host control, the four host stage-one translation-composition words,
-// the three aarch64 scalable-vector mode/length controls and four hypervisor
+// non-host control, the five host stage-one translation-composition words,
+// two aarch64 trace-filter controls and the three scalable-vector mode/length controls and four hypervisor
 // translation/trap controls, five active PMU control words and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
 // exact x64 user/supervisor XSAVE component control, dormant x64 supervisor-key
 // policy, one rv64 supervisor counter-enable word and rv64's eager FS/VS boot
@@ -555,15 +626,15 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 58, unit: "control word"
+    units: samples * 62, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.aarch64CounterAccessNeutral(cnthctlEL2: 0, cntkctlEL1: 0),
         SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
-          ttbr0EL2: 0, ttbr1EL2: 0, tcrEL2: 0, mairEL2: 0),
+          ttbr0EL2: 0, ttbr1EL2: 0, tcrEL2: 0, mairEL2: 0, amairEL2: 0),
         SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
-          tcr2EL2: 0, pirEL2: 0, pire0EL2: 0, porEL2: 0, porEL0: 0),
+          tcr2EL2: 0, pirEL2: 0, pire0EL2: 0, s2pirEL2: 0, porEL2: 0, porEL0: 0),
         SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
           pmscrEL2: 0, pmsicrEL1: 0, pmsirrEL1: 0, pmsfcrEL1: 0,
           pmsevfrEL1: 0, pmslatfrEL1: 0, pmsnevfrEL1: 0, pmsdsfrEL1: 0,
@@ -571,6 +642,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.aarch64BranchRecordControlNeutral(
           brbcrEL2: 0, brbcrEL12: 0, brbfcrEL1: 1 << 7, brbtsEL1: 0,
           brbeEvidence: 1),
+        SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(trfcrEL2: 0, trfcrEL12: 0),
         SoftRebootTrampolineEntryControl.aarch64TraceBufferNeutral(
           trblimitrEL1: 0, trbptrEL1: 0, trbbaserEL1: 0, trbsrEL1: 0,
           trbmarEL1: 0, trbtrgEL1: 0, trbmpamEL1: 0, trbeEvidence: 1),

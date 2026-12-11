@@ -74,7 +74,28 @@ _start:
     str x11, [x9, #1544]
     mrs x11, s3_3_c2_c5_1         /* GCSPR_EL0 */
     str x11, [x9, #1552]
-1:  mrs x10, pan                  /* privileged-access state at entry */
+1:  /* The thread-identity file is unconditional architectural state.  At
+     * entry TPIDR_EL1 is the host kernel's per-CPU base in the fixed VHE
+     * regime, TPIDR_EL2 is the separate hypervisor-identity word and the
+     * two EL0 words are the stopped thread's writable and read-only
+     * identity.  Record all four before this image can install a per-CPU
+     * base of its own. */
+    mrs x11, tpidr_el2
+    str x11, [x9, #1560]
+    mrs x11, tpidr_el1
+    str x11, [x9, #1568]
+    mrs x11, tpidr_el0
+    str x11, [x9, #1576]
+    mrs x11, tpidrro_el0
+    str x11, [x9, #1584]
+    /* TPIDR2_EL0 exists only with SME.  Absence leaves the evidence page's
+     * zero padding, exactly like the other optional machine surfaces. */
+    mrs x10, id_aa64pfr1_el1
+    ubfx x10, x10, #24, #4          /* SME */
+    cbz x10, 5f
+    mrs x11, tpidr2_el0
+    str x11, [x9, #1592]
+5:  mrs x10, pan                  /* privileged-access state at entry */
     str x10, [x9, #56]
     mrs x10, ssbs                 /* speculative-store-bypass state at entry */
     str x10, [x9, #1040]
@@ -134,7 +155,24 @@ _start:
     str x11, [x9, #1048]
     mrs x11, s3_4_c1_c2_6           /* SMCR_EL2 */
     str x11, [x9, #1064]
-21: /* Hypervisor translation and auxiliary trap control at the same first
+21: /* Live host and dormant non-host context identifiers at the same first
+     * instruction.  Both are architectural in the admitted VHE profile. */
+    mrs x10, contextidr_el2
+    str x10, [x9, #1784]
+    mrs x10, s3_5_c13_c0_1          /* CONTEXTIDR_EL12 */
+    str x10, [x9, #1792]
+    /* Sticky asynchronous tag-fault evidence at the same first instruction.
+     * Absent memory tagging leaves architectural zero padding because the
+     * encodings do not exist. */
+    mrs x10, id_aa64pfr1_el1
+    ubfx x10, x10, #8, #4           /* MTE */
+    cbz x10, .Lprobe_tfsr_entry_done
+    mrs x11, s3_4_c5_c6_0           /* TFSR_EL2 */
+    str x11, [x9, #1840]
+    mrs x11, s3_5_c5_c6_0           /* TFSR_EL12 */
+    str x11, [x9, #1848]
+.Lprobe_tfsr_entry_done:
+    /* Hypervisor translation and auxiliary trap control at the same first
      * instruction.  HCR_EL2 is sampled above; these are the dormant machine
      * composition the master VM enable does not erase. */
     mrs x10, vtcr_el2
@@ -147,7 +185,93 @@ _start:
     str x10, [x9, #1104]
     mrs x10, cntvoff_el2
     str x10, [x9, #1160]
-    /* GIC virtual CPU-interface composition at the same first instruction.
+    /* HPFAR_EL2 is unconditional aarch64 EL2 machine evidence; there is no
+     * feature field for the encoding. */
+    mrs x10, hpfar_el2
+    str x10, [x9, #1752]
+    /* HDBSS buffer ownership at the same first instruction.  Absence of
+     * FEAT_HDBSS leaves architectural zero padding because the encodings do
+     * not exist on smaller HAFDBS implementations. */
+    mrs x10, id_aa64mmfr2_el1
+    and x10, x10, #0xf            /* HAFDBS */
+    cmp x10, #4
+    b.ne .Lprobe_hdbss_entry_done
+    mrs x11, s3_4_c2_c3_2         /* HDBSSBR_EL2 */
+    str x11, [x9, #1824]
+    mrs x11, s3_4_c2_c3_3         /* HDBSSPROD_EL2 */
+    str x11, [x9, #1832]
+.Lprobe_hdbss_entry_done:
+    /* Virtual and physical processor identity at the same first
+     * instruction.  VPIDR/VMPIDR must equal the physical MIDR/MPIDR pair,
+     * not zero: that pair is their architectural reset handoff. */
+    mrs x10, vpidr_el2
+    str x10, [x9, #1696]
+    mrs x10, vmpidr_el2
+    str x10, [x9, #1704]
+    mrs x10, midr_el1
+    str x10, [x9, #1712]
+    mrs x10, mpidr_el1
+    str x10, [x9, #1720]
+    /* RAS virtual error state at the same first instruction.  RAS absence
+     * leaves zero padding because the encodings do not exist. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #28, #4          /* RAS */
+    cbz x10, 13f
+    mrs x11, s3_4_c12_c1_1          /* VDISR_EL2 */
+    str x11, [x9, #1728]
+    mrs x11, s3_4_c5_c2_3           /* VSESR_EL2 */
+    str x11, [x9, #1736]
+13: /* VNCR_EL2 at the same first instruction.  FEAT_NV1 without NV2 has no
+     * redirection-window base register, so its sample is zero padding too. */
+    mrs x10, id_aa64mmfr2_el1
+    ubfx x10, x10, #24, #4          /* NV */
+    cmp x10, #2                     /* FEAT_NV2 */
+    b.lo 14f
+    mrs x11, s3_4_c2_c2_0           /* VNCR_EL2 */
+    str x11, [x9, #1744]
+14: /* HCRX_EL2 at the same first instruction.  Without FEAT_HCX the
+     * register encoding does not exist and the evidence page keeps zero. */
+    mrs x10, id_aa64mmfr1_el1
+    ubfx x10, x10, #40, #4          /* HCX */
+    cbz x10, 11f
+    mrs x11, s3_4_c1_c2_2           /* HCRX_EL2 */
+    str x11, [x9, #1688]
+11: /* Fine-grained hypervisor trap policy at the same first instruction.
+     * Absence of FGT, AMU or FGT2 leaves the evidence page's architectural
+     * zero padding.  The numeric register encodings match the trampoline:
+     * the assembler profile used for this image predates the feature
+     * spellings even when the machine implements them. */
+    mrs x10, id_aa64mmfr0_el1
+    ubfx x10, x10, #56, #4          /* FGT */
+    cbz x10, 12f
+    mrs x11, s3_4_c1_c1_4           /* HFGRTR_EL2 */
+    str x11, [x9, #1600]
+    mrs x11, s3_4_c1_c1_5           /* HFGWTR_EL2 */
+    str x11, [x9, #1608]
+    mrs x11, s3_4_c1_c1_6           /* HFGITR_EL2 */
+    str x11, [x9, #1616]
+    mrs x11, s3_4_c3_c1_4           /* HDFGRTR_EL2 */
+    str x11, [x9, #1624]
+    mrs x11, s3_4_c3_c1_5           /* HDFGWTR_EL2 */
+    str x11, [x9, #1632]
+    mrs x11, id_aa64pfr0_el1
+    ubfx x11, x11, #44, #4          /* AMU */
+    cbz x11, 10f
+    mrs x11, s3_4_c3_c1_6           /* HAFGRTR_EL2 */
+    str x11, [x9, #1640]
+10: cmp x10, #2                     /* FEAT_FGT2 */
+    b.lo 12f
+    mrs x11, s3_4_c3_c1_2           /* HFGRTR2_EL2 */
+    str x11, [x9, #1648]
+    mrs x11, s3_4_c3_c1_3           /* HFGWTR2_EL2 */
+    str x11, [x9, #1656]
+    mrs x11, s3_4_c3_c1_7           /* HFGITR2_EL2 */
+    str x11, [x9, #1664]
+    mrs x11, s3_4_c3_c1_0           /* HDFGRTR2_EL2 */
+    str x11, [x9, #1672]
+    mrs x11, s3_4_c3_c1_1           /* HDFGWTR2_EL2 */
+    str x11, [x9, #1680]
+12: /* GIC virtual CPU-interface composition at the same first instruction.
      * The copied trampoline has already restored ICC_SRE_EL2's interface
      * enable, so these reads do not manufacture policy.  Width fields are
      * stored as decoded machine evidence: one through sixteen list registers
@@ -325,6 +449,10 @@ _start:
     str x10, [x9, #1184]
     mrs x10, mair_el2
     str x10, [x9, #1192]
+    /* AMAIR_EL2 is the mandatory auxiliary memory-attribute half of the
+     * same host tuple. */
+    mrs x10, amair_el2
+    str x10, [x9, #1760]
     /* Optional extended translation composition at the same first
      * instruction.  Each register is read only when its own MMFR3 feature is
      * enumerated; absent mechanisms leave the zero padding already in the
@@ -342,7 +470,13 @@ _start:
     str x11, [x9, #1208]
     mrs x11, s3_4_c10_c2_2          /* PIRE0_EL2 */
     str x11, [x9, #1216]
-24: ubfx x11, x10, #16, #4          /* S1POE */
+24: ubfx x11, x10, #12, #4          /* S2PIE */
+    cmp x11, #1
+    b.ne .Lprobe_s2pir_entry_done
+    mrs x11, s3_4_c10_c2_5          /* S2PIR_EL2 */
+    str x11, [x9, #1816]
+.Lprobe_s2pir_entry_done:
+    ubfx x11, x10, #16, #4          /* S1POE */
     cmp x11, #1
     b.ne 25f
     mrs x11, s3_4_c10_c2_4          /* POR_EL2 */
@@ -396,7 +530,18 @@ _start:
     str x11, [x9, #1344]
     mrs x11, s2_1_c9_c0_2           /* BRBTS_EL1 */
     str x11, [x9, #1352]
-29: /* Trace-buffer ownership at the same first instruction.  TRBMPAM is
+29: /* Live host and dormant non-host trace-filter controls at the same first
+     * instruction.  Absence of FEAT_TRF leaves architectural zero padding
+     * because the encodings do not exist. */
+    mrs x10, id_aa64dfr0_el1
+    ubfx x10, x10, #40, #4          /* TraceFilt */
+    cbz x10, .Lprobe_trfcr_entry_done
+    mrs x11, s3_4_c1_c2_1           /* TRFCR_EL2 */
+    str x11, [x9, #1800]
+    mrs x11, s3_5_c1_c2_1           /* TRFCR_EL12 */
+    str x11, [x9, #1808]
+.Lprobe_trfcr_entry_done:
+    /* Trace-buffer ownership at the same first instruction.  TRBMPAM is
      * feature-dependent even inside TRBE and remains zero padding where
      * TRBIDR.MPAM is zero. */
     mrs x10, id_aa64dfr0_el1
@@ -1170,7 +1315,35 @@ function probe_enter_trampoline
     msr s3_5_c2_c5_1, x15           /* GCSPR_EL12: dormant non-host state */
     msr s3_3_c2_c5_1, x15           /* GCSPR_EL0 */
     isb
-2:  /* Positive hypervisor-control residue: a nonzero stage-two input/control
+2:  /* Positive thread-identity residue.  These words are never dereferenced
+     * by the scalar wrapper, so their exact nonzero values prove the copied
+     * page erased memory-naming state rather than inheriting a reset value.
+     * Thread-identity registers are not part of VHE redirection: TPIDR_EL1
+     * is the live host kernel word and TPIDR_EL2 the hypervisor word. */
+    mov x15, #0x5350
+    msr tpidr_el2, x15
+    msr tpidr_el1, x15
+    msr tpidr_el0, x15
+    msr tpidrro_el0, x15
+    mrs x14, id_aa64pfr1_el1
+    ubfx x14, x14, #24, #4          /* SME */
+    cbz x14, 5f
+    msr tpidr2_el0, x15
+5:  mov x15, #0x5351
+    msr contextidr_el2, x15
+    msr s3_5_c13_c0_1, x15          /* CONTEXTIDR_EL12 */
+    /* Positive sticky asynchronous tag-fault evidence where memory tagging
+     * exists: both host sticky bits in the live word and the same direct
+     * residue in the dormant non-host half. */
+    mrs x15, id_aa64pfr1_el1
+    ubfx x15, x15, #8, #4           /* MTE */
+    cbz x15, .Lprobe_tfsr_poison_done
+    mov x14, #3
+    msr s3_4_c5_c6_0, x14           /* TFSR_EL2 */
+    msr s3_5_c5_c6_0, x14           /* TFSR_EL12 */
+.Lprobe_tfsr_poison_done:
+    isb
+    /* Positive hypervisor-control residue: a nonzero stage-two input/control
      * word, root/VMID and baseline trap controls.  HCR_EL2.VM is clear in
      * the few instructions before the trampoline, so these words cannot run
      * a guest here; their nonzero entry samples prove dormant machine
@@ -1185,6 +1358,82 @@ function probe_enter_trampoline
     msr hacr_el2, x14
     mov x14, #0x1234
     msr cntvoff_el2, x14
+    mov x14, #0x1000
+    msr hpfar_el2, x14
+    /* Positive HDBSS residue where the feature exists: an aligned nonzero
+     * ring base with minimum size and a nonzero producer index.  The exact
+     * VTCR baseline in the entered machine closes the hardware tracker, so
+     * the proof concerns erased memory ownership rather than live writes. */
+    mrs x15, id_aa64mmfr2_el1
+    and x15, x15, #0xf            /* HAFDBS */
+    cmp x15, #4
+    b.ne .Lprobe_hdbss_poison_done
+    mov x14, #0x1000
+    msr s3_4_c2_c3_2, x14         /* HDBSSBR_EL2 */
+    mov x14, #1
+    msr s3_4_c2_c3_3, x14         /* HDBSSPROD_EL2 */
+.Lprobe_hdbss_poison_done:
+    /* Positive virtual-identity residue: exact complements of the physical
+     * identity pair cannot equal the architectural reset handoff on any
+     * implementation. */
+    mrs x14, midr_el1
+    mvn x14, x14
+    msr vpidr_el2, x14
+    mrs x14, mpidr_el1
+    mvn x14, x14
+    msr vmpidr_el2, x14
+    /* Positive dormant virtual-error residue where the architectural RAS
+     * registers exist. */
+    mrs x15, id_aa64pfr0_el1
+    ubfx x15, x15, #28, #4          /* RAS */
+    cbz x15, 16f
+    mov x14, #0x5454
+    msr s3_4_c12_c1_1, x14          /* VDISR_EL2 */
+    msr s3_4_c5_c2_3, x14           /* VSESR_EL2 */
+16: /* Positive nested-redirection memory-cursor residue where FEAT_NV2
+     * exists.  The aligned value is nonzero after the architecture masks
+     * VNCR's reserved low address bits. */
+    mrs x15, id_aa64mmfr2_el1
+    ubfx x15, x15, #24, #4          /* NV */
+    cmp x15, #2                     /* FEAT_NV2 */
+    b.lo 17f
+    mov x14, #0x1000
+    msr s3_4_c2_c2_0, x14           /* VNCR_EL2 */
+17: /* Positive extended-hypervisor residue where FEAT_HCX exists.  The
+     * remaining scalar wrapper does not execute at a lower exception level,
+     * so the dormant enables cannot grant anything before the trampoline
+     * erases the word. */
+    mrs x15, id_aa64mmfr1_el1
+    ubfx x15, x15, #40, #4          /* HCX */
+    cbz x15, 14f
+    mov x14, #0x5252
+    msr s3_4_c1_c2_2, x14           /* HCRX_EL2 */
+14: /* Positive fine-grained trap-control residue where the feature exists.
+     * The scalar wrapper never executes at a lower exception level after
+     * this point, so even fail-closed trap selections cannot affect the
+     * remaining instructions; the copied trampoline must erase every
+     * implemented word before entry. */
+    mrs x15, id_aa64mmfr0_el1
+    ubfx x15, x15, #56, #4          /* FGT */
+    cbz x15, 15f
+    mov x14, #0x5656
+    msr s3_4_c1_c1_4, x14           /* HFGRTR_EL2 */
+    msr s3_4_c1_c1_5, x14           /* HFGWTR_EL2 */
+    msr s3_4_c1_c1_6, x14           /* HFGITR_EL2 */
+    msr s3_4_c3_c1_4, x14           /* HDFGRTR_EL2 */
+    msr s3_4_c3_c1_5, x14           /* HDFGWTR_EL2 */
+    mrs x13, id_aa64pfr0_el1
+    ubfx x13, x13, #44, #4          /* AMU */
+    cbz x13, 13f
+    msr s3_4_c3_c1_6, x14           /* HAFGRTR_EL2 */
+13: cmp x15, #2                     /* FEAT_FGT2 */
+    b.lo 15f
+    msr s3_4_c3_c1_0, x14           /* HDFGRTR2_EL2 */
+    msr s3_4_c3_c1_1, x14           /* HDFGWTR2_EL2 */
+    msr s3_4_c3_c1_2, x14           /* HFGRTR2_EL2 */
+    msr s3_4_c3_c1_3, x14           /* HFGWTR2_EL2 */
+    msr s3_4_c3_c1_7, x14           /* HFGITR2_EL2 */
+15: isb
     /* Positive virtual-interrupt residue.  HCR receives every writeable
      * maintenance/trap/enable control, VMCR enables both virtual groups and
      * carries a nonzero priority mask, every implemented list register holds
@@ -1421,15 +1670,16 @@ function probe_enter_trampoline
     msr cptr_el2, x15
     msr cpacr_el1, x15
     isb
-    /* Positive optional translation-policy residue.  These tables are inert
-     * because the probe never enables permission indirection or overlays in
-     * TCR2, so poisoning them cannot redirect the few instructions before
-     * the jump.  TCR2 itself is deliberately left zero here: any nonzero
+    /* Positive optional translation-policy residue.  These tables are inert:
+     * stage-one permission indirection and overlays are never enabled in
+     * TCR2, and the stage-two machine remains closed in HCR_EL2, so poisoning
+     * the tables cannot redirect the few instructions before the jump.
+     * TCR2 itself is deliberately left zero here: any nonzero
      * enable bit would rewrite live translation behavior, and breaking that
      * translation before calling the trampoline would erase the probe's
      * positive proof that the trampoline is what turns the MMU off.  Thus
      * TCR2 is proven neutral at entry but the optional-register positive
-     * signal comes from the inert permission tables it gates. */
+     * signal comes from the inert permission tables owned by these features. */
     mrs x14, id_aa64mmfr3_el1
     ubfx x15, x14, #8, #4           /* S1PIE */
     cmp x15, #1
@@ -1437,7 +1687,13 @@ function probe_enter_trampoline
     mov x15, #0x7777
     msr s3_4_c10_c2_3, x15          /* PIR_EL2 */
     msr s3_4_c10_c2_2, x15          /* PIRE0_EL2 */
-33: ubfx x15, x14, #16, #4          /* S1POE */
+33: ubfx x15, x14, #12, #4          /* S2PIE */
+    cmp x15, #1
+    b.ne .Lprobe_s2pir_poison_done
+    mov x15, #0x7777
+    msr s3_4_c10_c2_5, x15          /* S2PIR_EL2 */
+.Lprobe_s2pir_poison_done:
+    ubfx x15, x14, #16, #4          /* S1POE */
     cmp x15, #1
     b.ne 34f
     mov x15, #0x7777
@@ -1490,7 +1746,17 @@ function probe_enter_trampoline
     mov x15, #0x5151
     msr s2_1_c9_c0_2, x15           /* BRBTS_EL1 */
     isb
-38: /* Positive trace-buffer residue.  E remains clear, so this cannot make the
+38: /* Positive trace-filter residue where FEAT_TRF exists: both host trace
+     * enables and timestamp/context selection in the live word, plus the
+     * same nonzero dormant non-host composition. */
+    mrs x15, id_aa64dfr0_el1
+    ubfx x15, x15, #40, #4          /* TraceFilt */
+    cbz x15, .Lprobe_trfcr_poison_done
+    mov x14, #0x6b
+    msr s3_4_c1_c2_1, x14           /* TRFCR_EL2 */
+    msr s3_5_c1_c2_1, x14           /* TRFCR_EL12 */
+.Lprobe_trfcr_poison_done:
+    /* Positive trace-buffer residue.  E remains clear, so this cannot make the
      * trace engine write memory, but the pointer ring, attributes and trigger
      * are architecturally nonzero when the entered kernel samples them. TRBSR
      * sticky events are write-zero-clear hardware state and are not
@@ -1520,6 +1786,14 @@ function probe_enter_trampoline
     adrp x15, probe_table_page
     add x15, x15, :lo12:probe_table_page
     msr vbar_el2, x15
+    /* Positive auxiliary memory-attribute residue where the implementation
+     * makes any AMAIR_EL2 bits writeable.  QEMU's implementation-defined
+     * auxiliary-attribute choice is architectural constant zero, so this
+     * sample cannot be positive there; on a writeable implementation the
+     * entered kernel's zero sample proves the trampoline removed the
+     * mandatory host tuple rather than relying on reset state. */
+    mov x14, #1
+    msr amair_el2, x14
     isb
     mov x15, #0x5151
     mov x5, x15

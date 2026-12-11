@@ -42,6 +42,41 @@ import Testing
     #expect(!SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0x1000, gcsprEL1: 0x1800, gcsprEL0: 0x2000))
   }
 
+  /// Every aarch64 thread-identity register is independently observable:
+  /// one surviving per-CPU or thread-local identity word is not neutral.
+  @Test func aarch64ThreadIdentityNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0, tpidrEL1: 0, tpidrEL0: 0, tpidrroEL0: 0, tpidr2EL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0x1000, tpidrEL1: 0, tpidrEL0: 0, tpidrroEL0: 0, tpidr2EL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0, tpidrEL1: 0x1800, tpidrEL0: 0, tpidrroEL0: 0, tpidr2EL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0, tpidrEL1: 0, tpidrEL0: 0x2000, tpidrroEL0: 0, tpidr2EL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0, tpidrEL1: 0, tpidrEL0: 0, tpidrroEL0: 0x2800, tpidr2EL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0, tpidrEL1: 0, tpidrEL0: 0, tpidrroEL0: 0, tpidr2EL0: 0x3000))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ThreadIdentityNeutral(
+        tpidrEL2: 0x1000, tpidrEL1: 0x1800, tpidrEL0: 0x2000, tpidrroEL0: 0x2800, tpidr2EL0: 0x3000))
+  }
+
+  /// Context-identifier neutrality is exact in the live host and dormant
+  /// non-host halves: one surviving process/context identity is not neutral.
+  @Test func aarch64ContextIdentityNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0, contextidrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 1, contextidrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0, contextidrEL12: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64ContextIdentityNeutral(contextidrEL2: 0x5351, contextidrEL12: 0x5351))
+  }
+
   /// aarch64 speculative-store-bypass neutrality has fail-closed polarity:
   /// both the live PSTATE control and the exception-entry default must be set.
   @Test func aarch64SpeculationControlNeutralStateIsExact() {
@@ -218,10 +253,10 @@ import Testing
   /// stage-one translation itself is already off.
   @Test func aarch64HostTranslationControlNeutralStateIsExact() {
     func neutral(
-      ttbr0: UInt64 = 0, ttbr1: UInt64 = 0, tcr: UInt64 = 0, mair: UInt64 = 0
+      ttbr0: UInt64 = 0, ttbr1: UInt64 = 0, tcr: UInt64 = 0, mair: UInt64 = 0, amair: UInt64 = 0
     ) -> Bool {
       SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
-        ttbr0EL2: ttbr0, ttbr1EL2: ttbr1, tcrEL2: tcr, mairEL2: mair)
+        ttbr0EL2: ttbr0, ttbr1EL2: ttbr1, tcrEL2: tcr, mairEL2: mair, amairEL2: amair)
     }
     #expect(neutral())
     #expect(!neutral(ttbr0: 1))
@@ -232,6 +267,18 @@ import Testing
     #expect(!neutral(tcr: 1 << 39))
     #expect(!neutral(mair: 1))
     #expect(!neutral(mair: UInt64.max))
+    #expect(!neutral(amair: 1))
+    #expect(!neutral(amair: UInt64.max))
+  }
+
+  /// Memory-tag fault neutrality is exact in the live host and dormant
+  /// non-host halves: one surviving sticky asynchronous fault bit is not
+  /// neutral.
+  @Test func aarch64TagFaultStatusNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 0, tfsrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 1, tfsrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 0, tfsrEL12: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(tfsrEL2: 3, tfsrEL12: 3))
   }
 
   /// Optional permission-indirection and overlay policy is nonzero in normal
@@ -240,17 +287,18 @@ import Testing
   /// TCR2's enable bits cleared while permissive tables remain installed.
   @Test func aarch64ExtendedTranslationControlNeutralStateIsExact() {
     func neutral(
-      tcr2: UInt64 = 0, pir: UInt64 = 0, pire0: UInt64 = 0,
+      tcr2: UInt64 = 0, pir: UInt64 = 0, pire0: UInt64 = 0, s2pir: UInt64 = 0,
       porEL2: UInt64 = 0, porEL0: UInt64 = 0
     ) -> Bool {
       SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
-        tcr2EL2: tcr2, pirEL2: pir, pire0EL2: pire0,
+        tcr2EL2: tcr2, pirEL2: pir, pire0EL2: pire0, s2pirEL2: s2pir,
         porEL2: porEL2, porEL0: porEL0)
     }
     #expect(neutral())
     #expect(!neutral(tcr2: 1 << 3))
     #expect(!neutral(pir: 0x7777))
     #expect(!neutral(pire0: 0x7777))
+    #expect(!neutral(s2pir: 0x7777))
     #expect(!neutral(porEL2: 0x7777))
     #expect(!neutral(porEL0: 7))
   }
@@ -288,6 +336,16 @@ import Testing
     #expect(!neutral(pmbsr: 1 << 16))
     #expect(!neutral(pmbsr: 1 << 17))
     #expect(!neutral(pmbsr: 1 << 26))
+  }
+
+  /// Trace-filter neutrality is exact in the live host and dormant non-host
+  /// halves: one surviving enable, timestamp choice or context-selection bit
+  /// is not neutral.
+  @Test func aarch64TraceFilterNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(trfcrEL2: 0, trfcrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(trfcrEL2: 1, trfcrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(trfcrEL2: 0, trfcrEL12: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(trfcrEL2: 0x6b, trfcrEL12: 0x6b))
   }
 
   /// TRBE neutrality covers both the closed memory ring and all dormant
@@ -400,6 +458,107 @@ import Testing
     #expect(!neutral(hacr: 1))
     #expect(!neutral(cntvoff: 1))
     #expect(!neutral(vtcr: 0x51, vttbr: 0x51, hstr: 0xfff, hacr: 0x51, cntvoff: 0x1234))
+  }
+
+  /// Virtual processor identity neutrality is exact equality with the host
+  /// identity pair, not zero: the architectural reset handoff is
+  /// tarboot-equivalent while replaced-hypervisor identity is residue.
+  @Test func aarch64ProcessorIdentityControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64ProcessorIdentityControlNeutral(
+        vpidrEL2: 0x410f_d080, vmpidrEL2: 0x8000_0001,
+        midrEL1: 0x410f_d080, mpidrEL1: 0x8000_0001))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ProcessorIdentityControlNeutral(
+        vpidrEL2: 0, vmpidrEL2: 0x8000_0001,
+        midrEL1: 0x410f_d080, mpidrEL1: 0x8000_0001))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ProcessorIdentityControlNeutral(
+        vpidrEL2: 0x410f_d080, vmpidrEL2: 0,
+        midrEL1: 0x410f_d080, mpidrEL1: 0x8000_0001))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ProcessorIdentityControlNeutral(
+        vpidrEL2: 0, vmpidrEL2: 0,
+        midrEL1: 0x410f_d080, mpidrEL1: 0x8000_0001))
+  }
+
+  /// HPFAR neutrality is exact: one surviving stage-two fault address is not
+  /// neutral on an aarch64 EL2 machine.
+  @Test func aarch64HypervisorFaultAddressNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64HypervisorFaultAddressNeutral(hpfarEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64HypervisorFaultAddressNeutral(hpfarEL2: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64HypervisorFaultAddressNeutral(hpfarEL2: 0x1000))
+  }
+
+  /// HDBSS neutrality is exact in both ownership words: one surviving dirty-
+  /// page ring base, size composition or producer cursor is not neutral.
+  @Test func aarch64HardwareDirtyTrackingNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64HardwareDirtyTrackingNeutral(hdbssbrEL2: 0, hdbssprodEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64HardwareDirtyTrackingNeutral(hdbssbrEL2: 0x1000, hdbssprodEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64HardwareDirtyTrackingNeutral(hdbssbrEL2: 0, hdbssprodEL2: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64HardwareDirtyTrackingNeutral(hdbssbrEL2: 0x1000, hdbssprodEL2: 1))
+  }
+
+  /// RAS virtual error neutrality is exact in either syndrome word: one
+  /// surviving deferred or SError syndrome is not neutral.
+  @Test func aarch64VirtualErrorControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64VirtualErrorControlNeutral(vdisrEL2: 0, vsesrEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64VirtualErrorControlNeutral(vdisrEL2: 1, vsesrEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64VirtualErrorControlNeutral(vdisrEL2: 0, vsesrEL2: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64VirtualErrorControlNeutral(vdisrEL2: 0x5454, vsesrEL2: 0x5454))
+  }
+
+  /// VNCR neutrality is exact: one surviving nested-redirection memory base
+  /// is not neutral even while HCR_EL2.NV2 is closed.
+  @Test func aarch64NestedVirtualizationControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64NestedVirtualizationControlNeutral(vncrEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64NestedVirtualizationControlNeutral(vncrEL2: 0x1000))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64NestedVirtualizationControlNeutral(vncrEL2: UInt64.max))
+  }
+
+  /// HCRX neutrality is exact: one extended hypervisor enable or policy bit
+  /// of the replaced kernel is not neutral even when FEAT_HCX is present.
+  @Test func aarch64ExtendedHypervisorControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64ExtendedHypervisorControlNeutral(hcrxEL2: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64ExtendedHypervisorControlNeutral(hcrxEL2: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64ExtendedHypervisorControlNeutral(hcrxEL2: 1 << 34))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64ExtendedHypervisorControlNeutral(hcrxEL2: 0x5252))
+  }
+
+  /// Every aarch64 fine-grained trap-control word is independently
+  /// observable: one surviving first- or second-generation policy word is
+  /// not neutral even when every optional feature surface is represented.
+  @Test func aarch64FineGrainedTrapControlNeutralStateIsExact() {
+    func neutral(
+      hfgrtr: UInt64 = 0, hfgwtr: UInt64 = 0, hfgitr: UInt64 = 0,
+      hdfgrtr: UInt64 = 0, hdfgwtr: UInt64 = 0, hafgrtr: UInt64 = 0,
+      hfgrtr2: UInt64 = 0, hfgwtr2: UInt64 = 0, hfgitr2: UInt64 = 0,
+      hdfgrtr2: UInt64 = 0, hdfgwtr2: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64FineGrainedTrapControlNeutral(
+        hfgrtrEL2: hfgrtr, hfgwtrEL2: hfgwtr, hfgitrEL2: hfgitr,
+        hdfgrtrEL2: hdfgrtr, hdfgwtrEL2: hdfgwtr, hafgrtrEL2: hafgrtr,
+        hfgrtr2EL2: hfgrtr2, hfgwtr2EL2: hfgwtr2, hfgitr2EL2: hfgitr2,
+        hdfgrtr2EL2: hdfgrtr2, hdfgwtr2EL2: hdfgwtr2)
+    }
+    #expect(neutral())
+    #expect(!neutral(hfgrtr: 1))
+    #expect(!neutral(hfgwtr: 1))
+    #expect(!neutral(hfgitr: 1))
+    #expect(!neutral(hdfgrtr: 1))
+    #expect(!neutral(hdfgwtr: 1))
+    #expect(!neutral(hafgrtr: 1))
+    #expect(!neutral(hfgrtr2: 1))
+    #expect(!neutral(hfgwtr2: 1))
+    #expect(!neutral(hfgitr2: 1))
+    #expect(!neutral(hdfgrtr2: 1))
+    #expect(!neutral(hdfgwtr2: 1))
+    #expect(
+      !neutral(
+        hfgrtr: 0x5656, hfgwtr: 0x5656, hfgitr: 0x5656,
+        hdfgrtr: 0x5656, hdfgwtr: 0x5656, hafgrtr: 0x5656,
+        hfgrtr2: 0x5656, hfgwtr2: 0x5656, hfgitr2: 0x5656,
+        hdfgrtr2: 0x5656, hdfgwtr2: 0x5656))
   }
 
   /// GIC virtual CPU-interface neutrality masks only ICH_HCR's machine-owned
