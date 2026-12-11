@@ -3,8 +3,9 @@
 # the power port, the packages under it and kcore compiled as kernel code is
 # (Embedded Swift, general-purpose registers only, no red zone, landing
 # pads, no allocation), linked in the upper half with the architecture
-# package's entry assembly. One image ends in ACPI S5 power-off and one in
-# the FADT reset-register reset; `run.sh` executes both on QEMU.
+# package's entry assembly. One image ends in ACPI S5 power-off through the
+# word access form, one through the byte access form and one in the FADT
+# reset-register reset; `run.sh` executes all three on QEMU.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -104,6 +105,7 @@ library TarwinPower "$tarwin/tarwin-power/Sources/TarwinPower"
 library TarwinArchX64 "$arch/Sources/TarwinArchX64"
 library TarwinPowerPorts "$ports/Sources/TarwinPowerPorts"
 object X64SystemPowerOffProbe "$here/Probe.swift"
+object X64SystemPowerOffByteProbe -D TERMINAL_BYTE "$here/Probe.swift"
 object X64SystemPowerRestartProbe -D TERMINAL_RESTART "$here/Probe.swift"
 
 # Linked in the upper half, loaded at physical addresses (section 6.6): the
@@ -146,4 +148,5 @@ link_probe() { # probe object, output ELF
     -o "$2"
 }
 link_probe "$out/X64SystemPowerOffProbe.o" "$out/x64-system-power-off-probe.elf"
+link_probe "$out/X64SystemPowerOffByteProbe.o" "$out/x64-system-power-off-byte-probe.elf"
 link_probe "$out/X64SystemPowerRestartProbe.o" "$out/x64-system-power-restart-probe.elf"

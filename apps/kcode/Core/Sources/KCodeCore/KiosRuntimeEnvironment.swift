@@ -27,7 +27,56 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
        let bridge = try Self.hostBridge(in: kiosTree, destination: destination) {
       variables["KIOS_HOST_BRIDGE"] = bridge.path
     }
+    if let catalog = Self.coreGlyphsCatalog(destination: destination, environment: environment) {
+      variables["KIOS_SYMBOL_CATALOG"] = catalog
+    }
     self.variables = variables
+  }
+
+  /// The iOS runtime's CoreGlyphs catalog for an iOS-family KiOS process,
+  /// when the selected Developer installation or the host's mounted runtime
+  /// volumes carry one. KCoreUI can use the host macOS catalog as a last
+  /// resort, but iOS-family rendering belongs to the iOS catalog whenever it
+  /// is installed; a native macOS run deliberately keeps the host catalog.
+  static func coreGlyphsCatalog(
+    destination: Destination?,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> String? {
+    guard destination?.platform.isIOSFamily == true else { return nil }
+    guard environment["KIOS_SYMBOL_CATALOG"]?.isEmpty != false,
+          environment["IPHONE_SIMULATOR_ROOT"]?.isEmpty != false
+    else { return nil }
+    return firstExistingCoreGlyphsCatalog(
+      developerDirectory: Bundler.selectedDeveloperDirectory(),
+      volumesRoot: URL(filePath: "/Library/Developer/CoreSimulator/Volumes", directoryHint: .isDirectory))
+  }
+
+  /// The first existing catalog in the deterministic runtime locations.
+  /// The volume scan is one directory deep: each mounted runtime is itself a
+  /// root filesystem, while some layouts keep that root in `RuntimeRoot`.
+  static func firstExistingCoreGlyphsCatalog(developerDirectory: URL?, volumesRoot: URL) -> String? {
+    let catalogSuffix = "System/Library/CoreServices/CoreGlyphs.bundle/Assets.car"
+    var roots: [URL] = []
+    if let developerDirectory {
+      roots.append(developerDirectory.appending(
+        path: "Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot",
+        directoryHint: .isDirectory))
+    }
+    roots.append(URL(filePath:
+      "/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot",
+      directoryHint: .isDirectory))
+    if let volumes = try? FileManager.default.contentsOfDirectory(atPath: volumesRoot.path) {
+      for volume in volumes.sorted().reversed() {
+        let root = volumesRoot.appending(path: volume, directoryHint: .isDirectory)
+        roots.append(root)
+        roots.append(root.appending(path: "RuntimeRoot", directoryHint: .isDirectory))
+      }
+    }
+    for root in roots {
+      let catalog = root.appending(path: catalogSuffix)
+      if FileManager.default.fileExists(atPath: catalog.path) { return catalog.path }
+    }
+    return nil
   }
 
   /// The newest host-bridge library in `tree`'s KiosHostBridge build

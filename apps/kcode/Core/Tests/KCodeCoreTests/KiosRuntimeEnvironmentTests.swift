@@ -33,6 +33,56 @@ struct KiosRuntimeEnvironmentTests {
     #expect(runtime.variables["PACKAGE_RESOURCE_BUNDLE_PATH"] == nil)
   }
 
+  @Test func coreGlyphsDiscoveryUsesAnInstalledIOSRuntimeCatalog() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-coreglyphs-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let developer = root.appending(path: "Developer", directoryHint: .isDirectory)
+    let catalog = developer.appending(path:
+      "Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot/System/Library/CoreServices/CoreGlyphs.bundle/Assets.car")
+    try FileManager.default.createDirectory(
+      at: catalog.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("catalog".utf8).write(to: catalog)
+
+    #expect(
+      KiosRuntimeEnvironment.firstExistingCoreGlyphsCatalog(
+        developerDirectory: developer,
+        volumesRoot: root.appending(path: "empty-volumes", directoryHint: .isDirectory)) == catalog.path)
+    #expect(KiosRuntimeEnvironment.coreGlyphsCatalog(
+      destination: Destination(platform: .macOS), environment: [:]) == nil)
+    #expect(KiosRuntimeEnvironment.coreGlyphsCatalog(
+      destination: Destination(platform: .macCatalyst),
+      environment: ["KIOS_SYMBOL_CATALOG": "/chosen/Assets.car"]) == nil)
+  }
+
+  @Test func coreGlyphsDiscoveryFallsBackToMountedRuntimeVolumes() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-coreglyphs-volume-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let volumes = root.appending(path: "Volumes", directoryHint: .isDirectory)
+    let catalog = volumes.appending(path:
+      "iOS_27A100/System/Library/CoreServices/CoreGlyphs.bundle/Assets.car")
+    try FileManager.default.createDirectory(
+      at: catalog.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("catalog".utf8).write(to: catalog)
+
+    #expect(
+      KiosRuntimeEnvironment.firstExistingCoreGlyphsCatalog(
+        developerDirectory: nil, volumesRoot: volumes) == catalog.path)
+  }
+
   @Test func hostBridgeDiscoveryUsesTheNewestLibraryForThisHost() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-host-bridge-\(UUID().uuidString)", directoryHint: .isDirectory)

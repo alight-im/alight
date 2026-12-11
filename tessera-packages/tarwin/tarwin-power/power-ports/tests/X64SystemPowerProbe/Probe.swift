@@ -11,7 +11,8 @@
 // requests in form but passive memory in effect, letting the probe inspect
 // exact bytes, bit preservation and pre-write mapping refusal. Finally it
 // performs one validated system-I/O terminal write through the production
-// port. ACPI has no successful return contract: true means the
+// port, in ACPI's byte or word PM1 access form for the two power-off images.
+// ACPI has no successful return contract: true means the
 // point-of-no-return write was issued, while QEMU power-off or reset is the
 // machine boundary. Reaching Swift again after the platform has had time to
 // act is failure.
@@ -209,14 +210,24 @@ public func probeMain() -> UInt64 {
     let memoryResult = exerciseMemoryPowerOff(memory, physical: physical, virtual: virtual)
     guard memoryResult == 0 else { return memoryResult }
 
-    guard let method = X64ACPILegacyPowerOff(
-      pm1aPort: 0x604, pm1bPort: nil, controlLength: 2, sleepTypeA: 0, sleepTypeB: 0
-    ) else { return 4 }
+    #if TERMINAL_BYTE
+      let finalAccessBytes: UInt8 = 1
+    #else
+      let finalAccessBytes: UInt8 = 2
+    #endif
+    guard
+      let finalAccess = x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 0, accessSize: finalAccessBytes,
+        address: 0x604, mappedAddress: 0),
+      let method = X64ACPILegacyPowerOff(
+        pm1a: finalAccess, pm1b: nil, controlLength: 2, sleepTypeA: 0, sleepTypeB: 0)
+    else { return 4 }
     let port = X64SystemPowerPort(powerOff: .legacy(method), la57: false)
     guard !port.restart() else { return 6 }
-    // The ordered PM1a write uses the machine's exact S5 type. ACPI cannot
-    // answer success, so the true answer only means that write was issued;
-    // power removal by QEMU is the terminal machine evidence.
+    // The ordered PM1a write uses the machine's exact S5 type in the image's
+    // ACPI byte or word access form. ACPI cannot answer success, so the true
+    // answer only means that write was issued; power removal by QEMU is the
+    // terminal machine evidence.
     guard port.powerOff() else { return 7 }
     return waitForTerminalMachineEffect()
   #endif

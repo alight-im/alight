@@ -1,7 +1,9 @@
 import KCore
 import TarwinCallKernel
+import TarwinKernelCalls
 import TarwinMemoryKernel
 import TarwinMM
+import TarwinMMVirt
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
@@ -59,6 +61,23 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
   public var threadSlot: Int { base.threadSlot }
   @_semantics("tarwin.context.any")
   public var translations: Translations { base.translations }
+
+  /// Translation direction and memory-tag activation are properties of the
+  /// architecture/memory machine beneath lifecycle. They are not lifecycle
+  /// policy and must survive composition exactly, or a wrapped production
+  /// machine would silently lose directed-fault maintenance and MTE copy
+  /// validation even though its base machine provides both.
+  @_semantics("tarwin.context.any")
+  public var virtFaultDirector: UnsafePointer<VirtFaultDirector>? {
+    unsafe base.virtFaultDirector
+  }
+
+  @_semantics("tarwin.context.any")
+  public func userMemoryTaggingActive(
+    for process: UnsafeMutablePointer<ProcessCallState>
+  ) -> Bool {
+    unsafe base.userMemoryTaggingActive(for: process)
+  }
 
   public func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
     base.withWaitWord(address, width: width, body)
@@ -307,5 +326,117 @@ extension LifecycleMachine: TaskUsageMachine where Base: TaskUsageMachine {
   @_semantics("tarwin.context.any")
   public func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 {
     unsafe base.cpuTime(ofJob: job)
+  }
+}
+
+/// The fused-spawn machine edge is scheduler/address-space behavior beneath
+/// lifecycle composition, not lifecycle policy. Forward it unchanged when the
+/// base machine provides it; otherwise the wrapper would silently erase the
+/// `KernelTaskContext` `ThreadSpawnContext` conformance the call composition
+/// requires.
+extension LifecycleMachine: ThreadSpawnMachine where Base: ThreadSpawnMachine {
+  public var pageBytes: UInt64 { base.pageBytes }
+  public var defaultStackBytes: UInt64 { base.defaultStackBytes }
+
+  @_semantics("tarwin.context.sleepable")
+  public func reserveThreadRegion(
+    for thread: UInt64, guardBytes: UInt64, stackBytes: UInt64, controlBytes: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadRegion {
+    unsafe base.reserveThreadRegion(
+      for: thread, guardBytes: guardBytes, stackBytes: stackBytes,
+      controlBytes: controlBytes, of: process)
+  }
+
+  @_semantics("tarwin.context.sleepable")
+  public func releaseThreadRegion(
+    for thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>
+  ) {
+    unsafe base.releaseThreadRegion(for: thread, of: process)
+  }
+}
+
+/// Exception transport and crash recording are owned by the channel and
+/// diagnostic machine beneath lifecycle. The wrapper deliberately performs no
+/// lane routing or report transformation itself; dropping the refinement here
+/// would make the exact `LifecycleExceptionObjectProjection` boundary
+/// impossible to instantiate over an otherwise complete kernel machine.
+extension LifecycleMachine: ExceptionMachine where Base: ExceptionMachine {
+  @_semantics("tarwin.context.any")
+  public func offerException(
+    _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
+    to handler: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    unsafe base.offerException(message, exchange: exchange, lane: lane, to: handler)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func recordCrash(_ message: borrowing ExceptionMessage) {
+    base.recordCrash(message)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func recordCrash(
+    _ message: borrowing ExceptionMessage,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) {
+    unsafe base.recordCrash(message, of: process)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func sendCrashReport(
+    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    unsafe base.sendCrashReport(message, to: reporter)
+  }
+}
+
+extension LifecycleMachine: DebugBreakMachine where Base: DebugBreakMachine {
+  @_semantics("tarwin.context.any")
+  public func withCallerState(
+    _ body: (
+      _ address: UInt64, _ registers: UnsafeBufferPointer<UInt64>,
+      _ backtrace: UnsafeBufferPointer<UInt64>
+    ) -> Void
+  ) {
+    unsafe base.withCallerState(body)
+  }
+}
+
+extension LifecycleMachine: CrashReporterMachine where Base: CrashReporterMachine {
+  @_semantics("tarwin.context.any")
+  public func permitsCrashReporter(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    unsafe base.permitsCrashReporter(of: process)
+  }
+}
+
+extension LifecycleMachine: MemoryErrorMachine where Base: MemoryErrorMachine {
+  @_semantics("tarwin.context.any")
+  public func recordMemoryErrorCrash(
+    _ evidence: borrowing MemoryErrorCrashEvidence,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) {
+    unsafe base.recordMemoryErrorCrash(evidence, of: process)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func sendMemoryErrorReport(
+    _ evidence: borrowing MemoryErrorCrashEvidence,
+    to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    unsafe base.sendMemoryErrorReport(evidence, to: reporter)
+  }
+}
+
+extension LifecycleMachine: SystemInfoMachine where Base: SystemInfoMachine {
+  public var systemInfo: PublishedSystemInfo { base.systemInfo }
+}
+
+extension LifecycleMachine: PresenceCallMachine where Base: PresenceCallMachine {
+  @_semantics("tarwin.context.any")
+  public func forwardPresence(
+    _ request: PresenceForward, words: UnsafeBufferPointer<UInt64>
+  ) -> PresenceOutcome {
+    unsafe base.forwardPresence(request, words: words)
   }
 }

@@ -61,6 +61,8 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinMM tarwin-mm/Sources/TarwinMM
     compile_module TarwinMMReclaim tarwin-mm/reclaim/Sources/TarwinMMReclaim
     compile_module TarwinMMCalls tarwin-mm/calls/Sources/TarwinMMCalls
+    compile_module TarwinMMVirt tarwin-mm/virt/Sources/TarwinMMVirt
+    compile_module TarwinMMVirtReclaim tarwin-mm/virt/Sources/TarwinMMVirtReclaim
     compile_module TarwinMemoryKernel tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel
     compile_module TarwinLaunchKernel tarwin-syscall/launch/Sources/TarwinLaunchKernel
     compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity

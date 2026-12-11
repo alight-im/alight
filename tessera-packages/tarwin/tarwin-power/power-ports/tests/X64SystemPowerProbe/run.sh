@@ -1,14 +1,15 @@
 #!/bin/sh
 # Execute TarwinPowerPorts' x64 terminal-power port on QEMU's q35 ACPI
-# machine twice. The first boot ends through the machine's legacy PM1 S5
-# control write and the second through its FADT reset-register write. Before
-# either point-of-no-return write, each boot proves absent mechanisms are
-# pre-effect false answers, malformed firmware evidence is refused and the
-# port's memory-mapped access forms perform exact validated MMIO in passive
-# probe memory.
+# machine three times. Two boots end through the machine's legacy PM1 S5
+# control write, one in ACPI's word access form and one in its byte access
+# form, and the third ends through its FADT reset-register write. Before any
+# point-of-no-return write, each boot proves absent mechanisms are pre-effect
+# false answers, malformed firmware evidence is refused and the port's
+# memory-mapped access forms perform exact validated MMIO in passive probe
+# memory.
 #
 # Successful terminal evidence is QEMU powering off or resetting. Because
-# `-no-reboot` turns reset into QEMU termination, both successful runs exit
+# `-no-reboot` turns reset into QEMU termination, every successful run exits
 # normally. A returned probe uses isa-debug-exit and is failure. `X64_QEMU`
 # names the emulator, `X64_SYSTEM_POWER_ACCEL` its accelerator and
 # `X64_SYSTEM_POWER_CPU` its processor model.
@@ -50,7 +51,8 @@ run_probe() { # image, log name, label
   fi
 }
 
-run_probe "$out/x64-system-power-off-probe.elf" poweroff power-off
+run_probe "$out/x64-system-power-off-probe.elf" poweroff power-off-word
+run_probe "$out/x64-system-power-off-byte-probe.elf" poweroff-byte power-off-byte
 run_probe "$out/x64-system-power-restart-probe.elf" restart restart
 
-echo "x64 system power port: ACPI pre-effect validation, memory-mapped access, exact q35 S5/reset writes and terminal machine effect passed"
+echo "x64 system power port: ACPI pre-effect validation, memory-mapped access, exact q35 byte/word S5 and reset writes and terminal machine effect passed"
