@@ -3,7 +3,9 @@
 # machine twice. The first boot ends through the machine's legacy PM1 S5
 # control write and the second through its FADT reset-register write. Before
 # either point-of-no-return write, each boot proves absent mechanisms are
-# pre-effect false answers and malformed firmware evidence is refused.
+# pre-effect false answers, malformed firmware evidence is refused and the
+# port's memory-mapped access forms perform exact validated MMIO in passive
+# probe memory.
 #
 # Successful terminal evidence is QEMU powering off or resetting. Because
 # `-no-reboot` turns reset into QEMU termination, both successful runs exit
@@ -51,4 +53,4 @@ run_probe() { # image, log name, label
 run_probe "$out/x64-system-power-off-probe.elf" poweroff power-off
 run_probe "$out/x64-system-power-restart-probe.elf" restart restart
 
-echo "x64 system power port: ACPI pre-effect validation, exact q35 S5/reset writes and terminal machine effect passed"
+echo "x64 system power port: ACPI pre-effect validation, memory-mapped access, exact q35 S5/reset writes and terminal machine effect passed"

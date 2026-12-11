@@ -43,6 +43,9 @@ public enum VirtioNetworkError: Error, Equatable, Sendable {
   case controlMissingAck
   case controlMalformed
   case lengthDoesNotFitHost
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 /// One packet at the device/link boundary. A segmented packet is still the
@@ -172,12 +175,58 @@ public struct VirtioNetworkRxPacket: Equatable, Sendable {
   }
 }
 
+/// One transmit, receive or control buffer list in the ring format feature
+/// negotiation selected. The format stays part of the value so split and
+/// packed completion evidence can never be mixed.
+private enum VirtioNetworkChain: Equatable, Sendable {
+  case split(VirtioDescriptorChain)
+  case packed(PackedVirtqueueChain)
+
+  var readableBytes: UInt64 {
+    switch self {
+    case .split(let chain): return chain.readableBytes
+    case .packed(let chain): return chain.readableBytes
+    }
+  }
+
+  var writableBytes: UInt64 {
+    switch self {
+    case .split(let chain): return chain.writableBytes
+    case .packed(let chain): return chain.writableBytes
+    }
+  }
+
+  func gather(memory: any VirtioMemory) throws -> [UInt8] {
+    switch self {
+    case .split(let chain): return try gatherReadableBytes(chain, memory: memory)
+    case .packed(let chain): return try gatherReadableBytes(chain, memory: memory)
+    }
+  }
+
+  func write(_ bytes: [UInt8], at streamOffset: UInt64, memory: any VirtioMemory) throws {
+    switch self {
+    case .split(let chain):
+      try writeWritableBytes(bytes, at: streamOffset, into: chain, memory: memory)
+    case .packed(let chain):
+      try writeWritableBytes(bytes, at: streamOffset, into: chain, memory: memory)
+    }
+  }
+}
+
+/// The layout of the network queue being serviced. Control validation and
+/// packet construction are shared; only the ring operation selected by
+/// feature negotiation differs.
+private enum VirtioNetworkQueueLayout: Equatable, Sendable {
+  case split(SplitVirtqueueLayout)
+  case packed(PackedVirtqueueLayout)
+}
+
 /// A transmit chain whose validated packet is waiting for link capacity. The
 /// packet bytes are device-owned state from the first transfer attempt, so a
 /// retry cannot turn later mutation of the uncompleted guest memory into a
 /// different packet.
 private struct RetainedNetworkTransmit: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
+  var chain: VirtioNetworkChain
   var packet: VirtioNetworkTxPacket
 }
 
@@ -204,6 +253,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public private(set) var receiveQueues: [SplitVirtqueue]
   public private(set) var transmitQueues: [SplitVirtqueue]
   public private(set) var controlQueue: SplitVirtqueue
+  public private(set) var packedReceiveQueues: [PackedVirtqueue]
+  public private(set) var packedTransmitQueues: [PackedVirtqueue]
+  public private(set) var packedControlQueue: PackedVirtqueue
   public private(set) var mac: [UInt8]
   public private(set) var linkUp: Bool
   public private(set) var announceRequested: Bool
@@ -239,7 +291,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// head of `pendingReceive`, held unpublished until enough buffers exist
   /// to complete the whole packet together. Each chain is one virtio receive
   /// buffer; the descriptor elements inside it are that buffer's scatterlist.
-  private var pendingReceiveBuffers: [[VirtioDescriptorChain]]
+  private var pendingReceiveBuffers: [[VirtioNetworkChain]]
   private var automaticSteering = VirtioNetworkAutomaticSteering()
   /// The last accepted steering command chooses the mode. `rss` retains the
   /// accepted key and table even if a later multiqueue command returns
@@ -294,6 +346,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     receiveQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: maximumQueuePairs)
     transmitQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: maximumQueuePairs)
     controlQueue = SplitVirtqueue()
+    packedReceiveQueues = [PackedVirtqueue](repeating: PackedVirtqueue(), count: maximumQueuePairs)
+    packedTransmitQueues = [PackedVirtqueue](repeating: PackedVirtqueue(), count: maximumQueuePairs)
+    packedControlQueue = PackedVirtqueue()
     self.mac = mac
     linkUp = true
     announceRequested = false
@@ -305,7 +360,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     self.duplex = duplex
     pendingReceive = [[VirtioNetworkRxPacket]](repeating: [], count: maximumQueuePairs)
     retainedTransmit = [RetainedNetworkTransmit?](repeating: nil, count: maximumQueuePairs)
-    pendingReceiveBuffers = [[VirtioDescriptorChain]](repeating: [], count: maximumQueuePairs)
+    pendingReceiveBuffers = [[VirtioNetworkChain]](repeating: [], count: maximumQueuePairs)
     transmitCoalescing = [VirtioNetworkCoalescingState](
       repeating: VirtioNetworkCoalescingState(), count: maximumQueuePairs)
     receiveCoalescing = [VirtioNetworkCoalescingState](
@@ -317,6 +372,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     for i in receiveQueues.indices { receiveQueues[i].reset() }
     for i in transmitQueues.indices { transmitQueues[i].reset() }
     controlQueue.reset()
+    for i in packedReceiveQueues.indices { packedReceiveQueues[i].reset() }
+    for i in packedTransmitQueues.indices { packedTransmitQueues[i].reset() }
+    packedControlQueue.reset()
     activeQueuePairs = 1
     activeTransmitPairs = 1
     automaticSteering.clear()
@@ -456,12 +514,12 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// backpressure is retried from this snapshot rather than reinterpreting
   /// guest memory as a new transfer.
   private func transmitPacket(
-    chain: VirtioDescriptorChain, memory: any VirtioMemory
+    chain: VirtioNetworkChain, memory: any VirtioMemory
   ) throws -> VirtioNetworkTxPacket {
     guard chain.writableBytes == 0 else {
       throw VirtioNetworkError.transmitContainsWritableBuffer
     }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
+    let bytes = try chain.gather(memory: memory)
     guard bytes.count >= headerBytes + 14 else { throw VirtioNetworkError.transmitFrameMalformed }
     let flags = bytes[0]
     let gsoType = bytes[1]
@@ -517,9 +575,15 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       nextUsedIndex: queue.nextUsedIndex, broken: true)
   }
 
-  /// Service one transmit buffer. The header is the negotiated modern
-  /// virtio_net_hdr layout; `num_buffers` is transmit-side reserved and must
-  /// be zero.
+  private static func brokenQueue(_ queue: PackedVirtqueue) -> PackedVirtqueue {
+    PackedVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      availableWrapCounter: queue.availableWrapCounter, broken: true)
+  }
+
+  /// Service one split-ring transmit buffer. The header is the negotiated
+  /// modern virtio_net_hdr layout; `num_buffers` is transmit-side reserved
+  /// and must be zero.
   /// Host `.wait` retains the validated chain and packet inside the device:
   /// no byte changes ownership, no used element is published and no younger
   /// transmit buffer on this queue may pass it. Device reset is the
@@ -530,20 +594,29 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioNetworkBackend, nowMicroseconds: UInt64 = 0
   ) throws -> VirtioNetworkQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
     guard queuePair >= 0 && queuePair < activeTransmitPairs else {
       throw VirtioNetworkError.invalidQueuePair
     }
     do {
-      let request: RetainedNetworkTransmit
+      let chain: VirtioDescriptorChain
+      let packet: VirtioNetworkTxPacket
       if let retained = retainedTransmit[queuePair] {
-        request = retained
+        guard case .split(let retainedChain) = retained.chain else {
+          throw VirtioNetworkError.ringModeNotNegotiated
+        }
+        chain = retainedChain
+        packet = retained.packet
       } else {
-        guard let chain = try transmitQueues[queuePair].pop(
+        guard let popped = try transmitQueues[queuePair].pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else { return .idle }
-        request = RetainedNetworkTransmit(
-          chain: chain, packet: try transmitPacket(chain: chain, memory: memory))
+        chain = popped
+        packet = try transmitPacket(chain: .split(chain), memory: memory)
       }
+      let request = RetainedNetworkTransmit(chain: .split(chain), packet: packet)
 
       switch backend.transmitNetworkPacket(request.packet, queuePair: queuePair) {
       case .wait:
@@ -558,7 +631,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
         let notificationStart = transmitCoalescing[queuePair].notificationStartUsedIndex
           ?? completionStart
         _ = try transmitQueues[queuePair].complete(
-          request.chain, bytesWritten: 0, layout: layout, memory: memory,
+          chain, bytesWritten: 0, layout: layout, memory: memory,
           features: state.acceptedFeatures)
         let notification = transmitCoalescing[queuePair].completePacket(
           nowMicroseconds: nowMicroseconds, usedIndex: completionStart)
@@ -576,6 +649,71 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       retainedTransmit[queuePair] = nil
       let queue = transmitQueues[queuePair]
       if !queue.broken { transmitQueues[queuePair] = Self.brokenQueue(queue) }
+      throw error
+    }
+  }
+
+  /// Service one packed-ring transmit buffer list. Packet validation,
+  /// immutable backpressure retention and ownership completion are exactly
+  /// those of the split ring. The packed completion is the single used
+  /// descriptor at the list's first ring entry. Notification coalescing
+  /// retains the packed position and pass wrap of every completion in its
+  /// group, so a deferred interrupt decision is the exact union of the
+  /// publications that group represents.
+  @discardableResult
+  public mutating func processTransmitPacked(
+    queuePair: Int, layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioNetworkBackend, nowMicroseconds: UInt64 = 0
+  ) throws -> VirtioNetworkQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
+    guard queuePair >= 0 && queuePair < activeTransmitPairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    do {
+      let chain: PackedVirtqueueChain
+      let packet: VirtioNetworkTxPacket
+      if let retained = retainedTransmit[queuePair] {
+        guard case .packed(let retainedChain) = retained.chain else {
+          throw VirtioNetworkError.ringModeNotNegotiated
+        }
+        chain = retainedChain
+        packet = retained.packet
+      } else {
+        guard let popped = try packedTransmitQueues[queuePair].pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        chain = popped
+        packet = try transmitPacket(chain: .packed(chain), memory: memory)
+      }
+      let request = RetainedNetworkTransmit(chain: .packed(chain), packet: packet)
+
+      switch backend.transmitNetworkPacket(request.packet, queuePair: queuePair) {
+      case .wait:
+        retainedTransmit[queuePair] = request
+        return .waiting
+      case .completed:
+        retainedTransmit[queuePair] = nil
+        automaticSteering.sent(request.packet.frame, pair: queuePair)
+        let completionInterrupt = try packedTransmitQueues[queuePair].complete(
+          chain, bytesWritten: 0, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+        let notification = transmitCoalescing[queuePair].completePacket(
+          nowMicroseconds: nowMicroseconds, usedIndex: UInt16(chain.ringIndex),
+          completionKeys: [Self.packedCompletionKey(chain)])
+        guard notification else { return .completed(interrupt: false) }
+        let keys = transmitCoalescing[queuePair].notificationCompletionKeys
+        guard !keys.isEmpty else { return .completed(interrupt: completionInterrupt) }
+        let interrupt = try packedTransmitQueues[queuePair].interruptNeeded(
+          forAny: Self.packedCompletionPositions(keys), layout: layout,
+          memory: memory, features: state.acceptedFeatures)
+        return .completed(interrupt: interrupt)
+      }
+    } catch {
+      retainedTransmit[queuePair] = nil
+      let queue = packedTransmitQueues[queuePair]
+      if !queue.broken { packedTransmitQueues[queuePair] = Self.brokenQueue(queue) }
       throw error
     }
   }
@@ -685,16 +823,21 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// dropped rather than reclassified onto queue zero. In automatic mode a
   /// broken remembered or fallback queue falls back exactly as the reference
   /// steering contract permits.
+  private func receiveQueueBroken(_ pair: Int) -> Bool {
+    state.acceptedFeatures & VirtioFeature.ringPacked != 0
+      ? packedReceiveQueues[pair].broken : receiveQueues[pair].broken
+  }
+
   private func steeredQueuePair(for frame: [UInt8]) -> Int? {
     if steeringUsesRss, let rss {
       let pair = rss.pair(for: frame)
-      guard pair >= 0 && pair < maximumQueuePairs, !receiveQueues[pair].broken
+      guard pair >= 0 && pair < maximumQueuePairs, !receiveQueueBroken(pair)
       else { return nil }
       return pair
     }
     let pair = automaticSteering.pair(for: frame, active: activeQueuePairs)
-    if pair >= 0 && pair < maximumQueuePairs, !receiveQueues[pair].broken { return pair }
-    return maximumQueuePairs > 0 && !receiveQueues[0].broken ? 0 : nil
+    if pair >= 0 && pair < maximumQueuePairs, !receiveQueueBroken(pair) { return pair }
+    return maximumQueuePairs > 0 && !receiveQueueBroken(0) ? 0 : nil
   }
 
   /// Enqueue a host packet through the device's negotiated receive steering.
@@ -728,6 +871,20 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
 
   private func transmitPairEnabled(_ pair: Int) -> Bool {
     pair >= 0 && pair < activeTransmitPairs
+  }
+
+  /// Packed event suppression encodes a descriptor position in the low
+  /// fifteen bits and its pass wrap in bit fifteen. Coalescing keeps that
+  /// key for every publication in a group so a deferred notification is the
+  /// exact union of the publications it represents.
+  private static func packedCompletionKey(_ chain: PackedVirtqueueChain) -> UInt16 {
+    UInt16(chain.ringIndex) | (chain.wrapCounter ? 0x8000 : 0)
+  }
+
+  private static func packedCompletionPositions(
+    _ keys: [UInt16]
+  ) -> [(position: Int, wrap: Bool)] {
+    keys.map { (position: Int($0 & 0x7fff), wrap: $0 & 0x8000 != 0) }
   }
 
   /// Decode virtio-net's queue numbering for the coalescing control: receive
@@ -792,6 +949,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     receive: Bool, queuePair: Int, layout: SplitVirtqueueLayout,
     memory: any VirtioMemory, nowMicroseconds: UInt64
   ) throws -> Bool {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
     let enabled = receive ? receivePairEnabled(queuePair) : transmitPairEnabled(queuePair)
     guard enabled, queuePair < maximumQueuePairs else {
       throw VirtioNetworkError.invalidQueuePair
@@ -818,6 +978,38 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     if receive { receiveCoalescing[queuePair] = coalescing }
     else { transmitCoalescing[queuePair] = coalescing }
     return interrupt
+  }
+
+  /// Service the timer half of notification coalescing for a packed-ring
+  /// transmit or receive queue. Although a timer has no fresh publication
+  /// of its own, the moderation state retained the position and pass wrap
+  /// of every packed publication in the group. The answer is therefore the
+  /// exact union of the interrupt decisions those publications would have
+  /// produced without coalescing. The met condition is consumed on service.
+  @discardableResult
+  public mutating func serviceNotificationCoalescingTimerPacked(
+    receive: Bool, queuePair: Int, layout: PackedVirtqueueLayout,
+    memory: any VirtioMemory, nowMicroseconds: UInt64
+  ) throws -> Bool {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
+    let enabled = receive ? receivePairEnabled(queuePair) : transmitPairEnabled(queuePair)
+    guard enabled, queuePair < maximumQueuePairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    let due = receive
+      ? receiveCoalescing[queuePair].serviceTimer(nowMicroseconds: nowMicroseconds)
+      : transmitCoalescing[queuePair].serviceTimer(nowMicroseconds: nowMicroseconds)
+    guard due else { return false }
+    let keys = receive
+      ? receiveCoalescing[queuePair].notificationCompletionKeys
+      : transmitCoalescing[queuePair].notificationCompletionKeys
+    guard !keys.isEmpty else { return true }
+    let queue = receive ? packedReceiveQueues[queuePair] : packedTransmitQueues[queuePair]
+    return try queue.interruptNeeded(
+      forAny: Self.packedCompletionPositions(keys), layout: layout,
+      memory: memory, features: state.acceptedFeatures)
   }
 
   /// A queue that becomes enabled starts with the class-wide parameters of
@@ -857,6 +1049,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     nowMicroseconds: UInt64 = 0
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
     let queueLimit = steeringUsesRss ? maximumQueuePairs : activeQueuePairs
     guard queuePair >= 0 && queuePair < queueLimit else {
       throw VirtioNetworkError.invalidQueuePair
@@ -865,7 +1060,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     let needed = headerBytes + packet.frame.count
     let mergeable = state.acceptedFeatures & VirtioNetworkFeature.mergeableReceiveBuffers != 0
 
-    func validatedBuffer(_ chain: VirtioDescriptorChain) throws {
+    func validatedBuffer(_ chain: VirtioNetworkChain) throws {
       guard chain.readableBytes == 0 else {
         throw VirtioNetworkError.receiveContainsReadableBuffer
       }
@@ -880,7 +1075,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       guard let chain = try receiveQueues[queuePair].pop(
         layout: layout, memory: memory, features: state.acceptedFeatures)
       else { return nil }
-      try validatedBuffer(chain)
+      let bufferChain = VirtioNetworkChain.split(chain)
+      try validatedBuffer(bufferChain)
       guard UInt64(needed) <= chain.writableBytes else {
         throw VirtioNetworkError.receiveBufferTooSmall
       }
@@ -890,7 +1086,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       if packet.checksumValid, !packet.partialChecksum,
         enabledGuestOffloads & VirtioNetworkFeature.guestChecksum != 0
       { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
-      try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
+      try bufferChain.write(header + packet.frame, at: 0, memory: memory)
       _ = pendingReceive[queuePair].removeFirst()
       let completionStart = receiveQueues[queuePair].nextUsedIndex
       let notificationStart = receiveCoalescing[queuePair].notificationStartUsedIndex
@@ -915,8 +1111,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
         pendingReceiveBuffers[queuePair] = buffers
         return nil
       }
-      try validatedBuffer(chain)
-      buffers.append(chain)
+      let bufferChain = VirtioNetworkChain.split(chain)
+      try validatedBuffer(bufferChain)
+      buffers.append(bufferChain)
       capacity += chain.writableBytes
     }
     guard let first = buffers.first else { throw VirtioNetworkError.receiveBufferTooSmall }
@@ -928,23 +1125,29 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       enabledGuestOffloads & VirtioNetworkFeature.guestChecksum != 0
     { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
 
+    func concreteSplit(_ chain: VirtioNetworkChain) throws -> VirtioDescriptorChain {
+      guard case .split(let splitChain) = chain else {
+        throw VirtioNetworkError.ringModeNotNegotiated
+      }
+      return splitChain
+    }
+
     var completions: [(chain: VirtioDescriptorChain, bytesWritten: UInt64)] = []
     completions.reserveCapacity(buffers.count)
     let firstPayloadCount = Int(
       min(UInt64(packet.frame.count), first.writableBytes - UInt64(headerBytes)))
-    try writeWritableBytes(
-      header + Array(packet.frame.prefix(firstPayloadCount)), at: 0, into: first,
-      memory: memory)
-    completions.append((chain: first, bytesWritten: UInt64(headerBytes + firstPayloadCount)))
+    try first.write(
+      header + Array(packet.frame.prefix(firstPayloadCount)), at: 0, memory: memory)
+    completions.append(
+      (chain: try concreteSplit(first), bytesWritten: UInt64(headerBytes + firstPayloadCount)))
 
     var frameOffset = firstPayloadCount
     for chain in buffers.dropFirst() {
       let count = Int(
         min(UInt64(packet.frame.count - frameOffset), chain.writableBytes))
-      try writeWritableBytes(
-        Array(packet.frame[frameOffset..<(frameOffset + count)]), at: 0,
-        into: chain, memory: memory)
-      completions.append((chain: chain, bytesWritten: UInt64(count)))
+      try chain.write(
+        Array(packet.frame[frameOffset..<(frameOffset + count)]), at: 0, memory: memory)
+      completions.append((chain: try concreteSplit(chain), bytesWritten: UInt64(count)))
       frameOffset += count
     }
     guard frameOffset == packet.frame.count else {
@@ -964,6 +1167,142 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     return try receiveQueues[queuePair].interruptNeeded(
       newIndex: receiveQueues[queuePair].nextUsedIndex, oldIndex: notificationStart,
       layout: layout, memory: memory, features: state.acceptedFeatures)
+  }
+
+  /// Fill packed-ring receive buffers with the packet at the head of the
+  /// host link. Buffer validation, packet normalization, header bytes and
+  /// mergeable-buffer ownership are exactly those of split-ring receive.
+  /// A mergeable packet publishes its buffer list through the packed queue's
+  /// multi-completion operation, whose reverse-order descriptor writes make
+  /// the first buffer's used polarity evidence that the whole packet group
+  /// is present.
+  ///
+  /// Packed event suppression names one descriptor position and wrap rather
+  /// than a monotonic used interval. The moderation state retains those
+  /// identities for every publication, including every buffer of one
+  /// mergeable packet, so both immediate and deferred coalesced notification
+  /// decisions are exact positional unions rather than first-or-last
+  /// approximations.
+  @discardableResult
+  public mutating func processReceivePacked(
+    queuePair: Int, layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    nowMicroseconds: UInt64 = 0
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
+    let queueLimit = steeringUsesRss ? maximumQueuePairs : activeQueuePairs
+    guard queuePair >= 0 && queuePair < queueLimit else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    guard let packet = pendingReceive[queuePair].first else { return nil }
+    let needed = headerBytes + packet.frame.count
+    let mergeable = state.acceptedFeatures & VirtioNetworkFeature.mergeableReceiveBuffers != 0
+
+    func validatedBuffer(_ chain: VirtioNetworkChain) throws {
+      guard chain.readableBytes == 0 else {
+        throw VirtioNetworkError.receiveContainsReadableBuffer
+      }
+      if mergeable, chain.writableBytes < UInt64(headerBytes) {
+        throw VirtioNetworkError.receiveBufferTooSmall
+      }
+    }
+
+    func receiveHeader(buffers: Int) -> [UInt8] {
+      var header = VirtioNetworkOffload.receiveHeader(
+        packet, buffers: buffers, extended: headerBytes == 20,
+        hash: calculatedHash(for: packet.frame))
+      if packet.checksumValid, !packet.partialChecksum,
+        enabledGuestOffloads & VirtioNetworkFeature.guestChecksum != 0
+      { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
+      return header
+    }
+
+    func coalescedInterrupt(fallback: Bool) throws -> Bool {
+      let keys = receiveCoalescing[queuePair].notificationCompletionKeys
+      guard !keys.isEmpty else { return fallback }
+      return try packedReceiveQueues[queuePair].interruptNeeded(
+        forAny: Self.packedCompletionPositions(keys), layout: layout,
+        memory: memory, features: state.acceptedFeatures)
+    }
+
+    if !mergeable {
+      guard let chain = try packedReceiveQueues[queuePair].pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
+      let bufferChain = VirtioNetworkChain.packed(chain)
+      try validatedBuffer(bufferChain)
+      guard UInt64(needed) <= chain.writableBytes else {
+        throw VirtioNetworkError.receiveBufferTooSmall
+      }
+      try bufferChain.write(receiveHeader(buffers: 1) + packet.frame, at: 0, memory: memory)
+      _ = pendingReceive[queuePair].removeFirst()
+      let completionInterrupt = try packedReceiveQueues[queuePair].complete(
+        chain, bytesWritten: UInt64(needed), layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      let notification = receiveCoalescing[queuePair].completePacket(
+        nowMicroseconds: nowMicroseconds, usedIndex: UInt16(chain.ringIndex),
+        completionKeys: [Self.packedCompletionKey(chain)])
+      guard notification else { return false }
+      return try coalescedInterrupt(fallback: completionInterrupt)
+    }
+
+    var buffers = pendingReceiveBuffers[queuePair]
+    var capacity = buffers.reduce(UInt64(0)) { $0 + $1.writableBytes }
+    while capacity < UInt64(needed) {
+      guard let chain = try packedReceiveQueues[queuePair].pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else {
+        pendingReceiveBuffers[queuePair] = buffers
+        return nil
+      }
+      let bufferChain = VirtioNetworkChain.packed(chain)
+      try validatedBuffer(bufferChain)
+      buffers.append(bufferChain)
+      capacity += chain.writableBytes
+    }
+    guard let first = buffers.first else { throw VirtioNetworkError.receiveBufferTooSmall }
+
+    func concretePacked(_ chain: VirtioNetworkChain) throws -> PackedVirtqueueChain {
+      guard case .packed(let packedChain) = chain else {
+        throw VirtioNetworkError.ringModeNotNegotiated
+      }
+      return packedChain
+    }
+
+    var completions: [(chain: PackedVirtqueueChain, bytesWritten: UInt64)] = []
+    completions.reserveCapacity(buffers.count)
+    let firstPayloadCount = Int(
+      min(UInt64(packet.frame.count), first.writableBytes - UInt64(headerBytes)))
+    try first.write(
+      receiveHeader(buffers: buffers.count) + Array(packet.frame.prefix(firstPayloadCount)),
+      at: 0, memory: memory)
+    completions.append(
+      (chain: try concretePacked(first), bytesWritten: UInt64(headerBytes + firstPayloadCount)))
+
+    var frameOffset = firstPayloadCount
+    for chain in buffers.dropFirst() {
+      let count = Int(
+        min(UInt64(packet.frame.count - frameOffset), chain.writableBytes))
+      try chain.write(
+        Array(packet.frame[frameOffset..<(frameOffset + count)]), at: 0, memory: memory)
+      completions.append((chain: try concretePacked(chain), bytesWritten: UInt64(count)))
+      frameOffset += count
+    }
+    guard frameOffset == packet.frame.count else {
+      throw VirtioNetworkError.receiveBufferTooSmall
+    }
+
+    let completionInterrupt = try packedReceiveQueues[queuePair].completeAll(
+      completions, layout: layout, memory: memory, features: state.acceptedFeatures)
+    _ = pendingReceive[queuePair].removeFirst()
+    pendingReceiveBuffers[queuePair] = []
+    let notificationIndex = UInt16(completions[0].chain.ringIndex)
+    let notification = receiveCoalescing[queuePair].completePacket(
+      nowMicroseconds: nowMicroseconds, usedIndex: notificationIndex,
+      completionKeys: completions.map { Self.packedCompletionKey($0.chain) })
+    guard notification else { return false }
+    return try coalescedInterrupt(fallback: completionInterrupt)
   }
 
   private func controlBoolean(_ data: [UInt8]) -> Bool? {
@@ -994,12 +1333,60 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     nowMicroseconds: UInt64 = 0
   ) throws -> VirtioNetworkControlResult? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
     guard state.acceptedFeatures & VirtioNetworkFeature.controlQueue != 0 else { return nil }
     guard let chain = try controlQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
     else { return nil }
+    return try processControlDetailed(
+      chain: .split(chain), layout: .split(layout), memory: memory,
+      nowMicroseconds: nowMicroseconds)
+  }
+
+  /// Consume one packed-ring controlq command and report only whether
+  /// completing that command interrupts the control virtqueue. Transports
+  /// implementing notification coalescing should use
+  /// `processControlDetailedPacked`, whose result also names data queues
+  /// made due by a parameter change.
+  @discardableResult
+  public mutating func processControlPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    nowMicroseconds: UInt64 = 0
+  ) throws -> Bool? {
+    let result = try processControlDetailedPacked(
+      layout: layout, memory: memory, nowMicroseconds: nowMicroseconds)
+    return result?.completionInterrupt
+  }
+
+  /// Consume one packed-ring controlq command. The command stream, device
+  /// response placement, ack byte, state transition and coalescing side
+  /// effects are exactly those of the split controlq; only the used
+  /// descriptor publication format differs.
+  @discardableResult
+  public mutating func processControlDetailedPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    nowMicroseconds: UInt64 = 0
+  ) throws -> VirtioNetworkControlResult? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioNetworkFeature.controlQueue != 0 else { return nil }
+    guard let chain = try packedControlQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    return try processControlDetailed(
+      chain: .packed(chain), layout: .packed(layout), memory: memory,
+      nowMicroseconds: nowMicroseconds)
+  }
+
+  private mutating func processControlDetailed(
+    chain: VirtioNetworkChain, layout: VirtioNetworkQueueLayout,
+    memory: any VirtioMemory, nowMicroseconds: UInt64
+  ) throws -> VirtioNetworkControlResult {
     guard chain.writableBytes >= 1 else { throw VirtioNetworkError.controlMissingAck }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
+    let bytes = try chain.gather(memory: memory)
     guard bytes.count >= 2 else { throw VirtioNetworkError.controlMalformed }
     let cls = bytes[0], command = bytes[1]
     let data = Array(bytes.dropFirst(2))
@@ -1133,7 +1520,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       else { break }
       let key = keyLength == 0 ? [] : Array(data[(transmitAt + 3)..<(transmitAt + 3 + keyLength)])
       func queueUsable(_ pair: Int) -> Bool {
-        pair >= 0 && pair < maximumQueuePairs && !receiveQueues[pair].broken
+        pair >= 0 && pair < maximumQueuePairs && !receiveQueueBroken(pair)
       }
       guard queueUsable(encodedUnclassified), table.allSatisfy({ queueUsable(Int($0)) }),
         let acceptedRss = VirtioNetworkRssState(
@@ -1239,10 +1626,21 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       ack = 1
     }
 
-    try writeWritableBytes(deviceResponse + [ack], at: 0, into: chain, memory: memory)
-    let completionInterrupt = try controlQueue.complete(
-      chain, bytesWritten: UInt64(deviceResponse.count + 1), layout: layout,
-      memory: memory, features: state.acceptedFeatures)
+    try chain.write(deviceResponse + [ack], at: 0, memory: memory)
+    let bytesWritten = UInt64(deviceResponse.count + 1)
+    let completionInterrupt: Bool
+    switch (chain, layout) {
+    case (.split(let splitChain), .split(let splitLayout)):
+      completionInterrupt = try controlQueue.complete(
+        splitChain, bytesWritten: bytesWritten, layout: splitLayout,
+        memory: memory, features: state.acceptedFeatures)
+    case (.packed(let packedChain), .packed(let packedLayout)):
+      completionInterrupt = try packedControlQueue.complete(
+        packedChain, bytesWritten: bytesWritten, layout: packedLayout,
+        memory: memory, features: state.acceptedFeatures)
+    default:
+      throw VirtioNetworkError.ringModeNotNegotiated
+    }
     return VirtioNetworkControlResult(
       completionInterrupt: completionInterrupt,
       dueCoalescingNotifications: dueCoalescingNotifications)

@@ -274,9 +274,11 @@ private func domain(_ sources: UInt16 = 96, children: UInt16 = 0) -> RvAPLICMSID
   #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.sourceCount, value: 0)) == nil)
   #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.interruptEnable, value: 2)) == nil)
   #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.extemporePending, value: 1)) == nil)
+  #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.extemporeValue, value: UInt64(UInt32.max) + 1)) == nil)
   #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.enabledBase, value: 2)) == nil)
   #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.rectifiedBase, value: 0)) == nil)
   #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.sourceStateBase + 1, value: UInt64(RvAPLICSourceMode.levelHigh.rawValue) << 32 | UInt64(1) << 11)) == nil)
+  #expect(RvAPLICMSIDomainSnapshot(words: corruptedAPLICSnapshot(state, word: L.sourceStateBase + 1, value: (UInt64(UInt32.max) + 1) << 32)) == nil)
   #expect(RvAPLICMSIDomainSnapshot(words: valid.words) != nil)
 }
 

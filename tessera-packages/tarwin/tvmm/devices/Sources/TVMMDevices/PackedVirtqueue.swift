@@ -335,6 +335,32 @@ public struct PackedVirtqueue: Equatable, Sendable {
     }
   }
 
+  private static func validateCompletion(
+    _ chain: PackedVirtqueueChain, bytesWritten: UInt64, queueSize: Int
+  ) throws {
+    guard chain.ringIndex >= 0, chain.ringIndex < queueSize,
+      chain.ringDescriptorCount >= 1, chain.ringDescriptorCount <= queueSize
+    else { throw PackedVirtqueueError.completionInvalid }
+    guard bytesWritten <= UInt64(UInt32.max) else {
+      throw PackedVirtqueueError.usedLengthTooLarge
+    }
+  }
+
+  private static func usedDescriptorBytes(
+    for chain: PackedVirtqueueChain, bytesWritten: UInt64
+  ) -> [UInt8] {
+    var flags = chain.wrapCounter
+      ? VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+      : 0
+    var length: UInt32 = 0
+    if bytesWritten != 0 {
+      flags |= VirtioPackedDescriptorFlag.write
+      length = UInt32(bytesWritten)
+    }
+    return bytesLE64(0) + bytesLE32(length)
+      + bytesLE16(chain.bufferID) + bytesLE16(flags)
+  }
+
   /// Publish the single used descriptor for a popped packed-ring list. The
   /// write overwrites the first main-ring descriptor occupied by the list,
   /// carries the buffer identifier of its last direct descriptor (or of the
@@ -353,27 +379,14 @@ public struct PackedVirtqueue: Equatable, Sendable {
     _ chain: PackedVirtqueueChain, bytesWritten: UInt64,
     layout: PackedVirtqueueLayout, memory: any VirtioMemory, features: UInt64
   ) throws -> Bool {
-    guard chain.ringIndex >= 0, chain.ringIndex < layout.queueSize,
-      chain.ringDescriptorCount >= 1, chain.ringDescriptorCount <= layout.queueSize
-    else { throw PackedVirtqueueError.completionInvalid }
-    guard bytesWritten <= UInt64(UInt32.max) else {
-      throw PackedVirtqueueError.usedLengthTooLarge
-    }
+    try Self.validateCompletion(
+      chain, bytesWritten: bytesWritten, queueSize: layout.queueSize)
 
     _ = try interruptNeeded(
       for: chain, layout: layout, memory: memory, features: features)
-    var flags = chain.wrapCounter
-      ? VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
-      : 0
-    var length: UInt32 = 0
-    if bytesWritten != 0 {
-      flags |= VirtioPackedDescriptorFlag.write
-      length = UInt32(bytesWritten)
-    }
-    let usedDescriptor = bytesLE64(0) + bytesLE32(length)
-      + bytesLE16(chain.bufferID) + bytesLE16(flags)
     try memory.writeBytes(
-      at: layout.descriptorAddress(chain.ringIndex), bytes: usedDescriptor)
+      at: layout.descriptorAddress(chain.ringIndex),
+      bytes: Self.usedDescriptorBytes(for: chain, bytesWritten: bytesWritten))
 
     do {
       return try interruptNeeded(
@@ -381,6 +394,54 @@ public struct PackedVirtqueue: Equatable, Sendable {
     } catch {
       return true
     }
+  }
+
+  /// Publish the used descriptors of one logical multi-buffer completion.
+  /// Packed rings have no used index whose single update can make a group
+  /// visible atomically. Because every list in `completions` belongs to the
+  /// same logical completion, later lists are written before the first one:
+  /// once the driver observes the first list's used polarity, every list of
+  /// the group is already complete. This ordering inside one completion does
+  /// not reorder completions of separate packets or requests.
+  ///
+  /// Interrupt evidence follows the same suppression race rule as a single
+  /// completion: evidence is read once before publication so a permanent
+  /// failure leaves the group unpublished, then again afterwards; a
+  /// post-publication evidence failure produces a conservative interrupt.
+  @discardableResult
+  public mutating func completeAll(
+    _ completions: [(chain: PackedVirtqueueChain, bytesWritten: UInt64)],
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory, features: UInt64
+  ) throws -> Bool {
+    guard !completions.isEmpty else { throw PackedVirtqueueError.completionInvalid }
+    for completion in completions {
+      try Self.validateCompletion(
+        completion.chain, bytesWritten: completion.bytesWritten,
+        queueSize: layout.queueSize)
+    }
+    for completion in completions {
+      _ = try interruptNeeded(
+        for: completion.chain, layout: layout, memory: memory, features: features)
+    }
+
+    for completion in completions.reversed() {
+      try memory.writeBytes(
+        at: layout.descriptorAddress(completion.chain.ringIndex),
+        bytes: Self.usedDescriptorBytes(
+          for: completion.chain, bytesWritten: completion.bytesWritten))
+    }
+
+    var needed = false
+    for completion in completions {
+      do {
+        if try interruptNeeded(
+          for: completion.chain, layout: layout, memory: memory, features: features)
+        { needed = true }
+      } catch {
+        return true
+      }
+    }
+    return needed
   }
 
   private func eventSuppression(
@@ -422,6 +483,22 @@ public struct PackedVirtqueue: Equatable, Sendable {
     return eventNeeded(
       event: event, position: chain.ringIndex, wrap: chain.wrapCounter,
       features: features)
+  }
+
+  /// Whether publication of any descriptor position in one logical or
+  /// coalesced completion group requires a driver interrupt. Descriptor
+  /// event mode is positional in a packed ring: the union is exact because
+  /// the driver asked for an event when any one of these positions became
+  /// used, not merely when the group's last position did.
+  public func interruptNeeded(
+    forAny positions: [(position: Int, wrap: Bool)],
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory, features: UInt64
+  ) throws -> Bool {
+    let event = try eventSuppression(at: layout.driverArea, memory: memory)
+    return positions.contains {
+      eventNeeded(
+        event: event, position: $0.position, wrap: $0.wrap, features: features)
+    }
   }
 
   /// Whether the driver needed to notify the device when `chain` first

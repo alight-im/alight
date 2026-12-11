@@ -710,7 +710,7 @@ public struct RvAPLICMSIDomainState: Equatable, Sendable {
     for index in 0..<1024 {
       let packed = snapshot.words[RvAPLICMSIDomainSnapshotLayout.sourceStateBase + index]
       sourceConfigs[index] = UInt32(packed >> 32)
-      targets[index] = UInt32(packed)
+      targets[index] = UInt32(truncatingIfNeeded: packed)
     }
   }
 }
@@ -779,6 +779,7 @@ public struct RvAPLICMSIDomainSnapshot: Equatable, Sendable {
       words[L.extemporePending] <= 1
     else { return nil }
 
+    guard words[L.extemporeValue] <= UInt64(UInt32.max) else { return nil }
     let extempore = UInt32(words[L.extemporeValue])
     if words[L.extemporePending] == 0 {
       guard extempore == 0 else { return nil }
@@ -820,9 +821,9 @@ public struct RvAPLICMSIDomainSnapshot: Equatable, Sendable {
 
     for index in 0..<1024 {
       let packed = words[L.sourceStateBase + index]
-      let configurationWord = UInt32(packed >> 32)
-      let targetWord = UInt32(packed)
       guard packed >> 32 <= UInt64(UInt32.max) else { return nil }
+      let configurationWord = UInt32(packed >> 32)
+      let targetWord = UInt32(truncatingIfNeeded: packed)
       if index == 0 || index > Int(sourceCount) {
         guard configurationWord == 0, targetWord == 0 else { return nil }
         continue

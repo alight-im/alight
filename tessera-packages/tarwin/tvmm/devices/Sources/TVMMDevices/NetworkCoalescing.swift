@@ -39,6 +39,14 @@ struct VirtioNetworkCoalescingState: Equatable, Sendable {
   /// suppressed publications would have been judged one by one.
   private var groupStartUsedIndex: UInt16?
   private var pendingStartUsedIndex: UInt16?
+  /// Packed-ring publication identities in the current or pending group.
+  /// Each key is the descriptor position in its low fifteen bits and the
+  /// pass wrap in bit fifteen, the same encoding as packed event
+  /// suppression. Split-ring callers pass no keys and continue to use the
+  /// monotonic publication interval above.
+  private var groupCompletionKeys: Set<UInt16> = []
+  private var pendingCompletionKeys: Set<UInt16> = []
+  private var lastNotificationCompletionKeys: [UInt16] = []
   private var counting = false
   /// A parameter change found that already completed packets meet the new
   /// condition. The pure device model has no interrupt controller of its own,
@@ -54,6 +62,7 @@ struct VirtioNetworkCoalescingState: Equatable, Sendable {
     countedPackets = 0
     firstPacketMicroseconds = 0
     groupStartUsedIndex = nil
+    groupCompletionKeys = []
     counting = false
   }
 
@@ -71,11 +80,20 @@ struct VirtioNetworkCoalescingState: Equatable, Sendable {
   /// timer service or the next packet completion.
   var notificationPending: Bool { conditionPending }
 
+  /// Packed publication identities covered by the most recent met
+  /// notification condition. Timer service and packet completion both
+  /// report through this property after their boolean answer. The array is
+  /// empty for split rings, whose exact interval evidence is represented
+  /// by `notificationStartUsedIndex` instead.
+  var notificationCompletionKeys: [UInt16] { lastNotificationCompletionKeys }
+
   mutating func reset() {
     parameters = VirtioNetworkCoalescingParameters()
     clearCount()
     conditionPending = false
     pendingStartUsedIndex = nil
+    pendingCompletionKeys = []
+    lastNotificationCompletionKeys = []
   }
 
   /// Replace the parameters without restarting an incomplete group. virtio's
@@ -94,6 +112,7 @@ struct VirtioNetworkCoalescingState: Equatable, Sendable {
     parameters = next
     if alreadyMet {
       pendingStartUsedIndex = groupStartUsedIndex
+      pendingCompletionKeys = groupCompletionKeys
       clearCount()
       conditionPending = true
     } else if !next.moderated {
@@ -105,31 +124,42 @@ struct VirtioNetworkCoalescingState: Equatable, Sendable {
   /// condition is met. The answer is independent of driver interrupt
   /// suppression: suppression decides whether an interrupt is generated, not
   /// whether the group ended, so a met condition always starts a new group.
-  mutating func completePacket(nowMicroseconds: UInt64, usedIndex: UInt16) -> Bool {
+  mutating func completePacket(
+    nowMicroseconds: UInt64, usedIndex: UInt16, completionKeys: [UInt16] = []
+  ) -> Bool {
     // A parameter-change edge belongs to work completed before this packet.
     // Reporting it must not swallow the packet itself: after virtio's met
     // condition the next packet starts the next group, and this is that next
     // packet. One interrupt can cover both pieces of completion evidence.
     let parameterChangeDue = conditionPending
+    let parameterKeys = parameterChangeDue ? pendingCompletionKeys : []
     if parameterChangeDue {
       conditionPending = false
       pendingStartUsedIndex = nil
+      pendingCompletionKeys = []
       clearCount()
     }
     guard parameters.moderated else {
       clearCount()
+      lastNotificationCompletionKeys = Array(parameterKeys.union(completionKeys))
       return true
     }
     if !counting {
       counting = true
       firstPacketMicroseconds = nowMicroseconds
       groupStartUsedIndex = usedIndex
+      groupCompletionKeys = []
       countedPackets = 0
     }
     countedPackets &+= 1
+    groupCompletionKeys.formUnion(completionKeys)
     guard countedPackets >= parameters.maxPackets
       || elapsed(parameters, now: nowMicroseconds)
-    else { return parameterChangeDue }
+    else {
+      lastNotificationCompletionKeys = Array(parameterKeys)
+      return parameterChangeDue
+    }
+    lastNotificationCompletionKeys = Array(parameterKeys.union(groupCompletionKeys))
     clearCount()
     return true
   }
@@ -144,10 +174,16 @@ struct VirtioNetworkCoalescingState: Equatable, Sendable {
     if conditionPending {
       conditionPending = false
       pendingStartUsedIndex = nil
+      lastNotificationCompletionKeys = Array(pendingCompletionKeys)
+      pendingCompletionKeys = []
       return true
     }
     guard counting, parameters.moderated, elapsed(parameters, now: nowMicroseconds)
-    else { return false }
+    else {
+      lastNotificationCompletionKeys = []
+      return false
+    }
+    lastNotificationCompletionKeys = Array(groupCompletionKeys)
     clearCount()
     return true
   }

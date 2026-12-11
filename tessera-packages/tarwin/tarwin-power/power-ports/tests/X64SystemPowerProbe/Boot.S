@@ -127,13 +127,24 @@ probe_absent:
     mov $0x10, %eax               /* isa-debug-exit, status 33 */
     jmp probe_exit
 
-/* uint64_t probe_scratch_address(void): pinned zeroed memory the Swift
- * probe uses for its one target row. */
+/* uint64_t probe_scratch_address(void): pinned zeroed memory whose high-half
+ * virtual mapping the Swift probe uses as passive system-memory registers. */
 .balign 16
 .globl probe_scratch_address
 probe_scratch_address:
     endbr64
     lea probe_scratch(%rip), %rax
+    ret
+
+/* uint64_t probe_scratch_physical_address(void): the same bytes' physical
+ * address, which the probe supplies as the firmware-register evidence. */
+.balign 16
+.globl probe_scratch_physical_address
+probe_scratch_physical_address:
+    endbr64
+    lea probe_scratch(%rip), %rax
+    movabs $PROBE_OFFSET, %rcx
+    sub %rcx, %rax
     ret
 
 .section .rodata,"a",@progbits

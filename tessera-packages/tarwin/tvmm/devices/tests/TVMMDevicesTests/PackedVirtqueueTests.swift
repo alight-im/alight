@@ -1,6 +1,22 @@
 import XCTest
 @testable import TVMMDevices
 
+private final class RecordingPackedMemory: VirtioMemory, @unchecked Sendable {
+  let memory: ByteMemory
+  private(set) var writes: [UInt64] = []
+
+  init(memory: ByteMemory) { self.memory = memory }
+
+  func readBytes(at address: UInt64, count: Int) throws -> [UInt8] {
+    try memory.readBytes(at: address, count: count)
+  }
+
+  func writeBytes(at address: UInt64, bytes: [UInt8]) throws {
+    writes.append(address)
+    try memory.writeBytes(at: address, bytes: bytes)
+  }
+}
+
 private final class FailOncePackedMemory: VirtioMemory, @unchecked Sendable {
   let memory: ByteMemory
   let failingAddress: UInt64
@@ -102,6 +118,40 @@ final class PackedVirtqueueTests: XCTestCase {
     XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x42)
     XCTAssertEqual(
       try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      avail | used | write)
+  }
+
+  func testCompleteAllWritesLaterGroupDescriptorsBeforeFirst() throws {
+    let byteMemory = ByteMemory(size: 0x8000)
+    let memory = RecordingPackedMemory(memory: byteMemory)
+    let layout = layout()
+    try descriptor(
+      byteMemory, index: 0, address: 0x6000, length: 4, id: 0x10,
+      flags: avail | write)
+    try descriptor(
+      byteMemory, index: 1, address: 0x6100, length: 4, id: 0x20,
+      flags: avail | write)
+
+    var queue = PackedVirtqueue()
+    let first = try XCTUnwrap(
+      queue.pop(layout: layout, memory: memory, features: VirtioFeature.ringPacked))
+    let second = try XCTUnwrap(
+      queue.pop(layout: layout, memory: memory, features: VirtioFeature.ringPacked))
+
+    XCTAssertTrue(
+      try queue.completeAll(
+        [(chain: first, bytesWritten: 4), (chain: second, bytesWritten: 2)],
+        layout: layout, memory: memory, features: VirtioFeature.ringPacked))
+    XCTAssertEqual(memory.writes, [layout.descriptorAddress(1), layout.descriptorAddress(0)])
+    XCTAssertEqual(try byteMemory.readUInt32(at: layout.descriptorAddress(0) + 8), 4)
+    XCTAssertEqual(try byteMemory.readUInt32(at: layout.descriptorAddress(1) + 8), 2)
+    XCTAssertEqual(try byteMemory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x10)
+    XCTAssertEqual(try byteMemory.readUInt16(at: layout.descriptorAddress(1) + 12), 0x20)
+    XCTAssertEqual(
+      try byteMemory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      avail | used | write)
+    XCTAssertEqual(
+      try byteMemory.readUInt16(at: layout.descriptorAddress(1) + 14),
       avail | used | write)
   }
 
@@ -388,6 +438,32 @@ final class PackedVirtqueueTests: XCTestCase {
     XCTAssertFalse(
       try queue.interruptNeeded(
         for: chain, layout: layout, memory: memory,
+        features: VirtioFeature.ringPacked | VirtioFeature.ringEventIndex))
+  }
+
+  func testGroupedInterruptEvidenceIsTheExactUnionOfPositions() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let queue = PackedVirtqueue()
+    let positions = [
+      (position: 1, wrap: true),
+      (position: 2, wrap: true),
+    ]
+    try memory.writeBytes(
+      at: layout.driverArea,
+      bytes: PackedVirtqueue.eventSuppressionBytes(
+        offset: 1, wrap: true, flags: VirtioPackedEventFlag.descriptor))
+    XCTAssertTrue(
+      try queue.interruptNeeded(
+        forAny: positions, layout: layout, memory: memory,
+        features: VirtioFeature.ringPacked | VirtioFeature.ringEventIndex))
+    try memory.writeBytes(
+      at: layout.driverArea,
+      bytes: PackedVirtqueue.eventSuppressionBytes(
+        offset: 2, wrap: false, flags: VirtioPackedEventFlag.descriptor))
+    XCTAssertFalse(
+      try queue.interruptNeeded(
+        forAny: positions, layout: layout, memory: memory,
         features: VirtioFeature.ringPacked | VirtioFeature.ringEventIndex))
   }
 

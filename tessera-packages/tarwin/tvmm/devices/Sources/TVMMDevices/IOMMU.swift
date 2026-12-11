@@ -116,6 +116,55 @@ public enum VirtioIOMMUError: Error, Equatable, Sendable {
   case lengthDoesNotFitHost
   case bypassConfigurationNotNegotiated
   case invalidBypassConfiguration
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
+}
+
+/// One request or event buffer list in the ring format feature negotiation
+/// selected. The format stays part of the value so a split-ring completion
+/// can never be published into a packed ring or vice versa.
+private enum VirtioIOMMUChain: Equatable, Sendable {
+  case split(VirtioDescriptorChain)
+  case packed(PackedVirtqueueChain)
+
+  var readableBytes: UInt64 {
+    switch self {
+    case .split(let chain): return chain.readableBytes
+    case .packed(let chain): return chain.readableBytes
+    }
+  }
+
+  var writableBytes: UInt64 {
+    switch self {
+    case .split(let chain): return chain.writableBytes
+    case .packed(let chain): return chain.writableBytes
+    }
+  }
+
+  func gather(memory: any VirtioMemory) throws -> [UInt8] {
+    switch self {
+    case .split(let chain): return try gatherReadableBytes(chain, memory: memory)
+    case .packed(let chain): return try gatherReadableBytes(chain, memory: memory)
+    }
+  }
+
+  func write(_ bytes: [UInt8], at streamOffset: UInt64, memory: any VirtioMemory) throws {
+    switch self {
+    case .split(let chain):
+      try writeWritableBytes(bytes, at: streamOffset, into: chain, memory: memory)
+    case .packed(let chain):
+      try writeWritableBytes(bytes, at: streamOffset, into: chain, memory: memory)
+    }
+  }
+}
+
+/// The layout of the request or event queue being serviced. Keeping it as
+/// one value lets request validation and completion be shared while the
+/// transport-visible ring operation remains exact.
+private enum VirtioIOMMUQueueLayout: Equatable, Sendable {
+  case split(SplitVirtqueueLayout)
+  case packed(PackedVirtqueueLayout)
 }
 
 /// The platform knowledge behind an iommu device: which endpoints exist and
@@ -201,6 +250,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
   public private(set) var state: VirtioDeviceState
   public private(set) var requestQueue: SplitVirtqueue
   public private(set) var eventQueue: SplitVirtqueue
+  public private(set) var packedRequestQueue: PackedVirtqueue
+  public private(set) var packedEventQueue: PackedVirtqueue
 
   public let pageSizeMask: UInt64
   public let inputRangeStart: UInt64
@@ -244,6 +295,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     state = VirtioDeviceState(offeredFeatures: features)
     requestQueue = SplitVirtqueue()
     eventQueue = SplitVirtqueue()
+    packedRequestQueue = PackedVirtqueue()
+    packedEventQueue = PackedVirtqueue()
     self.pageSizeMask = pageSizeMask
     inputRangeStart = inputRange?.start ?? 0
     inputRangeEnd = inputRange?.end ?? UInt64.max
@@ -269,6 +322,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     state.reset()
     requestQueue.reset()
     eventQueue.reset()
+    packedRequestQueue.reset()
+    packedEventQueue.reset()
     domains = [:]
     attachment = [:]
     pendingFaults = []
@@ -328,11 +383,11 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
 
   // MARK: - Request processing
 
-  /// Process one request buffer. Request layout is one device-readable part
-  /// (head plus type-specific body) followed by one device-writable part
-  /// (tail, preceded by probe properties for PROBE). When the request
-  /// cannot be parsed the buffers complete unwritten with used length zero,
-  /// per §5.13.6.
+  /// Process one split-ring request buffer. Request layout is one
+  /// device-readable part (head plus type-specific body) followed by one
+  /// device-writable part (tail, preceded by probe properties for PROBE).
+  /// When the request cannot be parsed the buffers complete unwritten with
+  /// used length zero, per §5.13.6.
   ///
   /// Returns nil when no buffer is available; otherwise whether the
   /// completion requires an interrupt.
@@ -341,11 +396,40 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioIOMMUBackend
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioIOMMUError.ringModeNotNegotiated
+    }
     guard let chain = try requestQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
     else { return nil }
+    return try processRequest(
+      .split(chain), layout: .split(layout), memory: memory, backend: backend)
+  }
 
-    let readable = try gatherReadableBytes(chain, memory: memory)
+  /// Process one packed-ring request buffer list. Request validation,
+  /// status placement, unparsable-request completion and backend snapshot
+  /// ownership are exactly those of the split ring; only packed
+  /// availability detection and the single used descriptor differ.
+  @discardableResult
+  public mutating func processRequestOnePacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioIOMMUBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioIOMMUError.ringModeNotNegotiated
+    }
+    guard let chain = try packedRequestQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    return try processRequest(
+      .packed(chain), layout: .packed(layout), memory: memory, backend: backend)
+  }
+
+  private mutating func processRequest(
+    _ chain: VirtioIOMMUChain, layout: VirtioIOMMUQueueLayout,
+    memory: any VirtioMemory, backend: any VirtioIOMMUBackend
+  ) throws -> Bool {
+    let readable = try chain.gather(memory: memory)
     guard readable.count >= 4 else {
       return try finishUnparseable(chain, layout: layout, memory: memory)
     }
@@ -370,21 +454,37 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     }
   }
 
+  private mutating func completeRequest(
+    _ chain: VirtioIOMMUChain, bytesWritten: UInt64,
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory
+  ) throws -> Bool {
+    switch (chain, layout) {
+    case (.split(let splitChain), .split(let splitLayout)):
+      return try requestQueue.complete(
+        splitChain, bytesWritten: bytesWritten, layout: splitLayout,
+        memory: memory, features: state.acceptedFeatures)
+    case (.packed(let packedChain), .packed(let packedLayout)):
+      return try packedRequestQueue.complete(
+        packedChain, bytesWritten: bytesWritten, layout: packedLayout,
+        memory: memory, features: state.acceptedFeatures)
+    default:
+      throw VirtioIOMMUError.ringModeNotNegotiated
+    }
+  }
+
   /// Complete a chain without writing anything: the unparsable-request
   /// contract of §5.13.6 and the unknown-type rule of §5.13.6.2.
   private mutating func finishUnparseable(
-    _ chain: VirtioDescriptorChain, layout: SplitVirtqueueLayout, memory: any VirtioMemory
+    _ chain: VirtioIOMMUChain, layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory
   ) throws -> Bool {
-    try requestQueue.complete(
-      chain, bytesWritten: 0, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+    try completeRequest(chain, bytesWritten: 0, layout: layout, memory: memory)
   }
 
   /// Write the tail status into the writable stream at the given offset and
   /// complete with the used length covering everything written.
   private mutating func finishWithStatus(
-    _ chain: VirtioDescriptorChain, status: UInt8, tailOffset: UInt64,
-    propertiesBytes: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory
+    _ chain: VirtioIOMMUChain, status: UInt8, tailOffset: UInt64,
+    propertiesBytes: Int, layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory
   ) throws -> Bool {
     var written: [UInt8] = []
     if propertiesBytes != 0 {
@@ -393,26 +493,16 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     // The tail's reserved bytes are zero; only byte 0 carries the status.
     let tail = [status, 0, 0, 0]
     if propertiesBytes != 0 {
-      try writeWritableBytes(written, at: 0, into: chain, memory: memory)
+      try chain.write(written, at: 0, memory: memory)
     }
-    try writeWritableBytes(tail, at: tailOffset, into: chain, memory: memory)
-    return try requestQueue.complete(
-      chain, bytesWritten: tailOffset + 4, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
-  }
-
-  private func unusedWritableTailOffset(
-    _ chain: VirtioDescriptorChain, type: UInt8
-  ) -> UInt64? {
-    // For PROBE the tail follows probe_size bytes of properties; for every
-    // other request the writable stream begins with the tail.
-    if type == VirtioIOMMURequestType.probe { return UInt64(probeSize) }
-    return 0
+    try chain.write(tail, at: tailOffset, memory: memory)
+    return try completeRequest(
+      chain, bytesWritten: tailOffset + 4, layout: layout, memory: memory)
   }
 
   private mutating func processAttach(
-    _ chain: VirtioDescriptorChain, body: [UInt8],
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    _ chain: VirtioIOMMUChain, body: [UInt8],
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory,
     backend: any VirtioIOMMUBackend
   ) throws -> Bool {
     // domain le32, endpoint le32, flags le32, reserved[4] = 16 bytes.
@@ -488,8 +578,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
   }
 
   private mutating func processDetach(
-    _ chain: VirtioDescriptorChain, body: [UInt8],
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    _ chain: VirtioIOMMUChain, body: [UInt8],
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory,
     backend: any VirtioIOMMUBackend
   ) throws -> Bool {
     // domain le32, endpoint le32, reserved[8] = 16 bytes.
@@ -525,8 +615,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
   }
 
   private mutating func processMap(
-    _ chain: VirtioDescriptorChain, body: [UInt8],
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    _ chain: VirtioIOMMUChain, body: [UInt8],
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory,
     backend: any VirtioIOMMUBackend
   ) throws -> Bool {
     // domain le32, virt_start le64, virt_end le64, phys_start le64,
@@ -629,8 +719,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
   }
 
   private mutating func processUnmap(
-    _ chain: VirtioDescriptorChain, body: [UInt8],
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    _ chain: VirtioIOMMUChain, body: [UInt8],
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory,
     backend: any VirtioIOMMUBackend
   ) throws -> Bool {
     // domain le32, virt_start le64, virt_end le64, reserved[4] = 24 bytes.
@@ -681,8 +771,8 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
   }
 
   private mutating func processProbe(
-    _ chain: VirtioDescriptorChain, body: [UInt8],
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    _ chain: VirtioIOMMUChain, body: [UInt8],
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory,
     backend: any VirtioIOMMUBackend
   ) throws -> Bool {
     // endpoint le32, reserved[64] = 68 readable bytes minimum.
@@ -731,12 +821,11 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     // Property bytes, zero-filled to probe_size, then the tail.
     var padded = properties
     padded += [UInt8](repeating: 0, count: Int(probeSize) - properties.count)
-    try writeWritableBytes(padded, at: 0, into: chain, memory: memory)
-    try writeWritableBytes(
-      [VirtioIOMMUStatus.ok, 0, 0, 0], at: UInt64(probeSize), into: chain, memory: memory)
-    return try requestQueue.complete(
-      chain, bytesWritten: UInt64(probeSize) + 4, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+    try chain.write(padded, at: 0, memory: memory)
+    try chain.write(
+      [VirtioIOMMUStatus.ok, 0, 0, 0], at: UInt64(probeSize), memory: memory)
+    return try completeRequest(
+      chain, bytesWritten: UInt64(probeSize) + 4, layout: layout, memory: memory)
   }
 
   // MARK: - Translation and fault reporting
@@ -791,32 +880,74 @@ public struct VirtioIOMMUDevice: Equatable, Sendable {
     return true
   }
 
-  /// Fill one eventq buffer with a pending fault report. A buffer too small
-  /// for the 24-byte report completes empty so the driver can post a
-  /// correct one; reports are never split across buffers.
+  /// Fill one split-ring eventq buffer with a pending fault report. A
+  /// buffer too small for the 24-byte report completes empty so the driver
+  /// can post a correct one; reports are never split across buffers.
   @discardableResult
   public mutating func processEventOne(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioIOMMUError.ringModeNotNegotiated
+    }
     guard !pendingFaults.isEmpty else { return nil }
     guard let chain = try eventQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
     else { return nil }
+    return try processEvent(.split(chain), layout: .split(layout), memory: memory)
+  }
 
+  /// Fill one packed-ring eventq buffer list with a pending fault report.
+  /// Fault bytes, too-small-buffer completion and report atomicity are the
+  /// split-ring behavior; only packed availability detection and the single
+  /// used descriptor differ.
+  @discardableResult
+  public mutating func processEventOnePacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioIOMMUError.ringModeNotNegotiated
+    }
+    guard !pendingFaults.isEmpty else { return nil }
+    guard let chain = try packedEventQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    return try processEvent(.packed(chain), layout: .packed(layout), memory: memory)
+  }
+
+  private mutating func processEvent(
+    _ chain: VirtioIOMMUChain, layout: VirtioIOMMUQueueLayout,
+    memory: any VirtioMemory
+  ) throws -> Bool {
     guard chain.readableBytes == 0 else {
       throw VirtioIOMMUError.eventContainsReadableBuffer
     }
     let fault = pendingFaults[0]
-    guard chain.writableBytes >= UInt64(fault.count) else {
-      return try eventQueue.complete(
-        chain, bytesWritten: 0, layout: layout, memory: memory,
-        features: state.acceptedFeatures)
+    if chain.writableBytes < UInt64(fault.count) {
+      return try completeEvent(chain, bytesWritten: 0, layout: layout, memory: memory)
     }
-    try scatterWritableBytes(fault, into: chain, memory: memory)
+    try chain.write(fault, at: 0, memory: memory)
     pendingFaults.removeFirst()
-    return try eventQueue.complete(
-      chain, bytesWritten: UInt64(fault.count), layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+    return try completeEvent(
+      chain, bytesWritten: UInt64(fault.count), layout: layout, memory: memory)
+  }
+
+  private mutating func completeEvent(
+    _ chain: VirtioIOMMUChain, bytesWritten: UInt64,
+    layout: VirtioIOMMUQueueLayout, memory: any VirtioMemory
+  ) throws -> Bool {
+    switch (chain, layout) {
+    case (.split(let splitChain), .split(let splitLayout)):
+      return try eventQueue.complete(
+        splitChain, bytesWritten: bytesWritten, layout: splitLayout,
+        memory: memory, features: state.acceptedFeatures)
+    case (.packed(let packedChain), .packed(let packedLayout)):
+      return try packedEventQueue.complete(
+        packedChain, bytesWritten: bytesWritten, layout: packedLayout,
+        memory: memory, features: state.acceptedFeatures)
+    default:
+      throw VirtioIOMMUError.ringModeNotNegotiated
+    }
   }
 
   public var hasPendingFaults: Bool { !pendingFaults.isEmpty }

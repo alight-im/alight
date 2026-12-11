@@ -72,22 +72,87 @@ private final class IOMMURequester {
   }
 }
 
+/// A small packed-ring driver for one request queue. The first pass uses
+/// AVAIL set and USED clear; the helper toggles both polarities exactly at
+/// ring wrap rather than treating them as ordinary flag bits.
+private final class PackedIOMMURequester {
+  let memory = ByteMemory(size: 0x8000)
+  let layout: PackedVirtqueueLayout
+  let descriptorRing: UInt64 = 0x1000
+  let readableAddress: UInt64 = 0x5000
+  let writableAddress: UInt64 = 0x6000
+  private var nextIndex = 0
+  private var wrap = true
+
+  init(queueSize: Int = 8) {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: queueSize, descriptorRing: descriptorRing,
+      driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    self.layout = layout
+  }
+
+  private func descriptor(
+    index: Int, address: UInt64, length: UInt32, id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: descriptorRing + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  @discardableResult
+  func publish(bytes: [UInt8], writableBytes: Int) throws -> (index: Int, wrap: Bool, id: UInt16) {
+    try memory.writeBytes(at: readableAddress, bytes: bytes)
+    let startWrap = wrap
+    let polarity = startWrap ? VirtioPackedDescriptorFlag.available : VirtioPackedDescriptorFlag.used
+    let start = nextIndex
+    let id = UInt16(0x40 + start)
+    try descriptor(
+      index: start, address: readableAddress, length: UInt32(bytes.count), id: 0,
+      flags: polarity | VirtioPackedDescriptorFlag.next)
+    var second = start + 1
+    if second == layout.queueSize { second = 0 }
+    try descriptor(
+      index: second, address: writableAddress, length: UInt32(writableBytes), id: id,
+      flags: polarity | VirtioPackedDescriptorFlag.write)
+    nextIndex += 2
+    while nextIndex >= layout.queueSize {
+      nextIndex -= layout.queueSize
+      wrap.toggle()
+    }
+    return (index: start, wrap: startWrap, id: id)
+  }
+
+  func run(
+    _ device: inout VirtioIOMMUDevice, bytes: [UInt8], writableBytes: Int = 4,
+    statusOffset: UInt64 = 0, backend: IOMMUBackendFixture
+  ) throws -> UInt8 {
+    _ = try publish(bytes: bytes, writableBytes: writableBytes)
+    XCTAssertNotNil(try device.processRequestOnePacked(layout: layout, memory: memory, backend: backend))
+    return try memory.readUInt8(at: writableAddress + statusOffset)
+  }
+}
+
 final class IOMMUTests: XCTestCase {
   private func device(
     probeSize: UInt32 = 512,
     domainRange: (start: UInt32, end: UInt32)? = (1, 4),
-    maximumPendingFaults: Int = 256
+    maximumPendingFaults: Int = 256,
+    packed: Bool = false
   ) throws -> VirtioIOMMUDevice {
+    var commonFeatures = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+    if packed { commonFeatures |= VirtioFeature.ringPacked }
     var device = VirtioIOMMUDevice(
       inputRange: (0, 0xffff_ffff), domainRange: domainRange, probeSize: probeSize,
-      maximumPendingFaults: maximumPendingFaults)
+      maximumPendingFaults: maximumPendingFaults, commonFeatures: commonFeatures)
     try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
-    try device.selectFeatures(
-      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
-        | VirtioIOMMUFeature.mapUnmap | VirtioIOMMUFeature.probe
-        | VirtioIOMMUFeature.mmio | VirtioIOMMUFeature.bypassConfig)
+    var features = VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+      | VirtioIOMMUFeature.mapUnmap | VirtioIOMMUFeature.probe
+      | VirtioIOMMUFeature.mmio | VirtioIOMMUFeature.bypassConfig
+    if packed { features |= VirtioFeature.ringPacked }
+    try device.selectFeatures(features)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
         | VirtioDeviceStatus.featuresOK.rawValue)
@@ -342,6 +407,134 @@ final class IOMMUTests: XCTestCase {
     XCTAssertEqual(le32(fault[8..<12]), 8)
     XCTAssertEqual(le64(fault[16..<24]), 0x1234)
     XCTAssertEqual(device.pendingFaultCount, 0)
+  }
+
+  func testPackedRequestsKeepWireSemanticsAndPublishSingleUsedDescriptors() throws {
+    let requests = PackedIOMMURequester()
+    let backend = IOMMUBackendFixture()
+    var device = try device(packed: true)
+
+    let attach = try requests.publish(
+      bytes: request(VirtioIOMMURequestType.attach, attachBody(domain: 1, endpoint: 8)),
+      writableBytes: 4)
+    XCTAssertEqual(
+      try device.processRequestOnePacked(layout: requests.layout, memory: requests.memory, backend: backend),
+      true)
+    XCTAssertEqual(try requests.memory.readUInt8(at: requests.writableAddress), VirtioIOMMUStatus.ok)
+    XCTAssertEqual(device.attachment[8], 1)
+    let attachUsed = requests.layout.descriptorAddress(attach.index)
+    XCTAssertEqual(try requests.memory.readUInt64(at: attachUsed), 0)
+    XCTAssertEqual(try requests.memory.readUInt32(at: attachUsed + 8), 4)
+    XCTAssertEqual(try requests.memory.readUInt16(at: attachUsed + 12), attach.id)
+    XCTAssertEqual(
+      try requests.memory.readUInt16(at: attachUsed + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+
+    let map = try requests.publish(
+      bytes: request(
+        VirtioIOMMURequestType.map,
+        mapBody(domain: 1, start: 0x4000, end: 0x4fff, physical: 0x8000,
+          flags: VirtioIOMMUMapFlag.read)),
+      writableBytes: 4)
+    XCTAssertEqual(
+      try device.processRequestOnePacked(layout: requests.layout, memory: requests.memory, backend: backend),
+      true)
+    XCTAssertEqual(try requests.memory.readUInt8(at: requests.writableAddress), VirtioIOMMUStatus.ok)
+    XCTAssertEqual(device.domains[1]?.mappings.count, 1)
+    XCTAssertEqual(
+      try requests.memory.readUInt32(at: requests.layout.descriptorAddress(map.index) + 8), 4)
+  }
+
+  func testPackedProbeAndUnparseableRequestUseExactPackedUsedLengths() throws {
+    let requests = PackedIOMMURequester()
+    let backend = IOMMUBackendFixture()
+    let region = VirtioIOMMUResvMem(subtype: 0, start: 0x1000, end: 0x1fff)
+    backend.reservations[8] = [region]
+    var device = try device(packed: true)
+
+    let probe = try requests.publish(
+      bytes: request(VirtioIOMMURequestType.probe, probeBody(endpoint: 8)),
+      writableBytes: 516)
+    XCTAssertEqual(
+      try device.processRequestOnePacked(layout: requests.layout, memory: requests.memory, backend: backend),
+      true)
+    XCTAssertEqual(try requests.memory.readUInt8(at: requests.writableAddress + 512), VirtioIOMMUStatus.ok)
+    XCTAssertEqual(
+      try requests.memory.readBytes(at: requests.writableAddress, count: 24), region.propertyBytes)
+    XCTAssertEqual(
+      try requests.memory.readUInt32(at: requests.layout.descriptorAddress(probe.index) + 8), 516)
+
+    let unparsable = try requests.publish(bytes: [0x99, 0, 0], writableBytes: 4)
+    XCTAssertEqual(
+      try device.processRequestOnePacked(layout: requests.layout, memory: requests.memory, backend: backend),
+      true)
+    let used = requests.layout.descriptorAddress(unparsable.index)
+    XCTAssertEqual(try requests.memory.readUInt32(at: used + 8), 0)
+    XCTAssertEqual(
+      try requests.memory.readUInt16(at: used + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used)
+  }
+
+  func testPackedEventPublishesOneFaultRecordInOneUsedDescriptor() throws {
+    let memory = ByteMemory(size: 0x8000)
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 4, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    var device = try device(maximumPendingFaults: 1, packed: true)
+    XCTAssertTrue(device.reportFault(
+      endpoint: 8, address: 0x1234, write: true, reason: VirtioIOMMUFaultReason.mapping))
+
+    try memory.writeBytes(
+      at: 0x1000,
+      bytes: bytesLE64(0x6000) + bytesLE32(24) + bytesLE16(0x55)
+        + bytesLE16(VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write))
+    XCTAssertEqual(try device.processEventOnePacked(layout: layout, memory: memory), true)
+    let fault = try memory.readBytes(at: 0x6000, count: 24)
+    XCTAssertEqual(fault[0], VirtioIOMMUFaultReason.mapping)
+    XCTAssertEqual(le32(fault[4..<8]), VirtioIOMMUFaultFlag.address | VirtioIOMMUFaultFlag.write)
+    XCTAssertEqual(le32(fault[8..<12]), 8)
+    XCTAssertEqual(le64(fault[16..<24]), 0x1234)
+    XCTAssertEqual(device.pendingFaultCount, 0)
+    XCTAssertEqual(try memory.readUInt32(at: 0x1008), 24)
+    XCTAssertEqual(try memory.readUInt16(at: 0x100c), 0x55)
+    XCTAssertEqual(
+      try memory.readUInt16(at: 0x100e),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+  }
+
+  func testRingFormatServiceMustMatchNegotiation() throws {
+    var splitDevice = try device()
+    var packedDevice = try device(packed: true)
+    let backend = IOMMUBackendFixture()
+    guard let splitLayout = SplitVirtqueueLayout(
+      queueSize: 4, descriptorTable: 0x1000, driverArea: 0x2000, deviceArea: 0x3000),
+      let packedLayout = PackedVirtqueueLayout(
+        queueSize: 4, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    let memory = ByteMemory(size: 0x8000)
+
+    XCTAssertThrowsError(
+      try splitDevice.processRequestOnePacked(layout: packedLayout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioIOMMUError, .ringModeNotNegotiated)
+    }
+    XCTAssertThrowsError(
+      try splitDevice.processEventOnePacked(layout: packedLayout, memory: memory)
+    ) { error in
+      XCTAssertEqual(error as? VirtioIOMMUError, .ringModeNotNegotiated)
+    }
+    XCTAssertThrowsError(
+      try packedDevice.processRequestOne(layout: splitLayout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioIOMMUError, .ringModeNotNegotiated)
+    }
+    XCTAssertThrowsError(
+      try packedDevice.processEventOne(layout: splitLayout, memory: memory)
+    ) { error in
+      XCTAssertEqual(error as? VirtioIOMMUError, .ringModeNotNegotiated)
+    }
   }
 
   func testBypassConfigurationRequiresNegotiationAndDoesNotCountAsDeviceChange() throws {

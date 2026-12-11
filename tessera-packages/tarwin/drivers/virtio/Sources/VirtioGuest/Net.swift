@@ -431,6 +431,113 @@ public func netTransportLayout(
     transportProtocol: proto, transportHeaderBytes: UInt16(transportHeader))
 }
 
+/// Validate that `layout` is the transport layout of one exactly delimited
+/// IPv4 or IPv6 datagram. Placement parsing is deliberately independent of
+/// the packet length fields so it can report indeterminate shapes as nil;
+/// this is the proof half a device boundary needs before believing offload
+/// evidence. The Ethernet frame must end with the IP packet, IPv4's header
+/// checksum and fragmentation discipline must hold, an IPv6 payload length
+/// and extension chain must end exactly at the same transport header the
+/// layout names, and TCP/UDP header shape must agree with the layout.
+///
+/// The check reads only fixed header and extension-chain bytes through
+/// `byteAt`; payload bytes are never scanned.
+public func netTransportDatagramValid(
+  _ layout: NetTransportLayout, byteCount: Int, byteAt: (Int) -> UInt8?
+) -> Bool {
+  func byte(_ at: Int) -> UInt8? {
+    guard at >= 0, at < byteCount else { return nil }
+    return byteAt(at)
+  }
+  func word(_ at: Int) -> UInt16? {
+    guard let high = byte(at), let low = byte(at + 1) else { return nil }
+    return UInt16(high) << 8 | UInt16(low)
+  }
+  func fold(_ value: UInt64) -> UInt32 {
+    var folded = value
+    while folded >> 16 != 0 { folded = (folded & 0xffff) + (folded >> 16) }
+    return UInt32(folded)
+  }
+
+  let network = Int(layout.networkStart)
+  let start = Int(layout.checksumStart)
+  let transportBytes = byteCount - start
+  guard byteCount >= 14, network >= 14, network < start, start < byteCount,
+    transportBytes > 0, UInt64(transportBytes) == UInt64(layout.transportBytes),
+    start + Int(layout.transportHeaderBytes) <= byteCount
+  else { return false }
+
+  switch layout.transportProtocol {
+  case 6:
+    guard layout.checksumOffset == 16, layout.transportHeaderBytes >= 20,
+      let dataOffset = byte(start + 12),
+      Int(dataOffset >> 4) * 4 == Int(layout.transportHeaderBytes)
+    else { return false }
+  case 17:
+    guard layout.checksumOffset == 6, layout.transportHeaderBytes == 8,
+      transportBytes >= 8, let udpLength = word(start + 4),
+      Int(udpLength) == transportBytes
+    else { return false }
+  default:
+    return false
+  }
+
+  if layout.ipVersion == 4 {
+    let headerBytes = start - network
+    guard headerBytes >= 20, headerBytes <= 60, headerBytes & 3 == 0,
+      let first = byte(network), first >> 4 == 4,
+      Int(first & 15) * 4 == headerBytes,
+      let total = word(network + 2), network + Int(total) == byteCount,
+      Int(total) - headerBytes == transportBytes,
+      let fragment = word(network + 6), fragment & 0x8000 == 0, fragment & 0x3fff == 0,
+      byte(network + 9) == layout.transportProtocol
+    else { return false }
+
+    // The header length is a multiple of four, so there is no odd byte in
+    // this one's-complement sum. The checksum field itself participates.
+    var sum: UInt64 = 0
+    var at = network
+    while at < start {
+      guard let part = word(at) else { return false }
+      sum += UInt64(part)
+      at += 2
+    }
+    guard fold(sum) == 0xffff else { return false }
+  } else if layout.ipVersion == 6 {
+    guard network + 40 <= start, let first = byte(network), first >> 4 == 6,
+      let payload = word(network + 4), payload != 0,
+      network + 40 + Int(payload) == byteCount,
+      let firstNext = byte(network + 6)
+    else { return false }
+
+    // Walk the chain again rather than trusting a caller-constructed layout:
+    // every length must stay inside the declared payload and the final upper
+    // header must begin exactly where the layout says it does.
+    var next = firstNext
+    var cursor = network + 40
+    var hopByHopSeen = false
+    while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+      || next == 135 || next == 139 || next == 140
+    {
+      guard next != 44, cursor + 2 <= byteCount,
+        let following = byte(cursor), let encodedLength = byte(cursor + 1)
+      else { return false }
+      if next == 0 {
+        guard cursor == network + 40, !hopByHopSeen else { return false }
+        hopByHopSeen = true
+      }
+      let length = next == 51 ? (Int(encodedLength) + 2) * 4 : (Int(encodedLength) + 1) * 8
+      guard length > 0, cursor + length <= byteCount else { return false }
+      next = following
+      cursor += length
+    }
+    guard cursor == start, next == layout.transportProtocol else { return false }
+  } else {
+    return false
+  }
+  return true
+}
+
 /// Validate the partial-checksum contract a driver must prove before setting
 /// virtio's NEEDS_CSUM: the frame has no bytes outside the IP packet, the
 /// IPv4 header checksum (when present) verifies, a UDP length is exact, and
@@ -453,6 +560,9 @@ public func netTransportChecksumSeedValid(
     while folded >> 16 != 0 { folded = (folded & 0xffff) + (folded >> 16) }
     return UInt32(folded)
   }
+
+  guard netTransportDatagramValid(layout, byteCount: byteCount, byteAt: byteAt)
+  else { return false }
 
   let network = Int(layout.networkStart)
   let start = Int(layout.checksumStart)
@@ -655,6 +765,8 @@ public func frameResult(
     guard checksumOffload, segmentBytes != 0, flags & 1 != 0, gso & 0x80 == 0,
       let receiveFrameByteAt,
       let layout = netTransportLayout(byteCount: Int(written - 12), byteAt: receiveFrameByteAt),
+      netTransportDatagramValid(
+        layout, byteCount: Int(written - 12), byteAt: receiveFrameByteAt),
       layout.transportProtocol == 17,
       Int(layout.checksumStart) - Int(layout.networkStart)
         == (layout.ipVersion == 4 ? 20 : 40),

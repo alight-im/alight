@@ -18,6 +18,74 @@ private final class NetworkBackend: VirtioNetworkBackend, @unchecked Sendable {
   func networkLinkStatusDidChange(up: Bool) { link.append(up) }
 }
 
+private final class PackedNetworkQueue {
+  let memory: ByteMemory
+  let layout: PackedVirtqueueLayout
+  private var nextIndex = 0
+  private var wrap = true
+
+  init(
+    memory: ByteMemory, queueSize: Int = 8, descriptorRing: UInt64,
+    driverArea: UInt64, deviceArea: UInt64
+  ) {
+    self.memory = memory
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: queueSize, descriptorRing: descriptorRing,
+      driverArea: driverArea, deviceArea: deviceArea)
+    else { fatalError("test layout is architectural") }
+    self.layout = layout
+  }
+
+  private func writeDescriptor(
+    index: Int, address: UInt64, length: Int, id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: layout.descriptorAddress(index),
+      bytes: bytesLE64(address) + bytesLE32(UInt32(length))
+        + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func advance(_ count: Int) {
+    for _ in 0..<count {
+      nextIndex += 1
+      if nextIndex == layout.queueSize {
+        nextIndex = 0
+        wrap.toggle()
+      }
+    }
+  }
+
+  @discardableResult
+  func publish(
+    readable: [UInt8] = [], writable: Int = 0,
+    readableAddress: UInt64 = 0x4000, writableAddress: UInt64 = 0x5000
+  ) throws -> (index: Int, wrap: Bool, id: UInt16) {
+    if !readable.isEmpty { try memory.writeBytes(at: readableAddress, bytes: readable) }
+    let start = nextIndex
+    let startWrap = wrap
+    let polarity = startWrap
+      ? VirtioPackedDescriptorFlag.available : VirtioPackedDescriptorFlag.used
+    let id = UInt16(0x40 + start)
+    if writable == 0 || readable.isEmpty {
+      let address = readable.isEmpty ? writableAddress : readableAddress
+      let length = readable.isEmpty ? writable : readable.count
+      let flags = polarity | (readable.isEmpty ? VirtioPackedDescriptorFlag.write : 0)
+      try writeDescriptor(
+        index: start, address: address, length: length, id: id, flags: flags)
+      advance(1)
+    } else {
+      try writeDescriptor(
+        index: start, address: readableAddress, length: readable.count,
+        id: 0, flags: polarity | VirtioPackedDescriptorFlag.next)
+      try writeDescriptor(
+        index: start + 1, address: writableAddress, length: writable,
+        id: id, flags: polarity | VirtioPackedDescriptorFlag.write)
+      advance(2)
+    }
+    return (index: start, wrap: startWrap, id: id)
+  }
+}
+
 final class NetworkTests: XCTestCase {
   private func layout(
     driverArea: UInt64 = 0x2000, deviceArea: UInt64 = 0x3000,
@@ -48,10 +116,14 @@ final class NetworkTests: XCTestCase {
     guestHeaderLength: Bool = false, controlVLAN: Bool = true,
     multiQueue: Bool = true, rss: Bool = false, hashReport: Bool = false,
     controlGuestOffloads: Bool = false, notificationCoalescing: Bool = false,
-    virtqueueNotificationCoalescing: Bool = false, ringEventIndex: Bool = false
+    virtqueueNotificationCoalescing: Bool = false, ringEventIndex: Bool = false,
+    packed: Bool = false
   ) throws -> VirtioNetworkDevice {
+    var commonFeatures = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+    if packed { commonFeatures |= VirtioFeature.ringPacked }
     var device = VirtioNetworkDevice(
-      mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
+      mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500,
+      commonFeatures: commonFeatures)
     try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
@@ -84,6 +156,7 @@ final class NetworkTests: XCTestCase {
       accepted |= VirtioNetworkFeature.virtqueueNotificationCoalescing
     }
     if ringEventIndex { accepted |= VirtioFeature.ringEventIndex }
+    if packed { accepted |= VirtioFeature.ringPacked }
     try device.selectFeatures(accepted)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
@@ -2562,5 +2635,235 @@ final class NetworkTests: XCTestCase {
     XCTAssertEqual(
       device.notificationCoalescingParameters(receive: false, queuePair: 0),
       VirtioNetworkCoalescingParameters())
+  }
+
+  func testPackedTransmitRetainsBackpressureAndPublishesOneUsedDescriptor() throws {
+    var device = try device(packed: true)
+    let memory = ByteMemory(size: 0x10000)
+    let queue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x2004)
+    let backend = NetworkBackend()
+    backend.answers = [.wait, .completed]
+    let packetBytes = [UInt8](repeating: 0, count: 12) + frame()
+    let published = try queue.publish(readable: packetBytes)
+
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: queue.layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.attempts.count, 1)
+    try memory.writeBytes(
+      at: 0x4000, bytes: [UInt8](repeating: 0xaa, count: packetBytes.count))
+
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: queue.layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.attempts.count, 2)
+    XCTAssertEqual(backend.attempts.map { $0.1.frame }, [frame(), frame()])
+    XCTAssertEqual(backend.frames.map(\.1), [frame()])
+
+    let usedAddress = queue.layout.descriptorAddress(published.index)
+    XCTAssertEqual(try memory.readUInt32(at: usedAddress + 8), 0)
+    XCTAssertEqual(try memory.readUInt16(at: usedAddress + 12), published.id)
+    XCTAssertEqual(
+      try memory.readUInt16(at: usedAddress + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used)
+  }
+
+  func testPackedMergeableReceivePublishesEveryBufferOfOnePacket() throws {
+    var device = try device(mergeable: true, packed: true)
+    let memory = ByteMemory(size: 0x10000)
+    let queue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x3000, driverArea: 0x4000, deviceArea: 0x4004)
+    let frame = frame()
+    device.enqueueReceive(.plain(frame), queuePair: 0)
+    _ = try queue.publish(writable: 20, writableAddress: 0x5000)
+    _ = try queue.publish(writable: 200, writableAddress: 0x5100)
+
+    XCTAssertTrue(
+      try XCTUnwrap(
+        device.processReceivePacked(queuePair: 0, layout: queue.layout, memory: memory)))
+
+    let firstPayloadCount = 20 - 12
+    let header = try memory.readBytes(at: 0x5000, count: 12)
+    XCTAssertEqual(le16(header[10..<12]), 2)
+    XCTAssertEqual(
+      try memory.readBytes(at: 0x500c, count: firstPayloadCount),
+      Array(frame.prefix(firstPayloadCount)))
+    XCTAssertEqual(
+      try memory.readBytes(at: 0x5100, count: frame.count - firstPayloadCount),
+      Array(frame.dropFirst(firstPayloadCount)))
+
+    for (index, length) in [(0, 20), (1, frame.count - firstPayloadCount)] {
+      let usedAddress = queue.layout.descriptorAddress(index)
+      XCTAssertEqual(try memory.readUInt32(at: usedAddress + 8), UInt32(length))
+      XCTAssertEqual(try memory.readUInt16(at: usedAddress + 12), UInt16(0x40 + index))
+      XCTAssertEqual(
+        try memory.readUInt16(at: usedAddress + 14),
+        VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+          | VirtioPackedDescriptorFlag.write)
+    }
+  }
+
+  func testPackedControlUsesTheSameCommandStateMachineAndExactUsedLength() throws {
+    var device = try device(packed: true)
+    let memory = ByteMemory(size: 0x10000)
+    let queue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x6000, driverArea: 0x7000, deviceArea: 0x7004)
+    var foreignFrame = [UInt8](repeating: 0, count: 14)
+    foreignFrame.replaceSubrange(0..<6, with: [8, 8, 8, 8, 8, 8])
+    XCTAssertFalse(device.acceptsForReceive(foreignFrame))
+
+    let published = try queue.publish(readable: [0, 0, 1], writable: 1)
+    let result = try XCTUnwrap(
+      device.processControlDetailedPacked(layout: queue.layout, memory: memory))
+    XCTAssertTrue(result.completionInterrupt)
+    XCTAssertTrue(result.dueCoalescingNotifications.isEmpty)
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000), 0)
+    XCTAssertTrue(device.acceptsForReceive(foreignFrame))
+
+    let usedAddress = queue.layout.descriptorAddress(published.index)
+    XCTAssertEqual(try memory.readUInt32(at: usedAddress + 8), 1)
+    XCTAssertEqual(try memory.readUInt16(at: usedAddress + 12), published.id)
+    XCTAssertEqual(
+      try memory.readUInt16(at: usedAddress + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+  }
+
+  func testPackedCoalescingUsesEveryCompletionPositionForEventSuppression() throws {
+    var device = try device(
+      notificationCoalescing: true, ringEventIndex: true, packed: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlQueue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x6000, driverArea: 0x7000, deviceArea: 0x7004)
+    let transmitQueue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x2004)
+    let backend = NetworkBackend()
+    _ = try controlQueue.publish(
+      readable: [6, 0] + coalescingPayload(maxPackets: 2, maxMicroseconds: 1_000),
+      writable: 1)
+    _ = try XCTUnwrap(
+      device.processControlDetailedPacked(layout: controlQueue.layout, memory: memory))
+
+    // The event target is the first completion's packed position and pass.
+    // That completion is coalesced away; when the second completion meets
+    // max_packets the union of group positions must still match it.
+    try memory.writeBytes(
+      at: transmitQueue.layout.driverArea,
+      bytes: PackedVirtqueue.eventSuppressionBytes(
+        offset: 0, wrap: true, flags: VirtioPackedEventFlag.descriptor))
+    let packetBytes = [UInt8](repeating: 0, count: 12) + frame()
+    _ = try transmitQueue.publish(readable: packetBytes)
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: transmitQueue.layout, memory: memory,
+        backend: backend, nowMicroseconds: 100),
+      .completed(interrupt: false))
+    _ = try transmitQueue.publish(readable: packetBytes)
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: transmitQueue.layout, memory: memory,
+        backend: backend, nowMicroseconds: 101),
+      .completed(interrupt: true))
+
+    // A descriptor-event target outside the completed group remains
+    // suppressed, so the union is exact rather than merely unconditional.
+    try memory.writeBytes(
+      at: transmitQueue.layout.driverArea,
+      bytes: PackedVirtqueue.eventSuppressionBytes(
+        offset: 4, wrap: true, flags: VirtioPackedEventFlag.descriptor))
+    _ = try transmitQueue.publish(readable: packetBytes)
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: transmitQueue.layout, memory: memory,
+        backend: backend, nowMicroseconds: 102),
+      .completed(interrupt: false))
+    _ = try transmitQueue.publish(readable: packetBytes)
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: transmitQueue.layout, memory: memory,
+        backend: backend, nowMicroseconds: 103),
+      .completed(interrupt: false))
+  }
+
+  func testPackedCoalescingTimerJudgesTheRetainedGroupPositions() throws {
+    var device = try device(
+      notificationCoalescing: true, ringEventIndex: true, packed: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlQueue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x6000, driverArea: 0x7000, deviceArea: 0x7004)
+    let transmitQueue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x2004)
+    let backend = NetworkBackend()
+    _ = try controlQueue.publish(
+      readable: [6, 0] + coalescingPayload(maxPackets: 3, maxMicroseconds: 50),
+      writable: 1)
+    _ = try XCTUnwrap(
+      device.processControlDetailedPacked(layout: controlQueue.layout, memory: memory))
+    try memory.writeBytes(
+      at: transmitQueue.layout.driverArea,
+      bytes: PackedVirtqueue.eventSuppressionBytes(
+        offset: 0, wrap: true, flags: VirtioPackedEventFlag.descriptor))
+
+    let packetBytes = [UInt8](repeating: 0, count: 12) + frame()
+    _ = try transmitQueue.publish(readable: packetBytes)
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        queuePair: 0, layout: transmitQueue.layout, memory: memory,
+        backend: backend, nowMicroseconds: 100),
+      .completed(interrupt: false))
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimerPacked(
+        receive: false, queuePair: 0, layout: transmitQueue.layout,
+        memory: memory, nowMicroseconds: 149))
+    XCTAssertTrue(
+      try device.serviceNotificationCoalescingTimerPacked(
+        receive: false, queuePair: 0, layout: transmitQueue.layout,
+        memory: memory, nowMicroseconds: 150))
+  }
+
+  func testNetworkRingFormatServiceMustMatchNegotiation() throws {
+    var packedDevice = try device(packed: true)
+    let memory = ByteMemory(size: 0x10000)
+    let splitLayout = layout()
+    let backend = NetworkBackend()
+    let splitCalls: [(inout VirtioNetworkDevice) throws -> Void] = [
+      { device in
+        _ = try device.processTransmit(
+          queuePair: 0, layout: splitLayout, memory: memory, backend: backend)
+      },
+      { device in _ = try device.processReceive(queuePair: 0, layout: splitLayout, memory: memory) },
+      { device in _ = try device.processControl(layout: splitLayout, memory: memory) },
+    ]
+    for body in splitCalls {
+      XCTAssertThrowsError(try body(&packedDevice)) { error in
+        XCTAssertEqual(error as? VirtioNetworkError, .ringModeNotNegotiated)
+      }
+    }
+
+    var splitDevice = try device()
+    let packedQueue = PackedNetworkQueue(
+      memory: memory, descriptorRing: 0x9000, driverArea: 0xa000, deviceArea: 0xa004)
+    let packedCalls: [(inout VirtioNetworkDevice) throws -> Void] = [
+      { device in
+        _ = try device.processTransmitPacked(
+          queuePair: 0, layout: packedQueue.layout, memory: memory, backend: backend)
+      },
+      { device in
+        _ = try device.processReceivePacked(
+          queuePair: 0, layout: packedQueue.layout, memory: memory)
+      },
+      { device in
+        _ = try device.processControlDetailedPacked(
+          layout: packedQueue.layout, memory: memory)
+      },
+    ]
+    for body in packedCalls {
+      XCTAssertThrowsError(try body(&splitDevice)) { error in
+        XCTAssertEqual(error as? VirtioNetworkError, .ringModeNotNegotiated)
+      }
+    }
   }
 }

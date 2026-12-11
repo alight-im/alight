@@ -3,6 +3,39 @@ import XCTest
 @testable import VirtioGuest
 
 final class NetTests: XCTestCase {
+  /// Fill the IP length fields of a test datagram and give IPv4 a correct
+  /// header checksum. The production validator is therefore exercised against
+  /// well-formed wire evidence rather than passing because every length byte
+  /// happens to be zero.
+  private func finishIPv4Datagram(_ frame: inout [UInt8], network: Int = 14) {
+    let headerBytes = Int(frame[network] & 15) * 4
+    let totalBytes = frame.count - network
+    frame[network + 2] = UInt8(totalBytes >> 8)
+    frame[network + 3] = UInt8(truncatingIfNeeded: totalBytes)
+    frame[network + 10] = 0
+    frame[network + 11] = 0
+    var sum: UInt64 = 0
+    for position in stride(from: network, to: network + headerBytes, by: 2) {
+      sum += UInt64(UInt16(frame[position]) << 8 | UInt16(frame[position + 1]))
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let checksum = 0xffff - UInt16(truncatingIfNeeded: sum)
+    frame[network + 10] = UInt8(checksum >> 8)
+    frame[network + 11] = UInt8(truncatingIfNeeded: checksum)
+  }
+
+  private func finishIPv6Datagram(_ frame: inout [UInt8], network: Int = 14) {
+    let payloadBytes = frame.count - network - 40
+    frame[network + 4] = UInt8(payloadBytes >> 8)
+    frame[network + 5] = UInt8(truncatingIfNeeded: payloadBytes)
+  }
+
+  private func finishUDPLength(_ frame: inout [UInt8], transport: Int) {
+    let transportBytes = frame.count - transport
+    frame[transport + 4] = UInt8(transportBytes >> 8)
+    frame[transport + 5] = UInt8(truncatingIfNeeded: transportBytes)
+  }
+
   func testVirtioNetBuffersAreBoundedDirectionSpecificAndChecksumReported() {
     var q = SplitQueue()
     XCTAssertTrue(q.initialize(16))
@@ -322,6 +355,8 @@ final class NetTests: XCTestCase {
     v4[12] = 8
     v4[14] = 0x45
     v4[23] = 17
+    finishIPv4Datagram(&v4)
+    finishUDPLength(&v4, transport: 34)
     let v4Byte: (Int) -> UInt8? = { $0 >= 0 && $0 < v4.count ? v4[$0] : nil }
     let udp4 = NetReceiveSegmentationCapabilities(udp4: true)
     XCTAssertEqual(
@@ -335,6 +370,8 @@ final class NetTests: XCTestCase {
     v6[13] = 0xdd
     v6[14] = 0x60
     v6[20] = 17
+    finishIPv6Datagram(&v6)
+    finishUDPLength(&v6, transport: 54)
     let v6Byte: (Int) -> UInt8? = { $0 >= 0 && $0 < v6.count ? v6[$0] : nil }
     let udp6 = NetReceiveSegmentationCapabilities(udp6: true)
     XCTAssertEqual(
@@ -360,6 +397,7 @@ final class NetTests: XCTestCase {
     var tcp = v4
     tcp[23] = 6
     tcp[46] = 0x50
+    finishIPv4Datagram(&tcp)
     let tcpByte: (Int) -> UInt8? = { $0 >= 0 && $0 < tcp.count ? tcp[$0] : nil }
     XCTAssertEqual(
       frameResult(
@@ -386,6 +424,8 @@ final class NetTests: XCTestCase {
     // single-header shape Tarwin's UDP train expansion can re-head safely.
     var options = v4
     options[14] = 0x46
+    finishUDPLength(&options, transport: 38)
+    finishIPv4Datagram(&options)
     let optionByte: (Int) -> UInt8? = { $0 >= 0 && $0 < options.count ? options[$0] : nil }
     XCTAssertEqual(
       frameResult(
@@ -396,6 +436,8 @@ final class NetTests: XCTestCase {
     extensionFrame[20] = 0
     extensionFrame[54] = 17
     extensionFrame[55] = 0
+    finishUDPLength(&extensionFrame, transport: 62)
+    finishIPv6Datagram(&extensionFrame)
     let extensionByte: (Int) -> UInt8? = {
       $0 >= 0 && $0 < extensionFrame.count ? extensionFrame[$0] : nil
     }
@@ -406,6 +448,68 @@ final class NetTests: XCTestCase {
       .invalid)
   }
 
+  func testDatagramValidationProvesTheExactIPWireExtent() throws {
+    var v4 = [UInt8](repeating: 0, count: 1_200)
+    v4[12] = 8
+    v4[14] = 0x45
+    v4[23] = 17
+    finishIPv4Datagram(&v4)
+    finishUDPLength(&v4, transport: 34)
+    let v4Layout = try XCTUnwrap(netTransportLayout(byteCount: v4.count) { v4[$0] })
+    XCTAssertTrue(netTransportDatagramValid(v4Layout, byteCount: v4.count) { v4[$0] })
+
+    var trailing = v4
+    trailing.append(0)
+    XCTAssertFalse(netTransportDatagramValid(v4Layout, byteCount: trailing.count) { trailing[$0] })
+
+    var badChecksum = v4
+    badChecksum[14 + 8] ^= 1
+    XCTAssertFalse(
+      netTransportDatagramValid(v4Layout, byteCount: badChecksum.count) { badChecksum[$0] })
+
+    var reservedFragmentBit = v4
+    reservedFragmentBit[14 + 6] |= 0x80
+    finishIPv4Datagram(&reservedFragmentBit)
+    XCTAssertFalse(
+      netTransportDatagramValid(v4Layout, byteCount: reservedFragmentBit.count) {
+        reservedFragmentBit[$0]
+      })
+
+    var badUDPLength = v4
+    badUDPLength[34 + 5] ^= 1
+    XCTAssertFalse(
+      netTransportDatagramValid(v4Layout, byteCount: badUDPLength.count) { badUDPLength[$0] })
+
+    var v6 = [UInt8](repeating: 0, count: 1_220)
+    v6[12] = 0x86
+    v6[13] = 0xdd
+    v6[14] = 0x60
+    v6[20] = 17
+    finishIPv6Datagram(&v6)
+    finishUDPLength(&v6, transport: 54)
+    let v6Layout = try XCTUnwrap(netTransportLayout(byteCount: v6.count) { v6[$0] })
+    XCTAssertTrue(netTransportDatagramValid(v6Layout, byteCount: v6.count) { v6[$0] })
+
+    var badPayloadLength = v6
+    badPayloadLength[14 + 5] ^= 1
+    XCTAssertFalse(
+      netTransportDatagramValid(v6Layout, byteCount: badPayloadLength.count) {
+        badPayloadLength[$0]
+      })
+
+    var extended = v6
+    extended[20] = 0
+    extended[54] = 17
+    extended[55] = 0
+    finishUDPLength(&extended, transport: 62)
+    finishIPv6Datagram(&extended)
+    let extendedLayout = try XCTUnwrap(
+      netTransportLayout(byteCount: extended.count) { extended[$0] })
+    XCTAssertEqual(extendedLayout.checksumStart, 62)
+    XCTAssertTrue(
+      netTransportDatagramValid(extendedLayout, byteCount: extended.count) { extended[$0] })
+  }
+
   func testGuestUsoCompletionBenchmarkAtMaximumFrameScale() {
     let byteCount = 65_550
     var frame = [UInt8](repeating: 0, count: byteCount)
@@ -413,6 +517,8 @@ final class NetTests: XCTestCase {
     frame[13] = 0xdd
     frame[14] = 0x60
     frame[20] = 17
+    finishIPv6Datagram(&frame)
+    finishUDPLength(&frame, transport: 54)
     var highestRead = -1
     let byteAt: (Int) -> UInt8? = {
       highestRead = max(highestRead, $0)
