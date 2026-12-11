@@ -124,7 +124,8 @@ import Testing
   // integration rather than a hook-local dispatcher/meter approximation. The
   // guest therefore compiles the probe object kernel and the verified machine
   // integration, and the native case binds exact instruction-meter evidence
-  // to `meteredHit`.
+  // to `meteredHit`. Pre-entry meter refusals are not invisible composition
+  // failures: the target evidence must count them at the armed hook point.
   #expect(guestScript.contains("tarwin-probe/probe-kernel/Sources/TarwinProbeKernel"))
   #expect(guestScript.contains("$root/$path/Sandbox.swift"))
   #expect(guestScript.contains("$root/$path/Machine.swift"))
@@ -135,6 +136,7 @@ import Testing
   #expect(probesNative.contains("VerifiedProbeKernelIntegration"))
   #expect(probesNative.contains("ProbeInstructionMeterSource"))
   #expect(probesNative.contains("integration.meteredHit"))
+  #expect(probesNative.contains("hookPoint.pointee.failureCount == 2"))
 
   // The guest frame registry must expose the generic Hypervisor mechanism
   // cases whose behavior vocabulary the controller already seals. Otherwise a

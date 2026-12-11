@@ -309,6 +309,16 @@ public struct KernelBoundedWordQueueSnapshot: Equatable, Sendable {
 /// mask exactly the outer accounting edge; the private edge queues are never
 /// entered without that outer edge, so one mask preserves the complete
 /// composition order.
+///
+/// The caller's bounded architecture `pause` shapes only contention on the
+/// short outer accounting gate. It never represents producer or consumer
+/// waiting, which is exact FIFO admission followed by scheduler parking,
+/// never runs on an uncontended gate fast path and cannot change value,
+/// producer or consumer FIFO order because every mutation still occurs only
+/// inside the gate. Interrupt forms run any lost gate retry inside the
+/// caller's mask, so the closure remains bounded, non-sleeping, non-faulting
+/// and non-allocating fixed work. Diagnostic snapshots and frozen-evidence
+/// reads do not expose the hint.
 public struct KernelBoundedWordQueue: ~Copyable {
   private let gate = KernelSpinLock(class: .blockingWordQueueState)
   private let state: AdvancedPinnedCell<KernelBoundedWordQueueState>
@@ -485,7 +495,17 @@ public struct KernelBoundedWordQueue: ~Copyable {
     _ value: UInt64,
     ready: (EdgeWake) -> Void = { _ in }
   ) -> BoundedWordTryEnqueueResult {
-    gate.lock()
+    tryEnqueue(pause: {}, value, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueue(
+    pause: () -> Void,
+    _ value: UInt64,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> BoundedWordTryEnqueueResult {
+    gate.lock(pause: pause)
     let result = tryEnqueueCritical(value, ready: ready)
     gate.unlock()
     return result
@@ -500,7 +520,19 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordTryEnqueueResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    tryEnqueueInterrupts(pause: {}, value, ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueInterrupts(
+    pause: () -> Void,
+    _ value: UInt64,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordTryEnqueueResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryEnqueueCritical(value, ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -566,7 +598,17 @@ public struct KernelBoundedWordQueue: ~Copyable {
     _ input: UnsafeBufferPointer<UInt64>,
     ready: (EdgeWake) -> Void = { _ in }
   ) -> KernelBoundedWordQueueEnqueueBatchReport {
-    gate.lock()
+    unsafe tryEnqueueBatch(pause: {}, input, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueBatch(
+    pause: () -> Void,
+    _ input: UnsafeBufferPointer<UInt64>,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> KernelBoundedWordQueueEnqueueBatchReport {
+    gate.lock(pause: pause)
     let result = unsafe tryEnqueueBatchCritical(input, ready: ready)
     gate.unlock()
     return result
@@ -582,7 +624,20 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> KernelBoundedWordQueueEnqueueBatchReport {
-    let ticket = gate.lockInterrupts(mask: mask)
+    unsafe tryEnqueueBatchInterrupts(
+      pause: {}, input, ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryEnqueueBatchInterrupts(
+    pause: () -> Void,
+    _ input: UnsafeBufferPointer<UInt64>,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> KernelBoundedWordQueueEnqueueBatchReport {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = unsafe tryEnqueueBatchCritical(input, ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -624,7 +679,19 @@ public struct KernelBoundedWordQueue: ~Copyable {
     context: UInt64,
     ready: (EdgeWake) -> Void = { _ in }
   ) -> BoundedWordEnqueueResult {
-    gate.lock()
+    enqueue(pause: {}, value, thread: thread, context: context, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueue(
+    pause: () -> Void,
+    _ value: UInt64,
+    thread: UInt64,
+    context: UInt64,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> BoundedWordEnqueueResult {
+    gate.lock(pause: pause)
     let result = enqueueCritical(
       value, thread: thread, context: context, ready: ready)
     gate.unlock()
@@ -643,7 +710,23 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordEnqueueResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    enqueueInterrupts(
+      pause: {}, value, thread: thread, context: context,
+      ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func enqueueInterrupts(
+    pause: () -> Void,
+    _ value: UInt64,
+    thread: UInt64,
+    context: UInt64,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordEnqueueResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = enqueueCritical(
       value, thread: thread, context: context, ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
@@ -673,7 +756,16 @@ public struct KernelBoundedWordQueue: ~Copyable {
   public borrowing func tryDequeue(
     ready: (EdgeWake) -> Void = { _ in }
   ) -> BoundedWordTryDequeueResult {
-    gate.lock()
+    tryDequeue(pause: {}, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeue(
+    pause: () -> Void,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> BoundedWordTryDequeueResult {
+    gate.lock(pause: pause)
     let result = tryDequeueCritical(ready: ready)
     gate.unlock()
     return result
@@ -687,7 +779,18 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordTryDequeueResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    tryDequeueInterrupts(pause: {}, ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueInterrupts(
+    pause: () -> Void,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordTryDequeueResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = tryDequeueCritical(ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -745,7 +848,17 @@ public struct KernelBoundedWordQueue: ~Copyable {
     into output: UnsafeMutableBufferPointer<UInt64>,
     ready: (EdgeWake) -> Void = { _ in }
   ) -> KernelBoundedWordQueueDequeueBatchReport {
-    gate.lock()
+    unsafe tryDequeueBatch(pause: {}, into: output, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueBatch(
+    pause: () -> Void,
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> KernelBoundedWordQueueDequeueBatchReport {
+    gate.lock(pause: pause)
     let result = unsafe tryDequeueBatchCritical(into: output, ready: ready)
     gate.unlock()
     return result
@@ -761,7 +874,20 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> KernelBoundedWordQueueDequeueBatchReport {
-    let ticket = gate.lockInterrupts(mask: mask)
+    unsafe tryDequeueBatchInterrupts(
+      pause: {}, into: output, ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func tryDequeueBatchInterrupts(
+    pause: () -> Void,
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> KernelBoundedWordQueueDequeueBatchReport {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = unsafe tryDequeueBatchCritical(into: output, ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -797,7 +923,18 @@ public struct KernelBoundedWordQueue: ~Copyable {
     context: UInt64,
     ready: (EdgeWake) -> Void = { _ in }
   ) -> BoundedWordDequeueResult {
-    gate.lock()
+    dequeue(pause: {}, thread: thread, context: context, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeue(
+    pause: () -> Void,
+    thread: UInt64,
+    context: UInt64,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> BoundedWordDequeueResult {
+    gate.lock(pause: pause)
     let result = dequeueCritical(thread: thread, context: context, ready: ready)
     gate.unlock()
     return result
@@ -813,7 +950,22 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordDequeueResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    dequeueInterrupts(
+      pause: {}, thread: thread, context: context,
+      ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func dequeueInterrupts(
+    pause: () -> Void,
+    thread: UInt64,
+    context: UInt64,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordDequeueResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = dequeueCritical(thread: thread, context: context, ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -919,7 +1071,16 @@ public struct KernelBoundedWordQueue: ~Copyable {
   public borrowing func close(
     ready: (EdgeWake) -> Void = { _ in }
   ) -> BoundedWordCloseResult {
-    gate.lock()
+    close(pause: {}, ready: ready)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func close(
+    pause: () -> Void,
+    ready: (EdgeWake) -> Void = { _ in }
+  ) -> BoundedWordCloseResult {
+    gate.lock(pause: pause)
     let result = closeCritical(ready: ready)
     gate.unlock()
     return result
@@ -934,7 +1095,18 @@ public struct KernelBoundedWordQueue: ~Copyable {
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordCloseResult {
-    let ticket = gate.lockInterrupts(mask: mask)
+    closeInterrupts(pause: {}, ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Architecture-shaped form; the hint shapes only lost accounting-gate retries.
+  @_semantics("tarwin.context.any")
+  public borrowing func closeInterrupts(
+    pause: () -> Void,
+    ready: (EdgeWake) -> Void = { _ in },
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BoundedWordCloseResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = closeCritical(ready: ready)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
@@ -947,10 +1119,11 @@ public struct KernelBoundedWordQueue: ~Copyable {
   /// thread ever resumes; a close-woken producer's word was not published.
   @_semantics("tarwin.context.any")
   public borrowing func finish(
+    pause: () -> Void = {},
     _ ticket: BoundedWordQueueTicket,
     as end: EdgeWaitEnd
   ) -> BoundedWordFinishResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = finishCritical(ticket, as: end)
     gate.unlock()
     return result
@@ -961,12 +1134,13 @@ public struct KernelBoundedWordQueue: ~Copyable {
   /// finish, so cancellation cannot split a simultaneous transfer or close.
   @_semantics("tarwin.context.any")
   public borrowing func finishInterrupts(
+    pause: () -> Void = {},
     _ ticket: BoundedWordQueueTicket,
     as end: EdgeWaitEnd,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordFinishResult {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = finishCritical(ticket, as: end)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -977,9 +1151,10 @@ public struct KernelBoundedWordQueue: ~Copyable {
   /// explicit `.alreadyConsumed` evidence rather than a second publication.
   @_semantics("tarwin.context.any")
   public borrowing func consumeWake(
+    pause: () -> Void = {},
     _ ticket: BoundedWordQueueTicket
   ) -> BoundedWordConsumeResult {
-    gate.lock()
+    gate.lock(pause: pause)
     let result = consumeCritical(ticket)
     gate.unlock()
     return result
@@ -988,11 +1163,12 @@ public struct KernelBoundedWordQueue: ~Copyable {
   /// Interrupt-safe owner-side wake consumption.
   @_semantics("tarwin.context.any")
   public borrowing func consumeWakeInterrupts(
+    pause: () -> Void = {},
     _ ticket: BoundedWordQueueTicket,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordConsumeResult {
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = consumeCritical(ticket)
     gate.unlockInterrupts(interruptTicket, restore: restore)
     return result
@@ -1097,9 +1273,10 @@ public enum BlockingWordDequeueEnd: Equatable, Sendable {
 extension KernelBoundedWordQueue {
   @_semantics("tarwin.context.any")
   private borrowing func consumeWokenWordTicket(
-    _ ticket: BoundedWordQueueTicket
+    _ ticket: BoundedWordQueueTicket,
+    pause: () -> Void
   ) -> BoundedWordWakeEvidence? {
-    switch consumeWake(ticket) {
+    switch consumeWake(pause: pause, ticket) {
     case .consumed(let evidence): return evidence
     case .notWoken, .alreadyConsumed, .stale, .invalid: return nil
     }
@@ -1108,10 +1285,11 @@ extension KernelBoundedWordQueue {
   @_semantics("tarwin.context.any")
   private borrowing func consumeWokenWordTicketInterrupts(
     _ ticket: BoundedWordQueueTicket,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordWakeEvidence? {
-    switch consumeWakeInterrupts(ticket, mask: mask, restore: restore) {
+    switch consumeWakeInterrupts(pause: pause, ticket, mask: mask, restore: restore) {
     case .consumed(let evidence): return evidence
     case .notWoken, .alreadyConsumed, .stale, .invalid: return nil
     }
@@ -1146,13 +1324,14 @@ extension KernelBoundedWordQueue {
   /// path or racing another producer for the position.
   @_semantics("tarwin.context.any")
   public borrowing func enqueueBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     _ value: UInt64,
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingWordEnqueueEnd {
-    switch enqueue(value, thread: thread, context: context, ready: { wake in
+    switch enqueue(pause: pause, value, thread: thread, context: context, ready: { wake in
       machine.wakeEdgeWait(wake)
     }) {
     case .stored, .transferred: return .enqueued
@@ -1162,19 +1341,19 @@ extension KernelBoundedWordQueue {
     case .queued(let ticket):
       switch machine.parkEdgeWait(ticket.wait, deadline: deadline) {
       case .woken:
-        return producerBlockingEnd(after: consumeWokenWordTicket(ticket))
+        return producerBlockingEnd(after: consumeWokenWordTicket(ticket, pause: pause))
       case .timeout:
-        switch finish(ticket, as: .timeout) {
+        switch finish(pause: pause, ticket, as: .timeout) {
         case .ended: return .timeout
         case .alreadyWoken(_):
-          return producerBlockingEnd(after: consumeWokenWordTicket(ticket))
+          return producerBlockingEnd(after: consumeWokenWordTicket(ticket, pause: pause))
         case .stale, .invalid: return .invalid
         }
       case .cancelled:
-        switch finish(ticket, as: .cancelled) {
+        switch finish(pause: pause, ticket, as: .cancelled) {
         case .ended: return .cancelled
         case .alreadyWoken(_):
-          return producerBlockingEnd(after: consumeWokenWordTicket(ticket))
+          return producerBlockingEnd(after: consumeWokenWordTicket(ticket, pause: pause))
         case .stale, .invalid: return .invalid
         }
       }
@@ -1185,6 +1364,7 @@ extension KernelBoundedWordQueue {
   /// its accounting edges; the machine park remains outside the mask.
   @_semantics("tarwin.context.any")
   public borrowing func enqueueBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     _ value: UInt64,
     thread: UInt64,
     context: UInt64,
@@ -1194,7 +1374,7 @@ extension KernelBoundedWordQueue {
     restore: (UInt64) -> Void
   ) -> BlockingWordEnqueueEnd {
     switch enqueueInterrupts(
-      value, thread: thread, context: context,
+      pause: pause, value, thread: thread, context: context,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
     {
@@ -1206,21 +1386,21 @@ extension KernelBoundedWordQueue {
       switch machine.parkEdgeWait(ticket.wait, deadline: deadline) {
       case .woken:
         return producerBlockingEnd(
-          after: consumeWokenWordTicketInterrupts(ticket, mask: mask, restore: restore))
+          after: consumeWokenWordTicketInterrupts(ticket, pause: pause, mask: mask, restore: restore))
       case .timeout:
-        switch finishInterrupts(ticket, as: .timeout, mask: mask, restore: restore) {
+        switch finishInterrupts(pause: pause, ticket, as: .timeout, mask: mask, restore: restore) {
         case .ended: return .timeout
         case .alreadyWoken(_):
           return producerBlockingEnd(
-            after: consumeWokenWordTicketInterrupts(ticket, mask: mask, restore: restore))
+            after: consumeWokenWordTicketInterrupts(ticket, pause: pause, mask: mask, restore: restore))
         case .stale, .invalid: return .invalid
         }
       case .cancelled:
-        switch finishInterrupts(ticket, as: .cancelled, mask: mask, restore: restore) {
+        switch finishInterrupts(pause: pause, ticket, as: .cancelled, mask: mask, restore: restore) {
         case .ended: return .cancelled
         case .alreadyWoken(_):
           return producerBlockingEnd(
-            after: consumeWokenWordTicketInterrupts(ticket, mask: mask, restore: restore))
+            after: consumeWokenWordTicketInterrupts(ticket, pause: pause, mask: mask, restore: restore))
         case .stale, .invalid: return .invalid
         }
       }
@@ -1232,12 +1412,13 @@ extension KernelBoundedWordQueue {
   /// cancellation answer loses to the transfer edge.
   @_semantics("tarwin.context.any")
   public borrowing func dequeueBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingWordDequeueEnd {
-    switch dequeue(thread: thread, context: context, ready: { wake in
+    switch dequeue(pause: pause, thread: thread, context: context, ready: { wake in
       machine.wakeEdgeWait(wake)
     }) {
     case .value(let value): return .value(value)
@@ -1247,19 +1428,19 @@ extension KernelBoundedWordQueue {
     case .queued(let ticket):
       switch machine.parkEdgeWait(ticket.wait, deadline: deadline) {
       case .woken:
-        return consumerBlockingEnd(after: consumeWokenWordTicket(ticket))
+        return consumerBlockingEnd(after: consumeWokenWordTicket(ticket, pause: pause))
       case .timeout:
-        switch finish(ticket, as: .timeout) {
+        switch finish(pause: pause, ticket, as: .timeout) {
         case .ended: return .timeout
         case .alreadyWoken(_):
-          return consumerBlockingEnd(after: consumeWokenWordTicket(ticket))
+          return consumerBlockingEnd(after: consumeWokenWordTicket(ticket, pause: pause))
         case .stale, .invalid: return .invalid
         }
       case .cancelled:
-        switch finish(ticket, as: .cancelled) {
+        switch finish(pause: pause, ticket, as: .cancelled) {
         case .ended: return .cancelled
         case .alreadyWoken(_):
-          return consumerBlockingEnd(after: consumeWokenWordTicket(ticket))
+          return consumerBlockingEnd(after: consumeWokenWordTicket(ticket, pause: pause))
         case .stale, .invalid: return .invalid
         }
       }
@@ -1271,6 +1452,7 @@ extension KernelBoundedWordQueue {
   /// the thread park remains scheduler work outside them.
   @_semantics("tarwin.context.any")
   public borrowing func dequeueBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
@@ -1279,7 +1461,7 @@ extension KernelBoundedWordQueue {
     restore: (UInt64) -> Void
   ) -> BlockingWordDequeueEnd {
     switch dequeueInterrupts(
-      thread: thread, context: context,
+      pause: pause, thread: thread, context: context,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
     {
@@ -1291,21 +1473,21 @@ extension KernelBoundedWordQueue {
       switch machine.parkEdgeWait(ticket.wait, deadline: deadline) {
       case .woken:
         return consumerBlockingEnd(
-          after: consumeWokenWordTicketInterrupts(ticket, mask: mask, restore: restore))
+          after: consumeWokenWordTicketInterrupts(ticket, pause: pause, mask: mask, restore: restore))
       case .timeout:
-        switch finishInterrupts(ticket, as: .timeout, mask: mask, restore: restore) {
+        switch finishInterrupts(pause: pause, ticket, as: .timeout, mask: mask, restore: restore) {
         case .ended: return .timeout
         case .alreadyWoken(_):
           return consumerBlockingEnd(
-            after: consumeWokenWordTicketInterrupts(ticket, mask: mask, restore: restore))
+            after: consumeWokenWordTicketInterrupts(ticket, pause: pause, mask: mask, restore: restore))
         case .stale, .invalid: return .invalid
         }
       case .cancelled:
-        switch finishInterrupts(ticket, as: .cancelled, mask: mask, restore: restore) {
+        switch finishInterrupts(pause: pause, ticket, as: .cancelled, mask: mask, restore: restore) {
         case .ended: return .cancelled
         case .alreadyWoken(_):
           return consumerBlockingEnd(
-            after: consumeWokenWordTicketInterrupts(ticket, mask: mask, restore: restore))
+            after: consumeWokenWordTicketInterrupts(ticket, pause: pause, mask: mask, restore: restore))
         case .stale, .invalid: return .invalid
         }
       }
@@ -1318,22 +1500,24 @@ extension KernelBoundedWordQueue {
   /// admission.
   @_semantics("tarwin.context.any")
   public borrowing func tryEnqueueBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     _ value: UInt64,
     machine: inout M
   ) -> BoundedWordTryEnqueueResult {
-    tryEnqueue(value) { wake in machine.wakeEdgeWait(wake) }
+    tryEnqueue(pause: pause, value) { wake in machine.wakeEdgeWait(wake) }
   }
 
   /// Interrupt-safe nonblocking publication and exact scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func tryEnqueueBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     _ value: UInt64,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordTryEnqueueResult {
     tryEnqueueInterrupts(
-      value,
+      pause: pause, value,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
   }
@@ -1343,22 +1527,24 @@ extension KernelBoundedWordQueue {
   /// or beyond `report.accepted` stay unpublished and caller-owned.
   @_semantics("tarwin.context.any")
   public borrowing func tryEnqueueBatchBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     _ input: UnsafeBufferPointer<UInt64>,
     machine: inout M
   ) -> KernelBoundedWordQueueEnqueueBatchReport {
-    unsafe tryEnqueueBatch(input) { wake in machine.wakeEdgeWait(wake) }
+    unsafe tryEnqueueBatch(pause: pause, input) { wake in machine.wakeEdgeWait(wake) }
   }
 
   /// Interrupt-safe serialized batch publication and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func tryEnqueueBatchBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     _ input: UnsafeBufferPointer<UInt64>,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> KernelBoundedWordQueueEnqueueBatchReport {
     unsafe tryEnqueueBatchInterrupts(
-      input,
+      pause: pause, input,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
   }
@@ -1367,19 +1553,22 @@ extension KernelBoundedWordQueue {
   /// producer grant created by the freed circular position.
   @_semantics("tarwin.context.any")
   public borrowing func tryDequeueBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M
   ) -> BoundedWordTryDequeueResult {
-    tryDequeue { wake in machine.wakeEdgeWait(wake) }
+    tryDequeue(pause: pause) { wake in machine.wakeEdgeWait(wake) }
   }
 
   /// Interrupt-safe nonblocking consumption and exact scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func tryDequeueBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordTryDequeueResult {
     tryDequeueInterrupts(
+      pause: pause,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
   }
@@ -1388,21 +1577,24 @@ extension KernelBoundedWordQueue {
   /// retained-producer transfer caused by positions the batch frees.
   @_semantics("tarwin.context.any")
   public borrowing func tryDequeueBatchBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     into output: UnsafeMutableBufferPointer<UInt64>,
     machine: inout M
   ) -> KernelBoundedWordQueueDequeueBatchReport {
-    unsafe tryDequeueBatch(into: output) { wake in machine.wakeEdgeWait(wake) }
+    unsafe tryDequeueBatch(pause: pause, into: output) { wake in machine.wakeEdgeWait(wake) }
   }
 
   /// Interrupt-safe serialized batch consumption and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func tryDequeueBatchBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     into output: UnsafeMutableBufferPointer<UInt64>,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> KernelBoundedWordQueueDequeueBatchReport {
     unsafe tryDequeueBatchInterrupts(
+      pause: pause,
       into: output,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
@@ -1412,19 +1604,22 @@ extension KernelBoundedWordQueue {
   /// termination edge to the scheduler in the primitive's FIFO order.
   @_semantics("tarwin.context.any")
   public borrowing func closeBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M
   ) -> BoundedWordCloseResult {
-    close { wake in machine.wakeEdgeWait(wake) }
+    close(pause: pause) { wake in machine.wakeEdgeWait(wake) }
   }
 
   /// Interrupt-safe close publication and exact scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func closeBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BoundedWordCloseResult {
     closeInterrupts(
+      pause: pause,
       ready: { wake in machine.wakeEdgeWait(wake) },
       mask: mask, restore: restore)
   }

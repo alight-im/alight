@@ -353,12 +353,13 @@ private func withIntegrationVerifier<R>(
         defer { pointObject.deinitialize(count: 1) }
         let point = UnsafePointer(pointObject)
         var contextReads = 0
+        let countingContext: () -> ProbeContext? = {
+          contextReads += 1
+          return nil
+        }
         let inactive = integration.meteredHit(
           point: point, cpu: 0,
-          context: {
-            contextReads += 1
-            return nil
-          }, meterSource: source)
+          context: countingContext, meterSource: source)
         guard case .inactive = inactive else {
           Issue.record("unarmed metered hit was not inactive")
           return
@@ -386,22 +387,25 @@ private func withIntegrationVerifier<R>(
         let armed = point.pointee.arm(image: 0x1000, worstCaseCost: 1)
         #expect(armed)
         let unmetered = integration.meteredHit(
-          point: point, cpu: 0, context: { nil }, meterSource: source)
+          point: point, cpu: 0, context: countingContext, meterSource: source)
         guard case .budgetExceeded = unmetered else {
           Issue.record("an unmetered armed hit reached the image")
           return
         }
+        #expect(point.pointee.failureCount == 1)
         #expect(
           integration.meteredFilterPacket(
-            point: point, cpu: 0, context: { nil }, meterSource: source,
+            point: point, cpu: 0, context: countingContext, meterSource: source,
             packet: .none, redirectEndpointValid: { _ in true }) == .drop)
         #expect(
           !integration.meteredFilterEndpoint(
-            point: point, cpu: 0, context: { nil }, meterSource: source,
+            point: point, cpu: 0, context: countingContext, meterSource: source,
             packet: .none))
         integration.meteredObserve(
-          point: point, cpu: 0, context: { nil }, meterSource: source)
+          point: point, cpu: 0, context: countingContext, meterSource: source)
         #expect(counterReads.pointee == 0)
+        #expect(contextReads == 0)
+        #expect(point.pointee.failureCount == 4)
         let drained = point.pointee.unpublishAndDrain(image: 0x1000)
         #expect(drained)
 
@@ -419,9 +423,40 @@ private func withIntegrationVerifier<R>(
         #expect(counterReads.pointee == 0)
 
         let wrongPopulation = ProbeInstructionMeterSource(
-          evidence: UnsafePointer(smallMeters), owner: nil
-        ) { _, cpu in cpu }
+          evidence: UnsafePointer(smallMeters), owner: UnsafeRawPointer(counterReads)
+        ) { owner, cpu in
+          let reads = UnsafeMutableRawPointer(mutating: owner!).assumingMemoryBound(to: UInt64.self)
+          reads.pointee += 1
+          return cpu
+        }
         #expect(wrongPopulation.cpus != integration.probes.pointee.policy.cpus)
+
+        // Population and hit-CPU evidence failures use the same failure
+        // counter once the point is hit-facing. Neither reaches the reader:
+        // the population answer is a boot fact and an out-of-population CPU
+        // has no counter to sample.
+        let claimedAgain = point.pointee.claim(image: 0x1000)
+        #expect(claimedAgain)
+        let armedAgain = point.pointee.arm(image: 0x1000, worstCaseCost: 1)
+        #expect(armedAgain)
+        let wrongPopulationHit = integration.meteredHit(
+          point: point, cpu: 0, context: countingContext, meterSource: wrongPopulation)
+        guard case .budgetExceeded = wrongPopulationHit else {
+          Issue.record("a wrong-population metered hit reached the image")
+          return
+        }
+        #expect(point.pointee.failureCount == 5)
+        let foreignCPUHit = integration.meteredHit(
+          point: point, cpu: 2, context: countingContext, meterSource: source)
+        guard case .budgetExceeded = foreignCPUHit else {
+          Issue.record("an out-of-population metered hit reached the image")
+          return
+        }
+        #expect(point.pointee.failureCount == 6)
+        #expect(counterReads.pointee == 0)
+        #expect(contextReads == 0)
+        let drainedAgain = point.pointee.unpublishAndDrain(image: 0x1000)
+        #expect(drainedAgain)
       }
     }
   }

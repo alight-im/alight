@@ -344,6 +344,177 @@ final class WiredPressurePassTests: XCTestCase {
     XCTAssertEqual(host.pressureLog.terminated.first?.reason, .memoryPressure)
   }
 
+
+  /// Create a one-page file object bound to a pager object identity.
+  private func createFileObject(_ host: Host, object: UInt64 = 77, bytes: [UInt8]) -> MemoryObjectHandle? {
+    let created: MemoryObjectHandle?? = host.memory.pointee.serialized {
+      host.composition.pointee.objects.create(
+        kind: .file, pages: 1, fileObject: object, fileSize: UInt64(bytes.count))
+    }
+    return created ?? nil
+  }
+
+  /// Resolve one file page through the composition's wired pager providers.
+  private func commitFileObject(_ host: Host, _ handle: MemoryObjectHandle) -> Bool {
+    let committed: Bool?? = host.memory.pointee.serialized {
+      host.composition.pointee.commitObject(handle, pageRange: 0..<1)
+    }
+    return (committed ?? nil) == true
+  }
+
+  /// Create and resolve a one-page file object.
+  private func commitFilePage(_ host: Host, object: UInt64 = 77, bytes: [UInt8]) -> MemoryObjectHandle? {
+    guard let handle = createFileObject(host, object: object, bytes: bytes),
+      commitFileObject(host, handle)
+    else { return nil }
+    return handle
+  }
+
+  /// Map one file object directly in the client's address space. The memory
+  /// call layer's File-handle acquisition is outside this fixture; the fault,
+  /// publication, revocation and reclamation edges below are the memory
+  /// kernel's production paths.
+  private func mapFileObject(
+    _ host: Host, _ client: Client, _ object: MemoryObjectHandle, at address: UInt64
+  ) -> Bool {
+    guard let name = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: name)
+    else { return false }
+    let placed: UInt64?? = host.memory.pointee.serialized {
+      host.memory.pointee.withAddressSpace(slot) {
+        $0.map(
+          space: host.composition.pointee.objects, object: object, objectOffset: 0,
+          size: Host.pageSize, fixedBase: nil, dynamicBase: address, protection: .read,
+          writeRight: false, executeRight: false)
+      }
+    }
+    return (placed ?? nil) == address
+  }
+
+
+  /// Read one byte through the memory composition's backing-transparent
+  /// object operation.
+  private func readObjectByte(_ host: Host, _ object: MemoryObjectHandle, offset: Int) -> UInt8? {
+    var byte: UInt8 = 0
+    let read: Bool?? = withUnsafeMutableBytes(of: &byte) { buffer in
+      host.memory.pointee.serialized {
+        host.composition.pointee.readObject(object, offset: offset, into: buffer)
+      }
+    }
+    guard (read ?? nil) == true else { return nil }
+    return byte
+  }
+
+  /// Clean unified-cache file memory is the second ladder rung in the wired
+  /// composition: the pass evicts it before compressing anonymous memory,
+  /// releases its pager lease exactly once and reports the rung's production
+  /// to the pressure service. Refaulting the object pins the same pager
+  /// contents again rather than treating the evicted page as demand-zero.
+  func testWiredPassEvictsCleanFileMemoryBeforeCompression() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    var fileBytes = [UInt8](repeating: 0, count: 4096)
+    fileBytes[0] = 0x5a
+    fileBytes[4095] = 0xa5
+    let pager = TestFilePager(object: 77, bytes: fileBytes)
+    let host = Host(compressedPoolAccounting: ownership.accounting, filePager: pager)
+    let watermarks = ReclaimWatermarks(critical: 8, warning: 16, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    guard let file = createFileObject(host, bytes: fileBytes) else {
+      return XCTFail("file object")
+    }
+    var client = Client(host)
+    XCTAssertTrue(mapFileObject(host, client, file, at: base))
+    XCTAssertEqual(directed(host, client, base, .read, director: ownership.directorPointer.pointee), .resume)
+    XCTAssertNotNil(host.translation(client.process, base))
+    XCTAssertEqual(pager.pins, 1)
+    XCTAssertTrue(pager.unpins.isEmpty)
+
+    let step = pressure.step()
+
+    XCTAssertEqual(step.pressure.work, .reclaimed(.evictCleanFile))
+    guard let pass = step.measuredPass else { return XCTFail("no measured pass evidence") }
+    XCTAssertEqual(pass.evicted, 1)
+    XCTAssertEqual(pass.compressed, 0)
+    XCTAssertEqual(pager.unpins.count, 1)
+    XCTAssertEqual(pager.unpins.first?.dirty, false)
+    XCTAssertNil(host.translation(client.process, base))
+
+    // The hole is file content, not anonymous zero memory: a later fault goes
+    // back through the pager and publishes a translation again.
+    XCTAssertEqual(directed(host, client, base, .read, director: ownership.directorPointer.pointee), .resume)
+    XCTAssertNotNil(host.translation(client.process, base))
+    XCTAssertEqual(pager.pins, 2)
+    XCTAssertEqual(readObjectByte(host, file, offset: 0), 0x5a)
+    XCTAssertEqual(readObjectByte(host, file, offset: 4095), 0xa5)
+  }
+
+  /// A dirty writable file lease is not clean-cache candidacy. The same
+  /// pressure deficit leaves it in place, the eviction rung produces no page
+  /// and no writeback is dropped merely because memory is scarce.
+  func testWiredPassDoesNotEvictDirtyWritableFileLease() {
+    guard let ownership = WiredReclaimOwnership(poolBytes: 4096, poolIdentity: 41) else {
+      return XCTFail("ownership fixture")
+    }
+    let pager = TestFilePager(object: 77, bytes: [UInt8](repeating: 0, count: 4096))
+    let host = Host(compressedPoolAccounting: ownership.accounting, filePager: pager)
+    let watermarks = ReclaimWatermarks(critical: 8, warning: 16, target: 64)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: 128, recompressionColdness: 0, swapColdness: 0,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    guard let file = commitFilePage(host, bytes: [UInt8](repeating: 0, count: 4096)) else {
+      return XCTFail("file commit")
+    }
+    // Write fault authority upgrades the read lease atomically through the
+    // pager; the backing-transparent object write then dirties that lease.
+    let dirtied: Bool?? = host.memory.pointee.serialized {
+      guard let providers = unsafe host.composition.pointee.backingProviders else { return false }
+      let resolution = unsafe host.composition.pointee.objects.resolveFault(
+        file, page: 0, writable: true, frameScratch: providers.frameScratch,
+        compressedPool: &providers.compressedPool.pointee,
+        ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+        swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+        nonceScratch: providers.nonceScratch,
+        pinFilePage: providers.pinFilePage, unpinFilePage: providers.unpinFilePage,
+        upgradeFilePage: providers.upgradeFilePage)
+      guard resolution == .mapWritable else { return false }
+      let input: [UInt8] = [0x6d]
+      return input.withUnsafeBytes {
+        unsafe host.composition.pointee.objects.write(file, offset: 0, from: $0)
+      }
+    }
+    XCTAssertEqual(dirtied ?? nil, true)
+    XCTAssertEqual(pager.upgrades, 1)
+
+    let step = pressure.step()
+
+    XCTAssertEqual(step.measuredPass?.evicted, 0)
+    XCTAssertTrue(pager.unpins.isEmpty)
+    XCTAssertTrue(pager.writebacks.isEmpty)
+
+    // When the object really is destroyed the dirty lease is released exactly
+    // once and the pager receives the written byte as writeback rather than
+    // pressure eviction having discarded or duplicated it.
+    let destroyed: Bool?? = host.memory.pointee.serialized {
+      host.composition.pointee.destroyObject(file)
+    }
+    XCTAssertEqual(destroyed ?? nil, true)
+    XCTAssertEqual(pager.unpins.count, 1)
+    XCTAssertEqual(pager.unpins.first?.dirty, true)
+    XCTAssertEqual(pager.writebacks.count, 1)
+    XCTAssertEqual(pager.writebacks.first?.object, 77)
+    XCTAssertEqual(pager.writebacks.first?.offset, 0)
+    XCTAssertEqual(pager.writebacks.first?.bytes, 4096)
+    XCTAssertEqual(pager.byte(object: 77, at: 0), 0x6d)
+  }
+
   /// The pass-count aging cadence is the pass clock's own in the wired
   /// composition: the first pass opens an epoch, relaxed memory ages every
   /// fourth pass, and the legacy aging notices cannot inject epochs beside it.

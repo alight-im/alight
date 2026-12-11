@@ -155,6 +155,15 @@ public enum EdgeWakeConsumeResult: Equatable, Sendable {
 /// full even with nothing queued; that is the price of never erasing an
 /// unconsumed notification. Timeout, cancellation and private retraction need
 /// no owner-side consumption and release their slots immediately.
+///
+/// The caller's bounded architecture `pause` shapes only contention on the
+/// short queue gate. It never represents condition waiting, which is exact
+/// admission followed by scheduler parking, never runs on an uncontended gate
+/// fast path and cannot change FIFO or selector-match order because every
+/// mutation still occurs only inside the gate. Interrupt forms run any lost
+/// gate retry inside the caller's mask, so the closure remains bounded,
+/// non-sleeping, non-faulting and non-allocating fixed work. Diagnostic wake
+/// snapshots do not expose the hint.
 public struct KernelEdgeWaitQueue: ~Copyable {
   private let gate = KernelSpinLock(class: .waitQueueState)
   private let sleepers: AdvancedPinnedSlab<EdgeWaitSleeper>
@@ -300,13 +309,14 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// where an interrupt context on the same CPU can enter this queue.
   @_semantics("tarwin.context.any")
   public borrowing func prepare(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
     sample: () -> UInt64?
   ) -> EdgeWaitPrepareResult {
     guard thread != 0, context != 0 else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     defer { gate.unlock() }
     return prepareLocked(thread: thread, context: context, selector: selector, sample: sample)
   }
@@ -318,6 +328,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// non-sleeping and non-locking contract as in `prepare`.
   @_semantics("tarwin.context.any")
   public borrowing func prepareInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -325,7 +336,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     sample: () -> UInt64?
   ) -> EdgeWaitPrepareResult {
     guard thread != 0, context != 0 else { return .invalid }
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     defer { gate.unlockInterrupts(ticket, restore: restore) }
     return prepareLocked(thread: thread, context: context, selector: selector, sample: sample)
   }
@@ -388,6 +399,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// interrupt-safe form when this queue is shared with interrupt context.
   @_semantics("tarwin.context.any")
   public borrowing func prepareTimed(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -396,7 +408,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     sample: () -> UInt64?
   ) -> EdgeWaitTimedPrepareResult {
     guard thread != 0, context != 0 else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     defer { gate.unlock() }
     return prepareTimedLocked(
       thread: thread, context: context, selector: selector, deadline: deadline,
@@ -410,6 +422,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// non-locking.
   @_semantics("tarwin.context.any")
   public borrowing func prepareTimedInterrupts(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -419,7 +432,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     sample: () -> UInt64?
   ) -> EdgeWaitTimedPrepareResult {
     guard thread != 0, context != 0 else { return .invalid }
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     defer { gate.unlockInterrupts(ticket, restore: restore) }
     return prepareTimedLocked(
       thread: thread, context: context, selector: selector, deadline: deadline,
@@ -453,10 +466,11 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// enter this queue.
   @_semantics("tarwin.context.any")
   public borrowing func wake(
+    pause: () -> Void = {},
     count: UInt32, snapshot: UInt64 = 0, ready: (EdgeWake) -> Void
   ) -> UInt32 {
     guard count != 0 else { return 0 }
-    gate.lock()
+    gate.lock(pause: pause)
     defer { gate.unlock() }
     return wakeLocked(count: count, snapshot: snapshot, ready: ready)
   }
@@ -469,12 +483,13 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// interrupted gate holder.
   @_semantics("tarwin.context.any")
   public borrowing func wakeInterrupts(
+    pause: () -> Void = {},
     count: UInt32, snapshot: UInt64 = 0,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     ready: (EdgeWake) -> Void
   ) -> UInt32 {
     guard count != 0 else { return 0 }
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     defer { gate.unlockInterrupts(ticket, restore: restore) }
     return wakeLocked(count: count, snapshot: snapshot, ready: ready)
   }
@@ -512,10 +527,11 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// instead where an interrupt context on the same CPU can enter this queue.
   @_semantics("tarwin.context.any")
   public borrowing func wakeMatching(
+    pause: () -> Void = {},
     count: UInt32, bits: UInt64, snapshot: UInt64, ready: (EdgeWake) -> Void
   ) -> UInt32 {
     guard count != 0, bits != 0 else { return 0 }
-    gate.lock()
+    gate.lock(pause: pause)
     defer { gate.unlock() }
     return wakeMatchingLocked(count: count, bits: bits, snapshot: snapshot, ready: ready)
   }
@@ -526,12 +542,13 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// when the queue is shared with interrupt context.
   @_semantics("tarwin.context.any")
   public borrowing func wakeMatchingInterrupts(
+    pause: () -> Void = {},
     count: UInt32, bits: UInt64, snapshot: UInt64,
     mask: () -> UInt64, restore: (UInt64) -> Void,
     ready: (EdgeWake) -> Void
   ) -> UInt32 {
     guard count != 0, bits != 0 else { return 0 }
-    let ticket = gate.lockInterrupts(mask: mask)
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     defer { gate.unlockInterrupts(ticket, restore: restore) }
     return wakeMatchingLocked(count: count, bits: bits, snapshot: snapshot, ready: ready)
   }
@@ -567,9 +584,11 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// fixed-slot ownership contract documented above. Use the interrupt-safe
   /// form when this queue is shared with interrupt context.
   @_semantics("tarwin.context.any")
-  public borrowing func consumeWake(_ ticket: EdgeWaitTicket) -> EdgeWakeConsumeResult {
+  public borrowing func consumeWake(
+    pause: () -> Void = {}, _ ticket: EdgeWaitTicket
+  ) -> EdgeWakeConsumeResult {
     guard sleepers.indices.contains(ticket.slot) else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     defer { gate.unlock() }
     return consumeWakeLocked(ticket)
   }
@@ -579,11 +598,12 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// are complete.
   @_semantics("tarwin.context.any")
   public borrowing func consumeWakeInterrupts(
+    pause: () -> Void = {},
     _ ticket: EdgeWaitTicket,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> EdgeWakeConsumeResult {
     guard sleepers.indices.contains(ticket.slot) else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     defer { gate.unlockInterrupts(interruptTicket, restore: restore) }
     return consumeWakeLocked(ticket)
   }
@@ -611,9 +631,11 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// linearization point against wake publication described above. Use the
   /// interrupt-safe form when this queue is shared with interrupt context.
   @_semantics("tarwin.context.any")
-  public borrowing func finish(_ ticket: EdgeWaitTicket, as end: EdgeWaitEnd) -> EdgeWaitFinishResult {
+  public borrowing func finish(
+    pause: () -> Void = {}, _ ticket: EdgeWaitTicket, as end: EdgeWaitEnd
+  ) -> EdgeWaitFinishResult {
     guard sleepers.indices.contains(ticket.slot) else { return .invalid }
-    gate.lock()
+    gate.lock(pause: pause)
     defer { gate.unlock() }
     return finishLocked(ticket)
   }
@@ -623,11 +645,12 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// or memory reclamation is added to the masked section.
   @_semantics("tarwin.context.any")
   public borrowing func finishInterrupts(
+    pause: () -> Void = {},
     _ ticket: EdgeWaitTicket, as end: EdgeWaitEnd,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> EdgeWaitFinishResult {
     guard sleepers.indices.contains(ticket.slot) else { return .invalid }
-    let interruptTicket = gate.lockInterrupts(mask: mask)
+    let interruptTicket = gate.lockInterrupts(mask: mask, pause: pause)
     defer { gate.unlockInterrupts(interruptTicket, restore: restore) }
     return finishLocked(ticket)
   }

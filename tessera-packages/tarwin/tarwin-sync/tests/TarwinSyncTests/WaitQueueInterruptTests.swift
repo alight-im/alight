@@ -1,6 +1,105 @@
+import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSync
+
+private final class WaitQueueResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    result = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return result
+  }
+}
+
+/// Heap-pinned wait queue for deterministic contention races. Foundation
+/// threads require a sendable capture; every thread is joined before this
+/// storage is deinitialized.
+private final class WaitQueuePauseRig: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let queue: UnsafeMutablePointer<KernelWaitQueue>
+
+  init?(capacity: Int = 4) {
+    sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    guard let value = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      return nil
+    }
+    queue = UnsafeMutablePointer<KernelWaitQueue>.allocate(capacity: 1)
+    queue.initialize(to: value)
+  }
+
+  deinit {
+    queue.deinitialize(count: 1)
+    queue.deallocate()
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+  }
+}
+
+/// Heap-pinned completion owner for the same deterministic contention race.
+private final class CompletionPauseRig: @unchecked Sendable {
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let completion: UnsafeMutablePointer<KernelCompletion>
+
+  init?(capacity: Int = 4) {
+    sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      return nil
+    }
+    completion = UnsafeMutablePointer<KernelCompletion>.allocate(capacity: 1)
+    completion.initialize(to: KernelCompletion(queue: consume queue))
+  }
+
+  deinit {
+    completion.deinitialize(count: 1)
+    completion.deallocate()
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+  }
+}
 
 /// Interrupt-safe forms of the §15.1 wait queue and completion. The important
 /// behavior is the edge ordering: architecture masking surrounds the complete
@@ -215,6 +314,113 @@ final class WaitQueueInterruptTests: XCTestCase {
       else {
         return XCTFail("late wait did not complete immediately")
       }
+    }
+  }
+
+  /// The caller-shaped pause belongs to the short queue gate, not to waiting.
+  /// Wake publication runs inside that gate, so contenders started there can
+  /// enter only through the shaped spinlock retry. Completion forwarding uses
+  /// the same gate hint without making permanent-completion waiting a spin.
+  func testQueueGatePauseShapesAdmissionCancellationAndCompletionContentionOnly() throws {
+    do {
+      guard let waitRig = WaitQueuePauseRig() else { return XCTFail("wait queue rig setup") }
+      var fastPauses = 0
+      let first = try XCTUnwrap(waitRig.queue.pointee.prepare(
+        pause: { fastPauses += 1 }, thread: 1, context: 10))
+      XCTAssertEqual(fastPauses, 0)
+
+      let admissionPauses = Atomic<Int>(0)
+      let cancelPauses = Atomic<Int>(0)
+      let admissionResult = WaitQueueResultBox<WaitTicket?>()
+      let cancelResult = WaitQueueResultBox<Bool>()
+      let waiter = Thread {
+        admissionResult.store(waitRig.queue.pointee.prepare(
+          pause: { admissionPauses.wrappingAdd(1, ordering: .relaxed) },
+          thread: 2, context: 20))
+      }
+      let canceller = Thread {
+        cancelResult.store(waitRig.queue.pointee.cancel(
+          pause: { cancelPauses.wrappingAdd(1, ordering: .relaxed) }, first))
+      }
+      var observedAdmissionPauseInsideGate = false
+      var observedCancelPauseInsideGate = false
+
+      XCTAssertEqual(
+        waitRig.queue.pointee.wake(count: 1) { wake in
+          XCTAssertEqual(wake.ticket, first)
+          waiter.start()
+          canceller.start()
+          var spins = 0
+          while (admissionPauses.load(ordering: .relaxed) == 0
+            || cancelPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+          {
+            spins += 1
+          }
+          observedAdmissionPauseInsideGate = admissionPauses.load(ordering: .relaxed) != 0
+          observedCancelPauseInsideGate = cancelPauses.load(ordering: .relaxed) != 0
+        },
+        1)
+      while !waiter.isFinished || !canceller.isFinished {
+        Thread.sleep(forTimeInterval: 0.001)
+      }
+
+      XCTAssertTrue(observedAdmissionPauseInsideGate)
+      XCTAssertTrue(observedCancelPauseInsideGate)
+      let second = try XCTUnwrap(try XCTUnwrap(admissionResult.load()))
+      XCTAssertEqual(try XCTUnwrap(cancelResult.load()), false)
+      XCTAssertEqual(waitRig.queue.pointee.queuedCount(), 1)
+      XCTAssertTrue(waitRig.queue.pointee.cancel(second))
+      XCTAssertEqual(waitRig.queue.pointee.queuedCount(), 0)
+    }
+
+    do {
+      guard let completionRig = CompletionPauseRig() else { return XCTFail("completion rig setup") }
+      var fastPauses = 0
+      guard case .queued(let first) = completionRig.completion.pointee.wait(
+        pause: { fastPauses += 1 }, thread: 1, context: 10)
+      else { return XCTFail("completion wait did not queue") }
+      XCTAssertEqual(fastPauses, 0)
+
+      let waitPauses = Atomic<Int>(0)
+      let cancelPauses = Atomic<Int>(0)
+      let waitResult = WaitQueueResultBox<CompletionWaitResult>()
+      let cancelResult = WaitQueueResultBox<Bool>()
+      let waiter = Thread {
+        waitResult.store(completionRig.completion.pointee.wait(
+          pause: { waitPauses.wrappingAdd(1, ordering: .relaxed) },
+          thread: 2, context: 20))
+      }
+      let canceller = Thread {
+        cancelResult.store(completionRig.completion.pointee.cancel(
+          pause: { cancelPauses.wrappingAdd(1, ordering: .relaxed) }, first))
+      }
+      var observedWaitPauseInsideGate = false
+      var observedCancelPauseInsideGate = false
+
+      XCTAssertEqual(
+        completionRig.completion.pointee.complete { wake in
+          XCTAssertEqual(wake.ticket, first.ticket)
+          waiter.start()
+          canceller.start()
+          var spins = 0
+          while (waitPauses.load(ordering: .relaxed) == 0
+            || cancelPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+          {
+            spins += 1
+          }
+          observedWaitPauseInsideGate = waitPauses.load(ordering: .relaxed) != 0
+          observedCancelPauseInsideGate = cancelPauses.load(ordering: .relaxed) != 0
+        },
+        1)
+      while !waiter.isFinished || !canceller.isFinished {
+        Thread.sleep(forTimeInterval: 0.001)
+      }
+
+      XCTAssertTrue(observedWaitPauseInsideGate)
+      XCTAssertTrue(observedCancelPauseInsideGate)
+      XCTAssertEqual(try XCTUnwrap(waitResult.load()), .alreadyComplete)
+      XCTAssertEqual(try XCTUnwrap(cancelResult.load()), false)
+      XCTAssertTrue(completionRig.completion.pointee.isComplete())
     }
   }
 

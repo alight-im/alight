@@ -818,7 +818,8 @@ extension KernelWaitQueue {
   private borrowing func finishBlockingAdmission<M: WaitQueueBlockingMachine>(
     _ result: WaitPrepareResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingWaitEnd {
     switch result {
     case .excluded: return .excluded
@@ -828,9 +829,9 @@ extension KernelWaitQueue {
       switch machine.parkWait(ticket, deadline: deadline) {
       case .woken: return .woken
       case .timeout:
-        return cancel(ticket) ? .timeout : .woken
+        return cancel(pause: pause, ticket) ? .timeout : .woken
       case .cancelled:
-        return cancel(ticket) ? .cancelled : .woken
+        return cancel(pause: pause, ticket) ? .cancelled : .woken
       }
     }
   }
@@ -840,6 +841,7 @@ extension KernelWaitQueue {
     _ result: WaitPrepareResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingWaitEnd {
@@ -851,9 +853,11 @@ extension KernelWaitQueue {
       switch machine.parkWait(ticket, deadline: deadline) {
       case .woken: return .woken
       case .timeout:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .timeout : .woken
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .timeout : .woken
       case .cancelled:
-        return cancelInterrupts(ticket, mask: mask, restore: restore) ? .cancelled : .woken
+        return cancelInterrupts(
+          pause: pause, ticket, mask: mask, restore: restore) ? .cancelled : .woken
       }
     }
   }
@@ -864,18 +868,22 @@ extension KernelWaitQueue {
   /// with queue insertion.
   @_semantics("tarwin.context.any")
   public borrowing func prepareBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingWaitEnd {
-    let result = prepareUnless(thread: thread, context: context, exclude: { false })
-    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+    let result = prepareUnless(
+      pause: pause, thread: thread, context: context, exclude: { false })
+    return finishBlockingAdmission(
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `prepareBlocking`.
   @_semantics("tarwin.context.any")
   public borrowing func prepareBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
@@ -884,10 +892,10 @@ extension KernelWaitQueue {
     restore: (UInt64) -> Void
   ) -> BlockingWaitEnd {
     let result = prepareUnlessInterrupts(
-      thread: thread, context: context, exclude: { false },
+      pause: pause, thread: thread, context: context, exclude: { false },
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -897,19 +905,23 @@ extension KernelWaitQueue {
   /// insertion and leave this thread asleep.
   @_semantics("tarwin.context.any")
   public borrowing func prepareUnlessBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
     machine: inout M,
     exclude: () -> Bool
   ) -> BlockingWaitEnd {
-    let result = prepareUnless(thread: thread, context: context, exclude: exclude)
-    return finishBlockingAdmission(result, deadline: deadline, machine: &machine)
+    let result = prepareUnless(
+      pause: pause, thread: thread, context: context, exclude: exclude)
+    return finishBlockingAdmission(
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe form of `prepareUnlessBlocking`.
   @_semantics("tarwin.context.any")
   public borrowing func prepareUnlessBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
@@ -919,32 +931,34 @@ extension KernelWaitQueue {
     exclude: () -> Bool
   ) -> BlockingWaitEnd {
     let result = prepareUnlessInterrupts(
-      thread: thread, context: context, exclude: exclude,
+      pause: pause, thread: thread, context: context, exclude: exclude,
       mask: mask, restore: restore)
     return finishBlockingAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
   /// Wake waiters and forward every exact ready edge to the scheduler.
   @_semantics("tarwin.context.any")
   public borrowing func wakeBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     count: UInt32,
     machine: inout M
   ) -> UInt32 {
-    wake(count: count) { wake in machine.wakeWait(wake) }
+    wake(pause: pause, count: count) { wake in machine.wakeWait(wake) }
   }
 
   /// Interrupt-safe wake publication and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func wakeBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     count: UInt32,
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> UInt32 {
     wakeInterrupts(
-      count: count,
+      pause: pause, count: count,
       ready: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
   }
@@ -957,12 +971,13 @@ extension KernelCompletion {
   /// removed the ticket before cancellation could.
   @_semantics("tarwin.context.any")
   public borrowing func waitBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
     machine: inout M
   ) -> BlockingCompletionEnd {
-    switch wait(thread: thread, context: context) {
+    switch wait(pause: pause, thread: thread, context: context) {
     case .alreadyComplete: return .complete
     case .full: return .full
     case .invalid: return .invalid
@@ -970,9 +985,9 @@ extension KernelCompletion {
       switch machine.parkWait(completionTicket.ticket, deadline: deadline) {
       case .woken: return .complete
       case .timeout:
-        return cancel(completionTicket) ? .timeout : .complete
+        return cancel(pause: pause, completionTicket) ? .timeout : .complete
       case .cancelled:
-        return cancel(completionTicket) ? .cancelled : .complete
+        return cancel(pause: pause, completionTicket) ? .cancelled : .complete
       }
     }
   }
@@ -981,6 +996,7 @@ extension KernelCompletion {
   /// park remains a thread-context operation as in every blocking adapter.
   @_semantics("tarwin.context.any")
   public borrowing func waitBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     deadline: UInt64 = .max,
@@ -989,7 +1005,7 @@ extension KernelCompletion {
     restore: (UInt64) -> Void
   ) -> BlockingCompletionEnd {
     switch waitInterrupts(
-      thread: thread, context: context, mask: mask, restore: restore) {
+      pause: pause, thread: thread, context: context, mask: mask, restore: restore) {
     case .alreadyComplete: return .complete
     case .full: return .full
     case .invalid: return .invalid
@@ -998,10 +1014,10 @@ extension KernelCompletion {
       case .woken: return .complete
       case .timeout:
         return cancelInterrupts(
-          completionTicket, mask: mask, restore: restore) ? .timeout : .complete
+          pause: pause, completionTicket, mask: mask, restore: restore) ? .timeout : .complete
       case .cancelled:
         return cancelInterrupts(
-          completionTicket, mask: mask, restore: restore) ? .cancelled : .complete
+          pause: pause, completionTicket, mask: mask, restore: restore) ? .cancelled : .complete
       }
     }
   }
@@ -1009,19 +1025,22 @@ extension KernelCompletion {
   /// Complete permanently and forward every ready edge to the scheduler.
   @_semantics("tarwin.context.any")
   public borrowing func completeBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M
   ) -> UInt32 {
-    complete { wake in machine.wakeWait(wake) }
+    complete(pause: pause) { wake in machine.wakeWait(wake) }
   }
 
   /// Interrupt-safe permanent completion and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func completeBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
     machine: inout M,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> UInt32 {
     completeInterrupts(
+      pause: pause,
       ready: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
   }
@@ -1063,9 +1082,10 @@ public protocol EdgeWaitBlockingMachine: ~Copyable {
 extension KernelEdgeWaitQueue {
   @_semantics("tarwin.context.any")
   private borrowing func consumeWokenBlockingEdge(
-    _ ticket: EdgeWaitTicket
+    _ ticket: EdgeWaitTicket,
+    pause: () -> Void
   ) -> BlockingEdgeWaitEnd {
-    switch consumeWake(ticket) {
+    switch consumeWake(pause: pause, ticket) {
     case .consumed(let snapshot): return .satisfied(snapshot)
     // These outcomes cannot occur when the machine honors the exact-ticket
     // contract and leaves owner-side consumption to this adapter. They are
@@ -1078,10 +1098,11 @@ extension KernelEdgeWaitQueue {
   @_semantics("tarwin.context.any")
   private borrowing func consumeWokenBlockingEdgeInterrupts(
     _ ticket: EdgeWaitTicket,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingEdgeWaitEnd {
-    switch consumeWakeInterrupts(ticket, mask: mask, restore: restore) {
+    switch consumeWakeInterrupts(pause: pause, ticket, mask: mask, restore: restore) {
     case .consumed(let snapshot): return .satisfied(snapshot)
     case .notWoken, .alreadyConsumed, .stale, .invalid: return .invalid
     }
@@ -1091,23 +1112,24 @@ extension KernelEdgeWaitQueue {
   private borrowing func finishBlockingEdgePark<M: EdgeWaitBlockingMachine>(
     _ ticket: EdgeWaitTicket,
     end: BlockingParkEnd,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingEdgeWaitEnd {
     switch end {
     case .woken:
-      return consumeWokenBlockingEdge(ticket)
+      return consumeWokenBlockingEdge(ticket, pause: pause)
     case .timeout:
-      switch finish(ticket, as: .timeout) {
+      switch finish(pause: pause, ticket, as: .timeout) {
       case .ended: return .timeout
       case .alreadyWoken:
-        return consumeWokenBlockingEdge(ticket)
+        return consumeWokenBlockingEdge(ticket, pause: pause)
       case .stale, .invalid: return .invalid
       }
     case .cancelled:
-      switch finish(ticket, as: .cancelled) {
+      switch finish(pause: pause, ticket, as: .cancelled) {
       case .ended: return .cancelled
       case .alreadyWoken:
-        return consumeWokenBlockingEdge(ticket)
+        return consumeWokenBlockingEdge(ticket, pause: pause)
       case .stale, .invalid: return .invalid
       }
     }
@@ -1118,24 +1140,30 @@ extension KernelEdgeWaitQueue {
     _ ticket: EdgeWaitTicket,
     end: BlockingParkEnd,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingEdgeWaitEnd {
     switch end {
     case .woken:
-      return consumeWokenBlockingEdgeInterrupts(ticket, mask: mask, restore: restore)
+      return consumeWokenBlockingEdgeInterrupts(
+        ticket, pause: pause, mask: mask, restore: restore)
     case .timeout:
-      switch finishInterrupts(ticket, as: .timeout, mask: mask, restore: restore) {
+      switch finishInterrupts(
+        pause: pause, ticket, as: .timeout, mask: mask, restore: restore) {
       case .ended: return .timeout
       case .alreadyWoken:
-        return consumeWokenBlockingEdgeInterrupts(ticket, mask: mask, restore: restore)
+        return consumeWokenBlockingEdgeInterrupts(
+          ticket, pause: pause, mask: mask, restore: restore)
       case .stale, .invalid: return .invalid
       }
     case .cancelled:
-      switch finishInterrupts(ticket, as: .cancelled, mask: mask, restore: restore) {
+      switch finishInterrupts(
+        pause: pause, ticket, as: .cancelled, mask: mask, restore: restore) {
       case .ended: return .cancelled
       case .alreadyWoken:
-        return consumeWokenBlockingEdgeInterrupts(ticket, mask: mask, restore: restore)
+        return consumeWokenBlockingEdgeInterrupts(
+          ticket, pause: pause, mask: mask, restore: restore)
       case .stale, .invalid: return .invalid
       }
     }
@@ -1145,7 +1173,8 @@ extension KernelEdgeWaitQueue {
   private borrowing func finishBlockingEdgeAdmission<M: EdgeWaitBlockingMachine>(
     _ result: EdgeWaitPrepareResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingEdgeWaitEnd {
     switch result {
     case .satisfied(let snapshot): return .satisfied(snapshot)
@@ -1153,7 +1182,7 @@ extension KernelEdgeWaitQueue {
     case .invalid: return .invalid
     case .queued(let ticket):
       let end = machine.parkEdgeWait(ticket, deadline: deadline)
-      return finishBlockingEdgePark(ticket, end: end, machine: &machine)
+      return finishBlockingEdgePark(ticket, end: end, machine: &machine, pause: pause)
     }
   }
 
@@ -1162,6 +1191,7 @@ extension KernelEdgeWaitQueue {
     _ result: EdgeWaitPrepareResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingEdgeWaitEnd {
@@ -1172,7 +1202,7 @@ extension KernelEdgeWaitQueue {
     case .queued(let ticket):
       let end = machine.parkEdgeWait(ticket, deadline: deadline)
       return finishBlockingEdgeParkInterrupts(
-        ticket, end: end, machine: &machine, mask: mask, restore: restore)
+        ticket, end: end, machine: &machine, pause: pause, mask: mask, restore: restore)
     }
   }
 
@@ -1181,6 +1211,7 @@ extension KernelEdgeWaitQueue {
   /// resolved by the queue gate and a winning wake is consumed before return.
   @_semantics("tarwin.context.any")
   public borrowing func prepareBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -1189,15 +1220,16 @@ extension KernelEdgeWaitQueue {
     sample: () -> UInt64?
   ) -> BlockingEdgeWaitEnd {
     let result = prepare(
-      thread: thread, context: context, selector: selector, sample: sample)
+      pause: pause, thread: thread, context: context, selector: selector, sample: sample)
     return finishBlockingEdgeAdmission(
-      result, deadline: deadline, machine: &machine)
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe edge admission/cancellation. The scheduler park remains
   /// outside the architecture-masked primitive sections.
   @_semantics("tarwin.context.any")
   public borrowing func prepareBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -1208,10 +1240,10 @@ extension KernelEdgeWaitQueue {
     sample: () -> UInt64?
   ) -> BlockingEdgeWaitEnd {
     let result = prepareInterrupts(
-      thread: thread, context: context, selector: selector,
+      pause: pause, thread: thread, context: context, selector: selector,
       mask: mask, restore: restore, sample: sample)
     return finishBlockingEdgeAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
@@ -1219,7 +1251,8 @@ extension KernelEdgeWaitQueue {
   private borrowing func finishBlockingTimedEdgeAdmission<M: EdgeWaitBlockingMachine>(
     _ result: EdgeWaitTimedPrepareResult,
     deadline: UInt64,
-    machine: inout M
+    machine: inout M,
+    pause: () -> Void
   ) -> BlockingEdgeWaitEnd {
     switch result {
     case .satisfied(let snapshot): return .satisfied(snapshot)
@@ -1228,7 +1261,7 @@ extension KernelEdgeWaitQueue {
     case .invalid: return .invalid
     case .queued(let ticket):
       let end = machine.parkEdgeWait(ticket, deadline: deadline)
-      return finishBlockingEdgePark(ticket, end: end, machine: &machine)
+      return finishBlockingEdgePark(ticket, end: end, machine: &machine, pause: pause)
     }
   }
 
@@ -1237,6 +1270,7 @@ extension KernelEdgeWaitQueue {
     _ result: EdgeWaitTimedPrepareResult,
     deadline: UInt64,
     machine: inout M,
+    pause: () -> Void,
     mask: () -> UInt64,
     restore: (UInt64) -> Void
   ) -> BlockingEdgeWaitEnd {
@@ -1248,7 +1282,7 @@ extension KernelEdgeWaitQueue {
     case .queued(let ticket):
       let end = machine.parkEdgeWait(ticket, deadline: deadline)
       return finishBlockingEdgeParkInterrupts(
-        ticket, end: end, machine: &machine, mask: mask, restore: restore)
+        ticket, end: end, machine: &machine, pause: pause, mask: mask, restore: restore)
     }
   }
 
@@ -1257,6 +1291,7 @@ extension KernelEdgeWaitQueue {
   /// timer and this adapter resolves it through `finish` exactly once.
   @_semantics("tarwin.context.any")
   public borrowing func prepareTimedBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -1266,15 +1301,16 @@ extension KernelEdgeWaitQueue {
     sample: () -> UInt64?
   ) -> BlockingEdgeWaitEnd {
     let result = prepareTimed(
-      thread: thread, context: context, selector: selector,
+      pause: pause, thread: thread, context: context, selector: selector,
       deadline: deadline, now: now, sample: sample)
     return finishBlockingTimedEdgeAdmission(
-      result, deadline: deadline, machine: &machine)
+      result, deadline: deadline, machine: &machine, pause: pause)
   }
 
   /// Interrupt-safe timed edge admission, parking and cancellation.
   @_semantics("tarwin.context.any")
   public borrowing func prepareTimedBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     thread: UInt64,
     context: UInt64,
     selector: UInt64 = 0,
@@ -1286,26 +1322,30 @@ extension KernelEdgeWaitQueue {
     sample: () -> UInt64?
   ) -> BlockingEdgeWaitEnd {
     let result = prepareTimedInterrupts(
-      thread: thread, context: context, selector: selector, deadline: deadline,
+      pause: pause, thread: thread, context: context, selector: selector, deadline: deadline,
       mask: mask, restore: restore, now: now, sample: sample)
     return finishBlockingTimedEdgeAdmissionInterrupts(
-      result, deadline: deadline, machine: &machine,
+      result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
 
   /// Publish a FIFO wake and forward every exact ready edge to the scheduler.
   @_semantics("tarwin.context.any")
   public borrowing func wakeBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     count: UInt32,
     snapshot: UInt64 = 0,
     machine: inout M
   ) -> UInt32 {
-    wake(count: count, snapshot: snapshot) { wake in machine.wakeEdgeWait(wake) }
+    wake(pause: pause, count: count, snapshot: snapshot) { wake in
+      machine.wakeEdgeWait(wake)
+    }
   }
 
   /// Interrupt-safe FIFO wake publication and scheduler forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func wakeBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     count: UInt32,
     snapshot: UInt64 = 0,
     machine: inout M,
@@ -1313,19 +1353,20 @@ extension KernelEdgeWaitQueue {
     restore: (UInt64) -> Void
   ) -> UInt32 {
     wakeInterrupts(
-      count: count, snapshot: snapshot, mask: mask, restore: restore,
+      pause: pause, count: count, snapshot: snapshot, mask: mask, restore: restore,
       ready: { wake in machine.wakeEdgeWait(wake) })
   }
 
   /// Publish selector-matched wake bits and forward every exact ready edge.
   @_semantics("tarwin.context.any")
   public borrowing func wakeMatchingBlocking<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     count: UInt32,
     bits: UInt64,
     snapshot: UInt64,
     machine: inout M
   ) -> UInt32 {
-    wakeMatching(count: count, bits: bits, snapshot: snapshot) { wake in
+    wakeMatching(pause: pause, count: count, bits: bits, snapshot: snapshot) { wake in
       machine.wakeEdgeWait(wake)
     }
   }
@@ -1333,6 +1374,7 @@ extension KernelEdgeWaitQueue {
   /// Interrupt-safe selector-matched wake publication and forwarding.
   @_semantics("tarwin.context.any")
   public borrowing func wakeMatchingBlockingInterrupts<M: EdgeWaitBlockingMachine>(
+    pause: () -> Void = {},
     count: UInt32,
     bits: UInt64,
     snapshot: UInt64,
@@ -1341,7 +1383,7 @@ extension KernelEdgeWaitQueue {
     restore: (UInt64) -> Void
   ) -> UInt32 {
     wakeMatchingInterrupts(
-      count: count, bits: bits, snapshot: snapshot,
+      pause: pause, count: count, bits: bits, snapshot: snapshot,
       mask: mask, restore: restore,
       ready: { wake in machine.wakeEdgeWait(wake) })
   }

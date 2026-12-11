@@ -186,6 +186,13 @@ private let packetContext = ProbeContext.packet(
       return 0
     })
   #expect(name(backwards) == "budgetExceeded")
+  #expect(point.failureCount == 6)
+
+  // A hit rejected by composition before image entry uses the same counter;
+  // it is not a dispatcher-entered failure and therefore needs the explicit
+  // pre-entry accounting operation.
+  point.point.recordFailedHit()
+  #expect(point.failureCount == 7)
 }
 
 @Test func packetFilterSiteAppliesTheVerdictAndDropsWhenTheProbeFails() {

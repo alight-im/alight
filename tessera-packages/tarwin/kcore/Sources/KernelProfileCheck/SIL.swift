@@ -191,27 +191,64 @@ enum SILMemoryContent: Equatable {
   case unknown
 }
 
+/// One step in a static memory projection. The kind is part of the step's
+/// identity: integer arithmetic cannot reserve a numeric range for packs,
+/// because every integer is also a valid `index_addr` displacement in
+/// contiguous storage.
+enum SILMemoryProjection: Equatable, Hashable {
+  /// A tuple, struct, enum-payload or box-payload position whose value facts
+  /// are seeded from aggregate elements.
+  case element(Int)
+  /// A statically known displacement in contiguous same-element storage.
+  case indexed(Int)
+  /// A statically known pack component. Pack component indices have their own
+  /// type identity in SIL and never denote numbered aggregate fields.
+  case packComponent(Int)
+}
+
 /// One exact local-memory location. `root` is the SSA value that created the
 /// allocation (or the address-producing operation for a box projection), and
-/// `projection` is the static chain of tuple/struct element indices within
-/// that allocation. Keeping the chain exact is what prevents a store to one
-/// stored property from laundering or destroying the provenance of its
-/// siblings while still treating dynamic or unknown projections as the whole
-/// object.
+/// `projection` is the static chain of positions within that allocation.
+/// Keeping the chain exact is what prevents a store to one stored property
+/// from laundering or destroying the provenance of its siblings. A dynamic
+/// element projection is not an exact location at all: marking it dynamic
+/// keeps the root identity needed for conservative invalidation without
+/// pretending that two separately computed indices name the same slot or that
+/// one of them names the allocation root.
 struct SILMemoryLocation: Equatable, Hashable {
   var root: Int
-  var projection: [Int] = []
+  var projection: [SILMemoryProjection] = []
+  var isDynamic = false
 
   init(root: Int) { self.root = root }
 
   func projected(_ element: Int) -> SILMemoryLocation {
     var result = self
-    result.projection.append(element)
+    result.projection.append(.element(element))
+    return result
+  }
+
+  func projectedIndex(_ element: Int) -> SILMemoryLocation {
+    var result = self
+    result.projection.append(.indexed(element))
+    return result
+  }
+
+  func projectedPackComponent(_ component: Int) -> SILMemoryLocation {
+    var result = self
+    result.projection.append(.packComponent(component))
+    return result
+  }
+
+  func dynamicProjection() -> SILMemoryLocation {
+    var result = self
+    result.isDynamic = true
     return result
   }
 
   func contains(_ other: SILMemoryLocation) -> Bool {
-    root == other.root && projection.count <= other.projection.count
+    root == other.root && isDynamic == other.isDynamic
+      && projection.count <= other.projection.count
       && other.projection.starts(with: projection)
   }
 }
@@ -1175,15 +1212,23 @@ struct SILParser {
       var value = 0
       var any = false
       while cursor < end, text.bytes[cursor] >= 0x30, text.bytes[cursor] <= 0x39 {
-        value = value * 10 + Int(text.bytes[cursor] - 0x30)
+        let (multiplied, multiplicationOverflow) = value.multipliedReportingOverflow(by: 10)
+        let (added, additionOverflow) = multiplied.addingReportingOverflow(
+          Int(text.bytes[cursor] - 0x30))
+        guard !multiplicationOverflow, !additionOverflow else { return nil }
+        value = added
         cursor += 1
         any = true
       }
-      return any ? value : nil
+      guard any, cursor == end else { return nil }
+      return value
     }
     /// Parse an integer literal in the bounded source range. SIL uses Swift's
     /// integer literal spelling, including radix prefixes and underscores as
-    /// digit separators; both are spelling rather than separate values.
+    /// digit separators; both are spelling rather than separate values. Values
+    /// outside the host `Int` range and digits outside the spelled radix are
+    /// not truncated into smaller layout facts: the instruction simply has no
+    /// exact integer evidence.
     func integerLiteral(in range: Range<Int>) -> Int? {
       var cursor = range.lowerBound
       var negative = false
@@ -1224,12 +1269,17 @@ struct SILParser {
           break
         }
         guard digit < base else { break }
-        value = value * base + digit
+        let (multiplied, multiplicationOverflow) = value.multipliedReportingOverflow(by: base)
+        let (added, additionOverflow) = negative
+          ? multiplied.subtractingReportingOverflow(digit)
+          : multiplied.addingReportingOverflow(digit)
+        guard !multiplicationOverflow, !additionOverflow else { return nil }
+        value = added
         any = true
         cursor += 1
       }
-      guard any else { return nil }
-      return negative ? -value : value
+      guard any, cursor == range.upperBound else { return nil }
+      return value
     }
 
     /// Whether the pointee type spelled by a `load` is itself a noescape
@@ -1268,14 +1318,6 @@ struct SILParser {
       let root = SILMemoryLocation(root: id)
       return memoryContents[root] != nil ? root : nil
     }
-    /// Pack components use negative projection labels so a flattened dynamic
-    /// pack element can never collide with the non-negative field and tuple
-    /// positions used by static aggregate projections. The labels need only be
-    /// stable identity: SIL pack indices already carry the type equality that
-    /// makes two uses denote the same element.
-    func packProjection(_ component: Int) -> Int {
-      -1 - component
-    }
     /// If this instruction's first operand is a local address, make every
     /// result an alias of the same slot. Access operations and address-carrying
     /// ownership operations share this path; value-carrying operations simply
@@ -1293,6 +1335,7 @@ struct SILParser {
     /// evidence at the requested location is newer overwrite evidence and
     /// deliberately blocks that reconstruction.
     func storedValue(at base: SILMemoryLocation) -> SILValue? {
+      guard !base.isDynamic else { return nil }
       if case .some(.value(let stored)) = memoryContents[base] { return stored }
       guard memoryContents[base] == nil, !base.projection.isEmpty else { return nil }
       var ancestorLength = base.projection.count - 1
@@ -1387,9 +1430,18 @@ struct SILParser {
       }
     }
 
-    func projectedValue(_ value: SILValue, projection: [Int]) -> SILValue? {
+    func projectedValue(_ value: SILValue, projection: [SILMemoryProjection]) -> SILValue? {
       var result = value
-      for element in projection {
+      for step in projection {
+        let element: Int
+        switch step {
+        case .element(let position), .packComponent(let position):
+          element = position
+        case .indexed:
+          // Contiguous-storage arithmetic is not aggregate structure: even a
+          // literal displacement does not identify a tuple or struct element.
+          return nil
+        }
         guard let elements = result.elements, element >= 0, element < elements.count else {
           return nil
         }
@@ -1404,6 +1456,7 @@ struct SILParser {
     /// provenance behind; the overwrite path below invalidates or replaces
     /// every overlapping child before this seeding runs.
     func seedMemory(at location: SILMemoryLocation, source: SILValue) {
+      guard !location.isDynamic else { return }
       memoryContents[location] = mergedSILMemoryStore(
         memoryContents[location] ?? .uninitialized, source: source)
       if let elements = source.elements {
@@ -1433,6 +1486,15 @@ struct SILParser {
     /// overwritten too; scalar stores make them opaque, while aggregate stores
     /// replace the exact positions their elements name.
     func storeMemory(_ source: SILValue, to destination: SILMemoryLocation) {
+      // A store through a dynamically computed element address may overlap
+      // any element of the allocation. It cannot seed the allocation root as
+      // exact provenance: a different dynamic index may denote disjoint
+      // storage, while the same textual root is only the base of the indexed
+      // storage. Conservatively invalidate every exact slot and seed nothing.
+      guard !destination.isDynamic else {
+        invalidateMemory(root: destination.root)
+        return
+      }
       conflictBorrowState(inside: destination)
       for location in Array(memoryContents.keys)
       where location.root == destination.root && location != destination
@@ -1452,6 +1514,13 @@ struct SILParser {
     /// fields live; ancestors are overlapped by the destruction and therefore
     /// lose exact whole-aggregate provenance.
     func destroyMemory(at location: SILMemoryLocation) {
+      // Destruction through a dynamic element projection may overlap any
+      // element. It is not destruction of the allocation root, but no exact
+      // fact anywhere in that indexed storage may survive unexamined.
+      guard !location.isDynamic else {
+        invalidateMemory(root: location.root)
+        return
+      }
       removeBorrowState(inside: location)
       for child in Array(memoryContents.keys)
       where child.root == location.root && child != location && location.contains(child)
@@ -1605,30 +1674,38 @@ struct SILParser {
           // Copying memory copies the whole addressed object, including exact
           // child slots. Snapshot the source facts first because overlapping
           // source and destination roots must not turn the copy into a mutation
-          // of the array being copied. A source outside the local model is
-          // opaque memory and therefore contributes an unknown alternative.
-          let sourceFacts = source.map { root in
-            Array(memoryContents).filter { root.contains($0.key) }
-          } ?? []
-          switch source.map({ memoryContents[$0] ?? .unknown }) ?? .unknown {
-          case .value(let sourceValue):
-            storeMemory(sourceValue, to: destination)
-          case .uninitialized, .unknown:
-            // A copy on one control-flow path does not erase a provenance-bearing
-            // value that reaches the same join on another path. Keep that value
-            // as an alternative beside the opaque copied bytes.
-            mergeOpaqueMemory(at: destination)
-          }
-          if let source {
-            for (sourceLocation, content) in sourceFacts where sourceLocation != source {
-              var target = destination
-              target.projection.append(
-                contentsOf: sourceLocation.projection.dropFirst(source.projection.count))
-              switch content {
-              case .value(let copied):
-                seedMemory(at: target, source: copied)
-              case .uninitialized, .unknown:
-                mergeOpaqueMemory(at: target)
+          // of the array being copied. A source outside the local model or a
+          // dynamic element projection is opaque memory and therefore
+          // contributes an unknown alternative. A dynamic destination may
+          // overlap any element of its allocation, so it is invalidation
+          // evidence rather than exact copied provenance.
+          let exactSource = source.flatMap { $0.isDynamic ? nil : $0 }
+          if destination.isDynamic {
+            invalidateMemory(root: destination.root)
+          } else {
+            let sourceFacts = exactSource.map { root in
+              Array(memoryContents).filter { root.contains($0.key) }
+            } ?? []
+            switch exactSource.map({ memoryContents[$0] ?? .unknown }) ?? .unknown {
+            case .value(let sourceValue):
+              storeMemory(sourceValue, to: destination)
+            case .uninitialized, .unknown:
+              // A copy on one control-flow path does not erase a provenance-bearing
+              // value that reaches the same join on another path. Keep that value
+              // as an alternative beside the opaque copied bytes.
+              mergeOpaqueMemory(at: destination)
+            }
+            if let exactSource {
+              for (sourceLocation, content) in sourceFacts where sourceLocation != exactSource {
+                var target = destination
+                target.projection.append(
+                  contentsOf: sourceLocation.projection.dropFirst(exactSource.projection.count))
+                switch content {
+                case .value(let copied):
+                  seedMemory(at: target, source: copied)
+                case .uninitialized, .unknown:
+                  mergeOpaqueMemory(at: target)
+                }
               }
             }
           }
@@ -1826,10 +1903,12 @@ struct SILParser {
     case "begin_access", "begin_unpaired_access", "unchecked_addr_cast", "struct_element_addr",
       "tuple_element_addr", "index_addr", "tail_addr", "tuple_pack_element_addr",
       "vector_base_addr":
-      // Static element projections name exact child slots. Dynamic indices,
-      // pack element selection, tail allocation and vector element projection
-      // conservatively alias the whole object rather than inventing an
-      // element position.
+      // Static element projections name exact child slots. A dynamically
+      // computed index is not the allocation root and cannot be unioned with
+      // it: two different dynamic indices may either alias or denote disjoint
+      // elements. Such a projection carries only root identity, so a write
+      // through it invalidates the allocation conservatively while a read
+      // through it has no exact stored value.
       // `index_addr` interposes the base type before its index operand, so
       // the ordinary first-type boundary would hide the index. The other
       // projections place all SSA operands before that boundary.
@@ -1839,36 +1918,49 @@ struct SILParser {
       let operandPosition = opcode == "tuple_pack_element_addr" ? 1 : 0
       if operands.count > operandPosition, let base = memoryBase(of: operands[operandPosition]) {
         var target = base
-        if opcode == "struct_element_addr", let field = structFieldIndex(in: text) {
-          target = base.projected(field)
-        } else if opcode == "tuple_element_addr", let field = trailingPositionalIndex() {
-          target = base.projected(field)
-        } else if opcode == "index_addr", operands.count >= 2,
-          let element = values[operands[1]]?.integerValue
-        {
-          // `index_addr` is defined only for contiguous same-element storage,
-          // so a literal builtin index is an exact positional child projection
-          // rather than a dynamic alias of the whole object.
-          target = base.projected(element)
-        } else if opcode == "tuple_pack_element_addr", let index = operands.first,
-          let component = values[index]?.integerValue
-        {
-          target = base.projected(packProjection(component))
+        if opcode == "struct_element_addr" {
+          if let field = structFieldIndex(in: text) {
+            target = base.projected(field)
+          } else {
+            target = base.dynamicProjection()
+          }
+        } else if opcode == "tuple_element_addr" {
+          if let field = trailingPositionalIndex() {
+            target = base.projected(field)
+          } else {
+            target = base.dynamicProjection()
+          }
+        } else if opcode == "index_addr" {
+          if operands.count >= 2, let element = values[operands[1]]?.integerValue {
+            // `index_addr` is defined only for contiguous same-element storage,
+            // so a literal builtin index is an exact positional child projection.
+            target = base.projectedIndex(element)
+          } else {
+            target = base.dynamicProjection()
+          }
+        } else if opcode == "tuple_pack_element_addr" {
+          if let index = operands.first, let component = values[index]?.integerValue {
+            target = base.projectedPackComponent(component)
+          } else {
+            target = base.dynamicProjection()
+          }
+        } else if opcode == "tail_addr" || opcode == "vector_base_addr" {
+          target = base.dynamicProjection()
         }
         for result in results { memoryBases[result] = target }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "pack_element_get":
-      // A scalar pack index names exactly one component. Negative projection
-      // labels keep that component distinct from static tuple fields even when
-      // the pack is induced by a tuple type. A dynamic index cannot be unioned
-      // as an address identity, so it aliases the whole pack and fails closed
-      // for element provenance while still participating in escape writes.
+      // A scalar pack index names exactly one component. The projection kind
+      // keeps that component distinct from indexed contiguous storage even
+      // when their integer positions happen to compare equal. A dynamic index
+      // cannot be unioned as an address identity; it carries only the root
+      // invalidation identity and no exact contents.
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       if ids.count >= 2, let base = memoryBase(of: ids[1]) {
-        var target = base
+        var target = base.dynamicProjection()
         if let component = values[ids[0]]?.integerValue {
-          target = base.projected(packProjection(component))
+          target = base.projectedPackComponent(component)
         }
         for result in results { memoryBases[result] = target }
       }
@@ -1881,15 +1973,23 @@ struct SILParser {
       let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
       if ids.count >= 3, let base = memoryBase(of: ids[2]) {
-        if let escaped = memoryBase(of: ids[0]) { invalidateMemory(root: escaped.root) }
-        let source = values[ids[0]] ?? SILValue(origin: .unknown, noEscape: false)
+        // SIL's first operand is the address of the value being placed in
+        // the pack, not the value SSA node itself. Read through that address
+        // when it is local; the instruction copies the pointed-to value and
+        // does not make the source address itself escape. Foreign memory is
+        // opaque and therefore contributes no provenance.
+        var source = SILValue(origin: .unknown, noEscape: false)
+        if let sourceAddress = memoryBase(of: ids[0]), let stored = storedValue(at: sourceAddress) {
+          source = stored
+        }
         if let component = values[ids[1]]?.integerValue {
-          storeMemory(source, to: base.projected(packProjection(component)))
+          storeMemory(source, to: base.projectedPackComponent(component))
         } else {
           // A dynamic index writes one component the fragment cannot name.
-          // Treating the pack root as overwritten is deliberately coarse: no
-          // later exact component read may assume the write did not select it.
-          storeMemory(source, to: base)
+          // That write may overlap any exact component but is not a write of
+          // the pack root as one scalar value, so it invalidates the pack
+          // without transferring the written value to the root.
+          storeMemory(source, to: base.dynamicProjection())
         }
       }
     case "destroy_addr":
@@ -1919,13 +2019,27 @@ struct SILParser {
       // conflicting write or an escape makes it unknowable.
       let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
       let operands = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
-      if operands.count >= 2, let borrow = memoryBase(of: operands[0]),
-        let target = memoryBase(of: operands[1])
-      {
-        writeBorrowTarget(target, to: borrow)
-        // The borrow object itself carries no function-body provenance the
-        // context proof can use; only its exact target identity matters.
-        memoryContents[borrow] = .unknown
+      if operands.count >= 2, let borrow = memoryBase(of: operands[0]) {
+        if borrow.isDynamic {
+          // The borrow cell itself is behind an indexed projection. Writing
+          // it may overlap any element of its allocation, so no exact borrow
+          // or value fact in that allocation survives.
+          invalidateMemory(root: borrow.root)
+        } else {
+          // The borrow object itself carries no function-body provenance the
+          // context proof can use; only its exact target identity matters.
+          memoryContents[borrow] = .unknown
+          if let target = memoryBase(of: operands[1]), !target.isDynamic {
+            writeBorrowTarget(target, to: borrow)
+          } else {
+            // A foreign or dynamically computed target is an address the
+            // checker cannot name exactly. Do not leave an older target in
+            // place: this initialization may replace it on the paths that
+            // reach a later dereference.
+            borrowTargets.removeValue(forKey: borrow)
+            conflictedBorrowTargets.insert(borrow)
+          }
+        }
       }
     case "dereference_borrow_addr":
       // This form reads the borrow indirectly from memory. Only one exact

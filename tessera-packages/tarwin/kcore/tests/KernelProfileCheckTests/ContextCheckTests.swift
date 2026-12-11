@@ -2667,16 +2667,53 @@ private func closureMemoryModule(
     %1 = scalar_pack_index 0 of $Pack{@noescape @callee_guaranteed () -> ()}, loc "p.swift":12:7, scope 4
     %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "p.swift":12:24, scope 4
     %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "p.swift":12:24, scope 4
-    pack_element_set %3 : $@noescape @callee_guaranteed () -> () into %1 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "p.swift":12:7, scope 4
+    %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "p.swift":12:8, scope 4
+    store %3 to %8 : $*@noescape @callee_guaranteed () -> (), loc "p.swift":12:8, scope 4
+    pack_element_set %8 : $*@noescape @callee_guaranteed () -> () into %1 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "p.swift":12:7, scope 4
     %4 = pack_element_get %1 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()} as $*@noescape @callee_guaranteed () -> (), loc "p.swift":13:14, scope 4
     %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "p.swift":13:14, scope 4
     %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "p.swift":13:3, scope 4
     %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "p.swift":13:3, scope 4
+    dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "p.swift":15:1, scope 4
     dealloc_pack %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "p.swift":15:1, scope 4
   """)
   #expect(
     check(sil) == [
       "p.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// A dynamic pack index likewise is not the pack root. The write may overlap
+/// any component and the read may select a different one, so exact closure
+/// provenance cannot cross between two dynamic projections even though both
+/// use the same pack allocation.
+@Test func dynamicPackElementDoesNotLaunderStoredClosureProvenance() {
+  let sil = closureMemoryModule(file: "dp.swift", callerBody: """
+    %0 = alloc_pack $Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":12:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "dp.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "dp.swift":12:24, scope 4
+    %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "dp.swift":12:8, scope 4
+    store %3 to %8 : $*@noescape @callee_guaranteed () -> (), loc "dp.swift":12:8, scope 4
+    %20 = integer_literal $Builtin.Word, 0, loc "dp.swift":12:30, scope 4
+    %21 = integer_literal $Builtin.Word, 1, loc "dp.swift":12:34, scope 4
+    %22 = select_value %20 : $Builtin.Word, case 0: %20, default %21 : $Builtin.Word, loc "dp.swift":12:38, scope 4
+    %30 = dynamic_pack_index %22 of $Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":12:40, scope 4
+    pack_element_set %8 : $*@noescape @callee_guaranteed () -> () into %30 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":12:7, scope 4
+    %23 = integer_literal $Builtin.Word, 0, loc "dp.swift":13:30, scope 4
+    %24 = integer_literal $Builtin.Word, 1, loc "dp.swift":13:34, scope 4
+    %25 = select_value %23 : $Builtin.Word, case 0: %23, default %24 : $Builtin.Word, loc "dp.swift":13:38, scope 4
+    %31 = dynamic_pack_index %25 of $Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":13:40, scope 4
+    %4 = pack_element_get %31 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()} as $*@noescape @callee_guaranteed () -> (), loc "dp.swift":13:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "dp.swift":13:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dp.swift":14:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dp.swift":14:3, scope 4
+    dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "dp.swift":15:1, scope 4
+    dealloc_pack %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "dp.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "dp.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
     ])
 }
 
@@ -2728,6 +2765,156 @@ private func closureMemoryModule(
   #expect(
     check(sil) == [
       "m.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// Dynamic contiguous-storage indices are may-alias evidence, not exact
+/// aliases of the allocation root. Even when two index computations have the
+/// same shape, their distinct SSA values may name different elements at run
+/// time; a closure written through one must not become the provenance of a
+/// load through the other.
+@Test func dynamicIndexAddressDoesNotLaunderStoredClosureProvenance() {
+  let sil = closureMemoryModule(file: "dyn.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "dyn.swift":12:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "dyn.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "dyn.swift":12:24, scope 4
+    %20 = integer_literal $Builtin.Int64, 0, loc "dyn.swift":12:30, scope 4
+    %21 = integer_literal $Builtin.Int64, 1, loc "dyn.swift":12:34, scope 4
+    %22 = select_value %20 : $Builtin.Int64, case 0: %20, default %21 : $Builtin.Int64, loc "dyn.swift":12:38, scope 4
+    %4 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %22 : $Builtin.Int64, loc "dyn.swift":12:7, scope 4
+    store %3 to %4 : $*@noescape @callee_guaranteed () -> (), loc "dyn.swift":12:7, scope 4
+    %23 = integer_literal $Builtin.Int64, 0, loc "dyn.swift":13:30, scope 4
+    %24 = integer_literal $Builtin.Int64, 1, loc "dyn.swift":13:34, scope 4
+    %25 = select_value %23 : $Builtin.Int64, case 0: %23, default %24 : $Builtin.Int64, loc "dyn.swift":13:38, scope 4
+    %5 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %25 : $Builtin.Int64, loc "dyn.swift":13:14, scope 4
+    %6 = load %5 : $*@noescape @callee_guaranteed () -> (), loc "dyn.swift":13:14, scope 4
+    %7 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dyn.swift":14:3, scope 4
+    %8 = apply %7(%6) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dyn.swift":14:3, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "dyn.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "dyn.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "dyn.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
+    ])
+}
+
+/// An integer literal outside the host layout-index range is not truncated
+/// into a smaller exact position. The indexed projection remains dynamic
+/// evidence, so the checker neither traps while parsing the literal nor
+/// launder provenance through it.
+@Test func outOfRangeIndexLiteralFailsClosedWithoutTruncation() {
+  let sil = closureMemoryModule(file: "big.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "big.swift":12:7, scope 4
+    %1 = integer_literal $Builtin.Int64, 9223372036854775808, loc "big.swift":12:30, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "big.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "big.swift":12:24, scope 4
+    %4 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %1 : $Builtin.Int64, loc "big.swift":12:7, scope 4
+    store %3 to %4 : $*@noescape @callee_guaranteed () -> (), loc "big.swift":12:7, scope 4
+    %5 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %1 : $Builtin.Int64, loc "big.swift":13:14, scope 4
+    %6 = load %5 : $*@noescape @callee_guaranteed () -> (), loc "big.swift":13:14, scope 4
+    %7 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "big.swift":14:3, scope 4
+    %8 = apply %7(%6) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "big.swift":14:3, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "big.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "big.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "big.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
+    ])
+}
+
+/// Two different targets written to one memory-resident borrow are not a
+/// bounded union of addresses. Choosing either one would invent aliasing
+/// evidence, so the conflicting cell dereferences as an opaque address.
+@Test func conflictingMemoryResidentBorrowTargetsFailClosed() {
+  let sil = closureMemoryModule(file: "cb.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "cb.swift":12:7, scope 4
+    %1 = alloc_stack $Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "cb.swift":12:7, scope 4
+    %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "cb.swift":12:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "cb.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "cb.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "cb.swift":12:7, scope 4
+    init_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()> with %0 : $*@noescape @callee_guaranteed () -> (), loc "cb.swift":13:7, scope 4
+    init_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()> with %8 : $*@noescape @callee_guaranteed () -> (), loc "cb.swift":13:8, scope 4
+    %4 = dereference_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "cb.swift":14:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "cb.swift":14:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "cb.swift":14:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "cb.swift":14:3, scope 4
+    dealloc_stack %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "cb.swift":15:1, scope 4
+    dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "cb.swift":15:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "cb.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "cb.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "cb.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
+    ])
+}
+
+/// A dynamically computed borrow target is not an exact target even when the
+/// computation may sometimes select the same storage. Reinitializing the cell
+/// with it must erase the older exact target rather than preserving or merging
+/// incompatible address identities.
+@Test func dynamicMemoryResidentBorrowTargetFailsClosed() {
+  let sil = closureMemoryModule(file: "db.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "db.swift":12:7, scope 4
+    %1 = alloc_stack $Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "db.swift":12:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "db.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "db.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":12:7, scope 4
+    init_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()> with %0 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":13:7, scope 4
+    %20 = integer_literal $Builtin.Int64, 0, loc "db.swift":13:30, scope 4
+    %21 = integer_literal $Builtin.Int64, 1, loc "db.swift":13:34, scope 4
+    %22 = select_value %20 : $Builtin.Int64, case 0: %20, default %21 : $Builtin.Int64, loc "db.swift":13:38, scope 4
+    %23 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %22 : $Builtin.Int64, loc "db.swift":13:40, scope 4
+    init_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()> with %23 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":13:8, scope 4
+    %4 = dereference_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "db.swift":14:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":14:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "db.swift":14:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "db.swift":14:3, scope 4
+    dealloc_stack %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "db.swift":15:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "db.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "db.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
+    ])
+}
+
+/// Passing a memory-resident borrow cell to opaque code can reinitialize it.
+/// The old target is not evidence after that escape, and because a later
+/// explicit initialization may or may not dominate the dereference the cell
+/// remains conflicted rather than optimistically recovering either target.
+@Test func escapedMemoryResidentBorrowFailsClosed() {
+  let sil = closureMemoryModule(file: "eb.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "eb.swift":12:7, scope 4
+    %1 = alloc_stack $Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "eb.swift":12:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "eb.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "eb.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "eb.swift":12:7, scope 4
+    init_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()> with %0 : $*@noescape @callee_guaranteed () -> (), loc "eb.swift":13:7, scope 4
+    %8 = function_ref @$s1M11opaqueWriteyyxXEF : $@convention(thin) ($*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>) -> (), loc "eb.swift":13:9, scope 4
+    %9 = apply %8(%1) : $@convention(thin) ($*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>) -> (), loc "eb.swift":13:9, scope 4
+    %4 = dereference_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "eb.swift":14:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "eb.swift":14:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "eb.swift":14:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "eb.swift":14:3, scope 4
+    dealloc_stack %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "eb.swift":15:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "eb.swift":15:1, scope 4
+  """, extraDeclarations: """
+  // opaqueWrite(_:), loc "eb.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11opaqueWriteyyxXEF : $@convention(thin) ($*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>) -> () {
+  bb0(%0 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>):
+    %1 = tuple (), loc "eb.swift":23:1, scope 8
+    return %1, loc "eb.swift":23:1, scope 8
+  } // end sil function '$s1M11opaqueWriteyyxXEF'
+  """)
+  #expect(
+    check(sil) == [
+      "eb.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "eb.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
     ])
 }
 

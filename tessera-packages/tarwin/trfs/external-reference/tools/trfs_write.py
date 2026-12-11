@@ -465,6 +465,8 @@ class Writer:
     def write_page(self, obj, page, content):
         if not 1 <= len(content) <= SECTOR:
             raise WriteError("a page write is 1…4096 bytes")
+        if page < 0 or page > (MASK64 - len(content)) // SECTOR:
+            raise WriteError("page write exceeds the representable byte space")
         inode = self._require_file(self.state, obj)
         post = self.state.copy()
         sector = bytes(content) + bytes(SECTOR - len(content))
@@ -575,34 +577,52 @@ class Writer:
         final = record_spec(destination_parent, 0, child, 1, name=destination)
         self.commit(pre, post, final)
 
+    def resize(self, obj, length):
+        """Resize a file, growing sparsely or truncating under one anchor.
+
+        Growth publishes only the inode's new length: every uncovered page is
+        the format's canonical hole, while backing already preallocated beyond
+        EOF becomes visible exactly where the new length covers it.  Shrinking
+        is the truncate operation below.  Repeating the current length is
+        already in its final state and publishes no transaction.
+        """
+        inode = self._require_file(self.state, obj)
+        if not 0 <= length <= MASK64:
+            raise WriteError("file length is outside the representable byte space")
+        old_length = inode["value"]
+        if length == old_length:
+            return
+        post = self.state.copy()
+        pre = []
+        cursor = self.tail
+        if length < old_length:
+            first_removed = (length + SECTOR - 1) // SECTOR
+            if length % SECTOR:
+                partial = length // SECTOR
+                old = post.pages.get((obj, partial))
+                if old is not None:
+                    start = old[0] * SECTOR
+                    sector = bytearray(self.data[start:start + SECTOR])
+                    sector[length % SECTOR:] = bytes(SECTOR - length % SECTOR)
+                    sector = bytes(sector)
+                    blob = (cursor, sha256(sector))
+                    pre.append(("raw", sector))
+                    cursor += 1
+                    pre.append(("record", record_spec(obj, partial, 0, 3, blob=blob)))
+                    post.pages[(obj, partial)] = blob
+            for page_obj, page in list(post.pages):
+                if page_obj == obj and page >= first_removed:
+                    del post.pages[(page_obj, page)]
+            pre.append(("record", record_spec(obj, first_removed, 0, 4)))
+        post.inodes[obj]["value"] = length
+        final = record_spec(obj, 0, length, 2, subtype=1)
+        self.commit(pre, post, final)
+
     def truncate(self, obj, length):
         inode = self._require_file(self.state, obj)
         if length > inode["value"]:
             raise WriteError("truncate does not grow")
-        post = self.state.copy()
-        first_removed = (length + SECTOR - 1) // SECTOR
-        pre = []
-        cursor = self.tail
-        if length % SECTOR:
-            partial = length // SECTOR
-            old = post.pages.get((obj, partial))
-            if old is not None:
-                start = old[0] * SECTOR
-                sector = bytearray(self.data[start:start + SECTOR])
-                sector[length % SECTOR:] = bytes(SECTOR - length % SECTOR)
-                sector = bytes(sector)
-                blob = (cursor, sha256(sector))
-                pre.append(("raw", sector))
-                cursor += 1
-                pre.append(("record", record_spec(obj, partial, 0, 3, blob=blob)))
-                post.pages[(obj, partial)] = blob
-        for page_obj, page in list(post.pages):
-            if page_obj == obj and page >= first_removed:
-                del post.pages[(page_obj, page)]
-        pre.append(("record", record_spec(obj, first_removed, 0, 4)))
-        post.inodes[obj]["value"] = length
-        final = record_spec(obj, 0, length, 2, subtype=1)
-        self.commit(pre, post, final)
+        self.resize(obj, length)
 
     def clone_file(self, source, destination):
         source_inode = self._require_file(self.state, source)
@@ -882,13 +902,47 @@ def scenario_allocate():
     return writer
 
 
+def boundary_pattern(index, seed):
+    return (index * seed + index // 7 + seed * 19) & 0xff
+
+
+def scenario_boundary():
+    """Write sparse resize growth and the last representable byte page.
+
+    `hole.bin` grows directly to `UInt64.max` without publishing backing, so
+    its final partial page is a hole whose 4,095 readable bytes are canonical
+    zeros.  `edge.bin` grows to the same length and then backs both page zero
+    and the boundary page; the boundary write is exactly 4,095 bytes because
+    `UInt64.max` is the greatest representable byte length and a full final
+    page would end one past it.  `backing.bin` first receives zero-page
+    backing beyond its EOF through preallocation, then grows over pages one
+    and two.  That backing becomes visible zeros without a data write, while
+    page three remains mapped but invisible beyond the new EOF.
+    """
+    writer = Writer(192)
+    directory = writer.create(1, b"boundary", "directory")
+    hole = writer.create(directory, b"hole.bin", "file")
+    writer.resize(hole, MASK64)
+    edge = writer.create(directory, b"edge.bin", "file")
+    writer.resize(edge, MASK64)
+    writer.write_page(edge, 0, bytes(boundary_pattern(i, 3) for i in range(SECTOR)))
+    writer.write_page(
+        edge, MASK64 // SECTOR,
+        bytes(boundary_pattern(i, 5) for i in range(SECTOR - 1)))
+    backing = writer.create(directory, b"backing.bin", "file")
+    writer.write_page(backing, 0, bytes(boundary_pattern(i, 7) for i in range(SECTOR)))
+    writer.allocate(backing, 0, 3)
+    writer.resize(backing, 3 * SECTOR)
+    return writer
+
+
 def write_corpus(directory):
     os.makedirs(directory, exist_ok=True)
     rows = []
     for name, make in (
         ("namespace.img", scenario_namespace), ("wide.img", scenario_wide),
         ("branch.img", scenario_branch), ("chain.img", scenario_chain),
-        ("allocate.img", scenario_allocate),
+        ("allocate.img", scenario_allocate), ("boundary.img", scenario_boundary),
     ):
         writer = make()
         path = os.path.join(directory, name)

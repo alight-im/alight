@@ -118,9 +118,11 @@ public struct VerifiedProbeKernelIntegration<
   /// integration carries canonical boot meter evidence the source must name
   /// that exact object. Failure is closed before the image is entered: a
   /// zero-reading or mismatched meter can never make the signed instruction
-  /// bound vacuous. The cost is independent of probe, hook and attachment
-  /// populations; the admission query itself is the meter bitset's constant
-  /// count comparison.
+  /// bound vacuous. Such a pre-entry refusal is still a failed hit at the
+  /// armed point and increments the point's failure counter without making
+  /// the hit in-flight or evaluating its hook context. The cost is
+  /// independent of probe, hook and attachment populations; the admission
+  /// query itself is the meter bitset's constant count comparison.
   @inlinable @inline(__always)
   public func meteredHit(
     point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
@@ -137,7 +139,10 @@ public struct VerifiedProbeKernelIntegration<
     guard meterSource.cpus == policyCPUs,
       exactEvidence, meterSource.admissionArmed,
       let firstSample = meterSource.read(cpu: cpu)
-    else { return .budgetExceeded }
+    else {
+      unsafe point.pointee.recordFailedHit()
+      return .budgetExceeded
+    }
     var firstUse = firstSample as UInt64?
     return unsafe hit(
       point: point, cpu: cpu, context: context,

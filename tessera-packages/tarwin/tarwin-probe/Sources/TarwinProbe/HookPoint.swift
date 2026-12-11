@@ -104,7 +104,7 @@ public struct ProbeHookPoint: ~Copyable, Sendable {
   @usableFromInline let published = Atomic<UInt64>(0)
   /// Signed worst-case instruction count of the published image.
   @usableFromInline let bound = Atomic<UInt64>(0)
-  /// Hits whose probe exceeded its bound or returned no acceptable verdict.
+  /// Hits rejected for context, cost, verdict or composition evidence.
   @usableFromInline let failed = Atomic<UInt64>(0)
   @usableFromInline let shards: InlineArray<8, ProbeHitShard>
 
@@ -126,6 +126,15 @@ public struct ProbeHookPoint: ~Copyable, Sendable {
   /// Failing hits since boot; the attaching service reads it to notice a
   /// probe whose hits are being rejected.
   public var failureCount: UInt64 { failed.load(ordering: .relaxed) }
+
+  /// Count one hit rejected by the kernel integration before an image could
+  /// be entered. The dispatcher increments the same counter for failures it
+  /// observes; composition failures such as absent meter evidence are still
+  /// failed hits at an armed point even though no image entry is safe.
+  @inlinable @inline(__always)
+  public borrowing func recordFailedHit() {
+    failed.wrappingAdd(1, ordering: .relaxed)
+  }
 
   /// Attach step one: take the point for `image`. Fails while another image
   /// is armed or still draining, so two probes never share a point and a new

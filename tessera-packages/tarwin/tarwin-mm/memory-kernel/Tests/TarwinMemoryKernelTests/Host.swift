@@ -241,6 +241,157 @@ typealias HostTables = DirectMapTableMemory<
 >
 typealias HostTranslations = KernelTranslationSpace<PlainFormat, HostTables>
 
+
+/// A bounded in-memory file pager for kernel-memory integration tests. The
+/// memory manager sees real page-aligned lease storage because the lease's
+/// physical value is the page allocation's own host address; the pager owns
+/// versioned source bytes, lease cardinality and writeback, while TarwinMM
+/// owns when a lease may be installed, upgraded, retained or released.
+final class TestFilePager: @unchecked Sendable {
+  struct Backing {
+    var bytes: [UInt8]
+  }
+
+  private struct PageKey: Hashable {
+    let object: UInt64
+    let page: UInt64
+  }
+
+  private struct Page {
+    let object: UInt64
+    let offset: UInt64
+    var storage: UnsafeMutableRawBufferPointer
+    var validBytes: Int
+    var readLeases = 0
+    var writeLease = false
+  }
+
+  private struct Lease {
+    let page: Int
+    var writable: Bool
+  }
+
+  private var files: [UInt64: Backing] = [:]
+  private var pages: [PageKey: Int] = [:]
+  private var storage: [Page] = []
+  private var leases: [UInt64: Lease] = [:]
+  private var nextToken: UInt64 = 1
+  private(set) var pins = 0
+  private(set) var upgrades = 0
+  private(set) var unpins: [(token: UInt64, dirty: Bool)] = []
+  private(set) var writebacks: [(object: UInt64, offset: UInt64, bytes: Int)] = []
+
+  init(object: UInt64, bytes: [UInt8]) {
+    files[object] = Backing(bytes: bytes)
+  }
+
+  deinit {
+    for page in storage { page.storage.deallocate() }
+  }
+
+  func backing(object: UInt64) -> MemoryFileBacking? {
+    guard let file = files[object] else { return nil }
+    return MemoryFileBacking(object: object, size: UInt64(file.bytes.count))
+  }
+
+  func byte(object: UInt64, at offset: Int) -> UInt8? {
+    guard let file = files[object], offset >= 0, offset < file.bytes.count else { return nil }
+    return file.bytes[offset]
+  }
+
+  private func pageIndex(object: UInt64, offset: UInt64, validBytes: UInt64, pageBytes: Int) -> Int? {
+    let key = PageKey(object: object, page: offset / UInt64(pageBytes))
+    if let index = pages[key] { return index }
+    guard let file = files[object], offset < UInt64(file.bytes.count),
+      validBytes != 0, validBytes <= UInt64(pageBytes), offset + validBytes <= UInt64(file.bytes.count)
+    else { return nil }
+    let allocation = UnsafeMutableRawBufferPointer.allocate(byteCount: pageBytes, alignment: pageBytes)
+    allocation.initializeMemory(as: UInt8.self, repeating: 0)
+    file.bytes.withUnsafeBytes { source in
+      allocation.copyMemory(from: UnsafeRawBufferPointer(
+        start: source.baseAddress!.advanced(by: Int(offset)), count: Int(validBytes)))
+    }
+    storage.append(Page(
+      object: object, offset: offset, storage: allocation, validBytes: Int(validBytes)))
+    let index = storage.count - 1
+    pages[key] = index
+    return index
+  }
+
+  private func lease(
+    object: UInt64, offset: UInt64, validBytes: UInt64, pageSize: UInt64, write: Bool
+  ) -> FilePageLease {
+    pins += 1
+    guard pageSize <= UInt64(Int.max),
+      let index = pageIndex(
+        object: object, offset: offset, validBytes: validBytes, pageBytes: Int(pageSize))
+    else { return FilePageLease(token: 0, physical: 0) }
+    if write {
+      // A writable pin is the pager's exclusive lease: it cannot coexist
+      // with another lease of the same cache page.
+      guard storage[index].readLeases == 0, !storage[index].writeLease else {
+        return FilePageLease(token: 0, physical: 0)
+      }
+    }
+    let token = nextToken
+    nextToken += 1
+    leases[token] = Lease(page: index, writable: write)
+    if write { storage[index].writeLease = true } else { storage[index].readLeases += 1 }
+    return FilePageLease(
+      token: token, physical: UInt64(UInt(bitPattern: storage[index].storage.baseAddress!)))
+  }
+
+  private func upgrade(_ token: UInt64) -> FilePageLease {
+    upgrades += 1
+    guard var lease = leases[token] else { return FilePageLease(token: 0, physical: 0) }
+    let index = lease.page
+    // The token and frame identity are preserved. Exclusivity is possible
+    // exactly when this read lease is the page's only lease.
+    guard !lease.writable, storage[index].readLeases == 1, !storage[index].writeLease else {
+      return FilePageLease(token: 0, physical: 0)
+    }
+    storage[index].readLeases = 0
+    storage[index].writeLease = true
+    lease.writable = true
+    leases[token] = lease
+    return FilePageLease(
+      token: token, physical: UInt64(UInt(bitPattern: storage[index].storage.baseAddress!)))
+  }
+
+  private func unpin(_ token: UInt64, dirty: Bool) {
+    unpins.append((token, dirty))
+    guard let lease = leases.removeValue(forKey: token) else { return }
+    let index = lease.page
+    if lease.writable { storage[index].writeLease = false } else { storage[index].readLeases -= 1 }
+    guard dirty, lease.writable else { return }
+    let page = storage[index]
+    let object = page.object
+    let offset = Int(page.offset)
+    guard var backing = files[object] else { return }
+    let amount = min(page.validBytes, backing.bytes.count - offset)
+    guard amount > 0 else { return }
+    page.storage.baseAddress!.withMemoryRebound(to: UInt8.self, capacity: amount) { source in
+      for byte in 0..<amount { backing.bytes[offset + byte] = source[byte] }
+    }
+    files[object] = backing
+    writebacks.append((object: object, offset: UInt64(offset), bytes: amount))
+  }
+
+  var pinPage: FilePagePin {
+    { object, offset, validBytes, pageSize, write in
+      self.lease(object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+  }
+
+  var upgradePage: FilePageUpgrade {
+    { token in self.upgrade(token) }
+  }
+
+  var unpinPage: FilePageUnpin {
+    { token, dirty in self.unpin(token, dirty: dirty) }
+  }
+}
+
 /// A kernel's object, task and memory spaces over host allocations, and a
 /// flat buffer standing for every process's user memory.
 final class Host: @unchecked Sendable {
@@ -303,6 +454,8 @@ final class Host: @unchecked Sendable {
   var memoryAccessCollectionSucceeds = true
   /// Processor access-evidence scans attempted by pressure maintenance.
   var memoryAccessCollections = 0
+  /// Optional pager wired into the composition's backing providers.
+  let filePager: TestFilePager?
   /// The fixture's process-wide answer to active user memory tagging. The
   /// copy primitive below ignores the logical tag bits just as tagged-memory
   /// hardware does for address translation, while the memory owner validates
@@ -327,8 +480,9 @@ final class Host: @unchecked Sendable {
     shares: Int = 64, mappingsPerSpace: Int = 16, threads: Int = 8, userWords: Int = 2048,
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
     compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
-    compressedPoolAccounting: CompressedPoolAccounting? = nil
+    compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil
   ) {
+    self.filePager = filePager
     tableFrames = TableFrames(frames: tableFrameCount)
     self.publishes = publishes
     ends = Array(repeating: nil, count: threads)
@@ -394,7 +548,7 @@ final class Host: @unchecked Sendable {
         internalObjects: slab(MemoryComposition.InternalObject.self, objectCount),
         backingProviders: backingProviders(
           compressedSlots: compressedSlotCount, compressedShards: compressedShardCount,
-          compressedPoolAccounting: compressedPoolAccounting)))
+          compressedPoolAccounting: compressedPoolAccounting, filePager: filePager)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
     translations = HostTranslations(
       format: PlainFormat(), frameBase: Host.frameBase, records: translationRecords,
@@ -430,7 +584,7 @@ final class Host: @unchecked Sendable {
   /// the production components over host memory.
   private func backingProviders(
     compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int,
-    compressedPoolAccounting: CompressedPoolAccounting?
+    compressedPoolAccounting: CompressedPoolAccounting?, filePager: TestFilePager?
   ) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
@@ -497,7 +651,8 @@ final class Host: @unchecked Sendable {
         return UnsafeMutableBufferPointer(start: image.baseAddress! + slot * page, count: page)
       },
       matchTable: table.baseAddress!, zstdWorkspace: workspace.baseAddress!,
-      compressedPoolAccounting: compressedPoolAccounting)
+      pinFilePage: filePager?.pinPage, unpinFilePage: filePager?.unpinPage,
+      upgradeFilePage: filePager?.upgradePage, compressedPoolAccounting: compressedPoolAccounting)
   }
 
   /// A page fault of a thread of `process`, as its trap handler takes it.

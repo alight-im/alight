@@ -1,8 +1,27 @@
+import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSyncAdvanced
 
-private final class EdgeQueueRig {
+private final class EdgeResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    result = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return result
+  }
+}
+
+private final class EdgeQueueRig: @unchecked Sendable {
   let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
   let head: UnsafeMutablePointer<Int>
   let tail: UnsafeMutablePointer<Int>
@@ -384,6 +403,66 @@ final class EdgeWaitQueueTests: XCTestCase {
     XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
     XCTAssertEqual(rig.queue.pointee.finish(first, as: .cancelled), .alreadyWoken(44))
     XCTAssertEqual(rig.queue.pointee.finish(second, as: .cancelled), .ended)
+  }
+
+  /// The caller-shaped pause belongs to the short queue gate, not to waiting
+  /// for the edge condition. Wake publication runs inside that gate, so
+  /// contenders started there can enter only through the shaped spinlock
+  /// retry. The same exact edge covers admission and timeout resolution
+  /// without making condition waiting itself a spin.
+  func testQueueGatePauseShapesAdmissionAndFinishContentionOnly() throws {
+    let rig = EdgeQueueRig(capacity: 2)
+    var fastPauses = 0
+    let first = try XCTUnwrap(ticket(rig.queue.pointee.prepare(
+      pause: { fastPauses += 1 },
+      thread: 1, context: 2,
+      sample: { nil })))
+    XCTAssertEqual(fastPauses, 0)
+
+    let admissionPauses = Atomic<Int>(0)
+    let finishPauses = Atomic<Int>(0)
+    let admissionResult = EdgeResultBox<EdgeWaitPrepareResult>()
+    let finishResult = EdgeResultBox<EdgeWaitFinishResult>()
+    let waiter = Thread {
+      admissionResult.store(rig.queue.pointee.prepare(
+        pause: { admissionPauses.wrappingAdd(1, ordering: .relaxed) },
+        thread: 3, context: 4,
+        sample: { nil }))
+    }
+    let timer = Thread {
+      finishResult.store(rig.queue.pointee.finish(
+        pause: { finishPauses.wrappingAdd(1, ordering: .relaxed) },
+        first, as: .timeout))
+    }
+    var observedAdmissionPauseInsideGate = false
+    var observedFinishPauseInsideGate = false
+
+    XCTAssertEqual(
+      rig.queue.pointee.wake(count: 1, snapshot: 91) { wake in
+        XCTAssertEqual(wake.ticket, first)
+        waiter.start()
+        timer.start()
+        var spins = 0
+        while (admissionPauses.load(ordering: .relaxed) == 0
+          || finishPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+        {
+          spins += 1
+        }
+        observedAdmissionPauseInsideGate = admissionPauses.load(ordering: .relaxed) != 0
+        observedFinishPauseInsideGate = finishPauses.load(ordering: .relaxed) != 0
+      },
+      1)
+    while !waiter.isFinished || !timer.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertTrue(observedAdmissionPauseInsideGate)
+    XCTAssertTrue(observedFinishPauseInsideGate)
+    let admitted = try XCTUnwrap(ticket(try XCTUnwrap(admissionResult.load())))
+    XCTAssertEqual(try XCTUnwrap(finishResult.load()), .alreadyWoken(91))
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .consumed(91))
+    XCTAssertEqual(rig.queue.pointee.finish(admitted, as: .cancelled), .ended)
   }
 
   /// Prepare/wake turnover is a bounded linked-list operation at every

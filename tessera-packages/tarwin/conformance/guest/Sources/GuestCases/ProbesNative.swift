@@ -1852,11 +1852,12 @@ private struct SignedProbeIntegrationFixture {
       evidence: UnsafePointer(spareMeterObject), owner: nil, reader: conformanceProbeMeterRead)
   }
 
-  func armMeters() -> Bool {
+  func armMeters(prearmed: UInt64 = 0) -> Bool {
+    guard prearmed <= kernelCpus else { return false }
     var firstArmed = false
     var secondArmed = false
     if case .armed(let newly) = meters.pointee.armAll({ _ in true }) {
-      firstArmed = newly == kernelCpus
+      firstArmed = newly == kernelCpus - prearmed
     }
     if case .armed(let newly) = spareMeters.pointee.armAll({ _ in true }) {
       secondArmed = newly == kernelCpus
@@ -2227,10 +2228,26 @@ private func signedNative(_ checks: inout Observations) {
     meterSource: integrationFixture.meterSource)
   checks.expect(
     isBudgetExceeded(unmetered) && conformanceMeterReads == 0
-      && allZero(maps.arrayBytes) && maps.ring.pointee.head == 0,
-    "missing meter evidence closes the signed hook before entry")
+      && allZero(maps.arrayBytes) && maps.ring.pointee.head == 0
+      && hookPoint.pointee.failureCount == 1,
+    "missing meter evidence closes the signed hook before entry as a counted failed hit")
 
-  guard integrationFixture.armMeters() else {
+  // One CPU of evidence is exactly partial evidence, not a degraded whole-
+  // machine answer. The hook still closes before entry and counts the hit.
+  checks.expect(
+    integrationFixture.meters.pointee.recordArmed(cpu: 0),
+    "the first exact per-CPU instruction meter is recorded")
+  resetConformanceMeter(step: image.manifest.worstCaseCost)
+  actingCpu = meteredCpu
+  let partialEvidence = integration.meteredHit(
+    point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
+    meterSource: integrationFixture.meterSource)
+  checks.expect(
+    isBudgetExceeded(partialEvidence) && conformanceMeterReads == 0
+      && hookPoint.pointee.failureCount == 2,
+    "partial per-CPU meter evidence closes the signed hook before entry as a counted failed hit")
+
+  guard integrationFixture.armMeters(prearmed: 1) else {
     checks.fail("the exact per-CPU instruction-meter evidence is armed")
     return
   }
@@ -2257,8 +2274,9 @@ private func signedNative(_ checks: inout Observations) {
     point: UnsafePointer(hookPoint), cpu: meteredCpu, context: { context },
     meterSource: integrationFixture.spareMeterSource)
   checks.expect(
-    isBudgetExceeded(wrongEvidence) && conformanceMeterReads == 0,
-    "meter evidence of another object is refused before entry")
+    isBudgetExceeded(wrongEvidence) && conformanceMeterReads == 0
+      && hookPoint.pointee.failureCount == 3,
+    "meter evidence of another object is refused before entry as a counted failed hit")
 
   let array = maps.arrayBytes
   var arrayMatches = true
@@ -2329,7 +2347,7 @@ private func signedNative(_ checks: inout Observations) {
     meterSource: integrationFixture.meterSource)
   checks.expect(
     isBudgetExceeded(overBudget) && conformanceMeterReads == 2
-      && hookPoint.pointee.failureCount == 1,
+      && hookPoint.pointee.failureCount == 4,
     "one instruction beyond the signed cost is a counted failed hit")
 
   checks.expect(

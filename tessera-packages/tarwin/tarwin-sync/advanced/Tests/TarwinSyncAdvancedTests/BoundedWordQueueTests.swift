@@ -1,4 +1,6 @@
 import Dispatch
+import Foundation
+import Synchronization
 import XCTest
 
 @testable import TarwinSyncAdvanced
@@ -169,6 +171,23 @@ private final class BoundedQueueMachine: EdgeWaitBlockingMachine, @unchecked Sen
 
   func wakeEdgeWait(_ wake: EdgeWake) {
     wakes.append(wake)
+  }
+}
+
+private final class BoundedWordResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    result = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return result
   }
 }
 
@@ -1234,6 +1253,82 @@ final class BoundedWordQueueTests: XCTestCase {
     XCTAssertEqual(output[0], 51)
     XCTAssertEqual(firstDrain.stop, .closed)
     XCTAssertEqual(fixture.queue.close(), .alreadyClosed)
+  }
+
+  /// The caller-shaped pause belongs to the short outer accounting gate, not
+  /// to producer or consumer waiting. Direct-transfer wake publication is
+  /// inside that gate, so contenders started there can enter only through
+  /// the shaped spinlock retry. The same edge covers producer admission and
+  /// cancellation resolution without making queue waiting itself a spin.
+  func testAccountingGatePauseShapesProducerAndCancellationContentionOnly() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var fastStorePauses = 0
+    XCTAssertEqual(
+      fixture.queue.tryEnqueue(pause: { fastStorePauses += 1 }, 10),
+      .stored)
+    XCTAssertEqual(fastStorePauses, 0)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(10))
+
+    var fastWaitPauses = 0
+    guard case .queued(let consumerTicket) = fixture.queue.dequeue(
+      pause: { fastWaitPauses += 1 },
+      thread: 1, context: 2)
+    else { return XCTFail("empty dequeue did not queue") }
+    XCTAssertEqual(fastWaitPauses, 0)
+
+    let producerPauses = Atomic<Int>(0)
+    let finishPauses = Atomic<Int>(0)
+    let producerResult = BoundedWordResultBox<BoundedWordEnqueueResult>()
+    let finishResult = BoundedWordResultBox<BoundedWordFinishResult>()
+    let producer = Thread {
+      producerResult.store(fixture.queue.enqueue(
+        pause: { producerPauses.wrappingAdd(1, ordering: .relaxed) },
+        43, thread: 3, context: 4))
+    }
+    let timer = Thread {
+      finishResult.store(fixture.queue.finish(
+        pause: { finishPauses.wrappingAdd(1, ordering: .relaxed) },
+        consumerTicket, as: .timeout))
+    }
+    var observedProducerPauseInsideGate = false
+    var observedFinishPauseInsideGate = false
+    var holderPauses = 0
+
+    XCTAssertEqual(
+      fixture.queue.tryEnqueue(
+        pause: { holderPauses += 1 },
+        42,
+        ready: { wake in
+          XCTAssertEqual(wake.ticket, consumerTicket.wait)
+          producer.start()
+          timer.start()
+          var spins = 0
+          while (producerPauses.load(ordering: .relaxed) == 0
+            || finishPauses.load(ordering: .relaxed) == 0), spins < 200_000_000
+          {
+            spins += 1
+          }
+          observedProducerPauseInsideGate = producerPauses.load(ordering: .relaxed) != 0
+          observedFinishPauseInsideGate = finishPauses.load(ordering: .relaxed) != 0
+        }),
+      .transferred)
+    while !producer.isFinished || !timer.isFinished {
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+
+    XCTAssertEqual(holderPauses, 0)
+    XCTAssertTrue(observedProducerPauseInsideGate)
+    XCTAssertTrue(observedFinishPauseInsideGate)
+    XCTAssertEqual(try XCTUnwrap(producerResult.load()), .stored)
+    XCTAssertEqual(
+      try XCTUnwrap(finishResult.load()),
+      .alreadyWoken(.transferred(42)))
+    XCTAssertEqual(fixture.queue.consumeWake(consumerTicket), .consumed(.transferred(42)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(43))
+    XCTAssertEqual(
+      fixture.queue.snapshot(),
+      KernelBoundedWordQueueSnapshot(
+        capacity: 1, occupancy: 0, queuedProducers: 0, queuedConsumers: 0))
   }
 
   /// Batch turnover measures the optimized hot path at fixed input scale: one

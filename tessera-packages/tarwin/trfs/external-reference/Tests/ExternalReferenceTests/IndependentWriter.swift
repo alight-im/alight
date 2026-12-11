@@ -297,6 +297,49 @@ final class IndependentWriterTests: XCTestCase {
     }
   }
 
+  func boundaryPage(seed: Int, count: Int = 4096) -> [UInt8] {
+    (0..<count).map { UInt8(truncatingIfNeeded: $0 * seed + $0 / 7 + seed * 19) }
+  }
+
+  func testIndependentBoundaryImageMountsSparseResizeGrowthInSwift() throws {
+    let directory = tmp.appendingPathComponent("corpus")
+    let images = try corpus(directory)
+    let information = try XCTUnwrap(images["boundary.img"])
+    let image = try Data(contentsOf: directory.appendingPathComponent(information.name))
+
+    try withMountedVolume(image, root: information.root) { volume, root in
+      guard case .directory(let boundary) = lookup(volume, 1, "boundary", root),
+        case .file(let hole) = lookup(volume, boundary, "hole.bin", root),
+        case .file(let edge) = lookup(volume, boundary, "edge.bin", root),
+        case .file(let backing) = lookup(volume, boundary, "backing.bin", root)
+      else {
+        XCTFail("the boundary corpus namespace does not have the independently written objects")
+        return
+      }
+      let lastPage = UInt64.max / 4096
+
+      XCTAssertEqual(volume.length(hole, in: root), UInt64.max)
+      XCTAssertEqual(volume.pageIsMapped(hole, index: lastPage, in: root), false)
+      XCTAssertEqual(
+        try readPage(volume, hole, lastPage, root), [UInt8](repeating: 0, count: 4095),
+        "a sparse file grown to the greatest length reads its partial boundary hole as zeros")
+
+      XCTAssertEqual(volume.length(edge, in: root), UInt64.max)
+      XCTAssertEqual(try readPage(volume, edge, 0, root), boundaryPage(seed: 3))
+      XCTAssertEqual(volume.pageIsMapped(edge, index: lastPage, in: root), true)
+      XCTAssertEqual(try readPage(volume, edge, lastPage, root), boundaryPage(seed: 5, count: 4095))
+
+      XCTAssertEqual(volume.length(backing, in: root), 3 * 4096)
+      XCTAssertEqual(try readPage(volume, backing, 0, root), boundaryPage(seed: 7))
+      XCTAssertEqual(try readPage(volume, backing, 1, root), [UInt8](repeating: 0, count: 4096))
+      XCTAssertEqual(try readPage(volume, backing, 2, root), [UInt8](repeating: 0, count: 4096))
+      XCTAssertEqual(volume.pageIsMapped(backing, index: 3, in: root), true)
+      XCTAssertEqual(
+        try readPage(volume, backing, 3, root), [],
+        "preallocated backing beyond the resized end remains mapped but invisible")
+    }
+  }
+
   func testIndependentCorpusIsDeterministic() throws {
     let firstDirectory = tmp.appendingPathComponent("first")
     let secondDirectory = tmp.appendingPathComponent("second")

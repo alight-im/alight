@@ -84,7 +84,7 @@ still reuse. `check --retained SECTOR:DIGEST` adds one pinned snapshot head to
 that validation; the option may repeat.
 
 `tools/xts_ref.py write-corpus` runs `tools/trfs_write.py`, the second write
-side. It emits four deterministic plaintext images and validates them with the
+side. It emits six deterministic plaintext images and validates them with the
 reader before printing their root digests: a namespace image with a symlink,
 sparse EOF, no-replace, replacing and exchanging file renames, a directory
 rename, clone, truncation, unlink and reserved extent; a wide image whose
@@ -92,19 +92,23 @@ live page entries require an internal index node after a history of 140 page
 publications and a range-removing truncation; a branch image whose retained
 heads cover two divergent namespace chains, independently reserved extents
 for one file in those branches and a disconnected chain begun from the empty
-root while the high-water mark never retreats; and a pre-index chain image
-carrying clone, truncation, rename, symlink and reservation state
-without any index sectors or index references. `IndependentWriterTests` mounts
-the images through the Swift implementation at their pinned digests and checks
-the namespace, the moved directory's parent, replaced and exchanged file bytes,
-shared clone pages, holes, EOF bytes, selected wide-file pages, branch-visible
-and branch-hidden names, chain-volume contents and deterministic regeneration.
+root while the high-water mark never retreats; a pre-index chain image
+carrying clone, truncation, rename, symlink and reservation state without any
+index sectors or index references; an allocation image whose holes inside and
+beyond EOF gain zero-page backing beside a partial-edge zero range that never
+moves the byte length; and a boundary image whose sparse growth reaches
+`UInt64.max`, backs the last representable partial page and exposes
+preallocated zero backing where resize covers it. `IndependentWriterTests`
+mounts the images through the Swift implementation at their pinned digests and
+checks the namespace, the moved directory's parent, replaced and exchanged
+file bytes, shared clone pages, holes, EOF bytes, selected wide-file pages,
+branch-visible and branch-hidden names, chain-volume contents, allocation and
+boundary-page visibility and deterministic regeneration.
 The corpus validation is negative as well as positive: one flipped byte in
 the selected head record, or in the head record of any pinned snapshot, must
-fail authentication, so the retained heads cannot pass as decorative metadata. This is a second writer
-and corpus inside
-the repository, not the third-party reference whose absence the first section
-records.
+fail authentication, so the retained heads cannot pass as decorative metadata.
+This is a second writer and corpus inside the repository, not the third-party
+reference whose absence the first section records.
 
 ## 9P network protocol diversity
 
