@@ -541,6 +541,13 @@ public func handleDebugPacket(
     // machine). Continue runs the whole machine whatever Hc names.
     let run = get(1) == 99
     if get(2) == 45 {
+      // The all-thread spelling is exactly -1. A minus followed by no digit,
+      // another digit or trailing bytes is malformed input, not a creative
+      // spelling of the same selection.
+      guard n == 4 && get(3) == 49 else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
       finishSimpleReply(!run || selectRunThread(0) ? 1 : 2, send)
       return .replied
     }

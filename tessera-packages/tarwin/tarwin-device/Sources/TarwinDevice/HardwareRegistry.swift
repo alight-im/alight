@@ -2,7 +2,7 @@ import TarwinObject
 
 /// Physical locations and resources are supplied by trusted platform enumeration,
 /// never by a driver or its match dictionary. A location is not a capability.
-public enum DeviceLocation: Equatable, Hashable {
+public enum DeviceLocation: Equatable, Hashable, Sendable {
   case pci(segment: UInt16, requester: UInt16)
   case firmware(UInt64)
 }

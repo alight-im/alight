@@ -20,6 +20,7 @@ public enum PciPortType: Equatable, Sendable {
   case endpoint
   case legacyEndpoint
   case rootComplexEndpoint
+  case rootComplexEventCollector
   case rootPort
   case upstreamPort
   case downstreamPort
@@ -105,11 +106,20 @@ public struct PciFunctionEvidence: Equatable {
   public let svaDiscoveryRejection: PciSvaDiscoveryRejection?
   /// Validated Advanced Error Reporting capability location evidence from
   /// the same extended-chain scan. Non-nil even when AER is absent whenever
-  /// the chain was valid; nil means there was no decode or decoding failed.
-  /// Dynamic error state is not retained here: error service rereads it under
-  /// the PCI family's serialized configuration access.
+  /// absence is exact: a conventional PCI function has no PCI Express
+  /// capability through which AER can exist, and an absent extended-capability
+  /// space cannot contain the extended AER capability. Nil means the chain
+  /// could not be decoded; `advancedErrorDiscoveryRejection` is exact in that
+  /// case. Dynamic error state is not retained here: error service rereads it
+  /// under the PCI family's serialized configuration access.
   public let advancedErrorFacts: PciAdvancedErrorConfigurationFacts?
   public let advancedErrorDiscoveryRejection: PciAdvancedErrorDiscoveryRejection?
+  /// Root Complex Event Collector endpoint association evidence decoded in
+  /// the same trusted extended-chain transaction. Nil means the function is
+  /// not a collector, the collector has no association capability or the
+  /// evidence could not be trusted; the rejection is exact in the last case.
+  public let rootComplexAssociation: PciRootComplexEventCollectorAssociation?
+  public let rootComplexAssociationRejection: PciRootComplexAssociationDiscoveryRejection?
   /// The root or downstream port's native hot-plug slot evidence, decoded
   /// during the same capability-list scan. Nil for endpoints, ports without
   /// a hot-plug capable implemented slot and conventional functions.
@@ -133,6 +143,8 @@ public struct PciFunctionEvidence: Equatable {
     svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil,
     advancedErrorFacts: PciAdvancedErrorConfigurationFacts? = nil,
     advancedErrorDiscoveryRejection: PciAdvancedErrorDiscoveryRejection? = nil,
+    rootComplexAssociation: PciRootComplexEventCollectorAssociation? = nil,
+    rootComplexAssociationRejection: PciRootComplexAssociationDiscoveryRejection? = nil,
     hotplugSlotFacts: PciHotPlugSlotFacts? = nil,
     messageSignaledInterrupts: MessageSignaledInterruptInventory? = nil,
     messageSignaledInterruptRejection: MessageInterruptInventoryRejection? = nil
@@ -156,6 +168,8 @@ public struct PciFunctionEvidence: Equatable {
     self.svaDiscoveryRejection = svaDiscoveryRejection
     self.advancedErrorFacts = advancedErrorFacts
     self.advancedErrorDiscoveryRejection = advancedErrorDiscoveryRejection
+    self.rootComplexAssociation = rootComplexAssociation
+    self.rootComplexAssociationRejection = rootComplexAssociationRejection
     self.hotplugSlotFacts = hotplugSlotFacts
     self.messageSignaledInterrupts = messageSignaledInterrupts
     self.messageSignaledInterruptRejection = messageSignaledInterruptRejection
@@ -282,6 +296,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case 7: portType = .pcieToPciBridge
         case 8: portType = .pciToPcieBridge
         case 9: portType = .rootComplexEndpoint
+        case 10: portType = .rootComplexEventCollector
         default: portType = .other
         }
         if capabilities & 0x100 != 0, pointer <= 0xe4 {
@@ -308,15 +323,29 @@ public func probePciFunction<A: PciEnumerationAccess>(
   var svaRejection: PciSvaDiscoveryRejection?
   var advancedErrorFacts: PciAdvancedErrorConfigurationFacts?
   var advancedErrorRejection: PciAdvancedErrorDiscoveryRejection?
-  if portType != .conventional {
+  var rootComplexAssociation: PciRootComplexEventCollectorAssociation?
+  var rootComplexAssociationRejection: PciRootComplexAssociationDiscoveryRejection?
+  if portType == .conventional {
+    // A conventional PCI function has no PCI Express capability and therefore
+    // cannot implement the PCI Express extended AER capability. That absence
+    // is exact empty scan evidence, not a missing scan row.
+    advancedErrorFacts = PciAdvancedErrorConfigurationFacts(capability: nil)
+  } else {
     let head = read(&access, 0x100)
-    // All ones: the function implements no extended space.
-    if head != 0xffff_ffff {
+    // All ones: the function implements no extended space, which is exact
+    // empty evidence because AER is an extended capability.
+    if head == 0xffff_ffff {
+      advancedErrorFacts = PciAdvancedErrorConfigurationFacts(capability: nil)
+    } else {
       // The scan bounds the chain, refuses a cycle and admits a capability
       // only where its first two dwords lie inside the 4 KiB space.
-      switch PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in
-        read(&access, offset)
-      }) {
+      switch PciConfigWriteFilter.scanSecurityCapabilities(
+        read: { offset, _ in
+          read(&access, offset)
+        },
+        rootErrorRegisters: portType == .rootPort
+          || portType == .rootComplexEventCollector)
+      {
       case .success(let found):
         security = found
         switch PciSvaConfigurationFacts.decode(capabilities: found, read: { offset in
@@ -330,6 +359,14 @@ public func probePciFunction<A: PciEnumerationAccess>(
         }) {
         case .success(let facts): advancedErrorFacts = facts
         case .failure(let rejection): advancedErrorRejection = rejection
+        }
+        if portType == .rootComplexEventCollector {
+          switch PciRootComplexEventCollectorAssociation.decode(read: { offset in
+            read(&access, offset)
+          }) {
+          case .success(let association): rootComplexAssociation = association
+          case .failure(let rejection): rootComplexAssociationRejection = rejection
+          }
         }
         for index in 0..<found.count where found[index].kind == .acs {
           let offset = found[index].offset
@@ -348,12 +385,21 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case .malformedConfigurationRead:
           svaRejection = .malformedConfigurationRead
           advancedErrorRejection = .malformedConfigurationRead
+          if portType == .rootComplexEventCollector {
+            rootComplexAssociationRejection = .malformedConfigurationRead
+          }
         case .malformedExtendedCapabilityList:
           svaRejection = .malformedExtendedCapabilityList
           advancedErrorRejection = .malformedExtendedCapabilityList
+          if portType == .rootComplexEventCollector {
+            rootComplexAssociationRejection = .malformedExtendedCapabilityList
+          }
         case .capabilityListCycle:
           svaRejection = .capabilityListCycle
           advancedErrorRejection = .capabilityListCycle
+          if portType == .rootComplexEventCollector {
+            rootComplexAssociationRejection = .capabilityListCycle
+          }
         }
       }
     }
@@ -405,6 +451,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
     svaFacts: svaFacts, svaDiscoveryRejection: svaRejection,
     advancedErrorFacts: advancedErrorFacts,
     advancedErrorDiscoveryRejection: advancedErrorRejection,
+    rootComplexAssociation: rootComplexAssociation,
+    rootComplexAssociationRejection: rootComplexAssociationRejection,
     hotplugSlotFacts: hotplugSlotFacts,
     messageSignaledInterrupts: messageSignaledInterrupts,
     messageSignaledInterruptRejection: messageSignaledInterruptRejection)

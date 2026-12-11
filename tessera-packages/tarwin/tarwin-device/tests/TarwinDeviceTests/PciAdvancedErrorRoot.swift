@@ -130,7 +130,8 @@ final class PciAdvancedErrorRootReporterTests: XCTestCase {
   }
 
   func testRootReporterRequiresTrustedRootEvidenceInsideConfigurationSpace() {
-    XCTAssertNil(PciAdvancedErrorCapabilityFacts(offset: 0xfd4, rootErrorRegisters: true))
+    XCTAssertNil(PciAdvancedErrorCapabilityFacts(offset: 0xfbc, rootErrorRegisters: true))
+    XCTAssertNotNil(PciAdvancedErrorCapabilityFacts(offset: 0xfb8, rootErrorRegisters: true))
     let machine = AerRootConfigMachine()
     if case .some = PciAdvancedErrorRootReporter(
       access: AerRootAccess(machine: machine),

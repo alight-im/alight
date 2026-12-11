@@ -12,6 +12,10 @@ public typealias PciUncorrectableErrors = TarwinDevice.PciUncorrectableErrors
 public typealias PciAdvancedErrorSample = TarwinDevice.PciAdvancedErrorSample
 public typealias PciAdvancedErrorTlpLog = TarwinDevice.PciAdvancedErrorTlpLog
 public typealias PciAdvancedErrorTlpPrefixLog = TarwinDevice.PciAdvancedErrorTlpPrefixLog
+public typealias PciRootComplexEventCollectorAssociation =
+  TarwinDevice.PciRootComplexEventCollectorAssociation
+public typealias PciRootComplexAssociationDiscoveryRejection =
+  TarwinDevice.PciRootComplexAssociationDiscoveryRejection
 public typealias PciAdvancedErrorEcrcPolicy = TarwinDevice.PciAdvancedErrorEcrcPolicy
 public typealias PciAdvancedErrorEcrcWrite = TarwinDevice.PciAdvancedErrorEcrcWrite
 

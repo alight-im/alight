@@ -58,8 +58,9 @@ public enum PciAdvancedErrorDiscoveryRejection: Error, Equatable, Sendable {
 }
 
 /// The location of one validated PCIe Advanced Error Reporting capability.
-/// `offset` names the extended-capability header. The endpoint register block
-/// is validated to fit through offset + 0x2b before this value exists.
+/// `offset` names the extended-capability header. The version-one register
+/// map is validated to fit through the fourth TLP Prefix Log dword at
+/// offset + 0x47 before this value exists.
 public struct PciAdvancedErrorCapabilityFacts: Equatable, Sendable {
   public let offset: UInt32
   /// Whether trusted enumeration classified this function as a Root Port or
@@ -69,7 +70,7 @@ public struct PciAdvancedErrorCapabilityFacts: Equatable, Sendable {
   public let rootErrorRegisters: Bool
 
   public init?(offset: UInt32, rootErrorRegisters: Bool = false) {
-    let lastStart: UInt32 = rootErrorRegisters ? 0xfc8 : 0xfd4
+    let lastStart: UInt32 = 0xfb8
     guard offset >= 0x100, offset <= lastStart, offset & 3 == 0 else { return nil }
     self.offset = offset
     self.rootErrorRegisters = rootErrorRegisters

@@ -50,15 +50,16 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
     kind: Kind, offset: UInt32, protectsRootErrorRegisters: Bool = false
   ) {
     guard kind == .advancedError || !protectsRootErrorRegisters else { return nil }
-    // An endpoint AER register block extends through offset + 0x2b; a root
-    // error receiver's block continues through Error Source Identification
-    // at offset + 0x37. Accepting a capability any later would invent
-    // truncated failure evidence at the end of the 4 KiB configuration
-    // space. The other security capabilities need only their protected
-    // dword pair.
+    // The version-one AER register map extends through the fourth TLP
+    // Prefix Log dword at offset + 0x47. Root-error bytes occupy the middle
+    // of that fixed map only on a root-error receiver, but the prefix-log
+    // ownership boundary is the same either way. Accepting a capability any
+    // later would invent truncated failure evidence at the end of the 4 KiB
+    // configuration space. The other security capabilities need only their
+    // protected dword pair.
     let lastStart: UInt32
     if kind == .advancedError {
-      lastStart = protectsRootErrorRegisters ? 0xfc8 : 0xfd4
+      lastStart = 0xfb8
     } else {
       lastStart = 0xff8
     }
@@ -73,13 +74,12 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
   /// dwords contain the header followed by the capability/control words used
   /// by the isolation boundary. AER instead owns its complete function-specific
   /// register block: writing status, mask, severity, ECRC/logging control,
-  /// header-log bytes or root-error ownership bytes can hide or reclassify
-  /// exact failure evidence.
+  /// header/prefix-log bytes or root-error ownership bytes can hide or
+  /// reclassify exact failure evidence.
   public var protectedBytes: DeviceRange {
     switch kind {
     case .advancedError:
-      DeviceRange(
-        base: UInt64(offset), length: protectsRootErrorRegisters ? 0x38 : 0x2c)
+      DeviceRange(base: UInt64(offset), length: 0x48)
     case .acs, .ats, .pri, .pasid: DeviceRange(base: UInt64(offset), length: 8)
     }
   }
@@ -312,7 +312,7 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
         // chain already visited. Because capability order is not necessarily
         // ascending, inspect the visited headers as well as later arrivals.
         var interior = offset + 4
-        let aerLength: UInt32 = rootErrorRegisters ? 0x38 : 0x2c
+        let aerLength: UInt32 = 0x48
         let blockEnd = min(offset + aerLength, 0x1000)
         while interior < blockEnd {
           let interiorDword = Int(interior >> 2)
@@ -334,12 +334,12 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
         guard capabilities.insert(capability)
         else { return .failure(.malformedExtendedCapabilityList) }
       }
-      // The AER register block occupies 0x2c bytes on an endpoint and 0x38
-      // bytes through Error Source Identification on a root-error receiver.
-      // A forward next pointer inside that extent would make two
-      // capabilities overlap; a backward pointer is ordering evidence for
-      // the chain walker, not an overlap of this block by itself.
-      let aerLength: UInt32 = rootErrorRegisters ? 0x38 : 0x2c
+      // The AER register block occupies 0x48 bytes through the fourth TLP
+      // Prefix Log dword. A forward next pointer inside that extent would
+      // make two capabilities overlap; a backward pointer is ordering
+      // evidence for the chain walker, not an overlap of this block by
+      // itself.
+      let aerLength: UInt32 = 0x48
       if id == 0x0001, next > offset, next < offset + aerLength {
         return .failure(.malformedExtendedCapabilityList)
       }

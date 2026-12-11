@@ -398,6 +398,17 @@ private struct ThreadedMachine {
   #expect(machine.send("Hg-1") == "OK")
   #expect(machine.send("Hc-1") == "OK")
   #expect(machine.send("qC") == "QC4")
+
+  // No other minus spelling is a thread designator. Malformed selection
+  // packets are errors and leave both selections untouched.
+  #expect(machine.send("Hc3") == "OK")
+  #expect(machine.runThread == 3)
+  for malformed in ["Hg-", "Hg-0", "Hg-2", "Hg-1x", "Hc-", "Hc-0", "Hc-2", "Hc-1x"] {
+    #expect(machine.send(malformed) == "E01")
+  }
+  #expect(machine.selected == 4)
+  #expect(machine.runThread == 3)
+  #expect(machine.send("qC") == "QC4")
 }
 
 @Test func aLongThreadListIsServedInBoundedPages() {

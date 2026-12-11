@@ -93,37 +93,37 @@ final class PciConfigWriteFilterTests: XCTestCase {
     for offset in [UInt32(0x100), 0x104, 0x120, 0x124, 0x140, 0x144, 0x160, 0x164] {
       XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
     }
-    for offset in stride(from: UInt32(0x180), through: 0x1a8, by: 4) {
+    for offset in stride(from: UInt32(0x180), through: 0x1c4, by: 4) {
       XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
     }
     XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x108, width: 4))
-    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1ac, width: 4))
+    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1c8, width: 4))
   }
 
-  func testRootErrorRegistersExtendAerProtectionExactly() {
+  func testAerProtectionCoversTheFixedTlpPrefixLogBlockExactly() {
     guard let rootAer = PciConfigSecurityCapability(
       kind: .advancedError, offset: 0x180, protectsRootErrorRegisters: true),
       let endpointAer = PciConfigSecurityCapability(kind: .advancedError, offset: 0x180)
     else { return XCTFail("AER capabilities rejected") }
-    XCTAssertEqual(rootAer.protectedBytes.length, 0x38)
-    XCTAssertEqual(endpointAer.protectedBytes.length, 0x2c)
+    XCTAssertEqual(rootAer.protectedBytes.length, 0x48)
+    XCTAssertEqual(endpointAer.protectedBytes.length, 0x48)
     XCTAssertNil(
       PciConfigSecurityCapability(kind: .acs, offset: 0x100, protectsRootErrorRegisters: true))
     XCTAssertNil(
       PciConfigSecurityCapability(
-        kind: .advancedError, offset: 0xfd4, protectsRootErrorRegisters: true))
+        kind: .advancedError, offset: 0xfbc, protectsRootErrorRegisters: true))
     XCTAssertNotNil(
       PciConfigSecurityCapability(
-        kind: .advancedError, offset: 0xfc8, protectsRootErrorRegisters: true))
+        kind: .advancedError, offset: 0xfb8, protectsRootErrorRegisters: true))
 
     let filter = filter(security: [rootAer], writable: [])
-    for offset in stride(from: UInt32(0x180), through: 0x1b4, by: 4) {
+    for offset in stride(from: UInt32(0x180), through: 0x1c4, by: 4) {
       XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
     }
-    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1b8, width: 4))
+    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1c8, width: 4))
   }
 
-  func testRootErrorScanRejectsAHeaderInsideTheRootRegisterBlock() {
+  func testScanRejectsAHeaderInsideTheFixedAerRegisterBlock() {
     func header(_ id: UInt32, next: UInt32 = 0) -> UInt32 {
       id | (1 << 16) | (next << 20)
     }
@@ -134,17 +134,16 @@ final class PciConfigWriteFilterTests: XCTestCase {
       default: return nil
       }
     }
-    // Endpoint AER ends before 0x130, but a root error receiver owns root
-    // command/status/source through 0x137; putting another capability header
-    // at 0x130 is overlapping evidence there.
-    guard case .success = PciConfigWriteFilter.scanSecurityCapabilities(read: chain) else {
-      return XCTFail("endpoint-length AER chain rejected")
+    // AER's fixed version-one register map owns TLP Prefix Log bytes through
+    // 0x147 for this capability; putting another capability header at 0x130
+    // is overlapping evidence whether or not root-error registers exist.
+    for rootErrorRegisters in [false, true] {
+      if case .failure(let rejection) = PciConfigWriteFilter.scanSecurityCapabilities(
+        read: chain, rootErrorRegisters: rootErrorRegisters)
+      {
+        XCTAssertEqual(rejection, .malformedExtendedCapabilityList)
+      } else { XCTFail("capability inside the fixed AER register block accepted") }
     }
-    if case .failure(let rejection) = PciConfigWriteFilter.scanSecurityCapabilities(
-      read: chain, rootErrorRegisters: true)
-    {
-      XCTAssertEqual(rejection, .malformedExtendedCapabilityList)
-    } else { XCTFail("capability inside root-error registers accepted") }
 
     switch PciConfigWriteFilter.scanSecurityCapabilities(
       read: { offset, _ in offset == 0x100 ? header(0x0001) : nil },
@@ -153,7 +152,7 @@ final class PciConfigWriteFilterTests: XCTestCase {
     case .success(let capabilities):
       XCTAssertEqual(capabilities.count, 1)
       XCTAssertTrue(capabilities[0].protectsRootErrorRegisters)
-      XCTAssertEqual(capabilities[0].protectedBytes.length, 0x38)
+      XCTAssertEqual(capabilities[0].protectedBytes.length, 0x48)
     case .failure(let rejection):
       XCTFail("root-error receiver scan rejected: \(rejection)")
     }

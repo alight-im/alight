@@ -438,6 +438,20 @@ final class MachineInventoryTests: XCTestCase {
     sim.add(malformed, bus: 0, device: 0)
     sim.add(endpoint().extended(0x0001), bus: 0, device: 1)
     sim.add(endpoint(), bus: 0, device: 2)
+    let rootPort = SimFunction(device: 0x000c, classCode: 0x060400, header: 1)
+      .bridge(primary: 0, secondary: 1, subordinate: 1).express(4).extended(0x0001)
+    sim.add(rootPort, bus: 0, device: 3)
+    var collector = SimFunction(device: 0x000e, classCode: 0x080700).express(10)
+      .extended(0x0007).extended(0x0001)
+    collector.words[0x100 / 4] =
+      (collector.words[0x100 / 4] & ~(UInt32(0xf) << 16)) | (UInt32(2) << 16)
+    collector.words[0x104 / 4] = 1 << 5
+    collector.words[0x108 / 4] = 0xff00
+    sim.add(collector, bus: 0, device: 4)
+    var withoutExtendedSpace = SimFunction(device: 0x1042, classCode: 0x020000).express(9)
+    withoutExtendedSpace.words[0x100 / 4] = 0xffff_ffff
+    sim.add(withoutExtendedSpace, bus: 0, device: 5)
+    sim.add(SimFunction(device: 0x1043, classCode: 0x020000), bus: 0, device: 6)
     let inventory = try enumerateMachine(
       firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
     XCTAssertNil(inventory.pciAdvancedErrorFacts[pci(0, 0)])
@@ -449,6 +463,24 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(inventory.pciAdvancedErrorDiscoveryRejections[pci(0, 1)])
     XCTAssertNil(inventory.pciAdvancedErrorFacts[pci(0, 2)]?.capability)
     XCTAssertNotNil(inventory.pciAdvancedErrorFacts[pci(0, 2)])
+    XCTAssertEqual(
+      inventory.pciAdvancedErrorFacts[pci(0, 3)]?.capability?.rootErrorRegisters, true)
+    XCTAssertEqual(
+      inventory.pciAdvancedErrorFacts[pci(0, 4)]?.capability?.rootErrorRegisters, true)
+    XCTAssertNil(inventory.pciAdvancedErrorDiscoveryRejections[pci(0, 4)])
+    XCTAssertNil(inventory.pciAdvancedErrorFacts[pci(0, 5)]?.capability)
+    XCTAssertNotNil(inventory.pciAdvancedErrorFacts[pci(0, 5)])
+    XCTAssertNil(inventory.pciAdvancedErrorFacts[pci(0, 6)]?.capability)
+    XCTAssertNotNil(inventory.pciAdvancedErrorFacts[pci(0, 6)])
+    XCTAssertNil(inventory.pciAdvancedErrorDiscoveryRejections[pci(0, 5)])
+    XCTAssertNil(inventory.pciAdvancedErrorDiscoveryRejections[pci(0, 6)])
+    let association = inventory.pciRootComplexEventCollectorAssociations[pci(0, 4)]
+    XCTAssertEqual(association?.capabilityOffset, 0x100)
+    XCTAssertEqual(association?.sameBusDeviceBitmap, 1 << 5)
+    XCTAssertEqual(association?.associatedBuses, .sameBusOnly)
+    XCTAssertEqual(
+      association?.includes(collectorRequester: 0x20, candidateRequester: 0x28), true)
+    XCTAssertNil(inventory.pciRootComplexEventCollectorAssociationRejections[pci(0, 4)])
   }
 
   /// Hot-plug slot facts are evidence of the enumerating probe, indexed at

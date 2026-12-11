@@ -548,5 +548,7 @@ private func feedThreads(
   #expect(reply("Hc5")?.first == "E")
   #expect(reply("Hc2", refusing: 2)?.first == "E")
   #expect(reply("Hcz")?.first == "E")
+  #expect(reply("Hc-2")?.first == "E")
+  #expect(reply("Hc-1x")?.first == "E")
   #expect(runThreads == [3, 0, 0])
 }

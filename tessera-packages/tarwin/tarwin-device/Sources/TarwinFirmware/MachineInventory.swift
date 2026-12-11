@@ -642,14 +642,25 @@ public struct MachineInventory: Equatable {
   public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
   public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
   /// Validated Advanced Error Reporting capability location evidence of PCI
-  /// functions whose extended capability chain was valid, including exact
-  /// empty evidence when AER is absent. Chain and register-decode failures
-  /// are instead exact entries in `pciAdvancedErrorDiscoveryRejections`;
-  /// neither map has an entry for conventional functions or functions with
-  /// no extended space. Error service uses the enumeration offset and then
-  /// rereads dynamic state under serialized configuration access.
+  /// functions, including exact empty evidence when AER is absent. A
+  /// conventional function or one with no extended-capability space carries
+  /// empty facts because the extended AER capability cannot exist there;
+  /// chain and register-decode failures are instead exact entries in
+  /// `pciAdvancedErrorDiscoveryRejections`. Every PCI function of the
+  /// inventory generation therefore has either facts or a rejection: a
+  /// missing row is composition damage, never proof of absence. Error service
+  /// uses the enumeration offset and then rereads dynamic state under
+  /// serialized configuration access.
   public let pciAdvancedErrorFacts: [DeviceLocation: PciAdvancedErrorConfigurationFacts]
   public let pciAdvancedErrorDiscoveryRejections: [DeviceLocation: PciAdvancedErrorDiscoveryRejection]
+  /// Validated Root Complex Event Collector endpoint association evidence,
+  /// by the collector's own function location. The bitmap and bus range are
+  /// read-only enumeration evidence used to route collector error requesters;
+  /// no entry means the collector has no association capability or is not a
+  /// validated collector, while a malformed capability or chain carries an
+  /// exact rejection instead.
+  public let pciRootComplexEventCollectorAssociations: [DeviceLocation: PciRootComplexEventCollectorAssociation]
+  public let pciRootComplexEventCollectorAssociationRejections: [DeviceLocation: PciRootComplexAssociationDiscoveryRejection]
   /// Validated PCI power-management evidence of every function whose
   /// capability list enumeration could trust, by function location. A valid
   /// function with no power capability carries an exact zero-capability entry;
@@ -779,6 +790,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
   var pciAdvancedErrorFacts: [DeviceLocation: PciAdvancedErrorConfigurationFacts] = [:]
   var pciAdvancedErrorRejections: [DeviceLocation: PciAdvancedErrorDiscoveryRejection] = [:]
+  var pciRootComplexAssociations: [DeviceLocation: PciRootComplexEventCollectorAssociation] = [:]
+  var pciRootComplexAssociationRejections: [DeviceLocation: PciRootComplexAssociationDiscoveryRejection] = [:]
   var pciPowerFacts: [DeviceLocation: PciPowerFacts] = [:]
   var pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts] = [:]
   var pciResetRoutes: [DeviceLocation: PciResetRoutes] = [:]
@@ -905,6 +918,12 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       if let facts = item.advancedErrorFacts { pciAdvancedErrorFacts[location] = facts }
       if let rejection = item.advancedErrorDiscoveryRejection {
         pciAdvancedErrorRejections[location] = rejection
+      }
+      if let association = item.rootComplexAssociation {
+        pciRootComplexAssociations[location] = association
+      }
+      if let rejection = item.rootComplexAssociationRejection {
+        pciRootComplexAssociationRejections[location] = rejection
       }
       if let facts = item.powerFacts { pciPowerFacts[location] = facts }
       if let facts = item.hotplugSlotFacts { pciHotPlugSlotFacts[location] = facts }
@@ -1315,6 +1334,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
     pciAdvancedErrorFacts: pciAdvancedErrorFacts,
     pciAdvancedErrorDiscoveryRejections: pciAdvancedErrorRejections,
+    pciRootComplexEventCollectorAssociations: pciRootComplexAssociations,
+    pciRootComplexEventCollectorAssociationRejections: pciRootComplexAssociationRejections,
     pciPowerFacts: pciPowerFacts,
     pciHotPlugSlotFacts: pciHotPlugSlotFacts,
     pciResetRoutes: pciResetRoutes,
