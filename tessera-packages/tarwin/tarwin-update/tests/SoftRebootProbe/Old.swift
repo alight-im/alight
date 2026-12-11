@@ -26,7 +26,8 @@ import TarwinUpdateAuthority
     _ trampoline: UInt64)
 #else
   @_extern(c, "probe_enter_trampoline") func probe_enter_trampoline(
-    _ entry: UInt64, _ block: UInt64, _ hart: UInt64, _ trampoline: UInt64, _ state: UInt64)
+    _ entry: UInt64, _ block: UInt64, _ hart: UInt64, _ interruptLastIdentity: UInt64,
+    _ trampoline: UInt64, _ state: UInt64)
 #endif
 
 /// What the machine holds of the train to reboot into, as
@@ -215,7 +216,10 @@ struct OldKernel: SoftRebootPlatform {
     guard
       let jump = SoftRebootJump(
         isa: isa, layout: layout, kernel: kernel, entryOffset: placed.entryOffset,
-        processor: state(.bootProcessor))
+        processor: state(.bootProcessor),
+        // QEMU virt wires VIRT_IRQCHIP_NUM_MSIS = 255, the machine fact the
+        // rv64 trampoline needs for its implemented IMSIC array banks.
+        rv64InterruptLastIdentity: 255)
     else { return nil }
     self.jump = jump
     return composeSoftRebootHandoff(
@@ -248,7 +252,7 @@ struct OldKernel: SoftRebootPlatform {
         jump.entry, jump.blockAddress, jump.third, jump.fourth, jump.trampoline)
     #else
       probe_enter_trampoline(
-        jump.entry, jump.blockAddress, jump.third, jump.trampoline, stateAddress)
+        jump.entry, jump.blockAddress, jump.third, jump.fourth, jump.trampoline, stateAddress)
     #endif
   }
 }

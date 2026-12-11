@@ -207,6 +207,193 @@ final class FamilyTests: XCTestCase {
     XCTAssertEqual(bench.model.findings, [])
   }
 
+  func testClockEnableDelayIsDescribedOnlyWhenTheWireHasIt() async throws {
+    var configuration = board()
+    configuration.clocks[0].enableDelayMicroseconds = 120
+    let bench = try await Bench.started(configuration)
+    XCTAssertEqual(try bench.clocks.describe(clock: 0).get().enableDelayMicroseconds, 120)
+    XCTAssertNil(try bench.clocks.describe(clock: 1).get().enableDelayMicroseconds)
+
+    configuration = board()
+    configuration.clockVersion = 0x1_0000
+    configuration.clocks[0].enableDelayMicroseconds = 120
+    let old = try await Bench.started(configuration)
+    XCTAssertNil(try old.clocks.describe(clock: 0).get().enableDelayMicroseconds)
+    XCTAssertEqual(bench.model.findings, [])
+    XCTAssertEqual(old.model.findings, [])
+  }
+
+  func testReservedClockAttributeBitsAreMalformedEvidence() async throws {
+    var configuration = board()
+    configuration.clocks[0].attributeReservedBits = 1 << 2
+    let bench = try await Bench.started(configuration)
+    XCTAssertTrue(isHardware(try bench.clocks.describe(clock: 0)))
+  }
+
+  func testRestrictedClockPermissionsAreDiscoveredAndEnforced() async throws {
+    var configuration = board()
+    configuration.clocks[0].possibleParents = [1]
+    configuration.clocks[0].parent = 1
+    configuration.clocks[0].permissions = SimulatedSCMIClockPermissions(
+      canSetEnabled: false, canSetRate: false, canSetParent: false)
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+
+    let description = try clocks.describe(clock: 0).get()
+    XCTAssertEqual(
+      description.permissions,
+      ClockPermissions(canSetEnabled: false, canSetRate: false, canSetParent: false))
+    let before = bench.model.commandCount
+    XCTAssertTrue(isUnsupported(clocks.setEnabled(clock: 0, true)))
+    XCTAssertTrue(isUnsupported(clocks.setRate(clock: 0, hertz: 1_843_200, rounding: .down)))
+    XCTAssertTrue(isUnsupported(clocks.setParent(clock: 0, parent: 1)))
+    XCTAssertEqual(bench.model.commandCount, before)
+    XCTAssertEqual(bench.model.clocks[0].history, [])
+    // The restrictions are on control, not on the readings.
+    XCTAssertEqual(try clocks.rate(clock: 0).get(), 1_843_200)
+    XCTAssertEqual(try clocks.parent(clock: 0).get(), 1)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testReservedClockPermissionBitsAreMalformedEvidence() async throws {
+    var configuration = board()
+    configuration.clocks[0].permissions = SimulatedSCMIClockPermissions(
+      canSetEnabled: true, canSetRate: true, canSetParent: true)
+    configuration.clocks[0].permissionReservedBits = 1
+    let bench = try await Bench.started(configuration)
+    XCTAssertTrue(isHardware(try bench.clocks.describe(clock: 0)))
+  }
+
+  func testOnlyTheRestrictedClockSettingIsRefused() async throws {
+    var configuration = board()
+    configuration.clocks[0].permissions = SimulatedSCMIClockPermissions(
+      canSetEnabled: true, canSetRate: false, canSetParent: true)
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+
+    XCTAssertTrue(isUnsupported(clocks.setRate(clock: 0, hertz: 3_686_400, rounding: .down)))
+    try clocks.setEnabled(clock: 0, true).get()
+    XCTAssertTrue(bench.model.clocks[0].enabled)
+    XCTAssertEqual(bench.model.clocks[0].history, ["on"])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testClockParentTopologyIsDescribedReadAndSet() async throws {
+    var configuration = board()
+    configuration.entriesPerAnswer = 1
+    configuration.clocks[0].possibleParents = [2, 1]
+    configuration.clocks[0].parent = 2
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+
+    let discoveryStart = bench.model.commandCount
+    let description = try clocks.describe(clock: 0).get()
+    XCTAssertEqual(description.possibleParents, [1, 2])
+    XCTAssertEqual(
+      bench.model.commands(since: discoveryStart).map { $0.message },
+      [0x3, 0x4, 0x4, 0x4, 0xc, 0xc])
+
+    let operationStart = bench.model.commandCount
+    XCTAssertEqual(try clocks.parent(clock: 0).get(), 2)
+    try clocks.setParent(clock: 0, parent: 1).get()
+    XCTAssertEqual(try clocks.parent(clock: 0).get(), 1)
+    XCTAssertEqual(bench.model.clocks[0].parent, 1)
+    XCTAssertEqual(bench.model.clocks[0].history, ["parent 1"])
+    XCTAssertEqual(
+      bench.model.commands(since: operationStart).map { $0.message }, [0xe, 0xd, 0xe])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testClockParentsOutsideTheTopologyAreRefusedBeforeThePlatform() async throws {
+    var configuration = board()
+    configuration.clocks[0].possibleParents = [2, 1]
+    configuration.clocks[0].parent = 2
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+    _ = try clocks.describe(clock: 0).get()
+
+    let (_, cost) = try bench.commands {
+      XCTAssertTrue(isInvalid(clocks.setParent(clock: 0, parent: 0)))
+      XCTAssertTrue(isInvalid(clocks.setParent(clock: 0, parent: -1)))
+    }
+    XCTAssertEqual(cost, 0)
+    XCTAssertEqual(bench.model.clocks[0].parent, 2)
+    XCTAssertEqual(bench.model.clocks[0].history, [])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testClocksWithoutTopologyDoNotOfferParentOperations() async throws {
+    var configuration = board()
+    configuration.clocks[0].possibleParents = []
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+
+    XCTAssertEqual(try clocks.describe(clock: 0).get().possibleParents, [])
+    XCTAssertTrue(isUnsupported(clocks.parent(clock: 0)))
+    XCTAssertTrue(isUnsupported(clocks.setParent(clock: 0, parent: 1)))
+    XCTAssertEqual(try clocks.describe(clock: 1).get().possibleParents, nil)
+    XCTAssertTrue(isUnsupported(clocks.parent(clock: 1)))
+    XCTAssertTrue(isUnsupported(clocks.setParent(clock: 1, parent: 0)))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testMalformedClockTopologyIsNotTakenAsEvidence() async throws {
+    var configuration = board()
+    configuration.clocks[0].possibleParents = [3]
+    let outOfRange = try await Bench.started(configuration)
+    XCTAssertTrue(isHardware(try outOfRange.clocks.describe(clock: 0)))
+
+    configuration = board()
+    configuration.clocks[0].possibleParents = [2]
+    configuration.clocks[0].parent = 1
+    let inconsistent = try await Bench.started(configuration)
+    XCTAssertTrue(isHardware(try inconsistent.clocks.parent(clock: 0)))
+    XCTAssertEqual(inconsistent.model.clocks[0].parent, 1)
+  }
+
+  func testClockDutyCycleIsReadAndSetWithoutChangingTheEnableState() async throws {
+    var configuration = board()
+    configuration.clocks[0].dutyCyclePercent = 50
+    configuration.clocks[0].enabled = true
+    let bench = try await Bench.started(configuration)
+    let clocks = try bench.clocks
+
+    let operationStart = bench.model.commandCount
+    XCTAssertEqual(try clocks.dutyCycle(clock: 0).get(), 50)
+    try clocks.setDutyCycle(clock: 0, percent: 75).get()
+    XCTAssertEqual(try clocks.dutyCycle(clock: 0).get(), 75)
+    XCTAssertEqual(bench.model.clocks[0].dutyCyclePercent, 75)
+    XCTAssertTrue(bench.model.clocks[0].enabled)
+    XCTAssertEqual(bench.model.clocks[0].history, ["duty 75"])
+    XCTAssertEqual(
+      bench.model.commands(since: operationStart).map { $0.message },
+      [0x3, 0x4, 0xb, 0x7, 0xb])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testClockDutyCycleRefusalsCostNoPlatformCommands() async throws {
+    let bench = try await Bench.started()
+    let clocks = try bench.clocks
+    _ = try clocks.describe(clock: 0).get()
+
+    let (_, cost) = try bench.commands {
+      XCTAssertTrue(isUnsupported(clocks.dutyCycle(clock: 0)))
+      XCTAssertTrue(isUnsupported(clocks.setDutyCycle(clock: 0, percent: 50)))
+      XCTAssertTrue(isInvalid(clocks.setDutyCycle(clock: 0, percent: 101)))
+    }
+    XCTAssertEqual(cost, 0)
+    XCTAssertEqual(bench.model.clocks[0].history, [])
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAPlatformDutyCycleOutsideAPercentageIsHardwareEvidence() async throws {
+    var configuration = board()
+    configuration.clocks[0].dutyCyclePercent = 101
+    let bench = try await Bench.started(configuration)
+    XCTAssertTrue(isHardware(try bench.clocks.dutyCycle(clock: 0)))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   func testAListOfRatesLongerThanOneAnswerArrivesWhole() async throws {
     let rates = (1...700).map { UInt64($0) * 1_000_003 + UInt64($0) << 33 }
     for perAnswer in [nil, 1, 7] as [Int?] {

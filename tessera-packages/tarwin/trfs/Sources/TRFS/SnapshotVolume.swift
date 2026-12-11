@@ -434,7 +434,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
         && (page[113] == 1 || (page[113] == 2 && p.word(24) == 0))
     case 3:  // data page
       return unsafe object < r.block && nameBytes == 0 && page[113] == 0 && p.word(24) == 0
-        && blob != .empty && blob.valid(before: r.block)
+        && p.word(16) <= UInt64.max / 4096 && blob != .empty && blob.valid(before: r.block)
     case 4:  // truncate: older full pages at or above key are holes
       return unsafe object < r.block && nameBytes == 0 && page[113] == 0 && p.word(24) == 0
         && blob == .empty && p.word(16) <= (UInt64.max / 4096) + 1
@@ -1525,8 +1525,11 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// crash or media failure cannot expose a prefix of the allocation.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func allocateZeroPages(_ file: UInt64, first index: UInt64, count: UInt64) -> Bool {
-    guard count != 0, count - 1 <= UInt64.max - index, let (a, base) = begin(),
-      length(file, in: a.head) != nil
+    // A page key names byte positions in the format's UInt64 byte space;
+    // higher keys cannot represent even their first byte.
+    guard count != 0, index <= UInt64.max / 4096,
+      count - 1 <= UInt64.max / 4096 - index,
+      let (a, base) = begin(), length(file, in: a.head) != nil
     else { return false }
     var head = a.head
     var tree = base
@@ -1551,7 +1554,8 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// index reference belongs on its last record; it is not a size mutation.
   // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func allocateZeroPageHoles(_ file: UInt64, first: UInt64, last: UInt64) -> Bool {
-    guard first <= last, let (a, base) = begin(), let size = length(file, in: a.head)
+    guard first <= last, last <= UInt64.max / 4096,
+      let (a, base) = begin(), let size = length(file, in: a.head)
     else { return false }
     var head = a.head
     var tree = base

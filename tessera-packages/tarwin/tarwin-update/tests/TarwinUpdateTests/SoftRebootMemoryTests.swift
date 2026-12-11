@@ -210,9 +210,24 @@ struct SoftRebootMemoryTests {
     #expect(SoftRebootJump(isa: .aarch64, layout: plain, kernel: kernel, entryOffset: 2, processor: 0) == nil)
     #expect(SoftRebootJump(isa: .x64, layout: plain, kernel: kernel, entryOffset: 0, processor: 0) == nil)
     #expect(SoftRebootJump(isa: .rv64, layout: plain, kernel: kernel, entryOffset: kernel.length, processor: 0) == nil)
+    #expect(SoftRebootJump(isa: .rv64, layout: plain, kernel: kernel, entryOffset: 0, processor: 3) == nil)
+    for width in [UInt16(0), 62, 64, 2048] {
+      #expect(
+        SoftRebootJump(
+          isa: .rv64, layout: plain, kernel: kernel, entryOffset: 0, processor: 3,
+          rv64InterruptLastIdentity: width) == nil)
+    }
+    for width in [UInt16(63), 2047] {
+      #expect(
+        SoftRebootJump(
+          isa: .rv64, layout: plain, kernel: kernel, entryOffset: 0, processor: 3,
+          rv64InterruptLastIdentity: width)?.fourth == UInt64(width))
+    }
     let rv = try #require(
-      SoftRebootJump(isa: .rv64, layout: plain, kernel: kernel, entryOffset: 0, processor: 3))
-    #expect(rv.third == 3)
+      SoftRebootJump(
+        isa: .rv64, layout: plain, kernel: kernel, entryOffset: 0, processor: 3,
+        rv64InterruptLastIdentity: 255))
+    #expect(rv.third == 3 && rv.fourth == 255)
   }
 
   /// x64's reverse LA57 transition is made in compatibility mode, whose far

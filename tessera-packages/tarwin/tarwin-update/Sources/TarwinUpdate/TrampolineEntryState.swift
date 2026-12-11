@@ -697,19 +697,29 @@ public enum SoftRebootTrampolineEntryControl {
   /// neutral cursor is exactly the reset value `0x7f`; zero remains valid
   /// only as fixed-width padding on a machine with no memory-output surface.
   ///
-  /// `status` must also be exactly zero. Sticky error, stopped, pending and
-  /// byte-count state belongs to the machine boundary:
-  /// leaving it behind could make the entered kernel mistake the replaced
-  /// kernel's trace shutdown for its own first tracing composition.
+  /// `status` must have TriggerEn, sticky error, stopped, pending and
+  /// byte-count state exactly zero. Those writable or architecturally
+  /// deasserted bits belong to the machine boundary: leaving them behind
+  /// could make the entered kernel mistake the replaced kernel's trace
+  /// shutdown for its own first tracing composition. FilterEn and ContextEn
+  /// are the two exceptions. They are processor-written dynamic indications,
+  /// writes to them are ignored, and the architecture explicitly says they
+  /// are not updated while TriggerEn is zero. After a genuinely active trace
+  /// they can therefore remain set through the only safe disabling write;
+  /// they cannot generate packets while TriggerEn is zero and are not
+  /// composition the copied trampoline can erase. TriggerEn itself is not
+  /// ignored: clearing TraceEn architecturally clears it.
+  ///
   /// The copied trampoline clears control first because that disabling write
   /// serializes processor-trace registers and flushes accepted packets, then
-  /// erases output, filtering and trigger composition before clearing status.
+  /// erases output, filtering and trigger composition before clearing every
+  /// writable status bit.
   public static func x64ProcessorTraceControlNeutral(
     control: UInt64, status: UInt64, outputBase: UInt64,
     outputMaskPointers: UInt64, cr3Match: UInt64, addressFilterOr: UInt64,
     triggerConfigOr: UInt64
   ) -> Bool {
-    control == 0 && status == 0 && outputBase == 0
+    control == 0 && (status & ~UInt64(3)) == 0 && outputBase == 0
       && (outputMaskPointers == 0 || outputMaskPointers == 0x7f)
       && cr3Match == 0 && addressFilterOr == 0 && triggerConfigOr == 0
   }
@@ -989,14 +999,20 @@ public enum SoftRebootTrampolineEntryControl {
   /// assembled into that same trampoline, supplied by the probe from the
   /// trampoline's own assembly-time constants rather than duplicated here.
   ///
-  /// The static stream contains one iteration of each overwrite loop and one
-  /// unreachable return landing pad. Every dynamic iteration retires its jump
-  /// or call, decrement and loop branch. Relative to the static count, the
+  /// The static stream contains one iteration of each overwrite loop, one
+  /// iteration of each IMSIC array loop and one unreachable return landing
+  /// pad. Every dynamic predictor iteration retires its jump or call,
+  /// decrement and loop branch. Relative to the static count, the
   /// branch-history loop therefore adds `3 * (branchHistoryIterations - 1)`;
   /// the return loop executes `3 * returnStackDepth` instructions while its
   /// four static instructions include the never-executed landing pad. For the
-  /// trampoline's two nonzero loops the dynamic count is consequently the
-  /// copied count plus `3 * (branchHistoryIterations + returnStackDepth) - 7`.
+  /// trampoline's two nonzero predictor loops the dynamic count is
+  /// consequently the copied count plus
+  /// `3 * (branchHistoryIterations + returnStackDepth) - 7`. Each IMSIC array
+  /// loop retires five instructions per implemented 64-bit bank. Their two
+  /// static iterations are already in the copied count, so
+  /// `interruptBanks` (one through thirty-two, derived from the
+  /// firmware-attested last identity) adds `10 * (interruptBanks - 1)`.
   /// `retiredInstructions` is the number retired by the copied trampoline
   /// itself. The probe derives it from the counter delta by subtracting its
   /// fixed five transfer instructions (the post-sample store and jump into
@@ -1011,9 +1027,11 @@ public enum SoftRebootTrampolineEntryControl {
   /// overwritten.
   public static func rv64PredictionOverwriteObserved(
     retiredInstructions: UInt64, copiedInstructions: UInt64,
-    branchHistoryIterations: UInt16, returnStackDepth: UInt16
+    branchHistoryIterations: UInt16, returnStackDepth: UInt16, interruptBanks: UInt16
   ) -> Bool {
-    guard branchHistoryIterations != 0, returnStackDepth != 0 else { return false }
+    guard branchHistoryIterations != 0, returnStackDepth != 0,
+      interruptBanks >= 1 && interruptBanks <= 32
+    else { return false }
     let branchExtra = 3 * (UInt64(branchHistoryIterations) - 1)
     guard copiedInstructions <= UInt64.max - branchExtra else { return false }
     var expected = copiedInstructions + branchExtra
@@ -1027,6 +1045,9 @@ public enum SoftRebootTrampolineEntryControl {
       guard expected >= unreachableExcess else { return false }
       expected -= unreachableExcess
     }
+    let interruptExtra = 10 * (UInt64(interruptBanks) - 1)
+    guard expected <= UInt64.max - interruptExtra else { return false }
+    expected += interruptExtra
     return retiredInstructions == expected
   }
 
@@ -1056,6 +1077,62 @@ public enum SoftRebootTrampolineEntryControl {
   ) -> Bool {
     hstatus == UInt64(2) << 32 && hgatp == 0 && hedeleg == 0 && hideleg == 0 && hvip == 0
       && hie == 0 && hcounteren == 0 && henvcfg == 0 && hgeie == 0 && htimedelta == 0
+  }
+
+  /// rv64: whether inherited supervisor and hypervisor state-enable control is
+  /// neutral.
+  ///
+  /// The eight samples are `sstateen0` through `sstateen3` and `hstateen0`
+  /// through `hstateen3` at the entered kernel's first instruction, in that
+  /// order, and every word must be exactly zero. The supervisor registers are
+  /// the user boundary of Smstateen/Ssstateen: a nonzero bit can expose custom
+  /// state, Zcmt `jvt` or future extension state which has no `sstatus` XS
+  /// field and which Tarwin does not context-switch. The hypervisor registers
+  /// are the same access boundary for a later guest composition. Zero is the
+  /// fail-closed reset contract proved by every rv64 kernel hart entry; the
+  /// entered kernel republishes any guest state-enable policy only with the
+  /// rest of its hypervisor composition.
+  ///
+  /// Unconditional access is correct for the soft-reboot boundary because the
+  /// admitted rv64 machine profile already requires the state-enable CSRs:
+  /// the kernel being replaced could not have passed its own hart entry on a
+  /// machine where these accesses trap.
+  public static func rv64StateEnableControlNeutral(
+    sstateen0: UInt64, sstateen1: UInt64, sstateen2: UInt64, sstateen3: UInt64,
+    hstateen0: UInt64, hstateen1: UInt64, hstateen2: UInt64, hstateen3: UInt64
+  ) -> Bool {
+    sstateen0 == 0 && sstateen1 == 0 && sstateen2 == 0 && sstateen3 == 0
+      && hstateen0 == 0 && hstateen1 == 0 && hstateen2 == 0 && hstateen3 == 0
+  }
+
+  /// rv64: whether inherited supervisor IMSIC interrupt-file state is neutral.
+  ///
+  /// `delivery` is EIDELIVERY and `threshold` is EITHRESHOLD at the entered
+  /// kernel's first instruction. Delivery must be zero and threshold exactly
+  /// one. Zero delivery is the fail-closed boundary even though the
+  /// architecture permits an implementation-specific reset value or the
+  /// optional direct-APLIC value: the entered kernel opens delivery itself
+  /// only after publishing its IPI and device-interrupt composition.
+  /// Threshold one is the architectural disabled-threshold state because
+  /// implemented identities begin at one and a nonzero threshold admits only
+  /// lower identities. It remains closed even on a WARL implementation that
+  /// cannot hold delivery at zero; zero would instead open the priority
+  /// window and would be boot policy rather than fail-closed neutral state.
+  ///
+  /// `pendingOr` is the bitwise OR of the implemented even rv64 EIP banks and
+  /// `enableOr` the same reduction over the implemented EIE banks. The number
+  /// of implemented banks is firmware-attested machine width rather than file
+  /// state, so it is not an operand of this neutral-state predicate. Both
+  /// reductions must be zero: an enabled identity is dormant interrupt policy
+  /// of the replaced kernel, while a pending edge is an unclaimed message
+  /// whose attribution belongs to the machine being replaced. The indirect
+  /// selector is deliberately not sampled: it is only the cursor of the
+  /// `siselect`/`sireg` window, not interrupt-file state, and every use
+  /// publishes its selector before accessing the register it names.
+  public static func rv64InterruptFileNeutral(
+    delivery: UInt64, threshold: UInt64, pendingOr: UInt64, enableOr: UInt64
+  ) -> Bool {
+    delivery == 0 && threshold == 1 && pendingOr == 0 && enableOr == 0
   }
 
   /// Whether the sampled non-argument integer registers are neutral.

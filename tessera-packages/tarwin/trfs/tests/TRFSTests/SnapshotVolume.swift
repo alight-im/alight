@@ -691,6 +691,35 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertFalse(volume.mount())
   }
 
+  func testMountRejectsAnUnrepresentablePageMappingKey() throws {
+    let inode = metadataRecord(object: 2, tag: 2, subtype: 1)
+    let inodeDigest = TestSHA256.hash(Array(inode))
+    let page = Data(repeating: 7, count: 4096)
+    let pageDigest = TestSHA256.hash(Array(page))
+    let boundary = UInt64.max / 4096
+
+    func image(key: UInt64) -> [Data] {
+      var mapping = metadataRecord(object: 2, key: key, tag: 3)
+      putLE(2, into: &mapping, at: 32)
+      mapping.replaceSubrange(40..<72, with: inodeDigest)
+      putLE(3, into: &mapping, at: 72)
+      mapping.replaceSubrange(80..<112, with: pageDigest)
+      var cells = Array(repeating: zero, count: 8)
+      cells[2] = inode
+      cells[3] = page
+      cells[4] = mapping
+      cells[1] = fixtureAnchor(
+        generation: 3, tail: 5, blocks: 8, headBlock: 4,
+        headDigest: TestSHA256.hash(Array(mapping)))
+      return cells
+    }
+
+    var malformed = TrfsVolume(media: Disk(image(key: boundary + 1)), scratch: scratch)!
+    XCTAssertFalse(malformed.mount())
+    var control = TrfsVolume(media: Disk(image(key: boundary)), scratch: scratch)!
+    XCTAssertTrue(control.mount())
+  }
+
   func testCorruptionDoesNotReturnOrOverwriteUserBytes() throws {
     let d = Disk()
     var v = TrfsVolume(media: d, scratch: scratch)!
@@ -892,5 +921,29 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertTrue(out.allSatisfy { $0 == 0 })
     XCTAssertEqual(v.readPage(destination, index: 2, in: root, into: out), 4096)
     XCTAssertTrue(out.allSatisfy { $0 == 77 })
+  }
+
+  /// A clone copies the boundary page by its page key, not through a byte
+  /// count that would overflow at the end of the format's UInt64 byte space.
+  func testClonePreservesTheLastRepresentablePage() throws {
+    func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
+    let d = Disk()
+    var v = TrfsVolume(media: d, scratch: scratch)!
+    XCTAssertTrue(v.formatBlank())
+    let source = try XCTUnwrap(v.create(1, name: bytes("boundary-source"), kind: .file))
+    let destination = try XCTUnwrap(v.create(1, name: bytes("boundary-destination"), kind: .file))
+    let boundary = UInt64.max / 4096
+    let finalBytes = Data((0..<4095).map { UInt8(truncatingIfNeeded: $0 &* 19 &+ 11) })
+    XCTAssertTrue(finalBytes.withUnsafeBytes { v.writePage(source, index: boundary, bytes: $0) })
+    XCTAssertEqual(v.length(source, in: v.snapshot!), UInt64.max)
+
+    XCTAssertTrue(v.cloneFile(destination, from: source))
+    let cloned = try XCTUnwrap(v.snapshot)
+    XCTAssertEqual(v.length(destination, in: cloned), UInt64.max)
+    for file in [source, destination] {
+      XCTAssertEqual(v.readPage(file, index: boundary, in: cloned, into: out), 4095)
+      XCTAssertEqual(Array(out[..<4095]), Array(finalBytes))
+      XCTAssertEqual(out[4095], 0)
+    }
   }
 }

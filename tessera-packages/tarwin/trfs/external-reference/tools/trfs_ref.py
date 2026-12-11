@@ -183,7 +183,11 @@ def parse_record(image, index, sector, before):
             if any(target_sector[value:]) or not valid_link_target(target_sector[:value]):
                 raise Damage(f"record {index}: invalid link target")
     elif tag == 3:
-        if subtype != 0 or value != 0 or name_length != 0 or empty_ref(blob):
+        # A page key is the page number of a byte offset representable in
+        # the format's 64-bit byte positions.  Greater keys cannot name a
+        # byte range TRFS can address.
+        if (subtype != 0 or value != 0 or name_length != 0 or empty_ref(blob)
+                or key > MASK64 // SECTOR):
             raise Damage(f"record {index}: malformed page mapping")
         image.deref(blob, before=index, what=f"record {index} page", use="file page")
     elif tag == 4:
@@ -377,10 +381,10 @@ def replay(records):
     return expected, extents
 
 
-def parse_index_node(image, ref, level, tail):
+def parse_index_node(image, ref, level, before):
     index, sector = image.deref(ref, what="index node", use="index node")
-    if index >= tail:
-        raise Damage(f"index node {index}: outside committed tail")
+    if index >= before:
+        raise Damage(f"index node {index}: outside the publishing record's history")
     if sector[:8] != INDEX_MAGIC or sector[9] != 0 or any(sector[14:32]):
         raise Damage(f"index node {index}: bad header")
     node_level = sector[8]
@@ -391,7 +395,12 @@ def parse_index_node(image, ref, level, tail):
     return index, sector, count, used
 
 
-def leaf_entries(image, index, sector, count, used, tail):
+def leaf_entries(image, index, sector, count, used, tail, before):
+    # Index nodes written earlier in one unpublished transaction may be
+    # revised in place as later entries arrive, so a leaf sector can predate
+    # a data or link-target sector committed by the same anchor.  The
+    # ordering bound is therefore the publishing head record rather than the
+    # leaf sector.
     if used > 4064 or any(sector[32 + used:]):
         raise Damage(f"index leaf {index}: bad used bytes or nonzero tail")
     result = {}
@@ -440,15 +449,15 @@ def leaf_entries(image, index, sector, count, used, tail):
                 if not 1 <= value <= SECTOR:
                     raise Damage(f"index leaf {index}: bad link length")
                 image.deref(
-                    parse_ref(payload, 0), before=index,
+                    parse_ref(payload, 0), before=before,
                     what=f"index leaf {index} link target", use="link target")
             else:
                 raise Damage(f"index leaf {index}: bad inode subtype")
         elif tag == 3:
-            if subtype != 0 or name_length != 0 or value != 0:
+            if subtype != 0 or name_length != 0 or value != 0 or key > MASK64 // SECTOR:
                 raise Damage(f"index leaf {index}: malformed page entry")
             image.deref(
-                parse_ref(payload, 0), before=index,
+                parse_ref(payload, 0), before=before,
                 what=f"index leaf {index} page", use="file page")
         else:
             first = u64(payload, 0)
@@ -472,7 +481,7 @@ def check_bounds(entries, lower, upper, where):
             raise Damage(f"{where}: entry above its parent's bound")
 
 
-def read_index(image, root, tail):
+def read_index(image, root, tail, before):
     """Validate the tree and return exactly the leaf entries it holds."""
     entries = {}
     seen = set()
@@ -481,9 +490,9 @@ def read_index(image, root, tail):
         if ref in seen:
             raise Damage("index node has two parents")
         seen.add(ref)
-        node_index, sector, count, used = parse_index_node(image, ref, level, tail)
+        node_index, sector, count, used = parse_index_node(image, ref, level, before)
         if level == 0:
-            leaf = leaf_entries(image, node_index, sector, count, used, tail)
+            leaf = leaf_entries(image, node_index, sector, count, used, tail, before)
             check_bounds(leaf, lower, upper, f"index leaf {node_index}")
             for key, value in leaf.items():
                 if key in entries:
@@ -527,8 +536,8 @@ def read_index(image, root, tail):
         return entries
     root_index, root_sector = image.deref(root, what="index root", use="index node")
     del root_sector
-    if root_index >= tail:
-        raise Damage("index root outside committed tail")
+    if root_index >= before:
+        raise Damage("index root outside the publishing record's history")
     root_level = image.sector(root_index)[8]
     if root_level > 15:
         raise Damage("index root level above 15")
@@ -572,7 +581,7 @@ def validate_head(image, head, tail):
             if any(not empty_ref(r["index_ref"]) for r in records):
                 raise Damage("a chain-volume history contains an index")
         else:
-            indexed = read_index(image, head_index, tail)
+            indexed = read_index(image, head_index, tail, records[0]["index"])
             if indexed != expected:
                 only_index = sorted(set(indexed) - set(expected))[:4]
                 only_chain = sorted(set(expected) - set(indexed))[:4]

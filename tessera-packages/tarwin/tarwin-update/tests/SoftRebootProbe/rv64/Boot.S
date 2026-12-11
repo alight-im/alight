@@ -9,6 +9,12 @@
 .option norelax
 #include "../../../trampoline/rv64-predictor.inc"
 
+/* QEMU virt wires VIRT_IRQCHIP_NUM_MSIS = 255: identities 1...255 occupy
+ * four rv64 IMSIC array banks.  run.sh fixes that machine profile, so the
+ * probe samples exactly the implemented banks rather than reserved numbers
+ * whose indirect access can trap. */
+.equ PROBE_RV64_IMSIC_BANKS, 4
+
 .section .text.boot,"ax",@progbits
 .globl _start
 _start:
@@ -95,6 +101,62 @@ _start:
     sd t1, 352(t0)
     csrr t1, scounteren
     sd t1, 360(t0)
+    /* The supervisor and hypervisor state-enable files at the same first
+     * instruction.  Offsets 368 and 376 are padding already reserved in the
+     * evidence page; these eight words occupy 392 through 448 so the
+     * instruction-counter sample keeps its existing index. */
+    csrr t1, 0x10c                /* sstateen0...3 */
+    sd t1, 392(t0)
+    csrr t1, 0x10d
+    sd t1, 400(t0)
+    csrr t1, 0x10e
+    sd t1, 408(t0)
+    csrr t1, 0x10f
+    sd t1, 416(t0)
+    csrr t1, 0x60c                /* hstateen0...3 */
+    sd t1, 424(t0)
+    csrr t1, 0x60d
+    sd t1, 432(t0)
+    csrr t1, 0x60e
+    sd t1, 440(t0)
+    csrr t1, 0x60f
+    sd t1, 448(t0)
+    /* The supervisor interrupt file at the same first instruction.  The
+     * selector itself is only the cursor of the indirect window and is not
+     * file state, so reading it is unnecessary.  Delivery and threshold are
+     * individual control words.  The pending and enable arrays are OR-reduced
+     * across the machine's four implemented even rv64 banks; one surviving
+     * bit anywhere in either implemented array is fixed-width residue. */
+    li t2, 0x70                   /* eidelivery */
+    csrw 0x150, t2                /* siselect */
+    csrr t1, 0x151                /* sireg */
+    sd t1, 456(t0)
+    li t2, 0x72                   /* eithreshold */
+    csrw 0x150, t2
+    csrr t1, 0x151
+    sd t1, 464(t0)
+    xor t3, t3, t3
+    li t2, 0x80                   /* eip0 */
+    li t4, PROBE_RV64_IMSIC_BANKS
+1:
+    csrw 0x150, t2
+    csrr t1, 0x151
+    or t3, t3, t1
+    addi t2, t2, 2
+    addi t4, t4, -1
+    bnez t4, 1b
+    sd t3, 472(t0)
+    xor t3, t3, t3
+    li t2, 0xc0                   /* eie0 */
+    li t4, PROBE_RV64_IMSIC_BANKS
+2:
+    csrw 0x150, t2
+    csrr t1, 0x151
+    or t3, t3, t1
+    addi t2, t2, 2
+    addi t4, t4, -1
+    bnez t4, 2b
+    sd t3, 480(t0)
     csrw sie, zero
     lla t1, probe_trap
     csrw stvec, t1
@@ -199,32 +261,32 @@ address_of probe_table, probe_table_page
 address_of probe_secondary_entry, probe_secondary
 address_of probe_train, probe_train_table
 
-/* void probe_enter_trampoline(entry, block, hart, trampoline, state): enter
- * the copied trampoline with clearable register residue in place. a0 through
- * a2 carry its inputs, a3 carries the nonzero copied entry address, a4
- * carries the machine state page and every other clearable register is
- * poisoned. The wrapper first opens supervisor
+/* void probe_enter_trampoline(entry, block, hart, interruptLastIdentity,
+ * trampoline, state): enter the copied trampoline with clearable register
+ * residue in place. a0 through a3 carry its inputs, a4 carries the nonzero
+ * copied entry address, a5 carries the machine state page and every other
+ * clearable register is poisoned. The wrapper first opens supervisor
  * user-memory access, requests the PMM mode that masks sixteen bits and
- * poisons the hypervisor controls with architecturally writable nonzero
- * state, so the entered kernel's clear or exact-baseline evidence is
- * positive where each WARL field is implemented rather than observation of
- * reset state. Apart from the machine-state evidence words written through
- * a4, it uses no memory and never returns, so poisoning sp cannot
- * corrupt the kernel that made the jump. */
+ * poisons the hypervisor and state-enable controls with architecturally
+ * writable nonzero state, so the entered kernel's clear or exact-baseline
+ * evidence is positive where each WARL field is implemented rather than
+ * observation of reset state. Apart from the machine-state evidence words
+ * written through a5, it uses no memory and never returns, so poisoning sp
+ * cannot corrupt the kernel that made the jump. */
 function probe_enter_trampoline
     /* Leave the exact copied instruction count in the machine state page,
      * which neither kernel owns and which therefore survives at the same
-     * physical address across the jump. a4 still carries that page; it is
+     * physical address across the jump. a5 still carries that page; it is
      * left nonzero below as the register's positive residue. */
     lla t0, tarwin_soft_reboot_trampoline
     lla t1, tarwin_soft_reboot_trampoline_end
     sub t0, t1, t0
     srli t0, t0, 2
-    sd t0, 56(a4)
+    sd t0, 56(a5)
     li t0, TARWIN_RV64_SOFT_REBOOT_BRANCH_HISTORY
-    sd t0, 112(a4)
+    sd t0, 112(a5)
     li t0, TARWIN_RV64_SOFT_REBOOT_RETURN_STACK
-    sd t0, 120(a4)
+    sd t0, 120(a5)
     li t1, 0x40000
     csrs sstatus, t1                /* SUM */
     li t1, 0x6600
@@ -244,6 +306,20 @@ function probe_enter_trampoline
     li t1, 1
     csrw hcounteren, t1
     csrw henvcfg, t1
+    /* Positive guest state-enable residue in architectural control bits.
+     * These words are WARL: a control the machine does not implement reads
+     * zero, while every implemented grant must be closed by the copied
+     * trampoline before entry.  hstateen0 uses its defined custom/fcsr/Zcmt,
+     * control-transfer-record, debug-context, interrupt-file, indirect-CSR,
+     * environment-configuration and next-level state-enable positions;
+     * hstateen1...3 currently define only their bit-63 access control. */
+    li t1, 0xde40000000000007
+    csrw 0x60c, t1                /* hstateen0 */
+    li t1, 1
+    slli t1, t1, 63
+    csrw 0x60d, t1                /* hstateen1...3 */
+    csrw 0x60e, t1
+    csrw 0x60f, t1
     li t1, 2
     csrw hgeie, t1
     li t1, 0x1000
@@ -261,6 +337,47 @@ function probe_enter_trampoline
      * closes the grant. */
     li t1, 7
     csrw scounteren, t1
+    /* Positive user state-enable residue in sstateen0's defined custom,
+     * floating-point-CSR and Zcmt positions.  Tarwin's entry contract is
+     * exact zero because these grants reach extension state outside the
+     * FS/VS context contract.  sstateen1...3 currently define no positive
+     * residue the probe can write architecturally; they are still sampled
+     * because any future implemented grant must not cross the jump. */
+    li t1, 7
+    csrw 0x10c, t1                /* sstateen0 */
+    /* Positive supervisor interrupt-file residue, held dormant by the
+     * threshold so the old kernel cannot take the enabled external interrupt
+     * before the jump.  Identity 63 exists in even the minimum architectural
+     * file; bit 63 of eip0/eie0 is its pending and enable bit.  The eip2/eie2
+     * writes use identity 64, the first identity of the second implemented
+     * bank in this machine's 255-identity file, so the copied trampoline's
+     * width-aware whole-array writes are positive rather than reset
+     * observation.  The threshold value 63 blocks identities 63 and higher,
+     * so none of this composition can fire through the nonzero SEIE poison
+     * above. */
+    li t2, 0xc0                   /* eie0 */
+    csrw 0x150, t2
+    li t1, 1
+    slli t1, t1, 63
+    csrw 0x151, t1
+    li t2, 0x80                   /* eip0 */
+    csrw 0x150, t2
+    csrw 0x151, t1
+    li t2, 0xc2                   /* eie2 */
+    csrw 0x150, t2
+    li t1, 1
+    csrw 0x151, t1
+    li t2, 0x82                   /* eip2 */
+    csrw 0x150, t2
+    csrw 0x151, t1
+    li t2, 0x72                   /* eithreshold */
+    csrw 0x150, t2
+    li t1, 63
+    csrw 0x151, t1
+    li t2, 0x70                   /* eidelivery */
+    csrw 0x150, t2
+    li t1, 1
+    csrw 0x151, t1
     li t1, 0x5a5a
     mv ra, t1
     mv sp, t1
@@ -272,7 +389,6 @@ function probe_enter_trampoline
     mv t4, t1
     mv t5, t1
     mv t6, t1
-    mv a5, t1
     mv a6, t1
     mv a7, t1
     mv s0, t1
@@ -294,8 +410,8 @@ function probe_enter_trampoline
      * merely being asserted in source. t0 remains nonzero clearable residue
      * and the copied trampoline zeroes it like the registers above. */
     rdinstret t0
-    sd t0, 64(a4)
-    jr a3
+    sd t0, 64(a5)
+    jr a4
 
 /* void probe_mmu_on(table): Sv39. */
 function probe_mmu_on
@@ -327,7 +443,7 @@ probe_secondary:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 392
+probe_evidence_words: .zero 488
 .balign 4096
 probe_table_page: .zero 4096
 .balign 16

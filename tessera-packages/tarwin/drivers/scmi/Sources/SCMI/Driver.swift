@@ -134,6 +134,22 @@ public struct SCMIClocks: ClockController {
       try platform.setRate(clock: clock, hertz: hertz, rounding: rounding)
     }
   }
+  public func parent(clock: Int) -> Result<Int, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.parent(clock: clock) }
+  }
+  public func setParent(clock: Int, parent: Int) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setParent(clock: clock, parent: parent)
+    }
+  }
+  public func dutyCycle(clock: Int) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.dutyCycle(clock: clock) }
+  }
+  public func setDutyCycle(clock: Int, percent: UInt32) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setDutyCycle(clock: clock, percent: percent)
+    }
+  }
 }
 
 /// The `Regulator` family's implementation.
@@ -283,22 +299,48 @@ public struct SCMIPowercaps: Sendable {
   public func describe(domain: Int) -> Result<PowercapDomainDescription, DriverError> {
     agent.running { platform throws(DriverError) in try platform.describePowercap(domain: domain) }
   }
-  /// The ceiling the domain is kept inside now.
-  public func cap(domain: Int) -> Result<UInt32, DriverError> {
-    agent.running { platform throws(DriverError) in try platform.powercapCap(domain: domain) }
-  }
-  public func setCap(domain: Int, cap: UInt32) -> Result<Void, DriverError> {
+  /// The ceiling one of the domain's power limits is kept inside now.
+  /// Limit zero is the long-term limit; domains without concurrent power
+  /// capping have only that one.
+  public func cap(domain: Int, limit: Int = 0) -> Result<UInt32, DriverError> {
     agent.running { platform throws(DriverError) in
-      try platform.setPowercapCap(domain: domain, cap: cap)
+      try platform.powercapCap(domain: domain, limit: limit)
     }
   }
-  /// The averaging interval the domain enforces over, in microseconds.
-  public func pai(domain: Int) -> Result<UInt32, DriverError> {
-    agent.running { platform throws(DriverError) in try platform.powercapPai(domain: domain) }
-  }
-  public func setPai(domain: Int, microseconds: UInt32) -> Result<Void, DriverError> {
+  public func setCap(domain: Int, limit: Int = 0, cap: UInt32) -> Result<Void, DriverError> {
     agent.running { platform throws(DriverError) in
-      try platform.setPowercapPai(domain: domain, microseconds: microseconds)
+      try platform.setPowercapCap(domain: domain, limit: limit, cap: cap)
+    }
+  }
+  /// The interval the domain averages power measurements over, in
+  /// microseconds.
+  public func measurementAveragingInterval(domain: Int) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.powercapMeasurementAveragingInterval(domain: domain)
+    }
+  }
+  public func setMeasurementAveragingInterval(
+    domain: Int, microseconds: UInt32
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowercapMeasurementAveragingInterval(
+        domain: domain, microseconds: microseconds)
+    }
+  }
+  /// The interval one of the domain's power limits is enforced over, in
+  /// microseconds. A version-2 platform has one power averaging interval,
+  /// so this is the same value as the measurement interval there.
+  public func cappingAveragingInterval(domain: Int, limit: Int = 0) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.powercapCappingAveragingInterval(domain: domain, limit: limit)
+    }
+  }
+  public func setCappingAveragingInterval(
+    domain: Int, limit: Int = 0, microseconds: UInt32
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowercapCappingAveragingInterval(
+        domain: domain, limit: limit, microseconds: microseconds)
     }
   }
   public func measurements(domain: Int) -> Result<PowercapMeasurements, DriverError> {

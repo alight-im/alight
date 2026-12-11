@@ -348,6 +348,12 @@ public struct VMXGuestCpu {
   private var lastTimer: UInt64 = 0
   private var timerStarted = false
   private var access: X64MMIOAccess?
+  /// A device memory-source arithmetic read whose result is a register
+  /// write, RFLAGS or both.
+  private var readOperation: X64MMIOReadOperation?
+  /// A device memory-destination arithmetic instruction split into its
+  /// ordered read and write exits.
+  private var modifyOperation: X64MMIOMemoryModifyOperation?
   /// True only after this exact software APIC state has been written to the
   /// backing page. Before then an empty or stale backing page is not evidence
   /// that hardware consumed pending bits or ended interrupts in service.
@@ -671,6 +677,8 @@ public struct VMXGuestCpu {
     systemDirty = true
     completion.redirected()
     access = nil
+    readOperation = nil
+    modifyOperation = nil
     event = 0
     kicked = false
     halted = false
@@ -782,6 +790,8 @@ public struct VMXGuestCpu {
     }
     completion.redirected()
     access = nil
+    readOperation = nil
+    modifyOperation = nil
   }
 
   /// True when `words` is a set 4 this vCPU can load.
@@ -1287,52 +1297,128 @@ public struct VMXGuestCpu {
     let processor = p
     var page: UInt64 = .max
     var frame: UInt64 = 0
+    let accessQualification = q & 7 | (q >> 7 & 1) << 6
+    let accessLength = p.read(Field.length)
+    let operand16 = !long && code >> 14 & 1 == 0
+    let readRegister: (UInt64) -> UInt64 = { $0 & 15 == 4 ? stack : registers[Self.slot($0)] }
+    let fetchByte: (UInt64) -> UInt8? = { offset in
+      var linear = base &+ rip &+ offset
+      if !long { linear &= 0xffff_ffff }
+      if linear >> 12 != page {
+        guard
+          let found = x64GuestTranslate(
+            linear: linear, paging: paging, cr3: cr3,
+            read: { processor.readGuest(physical: $0, width: $1) })
+        else { return nil }
+        page = linear >> 12
+        frame = found & ~0xfff
+      }
+      return processor.readGuest(physical: frame | linear & 0xfff, width: 1).map { UInt8($0) }
+    }
+    let registeredAccess: (UInt64, UInt64) -> Bool = {
+      local || processor.isDevice(physical: $0, width: $1)
+    }
     let decoded = X64MMIOAccess(
-      qualification: q & 7 | (q >> 7 & 1) << 6, guestPhysicalAddress: address,
-      instructionLength: p.read(Field.length), longMode: long,
-      defaultOperand16: !long && code >> 14 & 1 == 0,
-      readGPR: { $0 & 15 == 4 ? stack : registers[Self.slot($0)] },
-      fetch: { offset in
-        var linear = base &+ rip &+ offset
-        if !long { linear &= 0xffff_ffff }
-        if linear >> 12 != page {
-          guard
-            let found = x64GuestTranslate(
-              linear: linear, paging: paging, cr3: cr3,
-              read: { processor.readGuest(physical: $0, width: $1) })
-          else { return nil }
-          page = linear >> 12
-          frame = found & ~0xfff
-        }
-        return processor.readGuest(physical: frame | linear & 0xfff, width: 1).map { UInt8($0) }
-      },
-      registered: { local || processor.isDevice(physical: $0, width: $1) })
-    guard let decoded else { return .exit(fault, length: 0) }
-    let record = decoded.exit(readGPR: { $0 & 15 == 4 ? stack : registers[Self.slot($0)] })
+      qualification: accessQualification, guestPhysicalAddress: address,
+      instructionLength: accessLength, longMode: long,
+      defaultOperand16: operand16,
+      readGPR: readRegister, fetch: fetchByte, registered: registeredAccess)
+    let operation: X64MMIOReadOperation?
+    let modify: X64MMIOMemoryModifyOperation?
+    if decoded == nil {
+      if accessQualification & 2 != 0 {
+        operation = nil
+        modify = X64MMIOMemoryModifyOperation(
+          qualification: accessQualification, guestPhysicalAddress: address,
+          instructionLength: accessLength, longMode: long,
+          defaultOperand16: operand16, flags: p.read(Field.rflags),
+          readGPR: readRegister, fetch: fetchByte, registered: registeredAccess)
+      } else {
+        operation = X64MMIOReadOperation(
+          qualification: accessQualification, guestPhysicalAddress: address,
+          instructionLength: accessLength, longMode: long,
+          defaultOperand16: operand16, flags: p.read(Field.rflags),
+          readGPR: readRegister, fetch: fetchByte, registered: registeredAccess)
+        modify = nil
+      }
+    } else {
+      operation = nil
+      modify = nil
+    }
+    guard decoded != nil || operation != nil || modify != nil else { return .exit(fault, length: 0) }
+
+    let record: ExitRecord
+    let instructionLength: UInt64
+    if let decoded {
+      record = decoded.exit(readGPR: readRegister)
+      instructionLength = decoded.instructionLength
+    } else if let operation {
+      // The operation decoder owns the arithmetic completion: CMP completes
+      // into RFLAGS alone, while memory-source ALU forms also write their
+      // architectural target register.
+      record = operation.exit()
+      instructionLength = operation.instructionLength
+    } else {
+      // A memory-destination ALU instruction first owes exactly its read
+      // half. The completion path emits the computed write as a second exit.
+      guard let modify else { return .failed }
+      record = modify.readExit()
+      instructionLength = modify.instructionLength
+    }
     guard local else {
-      access = decoded
-      return .exit(record, length: UInt8(decoded.instructionLength))
+      if let decoded {
+        access = decoded
+      } else if operation != nil {
+        self.readOperation = operation
+      } else {
+        self.modifyOperation = modify
+      }
+      return .exit(record, length: UInt8(instructionLength))
     }
     // The in-kernel APIC answers its own page (HV-024). Its registers are
     // 32 bits wide whatever the access width. A vector-memory move has no
     // scalar data word to answer it with, so it keeps the architectural
     // escape path rather than writing an invented zero.
-    if decoded.vector { return .exit(fault, length: 0) }
-    let offset = address & 0xfff
-    if record.write {
-      let result = bus.access(cpu: cpu) {
-        $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: record.data))
+    if let decoded {
+      if decoded.vector { return .exit(fault, length: 0) }
+      let offset = address & 0xfff
+      if record.write {
+        let result = bus.access(cpu: cpu) {
+          $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: record.data))
+        }
+        if let result { _ = apply(result, &bus, effect) }
+      } else {
+        let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
+        var newStack: UInt64?
+        decoded.completeLoad(UInt64(value)) { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        }
+        if let newStack { p.write(Field.rsp, newStack) }
       }
-      if let result { _ = apply(result, &bus, effect) }
-    } else {
-      let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
+    } else if let operation {
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: address & 0xfff) } ?? 0
       var newStack: UInt64?
-      decoded.completeLoad(UInt64(value)) { index, word in
+      flags = operation.completeLoad(UInt64(value), flags: p.read(Field.rflags)) { index, word in
         if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
       }
       if let newStack { p.write(Field.rsp, newStack) }
+      p.write(Field.rflags, flags | 2)
+    } else if var modify {
+      // In-kernel APIC emulation performs the same ordered read before the
+      // computed write; there is no machine-owner round trip for this page.
+      let offset = address & 0xfff
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
+      modify.completeRead(UInt64(value), flags: p.read(Field.rflags))
+      guard let write = modify.writeExit() else { return .failed }
+      let result = bus.access(cpu: cpu) {
+        $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: write.data))
+      }
+      if let result { _ = apply(result, &bus, effect) }
+      guard let completedFlags = modify.finish() else { return .failed }
+      flags = completedFlags
+      p.write(Field.rflags, flags | 2)
     }
-    advance(&p, by: decoded.instructionLength)
+    advance(&p, by: instructionLength)
     return .resume
   }
 
@@ -1413,7 +1499,8 @@ public struct VMXGuestCpu {
   /// Decode and emulate an unaccelerated linear xAPIC access reported by an
   /// APIC-access exit. The access itself did not complete architecturally,
   /// unlike the after-the-fact APIC-write exit; it is advanced here only
-  /// after the exact scalar effect has been applied.
+  /// after its exact scalar effect, or ordered read/write effect pair for
+  /// memory-destination arithmetic, has been applied.
   private mutating func apicAccess<P: VMXProcessor>(
     _ p: inout P, _ bus: inout X64ApicBus, _ effect: (VMXGuestEffect) -> Void
   ) -> Step {
@@ -1441,43 +1528,92 @@ public struct VMXGuestCpu {
     // lacks the EPT access bits, so supply the scalar data-access shape the
     // instruction decoder needs; the decode still comes from the exact bytes
     // at the stopped instruction pointer.
-    let decoded = X64MMIOAccess(
-      qualification: (type == 1 ? 2 : 1) | 1 << 6, guestPhysicalAddress: address,
-      instructionLength: p.read(Field.length), longMode: long,
-      defaultOperand16: !long && code >> 14 & 1 == 0,
-      readGPR: { $0 & 15 == 4 ? stack : registers[Self.slot($0)] },
-      fetch: { byteOffset in
-        var linear = base &+ rip &+ byteOffset
-        if !long { linear &= 0xffff_ffff }
-        if linear >> 12 != page {
-          guard
-            let found = x64GuestTranslate(
-              linear: linear, paging: paging, cr3: cr3,
-              read: { processor.readGuest(physical: $0, width: $1) })
-          else { return nil }
-          page = linear >> 12
-          frame = found & ~0xfff
-        }
-        return processor.readGuest(physical: frame | linear & 0xfff, width: 1).map { UInt8($0) }
-      },
-      registered: { _, _ in true })
-    guard let decoded, !decoded.vector, decoded.width == 4, decoded.address & 0xf == 0
-    else { return .exit(fault, length: 0) }
-    let record = decoded.exit(readGPR: { $0 & 15 == 4 ? stack : registers[Self.slot($0)] })
-    if record.write {
-      let result = bus.access(cpu: cpu) {
-        $0.writePage(offset: record.address & 0xfff, value: UInt32(truncatingIfNeeded: record.data))
+    let accessQualification = (type == 1 ? UInt64(2) : UInt64(1)) | 1 << 6
+    let accessLength = p.read(Field.length)
+    let operand16 = !long && code >> 14 & 1 == 0
+    let readRegister: (UInt64) -> UInt64 = { $0 & 15 == 4 ? stack : registers[Self.slot($0)] }
+    let fetchByte: (UInt64) -> UInt8? = { byteOffset in
+      var linear = base &+ rip &+ byteOffset
+      if !long { linear &= 0xffff_ffff }
+      if linear >> 12 != page {
+        guard
+          let found = x64GuestTranslate(
+            linear: linear, paging: paging, cr3: cr3,
+            read: { processor.readGuest(physical: $0, width: $1) })
+        else { return nil }
+        page = linear >> 12
+        frame = found & ~0xfff
       }
-      guard let result, apply(result, &bus, effect) else { return .exit(fault, length: 0) }
-    } else {
-      let value = bus.access(cpu: cpu) { $0.readPage(offset: record.address & 0xfff) } ?? 0
+      return processor.readGuest(physical: frame | linear & 0xfff, width: 1).map { UInt8($0) }
+    }
+    let decoded = X64MMIOAccess(
+      qualification: accessQualification, guestPhysicalAddress: address,
+      instructionLength: accessLength, longMode: long,
+      defaultOperand16: operand16,
+      readGPR: readRegister, fetch: fetchByte,
+      registered: { _, _ in true })
+    let operation: X64MMIOReadOperation? =
+      decoded == nil && type == 0
+      ? X64MMIOReadOperation(
+        qualification: accessQualification, guestPhysicalAddress: address,
+        instructionLength: accessLength, longMode: long,
+        defaultOperand16: operand16, flags: p.read(Field.rflags),
+        readGPR: readRegister, fetch: fetchByte,
+        registered: { _, _ in true })
+      : nil
+    let modify: X64MMIOMemoryModifyOperation? =
+      decoded == nil && type == 1
+      ? X64MMIOMemoryModifyOperation(
+        qualification: accessQualification, guestPhysicalAddress: address,
+        instructionLength: accessLength, longMode: long,
+        defaultOperand16: operand16, flags: p.read(Field.rflags),
+        readGPR: readRegister, fetch: fetchByte,
+        registered: { _, _ in true })
+      : nil
+    if let decoded {
+      guard !decoded.vector, decoded.width == 4, decoded.address & 0xf == 0
+      else { return .exit(fault, length: 0) }
+      let record = decoded.exit(readGPR: readRegister)
+      if record.write {
+        let result = bus.access(cpu: cpu) {
+          $0.writePage(offset: record.address & 0xfff, value: UInt32(truncatingIfNeeded: record.data))
+        }
+        guard let result, apply(result, &bus, effect) else { return .exit(fault, length: 0) }
+      } else {
+        let value = bus.access(cpu: cpu) { $0.readPage(offset: record.address & 0xfff) } ?? 0
+        var newStack: UInt64?
+        decoded.completeLoad(UInt64(value)) { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        }
+        if let newStack { p.write(Field.rsp, newStack) }
+      }
+      advance(&p, by: decoded.instructionLength)
+    } else if let operation {
+      guard operation.width == 4, operation.address & 0xf == 0 else { return .exit(fault, length: 0) }
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: operation.address & 0xfff) } ?? 0
       var newStack: UInt64?
-      decoded.completeLoad(UInt64(value)) { index, word in
+      flags = operation.completeLoad(UInt64(value), flags: p.read(Field.rflags)) { index, word in
         if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
       }
       if let newStack { p.write(Field.rsp, newStack) }
+      p.write(Field.rflags, flags | 2)
+      advance(&p, by: operation.instructionLength)
+    } else if var modify {
+      guard modify.width == 4, modify.address & 0xf == 0 else { return .exit(fault, length: 0) }
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: modify.address & 0xfff) } ?? 0
+      modify.completeRead(UInt64(value), flags: p.read(Field.rflags))
+      guard let write = modify.writeExit() else { return .failed }
+      let result = bus.access(cpu: cpu) {
+        $0.writePage(offset: write.address & 0xfff, value: UInt32(truncatingIfNeeded: write.data))
+      }
+      guard let result, apply(result, &bus, effect) else { return .exit(fault, length: 0) }
+      guard let completedFlags = modify.finish() else { return .failed }
+      flags = completedFlags
+      p.write(Field.rflags, flags | 2)
+      advance(&p, by: modify.instructionLength)
+    } else {
+      return .exit(fault, length: 0)
     }
-    advance(&p, by: decoded.instructionLength)
     return .resume
   }
 
@@ -1684,8 +1820,32 @@ public struct VMXGuestCpu {
     switch completion.resume() {
     case .incomplete: return .incomplete
     case .enter: break
-    case .advance(let length): advance(&p, by: UInt64(length))
+    case .advance(let length):
+      if var modify = modifyOperation {
+        // The write half has been accepted. Only now may the stopped state
+        // expose the instruction's RFLAGS result and step off its bytes.
+        guard let completedFlags = modify.finish() else {
+          failed = true
+          return .failed
+        }
+        flags = completedFlags
+        p.write(Field.rflags, flags | 2)
+      }
+      advance(&p, by: UInt64(length))
     case .load(let value, let length):
+      if var modify = modifyOperation {
+        modify.completeRead(value, flags: flags)
+        guard let record = modify.writeExit() else {
+          failed = true
+          return .failed
+        }
+        modifyOperation = modify
+        // The write is a second exit of the same instruction, not retirement
+        // of it. RFLAGS and the program counter deliberately remain those of
+        // the stopped instruction until this write completes.
+        completion.exited(record, instructionLength: length)
+        return .exit(record)
+      }
       if let access {
         let registers = self.registers
         var stack: UInt64?
@@ -1693,6 +1853,14 @@ public struct VMXGuestCpu {
           if index & 15 == 4 { stack = word } else { registers[Self.slot(index)] = word }
         }
         if let stack { p.write(Field.rsp, stack) }
+      } else if let readOperation {
+        let registers = self.registers
+        var stack: UInt64?
+        flags = readOperation.completeLoad(value, flags: flags) { index, word in
+          if index & 15 == 4 { stack = word } else { registers[Self.slot(index)] = word }
+        }
+        if let stack { p.write(Field.rsp, stack) }
+        p.write(Field.rflags, flags | 2)
       } else {
         // IN: AL and AX keep the rest of RAX, EAX clears the upper half.
         switch portWidth {
@@ -1704,6 +1872,8 @@ public struct VMXGuestCpu {
       advance(&p, by: UInt64(length))
     }
     access = nil
+    readOperation = nil
+    modifyOperation = nil
     publishSteal(&p)
     if halted {
       // Whatever ended the halt, a kick that arrived during it is spent.

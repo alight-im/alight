@@ -54,6 +54,10 @@ final class ReferenceLayoutTests: XCTestCase {
     for byte in 0..<8 { sector[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8)) }
   }
 
+  private func put16(_ value: UInt16, into sector: inout [UInt8], at offset: Int) {
+    for byte in 0..<2 { sector[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt16(byte * 8)) }
+  }
+
   private func putRef(index: Int, digest: [UInt8], into sector: inout [UInt8], at offset: Int) {
     put64(UInt64(index), into: &sector, at: offset)
     sector.replaceSubrange((offset + 8)..<(offset + 40), with: digest)
@@ -63,7 +67,8 @@ final class ReferenceLayoutTests: XCTestCase {
     object: UInt64, key: UInt64, value: UInt64, tag: UInt8, subtype: UInt8,
     previous: (index: Int, digest: [UInt8])? = nil,
     blob: (index: Int, digest: [UInt8])? = nil,
-    name: [UInt8] = []
+    name: [UInt8] = [],
+    indexRef: (index: Int, digest: [UInt8])? = nil
   ) -> [UInt8] {
     var sector = [UInt8](repeating: 0, count: 4096)
     sector.replaceSubrange(0..<8, with: [0x54, 0x52, 0x46, 0x4e, 0, 0, 1, 0])
@@ -76,6 +81,9 @@ final class ReferenceLayoutTests: XCTestCase {
     sector[113] = subtype
     sector[114] = UInt8(name.count)
     sector.replaceSubrange(128..<(128 + name.count), with: name)
+    if let indexRef {
+      putRef(index: indexRef.index, digest: indexRef.digest, into: &sector, at: 4056)
+    }
     return sector
   }
 
@@ -124,6 +132,97 @@ final class ReferenceLayoutTests: XCTestCase {
     sectors[3] = head
     let headDigest = TestSHA256.hash(head)
     sectors[1] = anchor(generation: 3, tail: 4, sectors: 4, head: (3, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
+  /// A minimal chain volume whose head maps one data page at `key`.
+  private func syntheticPageImage(key: UInt64) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 5)
+    for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 11 &+ 7) }
+    let inode = record(object: 2, key: 0, value: 4096, tag: 2, subtype: 1)
+    sectors[2] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let dataDigest = TestSHA256.hash(sectors[3])
+    let head = record(
+      object: 2, key: key, value: 0, tag: 3, subtype: 0,
+      previous: (2, inodeDigest), blob: (3, dataDigest))
+    sectors[4] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 3, tail: 5, sectors: 5, head: (4, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
+  /// A leaf containing the fixture file inode and one page entry.
+  private func pageIndexLeaf(leafPageKey: UInt64, dataDigest: [UInt8]) -> [UInt8] {
+    var leaf = [UInt8](repeating: 0, count: 4096)
+    leaf.replaceSubrange(0..<8, with: [0x54, 0x52, 0x46, 0x58, 0, 0, 1, 0])
+    put16(2, into: &leaf, at: 10)
+    put16(144, into: &leaf, at: 12)
+    put64(2, into: &leaf, at: 32)
+    leaf[48] = 2
+    leaf[49] = 1
+    put64(UInt64.max, into: &leaf, at: 56)
+    let pageEntry = 104
+    put64(2, into: &leaf, at: pageEntry)
+    put64(leafPageKey, into: &leaf, at: pageEntry + 8)
+    leaf[pageEntry + 16] = 3
+    putRef(index: 3, digest: dataDigest, into: &leaf, at: pageEntry + 32)
+    return leaf
+  }
+
+  /// A minimal indexed volume whose chain maps the boundary page. The chain
+  /// key is always representable; `leafPageKey` varies only the index entry
+  /// so index-leaf validation is the malformed input.
+  private func syntheticIndexedPageImage(leafPageKey: UInt64) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 6)
+    for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 13 &+ 5) }
+    let boundary = UInt64.max / 4096
+    let inode = record(object: 2, key: 0, value: UInt64.max, tag: 2, subtype: 1)
+    sectors[2] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let dataDigest = TestSHA256.hash(sectors[3])
+    let leaf = pageIndexLeaf(leafPageKey: leafPageKey, dataDigest: dataDigest)
+    sectors[4] = leaf
+    let leafDigest = TestSHA256.hash(leaf)
+
+    let head = record(
+      object: 2, key: boundary, value: 0, tag: 3, subtype: 0,
+      previous: (2, inodeDigest), blob: (3, dataDigest), indexRef: (4, leafDigest))
+    sectors[5] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 3, tail: 6, sectors: 6, head: (5, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
+  /// The same indexed mapping arranged with a level-one root before the head
+  /// but its child leaf after the head. The leaf is below the volume tail, so
+  /// only the publishing record's history bound rejects this arrangement.
+  private func syntheticForwardIndexedImage() -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 7)
+    for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 13 &+ 5) }
+    let boundary = UInt64.max / 4096
+    let inode = record(object: 2, key: 0, value: UInt64.max, tag: 2, subtype: 1)
+    sectors[2] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let dataDigest = TestSHA256.hash(sectors[3])
+    let leaf = pageIndexLeaf(leafPageKey: boundary, dataDigest: dataDigest)
+    sectors[6] = leaf
+    let leafDigest = TestSHA256.hash(leaf)
+
+    var rootNode = [UInt8](repeating: 0, count: 4096)
+    rootNode.replaceSubrange(0..<8, with: [0x54, 0x52, 0x46, 0x58, 0, 0, 1, 0])
+    rootNode[8] = 1
+    put16(1, into: &rootNode, at: 10)
+    putRef(index: 6, digest: leafDigest, into: &rootNode, at: 56)
+    sectors[4] = rootNode
+    let rootDigest = TestSHA256.hash(rootNode)
+
+    let head = record(
+      object: 2, key: boundary, value: 0, tag: 3, subtype: 0,
+      previous: (2, inodeDigest), blob: (3, dataDigest), indexRef: (4, rootDigest))
+    sectors[5] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 3, tail: 7, sectors: 7, head: (5, headDigest))
     return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
   }
 
@@ -301,6 +400,119 @@ final class ReferenceLayoutTests: XCTestCase {
     try corrupted.write(to: corruptedURL)
     let corrupt = try runChecker(python: python, script: script, image: corruptedURL, expect: expectURL, root: rootHex)
     XCTAssertNotEqual(corrupt.0, 0, "a corrupted chain sector must not authenticate")
+  }
+
+  /// A multi-page frame publishes every page in one transaction. The first
+  /// page copies its index leaf into the transaction and the second revises
+  /// that unpublished leaf in place, so the leaf sector can be lower than a
+  /// page it names even though both are below the committed tail.
+  func testPythonFormatReferenceAcceptsInPlaceIndexRevisionFromMultiPageTransaction() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { scratch.deallocate() }
+    let disk = Disk(count: 64)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let file = try XCTUnwrap(volume.create(1, name: Array("frames.bin".utf8), kind: .file))
+    let frame = Data((0..<8192).map { UInt8(truncatingIfNeeded: $0 &* 5 &+ 17) })
+    XCTAssertTrue(
+      frame.withUnsafeBytes {
+        volume.writeFrame(file, index: 0, bytes: $0, expected: volume.publication!)
+      })
+    let snapshot = try XCTUnwrap(volume.snapshot)
+
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-frame-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let imageURL = temporary.appendingPathComponent("volume.img")
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try disk.sectors.reduce(into: Data()) { $0.append($1) }.write(to: imageURL)
+    let expected: [[String: Any]] = [[
+      "path": "frames.bin", "kind": "file",
+      "sha256": hex(TestSHA256.hash(Array(frame))),
+    ]]
+    try JSONSerialization.data(withJSONObject: expected).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let result = try runChecker(
+      python: python, script: script, image: imageURL, expect: expectURL, root: digestHex(snapshot))
+    XCTAssertEqual(result.0, 0, result.1)
+  }
+
+  /// A sparse file may reach the last representable page without ever making
+  /// that page's full frame part of its byte range. The independent checker
+  /// validates the production writer's chain and index for that boundary
+  /// arrangement; the expectation is empty because materializing and hashing
+  /// the sparse multi-exabyte byte range is not a bounded checker operation.
+  func testPythonFormatReferenceAcceptsAValidLastRepresentablePage() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { scratch.deallocate() }
+    let disk = Disk(count: 64)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let file = try XCTUnwrap(volume.create(1, name: Array("boundary.bin".utf8), kind: .file))
+    let boundary = UInt64.max / 4096
+    let finalBytes = Data((0..<4095).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 13) })
+    XCTAssertTrue(finalBytes.withUnsafeBytes { volume.writePage(file, index: boundary, bytes: $0) })
+    let snapshot = try XCTUnwrap(volume.snapshot)
+    XCTAssertEqual(volume.length(file, in: snapshot), UInt64.max)
+
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-boundary-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let imageURL = temporary.appendingPathComponent("volume.img")
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try disk.sectors.reduce(into: Data()) { $0.append($1) }.write(to: imageURL)
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let result = try runChecker(
+      python: python, script: script, image: imageURL, expect: expectURL, root: digestHex(snapshot))
+    XCTAssertEqual(result.0, 0, result.1)
+  }
+
+  /// Holes contribute their exact zero bytes to a file digest without the
+  /// independent checker joining the whole sparse byte stream in memory.
+  func testPythonFormatReferenceStreamsSparseFileDigests() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { scratch.deallocate() }
+    let disk = Disk(count: 64)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let file = try XCTUnwrap(volume.create(1, name: Array("sparse.bin".utf8), kind: .file))
+    let first = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 &* 3 &+ 2) })
+    let last = Data((0..<17).map { UInt8(truncatingIfNeeded: $0 &* 11 &+ 5) })
+    XCTAssertTrue(first.withUnsafeBytes { volume.writePage(file, index: 0, bytes: $0) })
+    XCTAssertTrue(last.withUnsafeBytes { volume.writePage(file, index: 3, bytes: $0) })
+    let snapshot = try XCTUnwrap(volume.snapshot)
+    var logical = first
+    logical.append(Data(repeating: 0, count: 8192))
+    logical.append(last)
+
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-sparse-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let imageURL = temporary.appendingPathComponent("volume.img")
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try disk.sectors.reduce(into: Data()) { $0.append($1) }.write(to: imageURL)
+    let expected: [[String: Any]] = [[
+      "path": "sparse.bin", "kind": "file",
+      "sha256": hex(TestSHA256.hash(Array(logical))),
+    ]]
+    try JSONSerialization.data(withJSONObject: expected).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let result = try runChecker(
+      python: python, script: script, image: imageURL, expect: expectURL, root: digestHex(snapshot))
+    XCTAssertEqual(result.0, 0, result.1)
   }
 
   /// The production writer's copy-on-write branches read back through the
@@ -539,6 +751,87 @@ final class ReferenceLayoutTests: XCTestCase {
     XCTAssertNotEqual(
       refused.0, 0,
       "a newer anchor must not move the append-only high-water mark backward")
+  }
+
+  func testPythonFormatReferenceRejectsAnUnrepresentablePageMapping() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-page-key-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let boundary = UInt64.max / 4096
+
+    let control = syntheticPageImage(key: boundary)
+    let controlURL = temporary.appendingPathComponent("control.img")
+    try control.image.write(to: controlURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: controlURL, expect: expectURL, root: hex(control.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let malformed = syntheticPageImage(key: boundary + 1)
+    let malformedURL = temporary.appendingPathComponent("malformed.img")
+    try malformed.image.write(to: malformedURL)
+    let refused = try runChecker(
+      python: python, script: script, image: malformedURL, expect: expectURL, root: hex(malformed.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "a page mapping beyond every representable byte offset must be damage")
+  }
+
+  func testPythonFormatReferenceRejectsAnUnrepresentableIndexPageKey() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-index-key-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let boundary = UInt64.max / 4096
+
+    let control = syntheticIndexedPageImage(leafPageKey: boundary)
+    let controlURL = temporary.appendingPathComponent("control.img")
+    try control.image.write(to: controlURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: controlURL, expect: expectURL, root: hex(control.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let malformed = syntheticIndexedPageImage(leafPageKey: boundary + 1)
+    let malformedURL = temporary.appendingPathComponent("malformed.img")
+    try malformed.image.write(to: malformedURL)
+    let refused = try runChecker(
+      python: python, script: script, image: malformedURL, expect: expectURL, root: hex(malformed.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "an index page key beyond every representable byte offset must be damage")
+  }
+
+  func testPythonFormatReferenceRejectsAnIndexNodeOutsidePublishingHistory() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-forward-index-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    let malformed = syntheticForwardIndexedImage()
+    let malformedURL = temporary.appendingPathComponent("malformed.img")
+    try malformed.image.write(to: malformedURL)
+    let refused = try runChecker(
+      python: python, script: script, image: malformedURL, expect: expectURL, root: hex(malformed.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "an index node below the volume tail but outside the publishing history must be damage")
   }
 
   func testPythonFormatReferenceRejectsAnUnrepresentableTruncateBarrier() throws {

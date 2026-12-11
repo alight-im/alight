@@ -141,7 +141,7 @@ final class DescriptionTests: XCTestCase {
           SCMIPinControlStateDescription(
             name: "mdio-pins", firmwareHandle: 0x83, groups: ["g_avb_mdio"],
             configuration: PinConfiguration(
-              bias: .none, inputSchmitt: false, driveStrength: 900, lowPowerMode: 0)),
+              bias: PinBias.none, inputSchmitt: false, driveStrength: 900, lowPowerMode: 0)),
         ])))
   }
 

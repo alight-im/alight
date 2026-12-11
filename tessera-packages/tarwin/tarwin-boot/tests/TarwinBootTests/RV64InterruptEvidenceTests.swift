@@ -60,11 +60,13 @@ private func hart(_ id: UInt32, status: String? = nil, controllers: Int = 1) -> 
 }
 
 private func imsic(
-  _ name: String, handle: UInt32?, cause: UInt32, harts: [UInt32], status: String? = nil
+  _ name: String, handle: UInt32?, cause: UInt32, harts: [UInt32], status: String? = nil,
+  numIdentities: UInt32? = 255
 ) -> TreeNode {
   var node = TreeNode(name: name)
   node.properties = [("compatible", text("qemu,imsics") + text("riscv,imsics"))]
   node.properties.append(("interrupts-extended", harts.flatMap { word(100 + $0) + word(cause) }))
+  if let numIdentities { node.properties.append(("riscv,num-ids", word(numIdentities))) }
   if let handle { node.properties.append(("phandle", word(handle))) }
   if let status { node.properties.append(("status", text(status))) }
   return node
@@ -98,8 +100,10 @@ private func evidence(_ tree: [UInt8], hart: UInt64) -> RV64InterruptEvidence {
   treeRV64InterruptEvidence(HostBytes(tree), hardwareID: hart)
 }
 
-private let full = RV64InterruptEvidence(interruptFile: true, wiredDomain: true)
-private let fileOnly = RV64InterruptEvidence(interruptFile: true, wiredDomain: false)
+private let full = RV64InterruptEvidence(
+  interruptFile: true, wiredDomain: true, interruptLastIdentity: 255)
+private let fileOnly = RV64InterruptEvidence(
+  interruptFile: true, wiredDomain: false, interruptLastIdentity: 255)
 
 @Test func rv64TreeInterruptEvidenceFollowsEachHartToItsSupervisorFile() {
   // The wired domain precedes the file it sends to, and firmware's own
@@ -114,6 +118,13 @@ private let fileOnly = RV64InterruptEvidence(interruptFile: true, wiredDomain: f
     ])
   #expect(evidence(tree, hart: 0) == full)
   #expect(evidence(tree, hart: 1) == full)
+  for width in [UInt32(63), 127, 2047] {
+    let exact = imsic("interrupt-controller@28000000", handle: 41, cause: 9, harts: [0], numIdentities: width)
+    #expect(
+      evidence(machine([hart(0)], [exact]), hart: 0)
+        == RV64InterruptEvidence(
+          interruptFile: true, wiredDomain: false, interruptLastIdentity: UInt16(width)))
+  }
   // Hart 2 has a machine-level file only; a hart the tree lacks has nothing.
   #expect(evidence(tree, hart: 2) == .none)
   #expect(evidence(tree, hart: 3) == .none)
@@ -160,6 +171,14 @@ private let fileOnly = RV64InterruptEvidence(interruptFile: true, wiredDomain: f
   var impostor = TreeNode(name: "serial@10000000")
   impostor.properties = [("phandle", word(41))]
   #expect(evidence(machine([hart(0)], [file, domain, impostor]), hart: 0) == .none)
+  // A missing or architecturally impossible interrupt width is not a usable
+  // interrupt file: indirect banks beyond the implemented width need not exist.
+  let silent = imsic(
+    "interrupt-controller@28000000", handle: 41, cause: 9, harts: [0], numIdentities: nil)
+  let impossible = imsic(
+    "interrupt-controller@28000000", handle: 41, cause: 9, harts: [0], numIdentities: 64)
+  #expect(evidence(machine([hart(0)], [silent, domain]), hart: 0) == .none)
+  #expect(evidence(machine([hart(0)], [impossible, domain]), hart: 0) == .none)
   // Every truncation of a complete tree gives no evidence.
   let good = machine([hart(0)], [file, domain])
   #expect(evidence(good, hart: 0) == full)
@@ -226,6 +245,7 @@ private func tableEvidence(_ table: [UInt8], hart: UInt64) -> RV64InterruptEvide
   // No IMSIC structure, or one without supervisor identities.
   #expect(tableEvidence(madt([rintc(0), aplicEntry()]), hart: 0) == .none)
   #expect(tableEvidence(madt([rintc(0), imsicEntry(identities: 0), aplicEntry()]), hart: 0) == .none)
+  #expect(tableEvidence(madt([rintc(0), imsicEntry(identities: 64), aplicEntry()]), hart: 0) == .none)
   // No APLIC, one in direct delivery mode, or one without sources.
   #expect(tableEvidence(madt([rintc(0), imsicEntry()]), hart: 0) == fileOnly)
   #expect(tableEvidence(madt([rintc(0), imsicEntry(), aplicEntry(deliveryControllers: 1)]), hart: 0) == fileOnly)

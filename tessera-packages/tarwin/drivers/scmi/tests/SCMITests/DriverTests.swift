@@ -67,6 +67,66 @@ final class DriverTests: XCTestCase {
     try bench.resets.pulse(reset: 0).get()
   }
 
+  func testAProtocolWithANewerMajorVersionIsLeftOut() async throws {
+    var configuration = board()
+    configuration.clockVersion = 0x4_0000
+    configuration.pinControlVersion = 0x2_0000
+    configuration.performanceVersion = 0x5_0000
+    let bench = try await Bench.started(configuration)
+
+    XCTAssertEqual(Set(bench.manager.registered.keys), ["Regulator", "Reset", "PowerDomain"])
+    XCTAssertTrue(bench.driver.diagnostics(topic: "state").contains("unusable"))
+    XCTAssertEqual(
+      bench.model.commands().filter { $0.protocol == SCMIProtocolID.clock }.map { $0.message },
+      [0x0, 0x10])
+    XCTAssertEqual(
+      bench.model.commands().filter { $0.protocol == SCMIProtocolID.pinControl }.map { $0.message },
+      [0x0, 0x10])
+    XCTAssertEqual(
+      bench.model.commands().filter { $0.protocol == SCMIProtocolID.performance }.map { $0.message },
+      [0x0, 0x10])
+    try bench.regulators.setEnabled(regulator: 0, true).get()
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAProtocolWithANewerMajorVersionCanBeNegotiatedDown() async throws {
+    var configuration = board()
+    configuration.clockVersion = 0x4_0000
+    configuration.negotiableVersions[SCMIProtocolID.clock] = [0x3_0000]
+    configuration.clocks[0].possibleParents = [1]
+    configuration.clocks[0].parent = 1
+    configuration.clocks[0].dutyCyclePercent = 50
+    let bench = try await Bench.started(configuration)
+
+    XCTAssertEqual(
+      bench.model.commands().filter { $0.protocol == SCMIProtocolID.clock }.map { $0.message },
+      [0x0, 0x10, 0x1])
+    var negotiated: UInt32 = 0
+    bench.model.change { negotiated = $0.clockVersion }
+    XCTAssertEqual(negotiated, 0x3_0000)
+    XCTAssertEqual(try bench.clocks.parent(clock: 0).get(), 1)
+    XCTAssertEqual(try bench.clocks.dutyCycle(clock: 0).get(), 50)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testANewerBaseProtocolCanBeNegotiatedDown() async throws {
+    var configuration = board()
+    configuration.baseVersion = 0x3_0000
+    configuration.negotiableVersions[SCMIProtocolID.base] = [0x2_0000]
+    let bench = try await Bench.started(configuration)
+
+    XCTAssertEqual(
+      Array(
+        bench.model.commands().filter { $0.protocol == SCMIProtocolID.base }.map { $0.message }
+          .prefix(3)),
+      [0x0, 0x10, 0x1])
+    var negotiated: UInt32 = 0
+    bench.model.change { negotiated = $0.baseVersion }
+    XCTAssertEqual(negotiated, 0x2_0000)
+    XCTAssertEqual(try bench.clocks.rate(clock: 0).get(), 1_843_200)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   func testAPlatformTheDriverCannotTalkToIsNotStarted() async {
     var newer = board()
     newer.baseVersion = 0x9_0000
@@ -203,6 +263,10 @@ final class DriverTests: XCTestCase {
     let bench = try await Bench.started(configuration)
     bench.environment.responseMicroseconds = nil
     let clocks = try bench.clocks
+    // Enable state control first discovers the clock's immutable
+    // restrictions; the transport fault below is for the state command
+    // itself, not that discovery.
+    _ = try clocks.describe(clock: 0).get()
     bench.model.inject(.late(nanoseconds: 3_000_000_000))
     XCTAssertTrue(isError(clocks.setEnabled(clock: 0, true), .deviceNotResponding))
     // The platform finishes on its own time, and raises its interrupt for

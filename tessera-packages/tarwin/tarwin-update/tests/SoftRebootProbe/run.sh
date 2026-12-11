@@ -32,8 +32,10 @@ for isa in "$@"; do
       # icount makes instret exact, so the entered kernel can prove the
       # memory-free predictor overwrite loops retired their bounded branch
       # history and return-stack iterations rather than merely existing in
-      # the copied instruction stream.
-      set -- qemu-system-riscv64 -machine virt -cpu max -icount shift=0 ;;
+      # the copied instruction stream. The APLIC/IMSIC topology is explicit
+      # because indirect IMSIC file state is unconditional trampoline-owned
+      # evidence in the admitted machine profile.
+      set -- qemu-system-riscv64 -machine virt,aia=aplic-imsic -cpu max -icount shift=0 ;;
   esac
   set +e
   # shellcheck disable=SC2086

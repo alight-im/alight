@@ -65,6 +65,11 @@ private func x64MMIO(
   #expect(written == 0x1122_3344_5566_5caa)
 }
 
+@Test func x64MMIOIgnoresRexSeparatedFromTheOpcodeByALegacyPrefix() throws {
+  let access = try #require(x64MMIO([0x48, 0x66, 0x8b, 0x03], qualification: 0x41))
+  #expect(!access.write && access.width == 2 && access.instructionLength == 4)
+}
+
 @Test func x64MMIOExtendingLoadsWriteOnlyTheirArchitecturalOutputWidth() throws {
   let movzx = try #require(x64MMIO([0x0f, 0xb6, 0x03], qualification: 0x41,
     registers: [0: 0xffff_ffff_ffff_ffff]))

@@ -18,18 +18,24 @@ public struct SoftRebootJump: Equatable, Sendable {
   /// Physical address the trampoline's code is copied to and entered at.
   public let trampoline: UInt64
   /// aarch64: the loaded images, cleaned to the point of coherency.
-  /// x64: `base` is the identity translation root. rv64: `base` is the hart
-  /// identifier. The trampoline's third and fourth arguments.
+  /// x64: `third` is the identity translation root. rv64: `third` is the hart
+  /// identifier and `fourth` the firmware-attested last implemented identity
+  /// of the boot hart's supervisor IMSIC interrupt file. The trampoline's
+  /// third and fourth arguments.
   public let third: UInt64
   public let fourth: UInt64
 
   /// Describe the jump into a kernel placed at `kernel` whose entry point is
   /// `entryOffset` bytes into the image. `processor` is the boot hart on
-  /// rv64 and ignored elsewhere. Nil when the entry is outside the image or
-  /// misaligned for the ISA, or when x64 has no translation tables reserved.
+  /// rv64 and ignored elsewhere. `rv64InterruptLastIdentity` is required on
+  /// rv64 and ignored elsewhere; it is the `interruptLastIdentity` fact of
+  /// the boot hart's rv64 interrupt evidence. Nil when the entry is outside
+  /// the image or misaligned for the ISA, when x64 has no translation tables
+  /// reserved, or when rv64 has no architecturally valid firmware-attested
+  /// IMSIC width.
   public init?(
     isa: SoftRebootISA, layout: SoftRebootLayout, kernel: PhysicalExtent, entryOffset: UInt64,
-    processor: UInt64
+    processor: UInt64, rv64InterruptLastIdentity: UInt16? = nil
   ) {
     guard layout.kernelSpace.contains(kernel), entryOffset < kernel.length else { return nil }
     entry = kernel.base + entryOffset
@@ -54,9 +60,12 @@ public struct SoftRebootJump: Equatable, Sendable {
       third = layout.translation.base
       fourth = 0
     case .rv64:
-      guard entry & 1 == 0 else { return nil }
+      guard entry & 1 == 0,
+        let lastIdentity = rv64InterruptLastIdentity,
+        lastIdentity >= 63 && lastIdentity <= 2047 && lastIdentity & 63 == 63
+      else { return nil }
       third = processor
-      fourth = 0
+      fourth = UInt64(lastIdentity)
     }
   }
 }

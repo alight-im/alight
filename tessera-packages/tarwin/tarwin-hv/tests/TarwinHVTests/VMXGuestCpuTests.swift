@@ -556,6 +556,115 @@ private final class Guest {
   #expect(guest.registers(1)[0] == 0x2345_6789 && guest.cpus[1].pc == 0x100c)
 }
 
+@Test func vmxDeviceCompareCompletesIntoFlagsWithoutARegisterTarget() throws {
+  let guest = try Guest(cpuCount: 2)
+  // Flat 32-bit protected mode on CPU 1, as in the ordinary MMIO test.
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 1
+  // cmp [0xd0000010], eax. Memory is the minuend; EAX is captured when the
+  // instruction faults and only RFLAGS is architecturally written.
+  let bytes: [UInt8] = [0x39, 0x05, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 1 | 1 << 7, length: 6)
+  }
+
+  let record = try guest.exit(1)
+  #expect(record.reason == .mmio && !record.write)
+  #expect(record.address == 0xd000_0010 && record.width == 4)
+  #expect(record.registerIndex == x64MMIONoTargetRegister)
+  #expect(guest.cpus[1].pc == 0x1000 && guest.cpus[1].flags == 2)
+
+  let supplied = guest.cpus[1].completion.supply(0)
+  #expect(supplied)
+  _ = guest.run(1)
+  // 0 - 1 in thirty-two bits sets CF, PF, AF and SF. No GPR changes.
+  #expect(guest.cpus[1].flags == 2 | 1 | 4 | 0x10 | 0x80)
+  #expect(guest.registers(1)[0] == 1 && guest.cpus[1].pc == 0x1006)
+}
+
+@Test func vmxDeviceMemorySourceAdcUsesFaultTimeCarryAndCompletesExactly() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 0xffff_ffff_ffff_ffff
+  // adc eax, [0xd0000010].
+  let bytes: [UInt8] = [0x13, 0x05, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    // Hardware execution after entry has put CF into the VMCS flags image;
+    // the vCPU mirror still holds the older stopped image without it.
+    replay.fields[0x6820] = 3
+    replay.stop(48, qualification: 1 | 1 << 7, length: 6)
+  }
+
+  let record = try guest.exit(1)
+  #expect(record.reason == .mmio && !record.write && record.registerIndex == 0)
+  #expect(guest.registers(1)[0] == 0xffff_ffff_ffff_ffff)
+  #expect(guest.cpus[1].pc == 0x1000 && guest.cpus[1].flags == 3)
+
+  let supplied = guest.cpus[1].completion.supply(0)
+  #expect(supplied)
+  _ = guest.run(1)
+  // 0xffffffff + 0 + the fault-time carry wraps the thirty-two-bit result
+  // to zero with CF, PF, AF and ZF. The write is zero-extended into RAX.
+  #expect(guest.registers(1)[0] == 0)
+  #expect(guest.cpus[1].flags == 0x57 && guest.cpus[1].pc == 0x1006)
+}
+
+@Test func vmxDeviceMemoryDestinationAddExitsReadThenWriteBeforeRetiring() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 5
+  // add [0xd0000010], eax. The instruction's memory operand is read first
+  // even though the stage-two violation evidence is for its write class.
+  let bytes: [UInt8] = [0x01, 0x05, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 2 | 1 << 7, length: 6)
+  }
+
+  let read = try guest.exit(1)
+  #expect(read.reason == .mmio && !read.write)
+  #expect(read.address == 0xd000_0010 && read.width == 4)
+  #expect(read.registerIndex == x64MMIONoTargetRegister)
+  #expect(guest.cpus[1].pc == 0x1000 && guest.cpus[1].flags == 2)
+
+  let supplied = guest.cpus[1].completion.supply(7)
+  #expect(supplied)
+  let write = try guest.exit(1)
+  #expect(write.reason == .mmio && write.write)
+  #expect(write.address == read.address && write.width == 4 && write.data == 12)
+  #expect(write.registerIndex == x64MMIONoTargetRegister)
+  // The write is still outstanding: neither flags nor the program counter
+  // may expose a half-retired instruction.
+  #expect(guest.cpus[1].pc == 0x1000 && guest.cpus[1].flags == 2)
+
+  _ = guest.run(1)
+  #expect(guest.cpus[1].flags == 2 | 4)
+  #expect(guest.cpus[1].pc == 0x1006 && guest.registers(1)[0] == 5)
+}
+
 @Test func vmxUnknownRegisterFaultsAndFailuresEndTheCpu() throws {
   let guest = try Guest()
   guest.replay.script.append { replay, r in

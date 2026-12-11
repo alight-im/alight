@@ -1,19 +1,20 @@
 /*
  * Tarwin section 29.3 step 3: the reserved trampoline, rv64.
  *
- * void tarwin_soft_reboot_trampoline(entry, block, hart)
+ * void tarwin_soft_reboot_trampoline(entry, block, hart, interruptLastIdentity)
  *
  * Entered in S-mode with every other hart stopped through SBI HSM and the
  * page holding this code mapped at its physical address.  It leaves the hart
  * in the kernel entry state of section 6.6: S-mode, satp = 0, interrupts
  * disabled, a0 = hart identifier, a1 = physical address of the boot
  * information block.  Trap-vector, interrupt-enable, control-flow,
- * hypervisor and supervisor-access control of the kernel being replaced is
- * neutralized before the branch, the FS/VS fields are restored to tarboot's
- * exact eager Dirty handoff, and the branch history and return-stack
- * predictions trained before the jump are overwritten by the trampoline's
- * own bounded instruction sequence.  The jump is made through t2, the software-guarded
- * register, so it needs no landing pad at the new kernel's entry.
+ * hypervisor, state-enable and supervisor-access control of the kernel being
+ * replaced is neutralized before the branch, the FS/VS fields are restored
+ * to tarboot's exact eager Dirty handoff, and the branch history and
+ * return-stack predictions trained before the jump are overwritten by the
+ * trampoline's own bounded instruction sequence.  The jump is made through
+ * t2, the software-guarded register, so it needs no landing pad at the new
+ * kernel's entry.
  *
  * The code is position independent and uses no stack or data, so the kernel
  * copies [tarwin_soft_reboot_trampoline, tarwin_soft_reboot_trampoline_end)
@@ -78,9 +79,11 @@ tarwin_soft_reboot_trampoline:
      * virtual-supervisor state it never installed.  Turn guest second-stage
      * translation and its VMID off, invalidate the replaced machine's guest
      * translations, and clear the delegation, interrupt, counter,
-     * environment, guest-external, time-delta and interrupt-pending controls
-     * before the entered kernel can
-     * mistake them for state it installed itself. */
+     * environment, state-enable, guest-external, time-delta and
+     * interrupt-pending controls before the entered kernel can
+     * mistake them for state it installed itself. Numeric state-enable CSR
+     * addresses keep this security boundary independent of assembler
+     * extension spelling. */
     li t3, 0x200000000
     csrw hstatus, t3
     hfence.vvma zero, zero
@@ -92,6 +95,10 @@ tarwin_soft_reboot_trampoline:
     csrw hie, zero
     csrw hcounteren, zero
     csrw henvcfg, zero
+    csrw 0x60c, zero              /* hstateen0...3 */
+    csrw 0x60d, zero
+    csrw 0x60e, zero
+    csrw 0x60f, zero
     csrw hgeie, zero
     csrw htimedelta, zero
     /* scounteren is the supervisor half of counter-access policy, distinct
@@ -99,6 +106,68 @@ tarwin_soft_reboot_trampoline:
      * belong to the kernel being replaced.  Zero fails closed until the
      * entered kernel publishes its own grant. */
     csrw scounteren, zero
+    /* The supervisor IMSIC interrupt file is interrupt-execution and
+     * message state of the kernel being replaced.  Stop delivery first,
+     * erase every enable bit and then erase every pending edge; only after
+     * both arrays are empty restore the threshold-one composition in which
+     * no valid interrupt identity is below the priority threshold.  Even if
+     * a WARL implementation cannot hold eidelivery at zero, that final
+     * threshold is independently closed because implemented identities begin
+     * at one.
+     * rv64 uses only the even-numbered 64-bit array registers.  Indirect
+     * array banks above the file's implemented identities need not exist,
+     * so a fixed maximum-width sweep could trap.  a3 is therefore the
+     * firmware-attested last implemented identity: valid values are 63
+     * modulo 64 from 63 through 2047, making the bank count
+     * (lastIdentity + 1) / 64.  Refuse an impossible machine fact rather
+     * than carry partially erased interrupt state into the next kernel.
+     * Each array-loop body retires exactly five instructions. One iteration
+     * of each loop is already counted in the copied instruction stream, so
+     * retired-instruction evidence adds five per additional bank in each
+     * array and remains exact for the same attested
+     * width.  Numeric indirect CSR addresses keep the boundary independent
+     * of assembler extension spelling, and the admitted Ssaia/IMSIC/APLIC
+     * machine profile makes the supervisor file unconditional. */
+    li t0, 63
+    bltu a3, t0, .Lpredictor_return_landing
+    li t0, 2047
+    bltu t0, a3, .Lpredictor_return_landing
+    andi t0, a3, 63
+    li t1, 63
+    bne t0, t1, .Lpredictor_return_landing
+    srli t5, a3, 6
+    addi t5, t5, 1               /* implemented 64-bit bank count */
+    li t0, 0x70                   /* eidelivery */
+    csrw 0x150, t0                /* siselect */
+    csrw 0x151, zero              /* sireg */
+    li t0, 0xc0                   /* eie0 */
+    mv t4, t5
+1:  csrw 0x150, t0
+    csrw 0x151, zero
+    addi t0, t0, 2
+    addi t4, t4, -1
+    bnez t4, 1b
+    li t0, 0x80                   /* eip0 */
+    mv t4, t5
+2:  csrw 0x150, t0
+    csrw 0x151, zero
+    addi t0, t0, 2
+    addi t4, t4, -1
+    bnez t4, 2b
+    li t0, 0x72                   /* eithreshold */
+    csrw 0x150, t0
+    csrwi 0x151, 1                /* no implemented identity is below one */
+    /* sstateen0...3 are the supervisor state-enable boundary.  A nonzero
+     * grant can expose custom state, Zcmt's jvt or future extension state
+     * which has no sstatus.XS field and which Tarwin does not context-switch.
+     * The admitted rv64 machine profile requires these CSRs because every
+     * Tarwin hart entry already writes and proves them, so the copied
+     * trampoline need not invent a feature probe for a machine that could
+     * never have run the kernel being replaced. */
+    csrw 0x10c, zero              /* sstateen0...3 */
+    csrw 0x10d, zero
+    csrw 0x10e, zero
+    csrw 0x10f, zero
     csrw satp, zero
     sfence.vma
     /* RISC-V has no predictor-barrier instruction or persistent control
@@ -116,7 +185,7 @@ tarwin_soft_reboot_trampoline:
      * are not admitted.  Each branch-loop iteration retires its jump, its
      * decrement and its loop branch.  Each call-loop iteration links to the
      * decrement rather than returning, so the predicted return address left
-     * in the stack is the self-contained tight loop at 4f.  No memory,
+     * in the stack is the self-contained tight loop at `.Lpredictor_return_landing`.  No memory,
      * stack or model-specific input is needed, and ra/t5 are cleared with
      * the other integer registers below. */
     li t5, TARWIN_RV64_SOFT_REBOOT_BRANCH_HISTORY
@@ -125,7 +194,8 @@ tarwin_soft_reboot_trampoline:
     bnez t5, 1b
     li t5, TARWIN_RV64_SOFT_REBOOT_RETURN_STACK
 3:  jal ra, 5f
-4:  j 4b
+.Lpredictor_return_landing:
+    j .Lpredictor_return_landing
 5:  addi t5, t5, -1
     bnez t5, 3b
     mv t2, a0

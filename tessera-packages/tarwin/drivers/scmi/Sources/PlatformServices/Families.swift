@@ -26,12 +26,43 @@ public enum ClockRates: Equatable, Sendable {
   case range(lowest: UInt64, highest: UInt64, step: UInt64)
 }
 
+/// Which of a clock's settings the controller lets this system change.
+/// The readings themselves remain available whatever these say.
+public struct ClockPermissions: Equatable, Sendable {
+  public let canSetEnabled: Bool
+  public let canSetRate: Bool
+  public let canSetParent: Bool
+  public init(canSetEnabled: Bool, canSetRate: Bool, canSetParent: Bool) {
+    self.canSetEnabled = canSetEnabled
+    self.canSetRate = canSetRate
+    self.canSetParent = canSetParent
+  }
+}
+
 public struct ClockDescription: Equatable, Sendable {
   public let name: String
   public let rates: ClockRates
-  public init(name: String, rates: ClockRates) {
+  /// The longest the controller says enabling the clock can take, in
+  /// microseconds; nil when the controller gives no such evidence.
+  public let enableDelayMicroseconds: UInt32?
+  /// The clocks that may be selected as this clock's parent, by their
+  /// numbers on this controller. `nil` is a controller whose clocks have no
+  /// visible or selectable parent topology; an empty list is a clock with
+  /// no possible parent.
+  public let possibleParents: [Int]?
+  /// The restrictions the controller reports. `nil` means it reports none:
+  /// on the wire that one bit means both "unrestricted" and "restrictions
+  /// cannot be discovered", so neither is invented here.
+  public let permissions: ClockPermissions?
+  public init(
+    name: String, rates: ClockRates, enableDelayMicroseconds: UInt32? = nil,
+    possibleParents: [Int]? = nil, permissions: ClockPermissions? = nil
+  ) {
     self.name = name
     self.rates = rates
+    self.enableDelayMicroseconds = enableDelayMicroseconds
+    self.possibleParents = possibleParents
+    self.permissions = permissions
   }
 }
 
@@ -53,6 +84,20 @@ public protocol ClockController: Sendable {
   func rate(clock: Int) -> Result<UInt64, DriverError>
   /// Sets the rate and answers the rate the clock then has.
   func setRate(clock: Int, hertz: UInt64, rounding: ClockRounding) -> Result<UInt64, DriverError>
+  /// The clock currently selected as this clock's parent. It is
+  /// `unsupported` for a clock whose description carries no topology, or
+  /// one with no possible parent.
+  func parent(clock: Int) -> Result<Int, DriverError>
+  /// Selects the clock's parent. `parent` has to be one of the
+  /// description's `possibleParents`; anything else is refused before the
+  /// controller is asked.
+  func setParent(clock: Int, parent: Int) -> Result<Void, DriverError>
+  /// The clock's duty cycle as a percentage. It is `unsupported` on a
+  /// clock whose controller exposes no duty-cycle configuration.
+  func dutyCycle(clock: Int) -> Result<UInt32, DriverError>
+  /// Sets the clock's duty cycle as a percentage. A percentage above 100
+  /// is refused before the controller is asked.
+  func setDutyCycle(clock: Int, percent: UInt32) -> Result<Void, DriverError>
 }
 
 public enum ClockFamily: DeviceKitFamilyType {

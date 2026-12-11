@@ -12,14 +12,47 @@ import SCMI
 import Synchronization
 import TarwinDeviceKit
 
+/// The settings a simulated restricted clock lets this agent change.
+public struct SimulatedSCMIClockPermissions: Equatable, Sendable {
+  public var canSetEnabled: Bool
+  public var canSetRate: Bool
+  public var canSetParent: Bool
+  public init(canSetEnabled: Bool, canSetRate: Bool, canSetParent: Bool) {
+    self.canSetEnabled = canSetEnabled
+    self.canSetRate = canSetRate
+    self.canSetParent = canSetParent
+  }
+}
+
 public struct SimulatedSCMIClock: Equatable, Sendable {
   public var name: String
   public var rates: ClockRates
   public var hertz: UInt64
   public var enabled = false
+  /// The worst-case enable delay the platform reports, in microseconds;
+  /// nil is reported as the protocol's no-evidence zero.
+  public var enableDelayMicroseconds: UInt32?
+  /// Exact restrictions when the clock has the version-3 restricted bit;
+  /// nil is a clock without discoverable restriction evidence.
+  public var permissions: SimulatedSCMIClockPermissions?
+  /// Extra bits ORed into the attributes answer, for malformed-evidence
+  /// tests of the specification's reserved fields.
+  public var attributeReservedBits: UInt32 = 0
+  /// Extra bits ORed into the permissions answer, for malformed-evidence
+  /// tests of the specification's reserved fields.
+  public var permissionReservedBits: UInt32 = 0
+  /// The clocks the platform says may be this one's parent, by clock
+  /// number. `nil` is a clock without the protocol's parent topology.
+  public var possibleParents: [Int]?
+  /// The currently selected parent, when the topology has one.
+  public var parent: Int?
+  /// The clock's duty cycle as a percentage; nil is a clock without the
+  /// version-3 extended configuration's duty-cycle type.
+  public var dutyCyclePercent: UInt32?
   /// The platform keeps the clock from this system.
   public var denied = false
-  /// Every rate and enable state the clock was given, in order.
+  /// Every rate, enable state, parent and duty cycle the clock was given,
+  /// in order.
   public var history: [String] = []
   public init(name: String, rates: ClockRates, hertz: UInt64) {
     self.name = name
@@ -203,6 +236,27 @@ public struct SimulatedSCMISensor: Equatable, Sendable {
   }
 }
 
+/// One concurrent power limit of a simulated powercap domain. Identifier
+/// zero is the long-term limit and supplies the domain attributes' CPL0
+/// bounds; larger identifiers are the shorter concurrent limits.
+public struct SimulatedSCMIPowercapLimit: Equatable, Sendable {
+  public var name: String
+  public var canSetCap = true
+  public var minimumPowerCap: UInt32 = 100_000
+  public var maximumPowerCap: UInt32 = 5_000_000
+  public var powerCapStep: UInt32 = 10_000
+  public var minimumCai: UInt32 = 1_000
+  public var maximumCai: UInt32 = 1_000_000
+  public var caiStep: UInt32 = 1_000
+  public var cap: UInt32
+  public var cai: UInt32
+  public init(name: String, cap: UInt32, cai: UInt32 = 100_000) {
+    self.name = name
+    self.cap = cap
+    self.cai = cai
+  }
+}
+
 /// A powercap domain behind the simulated platform: one engine whose draw
 /// the platform caps, in the power unit the attributes publish.
 public struct SimulatedSCMIPowercapDomain: Equatable, Sendable {
@@ -210,28 +264,74 @@ public struct SimulatedSCMIPowercapDomain: Equatable, Sendable {
   /// The attributes' power-unit field: 1 is microwatts, 2 milliwatts,
   /// anything else the platform's own scale.
   public var powerUnit: UInt32 = 1
+  /// The domain-wide cap-configuration attribute. For a domain without
+  /// CPC this is also limit zero's exact capability.
   public var canSetCap = true
   public var canMeasure = true
-  public var canSetPai = true
-  public var minimumPai: UInt32 = 1_000
-  public var maximumPai: UInt32 = 1_000_000
-  public var paiStep: UInt32 = 1_000
-  public var minimumPowerCap: UInt32 = 100_000
-  public var maximumPowerCap: UInt32 = 5_000_000
-  public var powerCapStep: UInt32 = 10_000
+  /// Whether the measurement averaging interval can be set. Version 2
+  /// uses the same bit and value as its one power averaging interval.
+  public var canSetMai = true
+  public var minimumMai: UInt32 = 1_000
+  public var maximumMai: UInt32 = 1_000_000
+  public var maiStep: UInt32 = 1_000
+  /// Whether capping averaging intervals can be set in protocol version 3.
+  /// Version 2 has no separate bit; its PAI bit controls the one interval.
+  public var canSetCai = true
+  public var limits: [SimulatedSCMIPowercapLimit]
   public var sustainablePower: UInt32 = 0
   public var accuracy: UInt32 = 0
   /// The parent domain, or the protocol's no-parent value.
   public var parent: UInt32 = 0xffff_ffff
-  public var cap: UInt32
-  public var pai: UInt32
+  /// The measurement averaging interval. On a version-2 platform this is
+  /// the PAI used for both measurement and enforcement.
+  public var mai: UInt32
   /// The draw measurements report.
   public var power: UInt32 = 0
   public var history: [String] = []
+
+  /// Compatibility names of the version-2 model's one PAI and CPL0. They
+  /// forward to the exact version-3 state so old fixtures remain readable.
+  public var canSetPai: Bool {
+    get { canSetMai }
+    set { canSetMai = newValue }
+  }
+  public var minimumPai: UInt32 {
+    get { minimumMai }
+    set { minimumMai = newValue }
+  }
+  public var maximumPai: UInt32 {
+    get { maximumMai }
+    set { maximumMai = newValue }
+  }
+  public var paiStep: UInt32 {
+    get { maiStep }
+    set { maiStep = newValue }
+  }
+  public var pai: UInt32 {
+    get { mai }
+    set { mai = newValue }
+  }
+  public var cap: UInt32 {
+    get { limits[0].cap }
+    set { limits[0].cap = newValue }
+  }
+  public var minimumPowerCap: UInt32 {
+    get { limits[0].minimumPowerCap }
+    set { limits[0].minimumPowerCap = newValue }
+  }
+  public var maximumPowerCap: UInt32 {
+    get { limits[0].maximumPowerCap }
+    set { limits[0].maximumPowerCap = newValue }
+  }
+  public var powerCapStep: UInt32 {
+    get { limits[0].powerCapStep }
+    set { limits[0].powerCapStep = newValue }
+  }
+
   public init(name: String, cap: UInt32, pai: UInt32 = 100_000) {
     self.name = name
-    self.cap = cap
-    self.pai = pai
+    self.mai = pai
+    self.limits = [SimulatedSCMIPowercapLimit(name: "CPL0", cap: cap, cai: pai)]
   }
 }
 
@@ -281,6 +381,9 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var otherProtocols: [UInt8] = []
   /// Protocols with resources that are listed and answer nothing.
   public var brokenProtocols: [UInt8] = []
+  /// Besides each protocol's current version, the versions the platform
+  /// accepts in `NEGOTIATE_PROTOCOL_VERSION`, by protocol number.
+  public var negotiableVersions: [UInt8: [UInt32]] = [:]
   /// How long the platform takes with a command. Zero is a platform that
   /// has answered when the doorbell returns (a call into firmware).
   public var answerNanoseconds: UInt64 = 0
@@ -464,6 +567,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           (message == 0x4
             && (id == SCMIProtocolID.clock || id == SCMIProtocolID.voltage
               || id == SCMIProtocolID.pinControl || id == SCMIProtocolID.performance))
+          || (message == 0xc && id == SCMIProtocolID.clock)
           || (message == 0x5 && id == SCMIProtocolID.pinControl)
           || ((message == 0x3 || message == 0x7 || message == 0x8) && id == SCMIProtocolID.sensor)
         if state.faults[0] != .endlessList || isList {
@@ -571,6 +675,42 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       remaining = 1
     }
     let flags = UInt32(count) | (isRange ? 1 << 12 : 0) | UInt32(remaining) << 16
+    return [0, flags] + entries[skip..<(skip + count)].flatMap { $0 }
+  }
+
+  /// One piece of the clock protocol's possible-parents list, whose count
+  /// and remainder occupy the low and high bytes of the flags word.
+  private static func clockParentPiece(
+    room: Int, perAnswer: Int?, parents: [Int], skip: Int, endless: Bool
+  ) -> [UInt32] {
+    guard skip <= parents.count else { return [status(-2)] }
+    let fits = room - 2
+    var count = min(parents.count - skip, fits, perAnswer ?? fits)
+    var remaining = parents.count - skip - count
+    if endless {
+      count = 0
+      remaining = 1
+    }
+    let flags = UInt32(count) | UInt32(remaining) << 24
+    return [0, flags] + parents[skip..<(skip + count)].map { UInt32(truncatingIfNeeded: $0) }
+  }
+
+  /// One page of powercap concurrent-limit descriptors. Their flags word
+  /// uses the low and high halves for count and remainder, with no format
+  /// bit of the rate/level list shape.
+  private static func powercapLimitPiece(
+    room: Int, perAnswer: Int?, entries: [[UInt32]], skip: Int, endless: Bool
+  ) -> [UInt32] {
+    guard skip <= entries.count else { return [status(-2)] }
+    let width = entries.first?.count ?? 12
+    let fits = (room - 2) / width
+    var count = min(entries.count - skip, fits, perAnswer ?? fits)
+    var remaining = entries.count - skip - count
+    if endless {
+      count = 0
+      remaining = 1
+    }
+    let flags = UInt32(count) | UInt32(remaining) << 16
     return [0, flags] + entries[skip..<(skip + count)].flatMap { $0 }
   }
 
@@ -690,6 +830,44 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       !configuration.brokenProtocols.contains(id)
     else { return [status(-1)] }
 
+    if message == 0x10 {
+      guard expects(1) else { return [status(-10)] }
+      func version() -> UInt32? {
+        switch id {
+        case SCMIProtocolID.base: return configuration.baseVersion
+        case SCMIProtocolID.clock: return configuration.clockVersion
+        case SCMIProtocolID.voltage: return configuration.voltageVersion
+        case SCMIProtocolID.reset: return configuration.resetVersion
+        case SCMIProtocolID.powerDomain: return configuration.powerVersion
+        case SCMIProtocolID.pinControl: return configuration.pinControlVersion
+        case SCMIProtocolID.performance: return configuration.performanceVersion
+        case SCMIProtocolID.sensor: return configuration.sensorVersion
+        case SCMIProtocolID.powercap: return configuration.powercapVersion
+        case SCMIProtocolID.systemPower:
+          return configuration.hasSystemPower ? configuration.systemPowerVersion : nil
+        default: return nil
+        }
+      }
+      guard let current = version() else { return [status(-1)] }
+      let wanted = parameters[0]
+      guard wanted == current || configuration.negotiableVersions[id]?.contains(wanted) == true
+      else { return [status(-1)] }
+      switch id {
+      case SCMIProtocolID.base: configuration.baseVersion = wanted
+      case SCMIProtocolID.clock: configuration.clockVersion = wanted
+      case SCMIProtocolID.voltage: configuration.voltageVersion = wanted
+      case SCMIProtocolID.reset: configuration.resetVersion = wanted
+      case SCMIProtocolID.powerDomain: configuration.powerVersion = wanted
+      case SCMIProtocolID.pinControl: configuration.pinControlVersion = wanted
+      case SCMIProtocolID.performance: configuration.performanceVersion = wanted
+      case SCMIProtocolID.sensor: configuration.sensorVersion = wanted
+      case SCMIProtocolID.powercap: configuration.powercapVersion = wanted
+      case SCMIProtocolID.systemPower: configuration.systemPowerVersion = wanted
+      default: break
+      }
+      return [0]
+    }
+
     switch (id, message) {
     case (SCMIProtocolID.base, 0x0):
       return expects(0) ? [0, configuration.baseVersion] : [status(-10)]
@@ -730,8 +908,15 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       switch message {
       case 0x3:
         let long = clock.name.utf8.count > 15 && major >= 2
-        return [0, (clock.enabled ? 1 : 0) | (long ? 1 << 29 : 0)] + shortName(clock.name)
-          + (major >= 2 ? [0] : [])
+        let extended = clock.dutyCyclePercent != nil && major >= 3
+        let topology = clock.possibleParents != nil && major >= 3
+        let restricted = clock.permissions != nil && major >= 3
+        return [
+          0,
+          (clock.enabled ? 1 : 0) | (restricted ? 1 << 1 : 0)
+            | (extended ? 1 << 27 : 0) | (topology ? 1 << 28 : 0)
+            | (long ? 1 << 29 : 0) | clock.attributeReservedBits,
+        ] + shortName(clock.name) + (major >= 2 ? [clock.enableDelayMicroseconds ?? 0] : [])
       case 0x4:
         switch clock.rates {
         case .discrete(let rates):
@@ -750,12 +935,58 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         guard major >= 2 else { return [status(-1)] }
         return [0, 0] + words(clock.name, count: 16)
       }
+    case (SCMIProtocolID.clock, 0xc):
+      guard configuration.clockVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let clock = configuration.clocks[Int(parameters[0])]
+      guard !clock.denied else { return [status(-3)] }
+      guard let possibleParents = clock.possibleParents else { return [status(-1)] }
+      return clockParentPiece(
+        room: room, perAnswer: perAnswer, parents: possibleParents,
+        skip: Int(parameters[1]), endless: endless)
+    case (SCMIProtocolID.clock, 0xd):
+      guard configuration.clockVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let clock = configuration.clocks[index]
+      guard !clock.denied else { return [status(-3)] }
+      guard let possibleParents = clock.possibleParents else { return [status(-1)] }
+      if let permissions = clock.permissions, !permissions.canSetParent { return [status(-3)] }
+      let parent = Int(parameters[1])
+      guard parent < configuration.clocks.count, possibleParents.contains(parent)
+      else { return [status(-2)] }
+      configuration.clocks[index].parent = parent
+      configuration.clocks[index].history.append("parent \(parent)")
+      return [0]
+    case (SCMIProtocolID.clock, 0xe):
+      guard configuration.clockVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let clock = configuration.clocks[Int(parameters[0])]
+      guard !clock.denied else { return [status(-3)] }
+      guard clock.possibleParents != nil, let parent = clock.parent else { return [status(-1)] }
+      return [0, UInt32(truncatingIfNeeded: parent)]
+    case (SCMIProtocolID.clock, 0xf):
+      guard configuration.clockVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let clock = configuration.clocks[Int(parameters[0])]
+      guard !clock.denied else { return [status(-3)] }
+      guard let permissions = clock.permissions else { return [status(-1)] }
+      return [
+        0,
+        (permissions.canSetEnabled ? 1 << 31 : 0) | (permissions.canSetParent ? 1 << 30 : 0)
+          | (permissions.canSetRate ? 1 << 29 : 0) | clock.permissionReservedBits,
+      ]
     case (SCMIProtocolID.clock, 0x5):
       guard expects(4) else { return [status(-10)] }
       guard parameters[1] < configuration.clocks.count else { return [status(-4)] }
       let index = Int(parameters[1])
       let clock = configuration.clocks[index]
       guard !clock.denied else { return [status(-3)] }
+      if let permissions = clock.permissions, !permissions.canSetRate { return [status(-3)] }
       guard parameters[0] & 1 == 0 else { return [status(-1)] }  // No delayed answers.
       let wanted = UInt64(parameters[2]) | UInt64(parameters[3]) << 32
       guard let hertz = rounded(wanted, clock.rates, mode: parameters[0] >> 2 & 3) else {
@@ -770,11 +1001,45 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
       let index = Int(parameters[0])
       guard !configuration.clocks[index].denied else { return [status(-3)] }
-      let wanted = parameters[1] & 3
-      guard wanted <= 1 else { return [status(-2)] }
-      configuration.clocks[index].enabled = wanted == 1
-      configuration.clocks[index].history.append(wanted == 1 ? "on" : "off")
+      if let permissions = configuration.clocks[index].permissions, !permissions.canSetEnabled,
+        parameters[1] & 3 != 3
+      { return [status(-3)] }
+      let attributes = parameters[1]
+      let wanted = attributes & 3
+      let type = attributes >> 16 & 0xff
+      guard attributes & 0xff00_0000 == 0, attributes & 0xfffc == 0,
+        wanted != 2, wanted != 3 || type != 0
+      else { return [status(-2)] }
+      var dutyCycle: UInt32?
+      if type != 0 {
+        guard major >= 3, type == 1, configuration.clocks[index].dutyCyclePercent != nil,
+          parameters[2] <= 100
+        else { return [status(-2)] }
+        dutyCycle = parameters[2]
+      }
+      if wanted <= 1 {
+        configuration.clocks[index].enabled = wanted == 1
+        configuration.clocks[index].history.append(wanted == 1 ? "on" : "off")
+      }
+      if let dutyCycle {
+        configuration.clocks[index].dutyCyclePercent = dutyCycle
+        configuration.clocks[index].history.append("duty \(dutyCycle)")
+      }
       return [0]
+    case (SCMIProtocolID.clock, 0xb):
+      guard configuration.clockVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      let clock = configuration.clocks[Int(parameters[0])]
+      guard !clock.denied else { return [status(-3)] }
+      let type = parameters[1] & 0xff
+      guard parameters[1] & 0xffff_ff00 == 0 else { return [status(-2)] }
+      var value: UInt32 = 0
+      if type != 0 {
+        guard type == 1, let dutyCycle = clock.dutyCyclePercent else { return [status(-2)] }
+        value = dutyCycle
+      }
+      return [0, 0, clock.enabled ? 1 : 0, value]
 
     case (SCMIProtocolID.sensor, 0x0):
       return expects(0) ? [0, configuration.sensorVersion] : [status(-10)]
@@ -938,55 +1203,118 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         guard configuration.powercapVersion >> 16 >= 2 else { return [status(-1)] }
         return [0, 0] + words(domain.name, count: 16)
       }
+      let major = configuration.powercapVersion >> 16
+      let first = domain.limits[0]
       let long = domain.name.utf8.count > 15
       var attributes = (domain.powerUnit & 3) << 23
       if domain.canSetCap { attributes |= 1 << 27 }
       if domain.canMeasure { attributes |= 1 << 26 }
-      if domain.canSetPai { attributes |= 1 << 25 }
+      if domain.canSetMai { attributes |= 1 << 25 }
       if long { attributes |= 1 << 28 }
-      return [0, attributes] + shortName(domain.name) + [
-        domain.minimumPai, domain.maximumPai, domain.paiStep,
-        domain.minimumPowerCap, domain.maximumPowerCap, domain.powerCapStep,
+      if major >= 3 {
+        if domain.canSetCai { attributes |= 1 << 20 }
+        attributes |= UInt32(domain.limits.count & 0xf) << 15
+      }
+      var answer = [0, attributes] + shortName(domain.name) + [
+        domain.minimumMai, domain.maximumMai, domain.maiStep,
+        first.minimumPowerCap, first.maximumPowerCap, first.powerCapStep,
         domain.sustainablePower, domain.accuracy, domain.parent,
       ]
-    case (SCMIProtocolID.powercap, 0x4):
-      guard expects(1) else { return [status(-10)] }
+      if major >= 3 { answer += [first.minimumCai, first.maximumCai, first.caiStep] }
+      return answer
+    case (SCMIProtocolID.powercap, 0xd):
+      guard configuration.powercapVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
       guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
-      return [0, configuration.powercapDomains[Int(parameters[0])].cap]
+      let domain = configuration.powercapDomains[Int(parameters[0])]
+      guard domain.limits.count > 1 else { return [status(-1)] }
+      let entries = domain.limits.enumerated().map { index, limit in
+        [UInt32(index), limit.canSetCap ? 1 : 0, limit.minimumPowerCap, limit.maximumPowerCap,
+         limit.powerCapStep, limit.minimumCai, limit.maximumCai, limit.caiStep]
+          + shortName(limit.name)
+      }
+      return powercapLimitPiece(
+        room: room, perAnswer: perAnswer, entries: entries, skip: Int(parameters[1]),
+        endless: endless)
+    case (SCMIProtocolID.powercap, 0x4):
+      let version3 = configuration.powercapVersion >> 16 >= 3
+      guard expects(version3 ? 2 : 1) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let domain = configuration.powercapDomains[Int(parameters[0])]
+      let limit = version3 ? Int(parameters[1]) : 0
+      guard limit < domain.limits.count else { return [status(-4)] }
+      return [0, domain.limits[limit].cap]
     case (SCMIProtocolID.powercap, 0x5):
-      guard expects(3) else { return [status(-10)] }
+      let version3 = configuration.powercapVersion >> 16 >= 3
+      guard expects(version3 ? 4 : 3) else { return [status(-10)] }
       guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
       let index = Int(parameters[0])
       let domain = configuration.powercapDomains[index]
-      guard domain.canSetCap else { return [status(-1)] }
-      guard parameters[1] == 0 else { return [status(-1)] }  // No delayed answers.
-      guard parameters[2] >= domain.minimumPowerCap, parameters[2] <= domain.maximumPowerCap
+      let limit = version3 ? Int(parameters[1]) : 0
+      guard limit < domain.limits.count else { return [status(-4)] }
+      let flags = version3 ? parameters[2] : parameters[1]
+      let cap = version3 ? parameters[3] : parameters[2]
+      let capCanBeSet =
+        domain.limits.count == 1 ? domain.canSetCap : domain.limits[limit].canSetCap
+      guard capCanBeSet else { return [status(-1)] }
+      guard flags == 0 else { return [status(-1)] }  // No delayed answers.
+      guard cap == 0
+        || cap >= domain.limits[limit].minimumPowerCap
+          && cap <= domain.limits[limit].maximumPowerCap
       else { return [status(-2)] }
-      configuration.powercapDomains[index].cap = parameters[2]
-      configuration.powercapDomains[index].history.append("cap \(parameters[2])")
+      configuration.powercapDomains[index].limits[limit].cap = cap
+      configuration.powercapDomains[index].history.append(
+        (limit == 0 ? "cap" : "cpl\(limit) cap") + " \(cap)")
       return [0]
     case (SCMIProtocolID.powercap, 0x6):
       guard expects(1) else { return [status(-10)] }
       guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
-      return [0, configuration.powercapDomains[Int(parameters[0])].pai]
+      return [0, configuration.powercapDomains[Int(parameters[0])].mai]
     case (SCMIProtocolID.powercap, 0x7):
       guard expects(3) else { return [status(-10)] }
       guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
       let index = Int(parameters[0])
       let domain = configuration.powercapDomains[index]
-      guard domain.canSetPai else { return [status(-1)] }
+      guard domain.canSetMai else { return [status(-1)] }
       guard parameters[1] == 0 else { return [status(-1)] }  // No delayed answers.
-      guard parameters[2] >= domain.minimumPai, parameters[2] <= domain.maximumPai
+      guard parameters[2] != 0, parameters[2] >= domain.minimumMai,
+        parameters[2] <= domain.maximumMai
       else { return [status(-2)] }
-      configuration.powercapDomains[index].pai = parameters[2]
-      configuration.powercapDomains[index].history.append("pai \(parameters[2])")
+      configuration.powercapDomains[index].mai = parameters[2]
+      configuration.powercapDomains[index].history.append(
+        (configuration.powercapVersion >> 16 >= 3 ? "mai" : "pai") + " \(parameters[2])")
+      return [0]
+    case (SCMIProtocolID.powercap, 0xe):
+      guard configuration.powercapVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let domain = configuration.powercapDomains[Int(parameters[0])]
+      let limit = Int(parameters[1])
+      guard limit < domain.limits.count else { return [status(-4)] }
+      return [0, domain.limits[limit].cai]
+    case (SCMIProtocolID.powercap, 0xf):
+      guard configuration.powercapVersion >> 16 >= 3 else { return [status(-1)] }
+      guard expects(4) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.powercapDomains[index]
+      let limit = Int(parameters[3])
+      guard limit < domain.limits.count else { return [status(-4)] }
+      guard domain.canSetCai else { return [status(-1)] }
+      guard parameters[1] == 0 else { return [status(-2)] }
+      guard parameters[2] != 0, parameters[2] >= domain.limits[limit].minimumCai,
+        parameters[2] <= domain.limits[limit].maximumCai
+      else { return [status(-2)] }
+      configuration.powercapDomains[index].limits[limit].cai = parameters[2]
+      configuration.powercapDomains[index].history.append(
+        (limit == 0 ? "cai" : "cpl\(limit) cai") + " \(parameters[2])")
       return [0]
     case (SCMIProtocolID.powercap, 0x9):
       guard expects(1) else { return [status(-10)] }
       guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
       let domain = configuration.powercapDomains[Int(parameters[0])]
       guard domain.canMeasure else { return [status(-1)] }
-      return [0, domain.power, domain.pai]
+      return [0, domain.power, domain.mai]
     case (SCMIProtocolID.powercap, 0xa), (SCMIProtocolID.powercap, 0xb):
       return [status(-1)]  // The model has no agent-directed event lane.
 

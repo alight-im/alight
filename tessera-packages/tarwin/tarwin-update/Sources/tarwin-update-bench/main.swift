@@ -410,7 +410,7 @@ for samples in [1_024, 16_384] {
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.rv64PredictionOverwriteObserved(
         retiredInstructions: 4096 + 281, copiedInstructions: 4096,
-        branchHistoryIterations: 64, returnStackDepth: 32)
+        branchHistoryIterations: 64, returnStackDepth: 32, interruptBanks: 1)
       {
         total &+= 1
       }
@@ -432,6 +432,48 @@ for samples in [1_024, 16_384] {
       if SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: 2 << 32, hgatp: 0, hedeleg: 0, hideleg: 0, hvip: 0, hie: 0,
         hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// rv64 state-enable neutrality is a fixed eight-register first-instruction
+// proof: four supervisor user-boundary words and four hypervisor guest
+// boundary words. Its cost is independent of how much extension state the
+// replaced kernel chose to make reachable.
+for samples in [1_024, 16_384] {
+  measure(
+    "rv64 trampoline state-enable residue, \(samples) samples",
+    units: samples * 8, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.rv64StateEnableControlNeutral(
+        sstateen0: 0, sstateen1: 0, sstateen2: 0, sstateen3: 0,
+        hstateen0: 0, hstateen1: 0, hstateen2: 0, hstateen3: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// rv64 interrupt-file neutrality is fixed-width after the entered kernel's
+// OR-reduction of the two 32-bank indirect arrays. Validation itself remains
+// independent of the implementation's interrupt identity count.
+for samples in [1_024, 16_384] {
+  measure(
+    "rv64 trampoline interrupt-file residue, \(samples) samples",
+    units: samples * 4, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.rv64InterruptFileNeutral(
+        delivery: 0, threshold: 1, pendingOr: 0, enableOr: 0)
       {
         total &+= 1
       }

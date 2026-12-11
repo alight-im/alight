@@ -106,6 +106,9 @@ public struct X64MMIOAccess {
 
     var operandOverride = false
     var addressOverride = false
+    // A REX byte is authority only when it immediately precedes the opcode.
+    // An intervening legacy prefix cancels its width and register-extension
+    // bits even though the byte remains part of the instruction length.
     var rexPresent = false
     var rexW = false
     var rexR = false
@@ -144,20 +147,28 @@ public struct X64MMIOAccess {
         // instead have rejected, so fail closed on contradictory bytes.
         return nil
       case 0x66:
+        rexW = false
+        rexR = false
         operandOverride = true
         mandatory = 0x66
         rexPresent = false
       case 0x67:
+        rexW = false
+        rexR = false
         addressOverride = true
         rexPresent = false
       case 0xf2, 0xf3:
         // Repeated scalar MOV is still one memory access. For the vector
         // opcodes these are mandatory prefix classes instead.
+        rexW = false
+        rexR = false
         mandatory = byte
         rexPresent = false
       case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65:
         // Segment override selection affects translation, which the caller's
         // fault address already records, not width or register ownership.
+        rexW = false
+        rexR = false
         rexPresent = false
       case 0x40...0x4f where longMode:
         rexPresent = true

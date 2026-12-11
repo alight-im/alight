@@ -412,11 +412,14 @@ func busyWait(nanoseconds wait: UInt64) {
         lbrDepth: probe_evidence(86), maximumDepth: probe_evidence(87),
         lbrRecordOr: probe_evidence(88), lerRecordOr: probe_evidence(89))
       // Processor-trace control, output cursor, CR3 filter, OR-reduced
-      // implemented address filters/trigger configuration and sticky status
+      // implemented address filters/trigger configuration and normalized status
       // are asynchronous execution/memory ownership. Neutral output-cursor
-      // evidence is the architectural 0x7f reset low bits; the other words
-      // are zero. The old kernel arms nonzero dormant composition where the
-      // machine has Intel PT; absent surfaces remain zero padding.
+      // evidence is the architectural 0x7f reset low bits; control, output,
+      // filter, trigger, TriggerEn and every writable status bit are zero,
+      // while processor-owned inactive FilterEn/ContextEn indications are
+      // excluded architecturally. The old kernel arms nonzero dormant
+      // composition where the machine has Intel PT; absent surfaces remain
+      // zero padding.
       && SoftRebootTrampolineEntryControl.x64ProcessorTraceControlNeutral(
         control: probe_evidence(77), status: probe_evidence(78),
         outputBase: probe_evidence(79), outputMaskPointers: probe_evidence(80),
@@ -530,6 +533,21 @@ func busyWait(nanoseconds wait: UInt64) {
       // scounteren is the supervisor half of the same counter grant and is
       // independent of hcounteren's hypervisor half above.
       && SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: probe_evidence(45))
+      // sstateen and hstateen are the extension-state access boundary. Any
+      // implemented grant left across the jump can expose state outside the
+      // FS/VS context contract to user mode or to a later guest composition.
+      && SoftRebootTrampolineEntryControl.rv64StateEnableControlNeutral(
+        sstateen0: probe_evidence(49), sstateen1: probe_evidence(50),
+        sstateen2: probe_evidence(51), sstateen3: probe_evidence(52),
+        hstateen0: probe_evidence(53), hstateen1: probe_evidence(54),
+        hstateen2: probe_evidence(55), hstateen3: probe_evidence(56))
+      // The supervisor IMSIC file carries both interrupt policy and
+      // unclaimed message state. The two array words are the entered
+      // kernel's OR-reduction of the machine's four implemented even rv64
+      // banks, so one surviving pending or enable bit anywhere is exact residue.
+      && SoftRebootTrampolineEntryControl.rv64InterruptFileNeutral(
+        delivery: probe_evidence(57), threshold: probe_evidence(58),
+        pendingOr: probe_evidence(59), enableOr: probe_evidence(60))
       // Predictor state itself is architecturally unreadable. Under icount
       // the exact retired-instruction count of the copied trampoline is
       // execution evidence: even one missing overwrite iteration retires
@@ -539,7 +557,8 @@ func busyWait(nanoseconds wait: UInt64) {
         retiredInstructions: trampolineInstructions,
         copiedInstructions: state(.rv64TrampolineInstructions),
         branchHistoryIterations: UInt16(truncatingIfNeeded: state(.rv64BranchHistoryIterations)),
-        returnStackDepth: UInt16(truncatingIfNeeded: state(.rv64ReturnStackDepth)))
+        returnStackDepth: UInt16(truncatingIfNeeded: state(.rv64ReturnStackDepth)),
+        interruptBanks: 4)
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
   }
   func entryBlock() -> UInt64 { probe_evidence(1) }

@@ -798,7 +798,7 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 688(%rip)
     mov %eax, %r11d                 /* active depth for the read loop */
-    cmp $32, %r11d                  /* the named architectural bank has 32 entries */
+    cmp $32, %r11d                  /* the named architectural MSR bank has 32 entries */
     jbe .Lprobe_branch_depth_capped
     mov $32, %r11d
 .Lprobe_branch_depth_capped:
@@ -2071,8 +2071,9 @@ function probe_enter_trampoline
      * output offset, so even the dormant file is legal composition rather
      * than a reserved-bit probe. STATUS is poisoned with its two architectural
      * sticky report bits, Error and Stopped: both are writable while TraceEn
-     * is closed, so their entered zero is positive proof of the trampoline's
-     * final status erasure rather than merely reset-state padding. */
+     * is closed, so their absence from the normalized writable-status
+     * evidence is positive proof of the trampoline's final status erasure
+     * rather than merely reset-state padding. */
     xor %eax, %eax
     xor %ecx, %ecx
     cpuid

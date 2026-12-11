@@ -172,7 +172,7 @@ private let architectures: [KernelImageArchitecture] = [.aarch64, .x64, .rv64]
       let jump = try #require(
         SoftRebootJump(
           isa: isa, layout: loaded.layout, kernel: placed.physical,
-          entryOffset: placed.entryOffset, processor: 0))
+          entryOffset: placed.entryOffset, processor: 0, rv64InterruptLastIdentity: 255))
       #expect(jump.entry == placed.entry)
     }
 

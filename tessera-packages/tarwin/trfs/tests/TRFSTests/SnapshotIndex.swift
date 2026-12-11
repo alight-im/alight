@@ -300,6 +300,53 @@ final class SnapshotIndexTests: XCTestCase {
     }
   }
 
+  func testIndexRejectsAnUnrepresentablePageKey() throws {
+    func put(_ value: UInt64, into data: inout Data, at offset: Int) {
+      for index in 0..<8 { data[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+    }
+    func leaf(pageKey: UInt64) -> Data {
+      var data = Data(repeating: 0, count: 4096)
+      put(0x0001_0000_5846_5254, into: &data, at: 0)
+      data[10] = 1
+      data[12] = 72
+      put(2, into: &data, at: 32)
+      put(pageKey, into: &data, at: 40)
+      data[48] = 3
+      put(2, into: &data, at: 64)
+      data.replaceSubrange(72..<104, with: TestSHA256.hash(Array(Data(repeating: 0, count: 4096))))
+      return data
+    }
+
+    let disk = IndexDisk(blocks: 8)
+    disk.cells[2] = Data(repeating: 0, count: 4096)
+    let volume = TrfsVolume(media: disk, scratch: scratch)!
+    let boundary = UInt64.max / 4096
+    for (key, valid) in [(boundary, true), (boundary + 1, false)] {
+      let node = leaf(pageKey: key)
+      disk.cells[3] = node
+      let digest = TestSHA256.hash(Array(node)).withUnsafeBytes { TrfsDigest($0)! }
+      XCTAssertEqual(volume.indexNode(TrfsSnapshot(3, digest), level: 0), valid)
+    }
+  }
+
+  /// Allocation is a producer of ordinary data-page mappings, so it applies
+  /// the same representable-byte-position ceiling before publishing any page.
+  func testZeroPageAllocationRejectsUnrepresentablePageKeys() throws {
+    let disk = IndexDisk(blocks: 64)
+    var v = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(v.formatBlank())
+    let preallocated = try XCTUnwrap(v.create(1, name: bytes("preallocated"), kind: .file))
+    let holes = try XCTUnwrap(v.create(1, name: bytes("holes"), kind: .file))
+    let boundary = UInt64.max / 4096
+
+    XCTAssertTrue(v.allocateZeroPageHoles(holes, first: boundary, last: boundary))
+    XCTAssertTrue(v.allocateZeroPages(preallocated, first: boundary, count: 1))
+    XCTAssertFalse(v.allocateZeroPageHoles(holes, first: boundary + 1, last: boundary + 1))
+    XCTAssertFalse(v.allocateZeroPageHoles(holes, first: boundary, last: boundary + 1))
+    XCTAssertFalse(v.allocateZeroPages(preallocated, first: boundary + 1, count: 1))
+    XCTAssertFalse(v.allocateZeroPages(preallocated, first: boundary, count: 2))
+  }
+
   /// Levels of the index a snapshot's head record names.
   private func depth(of root: TrfsSnapshot, in v: borrowing TrfsVolume<IndexDisk>) throws -> Int {
     XCTAssertTrue(v.read(root))

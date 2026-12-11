@@ -4,18 +4,32 @@ import KCore
 /// Interrupt Architecture, beside the hart's own Ssaia extension. Section
 /// 5.1 asks for all three of "AIA (Ssaia, IMSIC, APLIC)" (decision BO-072).
 public struct RV64InterruptEvidence: Equatable, Sendable {
-  /// The hart has a supervisor-level interrupt file in an IMSIC.
+  /// The hart has a supervisor-level interrupt file in an IMSIC whose
+  /// implemented interrupt width firmware attests.
   public let interruptFile: Bool
   /// An APLIC domain delivers its wired interrupts as messages to that
   /// IMSIC. Never true without `interruptFile`.
   public let wiredDomain: Bool
+  /// The firmware-attested last implemented interrupt identity of the file.
+  /// IMSIC identity zero is reserved, so the count firmware publishes is also
+  /// the last identity. Architectural files end at 63 modulo 64, from 63
+  /// through 2047; absent without `interruptFile`.
+  public let interruptLastIdentity: UInt16?
 
-  /// Record one hart's AIA evidence. A wired domain cannot exist without an
-  /// interrupt file, so `wiredDomain` is normalized to false whenever
-  /// `interruptFile` is false rather than carrying contradictory evidence.
-  public init(interruptFile: Bool, wiredDomain: Bool) {
-    self.interruptFile = interruptFile
-    self.wiredDomain = interruptFile && wiredDomain
+  /// Record one hart's AIA evidence. The width is part of the file's
+  /// existence evidence because Tarwin must know exactly which indirect
+  /// banks exist before it can own or use the file. Consequently a missing
+  /// or invalid width normalizes `interruptFile` itself to false; a wired
+  /// domain cannot exist without the file either.
+  public init(
+    interruptFile: Bool, wiredDomain: Bool, interruptLastIdentity: UInt16? = nil
+  ) {
+    let validWidth = interruptLastIdentity.flatMap {
+      $0 >= 63 && $0 <= 2047 && $0 & 63 == 63 ? $0 : nil
+    }
+    self.interruptFile = interruptFile && validWidth != nil
+    self.wiredDomain = self.interruptFile && wiredDomain
+    self.interruptLastIdentity = self.interruptFile ? validWidth : nil
   }
 
   /// A description that is malformed, ambiguous or silent about the hart.
@@ -28,6 +42,14 @@ public struct RV64InterruptEvidence: Equatable, Sendable {
 /// supervisor-level interrupt file reaches its hart.
 private let supervisorExternalCause: UInt64 = 9
 
+/// Convert a raw firmware identity count to the last identity when it fits
+/// the architectural sixteen-bit input form. Architectural validity itself is
+/// normalized by `RV64InterruptEvidence.init`.
+private func rawInterruptLastIdentity(_ raw: UInt64?) -> UInt16? {
+  guard let raw else { return nil }
+  return UInt16(exactly: raw)
+}
+
 /// What one node of the tree says of itself, once its properties are read.
 private struct ControllerNode {
   var imsic = false
@@ -37,6 +59,7 @@ private struct ControllerNode {
   var messageParent: UInt64?
   var routesAt: UInt64 = 0
   var routesLength: UInt64?
+  var interruptLastIdentity: UInt64?
 }
 
 /// Whether `compatible` at `x` lists `wanted`; nil when it is not a list of
@@ -87,7 +110,7 @@ private func eachController<S: ByteSource>(_ s: S, _ visit: (ControllerNode) -> 
       }
       guard let compatible = prop("compatible", 1), let status = prop("status", 2),
         let handle = prop("phandle", 4), let parent = prop("msi-parent", 8),
-        let routes = prop("interrupts-extended", 16)
+        let routes = prop("interrupts-extended", 16), let identities = prop("riscv,num-ids", 32)
       else { return false }
       if compatible {
         guard let imsic = lists(s, x, "riscv,imsics"), let aplic = lists(s, x, "riscv,aplic")
@@ -107,6 +130,9 @@ private func eachController<S: ByteSource>(_ s: S, _ visit: (ControllerNode) -> 
       } else if routes {
         node.routesAt = x.valueAt
         node.routesLength = x.valueLength
+      } else if identities {
+        guard x.valueLength == 4 else { return false }
+        node.interruptLastIdentity = big(s, p: x.valueAt, n: 4)
       }
     }
   }
@@ -196,8 +222,9 @@ private func hartControllerHandle<S: ByteSource>(_ s: S, hardwareID: UInt64) -> 
 ///
 /// The hart has an interrupt file when exactly one enabled `riscv,imsics`
 /// node routes to the hart's own local interrupt controller with the
-/// supervisor external cause: an IMSIC firmware keeps for machine level
-/// routes with another cause and is not one. A wired domain exists when an
+/// supervisor external cause and publishes a valid `riscv,num-ids` width:
+/// an IMSIC firmware keeps for machine level routes with another cause and
+/// is not one. A wired domain exists when an
 /// enabled `riscv,aplic` node names that IMSIC node as its `msi-parent`; an
 /// APLIC in direct delivery mode, or one whose messages go to another
 /// level's IMSIC, is not one.
@@ -211,6 +238,7 @@ public func treeRV64InterruptEvidence<S: ByteSource>(
   guard let local = hartControllerHandle(s, hardwareID: hardwareID) else { return .none }
   var files = 0
   var file: UInt64?
+  var interruptLastIdentity: UInt64?
   let read = eachController(s) { node in
     guard node.imsic, node.enabled, let length = node.routesLength else { return true }
     // One pair per hart: the local controller's handle and its one cell.
@@ -229,11 +257,16 @@ public func treeRV64InterruptEvidence<S: ByteSource>(
     if routed {
       files += 1
       file = node.handle
+      interruptLastIdentity = node.interruptLastIdentity
     }
     return true
   }
   guard read, files == 1 else { return .none }
-  guard let file else { return RV64InterruptEvidence(interruptFile: true, wiredDomain: false) }
+  guard let file else {
+    return RV64InterruptEvidence(
+      interruptFile: true, wiredDomain: false,
+      interruptLastIdentity: rawInterruptLastIdentity(interruptLastIdentity))
+  }
   var wired = false
   var holders = 0
   let scanned = eachController(s) { node in
@@ -243,17 +276,19 @@ public func treeRV64InterruptEvidence<S: ByteSource>(
   }
   // A second node under the file's handle makes the reference ambiguous.
   guard scanned, holders == 1 else { return .none }
-  return RV64InterruptEvidence(interruptFile: true, wiredDomain: wired)
+  return RV64InterruptEvidence(
+    interruptFile: true, wiredDomain: wired,
+    interruptLastIdentity: rawInterruptLastIdentity(interruptLastIdentity))
 }
 
 /// Reduce what the ACPI MADT says about the hart `hardwareID` to its
 /// interrupt evidence (decision BO-072).
 ///
 /// The hart has an interrupt file when its enabled RINTC structure gives it
-/// an IMSIC region and the table's one IMSIC structure has supervisor
-/// identities. A wired domain exists when an APLIC structure with sources
-/// has no interrupt delivery controllers, which is how the table states
-/// that the domain delivers by message.
+/// an IMSIC region and the table's one IMSIC structure has a valid
+/// supervisor identity width. A wired domain exists when an APLIC structure
+/// with sources has no interrupt delivery controllers, which is how the
+/// table states that the domain delivers by message.
 ///
 /// One pass over the table. False evidence for a table that is malformed,
 /// fails its checksum, names the hart twice or carries two IMSIC structures.
@@ -266,7 +301,8 @@ public func madtRV64InterruptEvidence<S: ByteSource>(
   var sum: UInt8 = 0
   for index in 0..<end { sum &+= s.byteAt(index) }
   guard sum == 0 else { return .none }
-  var named = false, region = false, controller = false, identities = false, wired = false
+  var named = false, region = false, controller = false, wired = false
+  var interruptLastIdentity: UInt16?
   var at: UInt64 = 44
   while at < end {
     guard end - at >= 2 else { return .none }
@@ -283,7 +319,7 @@ public func madtRV64InterruptEvidence<S: ByteSource>(
     case 0x19:  // IMSIC
       guard size >= 16, !controller else { return .none }
       controller = true
-      identities = little(s, at: at + 8, bytes: 2) != 0
+      interruptLastIdentity = UInt16(exactly: little(s, at: at + 8, bytes: 2))
     case 0x1a:  // APLIC
       guard size >= 36 else { return .none }
       if little(s, at: at + 16, bytes: 2) == 0, little(s, at: at + 18, bytes: 2) != 0,
@@ -296,5 +332,6 @@ public func madtRV64InterruptEvidence<S: ByteSource>(
     at += size
   }
   return RV64InterruptEvidence(
-    interruptFile: named && region && identities, wiredDomain: wired)
+    interruptFile: named && region && interruptLastIdentity != nil,
+    wiredDomain: wired, interruptLastIdentity: interruptLastIdentity)
 }

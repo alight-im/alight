@@ -371,6 +371,42 @@ final class FileDataTests: XCTestCase {
     XCTAssertTrue(output[12288...].allSatisfy { $0 == 0 })
   }
 
+  /// Only the first 4,095 byte positions of the last page of the UInt64 byte
+  /// space can belong to a file: writing through offset 4,094 makes its length
+  /// UInt64.max, while a full 4,096-byte frame would need the unrepresentable
+  /// length 2^64. A sparse write may end exactly at UInt64.max and no write
+  /// may cross it.
+  func testWriteAtTheEndOfTheRepresentableByteSpace() throws {
+    let disk = DataDisk()
+    var v = volume(disk)
+    let file = try XCTUnwrap(v.create(1, name: [108], kind: .file))
+    let boundary = UInt64.max / 4096
+    let finalPage = boundary * 4096
+    let finalBytes = Data((0..<4095).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ 3) })
+    XCTAssertTrue(finalBytes.withUnsafeBytes {
+      TrfsFileData.write(volume: &v, file: file, offset: finalPage, bytes: $0, mergePage: merge)
+        == 4095
+    })
+    let published = try XCTUnwrap(v.snapshot)
+    XCTAssertEqual(v.length(file, in: published), UInt64.max)
+
+    var output = Data(repeating: 0xaa, count: 4095)
+    XCTAssertTrue(output.withUnsafeMutableBytes {
+      TrfsFileData.read(
+        volume: v, file: file, offset: finalPage, into: $0, mergePage: merge, in: published)
+        == 4095
+    })
+    XCTAssertEqual(output, finalBytes)
+
+    let fullFrame = Data(repeating: 0xee, count: 4096)
+    XCTAssertTrue(fullFrame.withUnsafeBytes {
+      TrfsFileData.write(volume: &v, file: file, offset: finalPage, bytes: $0, mergePage: merge)
+        == nil
+    })
+    XCTAssertEqual(v.snapshot, published)
+    XCTAssertEqual(v.length(file, in: published), UInt64.max)
+  }
+
   /// Inject a failed sector write at every point of a two-page zeroing
   /// transaction. Recovery may expose the old or the complete new state (the
   /// latter when the anchor reached media but its answer was lost), never a

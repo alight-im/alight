@@ -53,9 +53,10 @@ public func armSystemExit(
 /// before the virtual-instruction decoder; otherwise handle WFI and the CSR
 /// operations one exit record can express exactly: pure reads (CSRRS/CSRRC
 /// with a zero source) and pure writes (CSRRW/CSRRWI with x0 as destination).
-/// Read-modify-write operations, privileged operations and unknown operations
-/// remain in the kernel's architecture exception path because one direction
-/// and datum cannot represent their two ordered effects.
+/// CSR operations with both read and write effects are not one exit record;
+/// `RVGuestCpu` composes them as an ordered read exit followed by a write
+/// exit. Privileged operations and unknown operations remain in the kernel's
+/// architecture exception path.
 public func rvSystemExit(
   cause: UInt64, hstatus: UInt64, pc: UInt64, stval: UInt64,
   interruptPending: Bool, fetch: (UInt64) -> UInt16?,

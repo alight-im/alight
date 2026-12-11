@@ -613,6 +613,15 @@ import Testing
     #expect(neutral(outputMask: 0x7f))
     #expect(!neutral(control: 1))
     #expect(!neutral(control: 1 << 8))
+    // FilterEn and ContextEn are processor-owned dynamic indications whose
+    // writes are architecturally ignored while tracing is inactive. TriggerEn
+    // is different: clearing TraceEn deasserts it, so it remains exact
+    // ownership evidence, as does every writable sticky or byte-count bit.
+    #expect(neutral(status: 1))
+    #expect(neutral(status: 2))
+    #expect(neutral(status: 3))
+    #expect(!neutral(status: 1 << 2))
+    #expect(!neutral(status: 1 << 3))
     #expect(!neutral(status: 1 << 4))
     #expect(!neutral(status: 1 << 5))
     #expect(!neutral(status: UInt64(1) << 32))
@@ -816,18 +825,22 @@ import Testing
   /// count by the dynamic overwrite work exactly, rejecting omitted,
   /// truncated and extended overwrites.
   @Test func rv64PredictionOverwriteEvidenceFollowsExecution() {
-    func expected(_ copied: UInt64, branch: UInt16, returnStack: UInt16) -> UInt64 {
+    func expected(
+      _ copied: UInt64, branch: UInt16, returnStack: UInt16, interruptBanks: UInt16 = 1
+    ) -> UInt64 {
       var count = copied + 3 * (UInt64(branch) - 1)
       let returned = 3 * UInt64(returnStack)
       if returned >= 4 { count += returned - 4 } else { count -= 4 - returned }
-      return count
+      return count + 10 * (UInt64(interruptBanks) - 1)
     }
     func observed(
-      _ retired: UInt64, copied: UInt64, branch: UInt16, returnStack: UInt16
+      _ retired: UInt64, copied: UInt64, branch: UInt16, returnStack: UInt16,
+      interruptBanks: UInt16 = 1
     ) -> Bool {
       SoftRebootTrampolineEntryControl.rv64PredictionOverwriteObserved(
         retiredInstructions: retired, copiedInstructions: copied,
-        branchHistoryIterations: branch, returnStackDepth: returnStack)
+        branchHistoryIterations: branch, returnStackDepth: returnStack,
+        interruptBanks: interruptBanks)
     }
     for copied in [UInt64(8), 37, 4096] {
       for depths in [(UInt16(1), UInt16(1)), (UInt16(2), UInt16(4)), (UInt16(64), UInt16(32))] {
@@ -841,9 +854,16 @@ import Testing
       // exact for the shallow form is not evidence of the deeper form.
       let shallow = expected(copied, branch: 2, returnStack: 2)
       #expect(!observed(shallow, copied: copied, branch: 64, returnStack: 32))
+      for banks in [UInt16(4), 32] {
+        let wide = expected(copied, branch: 2, returnStack: 2, interruptBanks: banks)
+        #expect(observed(wide, copied: copied, branch: 2, returnStack: 2, interruptBanks: banks))
+        #expect(!observed(wide, copied: copied, branch: 2, returnStack: 2, interruptBanks: banks - 1))
+      }
     }
     #expect(!observed(4096, copied: 128, branch: 0, returnStack: 1))
     #expect(!observed(4096, copied: 128, branch: 1, returnStack: 0))
+    #expect(!observed(4096, copied: 128, branch: 1, returnStack: 1, interruptBanks: 0))
+    #expect(!observed(4096, copied: 128, branch: 1, returnStack: 1, interruptBanks: 33))
     #expect(!observed(UInt64.max, copied: UInt64.max, branch: 64, returnStack: 32))
   }
 
@@ -875,6 +895,56 @@ import Testing
     exact = exact && !neutral(henvcfg: 1)
     exact = exact && !neutral(hgeie: 2)
     exact = exact && !neutral(htimedelta: 1)
+    #expect(exact)
+  }
+
+  /// Every supervisor and hypervisor state-enable word is independently
+  /// observable: a surviving grant exposes extension state Tarwin does not
+  /// context-switch or makes that grant available to a later guest.
+  @Test func rv64StateEnableControlNeutralStateIsExact() {
+    func neutral(
+      sstateen0: UInt64 = 0, sstateen1: UInt64 = 0, sstateen2: UInt64 = 0,
+      sstateen3: UInt64 = 0, hstateen0: UInt64 = 0, hstateen1: UInt64 = 0,
+      hstateen2: UInt64 = 0, hstateen3: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64StateEnableControlNeutral(
+        sstateen0: sstateen0, sstateen1: sstateen1, sstateen2: sstateen2,
+        sstateen3: sstateen3, hstateen0: hstateen0, hstateen1: hstateen1,
+        hstateen2: hstateen2, hstateen3: hstateen3)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(sstateen0: 1)
+    exact = exact && !neutral(sstateen1: 1 << 63)
+    exact = exact && !neutral(sstateen2: 1)
+    exact = exact && !neutral(sstateen3: 1 << 63)
+    exact = exact && !neutral(hstateen0: 1)
+    exact = exact && !neutral(hstateen1: 1 << 63)
+    exact = exact && !neutral(hstateen2: 1 << 63)
+    exact = exact && !neutral(hstateen3: 1 << 63)
+    #expect(exact)
+  }
+
+  /// Interrupt-file delivery, threshold composition, pending messages and
+  /// enable policy are independently observable even though the two arrays
+  /// are OR-reduced for fixed-width evidence.
+  @Test func rv64InterruptFileNeutralStateIsExact() {
+    func neutral(
+      delivery: UInt64 = 0, threshold: UInt64 = 1,
+      pending: UInt64 = 0, enable: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64InterruptFileNeutral(
+        delivery: delivery, threshold: threshold, pendingOr: pending, enableOr: enable)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(delivery: 1)
+    exact = exact && !neutral(delivery: 0x4000_0000)
+    exact = exact && !neutral(threshold: 0)
+    exact = exact && !neutral(threshold: 2)
+    exact = exact && !neutral(threshold: 2047)
+    exact = exact && !neutral(pending: 1)
+    exact = exact && !neutral(pending: UInt64(1) << 63)
+    exact = exact && !neutral(enable: 1)
+    exact = exact && !neutral(enable: UInt64.max)
     #expect(exact)
   }
 

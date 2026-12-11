@@ -152,7 +152,8 @@ extension TrfsVolume {
           }
         case 3:
           let blob = unsafe TrfsSnapshot(p, o + 32)
-          guard kind == 0, count == 0, value == 0, blob.block >= 2, blob.digest != .zero
+          guard kind == 0, count == 0, value == 0, k.key <= UInt64.max / 4096,
+            blob.block >= 2, blob.digest != .zero
           else { return false }
         default:
           let first = unsafe p.word(o + 32)

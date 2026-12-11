@@ -331,7 +331,11 @@ public func scmiPinControlDescription(
       guard activeBias == nil else { throw .badState(name, property) }
       activeBias = (bias, property)
     }
-    configuration.bias = activeBias?.bias
+    if let activeBias {
+      // Optional chaining erases the distinction between a missing bias and
+      // the bias enum's own `none` case.
+      configuration.bias = activeBias.bias
+    }
 
     let schmittEnable = try boolean("input-schmitt-enable", name, properties)
     let schmittDisable = try boolean("input-schmitt-disable", name, properties)

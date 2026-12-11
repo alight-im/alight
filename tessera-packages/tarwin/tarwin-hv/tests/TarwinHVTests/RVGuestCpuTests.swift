@@ -250,6 +250,148 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   #expect(registers[8] == 0x5a5a && cpu.pc == 4)
 }
 
+@Test func rvRunPathComposesCSRWriteWithItsArchitecturalRead() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  registers[9] = 0x1234_5678_9abc_def0
+  processor.fields[RVHypervisorField.cause] = 22
+  processor.fields[RVHypervisorField.hstatus] = 0x180
+  // csrrw x7, 0x180, x9 has an ordered read and write. Neither is an
+  // exception merely because one exit record cannot carry both at once.
+  processor.fields[RVHypervisorField.htinst] =
+    UInt64(csrInstruction(0x180, kind: 1, rd: 7, source: 9))
+
+  let read = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(read?.reason == .systemRegister && read?.write == false)
+  #expect(read?.address == 0x180 && read?.registerIndex == 7)
+  #expect(read?.data == 0 && cpu.pc == 0)
+
+  let missing = cpu.run(&processor, interruptFile: &file, slice: 100, effect: { _ in })
+  if case .incomplete = missing {
+  } else {
+    Issue.record("the first half of a split CSR operation must wait for its read value")
+  }
+  let suppliedPairRead = cpu.completion.supply(0xfeed_0000_0000_0042)
+  #expect(suppliedPairRead)
+
+  let write = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(write?.reason == .systemRegister && write?.write == true)
+  #expect(write?.address == 0x180 && write?.registerIndex == 9)
+  #expect(write?.data == 0x1234_5678_9abc_def0)
+  #expect(registers[7] == 0 && cpu.pc == 0)
+
+  processor.fields[RVHypervisorField.cause] = 0
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+  #expect(registers[7] == 0xfeed_0000_0000_0042)
+  #expect(cpu.pc == 4)
+}
+
+@Test func rvRunPathComputesCSRSetAndClearWritesFromTheReadValue() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  registers[9] = 0x0f
+  processor.fields[RVHypervisorField.cause] = 22
+  processor.fields[RVHypervisorField.hstatus] = 0x180
+  // csrrs x8, 0x180, x9: the write is the supplied old value with the x9
+  // bits set, not the raw register operand.
+  processor.fields[RVHypervisorField.htinst] =
+    UInt64(csrInstruction(0x180, kind: 2, rd: 8, source: 9))
+
+  let read = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(read?.reason == .systemRegister && read?.write == false)
+  let suppliedSetRead = cpu.completion.supply(0x30)
+  #expect(suppliedSetRead)
+  let write = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(write?.write == true && write?.data == 0x3f)
+
+  processor.fields[RVHypervisorField.cause] = 0
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+  #expect(registers[8] == 0x30 && cpu.pc == 4)
+
+  cpu.pc = 4
+  registers[9] = 0x03
+  processor = TestRVProcessor()
+  processor.fields[RVHypervisorField.cause] = 22
+  processor.fields[RVHypervisorField.hstatus] = 0x180
+  // csrrc x0, 0x180, x9 discards its read architecturally, but the clear
+  // value still depends on that read, so the ordered pair is required even
+  // when rd is x0.
+  processor.fields[RVHypervisorField.htinst] =
+    UInt64(csrInstruction(0x180, kind: 3, rd: 0, source: 9))
+  put32(csrInstruction(0x180, kind: 3, rd: 0, source: 9), at: 4, into: &processor)
+
+  let clearRead = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(clearRead?.write == false && clearRead?.registerIndex == 0)
+  let suppliedClearRead = cpu.completion.supply(0x37)
+  #expect(suppliedClearRead)
+  let clearWrite = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(clearWrite?.write == true && clearWrite?.data == 0x34)
+  #expect(clearWrite?.registerIndex == 0)
+
+  processor.fields[RVHypervisorField.cause] = 0
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+  #expect(registers[0] == 0 && cpu.pc == 8)
+}
+
+@Test func rvRunPathDoesNotComposeCSRPairWithoutVirtualInstructionEvidence() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  processor.fields[RVHypervisorField.cause] = 22
+  // Without both HSTATUS virtualization-control bits the CSR bytes are not
+  // evidence of a delegable VS virtual-instruction trap.
+  processor.fields[RVHypervisorField.hstatus] = 0x100
+  processor.fields[RVHypervisorField.htinst] =
+    UInt64(csrInstruction(0x180, kind: 1, rd: 7, source: 9))
+
+  let record = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(record?.reason == .exception)
+  #expect(record?.write == false && record?.registerIndex == 0)
+  #expect(!cpu.completion.owed)
+}
+
+@Test func rvRunPathComposesCSRImmediateOperationsWithoutRegisterAuthority() {
+  var (cpu, processor, file, registers) = fixture()
+  defer { registers.deallocate() }
+  processor.fields[RVHypervisorField.cause] = 22
+  processor.fields[RVHypervisorField.hstatus] = 0x180
+  // csrrsi x6, 0x180, 3 has no source register. Its write half therefore
+  // carries zero in the register word even though its read still targets x6.
+  processor.fields[RVHypervisorField.htinst] =
+    UInt64(csrInstruction(0x180, kind: 6, rd: 6, source: 3))
+
+  let read = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(read?.write == false && read?.registerIndex == 6)
+  let suppliedImmediateRead = cpu.completion.supply(0x40)
+  #expect(suppliedImmediateRead)
+  let write = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(write?.write == true && write?.data == 0x43 && write?.registerIndex == 0)
+
+  processor.fields[RVHypervisorField.cause] = 0
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+  #expect(registers[6] == 0x40 && cpu.pc == 4)
+
+  cpu.pc = 4
+  processor = TestRVProcessor()
+  processor.fields[RVHypervisorField.cause] = 22
+  processor.fields[RVHypervisorField.hstatus] = 0x180
+  // csrrwi x5, 0x180, 2 writes the immediate exactly; its nonzero rd still
+  // makes the architectural read an observable first half.
+  processor.fields[RVHypervisorField.htinst] =
+    UInt64(csrInstruction(0x180, kind: 5, rd: 5, source: 2))
+  put32(csrInstruction(0x180, kind: 5, rd: 5, source: 2), at: 4, into: &processor)
+
+  let swapRead = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(swapRead?.write == false && swapRead?.registerIndex == 5)
+  let suppliedSwapRead = cpu.completion.supply(0x100)
+  #expect(suppliedSwapRead)
+  let swapWrite = exitRecord(cpu.run(&processor, interruptFile: &file, slice: 100) { _ in })
+  #expect(swapWrite?.write == true && swapWrite?.data == 2 && swapWrite?.registerIndex == 0)
+
+  processor.fields[RVHypervisorField.cause] = 0
+  _ = cpu.run(&processor, interruptFile: &file, slice: 100) { _ in }
+  #expect(registers[5] == 0x100 && cpu.pc == 8)
+}
+
 @Test func rvRunPathCompletesWFIExactlyOnceAndNeverSleepsWhenInterruptIsPending() {
   var (cpu, processor, file, registers) = fixture()
   defer { registers.deallocate() }
@@ -348,6 +490,9 @@ private func exitRecord(_ outcome: RVRunOutcome) -> ExitRecord? {
   #expect(record?.reason == .canceled)
 
   processor.result = .failed
+  // The cancellation consumed the fixture's first entry; failure is the
+  // result of the second entry, not a host interrupt after the trap budget.
+  processor.trapEntries = 2
   let failure = cpu.run(&processor, interruptFile: &file, slice: 100, effect: { _ in })
   if case .failed = failure {
   } else {

@@ -106,7 +106,8 @@ import Testing
   #expect(decode(0x1050_0073)?.reason == .wait && decode(0x1050_0073, 0x180, true) == nil)
 
   // csrw 0x180, x9 is one pure write when rd is x0; with a nonzero rd it
-  // remains an inexpressible read-modify-write pair and is refused.
+  // is a read/write pair this single-record decoder refuses and the vCPU run
+  // path composes as two ordered system-register exits.
   let write = (UInt64(0x180) << 20) | (UInt64(9) << 15) | (UInt64(1) << 12) | UInt64(0x73)
   #expect(decode(write)?.write == true)
   #expect(decode(write)?.data == 10 && decode(write)?.registerIndex == 9)

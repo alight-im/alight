@@ -11,6 +11,7 @@ implementation is generated arithmetically from FIPS 197 and is intentionally
 separate from both TRFS's Swift cipher and OpenSSL.
 """
 import argparse, hashlib, json, sys
+from bisect import bisect_right
 
 SECTOR = 4096
 
@@ -339,14 +340,40 @@ def cmd_check(a):
     def newest(pred):
         return next((r for r in records if pred(r)), None)
 
-    def page(obj, i):
-        for r in records:
-            if r["tag"] == 4 and r["object"] == obj and i >= r["key"]:
-                return None
-            if r["tag"] == 3 and r["object"] == obj and r["key"] == i:
-                return image.deref(r["blob"], before=r["index"], what="file page")[1]
-        return None
+    def page_resolver(obj):
+        # Chain order is newest first. Resolve each page key against the newest
+        # exact mapping and newest barrier at or below it once, rather than
+        # rescanning the whole chain for every page of a large file.
+        mappings = {}
+        barriers = []
+        for order, record in enumerate(records):
+            if record["object"] != obj:
+                continue
+            if record["tag"] == 3:
+                if record["key"] not in mappings:
+                    mappings[record["key"]] = (order, record["blob"], record["index"])
+            elif record["tag"] == 4:
+                barriers.append((record["key"], order))
+        barriers.sort()
+        barrier_keys = [key for key, _ in barriers]
+        newest_barrier = []
+        best = None
+        for _, order in barriers:
+            best = order if best is None or order < best else best
+            newest_barrier.append(best)
 
+        def page(i):
+            barrier_order = None
+            at = bisect_right(barrier_keys, i) - 1
+            if at >= 0:
+                barrier_order = newest_barrier[at]
+            found = mappings.get(i)
+            if found is None or (barrier_order is not None and barrier_order < found[0]):
+                return None
+            return image.deref(found[1], before=found[2], what="file page")[1]
+        return page
+
+    resolvers = {}
     report = []
     for e in json.load(open(a.expect)):
         node = 1
@@ -362,15 +389,26 @@ def cmd_check(a):
         if kind != e["kind"]:
             raise SystemExit(f"{e['path']}: kind {kind}")
         length = ino["value"]
-        if kind == "file":
-            data = b"".join(page(node, i) or bytes(SECTOR) for i in range((length + SECTOR - 1) // SECTOR))
-            data = data[:length]
-        elif kind == "symlink":
-            data = image.deref(ino["blob"], before=ino["index"], what="link target")[1][:length]
-        else:
-            data = b""
-        if "sha256" in e and hashlib.sha256(data).hexdigest() != e["sha256"]:
-            raise SystemExit(f"{e['path']}: content differs")
+        if "sha256" in e:
+            digest = hashlib.sha256()
+            if kind == "file":
+                # Hash the logical byte stream without joining it first: a
+                # sparse file can be far larger than the checker machine's
+                # memory even when its referenced pages are few.
+                remaining = length
+                page_index = 0
+                zeros = bytes(SECTOR)
+                page = resolvers.setdefault(node, page_resolver(node))
+                while remaining:
+                    count = min(SECTOR, remaining)
+                    digest.update((page(page_index) or zeros)[:count])
+                    remaining -= count
+                    page_index += 1
+            elif kind == "symlink":
+                data = image.deref(ino["blob"], before=ino["index"], what="link target")[1][:length]
+                digest.update(data)
+            if digest.hexdigest() != e["sha256"]:
+                raise SystemExit(f"{e['path']}: content differs")
         report.append({"path": e["path"], "kind": kind, "length": length})
     print(json.dumps({"generation": gen, "tail": tail, "records": len(records), "checked": report}))
 

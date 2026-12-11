@@ -367,6 +367,108 @@ private final class Guest {
   #expect(guest.registers()[0] == 0x2345_6789)
 }
 
+@Test func svmDeviceCompareCompletesIntoFlagsWithoutARegisterTarget() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    // cmp [rbx], eax. In the SVM spill image r[0] is RBX; RAX lives in
+    // the VMCB and is imported before the exit is decoded.
+    r[0] = 0xd000_0010
+    replay.write(VMCB.rax, UInt64(1))
+    replay.fetched([0x39, 0x03])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 0, info2: 0xd000_0010, step: 2)
+  }
+
+  let record = try guest.exit()
+  #expect(record.reason == .mmio && !record.write)
+  #expect(record.address == 0xd000_0010 && record.width == 4)
+  #expect(record.registerIndex == x64MMIONoTargetRegister)
+  #expect(guest.cpus[0].pc == 0x1000 && guest.cpus[0].flags == 2)
+
+  let supplied = guest.cpus[0].completion.supply(0)
+  #expect(supplied)
+  _ = guest.run()
+  // 0 - 1 in thirty-two bits sets CF, PF, AF and SF. No GPR changes.
+  #expect(guest.cpus[0].flags == 2 | 1 | 4 | 0x10 | 0x80)
+  #expect(guest.registers()[0] == 1 && guest.cpus[0].pc == 0x1002)
+}
+
+@Test func svmDeviceMemorySourceAdcUsesFaultTimeCarryAndCompletesExactly() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    // adc eax, [rbx]. In the SVM spill image r[0] is RBX; RAX is imported
+    // from the VMCB before decode.
+    r[0] = 0xd000_0010
+    replay.write(VMCB.rax, UInt64(0xffff_ffff_ffff_ffff))
+    // Hardware execution after entry has put CF into the VMCB flags image;
+    // the vCPU mirror still holds the older stopped image without it.
+    replay.write(VMCB.rflags, UInt64(3))
+    replay.fetched([0x13, 0x03])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 0, info2: 0xd000_0010, step: 2)
+  }
+
+  let record = try guest.exit()
+  #expect(record.reason == .mmio && !record.write && record.registerIndex == 0)
+  #expect(guest.registers()[0] == 0xffff_ffff_ffff_ffff)
+  #expect(guest.cpus[0].pc == 0x1000 && guest.cpus[0].flags == 3)
+
+  let supplied = guest.cpus[0].completion.supply(0)
+  #expect(supplied)
+  _ = guest.run()
+  #expect(guest.registers()[0] == 0)
+  #expect(guest.cpus[0].flags == 0x57 && guest.cpus[0].pc == 0x1002)
+}
+
+@Test func svmDeviceMemoryDestinationAddExitsReadThenWriteBeforeRetiring() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    // add [rbx], eax. In the SVM spill image r[0] is RBX; RAX is imported
+    // from the VMCB before decode.
+    r[0] = 0xd000_0010
+    replay.write(VMCB.rax, UInt64(5))
+    replay.fetched([0x01, 0x03])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 2, info2: 0xd000_0010, step: 2)
+  }
+
+  let read = try guest.exit()
+  #expect(read.reason == .mmio && !read.write)
+  #expect(read.address == 0xd000_0010 && read.width == 4)
+  #expect(read.registerIndex == x64MMIONoTargetRegister)
+  #expect(guest.cpus[0].pc == 0x1000 && guest.cpus[0].flags == 2)
+
+  let supplied = guest.cpus[0].completion.supply(7)
+  #expect(supplied)
+  let write = try guest.exit()
+  #expect(write.reason == .mmio && write.write)
+  #expect(write.address == read.address && write.width == 4 && write.data == 12)
+  #expect(write.registerIndex == x64MMIONoTargetRegister)
+  #expect(guest.cpus[0].pc == 0x1000 && guest.cpus[0].flags == 2)
+
+  _ = guest.run()
+  #expect(guest.cpus[0].flags == 2 | 4)
+  #expect(guest.cpus[0].pc == 0x1002 && guest.registers()[0] == 5)
+}
+
 @Test func svmControlRegistersFollowTheMachinePolicy() throws {
   let guest = try Guest()
   // MOV CR4, RAX with CR4.PAE set, which the machine offers.

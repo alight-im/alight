@@ -38,6 +38,7 @@ struct SCMIPlatform: Sendable {
   enum Common {
     static let version: UInt8 = 0x0
     static let attributes: UInt8 = 0x1
+    static let negotiate: UInt8 = 0x10
   }
   enum Base {
     static let vendor: UInt8 = 0x3
@@ -62,8 +63,23 @@ struct SCMIPlatform: Sendable {
     static let rateGet: UInt8 = 0x6
     static let configSet: UInt8 = 0x7
     static let nameGet: UInt8 = 0x8
+    static let configGet: UInt8 = 0xb
+    static let possibleParentsGet: UInt8 = 0xc
+    static let parentSet: UInt8 = 0xd
+    static let parentGet: UInt8 = 0xe
+    static let permissionsGet: UInt8 = 0xf
     static let enabled: UInt32 = 1 << 0
+    static let restricted: UInt32 = 1 << 1
+    static let extendedConfiguration: UInt32 = 1 << 27
+    static let parentClock: UInt32 = 1 << 28
     static let extendedName: UInt32 = 1 << 29
+    static let unchanged: UInt32 = 3
+    static let dutyCycleType: UInt32 = 1
+    static let permissionState: UInt32 = 1 << 31
+    static let permissionParent: UInt32 = 1 << 30
+    static let permissionRate: UInt32 = 1 << 29
+    static let permissionMask: UInt32 = 0xe000_0000
+    static let attributesReserved: UInt32 = 0x07ff_fffc
   }
   enum Reset {
     static let attributes: UInt8 = 0x3
@@ -167,6 +183,13 @@ struct SCMIPlatform: Sendable {
     let powerScale: PerformancePowerScale
   }
 
+  /// The control restrictions discovered for one clock. `permissions` is
+  /// nil when the wire gives no restriction evidence; the struct itself is
+  /// still cached so the absence is not asked for again.
+  struct ClockControlEvidence: Sendable {
+    var permissions: ClockPermissions?
+  }
+
   struct PerformanceDomainWireDescription: Equatable, Sendable {
     var indexing: Bool
     var canSetLevel: Bool
@@ -204,6 +227,11 @@ struct SCMIPlatform: Sendable {
   /// Protocols the platform lists and then would not describe.
   let unusable: [UInt8]
   private var clockDescriptions: [Int: ClockDescription] = [:]
+  /// Whether each clock's immutable attributes carry the version-3 extended
+  /// configuration bit. The bit means the configuration commands exist, not
+  /// necessarily that their duty-cycle type does.
+  private var clockExtendedConfigurations: [Int: Bool] = [:]
+  private var clockControlEvidence: [Int: ClockControlEvidence] = [:]
   private var regulatorDescriptions: [Int: RegulatorDescription] = [:]
   private var resetDescriptions: [Int: ResetDescription] = [:]
   private var domainDescriptions: [Int: PowerDomainDescription] = [:]
@@ -239,15 +267,31 @@ struct SCMIPlatform: Sendable {
   private var pinHolders: [Int: Int] = [:]
   private var selectedPinStates: Set<Int> = []
 
+  /// The protocol version commands after this point comply with. A
+  /// platform at the same or an older major is already speaking a wire the
+  /// driver knows. One at a newer major is asked to negotiate down to the
+  /// newest version implemented here; without that successful negotiation
+  /// its possibly incompatible wire is not used.
+  private static func negotiatedVersion(
+    _ channel: inout SCMIChannel, _ id: UInt8, reported: UInt32, newestMajor: UInt16
+  ) throws(DriverError) -> UInt32 {
+    let major = UInt16(reported >> 16)
+    guard major != 0 else { throw .hardware(reported, "the platform's protocol version is zero") }
+    guard major > newestMajor else { return reported }
+    let version = UInt32(newestMajor) << 16
+    _ = try channel.call(id, Common.negotiate, [version], "negotiating a protocol's version")
+    return version
+  }
+
   /// Asks the platform what it is. A platform whose base protocol is not
   /// one this driver knows is `unsupported`.
   init(channel: SCMIChannel) throws(DriverError) {
     var channel = channel
     let base = SCMIProtocolID.base
-    baseVersion = try channel.call(base, Common.version, atLeast: 1, "the base protocol")[0]
-    guard (1...2).contains(baseVersion >> 16) else {
-      throw .unsupported("SCMI base protocol version \(baseVersion >> 16).\(baseVersion & 0xffff)")
-    }
+    let reportedBaseVersion = try channel.call(
+      base, Common.version, atLeast: 1, "the base protocol")[0]
+    baseVersion = try SCMIPlatform.negotiatedVersion(
+      &channel, base, reported: reportedBaseVersion, newestMajor: 2)
     let attributes = try channel.call(base, Common.attributes, atLeast: 1, "the base protocol")[0]
     let listed = Int(attributes & 0xff)
     let vendor = scmiName(
@@ -285,10 +329,12 @@ struct SCMIPlatform: Sendable {
       protocols: protocols)
 
     var unusable: [UInt8] = []
-    func family(_ id: UInt8) throws(DriverError) -> Family? {
+    func family(_ id: UInt8, newestMajor: UInt16) throws(DriverError) -> Family? {
       guard protocols.contains(id) else { return nil }
       do throws(DriverError) {
-        let version = try channel.call(id, Common.version, atLeast: 1, "a protocol's version")[0]
+        let reported = try channel.call(id, Common.version, atLeast: 1, "a protocol's version")[0]
+        let version = try SCMIPlatform.negotiatedVersion(
+          &channel, id, reported: reported, newestMajor: newestMajor)
         let attributes = try channel.call(
           id, Common.attributes, atLeast: 1, "a protocol's attributes")[0]
         return Family(major: UInt16(version >> 16), count: Int(attributes & 0xffff))
@@ -300,14 +346,17 @@ struct SCMIPlatform: Sendable {
         return nil
       }
     }
-    clocks = try family(SCMIProtocolID.clock)
-    regulators = try family(SCMIProtocolID.voltage)
-    resets = try family(SCMIProtocolID.reset)
-    domains = try family(SCMIProtocolID.powerDomain)
+    clocks = try family(SCMIProtocolID.clock, newestMajor: 3)
+    regulators = try family(SCMIProtocolID.voltage, newestMajor: 2)
+    resets = try family(SCMIProtocolID.reset, newestMajor: 3)
+    domains = try family(SCMIProtocolID.powerDomain, newestMajor: 3)
     if protocols.contains(SCMIProtocolID.pinControl) {
       do throws(DriverError) {
-        let version = try channel.call(
+        let reported = try channel.call(
           SCMIProtocolID.pinControl, Common.version, atLeast: 1, "a protocol's version")[0]
+        let version = try SCMIPlatform.negotiatedVersion(
+          &channel, SCMIProtocolID.pinControl, reported: reported, newestMajor: 1)
+        let major = UInt16(version >> 16)
         let attributes = try channel.call(
           SCMIProtocolID.pinControl, Common.attributes, atLeast: 2,
           "the pin-control protocol's attributes")
@@ -316,7 +365,7 @@ struct SCMIPlatform: Sendable {
           throw .hardware(attributes[0], "the platform describes no pins")
         }
         pinControl = PinResources(
-          major: UInt16(version >> 16), pinCount: pinCount,
+          major: major, pinCount: pinCount,
           groupCount: Int(attributes[0] >> 16), functionCount: Int(attributes[1] & 0xffff))
       } catch {
         if error == .deviceRemoved || error == .deviceNotResponding { throw error }
@@ -329,8 +378,11 @@ struct SCMIPlatform: Sendable {
     }
     if protocols.contains(SCMIProtocolID.performance) {
       do throws(DriverError) {
-        let version = try channel.call(
+        let reported = try channel.call(
           SCMIProtocolID.performance, Common.version, atLeast: 1, "a protocol's version")[0]
+        let version = try SCMIPlatform.negotiatedVersion(
+          &channel, SCMIProtocolID.performance, reported: reported, newestMajor: 4)
+        let major = UInt16(version >> 16)
         let attributes = try channel.call(
           SCMIProtocolID.performance, Common.attributes, atLeast: 1,
           "the performance protocol's attributes")
@@ -342,7 +394,6 @@ struct SCMIPlatform: Sendable {
         // says so (the microwatt bit exists from version 3); otherwise the
         // costs order the levels without measuring anything.
         let flags = attributes[0] >> 16
-        let major = UInt16(version >> 16)
         let powerScale: PerformancePowerScale
         if flags & 1 != 0 {
           powerScale = .milliwatts
@@ -361,15 +412,17 @@ struct SCMIPlatform: Sendable {
     } else {
       performance = nil
     }
-    sensors = try family(SCMIProtocolID.sensor)
-    powercap = try family(SCMIProtocolID.powercap)
+    sensors = try family(SCMIProtocolID.sensor, newestMajor: 3)
+    powercap = try family(SCMIProtocolID.powercap, newestMajor: 3)
     // The system-power protocol controls the one system rather than
     // numbered resources: its attributes answer is reserved, so only the
     // version is evidence.
     if protocols.contains(SCMIProtocolID.systemPower) {
       do throws(DriverError) {
-        let version = try channel.call(
+        let reported = try channel.call(
           SCMIProtocolID.systemPower, Common.version, atLeast: 1, "a protocol's version")[0]
+        let version = try SCMIPlatform.negotiatedVersion(
+          &channel, SCMIProtocolID.systemPower, reported: reported, newestMajor: 2)
         systemPower = Family(major: UInt16(version >> 16), count: 0)
       } catch {
         if error == .deviceRemoved || error == .deviceNotResponding { throw error }
@@ -453,11 +506,90 @@ struct SCMIPlatform: Sendable {
 
   // MARK: Clocks
 
+  /// The platform's list of parents a clock may be given. The clock
+  /// protocol's pagination is not the rates and levels list's: the count
+  /// is the low byte and the remainder the high one.
+  private mutating func clockPossibleParents(
+    _ id: UInt32, clockCount: UInt32
+  ) throws(DriverError) -> [Int] {
+    var parents: [Int] = []
+    var left: Int?
+    while true {
+      let answer = try channel.call(
+        SCMIProtocolID.clock, Clock.possibleParentsGet, [id, UInt32(parents.count)],
+        atLeast: 1, "a clock's possible parents")
+      let flags = answer[0]
+      let count = Int(flags & 0xff)
+      let remaining = Int(flags >> 24)
+      guard flags & 0x00ff_ff00 == 0 else {
+        throw .hardware(flags, "the platform's possible-parent flags are reserved")
+      }
+      guard answer.count - 1 >= count else {
+        throw .hardware(flags, "the platform's answer to a clock's possible parents is short")
+      }
+      if let left, count == 0 || remaining != left - count {
+        throw .hardware(flags, "the platform's possible clock parents do not add up")
+      }
+      for word in answer[1...].prefix(count) {
+        guard word < clockCount else {
+          throw .hardware(word, "the platform's possible clock parent is not a clock")
+        }
+        parents.append(Int(word))
+      }
+      if remaining == 0 { break }
+      guard count > 0 else {
+        throw .hardware(flags, "the platform's possible clock parents never end")
+      }
+      left = remaining
+    }
+    // The protocol orders the identifiers; a platform that does not is a
+    // benign firmware quirk because ordering carries no meaning of its own.
+    return parents.sorted()
+  }
+
+  /// The control restrictions the platform publishes for a clock, asked
+  /// once because they are immutable. A clock without the restricted bit is
+  /// deliberately not shown as unrestricted: the specification uses that
+  /// state for restrictions that cannot be discovered too.
+  private mutating func clockPermissions(
+    _ clock: Int, id: UInt32, attributes: UInt32? = nil
+  ) throws(DriverError) -> ClockPermissions? {
+    if let known = clockControlEvidence[clock] { return known.permissions }
+    let wire: UInt32
+    if let attributes {
+      wire = attributes
+    } else {
+      wire = try channel.call(
+        SCMIProtocolID.clock, Clock.attributes, [id], atLeast: 1, "a clock")[0]
+    }
+    var permissions: ClockPermissions?
+    if clocks!.major >= 3, wire & Clock.restricted != 0 {
+      let answer = try channel.call(
+        SCMIProtocolID.clock, Clock.permissionsGet, [id], atLeast: 1,
+        "a clock's permissions")
+      guard answer[0] & ~Clock.permissionMask == 0 else {
+        throw .hardware(answer[0], "the platform's clock permissions are reserved")
+      }
+      permissions = ClockPermissions(
+        canSetEnabled: answer[0] & Clock.permissionState != 0,
+        canSetRate: answer[0] & Clock.permissionRate != 0,
+        canSetParent: answer[0] & Clock.permissionParent != 0)
+    }
+    clockControlEvidence[clock] = ClockControlEvidence(permissions: permissions)
+    return permissions
+  }
+
   mutating func describe(clock: Int) throws(DriverError) -> ClockDescription {
     let id = try resource(clocks, clock, "clock")
     if let known = clockDescriptions[clock] { return known }
     let protocolID = SCMIProtocolID.clock
-    let answer = try channel.call(protocolID, Clock.attributes, [id], atLeast: 5, "a clock")
+    let answer = try channel.call(
+      protocolID, Clock.attributes, [id], atLeast: clocks!.major >= 2 ? 6 : 5, "a clock")
+    if clocks!.major >= 3 {
+      guard answer[0] & Clock.attributesReserved == 0 else {
+        throw .hardware(answer[0], "the platform's clock attributes are reserved")
+      }
+    }
     let name = try name(
       protocolID, id, short: answer[1..<5],
       extended: answer[0] & Clock.extendedName != 0 && clocks!.major >= 2, command: Clock.nameGet)
@@ -473,7 +605,17 @@ struct SCMIPlatform: Sendable {
     } else {
       rates = .discrete(Array(Set(values)).sorted())
     }
-    let description = ClockDescription(name: name, rates: rates)
+    clockExtendedConfigurations[clock] =
+      answer[0] & Clock.extendedConfiguration != 0 && clocks!.major >= 3
+    var possibleParents: [Int]?
+    if answer[0] & Clock.parentClock != 0, clocks!.major >= 3 {
+      possibleParents = try clockPossibleParents(id, clockCount: UInt32(clocks!.count))
+    }
+    let permissions = try clockPermissions(clock, id: id, attributes: answer[0])
+    let enableDelay = clocks!.major >= 2 && answer[5] != 0 ? answer[5] : nil
+    let description = ClockDescription(
+      name: name, rates: rates, enableDelayMicroseconds: enableDelay,
+      possibleParents: possibleParents, permissions: permissions)
     clockDescriptions[clock] = description
     return description
   }
@@ -487,6 +629,9 @@ struct SCMIPlatform: Sendable {
 
   mutating func setEnabled(clock: Int, _ enabled: Bool) throws(DriverError) {
     let id = try resource(clocks, clock, "clock")
+    if let permissions = try clockPermissions(clock, id: id), !permissions.canSetEnabled {
+      throw .unsupported("the clock's enable state cannot be set")
+    }
     // From version 3 the command also carries a vendor's setting, which
     // is left alone.
     let parameters: [UInt32] =
@@ -507,6 +652,9 @@ struct SCMIPlatform: Sendable {
     clock: Int, hertz: UInt64, rounding: ClockRounding
   ) throws(DriverError) -> UInt64 {
     let id = try resource(clocks, clock, "clock")
+    if let permissions = try clockPermissions(clock, id: id), !permissions.canSetRate {
+      throw .unsupported("the clock's rate cannot be set")
+    }
     let round: UInt32
     switch rounding {
     case .down: round = 0
@@ -518,6 +666,94 @@ struct SCMIPlatform: Sendable {
       [round << 2, id, UInt32(truncatingIfNeeded: hertz), UInt32(truncatingIfNeeded: hertz >> 32)],
       "setting a clock's rate")
     return try rate(clock: clock)
+  }
+
+  mutating func parent(clock: Int) throws(DriverError) -> Int {
+    let id = try resource(clocks, clock, "clock")
+    let description = try describe(clock: clock)
+    guard let possibleParents = description.possibleParents else {
+      throw .unsupported("the platform exposes no parent topology for the clock")
+    }
+    guard !possibleParents.isEmpty else { throw .unsupported("the clock has no possible parent") }
+    let answer = try channel.call(
+      SCMIProtocolID.clock, Clock.parentGet, [id], atLeast: 1, "a clock's parent")
+    guard answer[0] < UInt32(clocks!.count) else {
+      throw .hardware(answer[0], "the platform's clock parent is not a clock")
+    }
+    let parent = Int(answer[0])
+    guard possibleParents.contains(parent) else {
+      throw .hardware(answer[0], "the platform's clock parent is not one it describes")
+    }
+    return parent
+  }
+
+  mutating func setParent(clock: Int, parent: Int) throws(DriverError) {
+    let id = try resource(clocks, clock, "clock")
+    let description = try describe(clock: clock)
+    guard let possibleParents = description.possibleParents else {
+      throw .unsupported("the platform exposes no parent topology for the clock")
+    }
+    guard !possibleParents.isEmpty else { throw .unsupported("the clock has no possible parent") }
+    if let permissions = try clockPermissions(clock, id: id), !permissions.canSetParent {
+      throw .unsupported("the clock's parent cannot be set")
+    }
+    guard parent >= 0, parent < clocks!.count, possibleParents.contains(parent) else {
+      throw .invalidRequest("the clock cannot have that parent")
+    }
+    _ = try channel.call(
+      SCMIProtocolID.clock, Clock.parentSet, [id, UInt32(parent)], "setting a clock's parent")
+  }
+
+  mutating func dutyCycle(clock: Int) throws(DriverError) -> UInt32 {
+    let id = try resource(clocks, clock, "clock")
+    _ = try describe(clock: clock)
+    guard clockExtendedConfigurations[clock] == true else {
+      throw .unsupported("the clock has no extended configuration")
+    }
+    let answer: [UInt32]
+    do throws(DriverError) {
+      answer = try channel.call(
+        SCMIProtocolID.clock, Clock.configGet, [id, Clock.dutyCycleType], atLeast: 3,
+        "a clock's duty cycle")
+    } catch {
+      // The type is the only variable part of the request, so refusing the
+      // request means this clock has no duty-cycle configuration.
+      if case .invalidRequest = error {
+        throw .unsupported("the clock has no duty-cycle configuration")
+      }
+      throw error
+    }
+    guard answer[0] == 0 else {
+      throw .hardware(answer[0], "the platform's duty-cycle attributes are reserved")
+    }
+    guard answer[1] & ~Clock.enabled == 0 else {
+      throw .hardware(answer[1], "the platform's clock configuration is reserved")
+    }
+    guard answer[2] <= 100 else {
+      throw .hardware(answer[2], "the platform's clock duty cycle is not a percentage")
+    }
+    return answer[2]
+  }
+
+  mutating func setDutyCycle(clock: Int, percent: UInt32) throws(DriverError) {
+    let id = try resource(clocks, clock, "clock")
+    guard percent <= 100 else { throw .invalidRequest("a duty cycle is a percentage") }
+    _ = try describe(clock: clock)
+    guard clockExtendedConfigurations[clock] == true else {
+      throw .unsupported("the clock has no extended configuration")
+    }
+    do throws(DriverError) {
+      _ = try channel.call(
+        SCMIProtocolID.clock, Clock.configSet,
+        [id, Clock.dutyCycleType << 16 | Clock.unchanged, percent], "setting a clock's duty cycle")
+    } catch {
+      // Every integer percentage is a valid value for the protocol's duty
+      // type, so refusing one means the clock has no such configuration.
+      if case .invalidRequest = error {
+        throw .unsupported("the clock has no duty-cycle configuration")
+      }
+      throw error
+    }
   }
 
   // MARK: Regulators

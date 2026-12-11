@@ -172,11 +172,33 @@ public enum RVRunOutcome {
 /// value zero; CSRRW writes the source through an all-ones mask.
 private struct RVCSRAccess {
   let csr: UInt64
+  let kind: UInt64
   let destination: Int
+  let sourceSelector: UInt64
   let value: UInt64
   let mask: UInt64
 
   var writes: Bool { mask != 0 }
+
+  /// True when the architectural instruction has both a CSR read the machine
+  /// owner must observe and a CSR write. CSRRW needs the read whenever its
+  /// destination is architectural state; CSRRS/CSRRC additionally need it
+  /// to compute the write even when the destination is x0.
+  var needsReadWriteComposition: Bool {
+    writes && (destination != 0 || kind & 3 != 1)
+  }
+
+  /// The register word of the write half of a composed access. It names a
+  /// register only when the emitted datum is exactly that register's value
+  /// (the CSRRW register form). Immediate forms have no source register, and
+  /// a computed set/clear datum is no longer the source register's value.
+  var writeRegisterIndex: UInt64 {
+    kind & 3 == 1 && kind < 5 ? sourceSelector : 0
+  }
+
+  func writeValue(readValue: UInt64) -> UInt64 {
+    (readValue & ~mask) | (value & mask)
+  }
 
   static func decode(_ instruction: UInt64, readGPR: (UInt64) -> UInt64) -> RVCSRAccess? {
     guard instruction >> 32 == 0, instruction & 0x7f == 0x73 else { return nil }
@@ -199,7 +221,9 @@ private struct RVCSRAccess {
       value = 0
       mask = source
     }
-    return RVCSRAccess(csr: csr, destination: destination, value: value, mask: mask)
+    return RVCSRAccess(
+      csr: csr, kind: kind, destination: destination, sourceSelector: sourceSelector,
+      value: value, mask: mask)
   }
 }
 
@@ -232,6 +256,11 @@ public struct RVGuestCpu {
 
   private var access: RVMMIOAccess?
   private var systemRegisterTarget: Int?
+  /// The delegated CSR operation currently split into its two ordered
+  /// system-register effects. `readValue` is present after the machine owner
+  /// has answered the read and before the write half has completed.
+  private var systemRegisterOperation: RVCSRAccess?
+  private var systemRegisterReadValue: UInt64?
   private var interruptSelector: UInt64 = 0
   private var timerLine = false
   private var stealTimeRecord: UInt64?
@@ -341,6 +370,8 @@ public struct RVGuestCpu {
     completion.redirected()
     access = nil
     systemRegisterTarget = nil
+    systemRegisterOperation = nil
+    systemRegisterReadValue = nil
     return true
   }
 
@@ -629,6 +660,24 @@ public struct RVGuestCpu {
       }
     }
 
+    // A delegated CSR operation with both halves is two system-register
+    // effects, not one exceptional access. Report the read first and keep the
+    // decoded instruction in pinned vCPU state; the read completion produces
+    // the ordered write exit before the instruction may retire.
+    if cause == 22, p.read(RVHypervisorField.hstatus) & 0x180 == 0x180,
+      pc & 1 == 0, pc <= UInt64.max - 4,
+      let instruction = trappedInstruction,
+      let operation = RVCSRAccess.decode(instruction, readGPR: { register($0) }),
+      !Self.kernelCSR(operation.csr), operation.needsReadWriteComposition
+    {
+      systemRegisterOperation = operation
+      systemRegisterReadValue = nil
+      let record = ExitRecord(
+        reason: .systemRegister, address: operation.csr, width: 8, write: false,
+        data: 0, registerIndex: UInt64(operation.destination))
+      return .exit(record, length: 4)
+    }
+
     if cause == 22,
       let instruction = trappedInstruction,
       let operation = RVCSRAccess.decode(instruction, readGPR: { register($0) }),
@@ -707,10 +756,44 @@ public struct RVGuestCpu {
     guard !failed else { return .failed }
     switch completion.resume() {
     case .incomplete: return .incomplete
-    case .enter: break
+    case .enter:
+      // A machine-owner redirect can consume the completion outside this
+      // type. In that case the split CSR operation is abandoned with the
+      // old guest context rather than being allowed to leak into the new one.
+      systemRegisterOperation = nil
+      systemRegisterReadValue = nil
     case .advance(let length):
+      if let operation = systemRegisterOperation {
+        guard let readValue = systemRegisterReadValue else {
+          failed = true
+          return .failed
+        }
+        // The read and write have both been observed in order. Only now does
+        // the architectural destination receive the old CSR value; retiring
+        // it earlier would expose a half-completed instruction in stopped
+        // integer state.
+        setRegister(UInt64(operation.destination), readValue)
+        systemRegisterOperation = nil
+        systemRegisterReadValue = nil
+      }
       if length != 0 { advance(UInt64(length)) }
     case .load(let value, let length):
+      if let operation = systemRegisterOperation {
+        guard access == nil, systemRegisterTarget == nil, systemRegisterReadValue == nil else {
+          failed = true
+          return .failed
+        }
+        systemRegisterReadValue = value
+        let record = ExitRecord(
+          reason: .systemRegister, address: operation.csr, width: 8, write: true,
+          data: operation.writeValue(readValue: value),
+          registerIndex: operation.writeRegisterIndex)
+        // The same instruction length retires after the write half. Until
+        // then the program counter remains on the CSR instruction and its
+        // destination register has not changed.
+        completion.exited(record, instructionLength: length)
+        return .exit(record)
+      }
       if let access {
         access.completeLoad(value) { register, word in
           setRegister(register, word)

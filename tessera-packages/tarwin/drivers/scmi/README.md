@@ -34,7 +34,11 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 - `SCMIPlatform` is the protocols: base (what the platform is and which
   protocols it has), clock, voltage domain, reset domain, power domain,
   pin control, performance and sensors, in the versions of SCMI 1.0 to 4.0.
-  Operations are small,
+  A protocol whose major version is newer than the specification version
+  implemented here is first asked to negotiate down to the implemented
+  major; without that successful negotiation it is left out rather than
+  used best-effort, because a different major may have changed even
+  long-standing commands. Operations are small,
   bounded command sequences rather than scans of every resource. What a
   resource is (its name, long names included, its rates, levels or pin
   associations, which may come in several answers) is asked when first
@@ -56,12 +60,39 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   the domain's table does not hold is refused before the platform is
   asked; a repeated table entry is a benign firmware quirk only while
   both copies agree.
+  A clock whose attributes carry the version-3 parent-topology bit has its
+  possible-parent list read once with the rates, however many answers the
+  list takes. A parent outside the platform's clocks, a current parent the
+  list does not contain or a list that does not make progress is malformed
+  firmware evidence. The family answers the current parent and changes it
+  through the parent commands; a parent the discovered list does not hold
+  is refused before the platform is asked. The version-2 enable-delay word
+  is published when nonzero, and version-3 restricted clocks have their
+  exact control permissions read once; a setting the platform says this
+  system may not control is refused before the platform is asked. The
+  absence of the restricted bit is kept as no evidence because the wire
+  uses it both for unrestricted clocks and for restrictions that cannot
+  be discovered. A clock whose attributes carry the version-3
+  extended-configuration bit may have the specification's duty-cycle
+  type; the family reads and sets it as a percentage while the clock's
+  enable state is left unchanged. A percentage above 100 is refused
+  before the platform is asked, and one the platform reports is malformed
+  evidence.
   Powercap domains cross the channel as their attributes publish them:
-  the cap bounds, averaging-interval bounds, power unit and parent are
+  the cap bounds, measurement-interval bounds, power unit and parent are
   immutable discovery evidence asked once, a cap or interval outside the
   described bounds is refused before the platform is asked, and a domain
   without the monitoring bit is never measured because its answer would
-  be noise. The system-power protocol controls the one system rather
+  be noise. Protocol version 2's one power averaging interval is reported
+  as both the measurement interval and the enforcement interval because
+  that is what the wire means. Version 3 separates the measurement
+  averaging interval from each limit's capping averaging interval. A
+  domain with concurrent power capping has its CPL descriptors walked
+  however many answers they take; their identifiers, count, bounds and
+  CPL0 agreement with the domain attributes are checked, and operations
+  carry the exact CPL identifier. Cap zero disables a limit as the
+  protocol defines, rather than being rejected merely because it is below
+  the configurable range. The system-power protocol controls the one system rather
   than numbered resources: power-up is evidence the platform reports,
   never a transition a running system can ask for, and a state outside
   the specification's values is refused before the wire in one direction
@@ -102,10 +133,15 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
 ## Evidence
 
 `tests/SCMITests` runs the driver on the model: `FamilyTests` the original
-six families, with a seeded run of every operation checked against what the
-test keeps; `SystemPowerCapTests` the system-power transitions and powercap
-domains, their exact wire forms, refusals before the platform is asked and
-one-command operation costs; `SensorTests` sparse sensor identifiers, exact
+six families, including paginated clock-parent topology, exact parent
+operations, clock enable delays and restricted-control permissions, exact
+duty-cycle configuration and malformed clock evidence, with a seeded run
+of every operation checked against what the test keeps;
+`SystemPowerCapTests` the system-power transitions and powercap domains,
+their exact wire forms, version 2 power-averaging behavior, version 3
+measurement/capping interval separation, paginated concurrent power
+limits, refusals before the platform is asked and one-command operation
+costs; `SensorTests` sparse sensor identifiers, exact
 measurement representation, scalar and multi-axis readings, timestamps,
 configuration, trip points, version 2 behavior and malformed inventory
 evidence;
@@ -125,11 +161,11 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 - Delayed responses and notifications, which need the platform's own
   channel to the agent: commands are the synchronous ones, and a power
   domain the platform only changes after answering is `unsupported`.
-- Other transports (virtio, OP-TEE, ACPI PCC), per-protocol channels,
-  and a clock's parents and duty cycle. The performance protocol's
-  fastchannels, its statistics region and its change notifications, and
-  the powercap protocol's fastchannels and change notifications: levels,
-  limits, caps and intervals cross the channel as commands.
+- Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
+- The performance protocol's fastchannels, its statistics region and its
+  change notifications, and the powercap protocol's fastchannels and change
+  notifications: levels, limits, caps and intervals cross the channel as
+  commands.
 - A conformer of `SCMIEnvironment`, and the manager code that maps a
   device's `clocks`, `resets`, `power-domains`, `pinctrl-N` and supply
   properties onto these families: the driver runtime does not exist yet.

@@ -188,6 +188,12 @@ public struct SVMGuestCpu {
   private var lastTimer: UInt64 = 0
   private var timerStarted = false
   private var access: X64MMIOAccess?
+  /// A device memory-source arithmetic read whose result is a register
+  /// write, RFLAGS or both.
+  private var readOperation: X64MMIOReadOperation?
+  /// A device memory-destination arithmetic instruction split into its
+  /// ordered read and write exits.
+  private var modifyOperation: X64MMIOMemoryModifyOperation?
   private var portWidth: UInt8 = 0
   /// A pending event in the VMX interruption-information packing of set 4;
   /// the SVM injection encoding is one shift away.
@@ -414,6 +420,8 @@ public struct SVMGuestCpu {
     systemDirty = true
     completion.redirected()
     access = nil
+    readOperation = nil
+    modifyOperation = nil
     event = 0
     kicked = false
     halted = false
@@ -508,6 +516,8 @@ public struct SVMGuestCpu {
     clockOrigin = words[R.clockOrigin]
     completion.redirected()
     access = nil
+    readOperation = nil
+    modifyOperation = nil
   }
 
   /// Resume the steal-time account from a restored guest record. Called by
@@ -883,35 +893,101 @@ public struct SVMGuestCpu {
     let local = apic.mode == .xapic && address >> 12 == X64LocalApicRegisters.defaultBase >> 12
     let registers = self.registers
     let vmcbPointer = UnsafeRawPointer(vmcb)
+    let operand16 = !long64 && word(VMCB.cs + 2, as: UInt16.self) >> 10 & 1 == 0
     let decoded = X64MMIOAccess(
       qualification: qualification, guestPhysicalAddress: address,
       instructionLength: nil, longMode: long64,
-      defaultOperand16: !long64 && word(VMCB.cs + 2, as: UInt16.self) >> 10 & 1 == 0,
+      defaultOperand16: operand16,
       readGPR: { registers[Self.slot($0)] },
       fetch: { svmFetchedByte(vmcbPointer, $0) },
       registered: { local || p.isDevice(physical: $0, width: $1) })
-    guard let decoded else { return .exit(fault, length: 0) }
-    let record = decoded.exit(readGPR: { registers[Self.slot($0)] })
+    let operation: X64MMIOReadOperation?
+    let modify: X64MMIOMemoryModifyOperation?
+    if decoded == nil {
+      if qualification & 2 != 0 {
+        operation = nil
+        modify = X64MMIOMemoryModifyOperation(
+          qualification: qualification, guestPhysicalAddress: address,
+          instructionLength: nil, longMode: long64,
+          defaultOperand16: operand16, flags: qword(VMCB.rflags),
+          readGPR: { registers[Self.slot($0)] },
+          fetch: { svmFetchedByte(vmcbPointer, $0) },
+          registered: { local || p.isDevice(physical: $0, width: $1) })
+      } else {
+        operation = X64MMIOReadOperation(
+          qualification: qualification, guestPhysicalAddress: address,
+          instructionLength: nil, longMode: long64,
+          defaultOperand16: operand16, flags: qword(VMCB.rflags),
+          readGPR: { registers[Self.slot($0)] },
+          fetch: { svmFetchedByte(vmcbPointer, $0) },
+          registered: { local || p.isDevice(physical: $0, width: $1) })
+        modify = nil
+      }
+    } else {
+      operation = nil
+      modify = nil
+    }
+    guard decoded != nil || operation != nil || modify != nil else { return .exit(fault, length: 0) }
+
+    let record: ExitRecord
+    let instructionLength: UInt64
+    if let decoded {
+      record = decoded.exit(readGPR: { registers[Self.slot($0)] })
+      instructionLength = decoded.instructionLength
+    } else if let operation {
+      record = operation.exit()
+      instructionLength = operation.instructionLength
+    } else {
+      guard let modify else { return .failed }
+      record = modify.readExit()
+      instructionLength = modify.instructionLength
+    }
     guard local else {
-      access = decoded
-      return .exit(record, length: UInt8(decoded.instructionLength))
+      if let decoded {
+        access = decoded
+      } else if operation != nil {
+        self.readOperation = operation
+      } else {
+        self.modifyOperation = modify
+      }
+      return .exit(record, length: UInt8(instructionLength))
     }
     // The in-kernel APIC answers its own page (HV-024). Its registers are
     // 32 bits wide whatever the access width. A vector-memory move has no
     // scalar data word to answer it with, so it keeps the architectural
     // escape path rather than writing an invented zero.
-    if decoded.vector { return .exit(fault, length: 0) }
-    let offset = address & 0xfff
-    if record.write {
-      let result = bus.access(cpu: cpu) {
-        $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: record.data))
+    if let decoded {
+      if decoded.vector { return .exit(fault, length: 0) }
+      let offset = address & 0xfff
+      if record.write {
+        let result = bus.access(cpu: cpu) {
+          $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: record.data))
+        }
+        if let result { _ = apply(result, &bus, effect) }
+      } else {
+        let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
+        decoded.completeLoad(UInt64(value)) { index, word in
+          registers[Self.slot(index)] = word
+        }
       }
-      if let result { _ = apply(result, &bus, effect) }
-    } else {
-      let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
-      decoded.completeLoad(UInt64(value)) { index, word in
+    } else if let operation {
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: address & 0xfff) } ?? 0
+      flags = operation.completeLoad(UInt64(value), flags: qword(VMCB.rflags)) { index, word in
         registers[Self.slot(index)] = word
       }
+      put(VMCB.rflags, flags | 2)
+    } else if var modify {
+      let offset = address & 0xfff
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
+      modify.completeRead(UInt64(value), flags: qword(VMCB.rflags))
+      guard let write = modify.writeExit() else { return .failed }
+      let result = bus.access(cpu: cpu) {
+        $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: write.data))
+      }
+      if let result { _ = apply(result, &bus, effect) }
+      guard let completedFlags = modify.finish() else { return .failed }
+      flags = completedFlags
+      put(VMCB.rflags, flags | 2)
     }
     advance()
     return .resume
@@ -919,7 +995,8 @@ public struct SVMGuestCpu {
 
   /// Compose one AVIC backing-page access with the software APIC. Trap exits
   /// name a write hardware already committed to the backing page; fault exits
-  /// name a scalar MOV-family access that has not completed. Hardware owns
+  /// name a scalar MOV-family, memory-read arithmetic or memory-destination
+  /// arithmetic access that has not completed. Hardware owns
   /// the backing bytes, but never routing side effects: accepting, EOI,
   /// timer arming and IPI delivery happen exactly once here.
   private mutating func avicUnaccelerated<P: SVMProcessor>(
@@ -955,28 +1032,85 @@ public struct SVMGuestCpu {
 
     let registers = self.registers
     let vmcbPointer = UnsafeRawPointer(vmcb)
+    let accessQualification: UInt64 = write ? (1 << 1 | 1 << 6) : (1 | 1 << 6)
+    let accessAddress = page + UInt64(offset)
+    let operand16 = !long64 && word(VMCB.cs + 2, as: UInt16.self) >> 10 & 1 == 0
     let decoded = X64MMIOAccess(
-      qualification: write ? 1 << 1 | 1 << 6 : 1 | 1 << 6,
-      guestPhysicalAddress: page + UInt64(offset), instructionLength: nil,
+      qualification: accessQualification,
+      guestPhysicalAddress: accessAddress, instructionLength: nil,
       longMode: long64,
-      defaultOperand16: !long64 && word(VMCB.cs + 2, as: UInt16.self) >> 10 & 1 == 0,
+      defaultOperand16: operand16,
       readGPR: { registers[Self.slot($0)] },
       fetch: { svmFetchedByte(vmcbPointer, $0) },
       registered: { _, _ in true })
-    guard let decoded, !decoded.vector,
-      decoded.address >= page, decoded.address + decoded.width <= page + X64AvicBacking.pageBytes
-    else { return .failed }
-    let record = decoded.exit(readGPR: { registers[Self.slot($0)] })
-    if record.write {
-      let result = bus.access(cpu: cpu) {
-        $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: record.data))
+    let operation: X64MMIOReadOperation?
+    let modify: X64MMIOMemoryModifyOperation?
+    if decoded == nil {
+      if write {
+        operation = nil
+        modify = X64MMIOMemoryModifyOperation(
+          qualification: accessQualification,
+          guestPhysicalAddress: accessAddress, instructionLength: nil,
+          longMode: long64,
+          defaultOperand16: operand16, flags: qword(VMCB.rflags),
+          readGPR: { registers[Self.slot($0)] },
+          fetch: { svmFetchedByte(vmcbPointer, $0) },
+          registered: { _, _ in true })
+      } else {
+        operation = X64MMIOReadOperation(
+          qualification: accessQualification,
+          guestPhysicalAddress: accessAddress, instructionLength: nil,
+          longMode: long64,
+          defaultOperand16: operand16, flags: qword(VMCB.rflags),
+          readGPR: { registers[Self.slot($0)] },
+          fetch: { svmFetchedByte(vmcbPointer, $0) },
+          registered: { _, _ in true })
+        modify = nil
       }
-      if let result, !apply(result, &bus, effect) { return .failed }
     } else {
+      operation = nil
+      modify = nil
+    }
+    guard decoded != nil || operation != nil || modify != nil else { return .failed }
+    if let decoded {
+      guard !decoded.vector,
+        decoded.address >= page, decoded.address + decoded.width <= page + X64AvicBacking.pageBytes
+      else { return .failed }
+      let record = decoded.exit(readGPR: { registers[Self.slot($0)] })
+      if record.write {
+        let result = bus.access(cpu: cpu) {
+          $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: record.data))
+        }
+        if let result, !apply(result, &bus, effect) { return .failed }
+      } else {
+        let value = bus.access(cpu: cpu) { $0.readPage(offset: UInt64(offset)) } ?? 0
+        decoded.completeLoad(UInt64(value)) { index, word in
+          registers[Self.slot(index)] = word
+        }
+      }
+    } else if let operation {
+      guard operation.address >= page,
+        operation.address + operation.width <= page + X64AvicBacking.pageBytes
+      else { return .failed }
       let value = bus.access(cpu: cpu) { $0.readPage(offset: UInt64(offset)) } ?? 0
-      decoded.completeLoad(UInt64(value)) { index, word in
+      flags = operation.completeLoad(UInt64(value), flags: qword(VMCB.rflags)) { index, word in
         registers[Self.slot(index)] = word
       }
+      put(VMCB.rflags, flags | 2)
+    } else if var modify {
+      guard modify.address >= page,
+        modify.address + modify.width <= page + X64AvicBacking.pageBytes
+      else { return .failed }
+      let value = bus.access(cpu: cpu) { $0.readPage(offset: UInt64(offset)) } ?? 0
+      modify.completeRead(UInt64(value), flags: qword(VMCB.rflags))
+      guard let computed = modify.writeExit() else { return .failed }
+      let result = bus.access(cpu: cpu) {
+        $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: computed.data))
+      }
+      if let result, !apply(result, &bus, effect) { return .failed }
+      guard let completedFlags = modify.finish() else { return .failed }
+      flags = completedFlags
+      put(VMCB.rflags, flags | 2)
     }
     advance()
     return .resume
@@ -1246,13 +1380,38 @@ public struct SVMGuestCpu {
     switch completion.resume() {
     case .incomplete: return .incomplete
     case .enter: break
-    case .advance: advance()
-    case .load(let value, _):
+    case .advance:
+      if var modify = modifyOperation {
+        guard let completedFlags = modify.finish() else {
+          failed = true
+          return .failed
+        }
+        flags = completedFlags
+        put(VMCB.rflags, flags | 2)
+      }
+      advance()
+    case .load(let value, let length):
+      if var modify = modifyOperation {
+        modify.completeRead(value, flags: flags)
+        guard let record = modify.writeExit() else {
+          failed = true
+          return .failed
+        }
+        modifyOperation = modify
+        completion.exited(record, instructionLength: length)
+        return .exit(record)
+      }
       if let access {
         let registers = self.registers
         access.completeLoad(value) { index, word in
           registers[Self.slot(index)] = word
         }
+      } else if let readOperation {
+        let registers = self.registers
+        flags = readOperation.completeLoad(value, flags: flags) { index, word in
+          registers[Self.slot(index)] = word
+        }
+        put(VMCB.rflags, flags | 2)
       } else {
         // IN: AL and AX keep the rest of RAX, EAX clears the upper half.
         switch portWidth {
@@ -1264,6 +1423,8 @@ public struct SVMGuestCpu {
       advance()
     }
     access = nil
+    readOperation = nil
+    modifyOperation = nil
     publishSteal(&p)
     if halted {
       // Whatever ended the halt, a kick that arrived during it is spent.
