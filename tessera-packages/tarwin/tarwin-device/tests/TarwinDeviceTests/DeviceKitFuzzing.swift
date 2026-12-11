@@ -145,4 +145,225 @@ final class DeviceKitFuzzingTests: XCTestCase {
       large, small * 3 + 2_000_000,
       "fuzz iteration cost grew toward a full-corpus scan at 128 entries")
   }
+
+  private func writeUInt32(_ value: UInt32, at offset: Int, bytes: inout [UInt8]) {
+    bytes[offset] = UInt8(truncatingIfNeeded: value)
+    bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    bytes[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+    bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
+  }
+
+  private func corpusDecodeError(_ bytes: [UInt8]) -> DeviceKitFuzzCorpusDecodeError? {
+    guard case .failure(let error) = DeviceKitFuzzCorpus.decode(bytes) else { return nil }
+    return error
+  }
+
+  func testPersistentCorpusRoundTripIsByteExactAndCanonical() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 32, maximumEntries: 4)!
+    XCTAssertTrue(corpus.admit(input: [3, 1, 4]))
+    XCTAssertTrue(corpus.admit(input: [0]))
+    XCTAssertEqual(corpus.inputs, [[3, 1, 4], [0]])
+
+    let encoded = corpus.encode()
+    XCTAssertEqual(Array(encoded.prefix(4)), [0x44, 0x4b, 0x46, 0x43])
+    guard case .success(let decoded) = DeviceKitFuzzCorpus.decode(encoded) else {
+      return XCTFail("a corpus emitted by the encoder did not decode")
+    }
+    XCTAssertEqual(decoded, corpus)
+    XCTAssertEqual(decoded.encode(), encoded)
+  }
+
+  func testPersistentCorpusEncodingUsesExactStableLayout() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 32, maximumEntries: 4)!
+    XCTAssertTrue(corpus.admit(input: [7]))
+    let expected: [UInt8] = [
+      0x44, 0x4b, 0x46, 0x43,  // DKFC
+      1, 0, 0, 0,  // version
+      2, 0, 0, 0,  // deviceResponses
+      32, 0, 0, 0,  // maximum input bytes
+      4, 0, 0, 0,  // maximum entries
+      1, 0, 0, 0,  // entry count
+      0, 0, 0, 0, 0, 0, 0, 0,  // reserved
+      1, 0, 0, 0,  // input length
+      7,  // input
+    ]
+    XCTAssertEqual(corpus.encode(), expected)
+    guard case .success(let decoded) = DeviceKitFuzzCorpus.decode(expected) else {
+      return XCTFail("the stable corpus vector did not decode")
+    }
+    XCTAssertEqual(decoded, corpus)
+  }
+
+  func testPersistentCorpusDecodeRejectsMalformedBytesExactly() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 32, maximumEntries: 1)!
+    XCTAssertTrue(corpus.admit(input: [7]))
+    let valid = corpus.encode()
+
+    XCTAssertEqual(corpusDecodeError(Array(valid.prefix(31))), .truncatedHeader)
+    var bytes = valid
+    bytes[0] = 0
+    XCTAssertEqual(corpusDecodeError(bytes), .badMagic)
+
+    bytes = valid
+    writeUInt32(2, at: 4, bytes: &bytes)
+    XCTAssertEqual(corpusDecodeError(bytes), .unsupportedVersion(2))
+
+    bytes = valid
+    bytes[24] = 1
+    XCTAssertEqual(corpusDecodeError(bytes), .reservedNonzero)
+
+    bytes = valid
+    writeUInt32(2, at: 20, bytes: &bytes)
+    XCTAssertEqual(corpusDecodeError(bytes), .entryCountExceedsCapacity)
+
+    bytes = valid
+    writeUInt32(0, at: 32, bytes: &bytes)
+    XCTAssertEqual(corpusDecodeError(bytes), .emptyInput(0))
+
+    bytes = valid
+    writeUInt32(33, at: 32, bytes: &bytes)
+    XCTAssertEqual(corpusDecodeError(bytes), .oversizedInput(0))
+
+    XCTAssertEqual(corpusDecodeError(Array(valid.dropLast())), .truncatedEntry(0))
+    XCTAssertEqual(corpusDecodeError(valid + [0]), .trailingBytes)
+  }
+
+  func testPersistentCampaignRefusesMismatchedCorpusShapeBeforeExecution() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .familyProtocolMessages, maximumInputBytes: 32, maximumEntries: 4)!
+    XCTAssertTrue(corpus.admit(input: [1]))
+    let configuration = DeviceKitFuzzConfiguration(
+      side: .deviceResponses, seed: 1, iterations: 1,
+      maximumInputBytes: 32, maximumCorpusEntries: 4)!
+    var executed = false
+    let result = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [], corpus: &corpus
+    ) { _, budget in
+      executed = true
+      _ = budget.consume()
+      return .completed(coverage: [])
+    }
+    XCTAssertNil(result)
+    XCTAssertFalse(executed)
+  }
+
+  func testPersistentCorpusRecomputesCoverageBeforeMutation() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 32, maximumEntries: 4)!
+    XCTAssertTrue(corpus.admit(input: [9, 8, 7]))
+    let configuration = DeviceKitFuzzConfiguration(
+      side: .deviceResponses, seed: 11, iterations: 2,
+      maximumInputBytes: 32, maximumCorpusEntries: 4)!
+    var seen: [[UInt8]] = []
+    let result = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [], corpus: &corpus
+    ) { input, budget in
+      seen.append(input)
+      guard budget.consume() else { return .incomplete }
+      return .completed(coverage: [77])
+    }
+    XCTAssertNil(result?.failure)
+    XCTAssertEqual(seen[0], [9, 8, 7])
+    XCTAssertEqual(result?.coverageEdges, 1)
+    XCTAssertEqual(result?.corpusEntries, 1)
+    XCTAssertEqual(corpus.inputs.count, 1)
+  }
+
+  func testPersistentCorpusInputsExecuteBeforeMutation() {
+    let retained: [UInt8] = [250, 251, 252]
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 32, maximumEntries: 4)!
+    XCTAssertTrue(corpus.admit(input: retained))
+    let configuration = DeviceKitFuzzConfiguration(
+      side: .deviceResponses, seed: 5, iterations: 2,
+      maximumInputBytes: 32, maximumCorpusEntries: 4)!
+    var seen: [[UInt8]] = []
+    let result = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [], corpus: &corpus
+    ) { input, budget in
+      seen.append(input)
+      guard budget.consume() else { return .incomplete }
+      return .completed(coverage: [])
+    }
+    XCTAssertNil(result?.failure)
+    XCTAssertEqual(seen.count, 2)
+    XCTAssertEqual(seen[0], retained)
+    var mutator = DeviceKitFuzzMutator(seed: configuration.seed)
+    let expected = mutator.mutate(retained, mate: retained, maximumBytes: 32)
+    XCTAssertEqual(seen[1], expected)
+    XCTAssertNotEqual(seen[1], retained)
+  }
+
+  func testPersistentEmptyCorpusUsesSyntheticSeedOnce() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 16, maximumEntries: 4)!
+    let configuration = DeviceKitFuzzConfiguration(
+      side: .deviceResponses, seed: 13, iterations: 1,
+      maximumInputBytes: 16, maximumCorpusEntries: 4)!
+    var seen: [[UInt8]] = []
+    let result = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [], corpus: &corpus
+    ) { input, budget in
+      seen.append(input)
+      guard budget.consume() else { return .incomplete }
+      return .completed(coverage: [])
+    }
+    XCTAssertNil(result?.failure)
+    XCTAssertEqual(seen, [[0]])
+    XCTAssertEqual(corpus.inputs, [[0]])
+    XCTAssertEqual(result?.corpusEntries, 1)
+  }
+
+  func testPersistentCampaignAppendsNewSeedsAfterExistingInputs() {
+    var corpus = DeviceKitFuzzCorpus(
+      side: .deviceResponses, maximumInputBytes: 16, maximumEntries: 4)!
+    XCTAssertTrue(corpus.admit(input: [9]))
+    let configuration = DeviceKitFuzzConfiguration(
+      side: .deviceResponses, seed: 7, iterations: 3,
+      maximumInputBytes: 16, maximumCorpusEntries: 4)!
+    var seen: [[UInt8]] = []
+    let result = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [[1], [2]], corpus: &corpus
+    ) { input, budget in
+      seen.append(input)
+      guard budget.consume() else { return .incomplete }
+      return .completed(coverage: [UInt64(input[0])])
+    }
+    XCTAssertNil(result?.failure)
+    XCTAssertEqual(seen, [[9], [1], [2]])
+    XCTAssertEqual(corpus.inputs, [[9], [1], [2]])
+    XCTAssertEqual(result?.coverageEdges, 3)
+  }
+
+  func testPersistentCorpusRoundTripReplaysDeterministically() {
+    let configuration = DeviceKitFuzzConfiguration(
+      side: .deviceResponses, seed: 99, iterations: 24,
+      maximumInputBytes: 32, maximumCorpusEntries: 16)!
+    func target(_ input: [UInt8], _ budget: inout DeviceKitFuzzBudget) -> DeviceKitFuzzOutcome {
+      guard budget.consume() else { return .incomplete }
+      return .completed(coverage: [UInt64(input.count), UInt64(input[0] % 5)])
+    }
+
+    var first = DeviceKitFuzzCorpus(configuration: configuration)
+    let initial = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [[1, 2]], corpus: &first, execute: target)
+    XCTAssertNil(initial?.failure)
+    let encoded = first.encode()
+    guard case .success(let decoded) = DeviceKitFuzzCorpus.decode(encoded) else {
+      return XCTFail("the persisted first-pass corpus did not decode")
+    }
+
+    var left = decoded
+    var right = decoded
+    let leftResult = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [], corpus: &left, execute: target)
+    let rightResult = runDeviceKitFuzzCampaign(
+      configuration: configuration, seeds: [], corpus: &right, execute: target)
+    XCTAssertEqual(leftResult, rightResult)
+    XCTAssertEqual(left, right)
+    XCTAssertEqual(left.encode(), right.encode())
+  }
 }
