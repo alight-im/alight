@@ -6,7 +6,8 @@ import PackageDescription
 // scheduler-boundary machine that runs advanced blocking synchronization with
 // real host-thread parking, exact tickets, monotonic timeouts and cancellation,
 // including the opaque ticket protocols of scheduler-composed thread parking
-// and wait-on-address admission.
+// and wait-on-address admission, plus the hosted installation that binds real
+// host threads to dense debug lock-order validator contexts.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

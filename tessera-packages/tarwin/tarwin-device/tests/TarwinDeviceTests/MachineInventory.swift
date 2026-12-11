@@ -428,6 +428,49 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNil(inventory.pciSvaDiscoveryRejections[pci(0, 1)])
   }
 
+  /// Enumeration and the long-lived inventory carry exact SR-IOV control,
+  /// geometry and malformed-register evidence by hardware location.
+  func testInventoryCarriesSriovFactsAndRejectionsByLocation() throws {
+    func sriov(_ malformed: Bool = false) -> SimFunction {
+      var function = endpoint().extended(0x0010)
+      function.words[0x104 / 4] = 0x2
+      function.words[0x108 / 4] = malformed ? 0x20 : 0x10
+      function.words[0x10c / 4] = 4 | 4 << 16
+      function.words[0x110 / 4] = 0
+      function.words[0x114 / 4] = 0x10 | 2 << 16
+      function.words[0x118 / 4] = 0x1042 << 16
+      function.words[0x11c / 4] = 0x11
+      function.words[0x120 / 4] = 0
+      return function
+    }
+    var sim = SimMachine()
+    sim.add(sriov(true), bus: 0, device: 0)
+    sim.add(sriov(), bus: 0, device: 1)
+
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciSriovFacts[pci(0, 0)])
+    XCTAssertEqual(
+      inventory.pciSriovDiscoveryRejections[pci(0, 0)], .malformedSriovCapability)
+    let facts = inventory.pciSriovFacts[pci(0, 1)]?.capability
+    XCTAssertEqual(facts?.initialVFs, 4)
+    XCTAssertEqual(facts?.totalVFs, 4)
+    XCTAssertEqual(facts?.firstVFOffset, 0x10)
+    XCTAssertEqual(facts?.vfStride, 2)
+    XCTAssertEqual(facts?.vfDeviceID, 0x1042)
+    XCTAssertEqual(facts?.supportedPageSizes, 0x11)
+    XCTAssertNil(inventory.pciSriovDiscoveryRejections[pci(0, 1)])
+
+    let words = sim.functions[SimMachine.key(0, 0, 1, 0)]!.words
+    let evidence = probePciFunction(
+      PciFunction(
+        bus: 0, device: 1, functionNumber: 0, identity: words[0], classRevision: words[2],
+        parent: -1), segment: 0, access: &sim)
+    XCTAssertEqual(evidence.securityCapabilities?.map(\.kind), [.sriov])
+    XCTAssertEqual(evidence.securityCapabilities?[0].protectedBytes.length, 0x40)
+    XCTAssertEqual(evidence.sriovFacts?.capability?.vfDeviceID, 0x1042)
+  }
+
   /// The long-lived inventory carries exact AER capability locations and
   /// malformed-register ownership by hardware location. Error service must
   /// not rediscover a mutable extended-capability chain at interrupt time.

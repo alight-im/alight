@@ -470,22 +470,22 @@ final class BlockPackedTests: XCTestCase {
     let readable = header(VirtioBlockRequestType.output.rawValue, sector: 2) + payload
     try memory.writeBytes(at: 0x4000, bytes: readable)
     try packedDescriptor(
-      memory, index: 0, address: 0x4000, length: UInt32(readable.count), id: 0x42,
+      memory, index: 0, address: 0x4000, length: UInt32(readable.count), id: 0,
       flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
     try packedDescriptor(
-      memory, index: 1, address: 0x5000, length: 1, id: 0,
+      memory, index: 1, address: 0x5000, length: 1, id: 0x42,
       flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
 
     XCTAssertEqual(
       try device.processOnePacked(queue: 0, layout: layout, memory: memory, backend: backend),
       .completed(interrupt: true))
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
-    // The one used descriptor overwrites the chain's last ring entry with
+    // The one used descriptor overwrites the chain's first ring entry with
     // the buffer identifier, the exact written length and pass polarity.
-    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(1) + 8), 1)
-    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(1) + 12), 0x42)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 1)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x42)
     XCTAssertEqual(
-      try memory.readUInt16(at: layout.descriptorAddress(1) + 14),
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
       VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
         | VirtioPackedDescriptorFlag.write)
     XCTAssertEqual(device.packedQueues[0].nextAvailableIndex, 2)
@@ -506,14 +506,14 @@ final class BlockPackedTests: XCTestCase {
 
     try memory.writeBytes(at: 0x4000, bytes: header(VirtioBlockRequestType.input.rawValue, sector: 2))
     try packedDescriptor(
-      memory, index: 0, address: 0x4000, length: 16, id: 9,
+      memory, index: 0, address: 0x4000, length: 16, id: 0,
       flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
     try packedDescriptor(
       memory, index: 1, address: 0x6000, length: 512, id: 0,
       flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write
         | VirtioPackedDescriptorFlag.next)
     try packedDescriptor(
-      memory, index: 2, address: 0x5001, length: 1, id: 0,
+      memory, index: 2, address: 0x5001, length: 1, id: 9,
       flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
 
     XCTAssertEqual(
@@ -521,8 +521,8 @@ final class BlockPackedTests: XCTestCase {
       .completed(interrupt: true))
     XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 512), payload)
     XCTAssertEqual(try memory.readUInt8(at: 0x5001), VirtioBlockStatus.ok.rawValue)
-    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(2) + 8), 513)
-    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(2) + 12), 9)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 513)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 9)
   }
 
   func testPackedWaitRetainsExactOperationAheadOfYoungerWork() throws {

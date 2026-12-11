@@ -1,0 +1,322 @@
+import Dispatch
+import Foundation
+import TarwinSync
+import TarwinSyncHosted
+import XCTest
+
+private final class HostedOrderResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    stored = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return stored
+  }
+}
+
+private final class HostedOrderAsyncResult<Value>: @unchecked Sendable {
+  let box = HostedOrderResultBox<Value>()
+  let done = DispatchSemaphore(value: 0)
+}
+
+private func runHostedOrderAsync<Value: Sendable>(
+  _ body: @escaping @Sendable () -> Value
+) -> HostedOrderAsyncResult<Value> {
+  let result = HostedOrderAsyncResult<Value>()
+  DispatchQueue.global().async {
+    result.box.store(body())
+    result.done.signal()
+  }
+  return result
+}
+
+private func finishHostedOrder<Value>(
+  _ result: HostedOrderAsyncResult<Value>, file: StaticString = #filePath, line: UInt = #line
+) -> Value? {
+  guard result.done.wait(timeout: .now() + 2) == .success else {
+    XCTFail("host thread did not finish", file: file, line: line)
+    return nil
+  }
+  return result.box.load()
+}
+
+final class HostedLockOrderValidatorTests: XCTestCase {
+  /// Binding a host thread supplies the dense context that classed kernel
+  /// locks need. Nesting records the exact class edge, arbitrary release
+  /// order unwinds the held stack, and a context cannot be recycled while a
+  /// class is still held.
+  func testBoundThreadValidatesClassedLockNesting() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 64, contextCount: 2, depthLimit: 4))
+    defer { order.close() }
+
+    XCTAssertNil(order.currentContext())
+    XCTAssertTrue(order.bindCurrentThread(41))
+    XCTAssertEqual(order.currentContext(), 0)
+    XCTAssertEqual(order.currentBoundThread(), 41)
+    XCTAssertEqual(order.context(forKernelThread: 41), 0)
+    XCTAssertEqual(order.boundContextCount, 1)
+
+    let outer = KernelSpinLock(class: LockClass(32))
+    let inner = KernelSpinLock(class: LockClass(33))
+    outer.lock()
+    inner.lock()
+    order.withValidator { validator in
+      XCTAssertEqual(validator.heldDepth(context: 0), 2)
+      XCTAssertTrue(validator.hasEdge(outer: 32, nested: 33))
+      XCTAssertFalse(validator.hasEdge(outer: 33, nested: 32))
+    }
+    XCTAssertFalse(order.unbindCurrentThread())
+
+    // Release order is deliberately not nesting order: leaving may remove a
+    // class from wherever it is held because release order cannot deadlock.
+    outer.unlock()
+    inner.unlock()
+    order.withValidator { validator in
+      XCTAssertEqual(validator.heldDepth(context: 0), 0)
+    }
+    XCTAssertTrue(order.unbindCurrentThread())
+    XCTAssertNil(order.currentContext())
+    XCTAssertNil(order.currentBoundThread())
+    XCTAssertEqual(order.boundContextCount, 0)
+  }
+
+  /// Simultaneous host threads receive distinct dense contexts even though
+  /// both execute the same class nesting. Context zero is not special-cased
+  /// or shared, and both stacks unwind independently.
+  func testConcurrentHostThreadsReceiveIndependentContexts() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 64, contextCount: 4, depthLimit: 4))
+    defer { order.close() }
+
+    struct BindingOutcome: Sendable {
+      var context: Int?
+      var depthAfterUnlock: Int?
+      var unbound: Bool
+    }
+
+    let worker: @Sendable (UInt64) -> BindingOutcome = { thread in
+      guard order.bindCurrentThread(thread) else {
+        return BindingOutcome(context: nil, depthAfterUnlock: nil, unbound: false)
+      }
+      let context = order.currentContext()
+      let deadline = Date().addingTimeInterval(2)
+      while order.boundContextCount < 2, Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.0001)
+      }
+      let outer = KernelSpinLock(class: LockClass(40))
+      let inner = KernelSpinLock(class: LockClass(41))
+      outer.lock()
+      inner.lock()
+      inner.unlock()
+      outer.unlock()
+      let depth = order.withValidator { validator in
+        context.map { validator.heldDepth(context: $0) } ?? -1
+      }
+      return BindingOutcome(
+        context: context, depthAfterUnlock: depth,
+        unbound: order.unbindCurrentThread())
+    }
+
+    let first = runHostedOrderAsync { worker(51) }
+    let second = runHostedOrderAsync { worker(52) }
+    guard let firstOutcome = finishHostedOrder(first),
+      let secondOutcome = finishHostedOrder(second)
+    else { return }
+
+    XCTAssertNotNil(firstOutcome.context)
+    XCTAssertNotNil(secondOutcome.context)
+    XCTAssertNotEqual(firstOutcome.context, secondOutcome.context)
+    XCTAssertEqual(firstOutcome.depthAfterUnlock, 0)
+    XCTAssertEqual(secondOutcome.depthAfterUnlock, 0)
+    XCTAssertTrue(firstOutcome.unbound)
+    XCTAssertTrue(secondOutcome.unbound)
+    order.withValidator { validator in
+      XCTAssertTrue(validator.hasEdge(outer: 40, nested: 41))
+      XCTAssertEqual(validator.heldDepth(context: firstOutcome.context!), 0)
+      XCTAssertEqual(validator.heldDepth(context: secondOutcome.context!), 0)
+    }
+    XCTAssertEqual(order.boundContextCount, 0)
+  }
+
+  /// Two live host threads cannot claim the same kernel-thread identity:
+  /// exact validation requires one dense context for one execution context.
+  /// After the owner unbinds, another thread may use the identity and the
+  /// dense context storage can be reused.
+  func testDuplicateKernelThreadBindingIsRefusedUntilUnbound() throws {
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    defer { order.close() }
+
+    let release = DispatchSemaphore(value: 0)
+    let bound = runHostedOrderAsync { () -> Bool in
+      guard order.bindCurrentThread(61) else { return false }
+      _ = release.wait(timeout: .now() + 2)
+      return order.unbindCurrentThread()
+    }
+    struct Probe: Sendable { var duplicateAccepted: Bool }
+    let probe = runHostedOrderAsync { () -> Probe in
+      Probe(duplicateAccepted: order.bindCurrentThread(61))
+    }
+    guard let probeOutcome = finishHostedOrder(probe) else {
+      release.signal()
+      _ = finishHostedOrder(bound)
+      return
+    }
+    XCTAssertFalse(probeOutcome.duplicateAccepted)
+    release.signal()
+    XCTAssertEqual(finishHostedOrder(bound), true)
+
+    let replacement = runHostedOrderAsync { () -> Bool in
+      guard order.bindCurrentThread(61) else { return false }
+      defer { _ = order.unbindCurrentThread() }
+      return order.context(forKernelThread: 61) == 0
+    }
+    XCTAssertEqual(finishHostedOrder(replacement), true)
+  }
+
+  /// The hosted composition supplies the advanced iterative witness and
+  /// longest-chain algorithms with exact storage. A pair whose reverse edge
+  /// would close a cycle reconstructs the path through recorded edges without
+  /// ever taking that forbidden edge in-process.
+  func testWitnessAndDepthAnalysisExplainRecordedGraph() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 32, contextCount: 2, depthLimit: 4))
+    defer { order.close() }
+
+    XCTAssertTrue(order.bindCurrentThread(70))
+    order.withValidator { validator in
+      XCTAssertEqual(validator.enter(context: 0, class: 10), .entered)
+      XCTAssertEqual(validator.enter(context: 0, class: 11), .entered)
+      XCTAssertTrue(validator.leave(context: 0, class: 10))
+      XCTAssertTrue(validator.leave(context: 0, class: 11))
+      XCTAssertEqual(validator.enter(context: 0, class: 11), .entered)
+      XCTAssertEqual(validator.enter(context: 0, class: 12), .entered)
+      XCTAssertTrue(validator.leave(context: 0, class: 11))
+      XCTAssertTrue(validator.leave(context: 0, class: 12))
+    }
+
+    XCTAssertEqual(
+      order.witnessCycle(held: 12, acquiring: 10),
+      .witness(path: [12, 10, 11, 12]))
+    guard case .acyclic(let report, let path) = order.depthAnalysis() else {
+      XCTFail("recorded graph must remain acyclic")
+      return
+    }
+    XCTAssertEqual(report.edgeCount, 2)
+    XCTAssertEqual(report.chainNodes, 3)
+    XCTAssertEqual(report.chainPathNodes, 3)
+    XCTAssertEqual(path, [10, 11, 12])
+    XCTAssertTrue(order.unbindCurrentThread())
+  }
+
+  /// Live-depth audit reports every dense context in order at a stopped
+  /// checkpoint. Classed lock releases then return the exact same audit to
+  /// zero rather than merely clearing the calling thread's local binding.
+  func testLiveDepthAuditReportsExactHeldStacks() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 32, contextCount: 3, depthLimit: 4))
+    defer { order.close() }
+
+    XCTAssertTrue(order.bindCurrentThread(71))
+    let outer = KernelSpinLock(class: LockClass(20))
+    let inner = KernelSpinLock(class: LockClass(21))
+    outer.lock()
+    inner.lock()
+
+    let held = try XCTUnwrap(order.liveDepthAudit())
+    XCTAssertEqual(held.report.maxDepth, 2)
+    XCTAssertEqual(held.report.deepestContext, 0)
+    XCTAssertEqual(held.report.totalHeld, 2)
+    XCTAssertEqual(held.report.contextsAtLimit, 0)
+    XCTAssertEqual(Array(held.depths.prefix(3)), [2, 0, 0])
+
+    inner.unlock()
+    outer.unlock()
+    let empty = try XCTUnwrap(order.liveDepthAudit())
+    XCTAssertEqual(empty.report.maxDepth, 0)
+    XCTAssertEqual(empty.report.deepestContext, -1)
+    XCTAssertEqual(empty.report.totalHeld, 0)
+    XCTAssertEqual(Array(empty.depths.prefix(3)), [0, 0, 0])
+    XCTAssertTrue(order.unbindCurrentThread())
+  }
+
+  /// The validator itself still answers nonfatal cycle evidence when entered
+  /// directly. Using the validator rather than taking the reverse classed
+  /// lock keeps the fatal pre-trap lock path out of the test process while
+  /// proving that the hosted installation wires the exact kernel graph.
+  func testDirectValidatorEntryKeepsExactCycleEvidence() throws {
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 48, contextCount: 2, depthLimit: 4))
+    defer { order.close() }
+
+    XCTAssertTrue(order.bindCurrentThread(71))
+    defer { XCTAssertTrue(order.unbindCurrentThread()) }
+    let context = try XCTUnwrap(order.currentContext())
+
+    order.withValidator { validator in
+      XCTAssertEqual(validator.enter(context: context, class: 20), .entered)
+      XCTAssertEqual(validator.enter(context: context, class: 21), .entered)
+      XCTAssertEqual(
+        validator.enter(context: context, class: 20),
+        .cycle(held: 21, acquiring: 20))
+      XCTAssertTrue(validator.hasEdge(outer: 20, nested: 21))
+      XCTAssertFalse(validator.hasEdge(outer: 21, nested: 20))
+      XCTAssertTrue(validator.leave(context: context, class: 20))
+      XCTAssertTrue(validator.leave(context: context, class: 21))
+      XCTAssertEqual(validator.heldDepth(context: context), 0)
+    }
+  }
+
+  /// Closing an installation invalidates thread-local evidence tagged with
+  /// its generation. A replacement cannot accidentally inherit a stale dense
+  /// context on a thread that never unbound from the closed installation.
+  func testCloseInvalidatesStaleThreadLocalGeneration() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let first = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    XCTAssertTrue(first.bindCurrentThread(81))
+    XCTAssertEqual(first.currentContext(), 0)
+    first.close()
+
+    XCTAssertNil(first.currentContext())
+    let second = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    defer { second.close() }
+    XCTAssertTrue(second.bindCurrentThread(82))
+    XCTAssertEqual(second.currentContext(), 0)
+
+    let lock = KernelSpinLock(class: LockClass(8))
+    lock.lock()
+    second.withValidator { validator in
+      XCTAssertEqual(validator.heldDepth(context: 0), 1)
+    }
+    lock.unlock()
+    XCTAssertTrue(second.unbindCurrentThread())
+  }
+
+  /// Only one process-wide kernel validation installation can be exact. A
+  /// second hosted validator fails rather than replacing the active graph or
+  /// mixing thread-local contexts between independent matrices.
+  func testSecondSimultaneousInstallationIsRefused() throws {
+    let first = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    defer { first.close() }
+    XCTAssertNil(HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    first.close()
+    let replacement = HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2)
+    XCTAssertNotNil(replacement)
+    replacement?.close()
+  }
+}

@@ -363,6 +363,9 @@ public enum VirtioFileSystemError: Error, Equatable, Sendable {
   case oneWayReplyNotEmpty
   case sharedMemoryWidthInvalid
   case sharedMemoryRangeInvalid
+  /// The transport serviced a ring format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 public enum VirtioFileSystemQueueResult: Equatable, Sendable {
@@ -390,6 +393,8 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
   public private(set) var state: VirtioDeviceState
   public private(set) var highPriorityQueue: SplitVirtqueue
   public private(set) var requestQueues: [SplitVirtqueue]
+  public private(set) var packedHighPriorityQueue: PackedVirtqueue
+  public private(set) var packedRequestQueues: [PackedVirtqueue]
   public let tag: [UInt8]
   public let requestQueueCount: Int
   public private(set) var daxWindow: VirtioFuseDaxWindow?
@@ -425,6 +430,8 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     state = VirtioDeviceState(offeredFeatures: commonFeatures)
     highPriorityQueue = SplitVirtqueue()
     self.requestQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: requestQueues)
+    packedHighPriorityQueue = PackedVirtqueue()
+    packedRequestQueues = [PackedVirtqueue](repeating: PackedVirtqueue(), count: requestQueues)
     self.tag = tag
     requestQueueCount = requestQueues
     daxWindow = window
@@ -450,6 +457,8 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     state.reset()
     highPriorityQueue.reset()
     for index in requestQueues.indices { requestQueues[index].reset() }
+    packedHighPriorityQueue.reset()
+    for index in packedRequestQueues.indices { packedRequestQueues[index].reset() }
     retainedChains = [:]
     daxWindow = initialDaxWindow
     byteOrder = nil
@@ -597,20 +606,35 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     var payload: [UInt8]
   }
 
+  /// One retained descriptor list in the ring format it was popped from.
+  /// The payload segments have the same representation in either format;
+  /// completion is the only operation that needs the format distinction.
+  private enum FileSystemChain: Equatable, Sendable {
+    case split(VirtioDescriptorChain)
+    case packed(PackedVirtqueueChain)
+
+    var segments: [VirtioDescriptorSegment] {
+      switch self {
+      case .split(let chain): return chain.segments
+      case .packed(let chain): return chain.segments
+      }
+    }
+  }
+
   private struct RetainedFileSystemRequest: Equatable, Sendable {
-    var chain: VirtioDescriptorChain
+    var chain: FileSystemChain
     var shape: ChainShape
     var message: FuseWireMessage
     var sessionGeneration: UInt64
   }
 
-  private static func validateChainShape(_ chain: VirtioDescriptorChain) throws -> ChainShape {
-    guard !chain.segments.isEmpty else { throw VirtioFileSystemError.emptyChain }
-    guard chain.segments.count <= 128 else { throw VirtioFileSystemError.tooManySegments }
+  private static func validateChainShape(_ segments: [VirtioDescriptorSegment]) throws -> ChainShape {
+    guard !segments.isEmpty else { throw VirtioFileSystemError.emptyChain }
+    guard segments.count <= 128 else { throw VirtioFileSystemError.tooManySegments }
     var readableTotal: UInt64 = 0
     var writableTotal: UInt64 = 0
     var sawWritable = false
-    for span in chain.segments {
+    for span in segments {
       guard validSpan(span.address, span.length) else { throw VirtioFileSystemError.spanOverflow }
       if span.writable {
         sawWritable = true
@@ -875,6 +899,9 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     queue queueIndex: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioFileSystemBackend
   ) throws -> VirtioFileSystemQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioFileSystemError.ringModeNotNegotiated
+    }
     guard queueIndex >= 0 && queueIndex <= requestQueueCount else {
       throw VirtioFileSystemError.invalidQueue
     }
@@ -882,6 +909,9 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     do {
       let request: RetainedFileSystemRequest
       if let retained = retainedChains[queueIndex] {
+        guard case .split = retained.chain else {
+          throw VirtioFileSystemError.ringModeNotNegotiated
+        }
         request = retained
       } else {
         guard let chain = try queue.pop(
@@ -890,11 +920,12 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
           replaceQueue(queueIndex, with: queue)
           return .idle
         }
-        let shape = try Self.validateChainShape(chain)
+        let shape = try Self.validateChainShape(chain.segments)
         let input = try gatherReadableBytes(chain, memory: memory)
         let message = try parseWireMessage(input, shape: shape)
         request = RetainedFileSystemRequest(
-          chain: chain, shape: shape, message: message, sessionGeneration: sessionGeneration)
+          chain: .split(chain), shape: shape, message: message,
+          sessionGeneration: sessionGeneration)
       }
 
       let answer = try execute(
@@ -908,8 +939,11 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
       case .complete(let completion):
         retainedChains[queueIndex] = nil
         var bytesWritten: UInt64 = 0
+        guard case .split(let chain) = request.chain else {
+          throw VirtioFileSystemError.ringModeNotNegotiated
+        }
         if let response = completion.response {
-          try scatterWritableBytes(response, into: request.chain, memory: memory)
+          try scatterWritableBytes(response, into: chain, memory: memory)
           bytesWritten = UInt64(response.count)
         }
         switch completion.commit {
@@ -931,7 +965,7 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
           sessionGeneration += 1
         }
         let interrupt = try queue.complete(
-          request.chain, bytesWritten: bytesWritten, layout: layout, memory: memory,
+          chain, bytesWritten: bytesWritten, layout: layout, memory: memory,
           features: state.acceptedFeatures)
         replaceQueue(queueIndex, with: queue)
         return .completed(interrupt: interrupt)
@@ -939,6 +973,101 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     } catch {
       retainedChains[queueIndex] = nil
       replaceQueue(queueIndex, with: brokenQueue(queue))
+      throw error
+    }
+  }
+
+  private mutating func replacePackedQueue(_ index: Int, with queue: PackedVirtqueue) {
+    if index == 0 { packedHighPriorityQueue = queue } else { packedRequestQueues[index - 1] = queue }
+  }
+
+  private func brokenPackedQueue(_ queue: PackedVirtqueue) -> PackedVirtqueue {
+    PackedVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      availableWrapCounter: queue.availableWrapCounter, broken: true)
+  }
+
+  /// Service one queue entry of a packed ring selected by feature
+  /// negotiation. Session negotiation, wire validation, ordering,
+  /// backpressure and DAX ownership are exactly the split-ring behavior
+  /// above; only packed availability detection and the one used descriptor
+  /// differ.
+  @discardableResult
+  public mutating func processPacked(
+    queue queueIndex: Int, layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioFileSystemBackend
+  ) throws -> VirtioFileSystemQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioFileSystemError.ringModeNotNegotiated
+    }
+    guard queueIndex >= 0 && queueIndex <= requestQueueCount else {
+      throw VirtioFileSystemError.invalidQueue
+    }
+    var queue = queueIndex == 0 ? packedHighPriorityQueue : packedRequestQueues[queueIndex - 1]
+    do {
+      let request: RetainedFileSystemRequest
+      if let retained = retainedChains[queueIndex] {
+        guard case .packed = retained.chain else {
+          throw VirtioFileSystemError.ringModeNotNegotiated
+        }
+        request = retained
+      } else {
+        guard let chain = try queue.pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else {
+          replacePackedQueue(queueIndex, with: queue)
+          return .idle
+        }
+        let shape = try Self.validateChainShape(chain.segments)
+        let input = try gatherReadableBytes(chain, memory: memory)
+        let message = try parseWireMessage(input, shape: shape)
+        request = RetainedFileSystemRequest(
+          chain: .packed(chain), shape: shape, message: message,
+          sessionGeneration: sessionGeneration)
+      }
+
+      let answer = try execute(
+        request.message, shape: request.shape, generation: request.sessionGeneration,
+        highPriority: queueIndex == 0, backend: backend)
+      switch answer {
+      case .wait:
+        retainedChains[queueIndex] = request
+        replacePackedQueue(queueIndex, with: queue)
+        return .waiting
+      case .complete(let completion):
+        retainedChains[queueIndex] = nil
+        var bytesWritten: UInt64 = 0
+        guard case .packed(let chain) = request.chain else {
+          throw VirtioFileSystemError.ringModeNotNegotiated
+        }
+        if let response = completion.response {
+          try scatterWritableBytes(response, into: chain, memory: memory)
+          bytesWritten = UInt64(response.count)
+        }
+        switch completion.commit {
+        case .none:
+          break
+        case .initialize(let order, let alignment):
+          byteOrder = order
+          negotiatedDaxAlignment = alignment
+          initialized = true
+          sessionGeneration += 1
+        case .destroy:
+          daxWindow?.live = []
+          byteOrder = nil
+          initialized = false
+          negotiatedDaxAlignment = nil
+          sessionGeneration += 1
+        }
+        let interrupt = try queue.complete(
+          chain, bytesWritten: bytesWritten, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+        replacePackedQueue(queueIndex, with: queue)
+        return .completed(interrupt: interrupt)
+      }
+    } catch {
+      retainedChains[queueIndex] = nil
+      replacePackedQueue(queueIndex, with: brokenPackedQueue(queue))
       throw error
     }
   }

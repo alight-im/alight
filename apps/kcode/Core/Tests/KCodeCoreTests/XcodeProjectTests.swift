@@ -130,6 +130,7 @@ struct XcodeProjectTests {
     let applicationInfo = try #require(applicationInfoObject as? [String: Any])
     #expect(applicationInfo["NSSupportsLiveActivities"] as? Bool == true)
     #expect(applicationInfo["CFBundleDisplayName"] as? String == "My App")
+    #expect(applicationInfo["LSMinimumSystemVersion"] as? String == "13.3")
     #expect(applicationInfo["LSApplicationCategoryType"] as? String == "public.app-category.food-and-drink")
     #expect(applicationInfo["UIApplicationSupportsIndirectInputEvents"] as? Bool == true)
     #expect(applicationInfo["UILaunchScreen"] as? [String: Any] != nil)

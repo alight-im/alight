@@ -594,12 +594,13 @@ final class PortRingPinTests: XCTestCase {
     let rings = MemoryPortRings(pins: host.pins, gate: gate)
     let threads = 4
     let finished = Atomic<Int>(0)
+    let all = tokens
     for thread in 0..<threads {
       Thread.detachNewThread {
-        for at in stride(from: thread, to: tokens.count, by: threads) {
-          rings.unpin(tokens[at])
+        for at in stride(from: thread, to: all.count, by: threads) {
+          rings.unpin(all[at])
           // A second release of the same token must be the losing edge.
-          rings.unpin(tokens[at])
+          rings.unpin(all[at])
         }
         finished.add(1, ordering: .relaxed)
       }

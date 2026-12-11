@@ -575,4 +575,121 @@ final class GpuTests: XCTestCase {
     XCTAssertTrue(device.controller.hostDisplayStateCommitted)
     XCTAssertEqual(try memory.readUInt32(at: 0x6800), 0x1100)
   }
+
+  private func packedLayout() -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 4, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: 0x1000 + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func initializedPackedDevice() throws -> VirtioGpuDevice {
+    guard var device = VirtioGpuDevice(
+      memoryLimit: 65_536, maxImages: 2,
+      scanouts: [VirtioGpuScanout(width: 64, height: 64, surface: 3)],
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    else { fatalError("valid GPU profile") }
+    let backend = RecordingGpuBackend()
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue, backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue,
+      backend: backend)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioFeature.ringEventIndex | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue,
+      backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue,
+      backend: backend)
+    return device
+  }
+
+  private func publishPackedControl(
+    _ memory: ByteMemory, command: [UInt8], outputCapacity: UInt32 = 24
+  ) throws {
+    try memory.writeBytes(at: 0x4000, bytes: command)
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: UInt32(command.count), id: 0,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 1, address: 0x5000, length: outputCapacity, id: 0x51,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+  }
+
+  func testPackedControlPublishesReplyInTheListsFirstRingEntry() throws {
+    var device = try initializedPackedDevice()
+    let backend = RecordingGpuBackend()
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    try publishPackedControl(memory, command: gpuCreate())
+
+    XCTAssertEqual(
+      try device.processControlPacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.allocations.count, 1)
+    XCTAssertEqual(device.controller.image(2)?.width, 8)
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000), 0x1100)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 24)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x51)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+    XCTAssertEqual(device.packedControlQueue.nextAvailableIndex, 2)
+  }
+
+  func testPackedControlWaitRetriesTheImmutableCommandSnapshot() throws {
+    var device = try initializedPackedDevice()
+    let backend = RecordingGpuBackend()
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let command = gpuCreate()
+    try publishPackedControl(memory, command: command)
+    backend.allocateAnswer = .wait
+
+    XCTAssertEqual(
+      try device.processControlPacked(layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertNil(device.controller.image(2))
+    try memory.writeBytes(at: 0x4000, bytes: [UInt8](repeating: 0, count: command.count))
+
+    backend.allocateAnswer = nil
+    XCTAssertEqual(
+      try device.processControlPacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(device.controller.images.count, 1)
+    XCTAssertEqual(device.controller.image(2)?.height, 8)
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000), 0x1100)
+  }
+
+  func testGpuServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {
+    let memory = ByteMemory(size: 0x8000)
+    var splitOnly = try initializedDevice()
+    XCTAssertThrowsError(
+      try splitOnly.processControlPacked(layout: packedLayout(), memory: memory,
+        backend: RecordingGpuBackend())
+    ) { error in
+      XCTAssertEqual(error as? VirtioGpuError, .ringModeNotNegotiated)
+    }
+
+    var packed = try initializedPackedDevice()
+    XCTAssertThrowsError(
+      try packed.processControl(layout: layout(), memory: memory, backend: RecordingGpuBackend())
+    ) { error in
+      XCTAssertEqual(error as? VirtioGpuError, .ringModeNotNegotiated)
+    }
+  }
 }

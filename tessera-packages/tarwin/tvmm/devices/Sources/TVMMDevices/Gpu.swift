@@ -125,6 +125,9 @@ public enum VirtioGpuError: Error, Equatable, Sendable {
   case controlShapeInvalid
   case cursorShapeInvalid
   case responseTooLarge
+  /// The transport serviced a ring format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 @inline(__always) private func gpuWord32(_ bytes: [UInt8], _ at: Int) -> UInt32 {
@@ -479,9 +482,24 @@ public enum VirtioGpuQueueResult: Equatable, Sendable {
 /// The immutable operation of one retained command chain. The command bytes
 /// are copied before the first commit attempt, so a retry behind display
 /// backpressure cannot observe later guest writes to the chain's memory.
-private struct RetainedGpuCommand: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
-  var command: [UInt8]
+/// The ring format is part of the value so split and packed retries can
+/// never be confused.
+private enum RetainedGpuCommand: Equatable, Sendable {
+  case split(chain: VirtioDescriptorChain, command: [UInt8])
+  case packed(chain: PackedVirtqueueChain, command: [UInt8])
+
+  var command: [UInt8] {
+    switch self {
+    case .split(_, let command), .packed(_, let command): return command
+    }
+  }
+
+  var writableBytes: UInt64 {
+    switch self {
+    case .split(let chain, _): return chain.writableBytes
+    case .packed(let chain, _): return chain.writableBytes
+    }
+  }
 }
 
 /// virtio-gpu device state. Two virtqueues in the specification's order:
@@ -494,6 +512,8 @@ public struct VirtioGpuDevice: Equatable, Sendable {
   public private(set) var state: VirtioDeviceState
   public private(set) var controlQueue: SplitVirtqueue
   public private(set) var cursorQueue: SplitVirtqueue
+  public private(set) var packedControlQueue: PackedVirtqueue
+  public private(set) var packedCursorQueue: PackedVirtqueue
   public private(set) var controller: VirtioGpuController
   public private(set) var events: UInt32
   /// The control and cursor heads retained behind display-service
@@ -519,6 +539,8 @@ public struct VirtioGpuDevice: Equatable, Sendable {
     state = VirtioDeviceState(offeredFeatures: commonFeatures)
     controlQueue = SplitVirtqueue()
     cursorQueue = SplitVirtqueue()
+    packedControlQueue = PackedVirtqueue()
+    packedCursorQueue = PackedVirtqueue()
     controller = VirtioGpuController(
       memoryLimit: memoryLimit, maxImages: maxImages, scanouts: scanouts)
     events = 0
@@ -528,6 +550,8 @@ public struct VirtioGpuDevice: Equatable, Sendable {
     state.reset()
     controlQueue.reset()
     cursorQueue.reset()
+    packedControlQueue.reset()
+    packedCursorQueue.reset()
     controller.reset(backend: backend)
     events = 0
     retainedControl = nil
@@ -578,8 +602,12 @@ public struct VirtioGpuDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioGpuBackend
   ) throws -> VirtioGpuQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioGpuError.ringModeNotNegotiated
+    }
     let operation: RetainedGpuCommand
     if let retainedControl {
+      guard case .split = retainedControl else { throw VirtioGpuError.ringModeNotNegotiated }
       operation = retainedControl
     } else {
       guard let chain = try controlQueue.pop(
@@ -587,24 +615,27 @@ public struct VirtioGpuDevice: Equatable, Sendable {
       else { return .idle }
       guard chain.readableBytes <= UInt64(Int.max), chain.writableBytes <= UInt64(Int.max)
       else { throw VirtioGpuError.controlShapeInvalid }
-      operation = RetainedGpuCommand(
+      operation = .split(
         chain: chain, command: try gatherReadableBytes(chain, memory: memory))
     }
     guard let outcome = controller.control(
-      operation.command, writableCapacity: operation.chain.writableBytes, backend: backend)
+      operation.command, writableCapacity: operation.writableBytes, backend: backend)
     else { throw VirtioGpuError.controlShapeInvalid }
     switch outcome {
     case .wait:
       retainedControl = operation
       return .waiting
     case .reply(let reply):
-      guard UInt64(reply.count) <= operation.chain.writableBytes else {
+      guard UInt64(reply.count) <= operation.writableBytes else {
         throw VirtioGpuError.responseTooLarge
       }
       retainedControl = nil
-      try writeWritableBytes(reply, at: 0, into: operation.chain, memory: memory)
+      guard case .split(let chain, _) = operation else {
+        throw VirtioGpuError.ringModeNotNegotiated
+      }
+      try writeWritableBytes(reply, at: 0, into: chain, memory: memory)
       let interrupt = try controlQueue.complete(
-        operation.chain, bytesWritten: UInt64(reply.count), layout: layout,
+        chain, bytesWritten: UInt64(reply.count), layout: layout,
         memory: memory, features: state.acceptedFeatures)
       return .completed(interrupt: interrupt)
     }
@@ -617,8 +648,12 @@ public struct VirtioGpuDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioGpuBackend
   ) throws -> VirtioGpuQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioGpuError.ringModeNotNegotiated
+    }
     let operation: RetainedGpuCommand
     if let retainedCursor {
+      guard case .split = retainedCursor else { throw VirtioGpuError.ringModeNotNegotiated }
       operation = retainedCursor
     } else {
       guard let chain = try cursorQueue.pop(
@@ -626,7 +661,7 @@ public struct VirtioGpuDevice: Equatable, Sendable {
       else { return .idle }
       guard chain.readableBytes <= UInt64(Int.max), chain.writableBytes <= UInt64(Int.max)
       else { throw VirtioGpuError.cursorShapeInvalid }
-      operation = RetainedGpuCommand(
+      operation = .split(
         chain: chain, command: try gatherReadableBytes(chain, memory: memory))
     }
     guard let outcome = controller.cursor(operation.command, backend: backend) else {
@@ -637,13 +672,110 @@ public struct VirtioGpuDevice: Equatable, Sendable {
       retainedCursor = operation
       return .waiting
     case .reply(let reply):
-      guard UInt64(reply.count) <= operation.chain.writableBytes else {
+      guard UInt64(reply.count) <= operation.writableBytes else {
         throw VirtioGpuError.responseTooLarge
       }
       retainedCursor = nil
-      try writeWritableBytes(reply, at: 0, into: operation.chain, memory: memory)
+      guard case .split(let chain, _) = operation else {
+        throw VirtioGpuError.ringModeNotNegotiated
+      }
+      try writeWritableBytes(reply, at: 0, into: chain, memory: memory)
       let interrupt = try cursorQueue.complete(
-        operation.chain, bytesWritten: UInt64(reply.count), layout: layout,
+        chain, bytesWritten: UInt64(reply.count), layout: layout,
+        memory: memory, features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+  }
+
+  /// Service one controlq buffer list of a packed ring selected by feature
+  /// negotiation. The command interpretation, exact reply bytes, retention
+  /// and reset cancellation are the split-ring behavior above; only packed
+  /// availability detection and the one used descriptor differ.
+  @discardableResult
+  public mutating func processControlPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioGpuBackend
+  ) throws -> VirtioGpuQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioGpuError.ringModeNotNegotiated
+    }
+    let operation: RetainedGpuCommand
+    if let retainedControl {
+      guard case .packed = retainedControl else { throw VirtioGpuError.ringModeNotNegotiated }
+      operation = retainedControl
+    } else {
+      guard let chain = try packedControlQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      guard chain.readableBytes <= UInt64(Int.max), chain.writableBytes <= UInt64(Int.max)
+      else { throw VirtioGpuError.controlShapeInvalid }
+      operation = .packed(
+        chain: chain, command: try gatherReadableBytes(chain, memory: memory))
+    }
+    guard let outcome = controller.control(
+      operation.command, writableCapacity: operation.writableBytes, backend: backend)
+    else { throw VirtioGpuError.controlShapeInvalid }
+    switch outcome {
+    case .wait:
+      retainedControl = operation
+      return .waiting
+    case .reply(let reply):
+      guard UInt64(reply.count) <= operation.writableBytes else {
+        throw VirtioGpuError.responseTooLarge
+      }
+      retainedControl = nil
+      guard case .packed(let chain, _) = operation else {
+        throw VirtioGpuError.ringModeNotNegotiated
+      }
+      try writeWritableBytes(reply, at: 0, into: chain, memory: memory)
+      let interrupt = try packedControlQueue.complete(
+        chain, bytesWritten: UInt64(reply.count), layout: layout,
+        memory: memory, features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+  }
+
+  /// Service one cursorq buffer list of a packed ring under the same
+  /// device-visible rules as `processCursor`.
+  @discardableResult
+  public mutating func processCursorPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioGpuBackend
+  ) throws -> VirtioGpuQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioGpuError.ringModeNotNegotiated
+    }
+    let operation: RetainedGpuCommand
+    if let retainedCursor {
+      guard case .packed = retainedCursor else { throw VirtioGpuError.ringModeNotNegotiated }
+      operation = retainedCursor
+    } else {
+      guard let chain = try packedCursorQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      guard chain.readableBytes <= UInt64(Int.max), chain.writableBytes <= UInt64(Int.max)
+      else { throw VirtioGpuError.cursorShapeInvalid }
+      operation = .packed(
+        chain: chain, command: try gatherReadableBytes(chain, memory: memory))
+    }
+    guard let outcome = controller.cursor(operation.command, backend: backend) else {
+      throw VirtioGpuError.cursorShapeInvalid
+    }
+    switch outcome {
+    case .wait:
+      retainedCursor = operation
+      return .waiting
+    case .reply(let reply):
+      guard UInt64(reply.count) <= operation.writableBytes else {
+        throw VirtioGpuError.responseTooLarge
+      }
+      retainedCursor = nil
+      guard case .packed(let chain, _) = operation else {
+        throw VirtioGpuError.ringModeNotNegotiated
+      }
+      try writeWritableBytes(reply, at: 0, into: chain, memory: memory)
+      let interrupt = try packedCursorQueue.complete(
+        chain, bytesWritten: UInt64(reply.count), layout: layout,
         memory: memory, features: state.acceptedFeatures)
       return .completed(interrupt: interrupt)
     }

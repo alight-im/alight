@@ -381,6 +381,15 @@ public struct XcodeProject: Sendable {
           plist = template
         }
         Self.mergeInfoPlistSettings(target.infoPlistSettings, into: &plist)
+        if platform == .macOS,
+           plist["LSMinimumSystemVersion"] == nil,
+           let deployment = target.macOSDeploymentTarget,
+           !deployment.isEmpty {
+          // Xcode writes the target's macOS deployment version into a native Mac app's bundle.
+          // Leaving KCode's later fallback at the current SDK major version would make LaunchServices
+          // refuse the unchanged app on the older macOS versions the project explicitly supports.
+          plist["LSMinimumSystemVersion"] = deployment
+        }
         let applicationInfo = packageRoot.appending(path: "ApplicationInfo", directoryHint: .isDirectory)
         try fileManager.createDirectory(at: applicationInfo, withIntermediateDirectories: true)
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)

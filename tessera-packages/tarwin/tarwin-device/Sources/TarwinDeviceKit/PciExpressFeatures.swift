@@ -51,6 +51,28 @@ public struct PciSriovCapability: Equatable, Sendable {
   }
 }
 
+extension PciSriovCapability {
+  /// Re-validate trusted enumeration evidence as the admission input used by
+  /// `pciSriovEnablement`. The enumeration decoder already applies these
+  /// invariants; this conversion returns nil rather than assuming a caller
+  /// supplied the two views consistently.
+  public init?(facts: PciSriovCapabilityFacts) {
+    self.init(
+      migrationCapable: facts.migrationCapable, initialVFs: facts.initialVFs,
+      totalVFs: facts.totalVFs, vfDeviceID: facts.vfDeviceID,
+      supportedPageSizes: facts.supportedPageSizes)
+  }
+}
+
+extension PciSriovConfigurationFacts {
+  /// The policy-capability view of exact enumeration evidence, nil when the
+  /// function has no SR-IOV capability or the two decoders disagree.
+  public var policyCapability: PciSriovCapability? {
+    guard let capability else { return nil }
+    return PciSriovCapability(facts: capability)
+  }
+}
+
 /// A validated requester-ID geometry for one exact number of enabled VFs.
 /// Requester identifiers use PCIe's 16-bit bus/device/function encoding.
 public struct PciSriovGeometry: Equatable, Sendable {

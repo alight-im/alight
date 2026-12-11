@@ -100,6 +100,20 @@ final class PciConfigWriteFilterTests: XCTestCase {
     XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1c8, width: 4))
   }
 
+  func testSriovProtectionCoversTheFixedRegisterBlockExactly() {
+    guard let sriov = PciConfigSecurityCapability(kind: .sriov, offset: 0x200)
+    else { return XCTFail("SR-IOV capability rejected") }
+    XCTAssertEqual(sriov.protectedBytes.length, 0x40)
+    XCTAssertNotNil(PciConfigSecurityCapability(kind: .sriov, offset: 0xfc0))
+    XCTAssertNil(PciConfigSecurityCapability(kind: .sriov, offset: 0xfc4))
+
+    let filter = filter(security: [sriov], writable: [])
+    for offset in stride(from: UInt32(0x200), through: 0x23c, by: 4) {
+      XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
+    }
+    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x240, width: 4))
+  }
+
   func testAerProtectionCoversTheFixedTlpPrefixLogBlockExactly() {
     guard let rootAer = PciConfigSecurityCapability(
       kind: .advancedError, offset: 0x180, protectsRootErrorRegisters: true),

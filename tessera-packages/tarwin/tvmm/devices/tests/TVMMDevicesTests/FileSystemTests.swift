@@ -159,11 +159,13 @@ private final class QueueHarness {
 
 final class FileSystemTests: XCTestCase {
   private func makeDevice(
-    requestQueues: Int = 2, daxWindowSize: UInt64 = 0, daxAlignmentBits: UInt16? = nil
+    requestQueues: Int = 2, daxWindowSize: UInt64 = 0, daxAlignmentBits: UInt16? = nil,
+    commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
   ) -> VirtioFileSystemDevice? {
     VirtioFileSystemDevice(
       requestQueues: requestQueues, tag: Array("granted".utf8),
-      daxWindowSize: daxWindowSize, daxAlignmentBits: daxAlignmentBits)
+      daxWindowSize: daxWindowSize, daxAlignmentBits: daxAlignmentBits,
+      commonFeatures: commonFeatures)
   }
 
   private func initializedDevice(_ device: inout VirtioFileSystemDevice) throws {
@@ -601,5 +603,140 @@ final class FileSystemTests: XCTestCase {
     XCTAssertNil(device.sessionDaxMapAlignment)
     XCTAssertEqual(device.daxWindow?.live ?? [], [])
     XCTAssertEqual(device.state.status, [])
+  }
+
+  private func packedLayout() -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 8, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func publishPacked(
+    _ memory: ByteMemory, input: [UInt8], chain: Int = 0, outputCapacity: UInt32 = 256
+  ) throws {
+    let inputAddress = UInt64(0x4000 + chain * 0x1000)
+    let outputAddress = UInt64(0x8000 + chain * 0x1000)
+    try memory.writeBytes(at: inputAddress, bytes: input)
+    let inputFlags = VirtioPackedDescriptorFlag.available
+      | (outputCapacity == 0 ? 0 : VirtioPackedDescriptorFlag.next)
+    let bufferID = UInt16(0x60 + chain)
+    try memory.writeBytes(
+      at: packedLayout().descriptorAddress(chain * 2),
+      bytes: bytesLE64(inputAddress) + bytesLE32(UInt32(input.count))
+        + bytesLE16(outputCapacity == 0 ? bufferID : 0) + bytesLE16(inputFlags))
+    if outputCapacity != 0 {
+      try memory.writeBytes(
+        at: packedLayout().descriptorAddress(chain * 2 + 1),
+        bytes: bytesLE64(outputAddress) + bytesLE32(outputCapacity) + bytesLE16(bufferID)
+          + bytesLE16(VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write))
+    }
+  }
+
+  private func initializedPackedDevice(_ device: inout VirtioFileSystemDevice) throws {
+    let backend = RecordingFileSystemBackend()
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue, backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue,
+      backend: backend)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue,
+      backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue,
+      backend: backend)
+  }
+
+  private func makePackedDevice() throws -> VirtioFileSystemDevice {
+    var device = try XCTUnwrap(makeDevice(
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked))
+    try initializedPackedDevice(&device)
+    return device
+  }
+
+  func testPackedInitPublishesTheSessionReplyInTheListsFirstRingEntry() throws {
+    var device = try makePackedDevice()
+    let backend = RecordingFileSystemBackend()
+    let memory = ByteMemory(size: 0x10000)
+    let layout = packedLayout()
+    try publishPacked(memory, input: initInput())
+
+    XCTAssertEqual(
+      try device.processPacked(queue: 1, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertTrue(device.sessionInitialized)
+    let reply = try memory.readBytes(at: 0x8000, count: 80)
+    XCTAssertEqual(le32(reply[0..<4]), 80)
+    XCTAssertEqual(le32(reply[4..<8]), 0)
+    XCTAssertEqual(le64(reply[8..<16]), 0x1122_3344_5566_7788)
+    XCTAssertEqual(le32(reply[16..<20]), 7)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 80)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x60)
+    XCTAssertEqual(device.packedRequestQueues[0].nextAvailableIndex, 2)
+  }
+
+  func testPackedWaitRetriesTheImmutableWireBytesBeforeYoungerWork() throws {
+    var device = try makePackedDevice()
+    let backend = RecordingFileSystemBackend()
+    let memory = ByteMemory(size: 0x10000)
+    let layout = packedLayout()
+    try publishPacked(memory, input: initInput())
+    _ = try device.processPacked(queue: 1, layout: layout, memory: memory, backend: backend)
+
+    let original = fuseInput(opcode: 1, unique: 21, payload: [1])
+    let younger = fuseInput(opcode: 1, unique: 22, payload: [2])
+    try publishPacked(memory, input: original, chain: 1)
+    try publishPacked(memory, input: younger, chain: 2)
+    backend.answers = [.wait]
+    XCTAssertEqual(
+      try device.processPacked(queue: 1, layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.requests.count, 1)
+    XCTAssertEqual(backend.requests[0].unique, 21)
+
+    let rewritten = fuseInput(opcode: 1, unique: 99, payload: [9])
+    XCTAssertEqual(rewritten.count, original.count)
+    try memory.writeBytes(at: 0x5000, bytes: rewritten)
+    backend.answers = [.reply([0x11])]
+    XCTAssertEqual(
+      try device.processPacked(queue: 1, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.requests.count, 2)
+    XCTAssertEqual(backend.requests[1].unique, 21)
+    XCTAssertEqual(backend.requests[1].payload, [1])
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(2) + 12), 0x61)
+
+    backend.answers = [.reply([0x22])]
+    XCTAssertEqual(
+      try device.processPacked(queue: 1, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.requests[2].unique, 22)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(4) + 12), 0x62)
+  }
+
+  func testFileSystemServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {
+    var splitOnly = try XCTUnwrap(makeDevice())
+    try initializedDevice(&splitOnly)
+    let memory = ByteMemory(size: 0x10000)
+    XCTAssertThrowsError(
+      try splitOnly.processPacked(
+        queue: 1, layout: packedLayout(), memory: memory, backend: RecordingFileSystemBackend())
+    ) { error in
+      XCTAssertEqual(error as? VirtioFileSystemError, .ringModeNotNegotiated)
+    }
+
+    var packed = try makePackedDevice()
+    let harness = QueueHarness()
+    XCTAssertThrowsError(
+      try packed.process(
+        queue: 1, layout: harness.layout, memory: harness.memory,
+        backend: RecordingFileSystemBackend())
+    ) { error in
+      XCTAssertEqual(error as? VirtioFileSystemError, .ringModeNotNegotiated)
+    }
   }
 }

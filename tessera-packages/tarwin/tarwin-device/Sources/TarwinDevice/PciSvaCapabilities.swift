@@ -190,7 +190,7 @@ public struct PciSvaConfigurationFacts: Equatable, Sendable {
       }
       let versionOne = (header >> 16) & 0xf == 1
       switch capability.kind {
-      case .acs, .advancedError:
+      case .acs, .advancedError, .sriov:
         continue
       case .ats:
         guard ats == nil else { return .failure(.duplicateCapabilities) }
