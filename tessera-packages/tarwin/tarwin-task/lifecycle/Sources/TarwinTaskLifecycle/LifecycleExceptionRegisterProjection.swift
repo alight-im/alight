@@ -226,10 +226,62 @@ public enum LifecycleExceptionRegisterProjection {
     recordCrashReport: (ExceptionMessage) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> ProcessExceptionCaptureDelivery {
-    return unsafe lifecycle.captureAndDeliverException(
+    // The channel-only form is lane-typed capture delivery with the lane
+    // evidence dropped; zero subject koids never leave this adapter.
+    unsafe captureAndDeliverLanes(
+      lifecycle: &lifecycle,
+      faulting: token,
+      kind: kind,
+      faultingAddress: faultingAddress,
+      frame: frame,
+      x64FSBase: x64FSBase,
+      registerStorage: registerStorage,
+      backtraceStorage: backtraceStorage,
+      jobs: &jobs,
+      systemCrashHandler: systemCrashHandler,
+      threadKoid: 0,
+      processKoid: 0,
+      resources: resources,
+      readWord: readWord,
+      sendCrashReport: sendCrashReport,
+      deliver: { channel, _, laneMessage in deliver(channel, laneMessage) },
+      recordCrashReport: recordCrashReport,
+      alreadyAtSafePoint: alreadyAtSafePoint)
+  }
+
+  /// Project, capture and route one synchronous fault with the public lane
+  /// facts of each routing attempt reaching `deliver`. The projection and
+  /// capture contract is exactly the channel-only form's; `threadKoid` and
+  /// `processKoid` are the object owner's nonzero faulting-object identities
+  /// a canonical `TarwinException/offer` names, while ancestor job subjects
+  /// are streamed from the job table by the core routing walk.
+  @_semantics("tarwin.context.any")
+  @unsafe public static func captureAndDeliverLanes(
+    lifecycle: inout ProcessExecutionLifecycle,
+    faulting token: ThreadExecutionToken,
+    kind: SynchronousFaultKind,
+    faultingAddress: UInt64,
+    frame: UnsafeRawBufferPointer,
+    x64FSBase: UInt64 = 0,
+    registerStorage: UnsafeMutableBufferPointer<UInt64>,
+    backtraceStorage: UnsafeMutableBufferPointer<UInt64>,
+    jobs: inout JobTable,
+    systemCrashHandler: UInt64?,
+    threadKoid: UInt64,
+    processKoid: UInt64,
+    resources: ProcessResourceSummary,
+    readWord: (UInt64) -> UInt64?,
+    sendCrashReport: (ExceptionMessage) -> Void = { _ in },
+    deliver: (UInt64, ExceptionOfferLane, ExceptionMessage) -> ExceptionHandlerResult,
+    recordCrashReport: (ExceptionMessage) -> Bool,
+    alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
+  ) -> ProcessExceptionCaptureDelivery {
+    return unsafe lifecycle.captureAndDeliverExceptionLanes(
       faulting: token,
       jobs: &jobs,
       systemCrashHandler: systemCrashHandler,
+      threadKoid: threadKoid,
+      processKoid: processKoid,
       resources: resources,
       sendCrashReport: sendCrashReport,
       deliver: deliver,

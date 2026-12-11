@@ -439,3 +439,51 @@ private func withPublicationMessage<T>(
     #expect(lanes[0] == (3, 30))
   }
 }
+
+@Test func publicationWriteStaysFixedCostAtMaximumShape() throws {
+  // Maximum-shape evidence: 34 public register words and the largest
+  // backtrace the wire admits. Publication cost must be proportional to the
+  // message extent alone, never to any process or job population.
+  let backtrace = [UInt64](repeating: 0x1000, count: 7_000)
+  let outcome = withPublicationMessage(
+    kind: .tagCheck, faultingAddress: 0xdead_beef, backtrace: backtrace
+  ) { message in
+    measureKernelOperations {
+      var bytes = [UInt8](repeating: 0, count: 65_536)
+      let written = bytes.withUnsafeMutableBytes { output in
+        ExceptionOfferPublication.writeProjectingDiagnostic(
+          exchange: 0xAA55,
+          lane: .systemCrashHandler,
+          message: message,
+          isa: .aarch64,
+          threadKoid: 0x1111,
+          processKoid: 0x2222,
+          into: output)
+      }
+      guard case .written = written else {
+        Issue.record("maximum-shape publication refused: \(written)")
+        return
+      }
+    }
+    var bytes = [UInt8](repeating: 0, count: 65_536)
+    return bytes.withUnsafeMutableBytes { output in
+      ExceptionOfferPublication.writeProjectingDiagnostic(
+        exchange: 0xAA55,
+        lane: .systemCrashHandler,
+        message: message,
+        isa: .aarch64,
+        threadKoid: 0x1111,
+        processKoid: 0x2222,
+        into: output)
+    }
+  }
+  guard let outcome else {
+    Issue.record("message construction failed")
+    return
+  }
+  guard case .written(let count) = outcome else {
+    Issue.record("publication refused: \(outcome)")
+    return
+  }
+  #expect(count == 88 + 34 * 8 + 7_000 * 8)
+}

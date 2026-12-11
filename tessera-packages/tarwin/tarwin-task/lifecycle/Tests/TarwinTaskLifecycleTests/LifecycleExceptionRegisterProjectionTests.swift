@@ -454,3 +454,54 @@ final class LifecycleExceptionRegisterProjectionTests: XCTestCase {
     }
   }
 }
+
+extension LifecycleExceptionRegisterProjectionTests {
+  func testCaptureAndDeliverLanesRoutesProjectedEvidenceWithExactLaneFacts() throws {
+    try withProjectionLifecycle { lifecycle, jobs in
+      guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+        XCTFail("main thread did not start")
+        return
+      }
+      XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+      try withFrame(byteCount: ArmTrapLayout.allocationSize) { frame in
+        store(frame, byteOffset: 29 * 8, value: 0x8000)
+        store(frame, byteOffset: ArmTrapLayout.elr, value: 0x1100)
+        store(frame, byteOffset: ArmTrapLayout.tpidr, value: 0x40_0000)
+        var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+        var backtrace = [UInt64](repeating: 0, count: 4)
+        let memory: [UInt64: UInt64] = [0x8000: 0, 0x8008: 0x1abc]
+        var delivered: [(UInt64, ExceptionOfferLane)] = []
+        let result = registers.withUnsafeMutableBufferPointer { registerStorage in
+          backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+            LifecycleExceptionRegisterProjection.captureAndDeliverLanes(
+              lifecycle: &lifecycle,
+              faulting: lifecycle.mainThread,
+              kind: .tagCheck,
+              faultingAddress: 0xdead,
+              frame: UnsafeRawBufferPointer(frame),
+              registerStorage: registerStorage,
+              backtraceStorage: backtraceStorage,
+              jobs: &jobs,
+              systemCrashHandler: nil,
+              threadKoid: 0x1111,
+              processKoid: 0x2222,
+              resources: projectionResources(),
+              readWord: { memory[$0] },
+              deliver: { channel, lane, message in
+                delivered.append((channel, lane))
+                XCTAssertEqual(channel, 10)
+                XCTAssertEqual(message.registers[32], 0x1100)
+                return .resumeThread
+              },
+              recordCrashReport: { _ in false })
+          }
+        }
+        XCTAssertEqual(result.outcome, .threadResumed(channel: 10))
+        XCTAssertEqual(result.backtraceCapture.frameCount, 2)
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first?.0, 10)
+        XCTAssertEqual(delivered.first?.1, .thread(threadKoid: 0x1111))
+      }
+    }
+  }
+}
