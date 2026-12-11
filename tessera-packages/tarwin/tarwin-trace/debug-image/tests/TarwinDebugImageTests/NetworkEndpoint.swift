@@ -64,7 +64,8 @@ private func peerTCPFrame(
   sequence: UInt32, acknowledgement: UInt32, flags: UInt8, payload: [UInt8] = [],
   options: [UInt8] = [], sourcePort: UInt16 = endpointPeerPort,
   sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
-  destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP
+  destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP,
+  controlLowBits: UInt8 = 0, urgent: UInt16 = 0
 ) -> [UInt8] {
   var tcp = [UInt8](repeating: 0, count: 20 + options.count + payload.count)
   tcp[0] = UInt8(sourcePort >> 8)
@@ -79,10 +80,12 @@ private func peerTCPFrame(
   tcp[9] = UInt8((acknowledgement >> 16) & 0xff)
   tcp[10] = UInt8((acknowledgement >> 8) & 0xff)
   tcp[11] = UInt8(acknowledgement & 0xff)
-  tcp[12] = UInt8(((20 + options.count) / 4) << 4)
+  tcp[12] = UInt8(((20 + options.count) / 4) << 4) | controlLowBits
   tcp[13] = flags
   tcp[14] = 16
   tcp[15] = 0
+  tcp[18] = UInt8(urgent >> 8)
+  tcp[19] = UInt8(urgent & 0xff)
   for index in 0..<options.count { tcp[20 + index] = options[index] }
   for index in 0..<payload.count { tcp[20 + options.count + index] = payload[index] }
   let sum = tcpChecksum(source: sourceIP, destination: destinationIP, segment: tcp)
@@ -352,6 +355,24 @@ func networkEndpointRetransmitsTheSameSegmentAndThenResetsSilence() {
 }
 
 @Test
+func networkEndpointSynLossResponseRestartsTheRetransmissionDeadline() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  #expect(harness.emitted.count == 1)
+
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 199)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == harness.emitted[0])
+
+  harness.poll(now: 200)
+  harness.poll(now: 398)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 399)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted[2] == harness.emitted[0])
+}
+
+@Test
 func networkEndpointFinDrainsOutputBeforeCloseAndReturnsToListen() {
   let harness = EndpointHarness()
   harness.handshake()
@@ -413,6 +434,139 @@ func networkEndpointHonoursNegotiatedSizeAndRefusesUnnegotiatedOptions() {
       payload: [66], options: timestamped))
   #expect(harness.received == [65])
   #expect(harness.emitted.isEmpty)
+}
+
+@Test
+func networkEndpointRefusesNonzeroTcpControlBitsAndUnnegotiatedEcn() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn, controlLowBits: 1))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.emitted.isEmpty)
+
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack | DebugTCPFlag.ece, payload: [65]))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack | DebugTCPFlag.cwr, payload: [66]))
+  #expect(harness.received.isEmpty)
+  #expect(harness.emitted.isEmpty)
+  #expect(harness.endpoint.phase == .established)
+}
+
+@Test
+func networkEndpointAnswersEcnSetupSynWithoutNegotiatingEcn() {
+  let harness = EndpointHarness()
+  let synFlags = DebugTCPFlag.syn | DebugTCPFlag.ece | DebugTCPFlag.cwr
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: synFlags))
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.emitted.count == 1)
+  guard let synack = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("ECN-declining SYN+ACK did not parse")
+    return
+  }
+  #expect(synack.tcp.flags & (DebugTCPFlag.syn | DebugTCPFlag.ack) == DebugTCPFlag.syn | DebugTCPFlag.ack)
+  #expect(synack.tcp.flags & (DebugTCPFlag.ece | DebugTCPFlag.cwr) == 0)
+
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: synFlags))
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == harness.emitted[0])
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+
+  harness.emitted.removeAll()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack | DebugTCPFlag.ece, payload: [65]))
+  #expect(harness.received.isEmpty)
+  #expect(harness.emitted.isEmpty)
+}
+
+@Test
+func networkEndpointHandshakeResetCannotUseFutureOrUnnegotiatedControlEvidence() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.emitted.count == 1)
+
+  // The SYN+ACK occupies exactly 5000..5001. Acknowledging 5002 is output
+  // evidence the peer cannot have, and ECN was not negotiated by SYN+ACK.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5002, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack | DebugTCPFlag.ece))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack | DebugTCPFlag.cwr))
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.connects == 0)
+  #expect(harness.emitted.count == 1)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.connects == 0)
+}
+
+@Test
+func networkEndpointResetRequiresWellFormedControlAndExactAcknowledgementEvidence() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [65]))
+  let outputInFlightBeforeResetChecks = harness.endpoint.outputInFlight
+  #expect(outputInFlightBeforeResetChecks)
+
+  // The in-flight output occupies 5001..5003. Acknowledgement 5002 splits
+  // that indivisible frame and 5004 claims unsent bytes, so neither can make
+  // even an exact-sequence reset into connection evidence.
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5002, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5004, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  let outputInFlightAfterInvalidAcknowledgements = harness.endpoint.outputInFlight
+  #expect(outputInFlightAfterInvalidAcknowledgements)
+  #expect(harness.disconnects == 0)
+
+  // SYN, URG and nonzero urgent evidence poison the complete segment before
+  // its reset bit is considered.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5003,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.syn | DebugTCPFlag.ack))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5003,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.urg | DebugTCPFlag.ack, urgent: 1))
+  #expect(harness.endpoint.phase == .established)
+  let outputInFlightAfterControlDamage = harness.endpoint.outputInFlight
+  #expect(outputInFlightAfterControlDamage)
+  #expect(harness.disconnects == 0)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.stream.count == 0)
+
+  let pureReset = EndpointHarness()
+  pureReset.handshake()
+  pureReset.receive(peerTCPFrame(sequence: 1001, acknowledgement: 0, flags: DebugTCPFlag.rst))
+  #expect(pureReset.endpoint.phase == .listen)
+  #expect(pureReset.disconnects == 1)
 }
 
 @Test
@@ -611,6 +765,22 @@ func networkEndpointCloseFinishesQueuedBytesBeforeFin() {
   #expect(acknowledgement.tcp.flags & DebugTCPFlag.fin == 0)
   #expect(acknowledgement.tcp.acknowledgement == 1003)
 
+  // Input sequence 1003 is after the accepted FIN. Bytes or another FIN
+  // there are sequence-consuming damage, not input the byte pump may see.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [66]))
+  harness.receive(
+    peerTCPFrame(sequence: 1003, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack, payload: [66]))
+  #expect(harness.endpoint.phase == .closeWait)
+  #expect(harness.received == [65])
+  #expect(harness.emitted.count == 2)
+
   harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 5537, flags: DebugTCPFlag.ack))
   #expect(harness.endpoint.phase == .closeWait)
   #expect(harness.emitted.count == 3)
@@ -631,6 +801,13 @@ func networkEndpointCloseFinishesQueuedBytesBeforeFin() {
   #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
   #expect(fin.tcp.sequence == 6001)
   #expect(fin.tcp.acknowledgement == 1003)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 6001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [67]))
+  #expect(harness.received == [65])
+  #expect(harness.emitted.count == 4)
 
   harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 6002, flags: DebugTCPFlag.ack))
   #expect(harness.endpoint.phase == .listen)
@@ -653,6 +830,28 @@ func networkEndpointActiveCloseUsesOneTrackedFin() {
   #expect(fin.tcp.sequence == 5001)
   harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5002, flags: DebugTCPFlag.ack))
   #expect(harness.endpoint.phase == .listen)
+}
+
+@Test
+func networkEndpointSimultaneousCloseAcknowledgesPeerFinBeforeListening() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.close()
+  #expect(harness.endpoint.phase == .lastAck)
+  #expect(harness.emitted.count == 1)
+
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5002, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.emitted.count == 2)
+  guard let acknowledgement = parseEndpointFrame(harness.emitted[1]) else {
+    Issue.record("simultaneous-close acknowledgement did not parse")
+    return
+  }
+  #expect(acknowledgement.tcp.flags & DebugTCPFlag.fin == 0)
+  #expect(acknowledgement.tcp.acknowledgement == 1002)
+  #expect(acknowledgement.tcp.payloadBytes == 0)
 }
 
 @Test

@@ -259,6 +259,12 @@ public enum DebugTCPFlag {
   public static let psh: UInt8 = 8
   public static let ack: UInt8 = 16
   public static let urg: UInt8 = 32
+  /// Explicit Congestion Notification echo. The debug endpoint never
+  /// negotiates ECN, so this bit is not connection evidence after a SYN.
+  public static let ece: UInt8 = 64
+  /// Congestion-window-reduced. It is meaningful only inside an ECN
+  /// negotiation this endpoint never makes.
+  public static let cwr: UInt8 = 128
 }
 
 public struct DebugTCPSegment: Sendable, Equatable {
@@ -295,14 +301,17 @@ func debugTCPChecksumSum(
 
 /// Parse a TCP segment already bounded to its IPv4 payload. The checksum is
 /// validated before any field is exposed. Options are skipped, not interpreted:
-/// the minimal debug endpoint negotiates no option it depends on.
+/// the minimal debug endpoint negotiates no option it depends on. The data
+/// offset's low nibble is TCP's reserved bits plus the experimental nonce bit;
+/// this endpoint uses neither, so nonzero control evidence there is wire
+/// damage rather than another extension to half-read.
 public func parseDebugTCPSegment(
   length: UInt64, source: UInt32, destination: UInt32, byte: (UInt64) -> UInt8
 ) -> DebugTCPSegment? {
   guard length >= DebugNetworkLayout.tcpHeaderBytes else { return nil }
   let headerBytes = UInt64(byte(12) >> 4) * 4
   guard headerBytes >= DebugNetworkLayout.tcpHeaderBytes, headerBytes <= 60,
-    length >= headerBytes
+    length >= headerBytes, byte(12) & 0x0f == 0
   else { return nil }
   let sum = debugTCPChecksumSum(
     source: source, destination: destination, tcpBytes: length, byte: byte)

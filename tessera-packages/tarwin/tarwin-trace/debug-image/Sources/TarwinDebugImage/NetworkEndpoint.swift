@@ -70,6 +70,13 @@ private func debugNetworkUnicastIPv4(_ address: UInt32) -> Bool {
   return first != 0 && first != 127 && first < 224
 }
 
+/// A synchronizer may offer ECN with exactly the RFC 3168 ECE+CWR spelling.
+/// This endpoint does not implement ECN and answers without ECE, so the offer
+/// does not become connection state; every other control spelling is damage.
+private func debugTCPSynchronizingFlags(_ flags: UInt8) -> Bool {
+  flags == DebugTCPFlag.syn || flags == (DebugTCPFlag.syn | DebugTCPFlag.ece | DebugTCPFlag.cwr)
+}
+
 /// The one-connection TCP endpoint. It is deliberately stop-and-wait: a
 /// debugger exchange is synchronous, and keeping exactly one sequence-consuming
 /// segment in fixed storage makes loss recovery exact without a reassembly or
@@ -88,6 +95,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var maximumSegmentBytes: UInt64 = 536
   private var acknowledgementPending = false
   private var finPending = false
+  private var peerInputClosed = false
   private var disconnectReported = false
 
   private var inFlightFrame = InlineArray<1514, UInt8>(repeating: 0)
@@ -182,8 +190,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
         return
       }
       inFlightRetries += 1
-      inFlightAt = now
-      emitStoredFrame(emitFrame: emitFrame)
+      emitStoredFrame(now: now, emitFrame: emitFrame)
     }
     drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
   }
@@ -234,6 +241,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     maximumSegmentBytes = 536
     acknowledgementPending = false
     finPending = false
+    peerInputClosed = false
     disconnectReported = false
     hasInFlight = false
     inFlightFrameBytes = 0
@@ -370,9 +378,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
     now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
-    // A listener answers exactly a plain SYN. ACK-bearing or data-bearing
-    // synchronizers are not the narrow debug server socket.
-    guard tcp.flags == DebugTCPFlag.syn, tcp.payloadBytes == 0 else { return }
+    // A listener answers exactly a synchronizer. An ECN-setup SYN is still
+    // ordinary synchronization here because the SYN+ACK declines ECN;
+    // ACK-bearing or data-bearing synchronizers are not the narrow debug
+    // server socket.
+    guard debugTCPSynchronizingFlags(tcp.flags), tcp.payloadBytes == 0 else { return }
     peerMAC = ethernet.source
     peerIPv4 = ipv4.source
     peerPort = tcp.sourcePort
@@ -404,22 +414,31 @@ public struct DebugNetworkEndpoint: ~Copyable {
     guard ethernet.source == peerMAC, ipv4.source == peerIPv4,
       tcp.sourcePort == peerPort
     else { return }
-
-    // A repeated plain SYN is answered by retransmitting the same SYN+ACK.
-    // Every other SYN-bearing segment is handshake damage: this narrow server
-    // does not implement simultaneous open or late SYN reuse.
+    // A repeated synchronizer is answered by retransmitting the same
+    // SYN+ACK. Every other SYN-bearing segment is handshake damage: this
+    // narrow server does not implement simultaneous open or late SYN reuse.
     if tcp.flags & DebugTCPFlag.syn != 0 {
-      if tcp.flags == DebugTCPFlag.syn, tcp.payloadBytes == 0,
+      if debugTCPSynchronizingFlags(tcp.flags), tcp.payloadBytes == 0,
         tcp.sequence &+ 1 == peerNext, hasInFlight
       {
-        emitStoredFrame(emitFrame: emitFrame)
+        emitStoredFrame(now: now, emitFrame: emitFrame)
       }
       return
     }
+    // The SYN+ACK carries no ECN negotiation. Outside the synchronizer
+    // itself, ECE or CWR cannot acquire meaning during the handshake by
+    // riding on a reset or completing ACK.
+    guard tcp.flags & (DebugTCPFlag.ece | DebugTCPFlag.cwr) == 0 else { return }
     if tcp.flags & DebugTCPFlag.rst != 0 {
-      if tcp.sequence == peerNext {
-        resetState()
-      }
+      // An exact-sequence reset is still not stronger than TCP's output
+      // acknowledgement evidence when it carries an ACK. A partial or future
+      // acknowledgement cannot prove this connection's SYN+ACK state and so
+      // cannot tear it down.
+      guard tcp.sequence == peerNext else { return }
+      if tcp.flags & DebugTCPFlag.ack != 0,
+        tcpAcknowledgementState(tcp.acknowledgement) == .invalid
+      { return }
+      resetState()
       return
     }
     guard tcp.flags & DebugTCPFlag.ack != 0,
@@ -449,6 +468,32 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard tcp.sourcePort == peerPort else { return }
+    // Established-input control validation comes before reset handling. A
+    // SYN-bearing or urgent segment and unnegotiated ECE/CWR are forms this
+    // endpoint refuses as a whole; setting RST in the same damaged segment
+    // cannot promote it into teardown evidence. The urgent pointer is zero
+    // even when URG is clear because this endpoint has no use for nonzero
+    // bytes it would otherwise have to remember were meaningless.
+    guard tcp.flags & (DebugTCPFlag.syn | DebugTCPFlag.urg | DebugTCPFlag.ece | DebugTCPFlag.cwr) == 0,
+      tcp.urgent == 0
+    else { return }
+
+    // A pure reset carries no acknowledgement and is validated by sequence
+    // alone. When ACK is present, however, impossible partial or future output
+    // evidence invalidates the complete segment before its reset bit is read.
+    let acknowledgementState = tcp.flags & DebugTCPFlag.ack != 0
+      ? tcpAcknowledgementState(tcp.acknowledgement) : .duplicate
+    guard acknowledgementState != .invalid else { return }
+
+    // FIN is the end of the peer's sequence space. Once it has been accepted,
+    // bytes or another FIN at the exact next sequence are not retransmission
+    // or reordering: they are sequence-consuming input after end-of-stream
+    // and the complete segment is wire damage. Pure acknowledgements and pure
+    // resets remain valid because they consume no input sequence.
+    if peerInputClosed, tcp.sequence == peerNext,
+      tcp.payloadBytes != 0 || tcp.flags & DebugTCPFlag.fin != 0
+    { return }
+
     if tcp.flags & DebugTCPFlag.rst != 0 {
       // A reset is connection evidence only at the exact next input
       // sequence. An in-window but out-of-order reset is wire damage or loss
@@ -462,23 +507,12 @@ public struct DebugNetworkEndpoint: ~Copyable {
       resetState()
       return
     }
-    // The debug stream never uses urgent data. Ignoring it is a canonical
-    // refusal: the peer retransmits without changing what the byte pump sees.
-    guard tcp.flags & DebugTCPFlag.urg == 0, tcp.urgent == 0,
-      tcp.flags & DebugTCPFlag.syn == 0, tcp.flags & DebugTCPFlag.ack != 0
-    else { return }
-
-    let acknowledgementState = tcpAcknowledgementState(tcp.acknowledgement)
-    guard acknowledgementState != .invalid else { return }
-    if acknowledgementState == .complete {
-      clearInFlight()
-      if phase == .lastAck {
-        // The close completed. The transport was already disconnected when
-        // the close began; returning to listen must not report it again.
-        resetState()
-        return
-      }
-    }
+    guard tcp.flags & DebugTCPFlag.ack != 0 else { return }
+    // A FIN-completing acknowledgement may itself carry the peer's remaining
+    // input or FIN in simultaneous close. Sequence input must therefore be
+    // consumed and acknowledged before returning the endpoint to listen.
+    let completedClose = acknowledgementState == .complete && phase == .lastAck
+    if acknowledgementState == .complete { clearInFlight() }
 
     var acceptedBytes = false
     if tcp.sequence == peerNext {
@@ -494,6 +528,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
       if tcp.flags & DebugTCPFlag.fin != 0 {
         peerNext = peerNext &+ 1
         acceptedBytes = true
+        peerInputClosed = true
         if phase == .established {
           phase = .closeWait
           reportDisconnect(disconnect)
@@ -512,6 +547,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
       return
     }
     drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
+    if completedClose {
+      // The transport was already disconnected when the close began;
+      // returning to listen must not report it again.
+      resetState()
+    }
   }
 
 
@@ -700,10 +740,14 @@ public struct DebugNetworkEndpoint: ~Copyable {
   }
 
   private mutating func emitStoredFrame(
+    now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard hasInFlight, inFlightFrameBytes != 0 else { return }
     let frame = inFlightFrame
+    // Every emission, whether timer-driven or loss-evidence-driven, starts
+    // the interval the next retransmission deadline measures.
+    inFlightAt = now
     emitFrame(inFlightFrameBytes) { frame[Int($0)] }
   }
 }
