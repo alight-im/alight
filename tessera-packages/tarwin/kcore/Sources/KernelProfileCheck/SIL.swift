@@ -1066,7 +1066,8 @@ struct SILParser {
   static func isLocalMemoryAccessOpcode(_ opcode: String) -> Bool {
     switch opcode {
     case "alloc_stack", "alloc_box", "project_box", "store", "store_borrow", "assign", "load",
-      "load_borrow", "copy_addr", "begin_access", "end_access", "begin_unpaired_access",
+      "load_borrow", "copy_addr", "explicit_copy_addr", "begin_access", "end_access",
+      "begin_unpaired_access",
       "end_unpaired_access", "destroy_addr", "dealloc_stack", "unchecked_addr_cast",
       "copy_value", "begin_borrow", "end_borrow", "move_value", "mark_dependence",
       "explicit_copy_value", "borrowed", "debug_value", "debug_value_addr",
@@ -1336,6 +1337,12 @@ struct SILParser {
         // later load. Merge the bounded provenance alternatives; an unknown in
         // either input remains fail-closed evidence rather than being forgotten.
         storeMemory(source, to: destination)
+        if opcode == "store_borrow" {
+          // `store_borrow` yields the borrowed destination address as its
+          // result, and correct uses of the storage go through that result
+          // rather than the allocation's original address.
+          for result in results { memoryBases[result] = destination }
+        }
       }
     case "load", "load_borrow":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
@@ -1370,34 +1377,50 @@ struct SILParser {
       // context check refuse a closure it cannot name instead of losing it.
       value.noEscape = value.noEscape || loadedPointeeIsNoEscapeFunction()
       define(value)
-    case "copy_addr":
+    case "copy_addr", "explicit_copy_addr":
+      // `explicit_copy_addr` is the ownership-checking spelling of the same
+      // memory copy; the move-only distinction does not change provenance.
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
-      if ids.count >= 2, let source = memoryBase(of: ids[0]),
+      if ids.count >= 2 {
+        let source = memoryBase(of: ids[0])
         let destination = memoryBase(of: ids[1])
-      {
-        // Copying memory copies the whole addressed object, including exact
-        // child slots. Snapshot the source facts first because overlapping
-        // source and destination roots must not turn the copy into a mutation
-        // of the array being copied.
-        let sourceFacts = Array(memoryContents).filter { source.contains($0.key) }
-        switch memoryContents[source] ?? .unknown {
-        case .value(let sourceValue):
-          storeMemory(sourceValue, to: destination)
-        case .uninitialized, .unknown:
-          // A copy on one control-flow path does not erase a provenance-bearing
-          // value that reaches the same join on another path. Keep that value
-          // as an alternative beside the opaque copied bytes.
-          mergeOpaqueMemory(at: destination)
-        }
-        for (sourceLocation, content) in sourceFacts where sourceLocation != source {
-          var target = destination
-          target.projection.append(contentsOf: sourceLocation.projection.dropFirst(source.projection.count))
-          switch content {
-          case .value(let copied):
-            seedMemory(at: target, source: copied)
+        if let destination {
+          // Copying memory copies the whole addressed object, including exact
+          // child slots. Snapshot the source facts first because overlapping
+          // source and destination roots must not turn the copy into a mutation
+          // of the array being copied. A source outside the local model is
+          // opaque memory and therefore contributes an unknown alternative.
+          let sourceFacts = source.map { root in
+            Array(memoryContents).filter { root.contains($0.key) }
+          } ?? []
+          switch source.map({ memoryContents[$0] ?? .unknown }) ?? .unknown {
+          case .value(let sourceValue):
+            storeMemory(sourceValue, to: destination)
           case .uninitialized, .unknown:
-            mergeOpaqueMemory(at: target)
+            // A copy on one control-flow path does not erase a provenance-bearing
+            // value that reaches the same join on another path. Keep that value
+            // as an alternative beside the opaque copied bytes.
+            mergeOpaqueMemory(at: destination)
           }
+          if let source {
+            for (sourceLocation, content) in sourceFacts where sourceLocation != source {
+              var target = destination
+              target.projection.append(
+                contentsOf: sourceLocation.projection.dropFirst(source.projection.count))
+              switch content {
+              case .value(let copied):
+                seedMemory(at: target, source: copied)
+              case .uninitialized, .unknown:
+                mergeOpaqueMemory(at: target)
+              }
+            }
+          }
+        }
+        // `[take]` is a move out of the source address. Even when the copy's
+        // destination is outside the local model, the source no longer carries
+        // its old exact contents after this instruction.
+        if text.find("[take]", from: opcodeEnd) != nil, let source {
+          destroyMemory(at: source)
         }
       }
     case "tuple", "struct":
@@ -1457,8 +1480,8 @@ struct SILParser {
         }
       }
       define(value)
-    case "begin_access", "unchecked_addr_cast", "struct_element_addr", "tuple_element_addr",
-      "index_addr":
+    case "begin_access", "begin_unpaired_access", "unchecked_addr_cast", "struct_element_addr",
+      "tuple_element_addr", "index_addr":
       // Static element projections name exact child slots. Dynamic indices
       // and projections of undeclared resilient layouts conservatively alias
       // the whole object rather than inventing an element position.
@@ -1508,7 +1531,7 @@ struct SILParser {
     case "copy_value", "begin_borrow", "move_value", "mark_dependence", "explicit_copy_value",
       "borrowed", "mark_uninitialized", "mark_unresolved_non_copyable_value",
       "copyable_to_moveonlywrapper", "copyable_to_moveonlywrapper_addr",
-      "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable":
+      "moveonlywrapper_to_copyable_addr", "moveonlywrapper_to_copyable", "drop_deinit":
       propagateMemoryAlias()
       define(operand())
     // These operations create or convert a function value. Its origin remains

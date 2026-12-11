@@ -2347,6 +2347,160 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     ])
 }
 
+/// Common context fixture for exact local-memory provenance forms. `second`
+/// is already `@AnyContext`, so its sleeping call is always the one expected
+/// diagnostic; losing the closure in memory adds a second diagnostic for an
+/// undeclared non-escaping value at the call to `run`.
+private func closureMemoryModule(file: String, callerBody: String) -> String {
+  """
+  sil_stage raw
+
+  // sleeps(), loc "\(file)":1:6, scope 1
+  sil hidden [ossa] @$s1M6sleepsyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "\(file)":1:20, scope 1
+    return %0, loc "\(file)":1:20, scope 1
+  } // end sil function '$s1M6sleepsyyF'
+
+  // run(_:), loc "\(file)":3:6, scope 2
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+  bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+    %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "\(file)":4:3, scope 2
+    %2 = tuple (), loc "\(file)":5:1, scope 2
+    return %2, loc "\(file)":5:1, scope 2
+  } // end sil function '$s1M3runyyyyXEF'
+
+  // second(), loc "\(file)":7:6, scope 3
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M6secondyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = function_ref @$s1M6sleepsyyF : $@convention(thin) () -> (), loc "\(file)":8:3, scope 3
+    %1 = apply %0() : $@convention(thin) () -> (), loc "\(file)":8:3, scope 3
+    %2 = tuple (), loc "\(file)":9:1, scope 3
+    return %2, loc "\(file)":9:1, scope 3
+  } // end sil function '$s1M6secondyyF'
+
+  // caller(), loc "\(file)":11:6, scope 4
+  sil hidden [ossa] @$s1M6calleryyF : $@convention(thin) () -> () {
+  bb0:
+  \(callerBody)
+    %90 = tuple (), loc "\(file)":20:1, scope 4
+    return %90, loc "\(file)":20:1, scope 4
+  } // end sil function '$s1M6calleryyF'
+  """
+}
+
+/// `store_borrow` returns the borrowed destination address and correct uses
+/// of the storage go through it. That result is the same slot the store
+/// wrote, not a fresh opaque address.
+@Test func storeBorrowResultAliasesBorrowedStorageProvenance() {
+  let sil = closureMemoryModule(file: "b.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "b.swift":12:7, scope 4
+    %1 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "b.swift":12:24, scope 4
+    %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "b.swift":12:24, scope 4
+    %3 = store_borrow %2 to %0 : $*@noescape @callee_guaranteed () -> (), loc "b.swift":12:7, scope 4
+    %4 = load %3 : $*@noescape @callee_guaranteed () -> (), loc "b.swift":13:14, scope 4
+    %5 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "b.swift":13:3, scope 4
+    %6 = apply %5(%4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "b.swift":13:3, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "b.swift":14:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "b.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// An unpaired access begins the same address projection as `begin_access`;
+/// its extra scratch-buffer operand is access bookkeeping, not a second base
+/// the target projection may belong to.
+@Test func beginUnpairedAccessAliasesTargetStorageProvenance() {
+  let sil = closureMemoryModule(file: "u.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "u.swift":12:7, scope 4
+    %1 = alloc_stack $Builtin.UnsafeValueBuffer, loc "u.swift":12:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "u.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "u.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "u.swift":12:7, scope 4
+    %5 = begin_unpaired_access [read] [static] %0 : $*@noescape @callee_guaranteed () -> (), %1 : $*Builtin.UnsafeValueBuffer, loc "u.swift":13:14, scope 4
+    %6 = load %5 : $*@noescape @callee_guaranteed () -> (), loc "u.swift":13:14, scope 4
+    %7 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "u.swift":13:3, scope 4
+    %8 = apply %7(%6) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "u.swift":13:3, scope 4
+    end_unpaired_access [static] %1 : $*Builtin.UnsafeValueBuffer, loc "u.swift":14:1, scope 4
+    dealloc_stack %1 : $*Builtin.UnsafeValueBuffer, loc "u.swift":14:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "u.swift":14:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "u.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// `drop_deinit` of an address is an identity projection: it suppresses the
+/// aggregate deinitializer while keeping the fields readable. The projected
+/// address therefore carries the same local-memory provenance.
+@Test func dropDeinitAddressAliasesStorageProvenance() {
+  let sil = closureMemoryModule(file: "d.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "d.swift":12:7, scope 4
+    %1 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "d.swift":12:24, scope 4
+    %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "d.swift":12:24, scope 4
+    store %2 to %0 : $*@noescape @callee_guaranteed () -> (), loc "d.swift":12:7, scope 4
+    %3 = drop_deinit %0 : $*@noescape @callee_guaranteed () -> (), loc "d.swift":13:7, scope 4
+    %4 = load %3 : $*@noescape @callee_guaranteed () -> (), loc "d.swift":13:14, scope 4
+    %5 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "d.swift":13:3, scope 4
+    %6 = apply %5(%4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "d.swift":13:3, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "d.swift":14:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "d.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// `explicit_copy_addr` differs from `copy_addr` only in ownership checking
+/// for move-only values. It copies the same provenance-bearing bytes from
+/// one local cell to another.
+@Test func explicitCopyAddressCopiesStorageProvenance() {
+  let sil = closureMemoryModule(file: "c.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "c.swift":12:7, scope 4
+    %1 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "c.swift":13:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "c.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "c.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "c.swift":12:7, scope 4
+    explicit_copy_addr %0 to [init] %1 : $*@noescape @callee_guaranteed () -> (), loc "c.swift":13:7, scope 4
+    %4 = load %1 : $*@noescape @callee_guaranteed () -> (), loc "c.swift":14:14, scope 4
+    %5 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "c.swift":14:3, scope 4
+    %6 = apply %5(%4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "c.swift":14:3, scope 4
+    dealloc_stack %1 : $*@noescape @callee_guaranteed () -> (), loc "c.swift":15:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "c.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "c.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// A taking address copy moves the source bytes. The destination keeps exact
+/// provenance, while a later load through the source address is uninitialized
+/// evidence and must fail closed rather than reuse the moved value.
+@Test func takingCopyAddressMovesStorageProvenance() {
+  let sil = closureMemoryModule(file: "t.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "t.swift":12:7, scope 4
+    %1 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "t.swift":13:7, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "t.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "t.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "t.swift":12:7, scope 4
+    copy_addr [take] %0 to [init] %1 : $*@noescape @callee_guaranteed () -> (), loc "t.swift":13:7, scope 4
+    %4 = load %0 : $*@noescape @callee_guaranteed () -> (), loc "t.swift":14:14, scope 4
+    %5 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "t.swift":14:3, scope 4
+    %6 = apply %5(%4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "t.swift":14:3, scope 4
+    dealloc_stack %1 : $*@noescape @callee_guaranteed () -> (), loc "t.swift":15:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "t.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "t.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "t.swift:14:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
+    ])
+}
+
 /// The check is a build step of the whole kernel, so it must stay linear in
 /// the program: a chain of 50,000 `@AnyContext` functions, each calling the
 /// next, the last one calling sleeping code. Measured on the build machine
