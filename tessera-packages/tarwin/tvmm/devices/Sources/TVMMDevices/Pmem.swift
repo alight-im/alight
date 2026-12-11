@@ -18,6 +18,9 @@ public enum VirtioPmemDeviceError: Error, Equatable, Sendable {
   case requestHeaderInvalid
   case requestMissingResponse
   case resetRefused
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 /// Persistence backend behind virtio-pmem. The memory range itself is mapped
@@ -50,8 +53,35 @@ public enum VirtioPmemQueueResult: Equatable, Sendable {
   case completed(interrupt: Bool)
 }
 
+/// One popped flush chain in the ring format feature negotiation selected.
+private enum PmemChain: Equatable, Sendable {
+  case split(VirtioDescriptorChain)
+  case packed(PackedVirtqueueChain)
+
+  var readableBytes: UInt64 {
+    switch self {
+    case .split(let chain): return chain.readableBytes
+    case .packed(let chain): return chain.readableBytes
+    }
+  }
+
+  var writableBytes: UInt64 {
+    switch self {
+    case .split(let chain): return chain.writableBytes
+    case .packed(let chain): return chain.writableBytes
+    }
+  }
+
+  func gather(memory: any VirtioMemory) throws -> [UInt8] {
+    switch self {
+    case .split(let chain): return try gatherReadableBytes(chain, memory: memory)
+    case .packed(let chain): return try gatherReadableBytes(chain, memory: memory)
+    }
+  }
+}
+
 private struct RetainedPmemRequest: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
+  var chain: PmemChain
   var type: UInt32
 }
 
@@ -69,6 +99,7 @@ public struct VirtioPmemDevice: Equatable, Sendable {
 
   public private(set) var state: VirtioDeviceState
   public private(set) var requestQueue: SplitVirtqueue
+  public private(set) var packedRequestQueue: PackedVirtqueue
   public let regionStart: UInt64
   public let regionSize: UInt64
 
@@ -90,6 +121,7 @@ public struct VirtioPmemDevice: Equatable, Sendable {
     if sharedMemoryRegion { features |= VirtioPmemFeature.sharedMemoryRegion }
     state = VirtioDeviceState(offeredFeatures: features)
     requestQueue = SplitVirtqueue()
+    packedRequestQueue = PackedVirtqueue()
     self.regionStart = regionStart
     self.regionSize = regionSize
   }
@@ -102,6 +134,7 @@ public struct VirtioPmemDevice: Equatable, Sendable {
     guard backend.resetPersistentMemoryFlush() else { return false }
     state.reset()
     requestQueue.reset()
+    packedRequestQueue.reset()
     retainedRequest = nil
     flushActive = false
     return true
@@ -137,8 +170,14 @@ public struct VirtioPmemDevice: Equatable, Sendable {
       nextUsedIndex: queue.nextUsedIndex, broken: true)
   }
 
+  private static func brokenQueue(_ queue: PackedVirtqueue) -> PackedVirtqueue {
+    PackedVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      availableWrapCounter: queue.availableWrapCounter, broken: true)
+  }
+
   private static func validateAndDecode(
-    _ chain: VirtioDescriptorChain, memory: any VirtioMemory
+    _ chain: PmemChain, memory: any VirtioMemory
   ) throws -> UInt32 {
     guard chain.readableBytes == 4 else {
       throw VirtioPmemDeviceError.requestHeaderInvalid
@@ -146,12 +185,12 @@ public struct VirtioPmemDevice: Equatable, Sendable {
     guard chain.writableBytes >= 4 else {
       throw VirtioPmemDeviceError.requestMissingResponse
     }
-    let readable = try gatherReadableBytes(chain, memory: memory)
+    let readable = try chain.gather(memory: memory)
     return le32(readable[0..<4])
   }
 
   private mutating func complete(
-    _ request: RetainedPmemRequest, success: Bool,
+    _ chain: VirtioDescriptorChain, success: Bool,
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> VirtioPmemQueueResult {
     // Completion ownership has already been settled by the caller. Clear the
@@ -159,11 +198,42 @@ public struct VirtioPmemDevice: Equatable, Sendable {
     // reinterpret the same host flush as a new operation later.
     retainedRequest = nil
     let response = bytesLE32(success ? 0 : UInt32.max)
-    try scatterWritableBytes(response, into: request.chain, memory: memory)
+    try scatterWritableBytes(response, into: chain, memory: memory)
     let interrupt = try requestQueue.complete(
-      request.chain, bytesWritten: 4, layout: layout, memory: memory,
+      chain, bytesWritten: 4, layout: layout, memory: memory,
       features: state.acceptedFeatures)
     return .completed(interrupt: interrupt)
+  }
+
+  private mutating func complete(
+    _ chain: PackedVirtqueueChain, success: Bool,
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> VirtioPmemQueueResult {
+    retainedRequest = nil
+    let response = bytesLE32(success ? 0 : UInt32.max)
+    try scatterWritableBytes(response, into: chain, memory: memory)
+    let interrupt = try packedRequestQueue.complete(
+      chain, bytesWritten: 4, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+    return .completed(interrupt: interrupt)
+  }
+
+  /// Drive the backend ownership machine for one validated type. Nil means
+  /// definite pre-start or in-progress backpressure; a Boolean means the
+  /// device now owns the exact response value it may publish once.
+  private mutating func flushResult(
+    type: UInt32, backend: any VirtioPmemBackend
+  ) -> Bool? {
+    // An unknown request type is completed by the device itself. It neither
+    // starts nor consumes a backing flush.
+    guard type == VirtioPmemRequestType.flush.rawValue else { return false }
+    if !flushActive {
+      guard backend.beginPersistentMemoryFlush() else { return nil }
+      flushActive = true
+    }
+    guard let completion = backend.finishPersistentMemoryFlush() else { return nil }
+    flushActive = false
+    return completion == .success
   }
 
   /// Service one requestq chain. A new flush starts the backing operation at
@@ -174,42 +244,80 @@ public struct VirtioPmemDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioPmemBackend
   ) throws -> VirtioPmemQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioPmemDeviceError.ringModeNotNegotiated
+    }
     do {
       let request: RetainedPmemRequest
       if let retainedRequest {
+        guard case .split = retainedRequest.chain else {
+          throw VirtioPmemDeviceError.ringModeNotNegotiated
+        }
         request = retainedRequest
       } else {
         guard let chain = try requestQueue.pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else { return .idle }
-        let type = try Self.validateAndDecode(chain, memory: memory)
-        request = RetainedPmemRequest(chain: chain, type: type)
+        let wrapped = PmemChain.split(chain)
+        let type = try Self.validateAndDecode(wrapped, memory: memory)
+        request = RetainedPmemRequest(chain: wrapped, type: type)
       }
 
-      if request.type != VirtioPmemRequestType.flush.rawValue {
-        // An unknown request type is completed by the device itself. It neither
-        // starts nor consumes a backing flush.
-        return try complete(request, success: false, layout: layout, memory: memory)
-      }
-
-      if !flushActive {
-        guard backend.beginPersistentMemoryFlush() else {
-          retainedRequest = request
-          return .waiting
-        }
-        flushActive = true
-      }
-      guard let completion = backend.finishPersistentMemoryFlush() else {
+      guard let success = flushResult(type: request.type, backend: backend) else {
         retainedRequest = request
         return .waiting
       }
-      flushActive = false
-      return try complete(
-        request, success: completion == .success, layout: layout, memory: memory)
+      guard case .split(let chain) = request.chain else {
+        throw VirtioPmemDeviceError.ringModeNotNegotiated
+      }
+      return try complete(chain, success: success, layout: layout, memory: memory)
     } catch {
       retainedRequest = nil
       flushActive = false
       if !requestQueue.broken { requestQueue = Self.brokenQueue(requestQueue) }
+      throw error
+    }
+  }
+
+  /// Service one packed-ring requestq chain. The flush command, asynchronous
+  /// backing ownership and four-byte response are exactly those of the split
+  /// ring; only packed parsing and used-descriptor publication differ.
+  @discardableResult
+  public mutating func processOnePacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioPmemBackend
+  ) throws -> VirtioPmemQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioPmemDeviceError.ringModeNotNegotiated
+    }
+    do {
+      let request: RetainedPmemRequest
+      if let retainedRequest {
+        guard case .packed = retainedRequest.chain else {
+          throw VirtioPmemDeviceError.ringModeNotNegotiated
+        }
+        request = retainedRequest
+      } else {
+        guard let chain = try packedRequestQueue.pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        let wrapped = PmemChain.packed(chain)
+        let type = try Self.validateAndDecode(wrapped, memory: memory)
+        request = RetainedPmemRequest(chain: wrapped, type: type)
+      }
+
+      guard let success = flushResult(type: request.type, backend: backend) else {
+        retainedRequest = request
+        return .waiting
+      }
+      guard case .packed(let chain) = request.chain else {
+        throw VirtioPmemDeviceError.ringModeNotNegotiated
+      }
+      return try complete(chain, success: success, layout: layout, memory: memory)
+    } catch {
+      retainedRequest = nil
+      flushActive = false
+      if !packedRequestQueue.broken { packedRequestQueue = Self.brokenQueue(packedRequestQueue) }
       throw error
     }
   }

@@ -485,4 +485,43 @@ final class PackedVirtqueueTests: XCTestCase {
     XCTAssertEqual(
       try bytes.readUInt16(at: layout.descriptorAddress(0) + 14), avail | used | write)
   }
+
+  func testPackedChainDataMovementUsesExactlyTheWritableSegmentStream() throws {
+    let memory = ByteMemory(size: 0x8000)
+    try memory.writeBytes(at: 0x5000, bytes: [10, 11, 12])
+    let chain = PackedVirtqueueChain(
+      bufferID: 7, ringIndex: 0, ringDescriptorCount: 1, wrapCounter: true,
+      segments: [
+        VirtioDescriptorSegment(address: 0x5000, length: 3, writable: false),
+        VirtioDescriptorSegment(address: 0x6000, length: 4, writable: true),
+        VirtioDescriptorSegment(address: 0x7000, length: 5, writable: true),
+      ], usedIndirectDescriptor: false)
+
+    XCTAssertEqual(try gatherReadableBytes(chain, memory: memory), [10, 11, 12])
+    try scatterWritableBytes([1, 2, 3, 4, 5, 6], into: chain, memory: memory)
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 4), [1, 2, 3, 4])
+    XCTAssertEqual(try memory.readBytes(at: 0x7000, count: 5), [5, 6, 0, 0, 0])
+
+    try writeWritableBytes([8, 9, 10], at: 3, into: chain, memory: memory)
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 4), [1, 2, 3, 8])
+    XCTAssertEqual(try memory.readBytes(at: 0x7000, count: 5), [9, 10, 0, 0, 0])
+  }
+
+  func testPackedChainOversizeWriteFailsBeforeChangingAnyByte() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let chain = PackedVirtqueueChain(
+      bufferID: 7, ringIndex: 0, ringDescriptorCount: 1, wrapCounter: true,
+      segments: [
+        VirtioDescriptorSegment(address: 0x6000, length: 2, writable: true),
+        VirtioDescriptorSegment(address: 0x7000, length: 2, writable: true),
+      ], usedIndirectDescriptor: false)
+
+    XCTAssertThrowsError(
+      try writeWritableBytes([1, 2, 3, 4, 5], at: 0, into: chain, memory: memory)
+    ) { error in
+      XCTAssertEqual(error as? VirtioChainDataError, .writeLengthExceedsWritableBuffers)
+    }
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 2), [0, 0])
+    XCTAssertEqual(try memory.readBytes(at: 0x7000, count: 2), [0, 0])
+  }
 }

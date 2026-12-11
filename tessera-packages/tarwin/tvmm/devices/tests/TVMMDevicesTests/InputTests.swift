@@ -58,6 +58,22 @@ final class InputTests: XCTestCase {
     try memory.writeUInt16(at: layout.availableIndexAddress, value: UInt16(heads.count))
   }
 
+  private func packedLayout() -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 4, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: 0x1000 + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
   private func bitmap(_ byte: UInt8, at index: Int = 0) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 128)
     bytes[index] = byte
@@ -77,6 +93,32 @@ final class InputTests: XCTestCase {
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
     try device.selectFeatures(VirtioFeature.version1)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
+  private func packedDevice(maximumBufferedEvents: Int = 1024) throws -> VirtioInputDevice {
+    let description = try XCTUnwrap(VirtioInputDescription(
+      name: Array("Tessera tablet".utf8), ids: VirtioInputDeviceIDs(
+        bustype: 0x18, vendor: 0x5445, product: 1, version: 1),
+      properties: bitmap(3), eventBits: [3: bitmap(0x42)], absoluteAxes: [
+        0: VirtioInputAbsoluteInfo(min: 0, max: 32767, fuzz: 0, flat: 0, resolution: 100)
+      ]))
+    var device = VirtioInputDevice(
+      description: description, maximumBufferedEvents: maximumBufferedEvents,
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioFeature.ringEventIndex | VirtioFeature.ringPacked)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
         | VirtioDeviceStatus.featuresOK.rawValue)
@@ -206,6 +248,102 @@ final class InputTests: XCTestCase {
     XCTAssertEqual(try bytes.readBytes(at: 0x5100, count: 8), event.bytes)
     XCTAssertEqual(device.pendingEventCount, 0)
     XCTAssertEqual(try bytes.readUInt16(at: layout.usedIndexAddress), 1)
+  }
+
+  func testPackedEventQueueBatchesAcrossSegmentsAndPublishesPackedUsedRecords() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    var device = try packedDevice()
+    let events = (0..<4).map { VirtioInputEvent(type: 1, code: UInt16(30 + $0), value: UInt32($0)) }
+    XCTAssertTrue(device.enqueueInputSequence(events))
+
+    let write = VirtioPackedDescriptorFlag.write
+    let avail = VirtioPackedDescriptorFlag.available
+    try packedDescriptor(
+      memory, index: 0, address: 0x5000, length: 9, id: 0,
+      flags: avail | write | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 1, address: 0x5100, length: 7, id: 0x44, flags: avail | write)
+    try packedDescriptor(
+      memory, index: 2, address: 0x5200, length: 16, id: 0x45, flags: avail | write)
+
+    guard case .completed = try device.processEventPacked(layout: layout, memory: memory) else {
+      XCTFail("first packed event buffer was not completed")
+      return
+    }
+    let firstBytes = events.prefix(2).flatMap(\.bytes)
+    XCTAssertEqual(try memory.readBytes(at: 0x5000, count: 9), Array(firstBytes.prefix(9)))
+    XCTAssertEqual(try memory.readBytes(at: 0x5100, count: 7), Array(firstBytes.dropFirst(9)))
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x44)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 16)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14), avail | write |
+        VirtioPackedDescriptorFlag.used)
+    XCTAssertEqual(device.pendingEventCount, 2)
+
+    guard case .completed = try device.processEventPacked(layout: layout, memory: memory) else {
+      XCTFail("second packed event buffer was not completed")
+      return
+    }
+    XCTAssertEqual(try memory.readBytes(at: 0x5200, count: 16), events.dropFirst(2).flatMap(\.bytes))
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(2) + 12), 0x45)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(2) + 8), 16)
+    XCTAssertEqual(device.pendingEventCount, 0)
+  }
+
+  func testPackedStatusBatchWaitsAtomicallyAndRetriesTheSameSnapshot() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = InputBackend()
+    backend.accepts = false
+    var device = try packedDevice()
+    let events = [
+      VirtioInputEvent(type: 0x11, code: 0, value: 1),
+      VirtioInputEvent(type: 0x11, code: 1, value: 0),
+    ]
+    try memory.writeBytes(at: 0x4000, bytes: events.flatMap(\.bytes))
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: 16, id: 0x61,
+      flags: VirtioPackedDescriptorFlag.available)
+
+    XCTAssertEqual(
+      try device.processStatusPacked(layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.attempts, [events])
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available)
+
+    // The retry is the device-owned immutable batch, not mutable guest memory
+    // underneath an uncompleted chain.
+    try memory.writeBytes(at: 0x4000, bytes: [UInt8](repeating: 0xff, count: 16))
+    backend.accepts = true
+    guard case .completed = try device.processStatusPacked(
+      layout: layout, memory: memory, backend: backend)
+    else {
+      XCTFail("retained packed status batch was not completed")
+      return
+    }
+    XCTAssertEqual(backend.attempts, [events, events])
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x61)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 0)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used)
+  }
+
+  func testInputServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let backend = InputBackend()
+    var packed = try packedDevice()
+    XCTAssertThrowsError(try packed.processEvent(layout: layout(), memory: memory)) { error in
+      XCTAssertEqual(error as? VirtioInputError, .ringModeNotNegotiated)
+    }
+    var split = try device()
+    XCTAssertThrowsError(
+      try split.processStatusPacked(layout: packedLayout(), memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioInputError, .ringModeNotNegotiated)
+    }
   }
 
   func testStatusBatchWaitsAtomicallyAndRetriesTheSameSnapshot() throws {

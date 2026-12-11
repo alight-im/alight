@@ -23,6 +23,9 @@ public enum VirtioEntropyError: Error, Equatable, Sendable {
   case entropySourceReturnedNoBytes
   case entropySourceReturnedTooManyBytes
   case lengthDoesNotFitHost
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 /// What one request-queue service call did. `.waiting` means the chain head
@@ -45,19 +48,29 @@ public struct VirtioEntropyDevice: Equatable, Sendable {
 
   public private(set) var state: VirtioDeviceState
   public private(set) var requestQueue: SplitVirtqueue
-  private var retainedRequest: VirtioDescriptorChain?
+  public private(set) var packedRequestQueue: PackedVirtqueue
+  private var retainedRequest: RetainedRequest?
+
+  /// One chain whose entropy source answered `.wait`. The ring format is
+  /// part of the value so a split and a packed retry can never be confused.
+  private enum RetainedRequest: Equatable, Sendable {
+    case split(VirtioDescriptorChain)
+    case packed(PackedVirtqueueChain)
+  }
 
   public init(commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor
     | VirtioFeature.ringEventIndex)
   {
     state = VirtioDeviceState(offeredFeatures: commonFeatures)
     requestQueue = SplitVirtqueue()
+    packedRequestQueue = PackedVirtqueue()
     retainedRequest = nil
   }
 
   public mutating func reset() {
     state.reset()
     requestQueue.reset()
+    packedRequestQueue.reset()
     // Reset is the cancellation point of a retained request. `.wait` means
     // the entropy source produced nothing, so dropping the chain cannot lose
     // committed output.
@@ -80,6 +93,27 @@ public struct VirtioEntropyDevice: Equatable, Sendable {
       nextUsedIndex: queue.nextUsedIndex, broken: true)
   }
 
+  private static func brokenQueue(_ queue: PackedVirtqueue) -> PackedVirtqueue {
+    PackedVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      availableWrapCounter: queue.availableWrapCounter, broken: true)
+  }
+
+  private static func writableCapacity(
+    readableBytes: UInt64, writableBytes: UInt64
+  ) throws -> Int {
+    guard readableBytes == 0 else {
+      throw VirtioEntropyError.requestContainsReadableBuffer
+    }
+    guard writableBytes != 0 else {
+      throw VirtioEntropyError.requestHasNoWritableCapacity
+    }
+    guard writableBytes <= UInt64(Int.max) else {
+      throw VirtioEntropyError.lengthDoesNotFitHost
+    }
+    return Int(writableBytes)
+  }
+
   /// Service one requestq entry.
   ///
   /// Every descriptor in an entropy request is device-writable. The device
@@ -93,31 +127,28 @@ public struct VirtioEntropyDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     entropy: any VirtioEntropySource
   ) throws -> VirtioEntropyQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioEntropyError.ringModeNotNegotiated
+    }
     do {
       let chain: VirtioDescriptorChain
-      if let retainedRequest {
-        chain = retainedRequest
+      if case .split(let retained)? = retainedRequest {
+        chain = retained
+      } else if retainedRequest != nil {
+        throw VirtioEntropyError.ringModeNotNegotiated
       } else {
         guard let popped = try requestQueue.pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else { return .idle }
-
-        guard popped.readableBytes == 0 else {
-          throw VirtioEntropyError.requestContainsReadableBuffer
-        }
-        guard popped.writableBytes != 0 else {
-          throw VirtioEntropyError.requestHasNoWritableCapacity
-        }
-        guard popped.writableBytes <= UInt64(Int.max) else {
-          throw VirtioEntropyError.lengthDoesNotFitHost
-        }
+        _ = try Self.writableCapacity(
+          readableBytes: popped.readableBytes, writableBytes: popped.writableBytes)
         chain = popped
       }
 
       let capacity = Int(chain.writableBytes)
       switch entropy.randomBytes(maximum: capacity) {
       case .wait:
-        retainedRequest = chain
+        retainedRequest = .split(chain)
         return .waiting
       case .bytes(let random):
         guard !random.isEmpty else { throw VirtioEntropyError.entropySourceReturnedNoBytes }
@@ -136,6 +167,60 @@ public struct VirtioEntropyDevice: Equatable, Sendable {
     } catch {
       retainedRequest = nil
       if !requestQueue.broken { requestQueue = Self.brokenQueue(requestQueue) }
+      throw error
+    }
+  }
+
+  /// Service one requestq entry of a packed ring selected by feature
+  /// negotiation. The device-visible data behavior is exactly the split-ring
+  /// behavior above; only availability detection, list metadata and the one
+  /// used descriptor's placement are packed-ring operations.
+  @discardableResult
+  public mutating func processOnePacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    entropy: any VirtioEntropySource
+  ) throws -> VirtioEntropyQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioEntropyError.ringModeNotNegotiated
+    }
+    do {
+      let chain: PackedVirtqueueChain
+      if case .packed(let retained)? = retainedRequest {
+        chain = retained
+      } else if retainedRequest != nil {
+        throw VirtioEntropyError.ringModeNotNegotiated
+      } else {
+        guard let popped = try packedRequestQueue.pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        _ = try Self.writableCapacity(
+          readableBytes: popped.readableBytes, writableBytes: popped.writableBytes)
+        chain = popped
+      }
+
+      let capacity = Int(chain.writableBytes)
+      switch entropy.randomBytes(maximum: capacity) {
+      case .wait:
+        retainedRequest = .packed(chain)
+        return .waiting
+      case .bytes(let random):
+        guard !random.isEmpty else { throw VirtioEntropyError.entropySourceReturnedNoBytes }
+        guard random.count <= capacity else {
+          throw VirtioEntropyError.entropySourceReturnedTooManyBytes
+        }
+        // As in the split ring, the entropy answer cannot be taken back once
+        // the host produced it; publication failure is device corruption,
+        // not a retry of the same bytes as a younger request.
+        retainedRequest = nil
+        try scatterWritableBytes(random, into: chain, memory: memory)
+        let interrupt = try packedRequestQueue.complete(
+          chain, bytesWritten: UInt64(random.count), layout: layout,
+          memory: memory, features: state.acceptedFeatures)
+        return .completed(interrupt: interrupt)
+      }
+    } catch {
+      retainedRequest = nil
+      if !packedRequestQueue.broken { packedRequestQueue = Self.brokenQueue(packedRequestQueue) }
       throw error
     }
   }

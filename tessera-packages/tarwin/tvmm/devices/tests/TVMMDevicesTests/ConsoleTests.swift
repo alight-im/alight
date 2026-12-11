@@ -77,6 +77,64 @@ final class ConsoleTests: XCTestCase {
     try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
   }
 
+  private func packedLayout(driverArea: UInt64 = 0x2000, deviceArea: UInt64 = 0x3000)
+    -> PackedVirtqueueLayout
+  {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 4, descriptorRing: 0x1000,
+      driverArea: driverArea, deviceArea: deviceArea)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: 0x1000 + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func packedDevice() throws -> VirtioConsoleDevice {
+    var device = VirtioConsoleDevice(
+      maximumPortCount: 2,
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioConsoleFeature.size
+        | VirtioConsoleFeature.multiport | VirtioConsoleFeature.emergencyWrite
+        | VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    return device
+  }
+
+  private func publishPackedReadable(
+    _ memory: ByteMemory, bytes: [UInt8], id: UInt16 = 0x51
+  ) throws {
+    try memory.writeBytes(at: 0x4000, bytes: bytes)
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: UInt32(bytes.count), id: id,
+      flags: VirtioPackedDescriptorFlag.available)
+  }
+
+  private func publishPackedWritable(
+    _ memory: ByteMemory, capacity: UInt32, id: UInt16 = 0x52
+  ) throws {
+    try packedDescriptor(
+      memory, index: 0, address: 0x5000, length: capacity, id: id,
+      flags: VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.write)
+  }
+
   func testTransmitConsumesGuestBytesWithZeroUsedLength() throws {
     let memory = ByteMemory(size: 0x8000)
     let layout = layout()
@@ -260,6 +318,109 @@ final class ConsoleTests: XCTestCase {
     XCTAssertEqual(backend.open[0].0, 1)
     XCTAssertTrue(backend.open[0].1)
     XCTAssertTrue(device.ports[1].guestOpen)
+  }
+
+  func testPackedTransmitBackpressureRetriesImmutableBytesAndPublishesZeroLength() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = ConsoleBackend()
+    var device = try packedDevice()
+    backend.acceptsOutput = false
+    try publishPackedReadable(memory, bytes: [65, 66])
+
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        port: 0, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.outputAttempts, 1)
+    XCTAssertEqual(backend.writes.count, 0)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available)
+
+    // The driver must not rewrite an available descriptor, but the device's
+    // immutable snapshot is what makes host backpressure pre-transfer even
+    // if faulty guest memory changes underneath it.
+    try memory.writeBytes(at: 0x4000, bytes: [67, 68])
+    backend.acceptsOutput = true
+    XCTAssertEqual(
+      try device.processTransmitPacked(
+        port: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.outputAttempts, 2)
+    XCTAssertEqual(backend.writes.map(\.1), [[65, 66]])
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x51)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 0)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used)
+  }
+
+  func testPackedReceiveFillsAvailableInputAndPublishesExactWrittenLength() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    var device = try packedDevice()
+    try device.enqueueInput(port: 0, bytes: [1, 2, 3])
+    try publishPackedWritable(memory, capacity: 8)
+
+    XCTAssertEqual(
+      try device.processReceivePacked(port: 0, layout: layout, memory: memory), true)
+    XCTAssertEqual(try memory.readBytes(at: 0x5000, count: 3), [1, 2, 3])
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x52)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 3)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+    XCTAssertNil(try device.processReceivePacked(port: 0, layout: layout, memory: memory))
+  }
+
+  func testPackedControlMessagesMoveInBothDirectionsExactly() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = ConsoleBackend()
+    var device = try packedDevice()
+    try device.addPort(1)
+
+    try publishPackedWritable(memory, capacity: 64)
+    XCTAssertEqual(try device.processControlReceivePacked(layout: layout, memory: memory), true)
+    XCTAssertEqual(
+      try memory.readBytes(at: 0x5000, count: 8),
+      bytesLE32(1) + bytesLE16(VirtioConsoleControlEvent.deviceAdd.rawValue) + bytesLE16(0))
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 8)
+    XCTAssertFalse(device.hasControlMessageForDriver)
+
+    let open = VirtioConsoleControlMessage(
+      port: 1, event: VirtioConsoleControlEvent.portOpen.rawValue, value: 1).encoded
+    try publishPackedReadable(memory, bytes: open)
+    XCTAssertEqual(
+      try device.processControlTransmitPacked(layout: layout, memory: memory, backend: backend),
+      true)
+    XCTAssertEqual(backend.open.count, 1)
+    XCTAssertEqual(backend.open[0].0, 1)
+    XCTAssertTrue(backend.open[0].1)
+    XCTAssertTrue(device.ports[1].guestOpen)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 0)
+  }
+
+  func testConsoleServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let backend = ConsoleBackend()
+    var packed = try packedDevice()
+    XCTAssertThrowsError(
+      try packed.processTransmit(
+        port: 0, layout: layout(), memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioConsoleDeviceError, .ringModeNotNegotiated)
+    }
+
+    var split = try device()
+    XCTAssertThrowsError(
+      try split.processTransmitPacked(
+        port: 0, layout: packedLayout(), memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioConsoleDeviceError, .ringModeNotNegotiated)
+    }
   }
 
   func testEmergencyWriteUsesLowByteEvenBeforeInitialization() throws {

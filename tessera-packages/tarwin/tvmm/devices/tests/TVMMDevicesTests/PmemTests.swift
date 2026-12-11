@@ -86,6 +86,127 @@ final class PmemTests: XCTestCase {
     try memory.writeUInt16(at: layout.availableIndexAddress, value: availableIndex ?? head + 1)
   }
 
+  private func packedLayout() -> PackedVirtqueueLayout {
+    guard let layout = PackedVirtqueueLayout(
+      queueSize: 4, descriptorRing: 0x1000, driverArea: 0x2000, deviceArea: 0x3000)
+    else { fatalError("test layout is architectural") }
+    return layout
+  }
+
+  private func packedDescriptor(
+    _ memory: ByteMemory, index: Int, address: UInt64, length: UInt32,
+    id: UInt16, flags: UInt16
+  ) throws {
+    try memory.writeBytes(
+      at: 0x1000 + UInt64(index) * 16,
+      bytes: bytesLE64(address) + bytesLE32(length) + bytesLE16(id) + bytesLE16(flags))
+  }
+
+  private func packedDevice(backend: ControlledPmemBackend) throws -> VirtioPmemDevice {
+    var device = VirtioPmemDevice(
+      regionStart: 0x4000_0000, regionSize: 0x10_0000, sharedMemoryRegion: false,
+      commonFeatures: VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+        | VirtioFeature.ringPacked)
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue, backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue,
+      backend: backend)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioFeature.ringEventIndex | VirtioFeature.ringPacked)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue, backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue,
+      backend: backend)
+    return device
+  }
+
+  private func publishPackedFlush(
+    _ memory: ByteMemory, type: UInt32 = VirtioPmemRequestType.flush.rawValue
+  ) throws {
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(type))
+    let avail = VirtioPackedDescriptorFlag.available
+    try packedDescriptor(
+      memory, index: 0, address: 0x4000, length: 4, id: 0,
+      flags: avail | VirtioPackedDescriptorFlag.next)
+    try packedDescriptor(
+      memory, index: 1, address: 0x5000, length: 4, id: 0x91,
+      flags: avail | VirtioPackedDescriptorFlag.write)
+  }
+
+  func testPackedFlushIsAsynchronousAndPublishesOnePackedUsedDescriptor() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = packedLayout()
+    let backend = ControlledPmemBackend()
+    var device = try packedDevice(backend: backend)
+    try publishPackedFlush(memory)
+
+    XCTAssertEqual(
+      try device.processOnePacked(layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.beginCalls, 1)
+    XCTAssertEqual(backend.finishCalls, 1)
+    XCTAssertTrue(device.flushInProgress)
+    XCTAssertTrue(device.requestIsRetained)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.next)
+
+    // The device-owned request type cannot be rewritten by memory mutation
+    // while its backing flush is still in progress.
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(99))
+    backend.completion = .success
+    XCTAssertEqual(
+      try device.processOnePacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.beginCalls, 1)
+    XCTAssertEqual(backend.finishCalls, 2)
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000), 0)
+    XCTAssertEqual(try memory.readUInt16(at: layout.descriptorAddress(0) + 12), 0x91)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 4)
+    XCTAssertEqual(
+      try memory.readUInt16(at: layout.descriptorAddress(0) + 14),
+      VirtioPackedDescriptorFlag.available | VirtioPackedDescriptorFlag.used
+        | VirtioPackedDescriptorFlag.write)
+    XCTAssertFalse(device.flushInProgress)
+    XCTAssertFalse(device.requestIsRetained)
+  }
+
+  func testPackedUnknownRequestReturnsNegativeOneWithoutBackingFlush() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = packedLayout()
+    let backend = ControlledPmemBackend()
+    var device = try packedDevice(backend: backend)
+    try publishPackedFlush(memory, type: 99)
+
+    XCTAssertEqual(
+      try device.processOnePacked(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.beginCalls, 0)
+    XCTAssertEqual(backend.finishCalls, 0)
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000), UInt32.max)
+    XCTAssertEqual(try memory.readUInt32(at: layout.descriptorAddress(0) + 8), 4)
+  }
+
+  func testPmemServiceRefusesTheRingModeFeatureNegotiationDidNotSelect() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let backend = ControlledPmemBackend()
+    var packed = try packedDevice(backend: backend)
+    XCTAssertThrowsError(
+      try packed.processOne(layout: layout(), memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioPmemDeviceError, .ringModeNotNegotiated)
+    }
+    var split = try device(backend: backend)
+    XCTAssertThrowsError(
+      try split.processOnePacked(layout: packedLayout(), memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioPmemDeviceError, .ringModeNotNegotiated)
+    }
+  }
+
   func testFlushIsAsynchronousAndRetainedAheadOfYoungerWork() throws {
     let memory = ByteMemory(size: 0x9000)
     let layout = layout()

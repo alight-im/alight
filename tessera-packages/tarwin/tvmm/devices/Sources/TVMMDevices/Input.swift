@@ -67,6 +67,9 @@ public enum VirtioInputError: Error, Equatable, Sendable {
   case eventBufferHasReadableBytes
   case statusBufferHasWritableBytes
   case statusEventMalformed
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 /// How one host input service answers a complete status batch. Acceptance is
@@ -85,9 +88,11 @@ public enum VirtioInputQueueResult: Equatable, Sendable {
   case completed(interrupt: Bool)
 }
 
-private struct RetainedInputStatus: Equatable, Sendable {
-  var chain: VirtioDescriptorChain
-  var events: [VirtioInputEvent]
+/// One status batch retained behind host backpressure. The ring format is
+/// part of the value so a split and a packed retry can never be confused.
+private enum RetainedInputStatus: Equatable, Sendable {
+  case split(chain: VirtioDescriptorChain, events: [VirtioInputEvent])
+  case packed(chain: PackedVirtqueueChain, events: [VirtioInputEvent])
 }
 
 private func trimmedBitmapSize(_ bytes: [UInt8]) -> Int {
@@ -104,6 +109,8 @@ public struct VirtioInputDevice: Equatable, Sendable {
   public private(set) var state: VirtioDeviceState
   public private(set) var eventQueue: SplitVirtqueue
   public private(set) var statusQueue: SplitVirtqueue
+  public private(set) var packedEventQueue: PackedVirtqueue
+  public private(set) var packedStatusQueue: PackedVirtqueue
   public let description: VirtioInputDescription
   /// Host-input events retained by the device before guest buffers exist.
   /// This bound is an embedder policy; when it is full a complete newly
@@ -123,6 +130,7 @@ public struct VirtioInputDevice: Equatable, Sendable {
     precondition(maximumBufferedEvents > 0)
     state = VirtioDeviceState(offeredFeatures: commonFeatures)
     eventQueue = SplitVirtqueue(); statusQueue = SplitVirtqueue()
+    packedEventQueue = PackedVirtqueue(); packedStatusQueue = PackedVirtqueue()
     self.description = description
     self.maximumBufferedEvents = maximumBufferedEvents
   }
@@ -131,6 +139,7 @@ public struct VirtioInputDevice: Equatable, Sendable {
 
   public mutating func reset() {
     state.reset(); eventQueue.reset(); statusQueue.reset()
+    packedEventQueue.reset(); packedStatusQueue.reset()
     select = 0; subselect = 0
     pendingEvents = []; pendingOffset = 0
     // Device reset is the cancellation point of the status generation. No
@@ -226,6 +235,9 @@ public struct VirtioInputDevice: Equatable, Sendable {
   public mutating func processEvent(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> VirtioInputQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioInputError.ringModeNotNegotiated
+    }
     guard pendingEventCount != 0 else { return .idle }
     guard let chain = try eventQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
@@ -280,24 +292,105 @@ public struct VirtioInputDevice: Equatable, Sendable {
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioInputBackend
   ) throws -> VirtioInputQueueResult {
-    let operation: RetainedInputStatus
-    if let retainedStatus {
-      operation = retainedStatus
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioInputError.ringModeNotNegotiated
+    }
+    let chain: VirtioDescriptorChain
+    let events: [VirtioInputEvent]
+    if case .split(let retainedChain, let retainedEvents)? = retainedStatus {
+      chain = retainedChain
+      events = retainedEvents
+    } else if retainedStatus != nil {
+      throw VirtioInputError.ringModeNotNegotiated
     } else {
-      guard let chain = try statusQueue.pop(
+      guard let popped = try statusQueue.pop(
         layout: layout, memory: memory, features: state.acceptedFeatures)
       else { return .idle }
-      guard chain.writableBytes == 0 else { throw VirtioInputError.statusBufferHasWritableBytes }
-      let bytes = try gatherReadableBytes(chain, memory: memory)
-      operation = RetainedInputStatus(chain: chain, events: try Self.parseStatusEvents(bytes))
+      guard popped.writableBytes == 0 else { throw VirtioInputError.statusBufferHasWritableBytes }
+      chain = popped
+      events = try Self.parseStatusEvents(gatherReadableBytes(chain, memory: memory))
     }
-    guard backend.acceptInputStatusEvents(operation.events) else {
-      retainedStatus = operation
+    guard backend.acceptInputStatusEvents(events) else {
+      retainedStatus = .split(chain: chain, events: events)
       return .waiting
     }
     retainedStatus = nil
     let interrupt = try statusQueue.complete(
-      operation.chain, bytesWritten: 0, layout: layout, memory: memory,
+      chain, bytesWritten: 0, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+    return .completed(interrupt: interrupt)
+  }
+
+  /// Write one packed-ring eventq buffer. It carries exactly the same
+  /// indivisible eight-byte event records and the same empty-completion rule
+  /// as a split eventq buffer; only descriptor publication changes.
+  @discardableResult
+  public mutating func processEventPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> VirtioInputQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioInputError.ringModeNotNegotiated
+    }
+    guard pendingEventCount != 0 else { return .idle }
+    guard let chain = try packedEventQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return .idle }
+    guard chain.readableBytes == 0 else { throw VirtioInputError.eventBufferHasReadableBytes }
+    let capacity = chain.writableBytes / 8
+    if capacity == 0 {
+      let interrupt = try packedEventQueue.complete(
+        chain, bytesWritten: 0, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+    let limit = min(capacity, UInt64(pendingEventCount), UInt64(Int.max))
+    let events = pendingEventsPrefix(limit: Int(limit))
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(events.count * 8)
+    for event in events { bytes += event.bytes }
+    try scatterWritableBytes(bytes, into: chain, memory: memory)
+    let interrupt = try packedEventQueue.complete(
+      chain, bytesWritten: UInt64(bytes.count), layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+    // Input events leave the device only after the used record that hands
+    // them to the driver exists.
+    dropPendingEvents(events.count)
+    return .completed(interrupt: interrupt)
+  }
+
+  /// Consume one packed-ring statusq batch atomically. The first attempt
+  /// snapshots and parses every event, `.wait` retains that immutable batch
+  /// ahead of all younger work, and reset remains the cancellation point.
+  @discardableResult
+  public mutating func processStatusPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioInputBackend
+  ) throws -> VirtioInputQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioInputError.ringModeNotNegotiated
+    }
+    let chain: PackedVirtqueueChain
+    let events: [VirtioInputEvent]
+    if case .packed(let retainedChain, let retainedEvents)? = retainedStatus {
+      chain = retainedChain
+      events = retainedEvents
+    } else if retainedStatus != nil {
+      throw VirtioInputError.ringModeNotNegotiated
+    } else {
+      guard let popped = try packedStatusQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      guard popped.writableBytes == 0 else { throw VirtioInputError.statusBufferHasWritableBytes }
+      chain = popped
+      events = try Self.parseStatusEvents(gatherReadableBytes(chain, memory: memory))
+    }
+    guard backend.acceptInputStatusEvents(events) else {
+      retainedStatus = .packed(chain: chain, events: events)
+      return .waiting
+    }
+    retainedStatus = nil
+    let interrupt = try packedStatusQueue.complete(
+      chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
     return .completed(interrupt: interrupt)
   }

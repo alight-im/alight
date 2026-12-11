@@ -109,6 +109,9 @@ public enum VirtioConsoleDeviceError: Error, Equatable, Sendable {
   case controlMessageFromWrongDirection
   case controlBufferTooSmall
   case lengthDoesNotFitHost
+  /// The transport serviced a queue format feature negotiation did not
+  /// select. This is composition misuse rather than guest input.
+  case ringModeNotNegotiated
 }
 
 /// virtio-console device ID 3, including port-zero data queues, multiport
@@ -124,6 +127,10 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   public private(set) var transmitQueues: [SplitVirtqueue]
   public private(set) var controlReceiveQueue: SplitVirtqueue
   public private(set) var controlTransmitQueue: SplitVirtqueue
+  public private(set) var packedReceiveQueues: [PackedVirtqueue]
+  public private(set) var packedTransmitQueues: [PackedVirtqueue]
+  public private(set) var packedControlReceiveQueue: PackedVirtqueue
+  public private(set) var packedControlTransmitQueue: PackedVirtqueue
   public private(set) var ports: [VirtioConsolePortState]
   public private(set) var columns: UInt16
   public private(set) var rows: UInt16
@@ -141,12 +148,20 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   private var retainedTransmit: [RetainedConsoleTransmit?]
   private var controlMessagesToDriver: [VirtioConsoleControlMessage]
 
+  /// One popped buffer list in the ring format feature negotiation selected.
+  /// Keeping the format inside the value makes a retained transmit impossible
+  /// to complete through the wrong ring after device composition mistakes.
+  private enum ConsoleChain: Equatable, Sendable {
+    case split(VirtioDescriptorChain)
+    case packed(PackedVirtqueueChain)
+  }
+
   /// One device-owned transmit attempt. The descriptor chain is already
   /// immutable; copying its byte payload before the first host attempt keeps
   /// later guest writes from rewriting work that definite backpressure has
   /// kept inside the device.
   private struct RetainedConsoleTransmit: Equatable, Sendable {
-    var chain: VirtioDescriptorChain
+    var chain: ConsoleChain
     var bytes: [UInt8]
   }
 
@@ -170,6 +185,10 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     transmitQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: count)
     controlReceiveQueue = SplitVirtqueue()
     controlTransmitQueue = SplitVirtqueue()
+    packedReceiveQueues = [PackedVirtqueue](repeating: PackedVirtqueue(), count: count)
+    packedTransmitQueues = [PackedVirtqueue](repeating: PackedVirtqueue(), count: count)
+    packedControlReceiveQueue = PackedVirtqueue()
+    packedControlTransmitQueue = PackedVirtqueue()
     ports = [VirtioConsolePortState](repeating: VirtioConsolePortState(), count: count)
     ports[0].exists = true
     ports[0].isConsole = true
@@ -191,6 +210,10 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     for index in transmitQueues.indices { transmitQueues[index].reset() }
     controlReceiveQueue.reset()
     controlTransmitQueue.reset()
+    for index in packedReceiveQueues.indices { packedReceiveQueues[index].reset() }
+    for index in packedTransmitQueues.indices { packedTransmitQueues[index].reset() }
+    packedControlReceiveQueue.reset()
+    packedControlTransmitQueue.reset()
     for index in ports.indices {
       let exists = index == 0
       ports[index] = VirtioConsolePortState(exists: exists)
@@ -354,12 +377,18 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     port: UInt32, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioConsoleBackend
   ) throws -> VirtioConsoleQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
     let index = Int(port)
     let request: RetainedConsoleTransmit
     if let retained = retainedTransmit[index] {
+      guard case .split = retained.chain else {
+        throw VirtioConsoleDeviceError.ringModeNotNegotiated
+      }
       request = retained
     } else {
       guard let chain = try transmitQueues[index].pop(
@@ -369,24 +398,72 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
         throw VirtioConsoleDeviceError.transmitContainsWritableBuffer
       }
       request = RetainedConsoleTransmit(
-        chain: chain, bytes: try gatherReadableBytes(chain, memory: memory))
+        chain: .split(chain), bytes: try gatherReadableBytes(chain, memory: memory))
     }
     guard backend.acceptConsolePortBytes(port, bytes: request.bytes) else {
       retainedTransmit[index] = request
       return .waiting
     }
     retainedTransmit[index] = nil
+    guard case .split(let chain) = request.chain else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
     let interrupt = try transmitQueues[index].complete(
-      request.chain, bytesWritten: 0, layout: layout, memory: memory,
+      chain, bytesWritten: 0, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+    return .completed(interrupt: interrupt)
+  }
+
+  /// Service one guest-to-host data buffer of a packed ring. Data ownership,
+  /// immutable backpressure retries and zero used length are exactly the
+  /// split-ring behavior; only ring parsing and completion placement differ.
+  @discardableResult
+  public mutating func processTransmitPacked(
+    port: UInt32, layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioConsoleBackend
+  ) throws -> VirtioConsoleQueueResult {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
+    guard validPort(port), ports[Int(port)].exists else {
+      throw VirtioConsoleDeviceError.portDoesNotExist
+    }
+    let index = Int(port)
+    let request: RetainedConsoleTransmit
+    if let retained = retainedTransmit[index] {
+      guard case .packed = retained.chain else {
+        throw VirtioConsoleDeviceError.ringModeNotNegotiated
+      }
+      request = retained
+    } else {
+      guard let chain = try packedTransmitQueues[index].pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      guard chain.writableBytes == 0 else {
+        throw VirtioConsoleDeviceError.transmitContainsWritableBuffer
+      }
+      request = RetainedConsoleTransmit(
+        chain: .packed(chain), bytes: try gatherReadableBytes(chain, memory: memory))
+    }
+    guard backend.acceptConsolePortBytes(port, bytes: request.bytes) else {
+      retainedTransmit[index] = request
+      return .waiting
+    }
+    retainedTransmit[index] = nil
+    guard case .packed(let chain) = request.chain else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
+    let interrupt = try packedTransmitQueues[index].complete(
+      chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
     return .completed(interrupt: interrupt)
   }
 
   private func scatterConsoleBytes(
-    _ bytes: [UInt8], into chain: VirtioDescriptorChain, memory: any VirtioMemory
+    _ bytes: [UInt8], into segments: [VirtioDescriptorSegment], memory: any VirtioMemory
   ) throws {
     var offset = 0
-    for segment in chain.segments where segment.writable {
+    for segment in segments where segment.writable {
       guard segment.length <= UInt64(Int.max) else {
         throw VirtioConsoleDeviceError.lengthDoesNotFitHost
       }
@@ -406,6 +483,9 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   public mutating func processReceive(
     port: UInt32, layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
     guard validPort(port), ports[Int(port)].exists else {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
@@ -424,7 +504,7 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     guard count64 <= UInt64(Int.max) else { throw VirtioConsoleDeviceError.lengthDoesNotFitHost }
     let count = Int(count64)
     let bytes = Array(pendingInput[index].prefix(count))
-    try scatterConsoleBytes(bytes, into: chain, memory: memory)
+    try scatterConsoleBytes(bytes, into: chain.segments, memory: memory)
     let interrupt = try receiveQueues[index].complete(
       chain, bytesWritten: UInt64(count), layout: layout, memory: memory,
       features: state.acceptedFeatures)
@@ -436,6 +516,42 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     return interrupt
   }
 
+  /// Service one packed-ring receiveq buffer if host input is waiting. The
+  /// input byte stream, short-buffer completion and post-publication
+  /// ownership boundary are exactly those of the split-ring receiveq.
+  @discardableResult
+  public mutating func processReceivePacked(
+    port: UInt32, layout: PackedVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
+    guard validPort(port), ports[Int(port)].exists else {
+      throw VirtioConsoleDeviceError.portDoesNotExist
+    }
+    let index = Int(port)
+    guard !pendingInput[index].isEmpty else { return nil }
+    guard let chain = try packedReceiveQueues[index].pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.readableBytes == 0 else {
+      throw VirtioConsoleDeviceError.receiveContainsReadableBuffer
+    }
+    guard chain.writableBytes != 0 else {
+      throw VirtioConsoleDeviceError.receiveHasNoCapacity
+    }
+    let count64 = min(chain.writableBytes, UInt64(pendingInput[index].count))
+    guard count64 <= UInt64(Int.max) else { throw VirtioConsoleDeviceError.lengthDoesNotFitHost }
+    let count = Int(count64)
+    let bytes = Array(pendingInput[index].prefix(count))
+    try scatterConsoleBytes(bytes, into: chain.segments, memory: memory)
+    let interrupt = try packedReceiveQueues[index].complete(
+      chain, bytesWritten: UInt64(count), layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+    pendingInput[index].removeFirst(count)
+    return interrupt
+  }
+
   /// Put one pending device-to-driver control message into the control
   /// receiveq. The message is never split; a short driver buffer is a
   /// device-visible protocol error rather than a truncated message.
@@ -443,6 +559,9 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   public mutating func processControlReceive(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
     guard state.acceptedFeatures & VirtioConsoleFeature.multiport != 0,
       !controlMessagesToDriver.isEmpty
     else { return nil }
@@ -457,7 +576,7 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     guard UInt64(encoded.count) <= chain.writableBytes else {
       throw VirtioConsoleDeviceError.controlBufferTooSmall
     }
-    try scatterConsoleBytes(encoded, into: chain, memory: memory)
+    try scatterConsoleBytes(encoded, into: chain.segments, memory: memory)
     let interrupt = try controlReceiveQueue.complete(
       chain, bytesWritten: UInt64(encoded.count), layout: layout,
       memory: memory, features: state.acceptedFeatures)
@@ -467,22 +586,41 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     return interrupt
   }
 
-  /// Consume one driver-to-device control message. Unknown device-only event
-  /// numbers are protocol violations and are surfaced rather than being
-  /// silently ignored as host input.
+  /// Put one pending control message into a packed control receiveq. As in
+  /// the split ring the message is indivisible and is removed only after its
+  /// one used descriptor exists.
   @discardableResult
-  public mutating func processControlTransmit(
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
-    backend: any VirtioConsoleBackend
+  public mutating func processControlReceivePacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
-    guard state.acceptedFeatures & VirtioConsoleFeature.multiport != 0 else { return nil }
-    guard let chain = try controlTransmitQueue.pop(
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioConsoleFeature.multiport != 0,
+      !controlMessagesToDriver.isEmpty
+    else { return nil }
+    guard let chain = try packedControlReceiveQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
     else { return nil }
-    guard chain.writableBytes == 0 else {
-      throw VirtioConsoleDeviceError.controlTransmitContainsWritableBuffer
+    guard chain.readableBytes == 0 else {
+      throw VirtioConsoleDeviceError.receiveContainsReadableBuffer
     }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
+    guard let message = controlMessagesToDriver.first else { return nil }
+    let encoded = message.encoded
+    guard UInt64(encoded.count) <= chain.writableBytes else {
+      throw VirtioConsoleDeviceError.controlBufferTooSmall
+    }
+    try scatterConsoleBytes(encoded, into: chain.segments, memory: memory)
+    let interrupt = try packedControlReceiveQueue.complete(
+      chain, bytesWritten: UInt64(encoded.count), layout: layout,
+      memory: memory, features: state.acceptedFeatures)
+    controlMessagesToDriver.removeFirst()
+    return interrupt
+  }
+
+  private mutating func acceptControlTransmit(
+    bytes: [UInt8], backend: any VirtioConsoleBackend
+  ) throws {
     guard let message = VirtioConsoleControlMessage(bytes: bytes) else {
       throw VirtioConsoleDeviceError.controlMessageMalformed
     }
@@ -508,7 +646,54 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     case .deviceAdd, .deviceRemove, .consolePort, .resize, .portName:
       throw VirtioConsoleDeviceError.controlMessageFromWrongDirection
     }
+  }
+
+  /// Consume one driver-to-device control message. Unknown device-only event
+  /// numbers are protocol violations and are surfaced rather than being
+  /// silently ignored as host input.
+  @discardableResult
+  public mutating func processControlTransmit(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioConsoleBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked == 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioConsoleFeature.multiport != 0 else { return nil }
+    guard let chain = try controlTransmitQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.writableBytes == 0 else {
+      throw VirtioConsoleDeviceError.controlTransmitContainsWritableBuffer
+    }
+    try acceptControlTransmit(
+      bytes: gatherReadableBytes(chain, memory: memory), backend: backend)
     return try controlTransmitQueue.complete(
+      chain, bytesWritten: 0, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+  }
+
+  /// Consume one driver-to-device control message from a packed ring. The
+  /// control message bytes and state transition are identical to the split
+  /// ring; completion is the packed ring's single used descriptor.
+  @discardableResult
+  public mutating func processControlTransmitPacked(
+    layout: PackedVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioConsoleBackend
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioFeature.ringPacked != 0 else {
+      throw VirtioConsoleDeviceError.ringModeNotNegotiated
+    }
+    guard state.acceptedFeatures & VirtioConsoleFeature.multiport != 0 else { return nil }
+    guard let chain = try packedControlTransmitQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.writableBytes == 0 else {
+      throw VirtioConsoleDeviceError.controlTransmitContainsWritableBuffer
+    }
+    try acceptControlTransmit(
+      bytes: gatherReadableBytes(chain, memory: memory), backend: backend)
+    return try packedControlTransmitQueue.complete(
       chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
   }
