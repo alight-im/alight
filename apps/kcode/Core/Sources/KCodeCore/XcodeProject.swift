@@ -58,6 +58,8 @@ public struct XcodeProject: Sendable {
     public var iOSDeploymentTarget: String?
     /// The target's Mac Catalyst deployment target, when recorded.
     public var macCatalystDeploymentTarget: String?
+    /// Whether the target's build settings opt in to Mac Catalyst.
+    public var supportsMacCatalyst: Bool
     /// Project-root-relative `Info.plist` template, when the target uses one.
     public var infoPlist: String?
     /// Bundle identifier recorded in the target's build settings.
@@ -271,6 +273,7 @@ public struct XcodeProject: Sendable {
         macOSDeploymentTarget: settings["MACOSX_DEPLOYMENT_TARGET"],
         iOSDeploymentTarget: settings["IPHONEOS_DEPLOYMENT_TARGET"],
         macCatalystDeploymentTarget: settings["MACCATALYST_DEPLOYMENT_TARGET"],
+        supportsMacCatalyst: Self.truthyBuildSetting(expanded(settings["SUPPORTS_MACCATALYST"])),
         infoPlist: expanded(settings["INFOPLIST_FILE"]),
         bundleIdentifier: expanded(settings["PRODUCT_BUNDLE_IDENTIFIER"]),
         version: expanded(settings["MARKETING_VERSION"]),

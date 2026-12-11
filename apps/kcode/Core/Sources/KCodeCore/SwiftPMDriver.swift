@@ -495,12 +495,15 @@ public struct SwiftPMDriver: Sendable {
     // `KIOS` is the source-level compilation condition for code running on the replacement
     // platform stack. It is separate from the open-source-Foundation condition because a target
     // can compile against KiOS frameworks whether or not this particular module set carries the
-    // Foundation replacement.
-    var flags = ["-Xswiftc", "-DKIOS"]
+    // Foundation replacement. When no replacement module is visible the compile is still using
+    // the platform frameworks — for example a destination whose overlay has not been built yet —
+    // so defining the replacement-platform condition there would select the wrong source branches.
+    let frameworkModules = Set(FrameworkAliases.all.map(\.kiosModule))
+    let replacementModules = frameworkModules.union(["Foundation", "FoundationNetworking", "FoundationXML"])
+    var flags = kiosModules.modules.isDisjoint(with: replacementModules) ? [] : ["-Xswiftc", "-DKIOS"]
     // A package build that carries a KiOS framework compiles that framework in the same SwiftPM
     // graph. It must therefore carry the framework ABI mode even when the framework-set SDK build
     // is not the entry point.
-    let frameworkModules = Set(FrameworkAliases.all.map(\.kiosModule))
     flags += frameworkModules.isDisjoint(with: kiosModules.modules)
       ? []
       : [

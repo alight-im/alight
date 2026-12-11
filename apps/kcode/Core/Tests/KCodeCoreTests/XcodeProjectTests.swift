@@ -50,6 +50,7 @@ struct XcodeProjectTests {
           "MACOSX_DEPLOYMENT_TARGET": "13.3",
           "IPHONEOS_DEPLOYMENT_TARGET": "16.4",
           "MACCATALYST_DEPLOYMENT_TARGET": "16.4",
+          "SUPPORTS_MACCATALYST": "YES",
           "INFOPLIST_FILE": "App/Info.plist",
           "GENERATE_INFOPLIST_FILE": "YES",
           "INFOPLIST_KEY_CFBundleDisplayName": "My App",
@@ -97,6 +98,7 @@ struct XcodeProjectTests {
     #expect(target.version == "2.1")
     #expect(target.buildNumber == "7")
     #expect(target.macCatalystDeploymentTarget == "16.4")
+    #expect(target.supportsMacCatalyst)
 
     let treeRoot = root.appending(path: "kios", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(

@@ -122,6 +122,11 @@ struct BuildOptions: ParsableArguments {
       let selection = request.target ?? request.product ??
         (xcodeProject.targets.count == 1 ? xcodeProject.targets.first?.name : nil)
       if let selection, let application = xcodeProject.target(named: selection) {
+        if request.destination?.platform == .macCatalyst && !application.supportsMacCatalyst {
+          throw KCodeError.invalidArgument(
+            "Xcode target \(application.name) does not support Mac Catalyst"
+          )
+        }
         let info = request.package.appending(path: "ApplicationInfo/\(application.moduleName).plist")
         if FileManager.default.fileExists(atPath: info.path) {
           request.applicationInfoPlist = info

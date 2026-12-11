@@ -497,6 +497,15 @@ struct KiosModuleSupportTests {
     }
   }
 
+  @Test func kiosCompilationConditionWaitsForReplacementModules() throws {
+    let driver = SwiftPMDriver(console: .quiet)
+    let command = try driver.buildCommand(
+      for: BuildRequest(package: URL(fileURLWithPath: "/tmp/p")),
+      kiosModules: KiosModuleSet(directories: [], modules: ["FoodTruckKit"]))
+
+    #expect(!command.arguments.contains("-DKIOS"))
+  }
+
   @Test func supportArtifactsStayOutWhenKiosAliasingIsOff() throws {
     let fixture = try Fixture()
     _ = try fixture.addTool("KSwiftUICoreMacros-tool")
