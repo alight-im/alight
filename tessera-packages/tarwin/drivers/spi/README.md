@@ -74,13 +74,16 @@ width/mode programming, validation before device-visible writes, transfer
 bounds, hardware divider behavior, suspension/removal refusal, scoped
 endpoint identity, repeated-transfer fixed cost and absence of stale FIFO
 answers. They are behavioral and parity-style model tests, not constant
-snapshots.
+snapshots. `PL022QEMUTests` drives the production transfer engine on the
+APB PL022 of QEMU's stopped `mps2-an385` machine and drives the independent
+model through the same randomized transaction stream; the PrimeCell
+loopback bit makes the full-duplex input order-significant because the
+board wires no peripheral behind that controller. Control, status,
+interrupt and identity evidence is compared after every step. The tests
+need `qemu-system-arm` on `PATH` or `TARWIN_QEMU_ARM`, and skip without it.
 
 ## Not implemented
 
-- QEMU board fixture coverage comparable to the GPIO packages; the
-  independent-model parity is present, but a live machine-device fixture is
-  not wired here yet.
 - Peripheral-mode operation, TI synchronous serial format, Microwire
   format, interrupt-driven asynchronous completion and DMA. None is part of
   the presently implemented Motorola SPI host family surface.

@@ -10,6 +10,11 @@ private final class LifecycleTaskContext {
   var yields = 0
   var exitedCodes: [Int64] = []
   var crashReporters: [UInt64] = []
+  var debuggerAttachedResult = false
+  var debuggerBreaks = 0
+  var exceptionBinds: [(resource: UInt64, subject: UInt64, channel: UInt64)] = []
+  var exceptionUnbinds: [(resource: UInt64, subject: UInt64)] = []
+  var exceptionAnswers: [(channel: UInt64, thread: UInt64, exchange: UInt64, response: UInt64)] = []
 }
 
 extension LifecycleTaskContext: CurrentProcessContext {
@@ -89,6 +94,32 @@ extension LifecycleTaskContext: ThreadSpawnContext {
   ) -> ThreadSpawnOutcome { .badState }
 }
 
+extension LifecycleTaskContext: DebugCallContext {
+  func breakIntoDebugger() { debuggerBreaks += 1 }
+  func debuggerAttached() -> Bool { debuggerAttachedResult }
+}
+
+extension LifecycleTaskContext: ExceptionControlContext {
+  func bindException(resource: UInt64, subject: UInt64, channel: UInt64)
+    -> ExceptionControlOutcome
+  {
+    exceptionBinds.append((resource, subject, channel))
+    return .bound
+  }
+
+  func unbindException(resource: UInt64, subject: UInt64) -> ExceptionControlOutcome {
+    exceptionUnbinds.append((resource, subject))
+    return .unbound
+  }
+
+  func answerException(
+    channel: UInt64, thread: UInt64, exchange: UInt64, response: UInt64
+  ) -> ExceptionControlOutcome {
+    exceptionAnswers.append((channel, thread, exchange, response))
+    return .answered
+  }
+}
+
 private struct LifecycleThreadObjects: ThreadObjectContext {
   func withThread<R>(
     named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
@@ -161,6 +192,8 @@ final class LifecycleCallRoutingTests: XCTestCase {
     let (calls, _, _) = makeCalls()
     let numbers: [UInt64] = [
       TarwinCall.crashSetReporter,
+      TarwinCall.debugAnswerException, TarwinCall.debugBindException,
+      TarwinCall.debugBreak, TarwinCall.debugIsAttached, TarwinCall.debugUnbindException,
       TarwinCall.jobCreate, TarwinCall.jobKill, TarwinCall.jobSetPolicy,
       TarwinCall.jobFreeze, TarwinCall.jobThaw,
       TarwinCall.processCurrent, TarwinCall.processExit, TarwinCall.processKill,
@@ -188,6 +221,73 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.crashSetReporter), 1)
   }
 
+
+  func testDebugCallsArePartOfTheLifecycleSurface() {
+    var (calls, task, _) = makeCalls()
+    task.debuggerAttachedResult = true
+    let noWords: [UInt64] = []
+    let attached = noWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.debugIsAttached, words: buffer)
+    }
+    XCTAssertEqual(attached.status, 0)
+    XCTAssertEqual(attached.first, 1)
+
+    let breakResult = noWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.debugBreak, words: buffer)
+    }
+    XCTAssertEqual(breakResult.status, 0)
+    XCTAssertEqual(task.debuggerBreaks, 1)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.debugBreak), 0)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.debugIsAttached), 0)
+  }
+
+  func testExceptionControlCallsReachTheTaskContextExactly() {
+    var (calls, task, _) = makeCalls()
+    let bindWords: [UInt64] = [7, 41, 99]
+    let bound = bindWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.debugBindException, words: buffer)
+    }
+    XCTAssertEqual(bound.status, 0)
+    XCTAssertEqual(task.exceptionBinds.count, 1)
+    XCTAssertEqual(task.exceptionBinds.first?.resource, 7)
+    XCTAssertEqual(task.exceptionBinds.first?.subject, 41)
+    XCTAssertEqual(task.exceptionBinds.first?.channel, 99)
+
+    let unbindWords: [UInt64] = [7, 41]
+    let unbound = unbindWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.debugUnbindException, words: buffer)
+    }
+    XCTAssertEqual(unbound.status, 0)
+    XCTAssertEqual(task.exceptionUnbinds.count, 1)
+    XCTAssertEqual(task.exceptionUnbinds.first?.resource, 7)
+    XCTAssertEqual(task.exceptionUnbinds.first?.subject, 41)
+
+    let answerWords: [UInt64] = [99, 41, 77, 1]
+    let answered = answerWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.debugAnswerException, words: buffer)
+    }
+    XCTAssertEqual(answered.status, 0)
+    XCTAssertEqual(task.exceptionAnswers.count, 1)
+    XCTAssertEqual(task.exceptionAnswers.first?.channel, 99)
+    XCTAssertEqual(task.exceptionAnswers.first?.thread, 41)
+    XCTAssertEqual(task.exceptionAnswers.first?.exchange, 77)
+    XCTAssertEqual(task.exceptionAnswers.first?.response, 1)
+
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.debugBindException), 3)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.debugUnbindException), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.debugAnswerException), 4)
+  }
+
+  func testMalformedExceptionAnswerDoesNotReachTheTaskContext() {
+    var (calls, task, _) = makeCalls()
+    let answerWords: [UInt64] = [99, 41, 77, 3]
+    let result = answerWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.debugAnswerException, words: buffer)
+    }
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertTrue(task.exceptionAnswers.isEmpty)
+  }
+
   func testUnownedNumberFailsClosedWithoutTouchingContexts() {
     var (calls, task, launch) = makeCalls()
     let words: [UInt64] = [1, 2, 3, 4]
@@ -199,5 +299,9 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertEqual(launch.launches, 0)
     XCTAssertTrue(launch.preflights.isEmpty)
     XCTAssertTrue(task.crashReporters.isEmpty)
+    XCTAssertTrue(task.exceptionBinds.isEmpty)
+    XCTAssertTrue(task.exceptionUnbinds.isEmpty)
+    XCTAssertTrue(task.exceptionAnswers.isEmpty)
+    XCTAssertEqual(task.debuggerBreaks, 0)
   }
 }

@@ -70,8 +70,10 @@ public enum ArmGuestSystemStateLayout {
   public static let wordCount = 23
 }
 
-/// Validate the TCR_EL1 image against the machine shape. TG0/TG1 encoding
-/// three is unallocated. Both input sizes remain in the architectural
+/// Validate the TCR_EL1 image against the machine shape. TG0 encoding three
+/// and TG1 encoding zero are unallocated; the TG1 encodings are not the TG0
+/// ordering (one, two and three select 16, 4 and 64 KiB respectively). Both
+/// input sizes remain in the architectural
 /// 25...48-bit range unless machine-wide FEAT_LPA2 evidence admits 52 bits.
 /// Without that evidence the TCR DS control itself is not reproducible. The
 /// intermediate physical-size encoding must exist and
@@ -84,7 +86,7 @@ public func armGuestTCRValid(
 ) -> Bool {
   let tg0 = (value >> 14) & 3
   let tg1 = (value >> 30) & 3
-  guard tg0 != 3, tg1 != 3 else { return false }
+  guard tg0 != 3, tg1 != 0 else { return false }
 
   let maximumInput: UInt64 = capabilities.stage1LPA2 ? 52 : 48
   let t0sz = value & 0x3f
@@ -146,9 +148,11 @@ public func armGuestTTBRValid(
 /// are the always-defined floating-point/AdvSIMD access control. ZEN is bits
 /// 17...16 and exists only with machine-wide SVE evidence; SMEN is bits
 /// 25...24 and exists only with machine-wide SME evidence. TTA bit 28 exists
-/// only with machine-wide MTE evidence. Partial two-bit access encodings are
-/// architectural guest state and are preserved rather than normalized, but
-/// bits outside the machine-supported defined fields are rejected.
+/// only with machine-wide MTE evidence, E0POE bit 29 only with stage-one
+/// permission-overlay evidence, and TAM bit 30 only with activity-monitor
+/// evidence. Partial two-bit access encodings are architectural guest state
+/// and are preserved rather than normalized, but bits outside the
+/// machine-supported defined fields are rejected.
 @_semantics("tarwin.context.any")
 public func armGuestCPACRValid(
   _ value: UInt64, capabilities: ArmGuestSystemCapabilities
@@ -157,6 +161,12 @@ public func armGuestCPACRValid(
   if capabilities.features.contains(.sve2) { defined |= UInt64(3) << 16 }
   if capabilities.features.contains(.sme2) { defined |= UInt64(3) << 24 }
   if capabilities.features.contains(.mte2) { defined |= UInt64(1) << 28 }
+  if capabilities.features.contains(.stage1PermissionOverlay) {
+    defined |= UInt64(1) << 29
+  }
+  if capabilities.features.contains(.activityMonitors) {
+    defined |= UInt64(1) << 30
+  }
   return value & ~defined == 0
 }
 

@@ -56,30 +56,34 @@ private func systemWords() -> InlineArray<23, UInt64> {
 
 @Test func translationControlValidationUsesMachineShape() {
   let capabilities = systemCapabilities()
-  var tcr = UInt64(16) | (UInt64(16) << 16) | (UInt64(5) << 32)
+  let tg1_16 = UInt64(1) << 30
+  var tcr = UInt64(16) | (UInt64(16) << 16) | (UInt64(5) << 32) | tg1_16
   #expect(armGuestTCRValid(tcr, capabilities: capabilities))
 
   // IPS encoding six describes 52 output bits and does not fit a 48-bit guest.
-  tcr = 16 | (16 << 16) | (6 << 32)
+  tcr = 16 | (16 << 16) | (6 << 32) | tg1_16
   #expect(!armGuestTCRValid(tcr, capabilities: capabilities))
   #expect(armGuestTCRValid(tcr, capabilities: systemCapabilities(physicalBits: 52)))
 
   // Encoding seven is reserved, input sizes cannot exceed 48 without LPA2,
-  // and unallocated granule encodings are malformed.
-  tcr = 16 | (16 << 16) | (7 << 32)
+  // and the two unallocated granule encodings are malformed. TG1 encoding
+  // three is allocated 64 KiB state rather than a reserved encoding.
+  tcr = 16 | (16 << 16) | (7 << 32) | tg1_16
   #expect(!armGuestTCRValid(tcr, capabilities: capabilities))
-  tcr = 12 | (16 << 16) | (5 << 32)
+  tcr = 12 | (16 << 16) | (5 << 32) | tg1_16
   #expect(!armGuestTCRValid(tcr, capabilities: capabilities))
-  tcr = 16 | (16 << 16) | (5 << 32) | (3 << 14)
+  tcr = 16 | (16 << 16) | (5 << 32) | tg1_16 | (3 << 14)
   #expect(!armGuestTCRValid(tcr, capabilities: capabilities))
   tcr = 16 | (16 << 16) | (5 << 32) | (3 << 30)
+  #expect(armGuestTCRValid(tcr, capabilities: capabilities))
+  tcr = 16 | (16 << 16) | (5 << 32)
   #expect(!armGuestTCRValid(tcr, capabilities: capabilities))
 
   // FEAT_LPA2 evidence admits a 52-bit input and makes the DS control
   // reproducible; without the feature neither is machine state.
   let lpa2 = systemCapabilities(
     physicalBits: 52, features: [.lpa2Stage1])
-  tcr = 12 | (16 << 16) | (5 << 32)
+  tcr = 12 | (16 << 16) | (5 << 32) | tg1_16
   #expect(armGuestTCRValid(tcr, capabilities: lpa2))
   tcr |= UInt64(1) << 59
   #expect(armGuestTCRValid(tcr, capabilities: lpa2))
@@ -120,6 +124,9 @@ private func systemWords() -> InlineArray<23, UInt64> {
   #expect(!armGuestCPACRValid(3 << 16, capabilities: capabilities))
   #expect(!armGuestCPACRValid(3 << 24, capabilities: capabilities))
   #expect(!armGuestCPACRValid(1 << 28, capabilities: capabilities))
+  #expect(!armGuestCPACRValid(1 << 29, capabilities: capabilities))
+  #expect(!armGuestCPACRValid(1 << 30, capabilities: capabilities))
+  #expect(!armGuestCPACRValid(1 << 31, capabilities: capabilities))
   #expect(armGuestCPACRValid(
     (3 << 20) | (3 << 16),
     capabilities: systemCapabilities(features: [.sve2])))
@@ -129,6 +136,12 @@ private func systemWords() -> InlineArray<23, UInt64> {
   #expect(armGuestCPACRValid(
     (3 << 20) | (1 << 28),
     capabilities: systemCapabilities(features: [.mte2])))
+  #expect(armGuestCPACRValid(
+    (3 << 20) | (1 << 29),
+    capabilities: systemCapabilities(features: [.stage1PermissionOverlay])))
+  #expect(armGuestCPACRValid(
+    (3 << 20) | (1 << 30),
+    capabilities: systemCapabilities(features: [.activityMonitors])))
 
   #expect(armGuestTimerControlValid(0))
   #expect(armGuestTimerControlValid(7))
