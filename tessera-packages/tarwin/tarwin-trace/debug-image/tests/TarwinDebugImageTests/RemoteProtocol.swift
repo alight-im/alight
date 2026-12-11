@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import TarwinDebugImage
@@ -135,6 +136,37 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
 }
 
 @Test
+func remoteProtocolAnswersLldbHostInfoFromTheExactTargetArchitecture() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  // Without positive target-architecture evidence there is no triple to
+  // report; the probe remains the protocol's unsupported empty reply.
+  var result = run("qHostInfo", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+
+  result = runBytes(
+    packetBytes("qHostInfo"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(
+    result.0 == .replied
+      && unpack(result.1)
+        == "triple:616172636836342d756e6b6e6f776e2d6e6f6e65;endian:little;ptrsize:8;")
+  result = runBytes(
+    packetBytes("qHostInfo"), &machine, session: session, targetArchitecture: .x64)
+  #expect(
+    unpack(result.1)
+      == "triple:7838365f36342d756e6b6e6f776e2d6e6f6e65;endian:little;ptrsize:8;")
+  result = runBytes(
+    packetBytes("qHostInfo"), &machine, session: session, targetArchitecture: .rv64)
+  #expect(
+    unpack(result.1)
+      == "triple:726973637636342d756e6b6e6f776e2d6e6f6e65;endian:little;ptrsize:8;")
+  // Trailing bytes are not the exact LLDB discovery packet.
+  result = runBytes(
+    packetBytes("qHostInfoX"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
 func remoteProtocolAnswersLoadOffsetsOnlyWhenTheCompositionKnowsThem() {
   var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
   let session = stoppedSession()
@@ -243,6 +275,87 @@ func remoteProtocolReadsWritesMemoryAndResumesWithoutPartialErrorReplies() {
   #expect(result.0 == .detached && unpack(result.1) == "OK")
   result = run("vUnknown", &machine, session: session)
   #expect(unpack(result.1) == "")
+}
+
+@Test
+func legacyContinueAndStepAtWriteTheDescribedProgramCounterBeforeRunning() {
+  let architecture = DebugTargetArchitecture.x64
+  var machine = Machine(
+    registers: .init(repeating: 0, count: Int(architecture.registerBytes)),
+    memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  let pcOffset = Int(architecture.registerSpan(architecture.programCounter)!.offset)
+
+  var result = runBytes(
+    packetBytes("c1234"), &machine, session: session, targetArchitecture: architecture)
+  #expect(result.0 == .resumed && machine.continued)
+  #expect(machine.registers[pcOffset] == 0x34 && machine.registers[pcOffset + 1] == 0x12)
+  #expect(machine.registers[pcOffset + 7] == 0)
+
+  machine.continued = false
+  machine.stepped = false
+  result = runBytes(
+    packetBytes("sffff"), &machine, session: session, targetArchitecture: architecture)
+  #expect(result.0 == .stepped && machine.stepped && !machine.continued)
+  #expect(machine.registers[pcOffset] == 0xff && machine.registers[pcOffset + 1] == 0xff)
+  #expect(machine.registers[pcOffset + 2] == 0)
+
+  // Malformed input and missing architecture evidence are errors before the
+  // machine runs; neither changes the program counter again nor resumes it.
+  machine.continued = false
+  machine.stepped = false
+  let pc = Array(machine.registers[pcOffset..<(pcOffset + 8)])
+  result = runBytes(
+    packetBytes("c123x"), &machine, session: session, targetArchitecture: architecture)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runBytes(packetBytes("s123"), &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(!machine.continued && !machine.stepped)
+  #expect(Array(machine.registers[pcOffset..<(pcOffset + 8)]) == pc)
+}
+
+@Test
+func memoryChecksumUsesTheRemoteProtocolCrcExactly() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  machine.memory[0x80] = 1
+  machine.memory[0x81] = 2
+  machine.memory[0x82] = 3
+  machine.memory[0x83] = 4
+  machine.memory[0x90] = 0x31
+  machine.memory[0x91] = 0x32
+  machine.memory[0x92] = 0x33
+  machine.memory[0x93] = 0x34
+  machine.memory[0x94] = 0x35
+  machine.memory[0x95] = 0x36
+  machine.memory[0x96] = 0x37
+  machine.memory[0x97] = 0x38
+  machine.memory[0x98] = 0x39
+  let session = stoppedSession()
+
+  var result = run("qCRC:80,4", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "C793737cd")
+  // The standard 123456789 vector proves bit order exactly. The empty range
+  // is the protocol initial pattern, while eight zero bytes distinguish this
+  // non-inverted spelling from the kernel dump format's little-endian
+  // inverted CRC.
+  result = run("qCRC:90,9", &machine, session: session)
+  #expect(unpack(result.1) == "C376e6e7")
+  result = run("qCRC:a0,0", &machine, session: session)
+  #expect(unpack(result.1) == "Cffffffff")
+  result = run("qCRC:88,8", &machine, session: session)
+  #expect(unpack(result.1) == "C6904bb59")
+  // Access failure, a wrapping range and malformed fields are errors; no
+  // partial checksum becomes range evidence.
+  result = run("qCRC:ff,2", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qCRC:ffffffffffffffff,2", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qCRC:", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qCRC:80", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qCRC:80,x", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
 }
 
 @Test

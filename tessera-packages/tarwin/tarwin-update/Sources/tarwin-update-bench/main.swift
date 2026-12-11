@@ -217,18 +217,21 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// aarch64 sticky memory-tag fault neutrality is a fixed three-register
-// first-instruction sample across the live host, dormant non-host and
-// stopped-user halves.
+// aarch64 memory-tag fault and generation neutrality is a fixed
+// five-register first-instruction sample across the live host, dormant
+// non-host and stopped-user sticky-fault halves plus the per-processor
+// generator seed and policy file.
 for samples in [1_024, 16_384] {
   measure(
-    "aarch64 trampoline tag-fault residue, \(samples) samples",
-    units: samples * 3, unit: "control word"
+    "aarch64 trampoline memory-tag residue, \(samples) samples",
+    units: samples * 5, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
-        tfsrEL2: 0, tfsrEL12: 0, tfsre0EL1: 0)
+        tfsrEL2: 0, tfsrEL12: 0, tfsre0EL1: 0),
+        SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
+          rgsrEL1: 0, gcrEL1: 0)
       {
         total &+= 1
       }
@@ -624,7 +627,8 @@ for samples in [1_024, 16_384] {
 // first-instruction sample: the live aarch64 host counter control and dormant
 // non-host control, the five host stage-one translation-composition words,
 // two aarch64 trace-filter controls and the three scalable-vector mode/length controls and four hypervisor
-// translation/trap controls, five active PMU control words and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
+// translation/trap controls, five active PMU control words, one activity-monitor
+// user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
 // exact x64 user/supervisor XSAVE component control, dormant x64 supervisor-key
 // policy, one rv64 supervisor counter-enable word and rv64's eager FS/VS boot
 // fields. The batch sizes show the proof cost stays proportional to entries
@@ -632,7 +636,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 62, unit: "control word"
+    units: samples * 63, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -660,6 +664,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.aarch64PerformanceMonitorNeutral(
           pmcrEL0: 0, counterEnable: 0, interruptEnable: 0, overflowStatus: 0,
           userEnable: 0, pmuEvidence: 1),
+        SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(amuserenrEL0: 0),
         SoftRebootTrampolineEntryControl.x64Neutral(
           cr0: 0, cr3: 0x1000, cr4: (1 << 2) | (1 << 9) | (1 << 10), efer: 0, rflags: 0),
         SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: 1),

@@ -232,6 +232,77 @@ func replyAscii(_ out: inout Reply, _ text: StaticString, _ send: (UInt8) -> Voi
   }
 }
 
+/// Emit ASCII text as the lowercase hexadecimal byte spelling LLDB expects
+/// in key/value replies such as `triple:`.
+func replyAsciiAsHex(_ out: inout Reply, _ text: StaticString, _ send: (UInt8) -> Void) {
+  var index = 0
+  while index < text.utf8CodeUnitCount {
+    out.hex(text.utf8Start[index], send)
+    index += 1
+  }
+}
+
+/// LLDB's host discovery reply for the bare machine. `triple` carries the
+/// architecture facts as ASCII hex, while endianness and pointer size are
+/// invariant over every Tarwin target architecture this stub describes.
+/// Hosted details such as a system hostname, build or version are deliberately
+/// absent: the stopped machine is the kernel itself, not a process running on
+/// a host operating system that owns those facts.
+func replyHostInfo(_ architecture: DebugTargetArchitecture, _ send: (UInt8) -> Void) {
+  var out = Reply()
+  send(36)
+  replyAscii(&out, "triple:", send)
+  replyAsciiAsHex(&out, architecture.hostTriple, send)
+  replyAscii(&out, ";endian:little;ptrsize:8;", send)
+  out.finish(send)
+}
+
+/// Write the program counter named by the composed target description for a
+/// legacy continue-at or step-at packet. Register bytes use the same target
+/// byte order as the `g` and `p` packets. Addresses that do not fit the
+/// described program counter are refused before the first byte changes.
+func writeDebugProgramCounter(
+  _ address: UInt64,
+  registerBytes: UInt64,
+  setRegisterByte: (UInt64, UInt8) -> Bool,
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
+  targetArchitecture: DebugTargetArchitecture?
+) -> Bool {
+  guard let targetArchitecture,
+    let span = registerSpan(targetArchitecture.programCounter),
+    span.bytes != 0, span.bytes <= 8, span.offset <= registerBytes,
+    span.bytes <= registerBytes - span.offset
+  else { return false }
+  var index = span.bytes
+  while index < 8 {
+    if UInt8(truncatingIfNeeded: address >> (index * 8)) != 0 { return false }
+    index += 1
+  }
+  index = 0
+  while index < span.bytes {
+    if !setRegisterByte(
+      span.offset + index, UInt8(truncatingIfNeeded: address >> (index * 8)))
+    {
+      return false
+    }
+    index += 1
+  }
+  return true
+}
+
+/// Whether the packet begins with exactly `text` at position zero and either
+/// ends there or continues after it. The comparison is bounded by the fixed
+/// packet length and stores nothing.
+func packetStartsWith(_ n: UInt64, _ get: (UInt64) -> UInt8, _ text: StaticString) -> Bool {
+  guard n >= UInt64(text.utf8CodeUnitCount) else { return false }
+  var index = 0
+  while index < text.utf8CodeUnitCount {
+    if get(UInt64(index)) != text.utf8Start[index] { return false }
+    index += 1
+  }
+  return true
+}
+
 /// The stop reply. A causeless single-processor stop keeps the compact `Sxx`
 /// form unless it carries expedited registers; a thread, exact cause or
 /// register field uses `Txx`. Cause fields come first, then the target's
@@ -415,6 +486,34 @@ public func handleDebugPacket(
       send, targetXml: targetXmlBytes != 0, reliableTransport: reliableTransport,
       memoryMap: debugMemoryMapXmlBytes(
         regionCount: memoryMapRegionCount, region: memoryMapRegion) != nil)
+    return .replied
+  }
+  if n == 9 && packetStartsWith(n, get, "qHostInfo") {
+    // LLDB uses these facts to select architecture plugins before target XML
+    // transfer. A composition that cannot name its target architecture has no
+    // host facts worth reporting, so the probe remains unsupported.
+    if let targetArchitecture {
+      replyHostInfo(targetArchitecture, send)
+    } else {
+      finishSimpleReply(0, send)
+    }
+    return .replied
+  }
+  if n >= 18 && packetStartsWith(n, get, "qMemoryRegionInfo") && get(17) == 58 {
+    // qMemoryRegionInfo:<hex address>. Region evidence comes from the same
+    // composition map as qXfer:memory-map:read; without one valid whole map
+    // the answer is unsupported rather than a partial or contradictory guess.
+    let address = scanHex(n, get, 18)
+    guard address.valid, address.next == n else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if replyMemoryRegionInfo(
+      address.value, regionCount: memoryMapRegionCount, region: memoryMapRegion, send)
+    {
+      return .replied
+    }
+    finishSimpleReply(0, send)
     return .replied
   }
   if n == 15 && command == 81 && get(1) == 83 && get(2) == 116 && get(3) == 97
@@ -665,6 +764,30 @@ public func handleDebugPacket(
       index += 1
     }
     finishSimpleReply(wrote ? 1 : 2, send)
+    return .replied
+  }
+  if n >= 5 && packetStartsWith(n, get, "qCRC:") {  // qCRC:address,length
+    let address = scanHex(n, get, 5)
+    if !address.valid || address.next >= n || get(address.next) != 44 {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let length = scanHex(n, get, address.next + 1)
+    if !length.valid || length.next != n {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    guard let crc = debugMemoryCRC32(
+      address: address.value, length: length.value, readMemory: readMemory)
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    var out = Reply()
+    send(36)
+    out.byte(67, send)  // C
+    replyHexNumber(&out, UInt64(crc), send)
+    out.finish(send)
     return .replied
   }
   if command == 88 {  // X: binary memory write, already unescaped by PacketReader
@@ -919,18 +1042,32 @@ public func handleDebugPacket(
     finishSimpleReply(0, send)
     return .replied
   }
-  if command == 99 && n == 1 {  // c
-    if continueAll() {
-      session.noteResumed()
-      return .resumed
+  if command == 99 || command == 115 {  // c [addr] or s [addr]
+    // The legacy forms may carry the exact hexadecimal address at which the
+    // machine resumes or steps. Writing that address is part of the command,
+    // not a separate debugger guess: malformed input, an undescribed program
+    // counter or a refused frame write receives an error and does not run.
+    if n != 1 {
+      let address = scanHex(n, get, 1)
+      guard address.valid, address.next == n,
+        writeDebugProgramCounter(
+          address.value, registerBytes: registerBytes, setRegisterByte: setRegisterByte,
+          registerSpan: registerSpan, targetArchitecture: targetArchitecture)
+      else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
     }
-    finishSimpleReply(2, send)
-    return .replied
-  }
-  if command == 115 && n == 1 {  // s
-    if stepAll() {
-      session.noteResumed()
-      return .stepped
+    if command == 99 {
+      if continueAll() {
+        session.noteResumed()
+        return .resumed
+      }
+    } else {
+      if stepAll() {
+        session.noteResumed()
+        return .stepped
+      }
     }
     finishSimpleReply(2, send)
     return .replied

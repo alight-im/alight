@@ -137,6 +137,12 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64TagFaultStatusNeutral(
         tfsrEL2: probe_evidence(230), tfsrEL12: probe_evidence(231),
         tfsre0EL1: probe_evidence(235))
+      // RGSR_EL1 and GCR_EL1 are the per-processor memory-tag generation
+      // seed and policy file. The probe poisons both where full memory
+      // tagging exists; absence or the EL0-instructions-only subset supplies
+      // architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
+        rgsrEL1: probe_evidence(236), gcrEL1: probe_evidence(237))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
       // Speculative-store-bypass control is fail-closed residue of the
       // opposite polarity from the ordinary enables: current SSBS and the
@@ -273,6 +279,12 @@ func busyWait(nanoseconds wait: UInt64) {
         pmcrEL0: probe_evidence(139), counterEnable: probe_evidence(140),
         interruptEnable: probe_evidence(141), overflowStatus: probe_evidence(142),
         userEnable: probe_evidence(143), pmuEvidence: probe_evidence(144))
+      // AMUSERENR is the activity-monitor half of the user performance-
+      // evidence boundary. The probe poisons its user grant where the
+      // architectural counter implementation exists; counter operation
+      // itself is platform-owned and remains outside the sample.
+      && SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(
+        amuserenrEL0: probe_evidence(238))
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
         apiaLow: probe_evidence(8), apiaHigh: probe_evidence(9),
         apibLow: probe_evidence(10), apibHigh: probe_evidence(11),

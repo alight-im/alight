@@ -78,6 +78,18 @@ public enum DebugTargetArchitecture: UInt8, Sendable {
     }
   }
 
+  /// The bare-machine target triple `qHostInfo` reports. Tarwin's debugger
+  /// stops the machine itself rather than a process running under a hosted
+  /// operating system, so the architecture uses LLVM's bare `none` system
+  /// rather than inventing a hosted vendor or OS triple.
+  public var hostTriple: StaticString {
+    switch self {
+    case .aarch64: return "aarch64-unknown-none"
+    case .x64: return "x86_64-unknown-none"
+    case .rv64: return "riscv64-unknown-none"
+    }
+  }
+
   /// The target description served for `qXfer:features:read:target.xml`.
   public var targetXml: StaticString {
     switch self {

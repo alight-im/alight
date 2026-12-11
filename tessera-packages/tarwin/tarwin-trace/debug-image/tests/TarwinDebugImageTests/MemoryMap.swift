@@ -386,3 +386,49 @@ func thePatchGateFollowsTheRegionEvidenceExactly() {
     !debugMemoryMapForbidsPatch(
       regionCount: 1, region: invalid, address: 0x1000, length: 8))
 }
+
+@Test
+func memoryRegionInfoAnswersValidRegionsAndHolesFromTheSameMapEvidence() {
+  let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (0x1000, 0x1000, .ram),
+    (0x3000, 0x1000, .rom),
+  ]
+  // A valid region reports the whole containing region. The backing type is
+  // not execution-permission evidence, so the reply uses the protocol's
+  // defined rwx fallback rather than inventing an execute bit.
+  #expect(
+    runMapPacket("qMemoryRegionInfo:1000", regions: regions)
+      == "start:1000;size:1000;permissions:rwx;")
+  #expect(
+    runMapPacket("qMemoryRegionInfo:1fff", regions: regions)
+      == "start:1000;size:1000;permissions:rwx;")
+  #expect(
+    runMapPacket("qMemoryRegionInfo:3000", regions: regions)
+      == "start:3000;size:1000;permissions:rwx;")
+
+  // Holes start at the asked address and extend exactly to the next valid
+  // region. Before the first region, that is the distance to region zero.
+  #expect(runMapPacket("qMemoryRegionInfo:2000", regions: regions) == "start:2000;size:1000;")
+  #expect(runMapPacket("qMemoryRegionInfo:2fff", regions: regions) == "start:2fff;size:1;")
+  #expect(runMapPacket("qMemoryRegionInfo:400", regions: regions) == "start:400;size:c00;")
+  // After the last region the hole reaches the end of the 64-bit address
+  // space. The absent permissions field is what tells LLDB it is unmapped.
+  #expect(
+    runMapPacket("qMemoryRegionInfo:4000", regions: regions)
+      == "start:4000;size:ffffffffffffc000;")
+  #expect(
+    runMapPacket("qMemoryRegionInfo:ffffffffffffffff", regions: regions)
+      == "start:ffffffffffffffff;size:1;")
+
+  // No valid whole map means no memory-region answer at all.
+  #expect(runMapPacket("qMemoryRegionInfo:1000", regions: []) == "")
+  #expect(
+    runMapPacket(
+      "qMemoryRegionInfo:1000",
+      regions: [(0x1000, 0x1000, .ram), (0x1800, 0x1000, .ram)]) == "")
+  // Malformed or overflowing address input is an error, never a clamped probe.
+  #expect(runMapPacket("qMemoryRegionInfo:", regions: regions) == "E01")
+  #expect(runMapPacket("qMemoryRegionInfo:x", regions: regions) == "E01")
+  #expect(runMapPacket("qMemoryRegionInfo:10000000000000000", regions: regions) == "E01")
+  #expect(runMapPacket("qMemoryRegionInfo:1000,0", regions: regions) == "E01")
+}

@@ -313,6 +313,23 @@ import Testing
         tfsrEL2: 3, tfsrEL12: 3, tfsre0EL1: 3))
   }
 
+  /// Memory-tag generation neutrality is exact in the single architectural
+  /// seed/policy file: one surviving nonzero word is not neutral.
+  @Test func aarch64TagGenerationControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
+        rgsrEL1: 0, gcrEL1: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
+        rgsrEL1: 1, gcrEL1: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
+        rgsrEL1: 0, gcrEL1: 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
+        rgsrEL1: 0x5151, gcrEL1: 0x1_00ff))
+  }
+
   /// Optional permission-indirection and overlay policy is nonzero in normal
   /// use but is not a state of either kernel while translation is closed. The
   /// entered kernel therefore meets exact zero rather than merely having
@@ -701,6 +718,22 @@ import Testing
     #expect(!neutral(user: 1))
     #expect(neutral(pmu: 0))
     #expect(!neutral(pmcr: 1, pmu: 0))
+  }
+
+  /// Activity-monitor user access is neutral only when every architected
+  /// and auxiliary group grant is closed; counter operation itself is not
+  /// part of the control word.
+  @Test func aarch64ActivityMonitorAccessNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(amuserenrEL0: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(amuserenrEL0: 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(
+        amuserenrEL0: 1 << 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(
+        amuserenrEL0: 0xffff_ffff_ffff_ffff))
   }
 
   /// A nonzero aarch64 vector base is control over every later synchronous

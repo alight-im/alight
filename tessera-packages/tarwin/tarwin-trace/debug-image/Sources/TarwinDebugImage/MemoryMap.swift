@@ -165,6 +165,66 @@ public func debugMemoryMapXmlBytes(
   return count
 }
 
+/// Reply to LLDB's `qMemoryRegionInfo` probe from the same validated region
+/// evidence as the GDB memory map. A valid region reports its whole bounds.
+/// A hole reports the requested address and the distance to the next valid
+/// region, or to the end of the 64-bit address space; without a validated
+/// map the stub has no region evidence and the caller emits the unsupported
+/// empty reply. The map records backing type, not execution permission, so
+/// valid regions use the protocol's defined `rwx` fallback for a stub that
+/// cannot determine exact permissions rather than inventing an execute bit.
+func replyMemoryRegionInfo(
+  _ address: UInt64,
+  regionCount: UInt64,
+  region: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)?,
+  _ send: (UInt8) -> Void
+) -> Bool {
+  guard regionCount != 0, validDebugMemoryMap(regionCount: regionCount, region: region)
+  else { return false }
+
+  var containing: (start: UInt64, length: UInt64)? = nil
+  var holeEnd: UInt64? = nil
+  var index: UInt64 = 0
+  while index < regionCount {
+    guard let span = region(index) else { return false }
+    let lastByte = span.start + (span.length - 1)
+    if address >= span.start && address <= lastByte {
+      containing = (span.start, span.length)
+      break
+    }
+    if span.start > address {
+      holeEnd = span.start
+      break
+    }
+    index += 1
+  }
+
+  // In a hole the answer's start is the asked address, matching the
+  // protocol's example: the size is the distance to the next valid region.
+  // After the last region the hole reaches the end of the address space.
+  // That size is representable here because a valid nonempty map after
+  // address zero would have been the next region instead.
+  let holeSize = holeEnd.map { $0 - address } ?? (UInt64.max &- address &+ 1)
+  guard containing != nil || holeSize != 0 else { return false }
+
+  var out = Reply()
+  send(36)
+  replyAscii(&out, "start:", send)
+  if let containing {
+    replyHexNumber(&out, containing.start, send)
+    replyAscii(&out, ";size:", send)
+    replyHexNumber(&out, containing.length, send)
+    replyAscii(&out, ";permissions:rwx;", send)
+  } else {
+    replyHexNumber(&out, address, send)
+    replyAscii(&out, ";size:", send)
+    replyHexNumber(&out, holeSize, send)
+    out.byte(59, send)  // ;
+  }
+  out.finish(send)
+  return true
+}
+
 /// Reply to `qXfer:memory-map:read`. As with the target description, every
 /// byte of the bounded chunk is produced into fixed scratch before the frame
 /// starts, so an accessor failure can never become a torn partial packet.

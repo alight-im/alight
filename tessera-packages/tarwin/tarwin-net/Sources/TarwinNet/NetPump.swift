@@ -362,17 +362,20 @@ public final class NetPump {
   /// half-open listener negotiations and sessions. Key uniqueness checks
   /// read only this index; they never scan unrelated transport state.
   private let multipathTokens = MultipathTokenRegistry()
-  private struct SessionKeyPair: Hashable {
-    let localKey: UInt64, peerKey: UInt64
-  }
-  /// Session ids by immutable key pair. MP_JOIN adoption correlates through
-  /// this index rather than scanning unrelated sessions for every join.
-  private var sessionsByKeyPair: [SessionKeyPair: [UInt64]] = [:]
+  /// Session ids by immutable key pair in fixed owner memory (decision
+  /// NET-161). MP_JOIN adoption correlates through this index rather than
+  /// scanning unrelated sessions for every join; the registration-order
+  /// chain of one exact local key preserves the collision candidates the
+  /// dictionary form retained. The hosted store only retains that memory.
+  private let sessionKeyStore: PumpSessionKeyStore
+  private let sessionKeyChains: PumpSessionKeys
 
   /// Indexed candidates for one immutable MP_JOIN key pair. Internal so the
   /// adoption path and its scale benchmark exercise the same lookup.
   func sessionIds(forJoinKeys localKey: UInt64, peerKey: UInt64) -> [UInt64] {
-    sessionsByKeyPair[SessionKeyPair(localKey: localKey, peerKey: peerKey)] ?? []
+    var ids: [UInt64] = []
+    sessionKeyChains.forEach(localKey: localKey, peerKey: peerKey) { ids.append($0) }
+    return ids
   }
 
   /// `demuxKey` keys the connection table's tuple hash. Composition draws
@@ -419,7 +422,10 @@ public final class NetPump {
   /// (decision NET-157). `tryAddSession` refuses beyond it. Worker
   /// composition passes endpoint admission plus connection capacity:
   /// endpoint-owned sessions can outlive every subflow while the connection
-  /// table additionally holds unaccepted or joined sessions.
+  /// table additionally holds unaccepted or joined sessions. The same
+  /// geometry measures the MP_JOIN key-pair correlation chains (decision
+  /// NET-161): one session carries exactly one immutable key pair, so the
+  /// index never needs a node or chain beyond it.
   ///
   /// `membershipInterfaceCapacity`, `membershipGroupCapacity` and
   /// `membershipSourceCapacity` are the fixed wire-side multicast-control
@@ -507,6 +513,10 @@ public final class NetPump {
     else { preconditionFailure("pump ping-tracker memory does not format") }
     self.pingStore = pingStore
     pings = pingStore.tracker
+    guard let sessionKeyStore = PumpSessionKeyStore(capacity: sessionCapacity)
+    else { preconditionFailure("pump session-key memory does not format") }
+    self.sessionKeyStore = sessionKeyStore
+    sessionKeyChains = sessionKeyStore.chains
     let (withDatagrams, datagramSumOverflow) = objectCapacity.addingReportingOverflow(datagramCapacity)
     let (withRaw, rawSumOverflow) = withDatagrams.addingReportingOverflow(rawCapacity)
     let (signalCapacity, sessionSumOverflow) = withRaw.addingReportingOverflow(sessionCapacity)
@@ -1074,9 +1084,13 @@ public final class NetPump {
     let box = SessionBox(pipe, memoryOwner: owner)
     sessions[nextSessionOrdinal] = box
     joinDirectory.add(box)
-    sessionsByKeyPair[
-      SessionKeyPair(localKey: session.localKey, peerKey: session.peerKey), default: []
-    ].append(nextSessionOrdinal)
+    // The admission guard above proves the session geometry, so the exact
+    // key-pair index always accepts one more registration.
+    if !sessionKeyChains.insert(
+      nextSessionOrdinal, localKey: session.localKey, peerKey: session.peerKey)
+    {
+      preconditionFailure()
+    }
     multipathTokens.reserve(token)
     return nextSessionOrdinal
   }
@@ -1093,11 +1107,7 @@ public final class NetPump {
     guard let box = sessions[session] else { return }
     let token = box.pipe.session.receiverToken
     joinDirectory.remove(box)
-    let pair = SessionKeyPair(localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
-    if var ids = sessionsByKeyPair[pair], let index = ids.firstIndex(of: session) {
-      ids.remove(at: index)
-      if ids.isEmpty { sessionsByKeyPair.removeValue(forKey: pair) } else { sessionsByKeyPair[pair] = ids }
-    }
+    _ = sessionKeyChains.remove(session)
     multipathTokens.release(token)
     sessions.removeValue(forKey: session)
     for entry in box.subflows { connectionTables.subflows[entry.connection] = nil }

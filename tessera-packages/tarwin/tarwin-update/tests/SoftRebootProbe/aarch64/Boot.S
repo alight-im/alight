@@ -189,7 +189,26 @@ _start:
     str x11, [x9, #1848]
     mrs x11, s3_0_c5_c6_1           /* TFSRE0_EL1 */
     str x11, [x9, #1880]
+    /* RGSR/GCR are one per-processor generation-control file, not a
+     * pair of host and non-host halves.  Record the generator seed and
+     * policy inherited at the same first instruction. */
+    mrs x11, rgsr_el1
+    str x11, [x9, #1888]
+    mrs x11, gcr_el1
+    str x11, [x9, #1896]
 .Lprobe_tfsr_entry_done:
+    /* Activity-monitor user access at the same first instruction.  Only
+     * ID_AA64PFR0.AMU encodings one and two admit AMUSERENR_EL0; absent or
+     * reserved encodings leave architectural zero padding. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #44, #4          /* AMU */
+    cmp x10, #1
+    b.lo .Lprobe_amu_entry_done
+    cmp x10, #2
+    b.hi .Lprobe_amu_entry_done
+    mrs x11, amuserenr_el0
+    str x11, [x9, #1904]
+.Lprobe_amu_entry_done:
     /* Hypervisor translation and auxiliary trap control at the same first
      * instruction.  HCR_EL2 is sampled above; these are the dormant machine
      * composition the master VM enable does not erase. */
@@ -1374,7 +1393,28 @@ function probe_enter_trampoline
     msr s3_4_c5_c6_0, x14           /* TFSR_EL2 */
     msr s3_5_c5_c6_0, x14           /* TFSR_EL12 */
     msr s3_0_c5_c6_1, x14           /* TFSRE0_EL1 */
+    /* Positive generator residue in the per-processor seed/policy file:
+     * a nonzero seed plus nonzero exclusion and random-selection policy of
+     * the replaced kernel. */
+    mov x14, #0x5151
+    msr rgsr_el1, x14
+    mov x14, #0xff
+    movk x14, #1, lsl #16
+    msr gcr_el1, x14
 .Lprobe_tfsr_poison_done:
+    /* Positive activity-monitor user grant where the architectural counter
+     * implementation exists.  Counter operation itself remains untouched:
+     * the residue under test is only the replaced kernel's user access
+     * policy. */
+    mrs x15, id_aa64pfr0_el1
+    ubfx x15, x15, #44, #4          /* AMU */
+    cmp x15, #1
+    b.lo .Lprobe_amu_poison_done
+    cmp x15, #2
+    b.hi .Lprobe_amu_poison_done
+    mov x14, #1
+    msr amuserenr_el0, x14
+.Lprobe_amu_poison_done:
     isb
     /* Positive hypervisor-control residue: a nonzero stage-two input/control
      * word, root/VMID and baseline trap controls.  HCR_EL2.VM is clear in

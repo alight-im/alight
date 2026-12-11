@@ -394,6 +394,30 @@ final class PumpDatagramChainStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one pump's MP_JOIN key-pair correlation chains
+/// (decision NET-161). Kernel composition measures `PumpSessionKeys` beside
+/// the session geometry whose joins it correlates; this owner retains
+/// exactly those measured words rather than one dictionary of growing id
+/// arrays per key pair.
+final class PumpSessionKeyStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let chains: PumpSessionKeys
+
+  init?(capacity: Int) {
+    guard let needed = PumpSessionKeys.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let chains = PumpSessionKeys(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.chains = chains
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's raw/ICMP tap demultiplexing chains
 /// (decision NET-152). Kernel composition measures `PumpRawChains` inside
 /// its fixed pump image; this owner lets the hosted pump use exact fixed

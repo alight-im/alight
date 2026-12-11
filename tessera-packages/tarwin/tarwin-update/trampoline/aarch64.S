@@ -576,6 +576,14 @@ tarwin_soft_reboot_trampoline:
     msr s3_4_c5_c6_0, xzr         /* TFSR_EL2 */
     msr s3_5_c5_c6_0, xzr         /* TFSR_EL12 */
     msr s3_0_c5_c6_1, xzr         /* TFSRE0_EL1 */
+    /* RGSR_EL1 and GCR_EL1 are the memory-tag generator's seed and policy.
+     * They have no EL2 or EL12 counterparts: the architectural file is one
+     * per-processor composition shared by the host and dormant non-host
+     * regimes.  Zero is no published generation composition, not a useful generator
+     * state, so the entered kernel programs its seed and exclusion/random
+     * policy before the first allocation-tag generation it owns. */
+    msr rgsr_el1, xzr
+    msr gcr_el1, xzr
 .Lmte_tfsr_done:
     /* Hypervisor and vector trap controls are likewise the replaced kernel's
      * composition state.  Tarwin's architectural mode is not neutral zero:
@@ -941,7 +949,24 @@ tarwin_soft_reboot_trampoline:
     msr pmintenclr_el1, x5
     msr pmovsclr_el0, x5
     isb
-80: mov x4, #(3 << 20)            /* FPEN */
+80: /* FEAT_AMUv1/v1p1's user-access control is the activity-monitor half of
+     * the same user performance-evidence boundary as PMUSERENR_EL0.  Counter
+     * operation itself is platform-owned frequency evidence: the trampoline
+     * must not stop or reprogram it, but the stopped user thread's grant to
+     * read that evidence is replaced-kernel policy.  Zero closes every group
+     * grant until the entered kernel deliberately publishes one.  Only the
+     * two architectural AMU encodings admit the register; reserved values
+     * are not evidence the encoding exists. */
+    mrs x4, id_aa64pfr0_el1
+    ubfx x4, x4, #44, #4          /* AMU */
+    cmp x4, #1
+    b.lo .Lamu_user_access_done
+    cmp x4, #2
+    b.hi .Lamu_user_access_done
+    msr amuserenr_el0, xzr
+    isb
+.Lamu_user_access_done:
+    mov x4, #(3 << 20)            /* FPEN */
     orr x4, x4, #(3 << 16)        /* ZEN */
     orr x4, x4, #(3 << 24)        /* SMEN */
     msr cptr_el2, x4

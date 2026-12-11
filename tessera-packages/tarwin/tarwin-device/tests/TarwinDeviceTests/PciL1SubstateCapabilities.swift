@@ -174,7 +174,7 @@ final class PciL1SubstateCapabilitiesTests: XCTestCase {
 
   func testLinkIntersectionDropsOneSidedSupportAndRequiresLtrForAspmL12() {
     let upstream = facts(capability: 0x1f | 17 << 8)
-    let downstream = facts(capability: 0x1d | 17 << 8)
+    let downstream = facts(capability: 0x17 | 17 << 8)
     let withoutLtr = pciL1SubstateLinkSupport(
       upstream: upstream, downstream: downstream, downstreamLtrPath: false)
     XCTAssertTrue(withoutLtr.pciPmL11)

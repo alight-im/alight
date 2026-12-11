@@ -333,6 +333,30 @@ public enum SoftRebootTrampolineEntryControl {
     tfsrEL2 == 0 && tfsrEL12 == 0 && tfsre0EL1 == 0
   }
 
+  /// aarch64: whether inherited memory-tag generation control is neutral.
+  ///
+  /// `rgsrEL1` is the random-tag-generation seed register and `gcrEL1` the
+  /// tag-generation policy register at the entered kernel's first
+  /// instruction. Both are zero padding where ID_AA64PFR1_EL1.MTE is absent
+  /// or reports only the EL0 instruction subset; with full memory tagging
+  /// (FEAT_MTE2 or later) both must be exactly zero. They have no EL2 or
+  /// EL12 counterparts, so this one architectural file on each processor is
+  /// shared by the live host and dormant non-host regimes rather than
+  /// duplicated as the TFSR file is. Closing the TCF control fields does not
+  /// erase how allocation tags will be generated when checking or tag
+  /// manipulation is republished:
+  /// a surviving seed continues the replaced kernel's generator sequence and
+  /// a surviving exclusion or randomness policy decides which tags the next
+  /// machine composition can produce. Zero is no published generation
+  /// composition, not a useful generator state; the entered kernel programs
+  /// a nonzero seed and its validated policy before the first allocation-tag
+  /// generation it owns.
+  public static func aarch64TagGenerationControlNeutral(
+    rgsrEL1: UInt64, gcrEL1: UInt64
+  ) -> Bool {
+    rgsrEL1 == 0 && gcrEL1 == 0
+  }
+
   /// aarch64: whether inherited optional extended translation composition is
   /// neutral.
   ///
@@ -752,6 +776,23 @@ public enum SoftRebootTrampolineEntryControl {
     }
     return pmcrEL0 & 1 == 0 && counterEnable == 0 && interruptEnable == 0
       && overflowStatus == 0 && userEnable == 0
+  }
+
+  /// aarch64: whether inherited activity-monitor user access is neutral.
+  ///
+  /// `amuserenrEL0` is AMUSERENR_EL0 at the entered kernel's first
+  /// instruction where ID_AA64PFR0_EL1.AMU enumerates FEAT_AMUv1 or
+  /// FEAT_AMUv1p1, and zero padding where the feature is absent or carries a
+  /// reserved encoding. It must be exactly zero. Counter operation itself is
+  /// platform-owned frequency evidence and is deliberately outside this
+  /// control word: the trampoline must not stop or reprogram the counters
+  /// whose delivery the power and scheduler compositions measure. The user
+  /// grant to read those counters is nevertheless access policy of the
+  /// kernel being replaced, exactly like PMUSERENR_EL0. Zero closes every
+  /// architected and auxiliary group grant until the entered kernel
+  /// deliberately publishes one.
+  public static func aarch64ActivityMonitorAccessNeutral(amuserenrEL0: UInt64) -> Bool {
+    amuserenrEL0 == 0
   }
 
   /// aarch64: whether inherited exception-vector control is neutral.
