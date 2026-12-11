@@ -52,6 +52,11 @@ public struct TcpListener: ~Copyable {
   /// tuple and kept in admission order, which is their expiry order.
   private let joinResets: TcpJoinResetTable
   public var pending: Int { halfOpens.count + joinResets.count }
+  /// The endpoint-supplied accept backlog this listener was created with.
+  /// The same limit governs half-open admission and the worker's promoted
+  /// stream queue, so the worker reads it here rather than duplicating it in
+  /// a hosted dictionary keyed by listener object.
+  public var backlog: Int { limit }
   /// The only destination port whose segments this listener takes.
   public var localPort: UInt16 { port }
   /// Tokens reserved by half-open MP_CAPABLE negotiations.

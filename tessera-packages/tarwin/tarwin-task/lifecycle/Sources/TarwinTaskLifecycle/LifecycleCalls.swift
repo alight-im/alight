@@ -31,8 +31,8 @@ public struct LifecycleCalls<
   private var processCurrent: ProcessCurrentCalls<TaskContext>
   private var processExit: ProcessExitCalls<TaskContext>
   private var processControl: ProcessControlCalls<TaskContext>
-  private var processCreation: ProcessCreationCalls<TaskContext>
-  private var processLaunch: ProcessLaunchCalls<LaunchContext>
+  private var processCreation: ProcessCreationCalls<LifecycleProcessCreationContext<TaskContext>>
+  private var processLaunch: LifecycleProcessLaunchCalls<LaunchContext>
   private var jobControl: JobControlCalls<TaskContext>
   private var threadCurrent: ThreadCurrentCalls<TaskContext>
   private var threadObject: ThreadCalls<ObjectContext>
@@ -43,13 +43,26 @@ public struct LifecycleCalls<
   private var threadControl: ThreadControlCalls<TaskContext>
   private var threadSpawn: ThreadSpawnCalls<TaskContext>
 
+  /// Compose the lifecycle surface. `processDefaultStackSize` is the
+  /// system-information owner's nonzero default main-thread stack size; zero
+  /// means this composition has no default evidence, so wire input that uses
+  /// the zero-selects-default form fails closed rather than manufacturing a
+  /// geometry the machine cannot prove.
   @_semantics("tarwin.context.any")
-  public init(task: TaskContext, object: ObjectContext, launch: LaunchContext) {
+  public init(
+    task: TaskContext,
+    object: ObjectContext,
+    launch: LaunchContext,
+    processDefaultStackSize: UInt64 = 0
+  ) {
     processCurrent = ProcessCurrentCalls(context: task)
     processExit = ProcessExitCalls(context: task)
     processControl = ProcessControlCalls(context: task)
-    processCreation = ProcessCreationCalls(context: task)
-    processLaunch = ProcessLaunchCalls(context: launch)
+    processCreation = ProcessCreationCalls(
+      context: LifecycleProcessCreationContext(
+        base: task, defaultStackSize: processDefaultStackSize))
+    processLaunch = LifecycleProcessLaunchCalls(
+      context: launch, defaultStackSize: processDefaultStackSize)
     jobControl = JobControlCalls(context: task)
     threadCurrent = ThreadCurrentCalls(context: task)
     threadObject = ThreadCalls(context: object)

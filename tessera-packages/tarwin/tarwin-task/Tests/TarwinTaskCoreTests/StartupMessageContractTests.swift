@@ -688,6 +688,36 @@ private func parseParentEntryRecords(
   #expect(output.allSatisfy { $0 == 0xaa })
 }
 
+@Test func parentStartupEntryValidationOnlyAcceptsWithoutDecoding() {
+  let wire = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 77),
+    (tag: 4096, rights: 3, handle: 78),
+  ])
+  let outcome = wire.withUnsafeBytes { bytes in
+    StartupMessageContract.validateParentEntryWire(bytes: bytes)
+  }
+  #expect(outcome == .valid(count: 2))
+}
+
+@Test func parentStartupEntryValidationOnlyRefusesDuplicateAuthority() {
+  let duplicateTag = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 77),
+    (tag: 9, rights: 0, handle: 78),
+  ])
+  let duplicateHandle = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 77),
+    (tag: 4096, rights: 0, handle: 77),
+  ])
+  let tagOutcome = duplicateTag.withUnsafeBytes { bytes in
+    StartupMessageContract.validateParentEntryWire(bytes: bytes)
+  }
+  let handleOutcome = duplicateHandle.withUnsafeBytes { bytes in
+    StartupMessageContract.validateParentEntryWire(bytes: bytes)
+  }
+  #expect(tagOutcome == .refused(.duplicateTag(entry: 1, firstEntry: 0, tag: 9)))
+  #expect(handleOutcome == .refused(.duplicateHandle(entry: 1, firstEntry: 0, handle: 77)))
+}
+
 @Test func parentStartupEntryWireAcceptsEveryParentSuppliableTagBoundary() {
   for tag: UInt32 in [9, 10, 11, 4096, UInt32.max] {
     let wire = parentEntryReferenceWire([(tag: tag, rights: 0, handle: 77)])

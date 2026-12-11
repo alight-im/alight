@@ -162,6 +162,27 @@ final class EndpointLocalStateStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one worker's dirty-readiness invalidation queue.
+/// Kernel composition measures `EndpointSignalDirtyTable` inside its fixed
+/// worker image; this owner retains exactly those words in hosted composition.
+final class EndpointSignalDirtyStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointSignalDirtyTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointSignalDirtyTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointSignalDirtyTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one worker's reverse endpoint indexes (decision
 /// NET-136) and dual-stack listener associations (decision NET-138). The
 /// connection and session indexes admit at most one association per endpoint

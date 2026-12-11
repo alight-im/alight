@@ -1544,6 +1544,119 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     ])
 }
 
+@Test func multiFieldStructExtractionKeepsExactClosureProvenance() {
+  let sil = """
+    sil_stage raw
+
+    struct Box {
+      @_hasStorage var tag: Builtin.Int64 { get set }
+      @_hasStorage var body: @noescape @callee_guaranteed () -> () { get set }
+    }
+
+    // sleeps(), loc "g.swift":1:6, scope 1
+    sil [ossa] @$s1G6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "g.swift":1:20, scope 1
+      return %0, loc "g.swift":1:20, scope 1
+    } // end sil function '$s1G6sleepsyyF'
+
+    // run(_:), loc "g.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1G3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "g.swift":4:3, scope 2
+      %2 = tuple (), loc "g.swift":5:1, scope 2
+      return %2, loc "g.swift":5:1, scope 2
+    } // end sil function '$s1G3runyyyyXEF'
+
+    // second(), loc "g.swift":7:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1G6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1G6sleepsyyF : $@convention(thin) () -> (), loc "g.swift":8:3, scope 3
+      %1 = apply %0() : $@convention(thin) () -> (), loc "g.swift":8:3, scope 3
+      %2 = tuple (), loc "g.swift":9:1, scope 3
+      return %2, loc "g.swift":9:1, scope 3
+    } // end sil function '$s1G6secondyyF'
+
+    // caller(), loc "g.swift":11:6, scope 4
+    sil [ossa] @$s1G6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1G6secondyyF : $@convention(thin) () -> (), loc "g.swift":12:14, scope 4
+      %1 = thin_to_thick_function %0 to $@noescape @callee_guaranteed () -> (), loc "g.swift":12:14, scope 4
+      %2 = integer_literal $Builtin.Int64, 0, loc "g.swift":12:20, scope 4
+      %3 = struct $Box (%2, %1), loc "g.swift":12:7, scope 4
+      %4 = struct_extract %3 : $Box, #Box.body, loc "g.swift":13:14, scope 4
+      %5 = function_ref @$s1G3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "g.swift":13:3, scope 4
+      %6 = apply %5(%4) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "g.swift":13:3, scope 4
+      %7 = tuple (), loc "g.swift":14:1, scope 4
+      return %7, loc "g.swift":14:1, scope 4
+    } // end sil function '$s1G6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "g.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+@Test func overwritingOneStructFieldPreservesSiblingMemoryProvenance() {
+  let sil = """
+    sil_stage raw
+
+    struct Box {
+      @_hasStorage var tag: Builtin.Int64 { get set }
+      @_hasStorage var body: @noescape @callee_guaranteed () -> () { get set }
+    }
+
+    // sleeps(), loc "h.swift":1:6, scope 1
+    sil [ossa] @$s1H6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "h.swift":1:20, scope 1
+      return %0, loc "h.swift":1:20, scope 1
+    } // end sil function '$s1H6sleepsyyF'
+
+    // run(_:), loc "h.swift":3:6, scope 2
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1H3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> () {
+    bb0(%0 : @guaranteed $@noescape @callee_guaranteed () -> ()):
+      %1 = apply %0() : $@noescape @callee_guaranteed () -> (), loc "h.swift":4:3, scope 2
+      %2 = tuple (), loc "h.swift":5:1, scope 2
+      return %2, loc "h.swift":5:1, scope 2
+    } // end sil function '$s1H3runyyyyXEF'
+
+    // second(), loc "h.swift":7:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1H6secondyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = function_ref @$s1H6sleepsyyF : $@convention(thin) () -> (), loc "h.swift":8:3, scope 3
+      %1 = apply %0() : $@convention(thin) () -> (), loc "h.swift":8:3, scope 3
+      %2 = tuple (), loc "h.swift":9:1, scope 3
+      return %2, loc "h.swift":9:1, scope 3
+    } // end sil function '$s1H6secondyyF'
+
+    // caller(), loc "h.swift":11:6, scope 4
+    sil [ossa] @$s1H6calleryyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = alloc_stack $Box, loc "h.swift":12:7, scope 4
+      %1 = function_ref @$s1H6secondyyF : $@convention(thin) () -> (), loc "h.swift":12:24, scope 4
+      %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "h.swift":12:24, scope 4
+      %3 = integer_literal $Builtin.Int64, 0, loc "h.swift":12:20, scope 4
+      %4 = struct $Box (%3, %2), loc "h.swift":12:7, scope 4
+      store %4 to %0 : $*Box, loc "h.swift":12:7, scope 4
+      %5 = integer_literal $Builtin.Int64, 1, loc "h.swift":13:15, scope 4
+      %6 = struct_element_addr %0 : $*Box, #Box.tag, loc "h.swift":13:7, scope 4
+      store %5 to %6 : $*Builtin.Int64, loc "h.swift":13:7, scope 4
+      %7 = struct_element_addr %0 : $*Box, #Box.body, loc "h.swift":14:14, scope 4
+      %8 = load %7 : $*@noescape @callee_guaranteed () -> (), loc "h.swift":14:14, scope 4
+      %9 = function_ref @$s1H3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "h.swift":14:3, scope 4
+      %10 = apply %9(%8) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "h.swift":14:3, scope 4
+      dealloc_stack %0 : $*Box, loc "h.swift":15:1, scope 4
+      %11 = tuple (), loc "h.swift":15:1, scope 4
+      return %11, loc "h.swift":15:1, scope 4
+    } // end sil function '$s1H6calleryyF'
+    """
+  #expect(
+    check(sil) == [
+      "h.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
 @Test func reabstractedNonEscapingClosureCapturesAreChecked() {
   let sil = """
     // sleeps(), loc "r.swift":1:6, scope 1

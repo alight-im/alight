@@ -1478,6 +1478,13 @@ public final class NetPump {
     return id
   }
 
+  /// The accept backlog of one live listener, or nil when `id` is not a
+  /// listener object in this pump. This is listener-owned state read in
+  /// place, not a parallel registration fact.
+  public func listenerBacklog(_ id: UInt64) -> Int? {
+    listenerObjects.withListener(id) { $0.backlog }
+  }
+
   public func removeListener(_ id: UInt64) {
     guard listenerObjects.contains(id) else { return }
     // Retiring the listener retires every half-open token reservation with

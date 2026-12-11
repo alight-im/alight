@@ -125,7 +125,11 @@ final class LifecycleCallRoutingTests: XCTestCase {
     let task = LifecycleTaskContext()
     let launch = LifecycleLaunchContext()
     return (
-      LifecycleCalls(task: task, object: LifecycleThreadObjects(), launch: launch), task, launch)
+      LifecycleCalls(
+        task: task,
+        object: LifecycleThreadObjects(),
+        launch: launch,
+        processDefaultStackSize: 1024 * 1024), task, launch)
   }
 
   func testThreadYieldReachesTheTaskContext() {

@@ -3,6 +3,7 @@ import TarwinCallKernel
 import TarwinMemoryKernel
 import TarwinMM
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSync
 import TarwinSyscall
 import XCTest
@@ -81,7 +82,7 @@ final class LifecycleWorkerTests: XCTestCase {
       withUnsafeMutablePointer(to: &registry) { registryPointer in
         let process = fixture.makeProcess()
         var admitted: LifecycleProcessToken?
-        switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+        switch registryPointer.pointee.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
         case .success(let token): admitted = token
         case .failure(let failure): XCTFail("admission failed: \(failure)")
         }
@@ -102,7 +103,7 @@ final class LifecycleWorkerTests: XCTestCase {
 
         // Publish an external footprint the job ceiling cannot admit. The
         // refusal queues the violation through the real accounting edge.
-        let publication = registry.setExternalFootprint(
+        let publication = registryPointer.pointee.setExternalFootprint(
           of: token, to: 1 << 30, tasks: fixture.tasks, machine: machine)
         XCTAssertEqual(publication?.jobAccountingApplied, false)
 
@@ -132,7 +133,7 @@ final class LifecycleWorkerTests: XCTestCase {
       withUnsafeMutablePointer(to: &registry) { registryPointer in
         let process = fixture.makeProcess()
         var admitted: LifecycleProcessToken?
-        switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+        switch registryPointer.pointee.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
         case .success(let token): admitted = token
         case .failure(let failure): XCTFail("admission failed: \(failure)")
         }
@@ -140,14 +141,14 @@ final class LifecycleWorkerTests: XCTestCase {
         let machine = LifecycleMachine(
           base: WorkerBaseMachine(), registry: registryPointer, tasks: fixture.tasks)
 
-        registry.gate.lock()
-        let baselineFootprint = registry.records[token.slot].footprint
-        registry.gate.unlock()
-        let publication = registry.setExternalFootprint(
+        registryPointer.pointee.gate.lock()
+        let baselineFootprint = registryPointer.pointee.records[token.slot].footprint
+        registryPointer.pointee.gate.unlock()
+        let publication = registryPointer.pointee.setExternalFootprint(
           of: token, to: 1 << 30, tasks: fixture.tasks, machine: machine)
         XCTAssertEqual(publication?.jobAccountingApplied, false)
 
-        let superseded = registry.drainFootprintViolations(
+        let superseded = registryPointer.pointee.drainFootprintViolations(
           tasks: fixture.tasks, maximum: 1, machine: machine,
           observingAccounting: {
             registryPointer.pointee.gate.lock()
@@ -161,19 +162,19 @@ final class LifecycleWorkerTests: XCTestCase {
         XCTAssertEqual(superseded.terminationRequested, 0)
         XCTAssertTrue(superseded.remaining)
 
-        registry.gate.lock()
-        XCTAssertEqual(registry.records[token.slot].state, LifecycleProcessRecord.live)
-        registry.gate.unlock()
+        registryPointer.pointee.gate.lock()
+        XCTAssertEqual(registryPointer.pointee.records[token.slot].state, LifecycleProcessRecord.live)
+        registryPointer.pointee.gate.unlock()
 
-        let current = registry.drainFootprintViolations(
+        let current = registryPointer.pointee.drainFootprintViolations(
           tasks: fixture.tasks, maximum: 1, machine: machine, observingAccounting: nil)
         XCTAssertEqual(current.popped, 1)
         XCTAssertEqual(current.resolved, 1)
         XCTAssertEqual(current.terminationRequested, 0)
         XCTAssertFalse(current.remaining)
-        registry.gate.lock()
-        XCTAssertEqual(registry.records[token.slot].state, LifecycleProcessRecord.live)
-        registry.gate.unlock()
+        registryPointer.pointee.gate.lock()
+        XCTAssertEqual(registryPointer.pointee.records[token.slot].state, LifecycleProcessRecord.live)
+        registryPointer.pointee.gate.unlock()
       }
     }
   }
@@ -188,7 +189,7 @@ final class LifecycleWorkerTests: XCTestCase {
       withUnsafeMutablePointer(to: &registry) { registryPointer in
         let process = fixture.makeProcess()
         var admitted: LifecycleProcessToken?
-        switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+        switch registryPointer.pointee.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
         case .success(let token): admitted = token
         case .failure(let failure): XCTFail("admission failed: \(failure)")
         }
@@ -201,13 +202,13 @@ final class LifecycleWorkerTests: XCTestCase {
         // Give the exact generation a queued teardown completion key, then
         // retire it. The memory manager itself is outside this worker test;
         // the completion injection below is the same registry edge it uses.
-        registry.records[token.slot].hasMap = true
-        registry.records[token.slot].map = 0x9100_0000
-        registry.records[token.slot].memoryReleaseQueued = true
-        registry.records[token.slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
-        registry.memorySlotNodes[token.slot].map = 42
-        XCTAssertTrue(registry.memorySlotIndex.insert(token.slot))
-        XCTAssertTrue(registry.retire(token))
+        registryPointer.pointee.records[token.slot].hasMap = true
+        registryPointer.pointee.records[token.slot].map = 0x9100_0000
+        registryPointer.pointee.records[token.slot].memoryReleaseQueued = true
+        registryPointer.pointee.records[token.slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+        registryPointer.pointee.memorySlotNodes[token.slot].map = 42
+        XCTAssertTrue(registryPointer.pointee.memorySlotIndex.insert(token.slot))
+        XCTAssertTrue(registryPointer.pointee.retire(token))
 
         let machine = LifecycleMachine(
           base: WorkerBaseMachine(), registry: registryPointer, tasks: fixture.tasks)
@@ -223,7 +224,7 @@ final class LifecycleWorkerTests: XCTestCase {
         XCTAssertTrue(pending.memoryTeardownsRemaining)
         XCTAssertTrue(pending.hasRemainingWork)
 
-        XCTAssertTrue(registry.addressSpaceReleased(slot: 42))
+        XCTAssertTrue(registryPointer.pointee.addressSpaceReleased(slot: 42))
         let complete = worker.run(maximum: 8, consumer: &probe)
         XCTAssertFalse(complete.memoryTeardownsRemaining)
         XCTAssertFalse(complete.hasRemainingWork)

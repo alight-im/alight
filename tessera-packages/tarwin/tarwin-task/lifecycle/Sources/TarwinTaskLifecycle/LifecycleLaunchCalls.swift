@@ -33,8 +33,17 @@ public struct LifecycleLaunchCalls<
   // Invariant: `launch` is the per-thread kernel launch context whose task
   // space and launch space are pinned by the kernel composition.
   @_semantics("tarwin.context.any")
-  public init(task: TaskContext, object: ObjectContext, launch: KernelLaunchContext<M>) {
-    lifecycle = LifecycleCalls(task: task, object: object, launch: launch)
+  public init(
+    task: TaskContext,
+    object: ObjectContext,
+    launch: KernelLaunchContext<M>,
+    processDefaultStackSize: UInt64 = 0
+  ) {
+    lifecycle = LifecycleCalls(
+      task: task,
+      object: object,
+      launch: launch,
+      processDefaultStackSize: processDefaultStackSize)
     launchService = LaunchServiceCalls(context: launch)
   }
 

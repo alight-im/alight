@@ -233,6 +233,10 @@ public final class NetWorker {
     else { preconditionFailure("endpoint local-state memory does not format") }
     self.endpointLocalStateStore = endpointLocalStateStore
     endpointLocalStates = endpointLocalStateStore.table
+    guard let endpointSignalDirtyStore = EndpointSignalDirtyStore(capacity: endpointLimit)
+    else { preconditionFailure("endpoint readiness-invalidation memory does not format") }
+    self.endpointSignalDirtyStore = endpointSignalDirtyStore
+    endpointSignalDirty = endpointSignalDirtyStore.table
     guard let interfaceAddressStore = InterfaceAddressStore(limit: interfaceAddressLimit)
     else { preconditionFailure("interface-address memory does not format") }
     self.interfaceAddressStore = interfaceAddressStore
@@ -770,6 +774,11 @@ public final class NetWorker {
   /// render state without a dictionary or set per fact.
   private let endpointLocalStateStore: EndpointLocalStateStore
   private let endpointLocalStates: EndpointLocalStateTable
+  /// Owner of the ordered readiness-invalidation queue. A dirty endpoint is
+  /// present exactly once however often input, timers or operations invalidate
+  /// it before the serialized rendering pass drains the queue.
+  private let endpointSignalDirtyStore: EndpointSignalDirtyStore
+  private let endpointSignalDirty: EndpointSignalDirtyTable
 
   /// Whether the endpoint's traffic carries the `Background` mark.
   public func endpointIsBackground(_ koid: UInt64) -> Bool {
@@ -1066,7 +1075,7 @@ public final class NetWorker {
     if case .listener(let listener)? = binding {
       listenerEndpointById[listener] = nil
     }
-    dirtySignalEndpoints.remove(koid)
+    _ = endpointSignalDirty.remove(koid)
     endpoints[koid] = nil
     endpointMetadata[koid] = nil
     applicationPolicy.forget(koid)
@@ -1148,7 +1157,6 @@ public final class NetWorker {
       for connection in acceptQueue.takeAll(listener: listener) {
         silence(connection: connection, session: nil)
       }
-      listenerBacklogs[listener] = nil
       pump.removeListener(listener)
       if let alternate = listenerAlternates[listener] {
         listenerAlternates[listener] = nil
@@ -1289,11 +1297,6 @@ public final class NetWorker {
   /// accept queue of WORKER.md §3, filled by listener promotion inside
   /// inputWire/drainLoopback and keyed by canonical pump listener id.
   private var acceptQueue: AcceptQueue
-  /// Canonical pump listener id → the backlog its endpoint listened with.
-  /// The same number bounds the streams waiting for accept: a handshake
-  /// that would exceed it stays unfinished until an accept makes room.
-  private var listenerBacklogs: [UInt64: Int] = [:]
-
   /// The accept queue oldest first. Diagnostic: linear in its length.
   var promotions: [(connection: UInt64, listener: UInt64)] { acceptQueue.ordered }
 
@@ -1322,7 +1325,7 @@ public final class NetWorker {
   /// one more stream for accept.
   private func acceptQueueHasRoom(_ listener: UInt64) -> Bool {
     let canonical = canonicalListeners[listener] ?? listener
-    guard let backlog = listenerBacklogs[canonical] else { return true }
+    guard let backlog = pump.listenerBacklog(canonical) else { return true }
     return acceptQueue.count(listener: canonical) < backlog
   }
 
@@ -1367,7 +1370,6 @@ public final class NetWorker {
       if let session { pump.removeSession(session) }
       pump.remove(connection)
     }
-    listenerBacklogs[listener] = nil
   }
 
   /// Frames the most recent pass published for the driver. Composition
@@ -1689,7 +1691,6 @@ public final class NetWorker {
     listener.checksumOffload = pump.tcpChecksumOffload
     listener.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
     let id = pump.addListener(consume listener)
-    listenerBacklogs[id] = backlog
     if let shadowLocal, var shadow = makeListener(shadowLocal) {
       shadow.checksumOffload = pump.tcpChecksumOffload
       shadow.tcpSegmentationFrameBytes = pump.tcpSegmentationFrameBytes
@@ -3362,14 +3363,11 @@ public final class NetWorker {
       }
     }
   }
-  /// Endpoints whose readiness may have changed since the last rendering.
-  /// Invalidations are event-driven (input object, timer expiry, operation
-  /// polling or explicit mutation); a quiet pass costs no endpoint-table scan.
-  private var dirtySignalEndpoints: Set<UInt64> = []
-
   func markSignalDirty(_ koid: UInt64) {
     guard signalSink != nil else { return }
-    dirtySignalEndpoints.insert(koid)
+    // Endpoint geometry bounds distinct live endpoints, and destruction
+    // removes stale invalidations before its endpoint record can be reused.
+    precondition(endpointSignalDirty.insert(koid))
   }
 
   /// Time of the latest pass — providers time their emissions from it.
@@ -3561,9 +3559,13 @@ public final class NetWorker {
       }
     }
     if let signalSink {
-      let dirty = dirtySignalEndpoints
-      dirtySignalEndpoints.removeAll()
-      for koid in dirty {
+      // Render the invalidations present when the pass started. A sink that
+      // itself dirties an endpoint does not extend this drain indefinitely;
+      // exactly as with the previous snapshot copy, that invalidation is
+      // rendered by a later serialized pass.
+      var pendingInvalidations = endpointSignalDirty.count
+      while pendingInvalidations > 0, let koid = endpointSignalDirty.popFirst() {
+        pendingInvalidations -= 1
         guard endpoints[koid] != nil else { continue }
         let bits = endpointSignals(koid)
         if endpointLocalState(koid).lastSignaled != bits {

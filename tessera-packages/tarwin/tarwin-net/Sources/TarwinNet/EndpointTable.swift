@@ -1631,3 +1631,160 @@ public struct EndpointLocalStateTable {
     }
   }
 }
+
+
+/// The ordered set of endpoints whose readiness rendering is dirty, in
+/// owner-supplied fixed words. Marking the same endpoint twice is idempotent,
+/// destruction can remove it from the middle of the queue, and draining pops
+/// the oldest invalidation first. A doubly linked exact-key queue keeps every
+/// one of those operations constant however many unrelated endpoints exist;
+/// no readiness pass scans the endpoint table.
+///
+/// Storage layout, in 64-bit words:
+///   0 head-present flag, 1 head endpoint key,
+///   2 tail-present flag, 3 tail endpoint key,
+///   then a four-value-word `WordMap` keyed by endpoint. The values are the
+///   previous presence flag, previous key, next presence flag and next key.
+///   Presence flags keep every endpoint key, including zero, exact.
+/// Copies of this value name the same owner storage.
+public struct EndpointSignalDirtyTable {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let map: WordMap
+
+  private static let header = 4
+  private static let valueWords = 4
+
+  /// Words required for at most `capacity` simultaneously dirty endpoints.
+  public static func storageWords(capacity: Int) -> Int? {
+    guard let mapWords = WordMap.storageWords(capacity: capacity, valueWords: valueWords)
+    else { return nil }
+    guard mapWords <= Int.max - header else { return nil }
+    return header + mapWords
+  }
+
+  private static func mapStorage(
+    _ words: UnsafeMutableBufferPointer<UInt64>, capacity: Int
+  ) -> UnsafeMutableBufferPointer<UInt64>? {
+    guard let count = WordMap.storageWords(capacity: capacity, valueWords: valueWords),
+      let base = words.baseAddress, words.count >= header + count
+    else { return nil }
+    return UnsafeMutableBufferPointer(start: base.advanced(by: header), count: count)
+  }
+
+  /// Format `storage` as an empty dirty-invalidation queue.
+  public init?(formatting storage: UnsafeMutableBufferPointer<UInt64>, capacity: Int) {
+    guard let needed = Self.storageWords(capacity: capacity), storage.count >= needed,
+      let mapStorage = Self.mapStorage(storage, capacity: capacity),
+      let map = WordMap(formatting: mapStorage, capacity: capacity, valueWords: Self.valueWords)
+    else { return nil }
+    words = storage
+    self.map = map
+    for i in 0..<Self.header { words[i] = 0 }
+  }
+
+  /// Attach storage already formatted as a dirty-invalidation queue. Nil
+  /// when its head and tail facts do not name records of the exact-key map.
+  public init?(attaching storage: UnsafeMutableBufferPointer<UInt64>) {
+    guard storage.count >= Self.header, let base = storage.baseAddress else { return nil }
+    let mapStorage = UnsafeMutableBufferPointer(
+      start: base.advanced(by: Self.header), count: storage.count - Self.header)
+    guard let map = WordMap(attaching: mapStorage), map.valueWords == Self.valueWords
+    else { return nil }
+    if map.count == 0 {
+      guard storage[0] == 0, storage[2] == 0 else { return nil }
+    } else {
+      guard storage[0] == 1, storage[2] == 1,
+        map.position(of: storage[1]) != nil, map.position(of: storage[3]) != nil
+      else { return nil }
+    }
+    words = storage
+    self.map = map
+  }
+
+  public var count: Int { map.count }
+  public var capacity: Int { map.capacity }
+  public var isEmpty: Bool { map.count == 0 }
+
+  public func contains(_ key: UInt64) -> Bool { map.contains(key) }
+
+  private func setPrevious(_ present: Bool, _ key: UInt64, of position: Int) {
+    map[position, 0] = present ? 1 : 0
+    map[position, 1] = key
+  }
+
+  private func setNext(_ present: Bool, _ key: UInt64, of position: Int) {
+    map[position, 2] = present ? 1 : 0
+    map[position, 3] = key
+  }
+
+  /// Mark `key` dirty, appending it when it was not already queued. False,
+  /// changing nothing, means fixed memory is full; a table sized by endpoint
+  /// admission cannot honestly reach that case.
+  @discardableResult
+  public func insert(_ key: UInt64) -> Bool {
+    if map.contains(key) { return true }
+    guard let position = map.insert(key) else { return false }
+    setPrevious(false, 0, of: position)
+    setNext(false, 0, of: position)
+    if words[2] == 1 {
+      guard let tail = map.position(of: words[3]) else { preconditionFailure() }
+      setNext(true, key, of: tail)
+      setPrevious(true, words[3], of: position)
+    } else {
+      words[0] = 1
+      words[1] = key
+    }
+    words[2] = 1
+    words[3] = key
+    return true
+  }
+
+  /// Remove `key` whether it is at the head, tail or middle. False when it
+  /// was not dirty. Queue order of every other endpoint is unchanged.
+  @discardableResult
+  public func remove(_ key: UInt64) -> Bool {
+    guard let position = map.position(of: key) else { return false }
+    let hasPrevious = map[position, 0] == 1
+    let previous = map[position, 1]
+    let hasNext = map[position, 2] == 1
+    let next = map[position, 3]
+    if hasPrevious {
+      guard let previousPosition = map.position(of: previous) else { preconditionFailure() }
+      setNext(hasNext, next, of: previousPosition)
+    } else {
+      words[0] = hasNext ? 1 : 0
+      words[1] = next
+    }
+    if hasNext {
+      guard let nextPosition = map.position(of: next) else { preconditionFailure() }
+      setPrevious(hasPrevious, previous, of: nextPosition)
+    } else {
+      words[2] = hasPrevious ? 1 : 0
+      words[3] = previous
+    }
+    guard map.remove(key) else { preconditionFailure() }
+    return true
+  }
+
+  /// Remove and return the oldest dirty endpoint.
+  public func popFirst() -> UInt64? {
+    guard words[0] == 1 else { return nil }
+    let key = words[1]
+    guard remove(key) else { preconditionFailure() }
+    return key
+  }
+
+  /// Move every queued invalidation into empty compatible storage, keeping
+  /// their order and leaving this queue empty. False, changing nothing, when
+  /// the destination cannot hold them.
+  @discardableResult
+  public func move(into other: EndpointSignalDirtyTable) -> Bool {
+    guard other.count == 0, other.capacity >= count,
+      other.words.baseAddress != words.baseAddress
+    else { return false }
+    while let key = popFirst() {
+      guard other.insert(key) else { preconditionFailure() }
+    }
+    return true
+  }
+}

@@ -183,6 +183,31 @@ enum SILMemoryContent: Equatable {
   case unknown
 }
 
+/// One exact local-memory location. `root` is the SSA value that created the
+/// allocation (or the address-producing operation for a box projection), and
+/// `projection` is the static chain of tuple/struct element indices within
+/// that allocation. Keeping the chain exact is what prevents a store to one
+/// stored property from laundering or destroying the provenance of its
+/// siblings while still treating dynamic or unknown projections as the whole
+/// object.
+struct SILMemoryLocation: Equatable, Hashable {
+  var root: Int
+  var projection: [Int] = []
+
+  init(root: Int) { self.root = root }
+
+  func projected(_ element: Int) -> SILMemoryLocation {
+    var result = self
+    result.projection.append(element)
+    return result
+  }
+
+  func contains(_ other: SILMemoryLocation) -> Bool {
+    root == other.root && projection.count <= other.projection.count
+      && other.projection.starts(with: projection)
+  }
+}
+
 /// One value that may feed a basic-block parameter. Most operands are SSA
 /// values named directly by `br` or `cond_br`; a `switch_enum` payload is the
 /// payload carried by the scrutinized enum value when the edge carrying it is
@@ -287,6 +312,11 @@ public struct SILProgram {
   /// requirements (`Protocol.requirement`) whether it is `@AnyContext`.
   var protocols: Set<String> = []
   var requirements: [String: Bool] = [:]
+  /// Stored-instance-field order of each struct declared in the analysed
+  /// modules. SIL `struct` construction is positional in exactly this order;
+  /// keeping it is what lets a `struct_extract` select the field it names
+  /// rather than treating every multi-field aggregate as opaque.
+  var structFields: [String: [String]] = [:]
 
   public init() {}
 
@@ -321,6 +351,18 @@ public struct SILProgram {
     // `@AnyContext` only when each of them is.
     for (key, value) in parser.requirements {
       requirements[key] = (requirements[key] ?? true) && value
+    }
+    for (type, fields) in parser.structFields {
+      if let existing = structFields[type], existing != fields {
+        // Duplicate declarations are expected when a module is parsed more
+        // than once, but differing field order cannot both be exact. Keep an
+        // empty record as fail-closed ambiguity evidence rather than letting
+        // the later module silently launder provenance through the wrong
+        // field position.
+        structFields[type] = []
+      } else if structFields[type] == nil {
+        structFields[type] = fields
+      }
     }
   }
 }
@@ -413,6 +455,7 @@ struct SILParser {
   var classMethods: [String: [String]] = [:]
   var protocols: Set<String> = []
   var requirements: [String: Bool] = [:]
+  var structFields: [String: [String]] = [:]
 
   init(text: String) { bytes = Array(text.utf8) }
 
@@ -424,6 +467,8 @@ struct SILParser {
       start = index + 1
     }
     if start < bytes.count { lines.append(Line(bytes: bytes[start...])) }
+
+    collectStructDeclarations(lines)
 
     var index = 0
     // The demangled name is the `//` line two above a `sil` line (an
@@ -616,8 +661,8 @@ struct SILParser {
         var probe = SILFunction(
           symbol: symbol, name: name, attributes: attributes, semantics: semantics,
           position: position, hasBody: true)
-        var probeMemoryBases: [Int: Int] = [:]
-        var probeMemoryContents: [Int: SILMemoryContent] = [:]
+        var probeMemoryBases: [Int: SILMemoryLocation] = [:]
+        var probeMemoryContents: [SILMemoryLocation: SILMemoryContent] = [:]
         for lineIndex in (start + 1)..<bodyEnd {
           let text = lines[lineIndex].trimmed
           if text.isEmpty || text.hasPrefix("//") || text.hasPrefix("bb") { continue }
@@ -683,8 +728,8 @@ struct SILParser {
     // dataflow: stores that may reach the same load form a bounded set of
     // provenance alternatives, and an address the parser cannot prove local
     // has no fact.
-    var memoryBases: [Int: Int] = [:]
-    var memoryContents: [Int: SILMemoryContent] = [:]
+    var memoryBases: [Int: SILMemoryLocation] = [:]
+    var memoryContents: [SILMemoryLocation: SILMemoryContent] = [:]
     var index = start + 1
     var firstBlock = true
     var blockLabel: String?
@@ -1034,7 +1079,8 @@ struct SILParser {
 
   private func instruction(
     _ text: Line, into function: inout SILFunction, values: inout [Int: SILValue],
-    memoryBases: inout [Int: Int], memoryContents: inout [Int: SILMemoryContent],
+    memoryBases: inout [Int: SILMemoryLocation],
+    memoryContents: inout [SILMemoryLocation: SILMemoryContent],
     recordEvents: Bool = true
   ) {
     // Result ids, then the opcode.
@@ -1099,9 +1145,10 @@ struct SILParser {
       }
       return values[id] ?? SILValue(origin: .unknown, noEscape: false)
     }
-    func memoryBase(of id: Int) -> Int? {
+    func memoryBase(of id: Int) -> SILMemoryLocation? {
       if let base = memoryBases[id] { return base }
-      return memoryContents[id] != nil ? id : nil
+      let root = SILMemoryLocation(root: id)
+      return memoryContents[root] != nil ? root : nil
     }
     /// If this instruction's first operand is a local address, make every
     /// result an alias of the same slot. Access operations and address-carrying
@@ -1114,13 +1161,111 @@ struct SILParser {
       for result in results { memoryBases[result] = base }
     }
 
+    func opaqueMemoryContent(_ existing: SILMemoryContent) -> SILMemoryContent {
+      switch existing {
+      case .uninitialized, .unknown:
+        return .unknown
+      case .value(let value):
+        var opaque = SILValue(origin: .unknown, noEscape: value.noEscape)
+        opaque.isFunctionValue = value.isFunctionValue
+        return .value(mergedSILValue(value, opaque))
+      }
+    }
+
+    func mergeOpaqueMemory(at location: SILMemoryLocation) {
+      memoryContents[location] = opaqueMemoryContent(memoryContents[location] ?? .uninitialized)
+    }
+
+    func invalidateMemory(root: Int) {
+      for location in Array(memoryContents.keys) where location.root == root {
+        memoryContents[location] = .unknown
+      }
+    }
+
+    func projectedValue(_ value: SILValue, projection: [Int]) -> SILValue? {
+      var result = value
+      for element in projection {
+        guard let elements = result.elements, element >= 0, element < elements.count else {
+          return nil
+        }
+        result = elements[element]
+      }
+      return result
+    }
+
+    /// Merge a stored value and every exact aggregate element it carries into
+    /// the corresponding memory locations. Element facts are stored eagerly so
+    /// a later overwrite of the aggregate root cannot leave stale child
+    /// provenance behind; the overwrite path below invalidates or replaces
+    /// every overlapping child before this seeding runs.
+    func seedMemory(at location: SILMemoryLocation, source: SILValue) {
+      memoryContents[location] = mergedSILMemoryStore(
+        memoryContents[location] ?? .uninitialized, source: source)
+      if let elements = source.elements {
+        for (index, element) in elements.enumerated() {
+          seedMemory(at: location.projected(index), source: element)
+        }
+      }
+    }
+
+    /// Whether the exact value at `location` is supplied by the aggregate
+    /// `source` stored at `root`. Such a child does not need separate opaque
+    /// overwrite evidence: seeding merges the exact new value with any value
+    /// that may reach the join from another control-flow path.
+    func suppliedByAggregate(
+      _ location: SILMemoryLocation, root: SILMemoryLocation, source: SILValue
+    ) -> Bool {
+      guard location.root == root.root, root.contains(location),
+        location.projection.count > root.projection.count
+      else { return false }
+      let relative = Array(location.projection[root.projection.count...])
+      return projectedValue(source, projection: relative) != nil
+    }
+
+    /// Merge one store into an exact location. Overlapping ancestors become
+    /// conservative alternatives because their old whole-aggregate value is no
+    /// longer necessarily the value in memory. Overlapping descendants are
+    /// overwritten too; scalar stores make them opaque, while aggregate stores
+    /// replace the exact positions their elements name.
+    func storeMemory(_ source: SILValue, to destination: SILMemoryLocation) {
+      for location in Array(memoryContents.keys)
+      where location.root == destination.root && location != destination
+        && (destination.contains(location) || location.contains(destination))
+      {
+        if destination.contains(location),
+          suppliedByAggregate(location, root: destination, source: source)
+        {
+          continue
+        }
+        mergeOpaqueMemory(at: location)
+      }
+      seedMemory(at: destination, source: source)
+    }
+
+    /// Destroy only the addressed object. Exact projections keep sibling
+    /// fields live; ancestors are overlapped by the destruction and therefore
+    /// lose exact whole-aggregate provenance.
+    func destroyMemory(at location: SILMemoryLocation) {
+      for child in Array(memoryContents.keys)
+      where child.root == location.root && child != location && location.contains(child)
+      {
+        memoryContents.removeValue(forKey: child)
+      }
+      memoryContents[location] = .uninitialized
+      for ancestor in Array(memoryContents.keys)
+      where ancestor.root == location.root && ancestor != location && ancestor.contains(location)
+      {
+        mergeOpaqueMemory(at: ancestor)
+      }
+    }
+
     // A local address passed anywhere the dataflow does not understand may be
-    // stored elsewhere and written later. Conservatively forget the slot's
-    // value before interpreting this instruction. Reads and projections in the
-    // whitelist cannot perform such a write by themselves.
+    // stored elsewhere and written later. Conservatively forget every slot in
+    // that allocation before interpreting this instruction. Reads and
+    // projections in the whitelist cannot perform such a write by themselves.
     if !SILParser.isLocalMemoryAccessOpcode(opcode) {
       for id in SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart) {
-        if let base = memoryBase(of: id) { memoryContents[base] = .unknown }
+        if let base = memoryBase(of: id) { invalidateMemory(root: base.root) }
       }
     }
 
@@ -1155,8 +1300,9 @@ struct SILParser {
       // it as an alias is deliberate: if the reference escapes, the cell can
       // be projected and written elsewhere, so the escape rule must apply.
       for result in results {
-        memoryBases[result] = result
-        memoryContents[result] = .uninitialized
+        let location = SILMemoryLocation(root: result)
+        memoryBases[result] = location
+        memoryContents[location] = .uninitialized
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "project_box":
@@ -1168,21 +1314,40 @@ struct SILParser {
     case "store", "store_borrow", "assign":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       if ids.count >= 2, let destination = memoryBase(of: ids[1]) {
-        if let escaped = memoryBase(of: ids[0]) { memoryContents[escaped] = .unknown }
+        if let escaped = memoryBase(of: ids[0]) { invalidateMemory(root: escaped.root) }
         let source = values[ids[0]] ?? SILValue(origin: .unknown, noEscape: false)
         // A second store through another control-flow path may reach the same
         // later load. Merge the bounded provenance alternatives; an unknown in
         // either input remains fail-closed evidence rather than being forgotten.
-        memoryContents[destination] = mergedSILMemoryStore(
-          memoryContents[destination] ?? .uninitialized, source: source)
+        storeMemory(source, to: destination)
       }
     case "load", "load_borrow":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       var value = SILValue(origin: .unknown, noEscape: false)
-      if let address = ids.first, let base = memoryBase(of: address),
-        case .some(.value(let stored)) = memoryContents[base]
-      {
-        value = stored
+      if let address = ids.first, let base = memoryBase(of: address) {
+        if case .some(.value(let stored)) = memoryContents[base] {
+          value = stored
+        } else if memoryContents[base] == nil, !base.projection.isEmpty {
+          // A projected field is often never stored independently: the whole
+          // aggregate was stored once, after which SIL loads one element
+          // address. Reconstruct that exact projection from the nearest
+          // provenance-bearing ancestor. An explicit unknown/uninitialized
+          // fact at the requested location is newer overwrite evidence and
+          // deliberately blocks this fallback.
+          var ancestorLength = base.projection.count - 1
+          while ancestorLength >= 0 {
+            var ancestor = base
+            ancestor.projection = Array(base.projection.prefix(ancestorLength))
+            if case .some(.value(let stored)) = memoryContents[ancestor] {
+              let suffix = Array(base.projection.suffix(base.projection.count - ancestorLength))
+              if let projected = projectedValue(stored, projection: suffix) {
+                value = projected
+                break
+              }
+            }
+            ancestorLength -= 1
+          }
+        }
       }
       // Even when provenance is unknown, the loaded type still says whether
       // the value is non-escaping. Keeping that fact separate is what lets the
@@ -1194,20 +1359,28 @@ struct SILParser {
       if ids.count >= 2, let source = memoryBase(of: ids[0]),
         let destination = memoryBase(of: ids[1])
       {
-        let existing = memoryContents[destination] ?? .uninitialized
+        // Copying memory copies the whole addressed object, including exact
+        // child slots. Snapshot the source facts first because overlapping
+        // source and destination roots must not turn the copy into a mutation
+        // of the array being copied.
+        let sourceFacts = Array(memoryContents).filter { source.contains($0.key) }
         switch memoryContents[source] ?? .unknown {
         case .value(let sourceValue):
-          memoryContents[destination] = mergedSILMemoryStore(existing, source: sourceValue)
+          storeMemory(sourceValue, to: destination)
         case .uninitialized, .unknown:
           // A copy on one control-flow path does not erase a provenance-bearing
           // value that reaches the same join on another path. Keep that value
           // as an alternative beside the opaque copied bytes.
-          if case .value(let existingValue) = existing {
-            var opaque = SILValue(origin: .unknown, noEscape: existingValue.noEscape)
-            opaque.isFunctionValue = existingValue.isFunctionValue
-            memoryContents[destination] = .value(mergedSILValue(existingValue, opaque))
-          } else {
-            memoryContents[destination] = .unknown
+          mergeOpaqueMemory(at: destination)
+        }
+        for (sourceLocation, content) in sourceFacts where sourceLocation != source {
+          var target = destination
+          target.projection.append(contentsOf: sourceLocation.projection.dropFirst(source.projection.count))
+          switch content {
+          case .value(let copied):
+            seedMemory(at: target, source: copied)
+          case .uninitialized, .unknown:
+            mergeOpaqueMemory(at: target)
           }
         }
       }
@@ -1252,38 +1425,57 @@ struct SILParser {
       }
       define(value)
     case "struct_extract":
-      // A one-field struct has only one value a field extraction can denote.
-      // Multi-field extractions need the type's field order, which the SIL
-      // fragment does not reliably state at the instruction; those remain
-      // opaque rather than guessing by operand order.
+      // `struct` construction operands are in stored-instance-field order.
+      // The declaration prepass records that order, so a named extraction can
+      // select exactly the element it denotes. Unknown or ambiguous nominal
+      // layout remains opaque rather than guessing by operand order.
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       var value = SILValue(origin: .unknown, noEscape: false)
-      if let sourceID = ids.first, let elements = values[sourceID]?.elements,
-        elements.count == 1
-      {
-        value = elements[0]
+      if let sourceID = ids.first, let elements = values[sourceID]?.elements {
+        if let field = structFieldIndex(in: text), field < elements.count {
+          value = elements[field]
+        } else if elements.count == 1 {
+          // A one-field struct has only one value a field extraction can
+          // denote even when the fragment omits the nominal declaration.
+          value = elements[0]
+        }
       }
       define(value)
     case "begin_access", "unchecked_addr_cast", "struct_element_addr", "tuple_element_addr",
       "index_addr":
-      // Because element slots are not modelled separately, a projection
-      // aliases the whole local cell. Reads therefore fail closed instead of
-      // inventing an element, and writes cannot leave stale whole-aggregate provenance
-      // behind as if the element had never changed.
-      propagateMemoryAlias()
+      // Static element projections name exact child slots. Dynamic indices
+      // and projections of undeclared resilient layouts conservatively alias
+      // the whole object rather than inventing an element position.
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first,
+        let base = memoryBase(of: id)
+      {
+        var target = base
+        if opcode == "struct_element_addr", let field = structFieldIndex(in: text) {
+          target = base.projected(field)
+        } else if opcode == "tuple_element_addr", let field = trailingPositionalIndex() {
+          target = base.projected(field)
+        }
+        for result in results { memoryBases[result] = target }
+      }
       define(SILValue(origin: .unknown, noEscape: false))
     case "destroy_addr":
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
-        memoryContents[base] = .uninitialized
+        destroyMemory(at: base)
       }
     case "dealloc_stack":
       if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       {
-        memoryContents.removeValue(forKey: base)
-        memoryBases.removeValue(forKey: base)
+        for location in Array(memoryContents.keys) where location.root == base.root {
+          memoryContents.removeValue(forKey: location)
+        }
+        for ssa in Array(memoryBases.keys)
+        where memoryBases[ssa]?.root == base.root
+        {
+          memoryBases.removeValue(forKey: ssa)
+        }
       }
     // Ownership and borrow operations do not change what an SSA value is.
     // They are aliases, so a direct callee remains direct through them. When
@@ -1384,6 +1576,100 @@ struct SILParser {
     default:
       define(SILValue(origin: .unknown, noEscape: false))
     }
+  }
+
+  /// Collect the stored-instance-field order of every struct declaration in
+  /// the module before interpreting functions. Textual SIL prints nominal
+  /// declarations ahead of uses in compiler output, but declarations in test
+  /// fragments and concatenated modules are not required to be ordered; the
+  /// declarations are small compared with the function stream, so an explicit
+  /// prepass keeps the interpretation independent of that accident.
+  private mutating func collectStructDeclarations(_ lines: [Line]) {
+    var index = 0
+    while index < lines.count {
+      guard let name = SILParser.structName(lines[index]) else {
+        index += 1
+        continue
+      }
+      var fields: [String] = []
+      index += 1
+      while index < lines.count, !lines[index].hasPrefix("}") {
+        if let field = SILParser.storedInstanceFieldName(lines[index].trimmed) {
+          fields.append(field)
+        }
+        index += 1
+      }
+      if let existing = structFields[name], existing != fields {
+        structFields[name] = []
+      } else if structFields[name] == nil {
+        structFields[name] = fields
+      }
+      index += 1
+    }
+  }
+
+  /// The name in `[access] struct Name[…] {` at top level. Nested type names
+  /// keep their dot-separated spelling because that is also how SIL field keys
+  /// (`#Outer.Inner.field`) name the owner.
+  static func structName(_ line: Line) -> String? {
+    guard line.hasSuffix("{"), let first = line.bytes.first, first != 0x20, first != 0x09 else {
+      return nil
+    }
+    guard let keyword = line.hasPrefix("struct ")
+      ? line.bytes.startIndex
+      : line.find(" struct ").map({ $0 + 1 })
+    else { return nil }
+    let start = keyword + 7
+    var end = start
+    while end < line.bytes.endIndex,
+      isIdentifierByte(line.bytes[end]) || line.bytes[end] == 0x2E
+    {
+      end += 1
+    }
+    guard end > start else { return nil }
+    return line.string(start..<end)
+  }
+
+  /// The member name of a stored instance field declaration. Computed
+  /// properties do not occupy a positional operand in a SIL `struct`
+  /// construction, and static properties are not instance fields, so only the
+  /// compiler's explicit `@_hasStorage` instance declarations participate.
+  static func storedInstanceFieldName(_ line: Line) -> String? {
+    guard line.find("@_hasStorage") != nil, line.find(" static ") == nil,
+      !line.hasPrefix("static ")
+    else { return nil }
+    guard let keyword = line.find(" var ") ?? line.find(" let ") else { return nil }
+    let start = keyword + 5
+    var end = start
+    while end < line.bytes.endIndex, isIdentifierByte(line.bytes[end]) { end += 1 }
+    return end > start ? line.string(start..<end) : nil
+  }
+
+  /// The owner type and member named by a `#Type.member` key in an aggregate
+  /// projection instruction.
+  static func memberKey(in line: Line) -> (type: String, member: String)? {
+    guard let marker = line.find(", #") else { return nil }
+    let start = marker + 3
+    var end = start
+    while end < line.bytes.endIndex,
+      isIdentifierByte(line.bytes[end]) || line.bytes[end] == 0x2E
+    {
+      end += 1
+    }
+    guard end > start else { return nil }
+    var split = end
+    while split > start, line.bytes[split - 1] != 0x2E { split -= 1 }
+    guard split > start, split < end else { return nil }
+    return (line.string(start..<(split - 1)), line.string(split..<end))
+  }
+
+  /// The positional stored-field index named by a `#Type.member` key, when
+  /// the type declaration is available and unambiguous.
+  func structFieldIndex(in line: Line) -> Int? {
+    guard let key = SILParser.memberKey(in: line),
+      let fields = structFields[key.type], !fields.isEmpty
+    else { return nil }
+    return fields.firstIndex(of: key.member)
   }
 
   /// The name in `[access] protocol Name [: Parents] [where …] {`, a line

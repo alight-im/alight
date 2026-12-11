@@ -121,6 +121,16 @@ public enum ParentStartupEntryWireParseOutcome: Equatable, Sendable {
   case refused(ParentStartupEntryWireIssue)
 }
 
+/// Validation of a copied parent-entry vector that does not need a decoded
+/// copy. Launch admission must make this decision before any handle moves and
+/// under a fixed 256-entry bound, but the syscall edge already owns the exact
+/// canonical bytes it will forward; allocating parallel decoded scratch solely
+/// to prove those bytes would double the transient kernel-stack footprint.
+public enum ParentStartupEntryWireValidationOutcome: Equatable, Sendable {
+  case valid(count: Int)
+  case refused(ParentStartupEntryWireIssue)
+}
+
 public enum ParentStartupEntriesIssue: Equatable, Sendable {
   case tooManyEntries(Int)
   case invalidHandle(entry: Int)
@@ -579,6 +589,65 @@ public enum StartupMessageContract {
     return .written(byteCount: requiredBytes)
   }
 
+  /// Scan a parent-entry vector whose shape and count have already been
+  /// bounded. The scan is shared by decoding and validation-only callers and
+  /// performs no write, so it cannot create a partially decoded vector that a
+  /// later error path might mistake for launch authority.
+  private static func parentEntryWireSemanticIssue(
+    bytes: UnsafeRawBufferPointer,
+    count: Int
+  ) -> ParentStartupEntryWireIssue? {
+    let entryByteCount = 16
+    for entryIndex in 0..<count {
+      let at = entryIndex * entryByteCount
+      let record = ParentStartupEntryWireRecord(
+        tag: loadUInt32(bytes, at: at),
+        rights: loadUInt32(bytes, at: at + 4),
+        handle: loadUInt64(bytes, at: at + 8))
+      guard parentMaySupplyTag(record.tag) else {
+        return .reservedTag(entry: entryIndex, tag: record.tag)
+      }
+      guard record.handle != 0 else { return .invalidHandle(entry: entryIndex) }
+      for priorIndex in 0..<entryIndex {
+        let priorAt = priorIndex * entryByteCount
+        let prior = ParentStartupEntryWireRecord(
+          tag: loadUInt32(bytes, at: priorAt),
+          rights: loadUInt32(bytes, at: priorAt + 4),
+          handle: loadUInt64(bytes, at: priorAt + 8))
+        if prior.tag == record.tag {
+          return .duplicateTag(
+            entry: entryIndex, firstEntry: priorIndex, tag: record.tag)
+        }
+        if prior.handle == record.handle {
+          return .duplicateHandle(
+            entry: entryIndex, firstEntry: priorIndex, handle: record.handle)
+        }
+      }
+    }
+    return nil
+  }
+
+  /// Validate a copied canonical parent-entry vector without decoding it.
+  /// This is the launch syscall edge's validation-only form: the exact copied
+  /// bytes are what the launch implementation forwards, so validation must be
+  /// total but need not spend fixed kernel storage on a second representation.
+  /// The cost remains independent of system population because both the entry
+  /// bound and the duplicate scan are properties of the bounded input vector.
+  public static func validateParentEntryWire(
+    bytes: UnsafeRawBufferPointer
+  ) -> ParentStartupEntryWireValidationOutcome {
+    let entryByteCount = 16
+    guard bytes.count % entryByteCount == 0 else {
+      return .refused(.inexactByteCount(actual: bytes.count))
+    }
+    let count = bytes.count / entryByteCount
+    guard count <= maximumLaunchParentEntryCount else { return .refused(.tooManyEntries(count)) }
+    if let issue = parentEntryWireSemanticIssue(bytes: bytes, count: count) {
+      return .refused(issue)
+    }
+    return .valid(count: count)
+  }
+
   /// Decode one complete parent-supplied StartupEntry vector. Each entry is
   /// exactly sixteen little-endian bytes: tag (u32), rights mask (u32) and
   /// handle (u64), with no implicit padding. The input is the exact copied
@@ -606,33 +675,10 @@ public enum StartupMessageContract {
     guard output.count >= count else {
       return .refused(.outputTooSmall(required: count, actual: output.count))
     }
-
-    for entryIndex in 0..<count {
-      let at = entryIndex * entryByteCount
-      let record = ParentStartupEntryWireRecord(
-        tag: loadUInt32(bytes, at: at),
-        rights: loadUInt32(bytes, at: at + 4),
-        handle: loadUInt64(bytes, at: at + 8))
-      guard parentMaySupplyTag(record.tag) else {
-        return .refused(.reservedTag(entry: entryIndex, tag: record.tag))
-      }
-      guard record.handle != 0 else { return .refused(.invalidHandle(entry: entryIndex)) }
-      for priorIndex in 0..<entryIndex {
-        let priorAt = priorIndex * entryByteCount
-        let prior = ParentStartupEntryWireRecord(
-          tag: loadUInt32(bytes, at: priorAt),
-          rights: loadUInt32(bytes, at: priorAt + 4),
-          handle: loadUInt64(bytes, at: priorAt + 8))
-        if prior.tag == record.tag {
-          return .refused(.duplicateTag(
-            entry: entryIndex, firstEntry: priorIndex, tag: record.tag))
-        }
-        if prior.handle == record.handle {
-          return .refused(.duplicateHandle(
-            entry: entryIndex, firstEntry: priorIndex, handle: record.handle))
-        }
-      }
+    if let issue = parentEntryWireSemanticIssue(bytes: bytes, count: count) {
+      return .refused(issue)
     }
+
     for entryIndex in 0..<count {
       let at = entryIndex * entryByteCount
       output[entryIndex] = ParentStartupEntryWireRecord(
