@@ -66,6 +66,8 @@ final class AcpiSystemPowerTests: XCTestCase {
     for object in [
       wakeName("_S3_", wakePackage([wakeInteger(1), wakeInteger(2)])),
       systemStateObject("_S3_", dword: 0x0001_0503),
+      systemStateObject("_S3_", dword: 0x0000_0008),
+      systemStateObject("_S3_", dword: 0x0000_0803),
       wakeName("_S3_", wakeInteger(3)),
     ] {
       var acpi = loaded(amlRootDefinitionBlock(object))

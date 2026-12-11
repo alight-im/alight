@@ -26,11 +26,12 @@ public enum AcpiSystemPowerState: UInt8, Equatable, Sendable {
 /// The register values firmware declares for entering one system state.
 ///
 /// `pm1aSleepType` and `pm1bSleepType` are bytes zero and one of the DWORD in
-/// the state's `_Sx` package. On hardware-reduced ACPI the first value is the
-/// `SLEEP_CONTROL_REG.SLP_TYP` input and the second is ignored by hardware;
-/// it is still preserved here because it is exact firmware evidence. Bits
-/// 16…31 of the DWORD are reserved and a nonzero value makes the object
-/// malformed.
+/// the state's `_Sx` package. Each names a value of the three-bit SLP_TYP
+/// field, so a byte above seven is malformed. On hardware-reduced ACPI the
+/// first value is the `SLEEP_CONTROL_REG.SLP_TYP` input and the second is
+/// ignored by hardware; it is still validated and preserved here because it
+/// is exact firmware evidence. Bits 16…31 of the DWORD are reserved and a
+/// nonzero value makes the object malformed.
 public struct AcpiSystemSleepType: Equatable, Sendable {
   /// The system state whose `_Sx` object supplied this row.
   public let state: AcpiSystemPowerState
@@ -150,7 +151,7 @@ private func acpiDecodeSystemState(
 ) -> Result<AcpiSystemSleepType, AcpiSystemPowerFailure> {
   guard case .package(let package) = value, package.elements.count == 1,
     case .integer(let dword) = package.elements[0], dword <= UInt64(UInt32.max),
-    dword & 0xffff_0000 == 0
+    dword & 0xffff_0000 == 0, (dword & 0xff) <= 7, ((dword >> 8) & 0xff) <= 7
   else { return .failure(.malformedSystemState) }
   return .success(
     AcpiSystemSleepType(

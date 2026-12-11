@@ -1,0 +1,267 @@
+import TarwinPower
+import TarwinPowerPorts
+import XCTest
+
+final class SystemPowerPortTests: XCTestCase {
+  func testTerminalKindsNameTheArchitecturalOperation() {
+    XCTAssertEqual(armSystemPowerRequest(.powerOff), .powerOff)
+    XCTAssertEqual(armSystemPowerRequest(.restart), .systemReset)
+    XCTAssertEqual(rvSystemPowerResetType(.powerOff), .shutdown)
+    XCTAssertEqual(rvSystemPowerResetType(.restart), .coldReboot)
+  }
+
+  func testHardwareReducedSleepControlIsTheExactByte() {
+    XCTAssertEqual(x64ACPIHardwareReducedSleepControl(0), 0x20)
+    XCTAssertEqual(x64ACPIHardwareReducedSleepControl(5), 0x34)
+    XCTAssertEqual(x64ACPIHardwareReducedSleepControl(7), 0x3c)
+    XCTAssertNil(x64ACPIHardwareReducedSleepControl(8))
+    XCTAssertNil(x64ACPIHardwareReducedSleepControl(.max))
+  }
+
+  func testHardwareReducedSleepControlRegisterValidation() {
+    XCTAssertNotNil(
+      X64ACPISleepControlRegister(
+        space: 0, bitWidth: 8, bitOffset: 0, address: 0x8000_0000_0000))
+    XCTAssertNotNil(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0xffff))
+    XCTAssertNil(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 16, bitOffset: 0, address: 1))
+    XCTAssertNil(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 8, bitOffset: 1, address: 1))
+    XCTAssertNil(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 8, bitOffset: 0, address: 0))
+    XCTAssertNil(
+      X64ACPISleepControlRegister(space: 2, bitWidth: 8, bitOffset: 0, address: 1))
+    XCTAssertNil(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x1_0000))
+  }
+
+  func testLegacySleepControlSetsTypeAndEnableAndKeepsOtherBits() throws {
+    XCTAssertEqual(try XCTUnwrap(x64ACPILegacySleepControl(5, current: 0xffff)), 0xf7ff)
+    XCTAssertEqual(try XCTUnwrap(x64ACPILegacySleepControl(0, current: 0x0207)), 0x2207)
+    XCTAssertNil(x64ACPILegacySleepControl(8, current: 0))
+  }
+
+  func testLegacyPowerOffEvidenceValidation() {
+    XCTAssertNotNil(
+      X64ACPILegacyPowerOff(
+        pm1aPort: 0x1004, pm1bPort: 0x1008, controlLength: 4, sleepTypeA: 7, sleepTypeB: 6))
+    XCTAssertNotNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0xfffc, pm1bPort: nil, controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0, pm1bPort: nil, controlLength: 4, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0xffff, pm1bPort: nil, controlLength: 4, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0x1004, pm1bPort: 0xffff, controlLength: 4, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0x1004, pm1bPort: 0x1004, controlLength: 4, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0x1004, pm1bPort: nil, controlLength: 4, sleepTypeA: 8, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0x1004, pm1bPort: nil, controlLength: 4, sleepTypeA: 5, sleepTypeB: 8))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(pm1aPort: 0x1004, pm1bPort: nil, controlLength: 1, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNotNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0000, accessBytes: 2),
+        pm1b: nil, controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .memory(physical: 0, mapped: 0xffff_8000_fed0_0000, accessBytes: 2),
+        pm1b: nil, controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0001, accessBytes: 2),
+        pm1b: nil, controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .memory(physical: 0x1000, mapped: 0xffff_8000_0000_1004, accessBytes: 2),
+        pm1b: nil, controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .port(0x1004, accessBytes: 1), pm1b: .port(0x1004, accessBytes: 2),
+        controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+    XCTAssertNil(
+      X64ACPILegacyPowerOff(
+        pm1a: .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0000, accessBytes: 2),
+        pm1b: .memory(physical: 0xfed0_1000, mapped: 0xffff_8000_fed0_0000, accessBytes: 2),
+        controlLength: 2, sleepTypeA: 5, sleepTypeB: 5))
+  }
+
+  func testACPIRegisterMappingValidationRequiresTheSameInPageOffset() {
+    XCTAssertTrue(
+      x64ACPIRegisterMappingValid(
+        physical: 0xfed0_0120, mapped: 0xffff_8000_1000_0120))
+    XCTAssertFalse(
+      x64ACPIRegisterMappingValid(
+        physical: 0xfed0_0120, mapped: 0xffff_8000_1000_0124))
+    XCTAssertFalse(x64ACPIRegisterMappingValid(physical: 0, mapped: 0xffff_8000_1000_0000))
+    XCTAssertFalse(x64ACPIRegisterMappingValid(physical: 0xfed0_0120, mapped: 0))
+  }
+
+  func testLegacyControlAccessConversionAdmitsIOPortAndMemory() {
+    XCTAssertEqual(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0xfffc, mappedAddress: 0),
+      .port(0xfffc, accessBytes: 2))
+    XCTAssertEqual(
+      x64ACPILegacyControlAccess(
+        space: 0, bitWidth: 32, bitOffset: 0, accessSize: 0, address: 0xfed0_0000,
+        mappedAddress: 0xffff_8000_fed0_0000),
+      .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0000, accessBytes: 2))
+    XCTAssertEqual(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 0, accessSize: 1,
+        address: 0xfffc, mappedAddress: 0),
+      .port(0xfffc, accessBytes: 1))
+    XCTAssertEqual(
+      x64ACPILegacyControlAccess(
+        space: 0, bitWidth: 16, bitOffset: 0, accessSize: 1, address: 0xfed0_0000,
+        mappedAddress: 0xffff_8000_fed0_0000),
+      .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0000, accessBytes: 1))
+    XCTAssertNil(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 8, bitOffset: 0, accessSize: 0, address: 0x1004, mappedAddress: 0))
+    XCTAssertNil(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 1, accessSize: 0, address: 0x1004, mappedAddress: 0))
+    XCTAssertNil(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0xffff, mappedAddress: 0))
+    XCTAssertNil(
+      x64ACPILegacyControlAccess(
+        space: 1, bitWidth: 16, bitOffset: 0, accessSize: 3,
+        address: 0x1004, mappedAddress: 0))
+    XCTAssertNil(
+      x64ACPILegacyControlAccess(
+        space: 2, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0x1004, mappedAddress: 0))
+    XCTAssertNil(
+      x64ACPILegacyControlAccess(
+        space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0xfed0_0000,
+        mappedAddress: 0xffff_8000_fed0_0002))
+  }
+
+  func testLegacyControlSelectionPrefersAUsableExtendedAddress() {
+    XCTAssertEqual(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0x1004,
+        extended: X64ACPIGenericControlAddress(
+          space: 1, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0x2004),
+        mappedAddress: 0),
+      .port(0x2004, accessBytes: 2))
+    XCTAssertEqual(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0x1004,
+        extended: X64ACPIGenericControlAddress(
+          space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0xfed0_0000),
+        mappedAddress: 0xffff_8000_fed0_0000),
+      .memory(physical: 0xfed0_0000, mapped: 0xffff_8000_fed0_0000, accessBytes: 2))
+    XCTAssertEqual(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0x1004,
+        extended: X64ACPIGenericControlAddress(
+          space: 1, bitWidth: 16, bitOffset: 0, accessSize: 1, address: 0x2004),
+        mappedAddress: 0),
+      .port(0x2004, accessBytes: 1))
+    XCTAssertEqual(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0x1004,
+        extended: X64ACPIGenericControlAddress(
+          space: 2, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0x2004),
+        mappedAddress: 0),
+      .port(0x1004, accessBytes: 2))
+    XCTAssertEqual(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0x1004,
+        extended: X64ACPIGenericControlAddress(
+          space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0xfed0_0000),
+        mappedAddress: 0),
+      .port(0x1004, accessBytes: 2))
+    XCTAssertEqual(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0x1004, extended: nil, mappedAddress: 0),
+      .port(0x1004, accessBytes: 2))
+    XCTAssertNil(
+      x64SelectACPILegacyControlAccess(
+        legacyPort: 0,
+        extended: X64ACPIGenericControlAddress(
+          space: 2, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0x2004),
+        mappedAddress: 0))
+  }
+
+  func testComposeLegacyPowerOffRequiresEveryDescribedPartition() throws {
+    let composed = try XCTUnwrap(
+      x64ComposeACPILegacyPowerOff(
+        pm1aLegacyPort: 0x1000,
+        pm1aExtended: X64ACPIGenericControlAddress(
+          space: 1, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0x2000),
+        pm1aMappedAddress: 0,
+        pm1bLegacyPort: 0x1004, pm1bExtended: nil, pm1bMappedAddress: 0,
+        controlLength: 2, sleepTypeA: 5, sleepTypeB: 6))
+    XCTAssertEqual(composed.pm1a, .port(0x2000, accessBytes: 2))
+    XCTAssertEqual(composed.pm1b, .port(0x1004, accessBytes: 2))
+
+    XCTAssertNil(
+      x64ComposeACPILegacyPowerOff(
+        pm1aLegacyPort: 0x1000, pm1aExtended: nil, pm1aMappedAddress: 0,
+        pm1bLegacyPort: 0,
+        pm1bExtended: X64ACPIGenericControlAddress(
+          space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0, address: 0xfed0_0000),
+        pm1bMappedAddress: 0,
+        controlLength: 2, sleepTypeA: 5, sleepTypeB: 6))
+    XCTAssertNil(
+      x64ComposeACPILegacyPowerOff(
+        pm1aLegacyPort: 0x1000, pm1aExtended: nil, pm1aMappedAddress: 0,
+        pm1bLegacyPort: 0x1000, pm1bExtended: nil, pm1bMappedAddress: 0,
+        controlLength: 2, sleepTypeA: 5, sleepTypeB: 6))
+  }
+
+  func testLegacyPowerOffWritesEnabledPM1aBeforePM1b() throws {
+    let method = try XCTUnwrap(
+      X64ACPILegacyPowerOff(
+        pm1aPort: 0x1004, pm1bPort: 0x1008, controlLength: 4, sleepTypeA: 5, sleepTypeB: 6))
+    let values: [UInt16: UInt16] = [0x1004: 0x0001, 0x1008: 0x0200]
+    var reads: [UInt16] = []
+    var events: [UInt32] = []
+    XCTAssertTrue(
+      x64WriteACPILegacyPowerOff(
+        method,
+        read: { access in
+          guard case .port(let port, _) = access else { return nil }
+          reads.append(port)
+          return values[port]
+        },
+        write: { access, value in
+          guard case .port(let port, _) = access else { return }
+          events.append(UInt32(port) << 16 | UInt32(value))
+        }))
+    XCTAssertEqual(reads, [0x1004, 0x1008])
+    XCTAssertEqual(
+      events,
+      [
+        0x1004_3601,
+        0x1008_3a01,
+      ])
+  }
+
+  func testLegacyPowerOffMissingReadIsBeforeEveryWrite() throws {
+    let method = try XCTUnwrap(
+      X64ACPILegacyPowerOff(
+        pm1aPort: 0x1004, pm1bPort: 0x1008, controlLength: 4, sleepTypeA: 5, sleepTypeB: 6))
+    var writes = 0
+    XCTAssertFalse(
+      x64WriteACPILegacyPowerOff(
+        method,
+        read: { access in access == method.pm1a ? 0xffff : nil },
+        write: { _, _ in writes += 1 }))
+    XCTAssertEqual(writes, 0)
+  }
+
+  func testHardwareReducedPowerOffEvidenceValidation() throws {
+    let register = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 8, bitOffset: 0, address: 0x1000))
+    XCTAssertNotNil(X64ACPIHardwareReducedPowerOff(register: register, sleepType: 5))
+    XCTAssertNil(X64ACPIHardwareReducedPowerOff(register: register, sleepType: 8))
+  }
+}

@@ -4,11 +4,13 @@ import PackageDescription
 // The idle states of Tarwin.md sections 26.1 and 12.7 over each
 // architecture's own way in: the wait instruction and PSCI `CPU_SUSPEND` on
 // aarch64, MONITOR/MWAIT, HLT and the ACPI processor-control ports on x64,
-// the wait instruction and SBI `hart_suspend` on rv64; and the frequency
+// the wait instruction and SBI `hart_suspend` on rv64; the frequency
 // ports of section 26.4 rule 1: the performance registers of x64 and the
-// SBI CPPC extension on rv64. It is a package of its own because it joins
-// TarwinPower's `IdleEntryPort` and `PerformanceRequestPort` to the architecture packages, which neither
-// side depends on. What a port admits and how it reads the architecture's
+// SBI CPPC extension on rv64; and the terminal-power ports of section 26.1:
+// PSCI system power on aarch64, ACPI S5/reset on x64 and SBI system reset on
+// rv64. It is a package of its own because it joins TarwinPower's power
+// ports to the architecture packages, which neither side depends on. What a
+// port admits and how it reads the architecture's
 // answer are plain functions and are tested hosted; the ports themselves
 // are freestanding kernel code, which `check-embedded.sh` compiles for every
 // target.

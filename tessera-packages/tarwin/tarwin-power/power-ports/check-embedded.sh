@@ -42,13 +42,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinPower tarwin-power/Sources/TarwinPower
     case $target in
         aarch64-*)
-            port=ArmIdlePort
+            port="ArmIdlePort ArmSystemPowerPort"
             compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
         x86_64-*)
-            port="X64IdlePort X64HaltIdlePort X64PerformancePort"
+            port="X64IdlePort X64HaltIdlePort X64PerformancePort X64SystemPowerPort"
             compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
         riscv64-*)
-            port="RvIdlePort RvPerformancePort"
+            port="RvIdlePort RvPerformancePort RvSystemPowerPort"
             tarwin_power_swiftq clang --target=riscv64-unknown-elf -march=rv64gc -ffreestanding -c \
                 "$root/tarwin-power/power-ports/Sources/TarwinPowerPortsRv64Asm/Performance.S" \
                 -o "$dir/Performance.o"

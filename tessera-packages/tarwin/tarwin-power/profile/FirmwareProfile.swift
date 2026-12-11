@@ -146,6 +146,13 @@ public func firmwareProfile(
   }
   if case .success(let form) = deviceTreeMachineForm(tree), form.isHandheld { total += 1 }
   if case .success(let form) = fixedAcpiMachineForm(tree), form.isMobile { total += 1 }
+  if case .success(let power) = fixedAcpiSystemPower(tree) {
+    if power.hardwareReduced { total += 1 }
+    if power.resetRegister != nil { total += 1 }
+    if power.sleepControlRegister != nil { total += 1 }
+    if power.pm1aControl != nil { total += 1 }
+    if power.pm1bControl != nil { total += 1 }
+  }
   return total
 }
 
