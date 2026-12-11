@@ -634,7 +634,7 @@ public struct KiosTree: Sendable {
       moduleDirectory: modules,
       destination: destination,
       coreFoundationAliasList: url.appending(
-        path: "ThirdParty/swift-corelibs-foundation/Sources/CoreFoundation/CFLocaleKeyAliases.txt"),
+        path: "ThirdParty/swift-corefoundation/Sources/CoreFoundation/CFLocaleKeyAliases.txt"),
       includesOpenSourceFoundation: built.contains("KFoundation"),
       packageDependencies: umbrella.packageDependencies,
       swiftExecutable: try driver.swiftExecutable(for: request))
@@ -788,6 +788,7 @@ public struct KiosTree: Sendable {
       // Foundation imports defeat the bootstrap's purpose. XML and networking are part of
       // that platform surface: framework sources import FoundationXML or FoundationNetworking
       // without a SwiftPM manifest edge, so their modules must exist before the full graph starts.
+      packageLines.append("    .package(path: \"../../ThirdParty/swift-corefoundation\"),")
       packageLines.append("    .package(path: \"../../ThirdParty/swift-corelibs-foundation\"),")
     }
 
@@ -809,7 +810,7 @@ public struct KiosTree: Sendable {
             .target(
               name: "\(Self.openSourceCoreFoundationBootstrapTarget)",
               dependencies: [
-                .product(name: "CoreFoundation", package: "swift-corelibs-foundation")
+                .product(name: "CoreFoundation", package: "swift-corefoundation")
               ],
               path: "Sources/\(Self.openSourceCoreFoundationBootstrapTarget)"
             )
