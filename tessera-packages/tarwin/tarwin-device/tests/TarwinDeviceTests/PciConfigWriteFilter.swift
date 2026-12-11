@@ -100,6 +100,65 @@ final class PciConfigWriteFilterTests: XCTestCase {
     XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1ac, width: 4))
   }
 
+  func testRootErrorRegistersExtendAerProtectionExactly() {
+    guard let rootAer = PciConfigSecurityCapability(
+      kind: .advancedError, offset: 0x180, protectsRootErrorRegisters: true),
+      let endpointAer = PciConfigSecurityCapability(kind: .advancedError, offset: 0x180)
+    else { return XCTFail("AER capabilities rejected") }
+    XCTAssertEqual(rootAer.protectedBytes.length, 0x38)
+    XCTAssertEqual(endpointAer.protectedBytes.length, 0x2c)
+    XCTAssertNil(
+      PciConfigSecurityCapability(kind: .acs, offset: 0x100, protectsRootErrorRegisters: true))
+    XCTAssertNil(
+      PciConfigSecurityCapability(
+        kind: .advancedError, offset: 0xfd4, protectsRootErrorRegisters: true))
+    XCTAssertNotNil(
+      PciConfigSecurityCapability(
+        kind: .advancedError, offset: 0xfc8, protectsRootErrorRegisters: true))
+
+    let filter = filter(security: [rootAer], writable: [])
+    for offset in stride(from: UInt32(0x180), through: 0x1b4, by: 4) {
+      XCTAssertFalse(filter.bytesAreOutsideProtectedExtents(offset: offset, width: 4))
+    }
+    XCTAssertTrue(filter.bytesAreOutsideProtectedExtents(offset: 0x1b8, width: 4))
+  }
+
+  func testRootErrorScanRejectsAHeaderInsideTheRootRegisterBlock() {
+    func header(_ id: UInt32, next: UInt32 = 0) -> UInt32 {
+      id | (1 << 16) | (next << 20)
+    }
+    let chain: (UInt32, UInt32) -> UInt32? = { offset, _ in
+      switch offset {
+      case 0x100: return header(0x0001, next: 0x130)
+      case 0x130: return header(0x000f)
+      default: return nil
+      }
+    }
+    // Endpoint AER ends before 0x130, but a root error receiver owns root
+    // command/status/source through 0x137; putting another capability header
+    // at 0x130 is overlapping evidence there.
+    guard case .success = PciConfigWriteFilter.scanSecurityCapabilities(read: chain) else {
+      return XCTFail("endpoint-length AER chain rejected")
+    }
+    if case .failure(let rejection) = PciConfigWriteFilter.scanSecurityCapabilities(
+      read: chain, rootErrorRegisters: true)
+    {
+      XCTAssertEqual(rejection, .malformedExtendedCapabilityList)
+    } else { XCTFail("capability inside root-error registers accepted") }
+
+    switch PciConfigWriteFilter.scanSecurityCapabilities(
+      read: { offset, _ in offset == 0x100 ? header(0x0001) : nil },
+      rootErrorRegisters: true)
+    {
+    case .success(let capabilities):
+      XCTAssertEqual(capabilities.count, 1)
+      XCTAssertTrue(capabilities[0].protectsRootErrorRegisters)
+      XCTAssertEqual(capabilities[0].protectedBytes.length, 0x38)
+    case .failure(let rejection):
+      XCTFail("root-error receiver scan rejected: \(rejection)")
+    }
+  }
+
   func testMalformedOrDuplicateSecurityCapabilitiesRejectFilter() {
     XCTAssertNil(PciConfigSecurityCapability(kind: .acs, offset: 0xfc))
     XCTAssertNil(PciConfigSecurityCapability(kind: .acs, offset: 0x101))

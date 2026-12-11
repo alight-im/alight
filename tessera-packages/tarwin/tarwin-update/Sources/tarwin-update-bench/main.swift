@@ -482,6 +482,27 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// aarch64 virtual-interrupt neutrality is fixed-width after the entered
+// kernel's implementation-width OR-reductions of list and active-priority
+// registers. The measured predicate itself does not walk variable banks.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline virtual-interrupt residue, \(samples) samples",
+    units: samples * 6, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64InterruptVirtualizationNeutral(
+        ichHCREL2: 0, ichVMCREL2: 0, listRegisterOr: 0, activePriorityOr: 0,
+        listRegisterCount: 4, preemptionBitCount: 5)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // Counter, translation and vector-control neutrality is another fixed
 // first-instruction sample: the live aarch64 host counter control and dormant
 // non-host control, the four host stage-one translation-composition words,

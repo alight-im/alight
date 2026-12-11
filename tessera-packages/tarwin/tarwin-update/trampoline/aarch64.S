@@ -552,6 +552,125 @@ tarwin_soft_reboot_trampoline:
     msr hstr_el2, xzr
     msr hacr_el2, xzr
     msr cntvoff_el2, xzr
+    /* The GIC's virtual CPU-interface file is hypervisor machine state of
+     * the same ownership class as the stage-two tuple above: ICH_HCR_EL2's
+     * maintenance/trap controls can interrupt this physical CPU, VMCR is the
+     * stopped virtual machine's group, priority and acknowledgement policy,
+     * list registers are unclaimed virtual interrupt messages and active-
+     * priority words are preemption state.  Those registers live in the
+     * physical interface rather than in per-guest EL1 memory, so hypervisor
+     * quiesce cannot make them cease to exist by ending the vCPU.  Restore
+     * the EL2 system-register interface enable first: it is access machinery
+     * Tarwin's admitted GIC composition requires, not interrupt policy, and
+     * without it the residue itself cannot be erased.  Close HCR and VMCR
+     * before touching entries so no maintenance or virtual-interrupt
+     * composition can accept new state while the banks are dismantled.
+     * EOIcount is machine-maintained completion state and is deliberately
+     * not evidence of the writeable control file.  ICH_VTR_EL2 then supplies
+     * the exact implemented list width and preemption width.  A count outside
+     * the architectural Tarwin interface cannot be sampled completely, so the
+     * copied page uses the same terminal fail-closed loop as impossible debug
+     * resource evidence rather than entering with invisible residue. */
+    mrs x4, icc_sre_el2
+    orr x4, x4, #1
+    msr icc_sre_el2, x4
+    isb
+    msr ich_hcr_el2, xzr
+    msr ich_vmcr_el2, xzr
+    isb
+    mrs x4, ich_vtr_el2
+    lsr x8, x4, #32                /* architectural 32-bit register lane */
+    cbnz x8, 98b
+    tst x4, #0x7ffe0               /* bits 18...5 are RES0 */
+    b.ne 98b
+    and x5, x4, #0x1f              /* list-register count minus one */
+    cmp x5, #15
+    b.hi 98b
+    add x5, x5, #1                 /* implemented list registers, 1...16 */
+    ubfx x6, x4, #26, #3
+    add x6, x6, #1                 /* implemented preemption bits */
+    cmp x6, #5
+    b.lo 98b
+    cmp x6, #7
+    b.hi 98b
+    ubfx x8, x4, #29, #3
+    add x8, x8, #1                 /* implemented priority bits */
+    cmp x8, #5
+    b.lo 98b
+    cmp x6, x8
+    b.hi 98b                       /* preemption cannot exceed priority */
+    ubfx x8, x4, #23, #3
+    cmp x8, #2                     /* virtual INTID width encoding 0...2 */
+    b.hi 98b
+    mov x7, #1                     /* five bits: one active-priority word */
+    cmp x6, #6
+    b.ne .Linterrupt_virtual_width_done
+    mov x7, #2
+.Linterrupt_virtual_width_done:
+    cmp x6, #7
+    b.ne .Linterrupt_virtual_active_start
+    mov x7, #4                     /* seven bits: four words */
+.Linterrupt_virtual_active_start:
+    msr ich_lr0_el2, xzr
+    cmp x5, #2
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr1_el2, xzr
+    cmp x5, #3
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr2_el2, xzr
+    cmp x5, #4
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr3_el2, xzr
+    cmp x5, #5
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr4_el2, xzr
+    cmp x5, #6
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr5_el2, xzr
+    cmp x5, #7
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr6_el2, xzr
+    cmp x5, #8
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr7_el2, xzr
+    cmp x5, #9
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr8_el2, xzr
+    cmp x5, #10
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr9_el2, xzr
+    cmp x5, #11
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr10_el2, xzr
+    cmp x5, #12
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr11_el2, xzr
+    cmp x5, #13
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr12_el2, xzr
+    cmp x5, #14
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr13_el2, xzr
+    cmp x5, #15
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr14_el2, xzr
+    cmp x5, #16
+    b.lt .Linterrupt_virtual_lists_done
+    msr ich_lr15_el2, xzr
+.Linterrupt_virtual_lists_done:
+    msr ich_ap0r0_el2, xzr
+    msr ich_ap1r0_el2, xzr
+    cmp x7, #2
+    b.lt .Linterrupt_virtual_active_done
+    msr ich_ap0r1_el2, xzr
+    msr ich_ap1r1_el2, xzr
+    cmp x7, #4
+    b.lt .Linterrupt_virtual_active_done
+    msr ich_ap0r2_el2, xzr
+    msr ich_ap1r2_el2, xzr
+    msr ich_ap0r3_el2, xzr
+    msr ich_ap1r3_el2, xzr
+.Linterrupt_virtual_active_done:
     dsb sy
     isb
     /* Active performance-monitor state is execution-control residue of the

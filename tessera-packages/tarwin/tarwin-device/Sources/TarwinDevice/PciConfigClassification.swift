@@ -30,6 +30,9 @@ public struct PciConfigClassification: Equatable, Sendable {
   public let registerCount: Int
 }
 
+private let pciExpressRootPortType: UInt32 = 4
+private let pciExpressRootComplexEventCollectorType: UInt32 = 0x0a
+
 public enum PciConfigClassifier {
   /// Storage of this many registers holds any function's classification:
   /// the header's two, one register per byte of the device-specific area
@@ -118,6 +121,7 @@ public enum PciConfigClassifier {
     // then what each holds. A capability ends, at the latest, where the next
     // one in offset order starts.
     var express = false
+    var rootErrorReceiver = false
     if commandStatus >> 16 & 0x10 != 0 {
       guard let pointerWord = read(0x34) else { return .failure(.malformedConfigurationRead) }
       let first = pointerWord & 0xfc
@@ -153,6 +157,16 @@ public enum PciConfigClassifier {
         case 0x10:
           express = true
           let version = (word >> 16) & 0xf
+          let portType = (word >> 20) & 0xf
+          // PCIe device/port type 4 is a Root Port and type 10 a Root
+          // Complex Event Collector. Both receive downstream error messages
+          // into the AER root-error register block; endpoints and ordinary
+          // switch ports do not implement that block.
+          if portType == pciExpressRootPortType
+            || portType == pciExpressRootComplexEventCollectorType
+          {
+            rootErrorReceiver = true
+          }
           if endpoint, pointer + 0x0a <= end { add(pointer + 0x08, 2, deviceControlWritable) }
           if endpoint, version >= 2, pointer + 0x2a <= end {
             add(pointer + 0x28, 2, deviceControl2Writable)
@@ -169,7 +183,9 @@ public enum PciConfigClassifier {
       guard let head = read(0x100) else { return .failure(.malformedConfigurationRead) }
       // All ones: the function implements no extended space.
       if head != 0xffff_ffff {
-        switch PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in read(offset) }) {
+        switch PciConfigWriteFilter.scanSecurityCapabilities(
+          read: { offset, _ in read(offset) }, rootErrorRegisters: rootErrorReceiver)
+        {
         case .success(let found): security = found
         case .failure(.malformedConfigurationRead):
           return .failure(.malformedConfigurationRead)

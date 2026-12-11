@@ -41,10 +41,17 @@ public enum PciAdvancedErrorDiscoveryRejection: Error, Equatable, Sendable {
 /// is validated to fit through offset + 0x2b before this value exists.
 public struct PciAdvancedErrorCapabilityFacts: Equatable, Sendable {
   public let offset: UInt32
+  /// Whether trusted enumeration classified this function as a Root Port or
+  /// Root Complex Event Collector whose AER block carries root-error
+  /// command/status/source registers. Endpoint facts never gain the flag
+  /// merely because the same offsets happen to exist in configuration space.
+  public let rootErrorRegisters: Bool
 
-  public init?(offset: UInt32) {
-    guard offset >= 0x100, offset <= 0xfd4, offset & 3 == 0 else { return nil }
+  public init?(offset: UInt32, rootErrorRegisters: Bool = false) {
+    let lastStart: UInt32 = rootErrorRegisters ? 0xfc8 : 0xfd4
+    guard offset >= 0x100, offset <= lastStart, offset & 3 == 0 else { return nil }
     self.offset = offset
+    self.rootErrorRegisters = rootErrorRegisters
   }
 
   public var uncorrectableStatusOffset: UInt32 { offset + 4 }
@@ -86,7 +93,9 @@ public struct PciAdvancedErrorConfigurationFacts: Equatable, Sendable {
       // Version one is the only register contract this implementation can
       // mediate exactly. A later version is not approximated by older rules.
       guard header & 0xffff == 0x0001, (header >> 16) & 0xf == 1,
-        let facts = PciAdvancedErrorCapabilityFacts(offset: capability.offset)
+        let facts = PciAdvancedErrorCapabilityFacts(
+          offset: capability.offset,
+          rootErrorRegisters: capability.protectsRootErrorRegisters)
       else { return .failure(.malformedAdvancedErrorCapability) }
 
       guard let uncorrectableStatus = read(facts.uncorrectableStatusOffset),
@@ -110,11 +119,12 @@ public struct PciAdvancedErrorConfigurationFacts: Equatable, Sendable {
   /// normally uses `decode` after the single security-capability scan; this
   /// standalone form is for callers that do not already carry that scan.
   public static func discover(
-    read: (UInt32) -> UInt32?
+    read: (UInt32) -> UInt32?, rootErrorRegisters: Bool = false
   ) -> Result<PciAdvancedErrorConfigurationFacts, PciAdvancedErrorDiscoveryRejection> {
-    let scan = PciConfigWriteFilter.scanSecurityCapabilities { offset, width in
-      width == 4 ? read(offset) : nil
-    }
+    let scan = PciConfigWriteFilter.scanSecurityCapabilities(
+      read: { offset, width in
+        width == 4 ? read(offset) : nil
+      }, rootErrorRegisters: rootErrorRegisters)
     switch scan {
     case .success(let capabilities):
       return decode(capabilities: capabilities, read: read)

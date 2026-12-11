@@ -400,6 +400,45 @@ public enum SoftRebootTrampolineEntryControl {
       && cntvoffEL2 == 0
   }
 
+  /// aarch64: whether inherited GIC virtual CPU-interface state is neutral.
+  ///
+  /// `ichHCREL2` and `ichVMCREL2` are the hypervisor-control and virtual
+  /// machine-control words at the entered kernel's first instruction.
+  /// ICH_HCR_EL2's writeable maintenance, trap and enable controls occupy
+  /// bits 14...10 and 7...0 and must all be clear; architecturally reserved
+  /// lanes are malformed machine evidence rather than opaque residue. Its
+  /// EOIcount bits are machine-maintained completion state rather than
+  /// writeable hypervisor control composition, so they alone are outside this
+  /// exact proof. ICH_VMCR_EL2 carries no machine-owned
+  /// status and must be exactly
+  /// zero: its group enables, acknowledgement control, priority mask and
+  /// binary-point composition are the stopped virtual machine's interrupt
+  /// policy, not handoff state.
+  ///
+  /// `listRegisterOr` and `activePriorityOr` are the entered kernel's
+  /// OR-reductions of every implemented ICH_LRn_EL2 register and every
+  /// implemented ICH_AP0Rn_EL2/ICH_AP1Rn_EL2 active-priority word. Both must
+  /// be zero: a surviving list entry is an unclaimed virtual interrupt, and a
+  /// surviving active-priority bit is execution-preemption state of the
+  /// machine the hypervisor quiesce ended. `listRegisterCount` must be the
+  /// architectural count one through sixteen decoded from ICH_VTR_EL2, and
+  /// `preemptionBitCount` the architectural width five through seven from the
+  /// same register. The widths are machine evidence rather than residue;
+  /// refusing an impossible width prevents a partial fixed-width sample from
+  /// being mistaken for neutrality. The admitted aarch64 machine profile has
+  /// EL2 and the GIC system-register interface, so these registers are
+  /// architectural rather than optional padding.
+  public static func aarch64InterruptVirtualizationNeutral(
+    ichHCREL2: UInt64, ichVMCREL2: UInt64,
+    listRegisterOr: UInt64, activePriorityOr: UInt64,
+    listRegisterCount: UInt64, preemptionBitCount: UInt64
+  ) -> Bool {
+    let machineEOICountMask: UInt64 = 0xf800_0000
+    return ichHCREL2 & ~machineEOICountMask == 0 && ichVMCREL2 == 0
+      && listRegisterOr == 0 && activePriorityOr == 0
+      && (1...16).contains(listRegisterCount) && (5...7).contains(preemptionBitCount)
+  }
+
   /// aarch64: whether active performance-monitor counting, overflow and
   /// user-access state is neutral.
   ///

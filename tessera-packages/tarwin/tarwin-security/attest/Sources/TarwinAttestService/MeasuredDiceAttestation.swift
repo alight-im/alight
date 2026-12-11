@@ -70,6 +70,26 @@ public func diceLeafKeyMatchesCertificateChain(
   }
 }
 
+/// Whether one object-resolved leaf capability is exactly the subject key of
+/// the final certificate. The public-key read is capability-checked even
+/// though it is only comparison evidence inside the composition: fixed object
+/// custody never turns a backend reference into authority outside the keyring's
+/// exact operation admission.
+private func diceLeafCapabilityMatchesCertificateChain(
+  _ certificates: UnsafeRawBufferPointer,
+  leafKey: KernelKeyObjectCapability,
+  keyring: borrowing KernelKeyring
+) -> Bool {
+  guard diceCertificateCoverageShapeValid(certificates) else { return false }
+  var publicKey = InlineArray<32, UInt8>(repeating: 0)
+  return withUnsafeMutableBytes(of: &publicKey) { keyBytes in
+    guard keyring.copyPublicKey(of: leafKey, into: keyBytes) else { return false }
+    let leafStart = certificates.count - diceLayerCertificateBytes
+    let subject = UnsafeRawBufferPointer(rebasing: certificates[leafStart..<(leafStart + 32)])
+    return constantTimeEqual32(UnsafeRawBufferPointer(keyBytes), subject)
+  }
+}
+
 private func measuredDiceStorageIsolated(
   certificates: UnsafeRawBufferPointer,
   transcriptStorage: UnsafeMutableRawBufferPointer,
@@ -119,6 +139,94 @@ public func issueMeasuredDiceAttestationStatement(
     keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(transcriptStorage)),
     keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(quoteStorage)),
     diceLeafKeyMatchesCertificateChain(certificates, leafKey: leafKey, keyring: keyring)
+  else { return nil }
+
+  return issueMeasuredAttestationStatement(
+    state: state,
+    challengerNonce: challengerNonce,
+    deviceIdentityCertificate: deviceIdentityCertificate,
+    transcriptStorage: transcriptStorage,
+    quoteStorage: quoteStorage
+  ) { transcript, quoteOutput in
+    keyring.writeDiceEvidence(
+      key: leafKey, certificates: certificates, transcript: transcript,
+      into: quoteOutput)
+  }
+}
+
+/// Issue a measured attestation statement whose canonical DICE evidence is
+/// signed through fixed key-object custody rather than a caller-assembled
+/// backend reference.
+///
+/// Nonce and identity shape, exact transcript capacity, chain shape, exact
+/// evidence capacity and every memory isolation proof are made before object
+/// lookup, so malformed public evidence cannot be used as an object-existence
+/// oracle. The fixed table then resolves the
+/// generation-checked object and narrowed rights. Both exact uses are
+/// admitted before transcript construction: reading the leaf public key for
+/// the constant-time chain correspondence proof and signing the quote itself.
+/// The object may have any provenance kind admitted by the object layer; this
+/// composition does not reinterpret provenance as attestation evidence. It
+/// requires only live Ed25519 signing custody whose public key is the final
+/// certified subject.
+///
+/// Successful output is byte-for-byte identical to the raw keyring-custodied
+/// composition over the same canonical transcript. Nil means malformed chain
+/// or memory shape, no such object, insufficient or narrowed rights, a chain
+/// leaf mismatch, an unready measurement state or signing failure; the quote
+/// output remains unwritten on every path.
+public func issueMeasuredDiceAttestationObjectStatement(
+  state: TarwinAttestationState,
+  challengerNonce: [UInt8],
+  deviceIdentityCertificate: [UInt8],
+  objectReference: UInt64,
+  rights: UInt64,
+  certificates: UnsafeRawBufferPointer,
+  objects: borrowing KernelKeyObjectTable,
+  keyring: borrowing KernelKeyring,
+  transcriptStorage: UnsafeMutableRawBufferPointer,
+  quoteStorage: UnsafeMutableRawBufferPointer
+) -> AttestationStatement? {
+  var attestationInputsIsolated = false
+  challengerNonce.withUnsafeBytes { nonce in
+    deviceIdentityCertificate.withUnsafeBytes { certificate in
+      attestationInputsIsolated = outputDisjoint(from: nonce, into: transcriptStorage)
+        && outputDisjoint(from: nonce, into: quoteStorage)
+        && outputDisjoint(from: certificate, into: transcriptStorage)
+        && outputDisjoint(from: certificate, into: quoteStorage)
+    }
+  }
+  guard attestationNonceAdmissible(challengerNonce.count),
+    !deviceIdentityCertificate.isEmpty,
+    let transcriptBytes = attestationTranscriptByteCount(
+      nonceBytes: challengerNonce.count,
+      identityCertificateBytes: deviceIdentityCertificate.count),
+    transcriptStorage.count >= transcriptBytes,
+    attestationInputsIsolated,
+    outputDisjoint(
+      from: UnsafeRawBufferPointer(transcriptStorage), into: quoteStorage),
+    diceCertificateCoverageShapeValid(certificates),
+    let evidenceBytes = diceEvidenceByteCount(
+      layers: certificates.count / diceLayerCertificateBytes),
+    quoteStorage.count >= evidenceBytes,
+    measuredDiceStorageIsolated(
+      certificates: certificates, transcriptStorage: transcriptStorage,
+      quoteStorage: quoteStorage),
+    keyring.storageIsDisjoint(from: certificates),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(transcriptStorage)),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(quoteStorage))
+  else { return nil }
+
+  guard objects.admission(
+    objectReference: objectReference, rights: rights,
+    use: .readEd25519PublicKey, keyring: keyring) == .admitted,
+    objects.admission(
+      objectReference: objectReference, rights: rights,
+      use: .signEd25519, keyring: keyring) == .admitted,
+    let leafKey = objects.capability(
+      objectReference: objectReference, rights: rights, keyring: keyring),
+    diceLeafCapabilityMatchesCertificateChain(
+      certificates, leafKey: leafKey, keyring: keyring)
   else { return nil }
 
   return issueMeasuredAttestationStatement(

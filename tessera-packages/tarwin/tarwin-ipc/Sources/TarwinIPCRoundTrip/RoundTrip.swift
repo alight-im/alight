@@ -246,8 +246,8 @@ public enum RoundTripCapture {
 
   /// Serialize one successful trial. `system` and `workload` are raw capture
   /// tokens (`tarwin` or `linux`; `pipe`, `unix-socket` or `futex`) without
-  /// horizontal whitespace or line endings; they are evidence metadata, not
-  /// parsed back by this package. `cpu` is the processor both sides were
+  /// horizontal whitespace or line endings; they are evidence metadata the
+  /// capture reader parses back exactly. `cpu` is the processor both sides were
   /// pinned to and `warmup` the untimed rounds the measurement used.
   ///
   /// Returns the exact byte count written. A malformed metadata token,

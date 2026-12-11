@@ -165,6 +165,14 @@ func busyWait(nanoseconds wait: UInt64) {
         vtcrEL2: probe_evidence(135), vttbrEL2: probe_evidence(136),
         hstrEL2: probe_evidence(137), hacrEL2: probe_evidence(138),
         cntvoffEL2: probe_evidence(145))
+      // The virtual CPU-interface file is physical hypervisor state even
+      // though its contents describe a stopped virtual machine. Its control,
+      // list and active-priority words therefore cross the handoff exactly
+      // like the machine-wide interrupt-file state of the other ISAs.
+      && SoftRebootTrampolineEntryControl.aarch64InterruptVirtualizationNeutral(
+        ichHCREL2: probe_evidence(181), ichVMCREL2: probe_evidence(182),
+        listRegisterOr: probe_evidence(183), activePriorityOr: probe_evidence(184),
+        listRegisterCount: probe_evidence(179), preemptionBitCount: probe_evidence(180))
       // A PMU counter or sticky overflow need not be running user code to be
       // execution-control residue: it can interrupt the first kernel that
       // unmasks or republishes the performance-monitor interrupt.

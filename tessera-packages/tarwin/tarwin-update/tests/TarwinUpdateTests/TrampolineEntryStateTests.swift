@@ -392,6 +392,43 @@ import Testing
     #expect(!neutral(vtcr: 0x51, vttbr: 0x51, hstr: 0xfff, hacr: 0x51, cntvoff: 0x1234))
   }
 
+  /// GIC virtual CPU-interface neutrality masks only ICH_HCR's machine-owned
+  /// EOIcount: every writeable maintenance/trap/enable control, VMCR word,
+  /// implemented list register and active-priority word is exact residue.
+  @Test func aarch64InterruptVirtualizationNeutralStateIsExact() {
+    func neutral(
+      hcr: UInt64 = 0, vmcr: UInt64 = 0, lists: UInt64 = 0, active: UInt64 = 0,
+      listCount: UInt64 = 4, preemptionBits: UInt64 = 5
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64InterruptVirtualizationNeutral(
+        ichHCREL2: hcr, ichVMCREL2: vmcr,
+        listRegisterOr: lists, activePriorityOr: active,
+        listRegisterCount: listCount, preemptionBitCount: preemptionBits)
+    }
+    #expect(neutral())
+    // EOIcount is machine-maintained completion evidence, not writeable
+    // hypervisor composition. Every control bit below it remains exact.
+    #expect(neutral(hcr: 0xf800_0000))
+    #expect(!neutral(hcr: 1 << 8))
+    #expect(!neutral(hcr: 1 << 15))
+    #expect(!neutral(hcr: 1 << 32))
+    for bit in [UInt64(0), 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14] {
+      #expect(!neutral(hcr: 1 << bit))
+    }
+    #expect(!neutral(vmcr: 1))
+    #expect(!neutral(vmcr: 1 << 31))
+    #expect(!neutral(lists: 1))
+    #expect(!neutral(lists: UInt64.max))
+    #expect(!neutral(active: 1))
+    #expect(!neutral(active: UInt64.max))
+    #expect(neutral(listCount: 1, preemptionBits: 5))
+    #expect(neutral(listCount: 16, preemptionBits: 7))
+    #expect(!neutral(listCount: 0))
+    #expect(!neutral(listCount: 17))
+    #expect(!neutral(preemptionBits: 4))
+    #expect(!neutral(preemptionBits: 8))
+  }
+
   /// Active aarch64 PMU counting, interrupt, sticky-overflow and user-access
   /// state is independently observable residue; counter values and event
   /// filters remain outside the active-control contract.

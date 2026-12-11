@@ -100,6 +100,51 @@ private final class MeasuredDiceKeyring {
   }
 }
 
+private final class MeasuredDiceObjectCustody {
+  let backing: UnsafeMutableBufferPointer<KeyringSlot>
+  let referenceStorage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>
+  let objectStorage: UnsafeMutableBufferPointer<KernelKeyObjectSlot>
+  let ownerStorage: UnsafeMutableBufferPointer<KernelKeyObjectBackendOwner>
+  var keyring: KernelKeyring
+  var objects: KernelKeyObjectTable
+
+  init(capacity: Int = 4) {
+    backing = .allocate(capacity: capacity + 1)
+    referenceStorage = .allocate(capacity: capacity + 1)
+    objectStorage = .allocate(capacity: capacity + 1)
+    ownerStorage = .allocate(capacity: capacity + 1)
+    keyring = KernelKeyring(storage: backing)!
+    objects = KernelKeyObjectTable(
+      referenceStorage: referenceStorage, objectStorage: objectStorage,
+      backendOwnerStorage: ownerStorage, keyringCapacity: capacity)!
+  }
+
+  deinit {
+    backing.deallocate()
+    referenceStorage.deallocate()
+    objectStorage.deallocate()
+    ownerStorage.deallocate()
+  }
+
+  func install(
+    _ cdi: [UInt8],
+    maximumTypeRights: UInt64 = KernelKeyRights.sign | KernelKeyRights.publicKey
+  ) -> (backend: UInt64, object: UInt64)? {
+    var copy = cdi
+    guard let backend = copy.withUnsafeMutableBytes({
+      keyring.installDiceLayerKey(cdi: $0)
+    }) else { return nil }
+    guard let object = objects.install(
+      kind: .hardwareRoot, backendReference: backend,
+      maximumTypeRights: maximumTypeRights, keyring: keyring)
+    else {
+      _ = keyring.destroy(backend)
+      return nil
+    }
+    return (backend, object)
+  }
+}
+
 private struct MeasuredDiceFixture {
   var state: TarwinAttestationState
   var measurements: BootMeasurements
@@ -150,6 +195,30 @@ private func issueMeasuredDice(
       leafKey: key,
       certificates: certificates ?? defaultCertificates,
       keyring: &owner.keyring,
+      transcriptStorage: transcript,
+      quoteStorage: quote)
+  }
+}
+
+private func issueMeasuredDiceObject(
+  _ fixture: MeasuredDiceFixture,
+  custody: MeasuredDiceObjectCustody,
+  object: UInt64,
+  rights: UInt64,
+  transcript: UnsafeMutableRawBufferPointer,
+  quote: UnsafeMutableRawBufferPointer,
+  certificates: UnsafeRawBufferPointer? = nil
+) -> AttestationStatement? {
+  fixture.certificates.withUnsafeBytes { defaultCertificates in
+    issueMeasuredDiceAttestationObjectStatement(
+      state: fixture.state,
+      challengerNonce: [UInt8](repeating: 7, count: 16),
+      deviceIdentityCertificate: fixture.identityCertificate,
+      objectReference: object,
+      rights: rights,
+      certificates: certificates ?? defaultCertificates,
+      objects: custody.objects,
+      keyring: custody.keyring,
       transcriptStorage: transcript,
       quoteStorage: quote)
   }
@@ -239,6 +308,90 @@ final class MeasuredDiceAttestationTests: XCTestCase {
           },
           identityChainValid: { $0 == fixture.identityCertificate })
       })
+  }
+
+  func testMeasuredDiceObjectStatementResolvesObjectAndMatchesRawParity() throws {
+    var fixture = try makeMeasuredDiceFixture()
+    let custody = MeasuredDiceObjectCustody()
+    let installed = try XCTUnwrap(custody.install(fixture.leafCDI))
+    let rights = KernelKeyRights.sign | KernelKeyRights.publicKey
+    var objectTranscriptStorage = [UInt8](repeating: 0, count: 512)
+    var objectQuoteStorage = [UInt8](repeating: 0xA5, count: 256)
+
+    let objectStatement = try XCTUnwrap(
+      objectTranscriptStorage.withUnsafeMutableBytes { transcript in
+        objectQuoteStorage.withUnsafeMutableBytes { quote in
+          issueMeasuredDiceObject(
+            fixture, custody: custody, object: installed.object, rights: rights,
+            transcript: transcript, quote: quote)
+        }
+      })
+
+    var rawTranscriptStorage = [UInt8](repeating: 0, count: 512)
+    var rawQuoteStorage = [UInt8](repeating: 0, count: 256)
+    let rawStatement = try XCTUnwrap(
+      rawTranscriptStorage.withUnsafeMutableBytes { transcript in
+        rawQuoteStorage.withUnsafeMutableBytes { quote in
+          issueMeasuredDice(&fixture, transcript: transcript, quote: quote)
+        }
+      })
+    XCTAssertEqual(objectStatement.quote, rawStatement.quote)
+    XCTAssertEqual(objectStatement.bootMeasurements, fixture.measurements)
+    XCTAssertEqual(objectStatement.identityCertificate, fixture.identityCertificate)
+    XCTAssertEqual(objectStatement.quote.count, try XCTUnwrap(diceEvidenceByteCount(layers: 1)))
+  }
+
+  func testMeasuredDiceObjectStatementRequiresRightsAndCertifiedLeaf() throws {
+    let fixture = try makeMeasuredDiceFixture()
+    let custody = MeasuredDiceObjectCustody()
+    let installed = try XCTUnwrap(custody.install(fixture.leafCDI))
+    let publicOnly = try XCTUnwrap(
+      custody.install(
+        diceServiceCDI(120), maximumTypeRights: KernelKeyRights.publicKey))
+    let intruder = try XCTUnwrap(custody.install(diceServiceCDI(121)))
+    var transcriptStorage = [UInt8](repeating: 0, count: 512)
+    var quoteStorage = [UInt8](repeating: 0xA5, count: 256)
+    let originalQuote = quoteStorage
+
+    for (object, rights) in [
+      (installed.object, KernelKeyRights.sign),
+      (installed.object, KernelKeyRights.publicKey),
+      (publicOnly.object, KernelKeyRights.publicKey),
+      (intruder.object, KernelKeyRights.sign | KernelKeyRights.publicKey),
+    ] {
+      let produced = transcriptStorage.withUnsafeMutableBytes { transcript in
+        quoteStorage.withUnsafeMutableBytes { quote in
+          issueMeasuredDiceObject(
+            fixture, custody: custody, object: object, rights: rights,
+            transcript: transcript, quote: quote)
+        }
+      }
+      XCTAssertNil(produced)
+      XCTAssertEqual(quoteStorage, originalQuote)
+    }
+  }
+
+  func testMeasuredDiceObjectRetirementEndsSigningCustody() throws {
+    let fixture = try makeMeasuredDiceFixture()
+    let custody = MeasuredDiceObjectCustody()
+    let installed = try XCTUnwrap(custody.install(fixture.leafCDI))
+    let rights = KernelKeyRights.sign | KernelKeyRights.publicKey
+    XCTAssertTrue(
+      custody.objects.retire(installed.object, keyring: &custody.keyring)?.complete == true)
+
+    var transcriptStorage = [UInt8](repeating: 0, count: 512)
+    var quoteStorage = [UInt8](repeating: 0xA5, count: 256)
+    let originalQuote = quoteStorage
+    let produced = transcriptStorage.withUnsafeMutableBytes { transcript in
+      quoteStorage.withUnsafeMutableBytes { quote in
+        issueMeasuredDiceObject(
+          fixture, custody: custody, object: installed.object, rights: rights,
+          transcript: transcript, quote: quote)
+      }
+    }
+    XCTAssertNil(produced)
+    XCTAssertEqual(quoteStorage, originalQuote)
+    XCTAssertNil(custody.keyring.keyClass(of: installed.backend))
   }
 
   func testChainKeyMismatchMalformedCoverageAndDestroyedKeyWriteNoQuote() throws {

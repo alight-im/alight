@@ -193,6 +193,29 @@ final class PciConfigClassificationTests: XCTestCase {
     XCTAssertEqual(write(model, 0x48, 2, 0x5000), .denied)
   }
 
+  func testRootPortsAndEventCollectorsProtectTheRootErrorRegisterBlock() {
+    func aerCapability(portType: UInt8) -> PciConfigSecurityCapability? {
+      let model = ConfigModel(header: portType == 4 || portType == 10 ? 1 : 0)
+      model.capability(0x10, at: 0x40, [(portType << 4) | 0x02, 0x00])
+      model.extended(0x0001, at: 0x100)
+      guard case .success(let found) = classify(model), found.securityCapabilities.count == 1
+      else { return nil }
+      return found.securityCapabilities[0]
+    }
+
+    guard let rootPort = aerCapability(portType: 4),
+      let eventCollector = aerCapability(portType: 0x0a),
+      let downstreamPort = aerCapability(portType: 6),
+      let endpoint = aerCapability(portType: 0)
+    else { return XCTFail("PCIe port types were not classified") }
+    XCTAssertTrue(rootPort.protectsRootErrorRegisters)
+    XCTAssertTrue(eventCollector.protectsRootErrorRegisters)
+    XCTAssertFalse(downstreamPort.protectsRootErrorRegisters)
+    XCTAssertFalse(endpoint.protectsRootErrorRegisters)
+    XCTAssertEqual(rootPort.protectedBytes.length, 0x38)
+    XCTAssertEqual(endpoint.protectedBytes.length, 0x2c)
+  }
+
   func testVendorExtendedBodiesAreWritableAndDesignatedOnesAreNot() {
     let model = ConfigModel()
     model.capability(0x10, at: 0x40, [0x02, 0x00])

@@ -40,27 +40,46 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
   /// Byte offset of the extended capability header. PCIe extended
   /// capabilities are dword aligned and live in 0x100...0xfff.
   public let offset: UInt32
+  /// Whether this AER capability belongs to a Root Port or Root Complex
+  /// Event Collector and therefore carries the root-error register block.
+  /// The flag is meaningless for every other capability kind and rejects
+  /// construction there rather than becoming accidental protected state.
+  public let protectsRootErrorRegisters: Bool
 
-  public init?(kind: Kind, offset: UInt32) {
-    // An AER capability's endpoint register block extends through offset +
-    // 0x2b; accepting a capability any later would invent truncated failure
-    // evidence at the end of the 4 KiB configuration space. The other
-    // security capabilities need only their protected dword pair.
-    let lastStart: UInt32 = kind == .advancedError ? 0xfd4 : 0xff8
+  public init?(
+    kind: Kind, offset: UInt32, protectsRootErrorRegisters: Bool = false
+  ) {
+    guard kind == .advancedError || !protectsRootErrorRegisters else { return nil }
+    // An endpoint AER register block extends through offset + 0x2b; a root
+    // error receiver's block continues through Error Source Identification
+    // at offset + 0x37. Accepting a capability any later would invent
+    // truncated failure evidence at the end of the 4 KiB configuration
+    // space. The other security capabilities need only their protected
+    // dword pair.
+    let lastStart: UInt32
+    if kind == .advancedError {
+      lastStart = protectsRootErrorRegisters ? 0xfc8 : 0xfd4
+    } else {
+      lastStart = 0xff8
+    }
     guard offset >= 0x100, offset <= lastStart, offset & 3 == 0 else { return nil }
     self.kind = kind
     self.offset = offset
+    self.protectsRootErrorRegisters = protectsRootErrorRegisters
   }
 
   /// The bytes whose mutation is mediated by the kernel or PCI family rather
   /// than a raw driver write. For ACS, ATS, PRI and PASID the first two
   /// dwords contain the header followed by the capability/control words used
-  /// by the isolation boundary. AER instead owns its complete endpoint
-  /// register block: writing status, mask, severity, ECRC/logging control or
-  /// header-log bytes can hide or reclassify exact failure evidence.
+  /// by the isolation boundary. AER instead owns its complete function-specific
+  /// register block: writing status, mask, severity, ECRC/logging control,
+  /// header-log bytes or root-error ownership bytes can hide or reclassify
+  /// exact failure evidence.
   public var protectedBytes: DeviceRange {
     switch kind {
-    case .advancedError: DeviceRange(base: UInt64(offset), length: 0x2c)
+    case .advancedError:
+      DeviceRange(
+        base: UInt64(offset), length: protectsRootErrorRegisters ? 0x38 : 0x2c)
     case .acs, .ats, .pri, .pasid: DeviceRange(base: UInt64(offset), length: 8)
     }
   }
@@ -126,6 +145,7 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
   public static let capacity = 64
   private var offsets = InlineArray<64, UInt16>(repeating: 0)
   private var kinds = InlineArray<64, UInt8>(repeating: 0)
+  private var rootErrorBlocks = InlineArray<64, UInt8>(repeating: 0)
   public private(set) var count = 0
 
   public init() {}
@@ -139,10 +159,12 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
     while at > 0, UInt32(offsets[at - 1]) > capability.offset {
       offsets[at] = offsets[at - 1]
       kinds[at] = kinds[at - 1]
+      rootErrorBlocks[at] = rootErrorBlocks[at - 1]
       at -= 1
     }
     offsets[at] = UInt16(capability.offset)
     kinds[at] = capability.kind.rawValue
+    rootErrorBlocks[at] = capability.protectsRootErrorRegisters ? 1 : 0
     count += 1
     return true
   }
@@ -152,7 +174,8 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
     // Both fields were taken from a valid capability in `insert`.
     return PciConfigSecurityCapability(
       kind: PciConfigSecurityCapability.Kind(rawValue: kinds[index])!,
-      offset: UInt32(offsets[index]))!
+      offset: UInt32(offsets[index]),
+      protectsRootErrorRegisters: rootErrorBlocks[index] != 0)!
   }
 
   public static func == (
@@ -160,7 +183,9 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
   ) -> Bool {
     guard left.count == right.count else { return false }
     for index in 0..<left.count
-    where left.offsets[index] != right.offsets[index] || left.kinds[index] != right.kinds[index] {
+    where left.offsets[index] != right.offsets[index] || left.kinds[index] != right.kinds[index]
+      || left.rootErrorBlocks[index] != right.rootErrorBlocks[index]
+    {
       return false
     }
     return true
@@ -249,7 +274,8 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
   /// PRI, PASID or Advanced Error Reporting capability behind bytes the
   /// kernel cannot parse.
   public static func scanSecurityCapabilities(
-    read: (UInt32, UInt32) -> UInt32?
+    read: (UInt32, UInt32) -> UInt32?,
+    rootErrorRegisters: Bool = false
   ) -> Result<PciConfigSecurityCapabilityList, SecurityCapabilityScanRejection> {
     guard let first = read(0x100, 4) else { return .failure(.malformedConfigurationRead) }
     var capabilities = PciConfigSecurityCapabilityList()
@@ -273,10 +299,11 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
       guard id != 0, id != 0xffff else { return .failure(.malformedExtendedCapabilityList) }
       // A chain need not be monotonic. Whether reached directly or by jumping
       // forward and then back, no capability header may begin inside the
-      // endpoint register block of an AER capability already in the chain.
+      // register block of an AER capability already in the chain.
       for index in 0..<capabilities.count {
         let prior = capabilities[index]
-        if prior.kind == .advancedError, offset > prior.offset, offset < prior.offset + 0x2c {
+        let priorEnd = UInt32(prior.protectedBytes.base + prior.protectedBytes.length)
+        if prior.kind == .advancedError, offset > prior.offset, offset < priorEnd {
           return .failure(.malformedExtendedCapabilityList)
         }
       }
@@ -285,7 +312,8 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
         // chain already visited. Because capability order is not necessarily
         // ascending, inspect the visited headers as well as later arrivals.
         var interior = offset + 4
-        let blockEnd = min(offset + 0x2c, 0x1000)
+        let aerLength: UInt32 = rootErrorRegisters ? 0x38 : 0x2c
+        let blockEnd = min(offset + aerLength, 0x1000)
         while interior < blockEnd {
           let interiorDword = Int(interior >> 2)
           if visited[interiorDword >> 6] & (1 << UInt64(interiorDword & 63)) != 0 {
@@ -295,7 +323,9 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
         }
       }
       if let kind = PciConfigSecurityCapability.Kind(extendedCapabilityID: id) {
-        guard let capability = PciConfigSecurityCapability(kind: kind, offset: offset)
+        guard let capability = PciConfigSecurityCapability(
+          kind: kind, offset: offset,
+          protectsRootErrorRegisters: kind == .advancedError && rootErrorRegisters)
         else { return .failure(.malformedExtendedCapabilityList) }
         for index in 0..<capabilities.count
         where capabilities[index].protectedBytes.overlaps(capability.protectedBytes) {
@@ -304,11 +334,13 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
         guard capabilities.insert(capability)
         else { return .failure(.malformedExtendedCapabilityList) }
       }
-      // The endpoint AER register block occupies 0x2c bytes. A forward next
-      // pointer inside that extent would make two capabilities overlap; a
-      // backward pointer is ordering evidence for the chain walker, not an
-      // overlap of this block by itself.
-      if id == 0x0001, next > offset, next < offset + 0x2c {
+      // The AER register block occupies 0x2c bytes on an endpoint and 0x38
+      // bytes through Error Source Identification on a root-error receiver.
+      // A forward next pointer inside that extent would make two
+      // capabilities overlap; a backward pointer is ordering evidence for
+      // the chain walker, not an overlap of this block by itself.
+      let aerLength: UInt32 = rootErrorRegisters ? 0x38 : 0x2c
+      if id == 0x0001, next > offset, next < offset + aerLength {
         return .failure(.malformedExtendedCapabilityList)
       }
       if next == 0 { return .success(capabilities) }

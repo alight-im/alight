@@ -140,6 +140,123 @@ _start:
     str x10, [x9, #1104]
     mrs x10, cntvoff_el2
     str x10, [x9, #1160]
+    /* GIC virtual CPU-interface composition at the same first instruction.
+     * The copied trampoline has already restored ICC_SRE_EL2's interface
+     * enable, so these reads do not manufacture policy.  Width fields are
+     * stored as decoded machine evidence: one through sixteen list registers
+     * and five through seven preemption bits.  Every implemented list
+     * register and every implemented group-zero/group-one active-priority
+     * word is OR-reduced rather than collapsed by a fixed-width sample.  HCR
+     * is stored raw because its EOIcount is machine-maintained completion
+     * state; the architecture predicate masks exactly that machine lane. */
+    mrs x10, ich_vtr_el2
+    and x11, x10, #0x1f
+    add x11, x11, #1
+    str x11, [x9, #1432]            /* list-register count */
+    ubfx x12, x10, #26, #3
+    add x12, x12, #1
+    str x12, [x9, #1440]            /* preemption-bit count */
+    mrs x10, ich_hcr_el2
+    str x10, [x9, #1448]
+    mrs x10, ich_vmcr_el2
+    str x10, [x9, #1456]
+    mov x14, xzr
+    mrs x10, ich_lr0_el2
+    orr x14, x14, x10
+    cmp x11, #2
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr1_el2
+    orr x14, x14, x10
+    cmp x11, #3
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr2_el2
+    orr x14, x14, x10
+    cmp x11, #4
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr3_el2
+    orr x14, x14, x10
+    cmp x11, #5
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr4_el2
+    orr x14, x14, x10
+    cmp x11, #6
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr5_el2
+    orr x14, x14, x10
+    cmp x11, #7
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr6_el2
+    orr x14, x14, x10
+    cmp x11, #8
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr7_el2
+    orr x14, x14, x10
+    cmp x11, #9
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr8_el2
+    orr x14, x14, x10
+    cmp x11, #10
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr9_el2
+    orr x14, x14, x10
+    cmp x11, #11
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr10_el2
+    orr x14, x14, x10
+    cmp x11, #12
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr11_el2
+    orr x14, x14, x10
+    cmp x11, #13
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr12_el2
+    orr x14, x14, x10
+    cmp x11, #14
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr13_el2
+    orr x14, x14, x10
+    cmp x11, #15
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr14_el2
+    orr x14, x14, x10
+    cmp x11, #16
+    b.lt .Lentry_virtual_lists_done
+    mrs x10, ich_lr15_el2
+    orr x14, x14, x10
+.Lentry_virtual_lists_done:
+    str x14, [x9, #1464]
+    mov x13, #1                     /* five preemption bits */
+    cmp x12, #6
+    b.ne .Lentry_virtual_width_done
+    mov x13, #2
+.Lentry_virtual_width_done:
+    cmp x12, #7
+    b.ne .Lentry_virtual_active_start
+    mov x13, #4
+.Lentry_virtual_active_start:
+    mov x15, xzr
+    mrs x10, ich_ap0r0_el2
+    orr x15, x15, x10
+    mrs x10, ich_ap1r0_el2
+    orr x15, x15, x10
+    cmp x13, #2
+    b.lt .Lentry_virtual_active_done
+    mrs x10, ich_ap0r1_el2
+    orr x15, x15, x10
+    mrs x10, ich_ap1r1_el2
+    orr x15, x15, x10
+    cmp x13, #4
+    b.lt .Lentry_virtual_active_done
+    mrs x10, ich_ap0r2_el2
+    orr x15, x15, x10
+    mrs x10, ich_ap1r2_el2
+    orr x15, x15, x10
+    mrs x10, ich_ap0r3_el2
+    orr x15, x15, x10
+    mrs x10, ich_ap1r3_el2
+    orr x15, x15, x10
+.Lentry_virtual_active_done:
+    str x15, [x9, #1472]
     /* Host stage-one translation composition at the same first instruction.
      * The old kernel necessarily ran with nonzero MAIR/TCR/TTBR0 state, so a
      * zero entry sample is positive evidence that the trampoline removed the
@@ -1000,6 +1117,128 @@ function probe_enter_trampoline
     msr hacr_el2, x14
     mov x14, #0x1234
     msr cntvoff_el2, x14
+    /* Positive virtual-interrupt residue.  HCR receives every writeable
+     * maintenance/trap/enable control, VMCR enables both virtual groups and
+     * carries a nonzero priority mask, every implemented list register holds
+     * the same canonical pending software interrupt and every implemented
+     * active-priority word is nonzero.  The HCR master enable is real here,
+     * but no lower-exception-level vCPU runs in the remaining scalar wrapper
+     * instructions, so no virtual machine consumes the file before the copied
+     * trampoline dismantles it.  Widths come from ICH_VTR_EL2 exactly as in the
+     * trampoline; an impossible width is left unpoisoned because such a
+     * machine cannot execute the admitted virtual-GIC composition whose
+     * boundary this probe proves. */
+    mrs x15, icc_sre_el2
+    orr x15, x15, #1
+    msr icc_sre_el2, x15
+    isb
+    mov x14, #0x7cff
+    msr ich_hcr_el2, x14
+    mov x14, #3
+    movk x14, #0xff00, lsl #16
+    msr ich_vmcr_el2, x14
+    isb
+    mrs x15, ich_vtr_el2
+    lsr x14, x15, #32
+    cbnz x14, .Lprobe_virtual_poison_done
+    tst x15, #0x7ffe0
+    b.ne .Lprobe_virtual_poison_done
+    and x12, x15, #0x1f
+    cmp x12, #15
+    b.hi .Lprobe_virtual_poison_done
+    add x12, x12, #1
+    ubfx x13, x15, #26, #3
+    add x13, x13, #1
+    cmp x13, #5
+    b.lo .Lprobe_virtual_poison_done
+    cmp x13, #7
+    b.hi .Lprobe_virtual_poison_done
+    ubfx x14, x15, #29, #3
+    add x14, x14, #1
+    cmp x14, #5
+    b.lo .Lprobe_virtual_poison_done
+    cmp x13, x14
+    b.hi .Lprobe_virtual_poison_done
+    ubfx x14, x15, #23, #3
+    cmp x14, #2
+    b.hi .Lprobe_virtual_poison_done
+    mov x14, #0x20                  /* virtual PPI 32 */
+    movk x14, #0x4080, lsl #48      /* priority 0x80, pending state */
+    msr ich_lr0_el2, x14
+    cmp x12, #2
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr1_el2, x14
+    cmp x12, #3
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr2_el2, x14
+    cmp x12, #4
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr3_el2, x14
+    cmp x12, #5
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr4_el2, x14
+    cmp x12, #6
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr5_el2, x14
+    cmp x12, #7
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr6_el2, x14
+    cmp x12, #8
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr7_el2, x14
+    cmp x12, #9
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr8_el2, x14
+    cmp x12, #10
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr9_el2, x14
+    cmp x12, #11
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr10_el2, x14
+    cmp x12, #12
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr11_el2, x14
+    cmp x12, #13
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr12_el2, x14
+    cmp x12, #14
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr13_el2, x14
+    cmp x12, #15
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr14_el2, x14
+    cmp x12, #16
+    b.lt .Lprobe_virtual_lists_done
+    msr ich_lr15_el2, x14
+.Lprobe_virtual_lists_done:
+    mov x14, #-1
+    msr ich_ap0r0_el2, x14
+    msr ich_ap1r0_el2, x14
+    cmp x13, #6
+    b.ne .Lprobe_virtual_width_done
+    mov x15, #2
+.Lprobe_virtual_width_done:
+    cmp x13, #7
+    b.ne .Lprobe_virtual_width_ready
+    mov x15, #4
+.Lprobe_virtual_width_ready:
+    cmp x13, #5
+    b.ne .Lprobe_virtual_active_counted
+    mov x15, #1
+.Lprobe_virtual_active_counted:
+    cmp x15, #2
+    b.lt .Lprobe_virtual_active_done
+    msr ich_ap0r1_el2, x14
+    msr ich_ap1r1_el2, x14
+    cmp x15, #4
+    b.lt .Lprobe_virtual_active_done
+    msr ich_ap0r2_el2, x14
+    msr ich_ap1r2_el2, x14
+    msr ich_ap0r3_el2, x14
+    msr ich_ap1r3_el2, x14
+.Lprobe_virtual_active_done:
+    isb
+.Lprobe_virtual_poison_done:
     /* Positive active-PMU residue where the architected mechanism exists:
      * master counting enabled, user access open, every counter and overflow
      * interrupt enabled and sticky overflow state pending.  Event values and

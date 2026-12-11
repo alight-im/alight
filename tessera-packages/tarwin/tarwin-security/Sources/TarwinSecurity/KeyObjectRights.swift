@@ -355,6 +355,24 @@ extension KernelKeyring {
     return copyPublicKey(of: key.reference, into: output)
   }
 
+  /// Capability-checked form of canonical DICE evidence issuance.
+  ///
+  /// The evidence writer signs exactly once with the leaf key after its own
+  /// shape, isolation and write-nothing proofs. Admission is repeated at this
+  /// boundary so a trusted attestation composition never has to weaken a
+  /// generation-checked object capability into a bare keyring reference before
+  /// the signing operation.
+  public func writeDiceEvidence(
+    key: KernelKeyObjectCapability, certificates: UnsafeRawBufferPointer,
+    transcript: UnsafeRawBufferPointer, into evidence: UnsafeMutableRawBufferPointer
+  ) -> Int? {
+    guard keyUseAdmitted(keyring: self, capability: key, use: .signEd25519)
+    else { return nil }
+    return writeDiceEvidence(
+      key: key.reference, certificates: certificates, transcript: transcript,
+      into: evidence)
+  }
+
   /// Capability-checked form of ML-DSA-65 signing.
   public func signPostQuantum(
     _ message: UnsafeRawBufferPointer, context: UnsafeRawBufferPointer,
