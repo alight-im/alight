@@ -99,7 +99,10 @@ the images through the Swift implementation at their pinned digests and checks
 the namespace, the moved directory's parent, replaced and exchanged file bytes,
 shared clone pages, holes, EOF bytes, selected wide-file pages, branch-visible
 and branch-hidden names, chain-volume contents and deterministic regeneration.
-This is a second writer and corpus inside
+The corpus validation is negative as well as positive: one flipped byte in
+the selected head record, or in the head record of any pinned snapshot, must
+fail authentication, so the retained heads cannot pass as decorative metadata. This is a second writer
+and corpus inside
 the repository, not the third-party reference whose absence the first section
 records.
 

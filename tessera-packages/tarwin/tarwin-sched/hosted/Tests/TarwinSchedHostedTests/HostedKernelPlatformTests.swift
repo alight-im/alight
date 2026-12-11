@@ -46,12 +46,8 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let accountingLanes: UnsafeMutableBufferPointer<CPUTimeLane>
   let processClock: UnsafeMutablePointer<ProcessCPUTime>
   let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
-  let energyRunMemory: UnsafeMutableRawBufferPointer
-  let energyRunBook: SchedulerEnergyRunBook
-  let energyModelCopy: HostedKernelCPUEnergyModelCopy
-  let energyAccountSlots: UnsafeMutableBufferPointer<SchedulerEnergyOwnerAccountSlot>
-  let energyCounterSlots: UnsafeMutableBufferPointer<SchedulerEnergyCounterSlot>
-  let energyOwner: UnsafeMutablePointer<SchedulerEnergyAccountOwner>
+  let energy: HostedKernelEnergyComposition
+  var energyRunBook: SchedulerEnergyRunBook { energy.runBook }
   private let energyLedgerLock = NSLock()
   private var openEnergyAccountStorage: [SchedulerEnergyAccount?] = [nil, nil]
   private let accountingAdvanceLock = NSLock()
@@ -129,7 +125,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     defer { energyLedgerLock.unlock() }
     guard openEnergyAccountStorage.indices.contains(slot) else { return nil }
     if let account = openEnergyAccountStorage[slot] { return account }
-    let account = energyOwner.pointee.openProcess(at: slot)
+    let account = energy.withAccountOwner { $0.openProcess(at: slot) }
     openEnergyAccountStorage[slot] = account
     return account
   }
@@ -140,7 +136,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     guard openEnergyAccountStorage.indices.contains(slot),
       let account = openEnergyAccountStorage[slot]
     else { return nil }
-    return energyOwner.pointee.sample(account, at: now)
+    return energy.withAccountOwner { $0.sample(account, at: now) }
   }
 
   private static func require<T>(_ value: T?, _ fact: String) -> T {
@@ -223,65 +219,13 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
         to: ThreadCPUTime(id: UInt64(index), process: 1)!)
     }
 
-    let energyBytes = Self.require(
-      SchedulerEnergyRunBook.byteCount(accountCount: 2, cpuCount: machine.cpuCount),
-      "the fixed energy run-book size is valid")
-    energyRunMemory = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: energyBytes, alignment: 64)
-    energyRunMemory.initializeMemory(as: UInt8.self, repeating: 0)
-    energyRunBook = Self.require(
-      SchedulerEnergyRunBook(
-        id: 91, memory: energyRunMemory,
-        accountCount: 2, cpuCount: machine.cpuCount),
-      "the fixed energy run book is valid")
-
-    let schedulerEnergyPoints = [
-      Self.require(
-        SchedulerCPUEnergyPoint(frequencyHz: 600, powerMicrowatts: 300),
-        "the first CPU's slow scheduler energy point is valid"),
-      Self.require(
-        SchedulerCPUEnergyPoint(frequencyHz: 1_200, powerMicrowatts: 600),
-        "the first CPU's fast scheduler energy point is valid"),
-      Self.require(
-        SchedulerCPUEnergyPoint(frequencyHz: 600, powerMicrowatts: 300),
-        "the second CPU's slow scheduler energy point is valid"),
-      Self.require(
-        SchedulerCPUEnergyPoint(frequencyHz: 1_200, powerMicrowatts: 600),
-        "the second CPU's fast scheduler energy point is valid"),
-    ]
-    let schedulerEnergyRanges = [
-      SchedulerCPUEnergyRange(offset: 0, count: 2),
-      SchedulerCPUEnergyRange(offset: 2, count: 2),
-    ]
-    energyModelCopy = schedulerEnergyPoints.withUnsafeBufferPointer { pointBuffer in
-      schedulerEnergyRanges.withUnsafeBufferPointer { rangeBuffer in
-        guard let source = unsafe SchedulerCPUEnergyAccountingModel(
-          points: pointBuffer, ranges: rangeBuffer),
-          let copy = HostedKernelCPUEnergyModelCopy.pinCopy(of: source)
-        else { preconditionFailure("the fixed pinned CPU energy model is valid") }
-        return copy
-      }
-    }
-
-    energyAccountSlots = UnsafeMutableBufferPointer<SchedulerEnergyOwnerAccountSlot>.allocate(capacity: 2)
-    energyAccountSlots.initialize(repeating: SchedulerEnergyOwnerAccountSlot())
-    energyCounterSlots = UnsafeMutableBufferPointer<SchedulerEnergyCounterSlot>.allocate(capacity: 1)
-    energyCounterSlots.initialize(repeating: SchedulerEnergyCounterSlot())
-    let ownerStorage = UnsafeMutablePointer<SchedulerEnergyAccountOwner>.allocate(capacity: 1)
-    guard let owner = SchedulerEnergyAccountOwner(
-      id: 91, accounts: energyAccountSlots, counters: energyCounterSlots,
-      runs: energyRunBook)
-    else { preconditionFailure("the fixed process-energy owner is valid") }
-    ownerStorage.initialize(to: owner)
-    energyOwner = ownerStorage
+    energy = Self.require(
+      HostedKernelEnergyComposition.pin(
+        id: 91, accountCapacity: 2, counterCapacity: 1, tables: tables),
+      "the fixed process-energy composition is valid")
   }
 
   deinit {
-    energyOwner.deinitialize(count: 1)
-    energyOwner.deallocate()
-    energyCounterSlots.deallocate()
-    energyAccountSlots.deallocate()
-    energyRunMemory.deallocate()
     for index in 1..<records.count {
       threadClocks.advanced(by: index).deinitialize(count: 1)
     }
@@ -390,7 +334,7 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
   }
 
   static func energyModels() -> SchedulerCPUEnergyAccountingModel? {
-    fixture.energyModelCopy.model
+    fixture.energy.model
   }
 
   static func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? {

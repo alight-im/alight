@@ -305,6 +305,50 @@ public final class HostedKernelSchedulerTables: @unchecked Sendable {
     wakeStateStorage.deallocate()
   }
 
+  /// CPUs described by the pinned hosted scheduler tables.
+  public var cpuCount: Int { capacityModels.count }
+
+  /// Flattened normalized performance states the same tables contribute to
+  /// process-energy accounting. CPUs of one hosted cluster may share input
+  /// state storage here; the accounting builder still writes one compact
+  /// output table per CPU so later per-CPU corrections cannot rewrite another
+  /// CPU's certified evidence.
+  public var energyAccountingPointCount: Int {
+    var count = 0
+    for cpu in 0..<wakeCPUStorage.count {
+      count += Int(wakeCPUStorage[cpu].states.count)
+    }
+    return count
+  }
+
+  /// Build the exact section 26.5 accounting form of the pinned normalized
+  /// performance-state tables. The input is the same hosted operating-point
+  /// evidence already validated for frequency and wake placement, not a second
+  /// machine description that could drift from it. Output storage is caller
+  /// pinned and follows the fail-closed contract of
+  /// `buildSchedulerCPUEnergyAccountingModel`.
+  // Invariant: `wakeCPUStorage` and `wakeStateStorage` are pinned for the
+  // lifetime of this object. The temporary CPU-input array is boot-time
+  // indexing only; the state bytes read by the builder remain the pinned
+  // table storage.
+  @_semantics("tarwin.context.any")
+  public func buildEnergyAccountingModel(
+    points: UnsafeMutableBufferPointer<SchedulerCPUEnergyPoint>,
+    ranges: UnsafeMutableBufferPointer<SchedulerCPUEnergyRange>
+  ) -> SchedulerEnergyAccountingBuild {
+    var cpus: [PerformanceCPUInput] = []
+    cpus.reserveCapacity(wakeCPUStorage.count)
+    for cpu in 0..<wakeCPUStorage.count {
+      cpus.append(PerformanceCPUInput(
+        cluster: cpuClusters[cpu], states: wakeCPUStorage[cpu].states))
+    }
+    return cpus.withUnsafeBufferPointer { inputs in
+      buildSchedulerCPUEnergyAccountingModel(
+        cpus: inputs, normalizedStates: UnsafeBufferPointer(wakeStateStorage),
+        points: points, ranges: ranges)
+    }
+  }
+
   /// One cluster's pinned operating points and this composition's boost
   /// policy, or nil for a cluster the machine does not have.
   public func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? {

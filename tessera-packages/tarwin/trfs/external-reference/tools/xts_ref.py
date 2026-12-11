@@ -288,6 +288,33 @@ def cmd_write_corpus(a):
             del image
         except trfs_ref.Damage as damage:
             raise SystemExit(f"{row['name']}: {damage}")
+        # Validation must be negative as well as positive: one flipped byte
+        # in the selected head record always breaks the head's own backward
+        # authentication, whatever else the image carries.
+        probe = trfs_ref.Image(data)
+        head_sector = trfs_ref.anchors(probe)[2][0]
+        damaged = bytearray(data)
+        damaged[head_sector * SECTOR] ^= 1
+        try:
+            trfs_ref.check_image(bytes(damaged), row["root"], retained_refs=retained)
+        except trfs_ref.Damage:
+            pass
+        else:
+            raise SystemExit(f"{row['name']}: a corrupted head record still authenticated")
+        # A retained head is boot evidence, not decoration: damaging the head
+        # record of any pinned snapshot must fail validation even when that
+        # chain is outside the head the last anchor selects.  The pinned
+        # head's own sector is certain to sit on the retained chain, so one
+        # flipped byte there always reaches the authentication.
+        for sector, digest in retained:
+            damaged = bytearray(data)
+            damaged[sector * SECTOR] ^= 1
+            try:
+                trfs_ref.check_image(bytes(damaged), row["root"], retained_refs=[(sector, digest)])
+            except trfs_ref.Damage:
+                continue
+            raise SystemExit(
+                f"{row['name']}: a corrupted pinned head at sector {sector} still authenticated")
         row["generation"] = generation
         row["tail"] = tail
         row["records"] = len(records)
