@@ -1249,10 +1249,11 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
     }
     let step = unsafe memory.pointee.reclaimStep(
       device: device, compressionColdThreshold: compressionColdThreshold,
-      swapColdThreshold: swapColdThreshold, translations: host.translations
-    ) { device, pasid, base, size in
-      host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
-    }
+      swapColdThreshold: swapColdThreshold, translations: host.translations,
+      director: host.virtFaultDirector,
+      invalidateDevice: { device, pasid, base, size in
+        host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      })
     // A page that was compressed, swapped or purged changed the footprint
     // of the processes that map it.
     unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in

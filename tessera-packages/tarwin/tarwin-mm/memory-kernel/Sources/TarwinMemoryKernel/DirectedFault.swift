@@ -84,6 +84,32 @@ private func pageFaultDisposition(
 }
 
 extension KernelMemorySpace {
+  /// Merge the upgraded pager lease's authority into the backing ledger after
+  /// a same-identity shared-file write upgrade. The ledger deliberately makes
+  /// lease authority monotonic while an epoch is open, but a same-identity
+  /// completion reuses the fault's begin-time admission rather than opening
+  /// another one; without this serialized evidence merge the epoch still
+  /// holds the pre-upgrade read-only lease and writable publication fails
+  /// closed. The temporary admission is withdrawn immediately: opening the
+  /// record is the ledger's only authority-merge edge, not an extra consumer.
+  @_semantics("tarwin.context.any")
+  private func refreshUpgradedFileLeaseAuthority(
+    object: MemoryObjectHandle, page: Int, backing: VirtBackingIdentity,
+    director: borrowing VirtFaultDirector
+  ) {
+    guard let current = unsafe composition.pointee.objects.backingIdentity(of: object, page: page),
+      current.storage == .fileLease
+    else { return }
+    let lease = VirtPagerLease(
+      token: current.leaseToken, physical: current.leasePhysical,
+      write: current.leaseWritable, dirty: current.leaseDirty)
+    guard lease.write,
+      let admission = director.handoffs.openForPublication(
+        backing, kind: .fileShared, lease: lease)
+    else { return }
+    _ = director.handoffs.withdrawAdmission(admission)
+  }
+
   /// Resolve one CPU fault through the virt fault director and publish the
   /// resulting translation. `translations` must be the raw CPU translation
   /// owner, not the reverse-index decorator: the director itself reserves,
@@ -243,11 +269,22 @@ extension KernelMemorySpace {
           guard let advance else {
             return fault.origin == .user ? .exception(failure) : .copyFault(failure)
           }
+          if operation == .pagerWriteUpgrade,
+            case .publish(let finalBacking, _) = advance.step
+          {
+            refreshUpgradedFileLeaseAuthority(
+              object: object, page: identity.page, backing: finalBacking, director: director)
+          }
           // A completed storage handoff is release evidence owned by this
           // integration. File leases are returned to the pager only now;
           // anonymous frames need no release operation because the memory
           // object resolution has already retargeted or freed their slots.
-          if let lease = advance.handoff?.lease,
+          // A private-file copy is the one exception: the object layer's
+          // privatize operation copies the lease and releases that exact
+          // lease reference as part of replacement. The handoff's record of
+          // it is epoch evidence only here; unpinning it again would drop one
+          // pager reference twice.
+          if let lease = advance.handoff?.lease, operation != .copyPrivateFile,
             let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage
           {
             unpin(lease.token, lease.dirty)
@@ -442,7 +479,16 @@ extension KernelMemorySpace {
           guard let advance else {
             return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false)
           }
-          if let lease = advance.handoff?.lease,
+          if operation == .pagerWriteUpgrade,
+            case .publish(let finalBacking, _) = advance.step
+          {
+            refreshUpgradedFileLeaseAuthority(
+              object: object, page: identity.page, backing: finalBacking, director: director)
+          }
+          // As on the CPU edge, a private-file copy's lease release is the
+          // object layer's privatize operation itself; the completed handoff
+          // must not release that same pager reference a second time.
+          if let lease = advance.handoff?.lease, operation != .copyPrivateFile,
             let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage
           {
             unpin(lease.token, lease.dirty)

@@ -1,4 +1,5 @@
 import TarwinMM
+import TarwinMMVirt
 
 /// The memory object space's answer to one platform memory-health
 /// disposition (Tarwin section 18.5). The health monitor owns error counting
@@ -56,8 +57,11 @@ extension KernelMemorySpace {
   /// halves of the conversion. For `.terminateUserMappings`, `victims` must
   /// have one slot per address-space slot because exact uncorrectable-error
   /// victim collection cannot allocate; passive and correctable actions do
-  /// not consume the storage. Revocation and termination callbacks have the
-  /// same contracts as the two
+  /// not consume the storage. In a directed translation composition,
+  /// `director` is the same pinned fault director used by publication; each
+  /// evacuation or retirement revocation retires its reverse-index consumers
+  /// inside this memory-owner operation. Revocation and termination callbacks
+  /// have the same contracts as the two
   /// underlying operations: device invalidation happens before backing
   /// mutation, while process termination runs only after the memory lock has
   /// been released.
@@ -74,6 +78,7 @@ extension KernelMemorySpace {
     _ action: PageErrorAction,
     frame: Int, physicalPage: UInt64,
     victims: UnsafeMutableBufferPointer<UInt64>, translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
     terminateVictim: (UInt64, UInt64) -> Bool
   ) -> KernelMemoryErrorDisposition? {
@@ -90,14 +95,15 @@ extension KernelMemorySpace {
       return .kernelPanicRequired
     case .evacuate:
       guard let moved = evacuateResidentFrameForRetirement(
-        frame, translations: translations, invalidateDevice: invalidateDevice)
+        frame, translations: translations, director: director,
+        invalidateDevice: invalidateDevice)
       else { return nil }
       return .evacuation(moved)
     case .terminateUserMappings:
       guard let retired = unsafe retireUncorrectableUserFrame(
         frame, physicalPage: physicalPage,
         victims: victims, translations: translations,
-        invalidateDevice: invalidateDevice,
+        director: director, invalidateDevice: invalidateDevice,
         terminateVictim: terminateVictim)
       else { return nil }
       return .userRetirement(retired)

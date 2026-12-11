@@ -182,12 +182,18 @@ extension KernelMemoryContext: MemoryCallContext {
     guard size != 0, base <= UInt64.max - size, base % page == 0, size % page == 0 else {
       return false
     }
-    return unsafe space.pointee.revokeRangeTranslations(
+    let revoked = unsafe space.pointee.revokeRangeTranslations(
       slot: map, base: base, size: size, revocation: revocation,
       translations: calls.machine.translations
     ) { device, pasid, base, size in
       calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
     }
+    if revoked, let director = unsafe calls.machine.virtFaultDirector {
+      unsafe space.pointee.noteRangeTranslationsRevoked(
+        slot: map, base: base, size: size, revocation: revocation,
+        director: director.pointee)
+    }
+    return revoked
   }
 
   /// The object-range revocation edge used before backing copy,
@@ -207,10 +213,11 @@ extension KernelMemoryContext: MemoryCallContext {
     else { return false }
     return unsafe space.pointee.revokeTranslations(
       revocation, of: object, pageRange: Int(offset / page)..<Int((offset + length) / page),
-      translations: calls.machine.translations
-    ) { device, pasid, base, size in
-      calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
-    }
+      translations: calls.machine.translations,
+      director: calls.machine.virtFaultDirector,
+      invalidateDevice: { device, pasid, base, size in
+        calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      })
   }
 
   /// Revoke write authority alone through the joint CPU/device object-range
@@ -230,6 +237,7 @@ extension KernelMemoryContext: MemoryCallContext {
     guard
       unsafe space.pointee.revokeTranslations(
         .all, of: object, pageRange: pageRange, translations: calls.machine.translations,
+        director: calls.machine.virtFaultDirector,
         invalidateDevice: { device, pasid, base, size in
           calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
         })
@@ -254,6 +262,7 @@ extension KernelMemoryContext: MemoryCallContext {
           unsafe !space.pointee.revokeTranslations(
             .all, of: object, pageRange: page..<page + 1,
             translations: calls.machine.translations,
+            director: calls.machine.virtFaultDirector,
             invalidateDevice: { device, pasid, base, size in
               calls.machine.invalidateDeviceTranslations(
                 device: device, pasid: pasid, base: base, size: size)

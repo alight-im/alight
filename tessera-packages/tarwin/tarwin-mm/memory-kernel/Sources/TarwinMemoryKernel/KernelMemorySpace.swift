@@ -1023,7 +1023,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// Take translations of the frames behind `pageRange` of `object` out of
   /// every address space, through every object that shares those frames
   /// (section 13.6), and out of every device bound to such an address
-  /// space's tables (section 13.12). The work is the address spaces that
+  /// space's tables (section 13.12). When `director` is supplied, each
+  /// successful mapping edit also drops or narrows the exact directed
+  /// reverse-index consumers before the backing mutation that called here.
+  /// The work is the address spaces that
   /// map those objects and, in each, the mappings of the object: never
   /// every address space. False when some table or device invalidation
   /// refused; translations already revoked stay revoked, which only costs
@@ -1034,6 +1037,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   public func revokeTranslations<T: KernelAddressTranslations>(
     _ revocation: TranslationRevocation, of object: MemoryObjectHandle, pageRange: Range<Int>,
     translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> Bool {
     var complete = true
@@ -1050,7 +1054,13 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
             let done = revokeRangeTranslations(
               slot: slot, base: base, size: size, revocation: revocation,
               translations: translations, invalidateDevice: invalidateDevice)
-            if !done { complete = false }
+            if done, let director {
+              unsafe noteRangeTranslationsRevoked(
+                slot: slot, base: base, size: size, revocation: revocation,
+                director: director.pointee)
+            } else if !done {
+              complete = false
+            }
           }
         }
         at = shares[at].objectNext
@@ -1162,23 +1172,27 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   @_semantics("tarwin.context.sleepable")
   public func reclaimStep<T: KernelAddressTranslations>(
     device: SwapDeviceClass, coldThreshold: UInt8, translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ReclaimMechanism? {
     reclaimStep(
       device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
-      translations: translations, invalidateDevice: invalidateDevice)
+      translations: translations, director: director, invalidateDevice: invalidateDevice)
   }
 
   /// The translating composition's step with the exact age boundaries of
   /// resident compression and compressed-block swap. Compression coldness is
   /// not swap coldness: section 13.7 writes out only the coldest compressed
   /// segments, so giving both mechanisms the compression boundary would
-  /// write memory out long before its policy class.
+  /// write memory out long before its policy class. When `director` is
+  /// supplied, every translation the step withdraws retires its directed
+  /// reverse-index consumer inside the same serialized reclaim operation.
   // Invariant: as for the uniform-threshold step above.
   @_semantics("tarwin.context.sleepable")
   public func reclaimStep<T: KernelAddressTranslations>(
     device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8,
     translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ReclaimMechanism? {
     let step: ReclaimMechanism?? = serialized {
@@ -1189,7 +1203,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         object, pages in
         revokeTranslations(
           .all, of: object, pageRange: pages, translations: translations,
-          invalidateDevice: invalidateDevice)
+          director: director, invalidateDevice: invalidateDevice)
       }
     }
     return step ?? nil
@@ -1215,6 +1229,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   @_semantics("tarwin.context.sleepable")
   public func evacuateResidentFrameForRetirement<T: KernelAddressTranslations>(
     _ frame: Int, translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ResidentFrameEvacuation? {
     let result: ResidentFrameEvacuation?? = serialized {
@@ -1222,7 +1237,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         object, pages in
         revokeTranslations(
           .all, of: object, pageRange: pages, translations: translations,
-          invalidateDevice: invalidateDevice)
+          director: director, invalidateDevice: invalidateDevice)
       }
     }
     return result ?? nil
@@ -1303,6 +1318,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   public func retireUncorrectableUserFrame<T: KernelAddressTranslations>(
     _ frame: Int, physicalPage: UInt64,
     victims: UnsafeMutableBufferPointer<UInt64>, translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
     terminateVictim: (UInt64, UInt64) -> Bool
   ) -> KernelMemoryErrorRetirement? {
@@ -1316,7 +1332,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         revokeTranslations: { object, pages in
           revokeTranslations(
             .all, of: object, pageRange: pages, translations: translations,
-            invalidateDevice: invalidateDevice)
+            director: director, invalidateDevice: invalidateDevice)
         },
         visitOwner: { object, page in
           unsafe noteMemoryErrorVictims(
@@ -1363,6 +1379,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// pinned frames, so a page that shares its frame with a snapshot gets a
   /// frame of its own; the translations of the frame it leaves go out of
   /// every address space first, and the next fault publishes the pinned one.
+  /// A directed composition passes its pinned director so those removals
+  /// retire the same reverse-index consumers in the memory-owner operation.
   /// False when the pin is refused, the tables refuse, or the caller is not
   /// a thread that may sleep; nothing is pinned then. The work is the pages
   /// pinned and the address spaces that map the ones copied.
@@ -1371,6 +1389,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   @_semantics("tarwin.context.sleepable")
   public func pinObject<T: KernelAddressTranslations>(
     _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> Bool {
     let pinned: Bool? = serialized {
@@ -1379,7 +1398,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         if unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
           !revokeTranslations(
             .all, of: object, pageRange: page..<page + 1, translations: translations,
-            invalidateDevice: invalidateDevice)
+            director: director, invalidateDevice: invalidateDevice)
         {
           return false
         }

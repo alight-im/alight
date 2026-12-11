@@ -1,6 +1,8 @@
+import TarwinABI
 import TarwinMM
 import TarwinMMVirt
-import TarwinMemoryKernel
+import TarwinObject
+@testable import TarwinMemoryKernel
 import TarwinSyscall
 import XCTest
 
@@ -108,22 +110,106 @@ final class DirectedFaultTests: XCTestCase {
     return host.composition.pointee.objects.faultBacking(mapped.object, page: mapped.page)
   }
 
-  private func reclaim(_ host: Host) -> ReclaimMechanism? {
+  private func reclaim(
+    _ host: Host, director: UnsafePointer<VirtFaultDirector>? = nil
+  ) -> ReclaimMechanism? {
     host.memory.pointee.reclaimStep(
       device: .laptop, coldThreshold: .max, translations: host.translations,
+      director: director,
       invalidateDevice: { device, pasid, base, size in
         host.machine().invalidateDeviceTranslations(
           device: device, pasid: pasid, base: base, size: size)
       })
   }
 
+  /// Create a one-page file object bound to a pager object identity. The
+  /// memory call layer's File-handle acquisition is intentionally outside
+  /// this fixture; these tests exercise the memory owner's directed fault,
+  /// pager-lease completion and translation publication edges directly.
+  private func createFileObject(_ host: Host, object: UInt64 = 77, bytes: [UInt8])
+    -> MemoryObjectHandle?
+  {
+    let created: MemoryObjectHandle?? = host.memory.pointee.serialized {
+      host.composition.pointee.objects.create(
+        kind: .file, pages: 1, fileObject: object, fileSize: UInt64(bytes.count))
+    }
+    return created ?? nil
+  }
+
+  /// Clone a file object as a private file mapping does.
+  private func cloneObject(_ host: Host, _ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    let cloned: MemoryObjectHandle?? = host.memory.pointee.serialized {
+      host.composition.pointee.objects.clone(object)
+    }
+    return cloned ?? nil
+  }
+
+  /// Map one object directly in the client's address space with exact rights.
+  private func mapObjectDirect(
+    _ host: Host, _ client: Client, _ object: MemoryObjectHandle, at address: UInt64,
+    protection: MemoryProtection, writeRight: Bool, options: UInt32 = 0
+  ) -> Bool {
+    guard let name = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: name)
+    else { return false }
+    let placed: UInt64?? = host.memory.pointee.serialized {
+      host.memory.pointee.withAddressSpace(slot) {
+        $0.map(
+          space: host.composition.pointee.objects, object: object, objectOffset: 0,
+          size: Host.pageSize, fixedBase: nil, dynamicBase: address,
+          protection: protection, writeRight: writeRight, executeRight: false, options: options)
+      }
+    }
+    return (placed ?? nil) == address
+  }
+
+  /// Read one byte through the backing-transparent object operation.
+  private func readObjectByte(_ host: Host, _ object: MemoryObjectHandle, offset: Int) -> UInt8? {
+    var byte: UInt8 = 0
+    let read: Bool?? = withUnsafeMutableBytes(of: &byte) { buffer in
+      host.memory.pointee.serialized {
+        host.composition.pointee.readObject(object, offset: offset, into: buffer)
+      }
+    }
+    guard (read ?? nil) == true else { return nil }
+    return byte
+  }
+
+  /// Load or store one byte at the host memory a published translation names.
+  /// Object frames use the fixture's artificial frame physical base; pager
+  /// leases are already genuine host allocation addresses.
+  private func translatedBytePointer(_ host: Host, _ leaf: TranslationLeaf, offset: Int)
+    -> UnsafeMutableRawPointer?
+  {
+    let physical = leaf.physical + UInt64(offset)
+    if physical >= Host.frameBase,
+      physical < Host.frameBase + UInt64(host.frameBytes.count)
+    {
+      return host.frameBytes.baseAddress?.advanced(by: Int(physical - Host.frameBase))
+    }
+    return UnsafeMutableRawPointer(bitPattern: UInt(physical))
+  }
+
+  private func storeTranslatedByte(_ host: Host, _ leaf: TranslationLeaf, offset: Int, _ byte: UInt8) {
+    guard let pointer = translatedBytePointer(host, leaf, offset: offset) else {
+      return XCTFail("published physical address is not host memory")
+    }
+    pointer.storeBytes(of: byte, as: UInt8.self)
+  }
+
+  private func loadTranslatedByte(_ host: Host, _ leaf: TranslationLeaf, offset: Int) -> UInt8? {
+    translatedBytePointer(host, leaf, offset: offset)?.load(as: UInt8.self)
+  }
+
   /// Compress the one mapped anonymous page through the memory owner's real
   /// reclamation path. The loop is bounded by reclamation evidence rather
   /// than by a guessed aging count: every step must either move the page or
   /// report exhaustion.
-  private func compressResidentPage(_ host: Host, _ client: Client) -> Bool {
+  private func compressResidentPage(
+    _ host: Host, _ client: Client, director: UnsafePointer<VirtFaultDirector>? = nil
+  ) -> Bool {
     for _ in 0..<8 where backing(host, client) == .resident {
-      guard let step = reclaim(host), step != .exhausted else { return false }
+      guard let step = reclaim(host, director: director), step != .exhausted else { return false }
     }
     return backing(host, client) == .compressed
   }
@@ -243,6 +329,351 @@ final class DirectedFaultTests: XCTestCase {
         host.translationLookup(client.process, extentBase + UInt64(index) * page)?.size,
         large, "page \(index) is not covered by one large directed translation")
     }
+  }
+
+  /// A file hole is file content, never a demand-zero page. Without pager
+  /// binding the directed fault is a backing failure and publishes nothing.
+  func testDirectedFileFaultWithoutPagerNeverFabricatesZeroes() {
+    let host = Host()
+    guard let file = createFileObject(host, bytes: [UInt8](repeating: 0x5a, count: 4096))
+    else { return XCTFail("file object") }
+    let client = Client(host)
+    XCTAssertTrue(
+      mapObjectDirect(host, client, file, at: base, protection: .read, writeRight: false))
+
+    withDirectedFaultDirector { director in
+      guard case .exception(let failure) = directed(host, client, base, .read, director: director)
+      else { return XCTFail("a file fault without a pager must not resume") }
+      XCTAssertEqual(failure.kind, .backingFailure)
+    }
+    XCTAssertNil(host.translation(client.process, base))
+  }
+
+  /// The pager receives the file's exact valid-byte count. A read translation
+  /// of a short final page still covers the whole page, with every byte after
+  /// EOF zero-filled by the pager before publication.
+  func testDirectedFileReadPublishesZeroFilledTail() {
+    var fileBytes = [UInt8](repeating: 0, count: 17)
+    for index in fileBytes.indices { fileBytes[index] = UInt8(0x40 + index) }
+    let pager = TestFilePager(object: 77, bytes: fileBytes)
+    let host = Host(filePager: pager)
+    guard let file = createFileObject(host, bytes: fileBytes) else {
+      return XCTFail("file object")
+    }
+    let client = Client(host)
+    XCTAssertTrue(
+      mapObjectDirect(host, client, file, at: base, protection: .read, writeRight: false))
+
+    withDirectedFaultDirector { director in
+      XCTAssertEqual(directed(host, client, base, .read, director: director), .resume)
+    }
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("directed short-file read published no translation")
+    }
+    XCTAssertEqual(loadTranslatedByte(host, leaf, offset: 0), 0x40)
+    XCTAssertEqual(loadTranslatedByte(host, leaf, offset: 16), 0x50)
+    XCTAssertEqual(loadTranslatedByte(host, leaf, offset: 17), 0)
+    XCTAssertEqual(loadTranslatedByte(host, leaf, offset: 4095), 0)
+  }
+
+  /// Cache-policy mutation is the object-range edge: it scans every frame
+  /// sharer and mapping rather than only the caller's virtual range. The same
+  /// directed machine property must therefore retire the reverse-index
+  /// relation with the object operation before the caching attribute changes.
+  func testDirectedCachePolicyObjectRevocationDropsReverseRelation() {
+    let host = Host()
+    host.entitlements = TarwinEntitlement.driver
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        host.faultDirector = directorPointer
+        defer { host.faultDirector = nil }
+        XCTAssertEqual(directed(host, client, base, .write, director: director), .resume)
+        XCTAssertEqual(director.shares.activeCount(), 1)
+
+        XCTAssertEqual(
+          client.memory.call(TarwinCall.memorySetCachePolicy, [object, 1]).status, 0)
+
+        XCTAssertEqual(director.shares.activeCount(), 0)
+        XCTAssertNil(host.translation(client.process, base))
+        XCTAssertEqual(directed(host, client, base, .read, director: director), .resume)
+        XCTAssertEqual(director.shares.activeCount(), 1)
+        XCTAssertEqual(host.translation(client.process, base)?.cachePolicy, .writeCombining)
+      }
+    }
+  }
+
+  /// The legacy reclamation fallback is still a possible composition when no
+  /// measured pressure pass owns the ladder. In a directed composition its
+  /// compression revocation is the same memory-owner operation as the backing
+  /// move, so the reverse-index consumer of the compressed frame leaves with
+  /// the translation rather than making the storage handoff permanently
+  /// unready.
+  func testDirectedLegacyReclaimDropsReverseRelation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        XCTAssertEqual(directed(host, client, base, .write, director: director), .resume)
+        XCTAssertEqual(director.shares.activeCount(), 1)
+
+        XCTAssertTrue(compressResidentPage(host, client, director: directorPointer))
+
+        XCTAssertEqual(director.shares.activeCount(), 0)
+        XCTAssertNil(host.translation(client.process, base))
+        XCTAssertEqual(backing(host, client), .compressed)
+      }
+    }
+  }
+
+  /// Decommit is the caller-range object mutation edge: the memory call first
+  /// withdraws the translation through the exact caller range and only then
+  /// releases the resident backing. The same directed machine property must
+  /// retire the reverse-index consumer before the backing becomes demand-zero
+  /// again; otherwise fixed handoff storage would count a consumer for backing
+  /// the object no longer owns.
+  func testDirectedDecommitDropsReverseRelationBeforeBackingRelease() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        host.faultDirector = directorPointer
+        defer { host.faultDirector = nil }
+        XCTAssertEqual(directed(host, client, base, .write, director: director), .resume)
+        XCTAssertEqual(director.shares.activeCount(), 1)
+        XCTAssertEqual(backing(host, client), .resident)
+
+        XCTAssertEqual(client.memory.call(TarwinCall.memoryDecommit, [base, page]).status, 0)
+
+        XCTAssertEqual(director.shares.activeCount(), 0)
+        XCTAssertNil(host.translation(client.process, base))
+        XCTAssertEqual(backing(host, client), .demandZero)
+      }
+    }
+  }
+
+  /// Uncorrectable memory-error retirement is another object-range
+  /// revocation outside the fault machine. The platform health path may run
+  /// after the original faulting context is gone, so the translation owner
+  /// must carry the director with the memory operation itself rather than
+  /// depending on fault-machine state. The poisoned backing's consumer leaves
+  /// the reverse index with the CPU translation before victim termination is
+  /// reported.
+  func testDirectedUncorrectableMemoryErrorDropsReverseRelation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        XCTAssertEqual(directed(host, client, base, .write, director: director), .resume)
+        XCTAssertEqual(director.shares.activeCount(), 1)
+        guard let leaf = host.translation(client.process, base) else {
+          return XCTFail("the directed fault did not publish the frame being retired")
+        }
+        let frame = Int((leaf.physical - Host.frameBase) / Host.pageSize)
+        var victimStorage = [UInt64](repeating: 0, count: 4)
+        var terminated = 0
+
+        let retirement = victimStorage.withUnsafeMutableBufferPointer { victims in
+          host.memory.pointee.retireUncorrectableUserFrame(
+            frame, physicalPage: leaf.physical,
+            victims: victims, translations: host.translations,
+            director: directorPointer,
+            invalidateDevice: { device, pasid, base, size in
+              host.machine().invalidateDeviceTranslations(
+                device: device, pasid: pasid, base: base, size: size)
+            },
+            terminateVictim: { _, _ in
+              terminated += 1
+              return true
+            })
+        }
+
+        guard case .retired? = retirement else {
+          return XCTFail("the user frame was not retired")
+        }
+        XCTAssertEqual(terminated, 1)
+        XCTAssertEqual(director.shares.activeCount(), 0)
+        XCTAssertNil(host.translation(client.process, base))
+      }
+    }
+  }
+
+  /// Unmap is memory-owner revocation outside the fault machine. After the
+  /// shared table edit and device invalidation complete, the same serialized
+  /// operation must drop the device consumer and its CPU companion from the
+  /// director; otherwise fixed backing-consumer storage would keep counting
+  /// translations whose range no longer exists.
+  func testDirectedUnmapDropsDeviceAndCPUReverseRelations() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      host.memory.pointee.bindDeviceMemory(device: 9, pasid: 4, ofAddressSpace: map) != nil
+    else { return XCTFail("bind") }
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        host.faultDirector = directorPointer
+        defer { host.faultDirector = nil }
+        let attempt = directedDevice(
+          host, process: map, address: base, write: true, director: director)
+        XCTAssertEqual(attempt?.resolution, .mapWritable)
+        XCTAssertEqual(director.shares.activeCount(), 2)
+
+        XCTAssertEqual(client.unmap(base, pages: 1), 0)
+
+        XCTAssertEqual(director.shares.activeCount(), 0)
+        XCTAssertNil(host.translation(client.process, base))
+      }
+    }
+  }
+
+  /// Scoped protection revocation is authority narrowing, not translation
+  /// removal: the read translation remains indexed as a backing consumer,
+  /// while its write count is withdrawn exactly. A later storage mutation
+  /// can therefore reason about the authority the consumer really retains.
+  func testDirectedProtectWriteNarrowsReverseIndexAuthority() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        host.faultDirector = directorPointer
+        defer { host.faultDirector = nil }
+        XCTAssertEqual(directed(host, client, base, .write, director: director), .resume)
+        guard let map = client.process.pointee.initialMap,
+          let mapped = host.memory.pointee.mappedPage(at: base, in: map),
+          let backing = host.composition.pointee.objects.backingIdentity(
+            of: mapped.object, page: mapped.page)
+        else { return XCTFail("directed backing identity") }
+        let identity = virtBackingIdentity(of: backing, object: mapped.object, page: mapped.page)
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.consumers, 1)
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.writeConsumers, 1)
+
+        XCTAssertEqual(
+          client.memory.call(TarwinCall.memoryProtect, [base, page, Client.read]).status, 0)
+
+        XCTAssertEqual(director.shares.activeCount(), 1)
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.consumers, 1)
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.writeConsumers, 0)
+        XCTAssertEqual(host.translation(client.process, base)?.writable, false)
+      }
+    }
+  }
+
+  /// MM-246 for a shared file page: the read fault's lease is the backing
+  /// the reverse index admits; the later write fault atomically upgrades
+  /// that same pager lease, keeps its frame identity and publishes writable
+  /// authority only after the backing completion has proved the upgrade.
+  func testDirectedSharedFileWriteUpgradesTheSameLease() {
+    var fileBytes = [UInt8](repeating: 0, count: 4096)
+    fileBytes[0] = 0x42
+    let pager = TestFilePager(object: 77, bytes: fileBytes)
+    let host = Host(filePager: pager)
+    guard let file = createFileObject(host, bytes: fileBytes) else {
+      return XCTFail("file object")
+    }
+    let client = Client(host)
+    XCTAssertTrue(
+      mapObjectDirect(
+        host, client, file, at: base, protection: .readWrite, writeRight: true))
+
+    var readPhysical: UInt64 = 0
+    withDirectedFaultDirector { director in
+      XCTAssertEqual(directed(host, client, base, .read, director: director), .resume)
+      guard let readLeaf = host.translation(client.process, base) else {
+        return XCTFail("directed file read published no translation")
+      }
+      XCTAssertFalse(readLeaf.writable)
+      readPhysical = readLeaf.physical
+      XCTAssertEqual(pager.pins, 1)
+      XCTAssertEqual(pager.upgrades, 0)
+      XCTAssertTrue(pager.unpins.isEmpty)
+
+      XCTAssertEqual(
+        directed(host, client, base, .write, cause: .permission, director: director), .resume)
+      guard let writeLeaf = host.translation(client.process, base) else {
+        return XCTFail("directed file write upgrade published no translation")
+      }
+      XCTAssertTrue(writeLeaf.writable)
+      XCTAssertEqual(writeLeaf.physical, readPhysical)
+      XCTAssertEqual(pager.pins, 1)
+      XCTAssertEqual(pager.upgrades, 1)
+      XCTAssertTrue(pager.unpins.isEmpty)
+    }
+
+    storeTranslatedByte(host, host.translation(client.process, base)!, offset: 0, 0x99)
+    XCTAssertEqual(readObjectByte(host, file, offset: 0), 0x99)
+    let dirty: Bool?? = host.memory.pointee.serialized {
+      host.composition.pointee.objects.backingIdentity(of: file, page: 0)?.leaseDirty
+    }
+    XCTAssertEqual(dirty ?? nil, true)
+  }
+
+  /// MM-246 for a private file mapping: the write fault copies the cache
+  /// page into anonymous memory before publication, revokes the old lease's
+  /// consumers and releases exactly the clean read lease. The writable
+  /// translation names the replacement frame, never the shared cache frame.
+  func testDirectedPrivateFileCopyReplacesTheCacheLease() {
+    var fileBytes = [UInt8](repeating: 0, count: 4096)
+    fileBytes[0] = 0x42
+    let pager = TestFilePager(object: 77, bytes: fileBytes)
+    let host = Host(filePager: pager)
+    guard let file = createFileObject(host, bytes: fileBytes),
+      let privateFile = cloneObject(host, file)
+    else { return XCTFail("private file object") }
+    let client = Client(host)
+    XCTAssertTrue(
+      mapObjectDirect(
+        host, client, privateFile, at: base, protection: .readWrite, writeRight: true,
+        options: UInt32(MemoryCallConstants.mapPrivate)))
+
+    var cachePhysical: UInt64 = 0
+    withDirectedFaultDirector { director in
+      XCTAssertEqual(directed(host, client, base, .read, director: director), .resume)
+      guard let readLeaf = host.translation(client.process, base) else {
+        return XCTFail("directed private file read published no translation")
+      }
+      XCTAssertFalse(readLeaf.writable)
+      cachePhysical = readLeaf.physical
+      XCTAssertEqual(pager.pins, 1)
+      XCTAssertTrue(pager.unpins.isEmpty)
+
+      XCTAssertEqual(
+        directed(host, client, base, .write, cause: .permission, director: director), .resume)
+      guard let writeLeaf = host.translation(client.process, base) else {
+        return XCTFail("directed private file copy published no translation")
+      }
+      XCTAssertTrue(writeLeaf.writable)
+      XCTAssertNotEqual(writeLeaf.physical, cachePhysical)
+      XCTAssertGreaterThanOrEqual(writeLeaf.physical, Host.frameBase)
+      XCTAssertLessThan(writeLeaf.physical, Host.frameBase + 32 * Host.pageSize)
+      XCTAssertEqual(pager.pins, 1)
+      XCTAssertEqual(pager.upgrades, 0)
+      XCTAssertEqual(pager.unpins.count, 1)
+      XCTAssertEqual(pager.unpins.first?.dirty, false)
+    }
+
+    storeTranslatedByte(host, host.translation(client.process, base)!, offset: 0, 0x99)
+    XCTAssertEqual(readObjectByte(host, privateFile, offset: 0), 0x99)
+    XCTAssertEqual(readObjectByte(host, file, offset: 0), 0x42)
+    XCTAssertEqual(pager.byte(object: 77, at: 0), 0x42)
   }
 
   /// Service one directed device request with the test IOMMU's exact joint

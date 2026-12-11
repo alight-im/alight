@@ -6,6 +6,7 @@ import TarwinCallKernel
 import TarwinKernelCalls
 import TarwinMM
 import TarwinMMCalls
+import TarwinMMVirt
 import TarwinMemoryKernel
 import TarwinObject
 import TarwinObjectCalls
@@ -431,6 +432,10 @@ final class Host: @unchecked Sendable {
   private(set) var deviceInvalidations: [(device: UInt64, pasid: UInt32, base: UInt64, size: UInt64)] = []
   /// Whether the machine refuses device translation invalidations.
   var deviceInvalidationFails = false
+  /// The pinned virt fault director while a directed-composition test has
+  /// one live. Production kernels wire the equivalent machine property once;
+  /// the fixture leaves it nil in legacy undirected tests.
+  var faultDirector: UnsafePointer<VirtFaultDirector>? = nil
   var deviceBindingCapacity = 8
   func deviceInvalidationCount() -> Int {
     condition.lock()
@@ -901,6 +906,7 @@ final class Host: @unchecked Sendable {
     func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
     func releaseFileBacking(_ backing: MemoryFileBacking) {}
     var translations: HostTranslations { host.translations }
+    var virtFaultDirector: UnsafePointer<VirtFaultDirector>? { host.faultDirector }
     func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {
       host.record { $0.reportedFootprints[addressSpace] = bytes }
       host.pressureLog.footprintChanged?(addressSpace, bytes)

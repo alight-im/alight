@@ -1,6 +1,7 @@
 import KCore
 import TarwinCallKernel
 import TarwinMM
+import TarwinMMVirt
 import TarwinObject
 
 /// What the Memory calls need of the machine beyond what every call needs:
@@ -48,6 +49,23 @@ public protocol MemoryCallMachine: CallMachine {
   @_semantics("tarwin.context.any")
   var translations: Translations { get }
 
+  /// The pinned section 13.5 fault director when this kernel publishes
+  /// translations through it, or nil in a legacy undirected composition.
+  /// The pointer names machine-owned fixed storage for the duration of the
+  /// memory call. The same raw translation owner must be the one handed to
+  /// directed publication, not a `VirtTranslationReverseIndex` decorator:
+  /// the director already reserves and commits directed publication
+  /// relations, while this property is what lets out-of-fault revocation
+  /// maintain them. Supply it only when `translations`' scoped revocation
+  /// operations preserve access they do not withdraw exactly as their
+  /// contract states: the directed reverse index uses that evidence to keep
+  /// a read consumer indexed after write or execute authority is removed.
+  /// A compatibility translation owner whose scoped operation removes the
+  /// whole translation must remain undirected rather than approximating
+  /// that removal as in-place authority withdrawal.
+  @_semantics("tarwin.context.any")
+  var virtFaultDirector: UnsafePointer<VirtFaultDirector>? { get }
+
   /// The address space that was in `slot` has been taken down; its storage
   /// is the machine's again, and so is the table memory it attached for
   /// that slot (`KernelTranslationSpace.detach`). Called with the memory
@@ -85,6 +103,11 @@ public protocol MemoryCallMachine: CallMachine {
 }
 
 extension MemoryCallMachine {
+  /// Legacy undirected memory compositions carry no fault director. Directed
+  /// integrations override this with their pinned coordinator.
+  @_semantics("tarwin.context.any")
+  public var virtFaultDirector: UnsafePointer<VirtFaultDirector>? { nil }
+
   /// Machines without active memory tagging keep the historical untagged
   /// copy behavior. Compositions with MTE override this hook; no tag state is
   /// guessed from the architecture enumeration alone because MTE is optional
