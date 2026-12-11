@@ -42,6 +42,8 @@ final class HostedKernelFrequencyActuatorTests: XCTestCase {
     let actuator = try XCTUnwrap(
       HostedKernelFrequencyActuator(
         machine: machine, remoteDelayNanoseconds: frequencyRemoteDelay))
+    XCTAssertEqual(actuator.certifiedFrequencyHz(on: 0), 3_000)
+    XCTAssertEqual(actuator.certifiedFrequencyHz(on: 1), 3_000)
 
     let effectiveAt = try XCTUnwrap(machine.run(cpu: 0) {
       actuator.requestFrequency(cluster: 0, hz: 1_000, now: machine.counter())
@@ -49,6 +51,12 @@ final class HostedKernelFrequencyActuatorTests: XCTestCase {
     XCTAssertEqual(effectiveAt, frequencyCounterStart + frequencyTransition)
     XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10)
     XCTAssertEqual(machine.performanceRequest(ofCPU: 1), 10, "one shared register")
+    XCTAssertEqual(
+      actuator.certifiedFrequencyHz(on: 0), 1_000,
+      "the writing CPU's accepted control point is its current certified evidence")
+    XCTAssertEqual(
+      actuator.certifiedFrequencyHz(on: 1), 3_000,
+      "the shared-register member keeps its old evidence until its own drain")
 
     var first: [UInt64] = []
     var second: [UInt64] = []
@@ -68,6 +76,8 @@ final class HostedKernelFrequencyActuatorTests: XCTestCase {
     XCTAssertEqual(
       sharedObservation, [1_000],
       "the other CPU observes the accepted shared frequency on its own pass")
+    XCTAssertEqual(actuator.certifiedFrequencyHz(on: 1), 1_000)
+    XCTAssertEqual(actuator.certifiedFrequencyHz(on: 4), 0)
     XCTAssertEqual(actuator.status(cluster: 0)?.requestedHz, 1_000)
     XCTAssertEqual(actuator.status(cluster: 0)?.pendingCPUs, 0)
   }
@@ -175,7 +185,6 @@ final class HostedKernelFrequencyActuatorTests: XCTestCase {
       actuator.applyPendingFrequency(on: 3) { remote.append($0) }
     })
     XCTAssertEqual(remote, [1_000])
-    let writesBefore = machine.performanceRequestWriteCount(cpu: 3)
 
     // Put CPU 3 through a power-down idle state. Firmware restores its own
     // boot request while the CPU is away; the register still contains the
@@ -188,6 +197,16 @@ final class HostedKernelFrequencyActuatorTests: XCTestCase {
     XCTAssertTrue(machine.installIdleStates([.architectural, deep], cpus: 3..<4))
     nonisolated(unsafe) var idleResult: HostedIdleResult?
     let idleThread = try XCTUnwrap(machine.start(cpu: 3) {
+      // Entering this CPU again reset its register to firmware's boot
+      // value, so make the accepted 1,000 MHz request from the same CPU
+      // context that then enters the power-down state. Draining it before
+      // the stay leaves only the post-invalidation rewrite to report.
+      XCTAssertNotNil(
+        actuator.requestFrequency(cluster: 1, hz: 1_000, now: machine.counter()))
+      var beforeIdle: [UInt64] = []
+      _ = actuator.applyPendingFrequency(on: 3) { beforeIdle.append($0) }
+      XCTAssertEqual(beforeIdle, [1_000])
+      XCTAssertEqual(machine.performanceRequest(ofCPU: 3), 70)
       XCTAssertTrue(machine.armDeadline(machine.counter() + 100))
       idleResult = machine.enterIdleState(1)
     })
@@ -205,13 +224,15 @@ final class HostedKernelFrequencyActuatorTests: XCTestCase {
 
     actuator.invalidate(cpu: 3)
     var rewritten: [UInt64] = []
+    var writesAtApply = UInt64(0)
     let outcome = try XCTUnwrap(machine.run(cpu: 3) {
-      actuator.applyPendingFrequency(on: 3) { rewritten.append($0) }
+      writesAtApply = machine.performanceRequestWriteCount(cpu: 3)
+      return actuator.applyPendingFrequency(on: 3) { rewritten.append($0) }
     })
     XCTAssertEqual(outcome, .applied)
     XCTAssertEqual(rewritten, [1_000])
     XCTAssertEqual(machine.performanceRequest(ofCPU: 3), 70)
-    XCTAssertEqual(machine.performanceRequestWriteCount(cpu: 3), writesBefore + 1)
+    XCTAssertEqual(machine.performanceRequestWriteCount(cpu: 3), writesAtApply + 1)
 
     _ = try XCTUnwrap(machine.run(cpu: 0) {
       XCTAssertNotNil(

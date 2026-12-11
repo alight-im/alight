@@ -728,8 +728,9 @@ public struct TrfsNamespace {
   /// Positional write whose bytes are produced page by page. `fill` copies
   /// exactly the slice it is given and answers false when its input cannot
   /// be copied; the range is still one transaction, so input failure after
-  /// the first page publishes no prefix. The caller owns whatever user- or
-  /// memory-object access rules stand behind `fill`.
+  /// the first page publishes no prefix and is answered `invalidArgument`.
+  /// The caller owns whatever user- or memory-object access rules stand
+  /// behind `fill`.
   // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   public func writeFile<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, file: TrfsFileCapability, offset: UInt64,
@@ -747,10 +748,19 @@ public struct TrfsNamespace {
     let length = UInt64(count)
     guard length <= UInt64.max - start, start + length <= limit
     else { return .failure(.outOfRange) }
+    var inputFailed = false
+    volumeIO.beginMutation()
     guard
       unsafe volumeIO.writeRange(
-        file.object, start: start, count: count, mergePage: mergePage, fill: fill)
-    else { return .failure(mutationError(volumeIO)) }
+        file.object, start: start, count: count, mergePage: mergePage,
+        fill: { at, page in
+          guard unsafe fill(at, page) else {
+            inputFailed = true
+            return false
+          }
+          return true
+        })
+    else { return .failure(inputFailed ? .invalidArgument : mutationError(volumeIO)) }
     if file.mode & TrfsOpenMode.sync != 0, !volumeIO.flush() { return .failure(.operationFailed) }
     return .success(count)
   }

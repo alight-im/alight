@@ -413,7 +413,7 @@ final class SMBusTests: XCTestCase {
   }
 
   func testServingAHostQueryTakesItsAlarmAndOmitsCompletionOnlyEvents() async throws {
-    let machine = try await machine(query: 0x31)
+    var machine = try await machine(query: 0x31)
     _ = battery(machine)
     let host = ECRegionHost()
     let platform = try ACPIPlatform.make(

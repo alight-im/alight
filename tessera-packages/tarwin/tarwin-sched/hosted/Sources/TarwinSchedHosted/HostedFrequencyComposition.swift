@@ -48,6 +48,12 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
   private let boundaryStorage: UnsafeMutableBufferPointer<UInt64>
   private let boundaryState: UnsafeMutableBufferPointer<UInt32>
 
+  /// The latest certified control-point frequency each CPU has observed.
+  /// Initialization reads the control firmware/boot left in the request
+  /// register and maps it back to the certified operating-point table; a
+  /// later accepted write replaces it only through the observer evidence.
+  private let certifiedFrequencyStorage: UnsafeMutableBufferPointer<UInt64>
+
   /// Set only synchronously inside `applyPendingFrequency`. In that call an
   /// actuator boundary is already on its owning CPU and is reported at once;
   /// outside it, an accepted request boundary must wait for the scheduler's
@@ -168,6 +174,21 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
     boundaryStorage.initialize(repeating: 0)
     let boundaryState = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: stateCount)
     boundaryState.initialize(repeating: 0)
+    let certifiedFrequencyStorage = UnsafeMutableBufferPointer<UInt64>.allocate(
+      capacity: machine.cpuCount)
+    for cpu in 0..<machine.cpuCount {
+      var initial = UInt64(0)
+      if let cluster = machine.cluster(ofCPU: cpu),
+        let points = machine.operatingPoints(cluster: cluster),
+        let controls = machine.performanceControls(cluster: cluster),
+        let control = machine.performanceRequest(ofCPU: cpu),
+        let pointIndex = controls.firstIndex(of: control),
+        pointIndex < points.count
+      {
+        initial = points[pointIndex].hz
+      }
+      certifiedFrequencyStorage.initializeElement(at: cpu, to: initial)
+    }
 
     self.machine = machine
     self.remoteDelayNanoseconds = remoteDelayNanoseconds
@@ -179,9 +200,12 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
     self.actuator = actuator
     self.boundaryStorage = boundaryStorage
     self.boundaryState = boundaryState
+    self.certifiedFrequencyStorage = certifiedFrequencyStorage
   }
 
   deinit {
+    certifiedFrequencyStorage.deinitialize()
+    certifiedFrequencyStorage.deallocate()
     boundaryStorage.deinitialize()
     boundaryStorage.deallocate()
     boundaryState.deinitialize()
@@ -201,6 +225,9 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
   /// overflow is reported as zero at the drain boundary, the composition's
   /// fail-closed malformed-evidence value.
   public func frequencyWriteAccepted(cpu: Int, hz: UInt64) {
+    if cpu >= 0, cpu < machine.cpuCount {
+      certifiedFrequencyStorage[cpu] = hz
+    }
     if let report = activeReport {
       report(cpu == activeCPU ? hz : 0)
       return
@@ -283,6 +310,15 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
       machine.performanceCoordination(cluster: cluster) == .everyCPU
     else { return }
     actuator.invalidate(cpu: cpu)
+  }
+
+  /// The latest certified control-point frequency `cpu` observed, or zero
+  /// when boot left no control-point evidence for it. This is deliberately
+  /// not a re-read of delivered frequency: transition ramping cannot move
+  /// energy attribution away from the exact accepted control-point boundary.
+  public func certifiedFrequencyHz(on cpu: Int) -> UInt64 {
+    guard cpu >= 0, cpu < machine.cpuCount else { return 0 }
+    return certifiedFrequencyStorage[cpu]
   }
 
   /// Where one cluster's latest request stands, for power and thermal

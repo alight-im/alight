@@ -553,6 +553,16 @@ final class NodeCapabilityTests: XCTestCase {
       },
       .failure(.noSpace))
     XCTAssertEqual(volume.snapshot, committed)
+
+    // Input failure is a new attempted mutation, never the stale capacity
+    // failure of the write before it, and it publishes no prefix either.
+    XCTAssertEqual(
+      namespace.writeFile(
+        in: &volume, file: file, offset: 0, count: 4096, mergePage: merge, limit: 4096
+      ) { _, _ in false },
+      .failure(.invalidArgument))
+    XCTAssertNil(volume.lastFailure)
+    XCTAssertEqual(volume.snapshot, committed)
     _ = file
 
     // A media refusal is not reshaped into NoSpace merely because it happens

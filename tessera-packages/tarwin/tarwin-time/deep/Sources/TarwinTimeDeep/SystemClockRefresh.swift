@@ -1,7 +1,9 @@
 import TarwinTime
 
-/// A typed clock-refresh binding for one external Monotonic or Boot
-/// `OneShotTimers` queue registered in a lane's deadline center.
+/// A typed projection binding for one external Monotonic or Boot
+/// `OneShotTimers` queue registered in a lane's deadline center. Clock
+/// refresh, mutation-and-replan, foreign-CPU mutation evidence and split
+/// comparator-interrupt draining all use this one key/queue proof.
 ///
 /// Scheduler sleep queues and other system-clock owners keep deadlines in
 /// the same Monotonic or Boot clock their lane registration projects. Across

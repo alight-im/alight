@@ -316,7 +316,9 @@ final class FirmwareTests: XCTestCase {
     XCTAssertNil(platform.connectEmbeddedController(Laptop.controller).error)
     model[0] = 0
     XCTAssertEqual(try platform.namespace.evaluate(Laptop.lid + "._LID").get(), .integer(0))
-    switch await runtime.handoff({ _ in .failure(.invalidRequest("must not start again")) }) {
+    switch await runtime.handoff(
+      startDriver: { _ in .failure(.invalidRequest("must not start again")) }
+    ) {
     case .failure(.invalidRequest): break
     case let other: XCTFail("boot ownership was handed off twice: \(other)")
     }

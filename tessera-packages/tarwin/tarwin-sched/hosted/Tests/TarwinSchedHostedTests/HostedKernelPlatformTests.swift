@@ -786,6 +786,9 @@ final class HostedKernelPlatformTests: XCTestCase {
         kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 0, hz: 1_200, now: askedAt))
       XCTAssertEqual(effectiveAt, askedAt + 40)
       XCTAssertEqual(machine.frequency(ofCPU: 0), 600)
+      XCTAssertEqual(
+        HostedKernelPlatformOwner.energyFrequencyHz(on: 0), 1_200,
+        "energy evidence is the accepted control point rather than delivered ramp state")
 
       var first: [UInt64] = []
       kernelPlatformApplyPendingFrequency(for: HostedTestPlatform.self, on: 0) { first.append($0) }

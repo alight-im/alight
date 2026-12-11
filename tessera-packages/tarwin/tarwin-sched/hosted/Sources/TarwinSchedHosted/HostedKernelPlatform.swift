@@ -449,6 +449,13 @@ public protocol HostedKernelSchedulerOwner {
   static var machine: HostedMachine { get }
   /// The pinned frequency and idle tables boot made from that machine.
   static var schedulerTables: HostedKernelSchedulerTables { get }
+  /// The owner of the machine's low-power wake alarm for timer-stopping
+  /// idle states, or nil when boot did not assign that hardware resource to
+  /// scheduler idle composition. Supplying the object lets the platform use
+  /// those states without losing the deadline that bounded the governor's
+  /// prediction, provided `deepTimerClocks` proves the counter epoch needed
+  /// to program the alarm; nil keeps the fail-closed architectural wait.
+  static var idleWakeAlarm: HostedKernelIdleWakeAlarm? { get }
 
   /// The scheduler's record in a thread, or nil for one that does not exist.
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>?
@@ -592,6 +599,11 @@ public protocol HostedKernelSchedulerOwner {
 }
 
 extension HostedKernelSchedulerOwner {
+  /// A composition that does not own the machine wake alarm keeps deep
+  /// timer-stopping states unavailable whenever the scheduler carries a
+  /// deadline in the stopped local comparator.
+  public static var idleWakeAlarm: HostedKernelIdleWakeAlarm? { nil }
+
   /// As at the scheduler-platform boundary, an owner that has not implemented
   /// its job-side transaction cannot admit realtime work.
   public static func transactDeadlineReservation(
@@ -667,6 +679,15 @@ public protocol HostedKernelFrequencyOwner: HostedKernelSchedulerOwner {
 }
 
 extension HostedKernelFrequencyOwner {
+  /// Energy attribution uses the same accepted-control-point evidence as the
+  /// scheduler boundary. In particular it never substitutes the machine's
+  /// delivered-frequency re-read, which can describe transition ramping rather
+  /// than the certified point whose accounting interval the boundary closed.
+  @_semantics("tarwin.context.any")
+  public static func energyFrequencyHz(on cpu: Int) -> UInt64 {
+    frequencyActuator.certifiedFrequencyHz(on: cpu)
+  }
+
   @_semantics("tarwin.context.any")
   public static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
     frequencyActuator.requestFrequency(cluster: cluster, hz: hz, now: now)
@@ -1032,18 +1053,31 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       return
     }
     let cpu = currentCPU()
-    if plan.wakeAt != nil,
+    let result: HostedIdleResult
+    if let wakeAt = plan.wakeAt,
       Owner.schedulerTables.idleStateStopsLocalTimer(on: cpu, state: state) != false
     {
-      // The composed wake is held by this CPU's comparator. Entering a state
-      // that stops that timer would discard the deadline that bounded the
-      // idle prediction. Until a composition proves and programs an exact
-      // independent wake source, the architectural wait is the deepest
-      // correct state.
-      machine.waitForInterrupt()
-      return
+      // The composed wake is held by this CPU's comparator. A state that
+      // stops that timer may be entered only after the same Monotonic
+      // deadline has been converted into the hosted counter epoch and moved
+      // to the owner-proved independent wake alarm. Without either exact
+      // piece the architectural wait remains the deepest correct state
+      // rather than an excuse to discard or mistime the deadline.
+      guard let alarm = Owner.idleWakeAlarm,
+        let clocks = Owner.deepTimerClocks(),
+        let alarmDeadline = clocks.pointee.compareValue(
+          forMonotonic: wakeAt, counter: machine.counter()),
+        alarm.enteringIdle(on: cpu, wakeAt: alarmDeadline)
+      else {
+        machine.waitForInterrupt()
+        return
+      }
+      result = machine.enterIdleState(state)
+      alarm.leftIdle(on: cpu)
+    } else {
+      result = machine.enterIdleState(state)
     }
-    switch machine.enterIdleState(state) {
+    switch result {
     case .stayed(let stay):
       if stay.contextLost { Owner.frequencyRegisterContextLost(on: cpu) }
     case .refused:

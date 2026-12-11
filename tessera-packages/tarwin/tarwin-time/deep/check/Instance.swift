@@ -627,6 +627,9 @@ public func checkUTCClockTransitionInstance(
   let scratchBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
   let scratch = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: 1)
   unsafe cursor = unsafe cursor + intStride
+  let expirationBase = unsafe cursor.bindMemory(to: TimerExpiration.self, capacity: 1)
+  let expirations = unsafe UnsafeMutableBufferPointer(start: expirationBase, count: 1)
+  unsafe cursor = unsafe cursor + intStride
   let targetBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
   let targets = unsafe UnsafeMutableBufferPointer(start: targetBase, count: 1)
   for index in 0..<slotCount {
@@ -708,9 +711,10 @@ public func checkUTCClockTransitionInstance(
 // allocation disabled. `memory` begins with one 16 KiB-aligned time page,
 // followed by `slotCount` Monotonic timer slots, `slotCount` Boot timer
 // slots, `slotCount` center slots and `slotCount` external Monotonic queue
-// slots, followed by one refresh mailbox state, one mailbox reference and
-// one Int of coordinator scratch. The compile proves the typed projection
-// closure, lane refresh and target-service passes allocate nothing.
+// slots, followed by one refresh mailbox state, one mailbox reference, one
+// Int of coordinator scratch and one timer-expiration output slot. The
+// compile proves the typed projection closure, lane refresh, target-service,
+// queue mutation, remote-evidence and bounded-drain passes allocate nothing.
 // Invariant: `memory` is 16 KiB-aligned pinned backing for those regions,
 // exclusively held for the clock, lane, queue and rendezvous this instance
 // represents.
@@ -744,6 +748,9 @@ public func checkSystemClockRefreshInstance(
   unsafe cursor = unsafe cursor + referenceStride
   let scratchBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
   let scratch = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: 1)
+  unsafe cursor = unsafe cursor + intStride
+  let expirationBase = unsafe cursor.bindMemory(to: TimerExpiration.self, capacity: 1)
+  let expirations = unsafe UnsafeMutableBufferPointer(start: expirationBase, count: 1)
   for index in 0..<slotCount {
     unsafe monotonicSlots.initializeElement(at: index, to: TimerSlot())
     unsafe bootSlots.initializeElement(at: index, to: TimerSlot())
@@ -756,6 +763,8 @@ public func checkSystemClockRefreshInstance(
   unsafe references.initializeElement(
     at: 0, to: DeepClockRefreshCpuReference(UnsafePointer(stateBase)))
   unsafe scratch.initializeElement(at: 0, to: 0)
+  unsafe expirations.initializeElement(
+    at: 0, to: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false))
   guard let start = DeepClockStart(
       calibration: CalibratedCounter(frequency: 1_000_000_000, evidence: .reported),
       reference: nil, originCounter: 0),
@@ -766,11 +775,12 @@ public func checkSystemClockRefreshInstance(
     var lane = unsafe DeepTimerLane(
       monotonicStorage: monotonicSlots, bootStorage: bootSlots,
       centerStorage: centerSlots, identities: identities, wakesSystem: true),
-    let queue = unsafe OneShotTimers(
+    var queue = unsafe OneShotTimers(
       storage: queueSlots, identity: 105, domain: .monotonic, wakesSystem: true),
     let key = lane.registerDeadlineSource(token: 105, domain: .monotonic),
     let binding = DeepSystemClockRefreshBinding(
-      domain: .monotonic, key: key, queueIdentity: 105)
+      domain: .monotonic, key: key, queueIdentity: 105),
+    let mutationClock = SystemClocks(frequency: 1_000_000_000, counter: 0)
   else { return 0 }
   var hardware = DeepCheckHardware()
   var seen: UInt64 = 1
@@ -792,6 +802,74 @@ public func checkSystemClockRefreshInstance(
     queue: queue, on: 0, clock: clock, into: &lane, hardware: &hardware,
     rendezvous: rendezvous, mask: { 93 }, restore: { _ in })
   if case .none = resumeOutcome { seen &+= 8 }
+
+  let armed = binding.armAndReplanInterrupts(
+    queue: &queue, into: &lane, deadline: 100, clock: mutationClock, counter: 0,
+    hardware: &hardware, tolerance: .strict, cookie: 201,
+    mask: { 94 }, restore: { _ in })
+  if armed.mutation != nil { seen &+= 16 }
+  if let timer = armed.mutation {
+    if binding.rearmAndReplanInterrupts(
+      queue: &queue, into: &lane, timer, deadline: 120, clock: mutationClock,
+      counter: 0, hardware: &hardware, tolerance: .strict,
+      mask: { 95 }, restore: { _ in }).mutation
+    {
+      seen &+= 32
+    }
+    if binding.rearmPeriodicAndReplanInterrupts(
+      queue: &queue, into: &lane, timer, first: 140, period: 20,
+      clock: mutationClock, counter: 0, hardware: &hardware, tolerance: .strict,
+      mask: { 96 }, restore: { _ in }).mutation
+    {
+      seen &+= 64
+    }
+    if binding.cancelAndReplanInterrupts(
+      queue: &queue, into: &lane, timer, clock: mutationClock, counter: 0,
+      hardware: &hardware, mask: { 97 }, restore: { _ in }).mutation
+    {
+      seen &+= 128
+    }
+  }
+  let remotePeriodic = binding.armPeriodicAndRemoteNeed(
+    queue: &queue, into: &lane, first: 180, period: 30, clock: mutationClock,
+    counter: 0, tolerance: .strict, cookie: 202)
+  if remotePeriodic.need != nil { seen &+= 256 }
+  if let remoteTimer = remotePeriodic.mutation {
+    if binding.rearmAndRemoteNeed(
+      queue: &queue, into: &lane, remoteTimer, deadline: 190,
+      clock: mutationClock, counter: 0, tolerance: .strict).need != nil
+    {
+      seen &+= 512
+    }
+    if binding.rearmPeriodicAndRemoteNeed(
+      queue: &queue, into: &lane, remoteTimer, first: 200, period: 40,
+      clock: mutationClock, counter: 0, tolerance: .strict).need != nil
+    {
+      seen &+= 1_024
+    }
+    if binding.setWakeSourceAndRemoteNeed(
+      queue: &queue, into: &lane, remoteTimer, true,
+      clock: mutationClock, counter: 0).need != nil
+    {
+      seen &+= 2_048
+    }
+    if binding.cancelAndRemoteNeed(
+      queue: &queue, into: &lane, remoteTimer,
+      clock: mutationClock, counter: 0).need != nil
+    {
+      seen &+= 4_096
+    }
+  }
+  let periodic = binding.armPeriodicAndReplan(
+    queue: &queue, into: &lane, first: 220, period: 20, clock: mutationClock,
+    counter: 0, hardware: &hardware, tolerance: .strict, cookie: 203)
+  if periodic.mutation != nil { seen &+= 8_192 }
+  if unsafe binding.takeExpirationBatchAndPublish(
+    queue: &queue, into: &lane, clock: mutationClock, counter: 1_000,
+    output: expirations) != nil
+  {
+    seen &+= 16_384
+  }
   return seen
 }
 
