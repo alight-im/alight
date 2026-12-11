@@ -220,6 +220,18 @@ public struct SchedulerTargetMeter {
     unsafe words = base
   }
 
+  /// Borrow storage already initialized as a meter. This is the composition
+  /// access path: constructing a handle must not zero the measurements a CPU
+  /// has already written, unlike the public storage initializer.
+  // Invariant: the caller of this `@unsafe` initializer passes meter storage
+  // initialized once by the public initializer or by
+  // `SchedulerTargetMeterComposition`, and keeps it pinned for as long as the
+  // handle or a copy of it is used.
+  @_semantics("tarwin.context.any")
+  @unsafe init(borrowing storage: UnsafeMutableBufferPointer<UInt64>) {
+    unsafe words = storage.baseAddress!
+  }
+
   // Invariant: `index` is 0 to 3, so the distribution's `wordCount` words
   // lie within the `storageWords` the initializer checked.
   @_semantics("tarwin.context.any")

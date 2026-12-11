@@ -70,8 +70,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let tables: HostedKernelSchedulerTables
   let records: UnsafeMutableBufferPointer<KernelSchedulerThread>
   let workIntervalSlices = HostedWorkIntervalSliceLog()
-  let targetStorage: UnsafeMutableBufferPointer<UInt64>
-  let targetMeters: [SchedulerTargetMeter]
+  let targetMeters: HostedKernelTargetMeterComposition
   let timerLanes: HostedKernelTimerLanes
   let clockStorage: UnsafeMutablePointer<SystemClocks>
   let accountingLanes: UnsafeMutableBufferPointer<CPUTimeLane>
@@ -208,16 +207,9 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
       records.baseAddress!.advanced(by: index).initialize(to: KernelSchedulerThread())
     }
 
-    targetStorage = .allocate(capacity: 2 * SchedulerTargetMeter.storageWords)
-    var meters: [SchedulerTargetMeter] = []
-    for cpu in 0..<2 {
-      let start = targetStorage.baseAddress!.advanced(by: cpu * SchedulerTargetMeter.storageWords)
-      meters.append(Self.require(
-        SchedulerTargetMeter(storage: UnsafeMutableBufferPointer(
-          start: start, count: SchedulerTargetMeter.storageWords)),
-        "one fixed CPU's target-meter storage is valid"))
-    }
-    targetMeters = meters
+    targetMeters = Self.require(
+      HostedKernelTargetMeterComposition.pin(machine: machine),
+      "the fixed machine's target-meter composition is valid")
 
     timerLanes = Self.require(
       HostedKernelTimerLanes(
@@ -255,14 +247,12 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     accountingLanes.deallocate()
     records.baseAddress!.deinitialize(count: records.count)
     records.deallocate()
-    targetStorage.baseAddress!.deinitialize(count: targetStorage.count)
-    targetStorage.deallocate()
     clockStorage.deinitialize(count: 1)
     clockStorage.deallocate()
   }
 }
 
-private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner {
+private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner, HostedKernelTargetMeterOwner {
   static let fixture = HostedKernelPlatformFixture()
 
   static var machine: HostedMachine { fixture.machine }
@@ -351,9 +341,8 @@ private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner {
     fixture.timerLanes.restoreScheduler(on: cpu)
   }
 
-  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
-    return fixture.targetMeters[cpu]
+  static var targetMeterComposition: HostedKernelTargetMeterComposition {
+    fixture.targetMeters
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }

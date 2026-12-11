@@ -132,7 +132,7 @@ private final class HostedLockOrderRegistry: @unchecked Sendable {
     lock()
     defer { unlock() }
     guard active == nil else { return nil }
-    nextGeneration &+= 1
+    nextGeneration = (nextGeneration &+ 1) & 0xffff_ffff_ffff
     if nextGeneration == 0 { nextGeneration = 1 }
     active = validator
     hostedLockOrderActiveGeneration.store(nextGeneration, ordering: .releasing)
@@ -231,6 +231,7 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
   private var reportLength = 0
   private var overwrittenReports = 0
   private var nextReportOrder: UInt64 = 0
+  private var installed = false
   private var closed = false
 
   private static func currentHostThreadKey() -> UInt64 {
@@ -305,13 +306,12 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
     freeContexts = Array((0..<contextCount).reversed())
     reportStorage = Array(repeating: nil, count: reportCapacity)
 
+    // After every stored property is initialized a failed failable
+    // initializer still destroys the object, so activation failure must not
+    // manually release this storage here: `deinit` is exactly the cleanup
+    // path. `installed` remains false there, preventing that destruction from
+    // uninstalling the independent validator that caused activation to fail.
     guard let activeGeneration = HostedLockOrderRegistry.shared.activate(self) else {
-      storage.deinitialize(count: 1)
-      storage.deallocate()
-      edgeStorage.deallocate()
-      searchStorage.deallocate()
-      depthStorage.deallocate()
-      stackStorage.deallocate()
       return nil
     }
     generation = activeGeneration
@@ -319,6 +319,7 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
       UnsafePointer(storage),
       context: hostedLockOrderContext,
       report: hostedLockOrderReport)
+    installed = true
   }
 
   deinit {
@@ -340,7 +341,7 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
     let wasClosed = closed
     closed = true
     mutex.unlock()
-    guard !wasClosed else { return }
+    guard !wasClosed, installed else { return }
     LockOrderDebug.uninstall()
     HostedLockOrderRegistry.shared.deactivate(self)
   }

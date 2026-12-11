@@ -397,7 +397,7 @@ nonisolated(unsafe) var clocksAddress: UInt = 0
 nonisolated(unsafe) var schedulerAddress: UInt = 0
 nonisolated(unsafe) var recordsAddress: UInt = 0
 nonisolated(unsafe) var readyAddress: UInt = 0
-nonisolated(unsafe) var targetMetersAddress: UInt = 0
+nonisolated(unsafe) var targetMeterCompositionAddress: UInt = 0
 nonisolated(unsafe) var deepLanesAddress: UInt = 0
 nonisolated(unsafe) var deepSchedulerSourcesAddress: UInt = 0
 
@@ -429,6 +429,18 @@ func reserve<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutablePointer
   return unsafe UnsafeMutablePointer<T>(bitPattern: UInt(start))!
 }
 
+// Invariant: as `reserve`; this form is for a composition whose cache-line
+// layout is stricter than the alignment of its element type.
+func reserveAlignedBytes(_ bytes: Int, alignment: UInt64) -> UnsafeMutableRawPointer {
+  guard bytes > 0, alignment != 0, alignment & (alignment - 1) == 0 else { fail(0x10) }
+  let mask = alignment - 1
+  let start = (arenaAddress() + arenaUsed + mask) & ~mask
+  let end = start + UInt64(bytes)
+  guard end <= arenaAddress() + arenaBytes() else { fail(0x10) }
+  arenaUsed = end - arenaAddress()
+  return unsafe UnsafeMutableRawPointer(bitPattern: UInt(start))!
+}
+
 // Invariant: `runProbe` reserves and initializes each of these before it
 // starts another processor or a thread, and nothing frees them. The clock
 // and the scheduler's value are never written again. A thread's record is
@@ -445,11 +457,13 @@ func readyAt(_ cpu: Int) -> UnsafeMutablePointer<UInt64> {
   unsafe UnsafeMutablePointer<UInt64>(bitPattern: readyAddress)! + cpu
 }
 
-// Invariant: `runProbe` reserves and initializes one meter for each
-// processor and one aggregate meter after them before the scheduler exists,
-// and nothing frees or moves them. `cpu` is checked against that count.
-func targetMeterAt(_ cpu: Int) -> UnsafeMutablePointer<SchedulerTargetMeter> {
-  unsafe UnsafeMutablePointer<SchedulerTargetMeter>(bitPattern: targetMetersAddress)! + cpu
+// Invariant: `runProbe` reserves and initializes the complete target-meter
+// composition before the scheduler exists, and nothing frees or moves either
+// the composition value or the meter words it borrows.
+func probeTargetMeterComposition() -> SchedulerTargetMeterComposition? {
+  guard targetMeterCompositionAddress != 0 else { return nil }
+  return unsafe UnsafeMutablePointer<SchedulerTargetMeterComposition>(
+    bitPattern: targetMeterCompositionAddress)!.pointee
 }
 
 // Invariant: `runProbe` reserves and initializes one deep lane and one
@@ -557,8 +571,8 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// readout asks for it. The handle is a copy of the one the machine has:
   /// both name the same pinned words.
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    guard cpu >= 0, cpu < cpuCount, targetMetersAddress != 0 else { return nil }
-    return unsafe targetMeterAt(cpu).pointee
+    guard cpu >= 0, cpu < cpuCount else { return nil }
+    return probeTargetMeterComposition()?.meter(on: cpu)
   }
 
   // Invariant: `runProbe` reserves and initializes `recordLimit` records at
@@ -1629,7 +1643,8 @@ func controller() -> Never {
   // Section 12.11's system readout, folded from the four per-processor
   // meters under the same lock that writes them. This probe has one kernel
   // process, so every measured thread switch is a within-process switch.
-  let aggregateTargets = unsafe targetMeterAt(cpuCount).pointee
+  guard let targetComposition = probeTargetMeterComposition() else { fail(0xa9) }
+  let aggregateTargets = targetComposition.aggregate
   guard scheduler.collectTargetMeasuresLocked(into: aggregateTargets) == cpuCount else {
     fail(0x61)
   }
@@ -1714,19 +1729,22 @@ func runProbe() -> UInt64 {
   let ready = reserve(UInt64.self, cpuCount)
   unsafe ready.initialize(repeating: 0, count: cpuCount)
   readyAddress = UInt(bitPattern: ready)
-  // One target meter per processor, plus one aggregate the controller reads
-  // at the end. The words are separate storage; the handles are the meter
-  // values the machines and the platform hand out.
-  let meterWords = reserve(UInt64.self, SchedulerTargetMeter.storageWords * (cpuCount + 1))
-  let meterHandles = reserve(SchedulerTargetMeter.self, cpuCount + 1)
-  targetMetersAddress = UInt(bitPattern: meterHandles)
-  for cpu in 0...cpuCount {
-    let start = unsafe meterWords + cpu * SchedulerTargetMeter.storageWords
-    let storage = unsafe UnsafeMutableBufferPointer(
-      start: start, count: SchedulerTargetMeter.storageWords)
-    guard let meter = unsafe SchedulerTargetMeter(storage: storage) else { return 0x0c }
-    unsafe (meterHandles + cpu).initialize(to: meter)
-  }
+  // One cache-line-isolated target meter per processor, plus one aggregate
+  // the controller reads at the end. The composition initializes the meter
+  // words once; machine and platform handles borrow them without resetting.
+  guard let meterWordCount = SchedulerTargetMeterComposition.storageWords(cpuCount: cpuCount)
+  else { return 0x0c }
+  let meterBacking = reserveAlignedBytes(
+    meterWordCount * MemoryLayout<UInt64>.stride,
+    alignment: UInt64(SchedulerTargetMeterComposition.cacheLineBytes))
+  let meterWordBase = unsafe meterBacking.bindMemory(to: UInt64.self, capacity: meterWordCount)
+  let meterWords = unsafe UnsafeMutableBufferPointer(start: meterWordBase, count: meterWordCount)
+  guard let targetComposition = unsafe SchedulerTargetMeterComposition(
+    cpuCount: cpuCount, storage: meterWords)
+  else { return 0x0c }
+  let targetCompositionStorage = reserve(SchedulerTargetMeterComposition.self, 1)
+  unsafe targetCompositionStorage.initialize(to: targetComposition)
+  targetMeterCompositionAddress = UInt(bitPattern: targetCompositionStorage)
   // The synthetic idle states and operating points the governor scenarios
   // publish. They are reserved before the scheduler exists so the platform
   // can hand out pinned buffers as soon as it is asked.
@@ -1811,6 +1829,8 @@ func runProbe() -> UInt64 {
       cpus: cpuCount, threadsPerCPU: Int(recordLimit), timerSlots: timerSlots)
   else { return 0x09 }
   let memory = reserve(UInt64.self, (bytes + 7) / 8)
+  guard let composedTargetComposition = probeTargetMeterComposition()
+  else { return 0x0c }
   guard
     let composed = unsafe KernelScheduler<ProbePlatform>.compose(
       in: UnsafeMutableRawBufferPointer(start: memory, count: bytes),
@@ -1820,7 +1840,7 @@ func runProbe() -> UInt64 {
       machine: { cpu in
         SchedulerTargetMachine(
           machine: ProbeMachine(), clock: ProbeTargetClock(),
-          meter: unsafe targetMeterAt(cpu).pointee)
+          meter: composedTargetComposition.meter(on: cpu))
       })
   else { return 0x0b }
   let schedulerStorage = reserve(KernelScheduler<ProbePlatform>.self, 1)

@@ -18,6 +18,8 @@ final class MemoryDisk: TrfsMedia {
   let blocks: UInt64
   var cells = [UInt64: Data]()
   var reads = 0, writes = 0, durableWrites = 0
+  var discardAccepted = false
+  var discards: [(first: UInt64, count: UInt64)] = []
   init(blocks: UInt64) { self.blocks = blocks }
   func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
     guard block < blocks, dst.count == 4096 else { return false }
@@ -36,6 +38,11 @@ final class MemoryDisk: TrfsMedia {
     return true
   }
   func flush() -> Bool { true }
+  @discardableResult func discard(_ first: UInt64, count: UInt64) -> Bool {
+    guard count != 0, first < blocks, count <= blocks - first else { return false }
+    discards.append((first: first, count: count))
+    return discardAccepted
+  }
   func writeDurable(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool {
     durableWrites += 1
     return write(block, from: src)

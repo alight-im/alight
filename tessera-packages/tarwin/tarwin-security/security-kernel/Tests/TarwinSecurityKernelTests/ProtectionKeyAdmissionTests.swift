@@ -52,7 +52,7 @@ private final class AdmissionHardware: ProtectionKeyActivationHardware, @uncheck
   }
 
   func maskInterrupts() -> UInt64 {
-    guard var cpu = currentCPU() else { return 0 }
+    guard var cpu = currentCPU(), cpu >= 0, cpu < cpuCount else { return 0 }
     lock.lock()
     if let target = maskMigrationTargets.removeValue(forKey: cpu) {
       pthread_setspecific(Self.key, Self.encodedCPU(target))
@@ -65,7 +65,7 @@ private final class AdmissionHardware: ProtectionKeyActivationHardware, @uncheck
   }
 
   func restoreInterrupts(_ state: UInt64) {
-    guard let cpu = currentCPU() else { return }
+    guard let cpu = currentCPU(), cpu >= 0, cpu < cpuCount else { return }
     lock.lock()
     maskDepths[cpu] = Int(state)
     lock.unlock()

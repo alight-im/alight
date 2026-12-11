@@ -65,8 +65,7 @@ private enum HostedBootSuccessOwner: HostedKernelSchedulerOwner {
   }
 
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
-    return fixture.targetMeters[cpu]
+    fixture.targetMeters.meter(on: cpu)
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
@@ -133,8 +132,7 @@ private enum HostedBootNoFirmwareOwner: HostedKernelSchedulerOwner {
   }
 
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
-    return fixture.targetMeters[cpu]
+    fixture.targetMeters.meter(on: cpu)
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
@@ -201,8 +199,7 @@ private enum HostedBootNeverArrivesOwner: HostedKernelSchedulerOwner {
   }
 
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
-    guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
-    return fixture.targetMeters[cpu]
+    fixture.targetMeters.meter(on: cpu)
   }
 
   static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }

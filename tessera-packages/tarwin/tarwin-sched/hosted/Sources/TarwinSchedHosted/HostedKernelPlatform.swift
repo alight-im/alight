@@ -586,6 +586,9 @@ public protocol HostedKernelSchedulerOwner {
   /// may have lost while off.
   static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding?
   /// The processor's section 12.11 target meter, when it has one.
+  /// `HostedKernelTargetMeterOwner` is the standard pinned composition that
+  /// answers this hook; a custom owner still answers exactly the storage its
+  /// machine boundary writes.
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter?
   /// Whether two threads share one address space for the target meter's
   /// within-process and between-process switch costs.

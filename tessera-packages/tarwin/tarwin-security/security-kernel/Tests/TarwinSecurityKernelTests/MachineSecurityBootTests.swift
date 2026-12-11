@@ -240,17 +240,19 @@ final class MachineSecurityBootTests: XCTestCase {
     XCTAssertEqual(boot.protectedData.imageCapacity, 4)
     XCTAssertEqual(boot.protectedData.processCapacity, 4)
     XCTAssertNil(boot.protectionKeyAdmission)
+    let protectedData = boot.protectedData
     port.run(cpu: 0) {
       guard
-        case .named(let image) = boot.protectedData.nameImage(
+        case .named(let image) = protectedData.nameImage(
           source: .verifiedImage, identity: identity(1), canonicalByteCount: 0x4000,
           train: 26)
       else { return XCTFail("image not named") }
-      XCTAssertEqual(boot.protectedData.markExecutable(image), .written)
-      XCTAssertTrue(boot.protectedData.permitsExecution(image, identity: identity(1)))
+      XCTAssertEqual(protectedData.markExecutable(image), .written)
+      XCTAssertTrue(protectedData.permitsExecution(image, identity: identity(1)))
     }
     XCTAssertEqual(port.refusedStores, 0)
-    XCTAssertFalse(machineBootWasRefused(consume boot))
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
     backing.deinitializeControlMemory()
   }
 
@@ -269,7 +271,8 @@ final class MachineSecurityBootTests: XCTestCase {
     XCTAssertEqual(boot.protectionKeyAdmission?.machineAdmitted, false)
     XCTAssertEqual(boot.protectionKeyAdmission?.machineFailed, false)
     XCTAssertTrue(keyBacking.initializedZero)
-    XCTAssertFalse(machineBootWasRefused(consume boot))
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
     backing.deinitializeControlMemory()
     keyBacking.deinitialize()
   }
@@ -391,30 +394,34 @@ final class MachineSecurityBootTests: XCTestCase {
           to: KernelKeyObjectBackendOwner.self),
         count: 5)
 
-      let result: KernelSecurityMachineBoot<ModelPort>?
+      let refused: Bool
       switch pair {
       case 0:
         // Keyring slots overlap protected free-chain links.
-        result = admitMachineSecurityBoot(
-          backing: backing, port: port, keyringStorage: overlappedKeyring,
-          imageLinks: overlappedImageLinks)
+        refused = machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, keyringStorage: overlappedKeyring,
+            imageLinks: overlappedImageLinks))
       case 1:
         // Object-reference metadata overlaps protected lock state.
-        result = admitMachineSecurityBoot(
-          backing: backing, port: port, referenceStorage: overlappedReferences,
-          protectedState: overlappedState)
+        refused = machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, referenceStorage: overlappedReferences,
+            protectedState: overlappedState))
       case 2:
         // Object payloads overlap protected entitlement free-chain links.
-        result = admitMachineSecurityBoot(
-          backing: backing, port: port, objectStorage: overlappedObjects,
-          processLinks: overlappedProcessLinks)
+        refused = machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, objectStorage: overlappedObjects,
+            processLinks: overlappedProcessLinks))
       default:
         // Reverse-owner storage overlaps the per-CPU gated-writer array.
-        result = admitMachineSecurityBoot(
-          backing: backing, port: port, ownerStorage: overlappedOwners,
-          writers: overlappedWriters)
+        refused = machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, ownerStorage: overlappedOwners,
+            writers: overlappedWriters))
       }
-      XCTAssertTrue(machineBootWasRefused(consume result), "overlapping pair \(pair) was admitted")
+      XCTAssertTrue(refused, "overlapping pair \(pair) was admitted")
       XCTAssertTrue(overlapping.allSatisfy { $0 == 0 }, "pair \(pair) wrote overlap memory")
       XCTAssertTrue(backing.untouched, "pair \(pair) wrote disjoint backing memory")
     }

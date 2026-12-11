@@ -314,6 +314,17 @@ final class HostedLockOrderValidatorTests: XCTestCase {
       HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
     defer { first.close() }
     XCTAssertNil(HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+
+    // Destroying the refused installation must neither double-release its
+    // storage nor uninstall the active validator that won the singleton edge.
+    XCTAssertTrue(first.bindCurrentThread(83))
+    let lock = KernelSpinLock(class: LockClass(9))
+    lock.lock()
+    first.withValidator { validator in
+      XCTAssertEqual(validator.heldDepth(context: 0), 1)
+    }
+    lock.unlock()
+    XCTAssertTrue(first.unbindCurrentThread())
     first.close()
     let replacement = HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2)
     XCTAssertNotNil(replacement)

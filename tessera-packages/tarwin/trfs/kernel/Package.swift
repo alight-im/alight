@@ -18,6 +18,8 @@ let package = Package(
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
     .package(name: "TarwinMM", path: "../../tarwin-mm"),
+    .package(name: "TarwinMMReclaim", path: "../../tarwin-mm/reclaim"),
+    .package(name: "KCore", path: "../../kcore"),
   ],
   targets: [
     .target(
@@ -32,6 +34,8 @@ let package = Package(
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
+        .product(name: "KCore", package: "KCore"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
       ], swiftSettings: [.strictMemorySafety()]),
@@ -43,6 +47,8 @@ let package = Package(
         .product(name: "TarwinFsWire", package: "TRFS"),
         .product(name: "TarwinDevice", package: "TarwinDevice"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
+        .product(name: "KCore", package: "KCore"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
