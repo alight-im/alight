@@ -351,6 +351,21 @@ public struct KernelContextChecker {
           }
         case .apply(let callee, _, let position):
           let place = position ?? function.position
+          if let origins = callee.possibleOrigins, origins.count > 1 {
+            // A merged value is not one direct callee. The indirect
+            // application is the undeclared-context case rule 3 refuses;
+            // keeping the first origin here would undercount the state
+            // machine by picking only one edge that may execute.
+            frame.accumulated = DiagnosticConcatenation.join(
+              frame.accumulated,
+              .item(
+                KernelDiagnostic(
+                  code: "TARWIN-K0001", position: place,
+                  message:
+                    "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
+                )))
+            continue eventLoop
+          }
           switch callee.origin {
           case .function(let target):
             switch directCallEvaluation(target, from: subject, at: place) {
@@ -644,24 +659,32 @@ public struct KernelContextChecker {
     // call itself, but not the closed-world fact of which consumer it names.
     // The pass-site closure rule is about the consumer's declared context,
     // so an indirect spelling of an @AnyContext higher-order function still
-    // holds the non-escaping body written here to @AnyContext.
-    let origin = callee.indirectOrigin ?? callee.origin
-    switch origin {
-    case .function(let target):
-      return targetIsAnyContext(target)
-    case .witness(let key, let type):
-      let requirement = KernelContextChecker.requirement(key)
-      if program.protocols.contains(requirement.protocol) {
-        return program.requirements[requirement.key] == true
+    // holds the non-escaping body written here to @AnyContext. When memory or
+    // control flow leaves several possible consumers, one @AnyContext
+    // possibility is enough to require the closure proof: execution may take
+    // that edge.
+    func evaluate(_ origin: SILOrigin) -> Bool {
+      switch origin {
+      case .function(let target):
+        return targetIsAnyContext(target)
+      case .witness(let key, let type):
+        let requirement = KernelContextChecker.requirement(key)
+        if program.protocols.contains(requirement.protocol) {
+          return program.requirements[requirement.key] == true
+        }
+        let targets = witnessTargets(key: key, type: type, in: function)
+        return !targets.isEmpty && targets.allSatisfy(targetIsAnyContext)
+      case .classMethod(let key):
+        let targets = program.classMethods[key] ?? []
+        return !targets.isEmpty && targets.allSatisfy(targetIsAnyContext)
+      case .parameter, .unknown:
+        return false
       }
-      let targets = witnessTargets(key: key, type: type, in: function)
-      return !targets.isEmpty && targets.allSatisfy(targetIsAnyContext)
-    case .classMethod(let key):
-      let targets = program.classMethods[key] ?? []
-      return !targets.isEmpty && targets.allSatisfy(targetIsAnyContext)
-    case .parameter, .unknown:
-      return false
     }
+    if let origins = callee.possibleOrigins {
+      return origins.contains(where: evaluate)
+    }
+    return evaluate(callee.indirectOrigin ?? callee.origin)
   }
 
   /// Diagnostics for function values captured by a partial application.
@@ -681,11 +704,17 @@ public struct KernelContextChecker {
       // DAG linear in the instructions that formed it rather than exponential
       // in repeated captures; -1 is only an opaque leaf with no children.
       if capture.provenanceID >= 0, !seen.insert(capture.provenanceID).inserted { continue }
-      if case .function(let target) = capture.origin {
-        result = DiagnosticConcatenation.join(
-          result,
-          call(target, from: "'\(calleeName)'", at: program.functions[target]?.position))
-      } else if capture.noEscape, capture.origin == .unknown {
+      var unknownCapture = false
+      for origin in capture.provenanceOrigins {
+        if case .function(let target) = origin {
+          result = DiagnosticConcatenation.join(
+            result,
+            call(target, from: "'\(calleeName)'", at: program.functions[target]?.position))
+        } else if origin == .unknown {
+          unknownCapture = true
+        }
+      }
+      if capture.noEscape, unknownCapture {
         result = DiagnosticConcatenation.join(
           result,
           .item(
@@ -734,10 +763,23 @@ public struct KernelContextChecker {
           case .sleepable, .inherited: false
           }
           if boundaryAlreadyChecked, argument.isDeclaredNonEscapingParameter { continue }
-          guard case .function(let passed) = argument.origin else {
+          var passedTargets: [String] = []
+          var opaque = false
+          for origin in argument.provenanceOrigins {
+            switch origin {
+            case .function(let passed):
+              if !passedTargets.contains(passed) { passedTargets.append(passed) }
+            case .witness, .classMethod, .parameter, .unknown:
+              opaque = true
+            }
+          }
+          if opaque || passedTargets.isEmpty {
             // The callee will run the value in @AnyContext. If dataflow cannot
-            // name the function written here, there is no body the check can
-            // hold to that context; accepting it would make memory a launder.
+            // name every function written here, there is at least one body the
+            // check cannot hold to that context; accepting it would make
+            // memory or control-flow merging a launder. Known alternatives are
+            // still checked below: the opaque possibility is not a licence to
+            // forget a body that may be the one executed.
             result = DiagnosticConcatenation.join(
               result,
               .item(
@@ -746,11 +788,12 @@ public struct KernelContextChecker {
                   message:
                     "'\(function.name)' passes a non-escaping function value whose context is not declared to @AnyContext '\(calleeName)'"
                 )))
-            continue
           }
-          result = DiagnosticConcatenation.join(
-            result,
-            call(passed, from: "'\(calleeName)'", at: program.functions[passed]?.position))
+          for passed in passedTargets {
+            result = DiagnosticConcatenation.join(
+              result,
+              call(passed, from: "'\(calleeName)'", at: program.functions[passed]?.position))
+          }
           result = DiagnosticConcatenation.join(
             result,
             capturedClosureDiagnostics(
@@ -1170,8 +1213,8 @@ public struct KernelContextChecker {
               if value.provenanceID >= 0, !provenanceSeen.insert(value.provenanceID).inserted {
                 continue
               }
-              var origins = [value.origin]
-              if let indirect = value.indirectOrigin, indirect != value.origin {
+              var origins = value.provenanceOrigins
+              if let indirect = value.indirectOrigin, !origins.contains(indirect) {
                 origins.append(indirect)
               }
               for origin in origins {

@@ -74,6 +74,53 @@ public struct ParentStartupEntry: Equatable, Sendable {
   }
 }
 
+/// One parent-supplied StartupEntry exactly as decoded from the launch
+/// record's wire bytes. Unlike `ParentStartupEntry`, this value deliberately
+/// carries no source-rights evidence: the object owner has not proved the
+/// handle yet. It is therefore wire input, never authority-bearing launch
+/// state. Tag, nonzero-handle and duplicate validation are performed by the
+/// vector codec before it writes decoded output.
+public struct ParentStartupEntryWireRecord: Equatable, Sendable {
+  public let tag: UInt32
+  /// The public narrowing mask. Zero passes the source handle unchanged;
+  /// nonzero bits are interpreted only after the object owner attaches the
+  /// source rights, because the wire alone cannot prove widening.
+  public let rights: UInt32
+  /// Raw handle value in the launching process's table. Zero is malformed
+  /// input, but type, rights and existence remain object-owner proof.
+  public let handle: UInt64
+
+  public init(tag: UInt32, rights: UInt32, handle: UInt64) {
+    self.tag = tag
+    self.rights = rights
+    self.handle = handle
+  }
+
+  /// Attach the object owner's exact current-rights evidence for `handle`.
+  /// The result is the first authority-aware form of the entry; calling this
+  /// before the owner has proved the handle is a composition error, not a
+  /// wire-validation shortcut.
+  public func attachingSourceRights(_ sourceRights: UInt64) -> ParentStartupEntry {
+    ParentStartupEntry(
+      tag: tag, rights: rights, handle: handle, sourceRights: sourceRights)
+  }
+}
+
+public enum ParentStartupEntryWireIssue: Equatable, Sendable {
+  case inexactByteCount(actual: Int)
+  case tooManyEntries(Int)
+  case outputTooSmall(required: Int, actual: Int)
+  case reservedTag(entry: Int, tag: UInt32)
+  case invalidHandle(entry: Int)
+  case duplicateTag(entry: Int, firstEntry: Int, tag: UInt32)
+  case duplicateHandle(entry: Int, firstEntry: Int, handle: UInt64)
+}
+
+public enum ParentStartupEntryWireParseOutcome: Equatable, Sendable {
+  case written(count: Int)
+  case refused(ParentStartupEntryWireIssue)
+}
+
 public enum ParentStartupEntriesIssue: Equatable, Sendable {
   case tooManyEntries(Int)
   case invalidHandle(entry: Int)
@@ -525,6 +572,100 @@ public enum StartupMessageContract {
       storeUInt32(entries[entryIndex].handleIndex, into: output, at: at + 4)
     }
     return .written(byteCount: requiredBytes)
+  }
+
+  /// Decode one complete parent-supplied StartupEntry vector. Each entry is
+  /// exactly sixteen little-endian bytes: tag (u32), rights mask (u32) and
+  /// handle (u64), with no implicit padding. The input is the exact copied
+  /// vector slice, so a trailing partial entry is malformed rather than a
+  /// shorter vector. Decoding is byte-wise and therefore independent of the
+  /// alignment of the caller's scratch storage.
+  ///
+  /// Validation is total before the first output write: the vector must be
+  /// a whole number of entries within the Startup message's fixed handle
+  /// capacity, every tag must be parent-suppliable, every handle nonzero and
+  /// neither tags nor handles may repeat. Rights masks are not interpreted
+  /// here because widening is meaningful only against source rights attached
+  /// later by the object owner. `output` may be larger than the vector; only
+  /// its first returned `count` elements are written.
+  public static func parseParentEntryWire(
+    bytes: UnsafeRawBufferPointer,
+    into output: UnsafeMutableBufferPointer<ParentStartupEntryWireRecord>
+  ) -> ParentStartupEntryWireParseOutcome {
+    let entryByteCount = 16
+    guard bytes.count % entryByteCount == 0 else {
+      return .refused(.inexactByteCount(actual: bytes.count))
+    }
+    let count = bytes.count / entryByteCount
+    guard count <= maximumHandleCount else { return .refused(.tooManyEntries(count)) }
+    guard output.count >= count else {
+      return .refused(.outputTooSmall(required: count, actual: output.count))
+    }
+
+    // The Startup message's fixed handle capacity is 64. Fixed inline
+    // scratch keeps malformed-input validation write-nothing without making
+    // the bounded pass depend on heap allocation.
+    var decoded = InlineArray<64, ParentStartupEntryWireRecord>(
+      repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0))
+    for entryIndex in 0..<count {
+      let at = entryIndex * entryByteCount
+      let record = ParentStartupEntryWireRecord(
+        tag: loadUInt32(bytes, at: at),
+        rights: loadUInt32(bytes, at: at + 4),
+        handle: loadUInt64(bytes, at: at + 8))
+      guard parentMaySupplyTag(record.tag) else {
+        return .refused(.reservedTag(entry: entryIndex, tag: record.tag))
+      }
+      guard record.handle != 0 else { return .refused(.invalidHandle(entry: entryIndex)) }
+      for priorIndex in 0..<entryIndex {
+        let prior = decoded[priorIndex]
+        if prior.tag == record.tag {
+          return .refused(.duplicateTag(
+            entry: entryIndex, firstEntry: priorIndex, tag: record.tag))
+        }
+        if prior.handle == record.handle {
+          return .refused(.duplicateHandle(
+            entry: entryIndex, firstEntry: priorIndex, handle: record.handle))
+        }
+      }
+      decoded[entryIndex] = record
+    }
+    for entryIndex in 0..<count {
+      output[entryIndex] = decoded[entryIndex]
+    }
+    return .written(count: count)
+  }
+
+  /// Write one validated parent-entry vector in the same canonical sixteen
+  /// byte entry order consumed by launch. The output may be larger than the
+  /// vector because launch composes these bytes into a larger record; only
+  /// the exact entry prefix is written. Validation is total before byte one,
+  /// including the nonzero-handle and duplicate rules that do not depend on
+  /// object ownership.
+  @discardableResult
+  public static func writeParentEntryWire(
+    _ entries: UnsafeBufferPointer<ParentStartupEntryWireRecord>,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard entries.count <= maximumHandleCount else { return false }
+    let requiredBytes = entries.count * 16
+    guard output.count >= requiredBytes else { return false }
+    for entryIndex in entries.indices {
+      let entry = entries[entryIndex]
+      guard parentMaySupplyTag(entry.tag), entry.handle != 0 else { return false }
+      for priorIndex in 0..<entryIndex {
+        let prior = entries[priorIndex]
+        guard prior.tag != entry.tag, prior.handle != entry.handle else { return false }
+      }
+    }
+    for entryIndex in entries.indices {
+      let entry = entries[entryIndex]
+      let at = entryIndex * 16
+      storeUInt32(entry.tag, into: output, at: at)
+      storeUInt32(entry.rights, into: output, at: at + 4)
+      storeUInt64(entry.handle, into: output, at: at + 8)
+    }
+    return true
   }
 
   /// Validate the parent-owned portion of one launch's StartupEntry array.

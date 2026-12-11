@@ -47,6 +47,18 @@ struct SILValue: Equatable {
   /// value lets the context check follow it without guessing through the
   /// compiler-generated thunk's parameter.
   var captures: [SILValue] = []
+  /// Positional elements when the value is an exactly constructed tuple or
+  /// struct. Nil means a scalar (or an aggregate whose construction is not
+  /// understood); an empty array is the empty tuple. Element provenance is as
+  /// exact as SSA construction: destructuring selects only the element at the
+  /// same position, never a union of the aggregate.
+  var elements: [SILValue]? = nil
+  /// Every origin this value may have when control-flow or memory merging
+  /// proves a bounded set of possibilities. Nil means `origin` alone. A set
+  /// containing `.unknown` remains fail-closed evidence; it is not a licence
+  /// to ignore the other possibilities, which still must be checked because
+  /// execution may take them.
+  var possibleOrigins: [SILOrigin]? = nil
   /// Whether this is representationally the same function object as an
   /// entry-block parameter whose own SIL type was `@noescape`. Representation
   /// and ownership conversions preserve the fact; a partial application does
@@ -69,18 +81,102 @@ struct SILValue: Equatable {
   /// closure compare as the same memory fact.
   var provenanceID: Int = -1
 
+  /// The complete set of origins represented by this value.
+  var provenanceOrigins: [SILOrigin] {
+    possibleOrigins ?? [origin]
+  }
+
   static func == (left: SILValue, right: SILValue) -> Bool {
     left.origin == right.origin && left.noEscape == right.noEscape
       && left.isFunctionValue == right.isFunctionValue && left.captures == right.captures
+      && left.elements == right.elements
       && left.isDeclaredNonEscapingParameter == right.isDeclaredNonEscapingParameter
       && left.indirectOrigin == right.indirectOrigin
+      && left.possibleOrigins == right.possibleOrigins
   }
 }
 
-/// The dataflow fact of one local memory slot. Unknown is stickier than an
-/// uninitialized slot: it means two possible stores, a non-local alias or a
-/// value without provenance may reach a load, so a later store in linear SIL
-/// order cannot prove that every path carries the later value.
+/// Merge the dataflow facts of two stores that may reach the same later use.
+/// The result is exact when both inputs have the same aggregate shape: each
+/// element is merged only with the element at its own position. For scalar
+/// function values the origins form a bounded union; unknown remains part of
+/// that union, so uses of it continue to fail closed. Captures are unioned
+/// rather than correlated to one alternative, which is conservative: a body
+/// may be checked for a capture only the other alternative carries, but no
+/// capture that can execute is omitted.
+func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
+  if left == right { return left }
+
+  if let leftElements = left.elements, let rightElements = right.elements,
+    leftElements.count == rightElements.count
+  {
+    var merged = left
+    merged.elements = zip(leftElements, rightElements).map { mergedSILValue($0, $1) }
+    merged.captures = mergedSILCaptures(left.captures, right.captures)
+    merged.isDeclaredNonEscapingParameter = false
+    merged.indirectOrigin = nil
+    return merged
+  }
+  guard left.elements == nil, right.elements == nil else {
+    return SILValue(origin: .unknown, noEscape: left.noEscape && right.noEscape)
+  }
+
+  var origins: [SILOrigin] = []
+  for origin in left.provenanceOrigins + right.provenanceOrigins where !origins.contains(origin) {
+    origins.append(origin)
+  }
+  var merged = left
+  merged.origin = origins.first ?? .unknown
+  merged.possibleOrigins = origins
+  merged.noEscape = left.noEscape && right.noEscape
+  merged.isFunctionValue = left.isFunctionValue || right.isFunctionValue
+  merged.captures = mergedSILCaptures(left.captures, right.captures)
+  merged.isDeclaredNonEscapingParameter = false
+  merged.indirectOrigin = nil
+  merged.provenanceID = -1
+  return merged
+}
+
+private func mergedSILCaptures(_ left: [SILValue], _ right: [SILValue]) -> [SILValue] {
+  var captures = left
+  for capture in right where !captures.contains(capture) { captures.append(capture) }
+  return captures
+}
+
+/// Whether dataflow knows anything about a value beyond its type. Scalar
+/// non-function values deliberately answer false: keeping them in memory would
+/// cost compile time without ever helping context or recursion evidence.
+func silValueHasProvenance(_ value: SILValue) -> Bool {
+  if value.origin != .unknown || value.possibleOrigins != nil || !value.captures.isEmpty {
+    return true
+  }
+  return value.elements?.contains(where: silValueHasProvenance) ?? false
+}
+
+/// Merge a provenance-bearing store into the facts that may already reach a
+/// later load. The memory dataflow does not know whether two instructions in
+/// different basic blocks both execute, so replacement would only be exact with
+/// dominance information the events do not carry; a bounded union is the sound
+/// approximation.
+func mergedSILMemoryStore(_ existing: SILMemoryContent, source: SILValue) -> SILMemoryContent {
+  switch existing {
+  case .uninitialized:
+    return silValueHasProvenance(source) ? .value(source) : .unknown
+  case .value(let old):
+    return .value(mergedSILValue(old, source))
+  case .unknown:
+    guard silValueHasProvenance(source) else { return .unknown }
+    var opaque = SILValue(origin: .unknown, noEscape: source.noEscape)
+    opaque.isFunctionValue = source.isFunctionValue
+    return .value(mergedSILValue(opaque, source))
+  }
+}
+
+/// The dataflow fact of one local memory slot. Unknown means a store whose
+/// value has no provenance, a non-local alias or a write the dataflow cannot
+/// see may reach a load. A later provenance-bearing store is merged as another
+/// alternative rather than replacing that fact: linear SIL order is not proof
+/// that the later store dominates the load on every control-flow path.
 enum SILMemoryContent: Equatable {
   case uninitialized
   case value(SILValue)
@@ -423,8 +519,9 @@ struct SILParser {
     // commonly formed once, stored in a stack slot and loaded at the call;
     // losing it there would silently exempt its body from the rule for a
     // closure handed to @AnyContext code. This is deliberately single-slot
-    // dataflow: overwriting a slot replaces its fact, and an address the
-    // parser cannot prove local has no fact.
+    // dataflow: stores that may reach the same load form a bounded set of
+    // provenance alternatives, and an address the parser cannot prove local
+    // has no fact.
     var memoryBases: [Int: Int] = [:]
     var memoryContents: [Int: SILMemoryContent] = [:]
     var index = start + 1
@@ -692,9 +789,10 @@ struct SILParser {
   /// no longer prove that nothing writes through the escaped address.
   static func isLocalMemoryAccessOpcode(_ opcode: String) -> Bool {
     switch opcode {
-    case "alloc_stack", "store", "assign", "load", "copy_addr", "begin_access", "end_access",
-      "begin_unpaired_access", "end_unpaired_access", "destroy_addr", "dealloc_stack",
-      "unchecked_addr_cast", "copy_value", "begin_borrow", "move_value", "mark_dependence",
+    case "alloc_stack", "alloc_box", "project_box", "store", "store_borrow", "assign", "load",
+      "load_borrow", "copy_addr", "begin_access", "end_access", "begin_unpaired_access",
+      "end_unpaired_access", "destroy_addr", "dealloc_stack", "unchecked_addr_cast",
+      "copy_value", "begin_borrow", "end_borrow", "move_value", "mark_dependence",
       "explicit_copy_value", "borrowed", "debug_value", "debug_value_addr",
       "struct_element_addr", "tuple_element_addr", "index_addr":
       return true
@@ -730,10 +828,38 @@ struct SILParser {
     let commentStart = isLiteral ? text.bytes.endIndex : (text.find(" // ") ?? text.bytes.endIndex)
     let typeStart = text.find(" : $", from: opcodeEnd) ?? commentStart
 
-    func define(_ input: SILValue) {
+    func define(_ input: SILValue, for result: Int) {
       var value = input
-      if let first = results.first { value.provenanceID = first }
-      for id in results { values[id] = value }
+      value.provenanceID = result
+      values[result] = value
+    }
+    func define(_ input: SILValue) {
+      for id in results { define(input, for: id) }
+    }
+    /// The decimal positional index after the last comma of an extract
+    /// instruction, or nil when the spelling is not the exact positional form.
+    func trailingPositionalIndex() -> Int? {
+      // `, loc` is debug information rather than another operand. Stop there:
+      // tuple element types can themselves contain commas, but the last comma
+      // before `loc` is the exact positional index separator.
+      let end = text.find(", loc ", from: opcodeEnd) ?? commentStart
+      var comma: Int?
+      var cursor = opcodeEnd
+      while cursor < end {
+        if text.bytes[cursor] == 0x2C { comma = cursor }
+        cursor += 1
+      }
+      guard let mark = comma else { return nil }
+      cursor = mark + 1
+      while cursor < end, text.bytes[cursor] == 0x20 { cursor += 1 }
+      var value = 0
+      var any = false
+      while cursor < end, text.bytes[cursor] >= 0x30, text.bytes[cursor] <= 0x39 {
+        value = value * 10 + Int(text.bytes[cursor] - 0x30)
+        cursor += 1
+        any = true
+      }
+      return any ? value : nil
     }
     func operand() -> SILValue {
       guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).first else {
@@ -787,34 +913,36 @@ struct SILParser {
       guard let hash = text.find(", #", from: opcodeEnd), let keyEnd = text.find(" : ", from: hash)
       else { return }
       define(SILValue(origin: .classMethod(key: text.string((hash + 3)..<keyEnd)), noEscape: false))
-    case "alloc_stack":
-      // A stack slot starts uninitialized. Its key being present is what
-      // makes the address local; its unknown value is what keeps an early
-      // load from acquiring provenance.
+    case "alloc_stack", "alloc_box":
+      // A local cell starts uninitialized. Its key being present is what
+      // makes the storage local; its unknown value is what keeps an early
+      // load from acquiring provenance. For `alloc_box` the first result is
+      // the box reference rather than the stored-value address, but treating
+      // it as an alias is deliberate: if the reference escapes, the cell can
+      // be projected and written elsewhere, so the escape rule must apply.
       for result in results {
         memoryBases[result] = result
         memoryContents[result] = .uninitialized
       }
       define(SILValue(origin: .unknown, noEscape: false))
-    case "store", "assign":
+    case "project_box":
+      // A local box reference and the address projected from it denote the
+      // same mutable cell. Uses of either one therefore participate in the
+      // same escape invalidation and store/load provenance as a stack slot.
+      propagateMemoryAlias()
+      define(SILValue(origin: .unknown, noEscape: false))
+    case "store", "store_borrow", "assign":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       if ids.count >= 2, let destination = memoryBase(of: ids[1]) {
         if let escaped = memoryBase(of: ids[0]) { memoryContents[escaped] = .unknown }
         let source = values[ids[0]] ?? SILValue(origin: .unknown, noEscape: false)
-        // A second store through another control-flow path is not proof that
-        // either value reaches a later load. Only repetition of the same SSA
-        // value keeps the fact; anything else fails closed.
-        switch memoryContents[destination] ?? .uninitialized {
-        case .uninitialized:
-          memoryContents[destination] =
-            source.origin == .unknown ? .unknown : .value(source)
-        case .value(let existing):
-          memoryContents[destination] = existing == source ? .value(existing) : .unknown
-        case .unknown:
-          memoryContents[destination] = .unknown
-        }
+        // A second store through another control-flow path may reach the same
+        // later load. Merge the bounded provenance alternatives; an unknown in
+        // either input remains fail-closed evidence rather than being forgotten.
+        memoryContents[destination] = mergedSILMemoryStore(
+          memoryContents[destination] ?? .uninitialized, source: source)
       }
-    case "load":
+    case "load", "load_borrow":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       var value = SILValue(origin: .unknown, noEscape: false)
       if let address = ids.first, let base = memoryBase(of: address),
@@ -832,9 +960,57 @@ struct SILParser {
       if ids.count >= 2, let source = memoryBase(of: ids[0]),
         let destination = memoryBase(of: ids[1])
       {
-        memoryContents[destination] = memoryContents[source] ?? .unknown
+        let existing = memoryContents[destination] ?? .uninitialized
+        switch memoryContents[source] ?? .unknown {
+        case .value(let sourceValue):
+          memoryContents[destination] = mergedSILMemoryStore(existing, source: sourceValue)
+        case .uninitialized, .unknown:
+          // A copy on one control-flow path does not erase a provenance-bearing
+          // value that reaches the same join on another path. Keep that value
+          // as an alternative beside the opaque copied bytes.
+          if case .value(let existingValue) = existing {
+            var opaque = SILValue(origin: .unknown, noEscape: existingValue.noEscape)
+            opaque.isFunctionValue = existingValue.isFunctionValue
+            memoryContents[destination] = .value(mergedSILValue(existingValue, opaque))
+          } else {
+            memoryContents[destination] = .unknown
+          }
+        }
       }
-    case "begin_access", "unchecked_addr_cast":
+    case "tuple", "struct":
+      // Positional aggregate construction. Scalar fields carry unknown
+      // provenance; function-typed fields keep the exact SSA value written
+      // there. The aggregate itself is deliberately not a function origin.
+      var value = SILValue(origin: .unknown, noEscape: false)
+      value.elements = SILParser.valueIDs(in: text, from: opcodeEnd, to: commentStart).map {
+        values[$0] ?? SILValue(origin: .unknown, noEscape: false)
+      }
+      define(value)
+    case "destructure_tuple", "destructure_struct":
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      guard let sourceID = ids.first,
+        let elements = values[sourceID]?.elements, elements.count == results.count
+      else {
+        define(SILValue(origin: .unknown, noEscape: false))
+        return
+      }
+      for (result, element) in zip(results, elements) { define(element, for: result) }
+    case "tuple_extract":
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      var value = SILValue(origin: .unknown, noEscape: false)
+      if let sourceID = ids.first, let index = trailingPositionalIndex(),
+        let elements = values[sourceID]?.elements, index >= 0, index < elements.count
+      {
+        value = elements[index]
+      }
+      value.noEscape = value.noEscape || text.find("@noescape", from: opcodeEnd) != nil
+      define(value)
+    case "begin_access", "unchecked_addr_cast", "struct_element_addr", "tuple_element_addr",
+      "index_addr":
+      // Because element slots are not modelled separately, a projection
+      // aliases the whole local cell. Reads therefore fail closed instead of
+      // inventing an element, and writes cannot leave stale whole-aggregate provenance
+      // behind as if the element had never changed.
       propagateMemoryAlias()
       define(SILValue(origin: .unknown, noEscape: false))
     case "destroy_addr":
@@ -916,6 +1092,7 @@ struct SILParser {
         var indirect = SILValue(origin: .unknown, noEscape: callee.noEscape)
         indirect.isDeclaredNonEscapingParameter = callee.isDeclaredNonEscapingParameter
         indirect.indirectOrigin = callee.origin
+        indirect.possibleOrigins = callee.possibleOrigins ?? [callee.origin]
         indirect.captures = callee.captures
         callee = indirect
       }

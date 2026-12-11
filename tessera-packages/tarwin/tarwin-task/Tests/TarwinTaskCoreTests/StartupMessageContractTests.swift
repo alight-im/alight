@@ -604,3 +604,235 @@ private func expectAssemblyIssue(
     #expect(accepted == 128)
   }
 }
+
+private func storeParentEntryReferenceUInt32(
+  _ value: UInt32, into output: inout [UInt8], at offset: Int
+) {
+  output[offset] = UInt8(truncatingIfNeeded: value)
+  output[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+  output[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+  output[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
+}
+
+private func storeParentEntryReferenceUInt64(
+  _ value: UInt64, into output: inout [UInt8], at offset: Int
+) {
+  storeParentEntryReferenceUInt32(UInt32(truncatingIfNeeded: value), into: &output, at: offset)
+  storeParentEntryReferenceUInt32(
+    UInt32(truncatingIfNeeded: value >> 32), into: &output, at: offset + 4)
+}
+
+private func parentEntryReferenceWire(
+  _ entries: [(tag: UInt32, rights: UInt32, handle: UInt64)]
+) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: entries.count * 16)
+  for (index, entry) in entries.enumerated() {
+    let at = index * 16
+    storeParentEntryReferenceUInt32(entry.tag, into: &bytes, at: at)
+    storeParentEntryReferenceUInt32(entry.rights, into: &bytes, at: at + 4)
+    storeParentEntryReferenceUInt64(entry.handle, into: &bytes, at: at + 8)
+  }
+  return bytes
+}
+
+private func parseParentEntryRecords(
+  _ bytes: [UInt8], capacity: Int = 64
+) -> (outcome: ParentStartupEntryWireParseOutcome, records: [ParentStartupEntryWireRecord]) {
+  var records = [ParentStartupEntryWireRecord](
+    repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0), count: capacity)
+  let outcome = bytes.withUnsafeBytes { raw in
+    records.withUnsafeMutableBufferPointer { output in
+      StartupMessageContract.parseParentEntryWire(bytes: raw, into: output)
+    }
+  }
+  return (outcome, records)
+}
+
+@Test func parentStartupEntryWireDecodesTheReferenceLayoutAndRoundtrips() {
+  let wire = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 0x1122_3344_5566_7788),
+    (tag: 4096, rights: 0xffff_ffff, handle: 0x2122_3344_5566_7788),
+  ])
+  let parsed = parseParentEntryRecords(wire)
+  #expect(parsed.outcome == .written(count: 2))
+  #expect(parsed.records[0].tag == 9)
+  #expect(parsed.records[0].rights == 0)
+  #expect(parsed.records[0].handle == 0x1122_3344_5566_7788)
+  #expect(parsed.records[1].tag == 4096)
+  #expect(parsed.records[1].rights == 0xffff_ffff)
+  #expect(parsed.records[1].handle == 0x2122_3344_5566_7788)
+
+  let records = Array(parsed.records.prefix(2))
+  var encoded = [UInt8](repeating: 0xaa, count: wire.count)
+  let written = records.withUnsafeBufferPointer { entries in
+    encoded.withUnsafeMutableBytes { output in
+      StartupMessageContract.writeParentEntryWire(entries, into: output)
+    }
+  }
+  #expect(written)
+  #expect(encoded == wire)
+}
+
+@Test func parentStartupEntryWireTreatsAnEmptyVectorAsExactInput() {
+  let parsed = parseParentEntryRecords([], capacity: 0)
+  #expect(parsed.outcome == .written(count: 0))
+
+  var output = [UInt8](repeating: 0xaa, count: 4)
+  let empty = [ParentStartupEntryWireRecord]()
+  let written = empty.withUnsafeBufferPointer { entries in
+    output.withUnsafeMutableBytes { bytes in
+      StartupMessageContract.writeParentEntryWire(entries, into: bytes)
+    }
+  }
+  #expect(written)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func parentStartupEntryWireAcceptsEveryParentSuppliableTagBoundary() {
+  for tag: UInt32 in [9, 10, 11, 4096, UInt32.max] {
+    let wire = parentEntryReferenceWire([(tag: tag, rights: 0, handle: 77)])
+    #expect(parseParentEntryRecords(wire).outcome == .written(count: 1))
+  }
+  for tag: UInt32 in [0, 1, 8, 12, 15, 4095] {
+    let wire = parentEntryReferenceWire([(tag: tag, rights: 0, handle: 77)])
+    #expect(
+      parseParentEntryRecords(wire).outcome
+        == .refused(.reservedTag(entry: 0, tag: tag)))
+  }
+}
+
+@Test func parentStartupEntryWireRefusesMalformedShapeBeforeWriting() {
+  for byteCount in [1, 15, 17, 31] {
+    let parsed = parseParentEntryRecords([UInt8](repeating: 0, count: byteCount))
+    #expect(parsed.outcome == .refused(.inexactByteCount(actual: byteCount)))
+  }
+
+  let oversized = [UInt8](repeating: 0, count: 65 * 16)
+  #expect(parseParentEntryRecords(oversized).outcome == .refused(.tooManyEntries(65)))
+
+  let twoEntries = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 1),
+    (tag: 10, rights: 0, handle: 2),
+  ])
+  let small = parseParentEntryRecords(twoEntries, capacity: 1)
+  #expect(small.outcome == .refused(.outputTooSmall(required: 2, actual: 1)))
+  #expect(small.records[0].tag == 0 && small.records[0].handle == 0)
+
+  let invalidSecond = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 1),
+    (tag: 12, rights: 0, handle: 2),
+  ])
+  let refused = parseParentEntryRecords(invalidSecond)
+  #expect(refused.outcome == .refused(.reservedTag(entry: 1, tag: 12)))
+  #expect(refused.records[0].tag == 0 && refused.records[1].tag == 0)
+}
+
+@Test func parentStartupEntryWireRefusesInvalidAndDuplicatedAuthorityFacts() {
+  let zeroHandle = parentEntryReferenceWire([(tag: 9, rights: 0, handle: 0)])
+  #expect(parseParentEntryRecords(zeroHandle).outcome == .refused(.invalidHandle(entry: 0)))
+
+  let duplicateTag = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 1),
+    (tag: 10, rights: 0, handle: 2),
+    (tag: 9, rights: 0, handle: 3),
+  ])
+  #expect(
+    parseParentEntryRecords(duplicateTag).outcome
+      == .refused(.duplicateTag(entry: 2, firstEntry: 0, tag: 9)))
+
+  let duplicateHandle = parentEntryReferenceWire([
+    (tag: 9, rights: 0, handle: 77),
+    (tag: 10, rights: 0, handle: 78),
+    (tag: 4096, rights: 0, handle: 77),
+  ])
+  #expect(
+    parseParentEntryRecords(duplicateHandle).outcome
+      == .refused(.duplicateHandle(entry: 2, firstEntry: 0, handle: 77)))
+}
+
+@Test func parentStartupEntryWireWriteIsValidationFirstAndNeverPartial() {
+  let invalid = [
+    ParentStartupEntryWireRecord(tag: 12, rights: 0, handle: 1),
+  ]
+  var output = [UInt8](repeating: 0xaa, count: 32)
+  var written = invalid.withUnsafeBufferPointer { entries in
+    output.withUnsafeMutableBytes { bytes in
+      StartupMessageContract.writeParentEntryWire(entries, into: bytes)
+    }
+  }
+  #expect(!written)
+  #expect(output.allSatisfy { $0 == 0xaa })
+
+  let duplicates = [
+    ParentStartupEntryWireRecord(tag: 9, rights: 0, handle: 1),
+    ParentStartupEntryWireRecord(tag: 10, rights: 0, handle: 1),
+  ]
+  written = duplicates.withUnsafeBufferPointer { entries in
+    output.withUnsafeMutableBytes { bytes in
+      StartupMessageContract.writeParentEntryWire(entries, into: bytes)
+    }
+  }
+  #expect(!written)
+  #expect(output.allSatisfy { $0 == 0xaa })
+
+  let valid = [
+    ParentStartupEntryWireRecord(tag: 9, rights: 0, handle: 1),
+    ParentStartupEntryWireRecord(tag: 10, rights: 0, handle: 2),
+  ]
+  var short = [UInt8](repeating: 0xaa, count: 31)
+  written = valid.withUnsafeBufferPointer { entries in
+    short.withUnsafeMutableBytes { bytes in
+      StartupMessageContract.writeParentEntryWire(entries, into: bytes)
+    }
+  }
+  #expect(!written)
+  #expect(short.allSatisfy { $0 == 0xaa })
+}
+
+@Test func parentStartupEntryWireCompositionAttachesRightsAfterExactDecode() {
+  let wire = parentEntryReferenceWire([
+    (tag: 9, rights: 0b0101, handle: 501),
+    (tag: 4096, rights: 0, handle: 502),
+  ])
+  let parsed = parseParentEntryRecords(wire)
+  guard case .written(let count) = parsed.outcome, count == 2 else {
+    Issue.record("valid parent-entry wire was refused")
+    return
+  }
+  let attached = [
+    parsed.records[0].attachingSourceRights(0b1111),
+    parsed.records[1].attachingSourceRights(0b1000),
+  ]
+  let assessment = attached.withUnsafeBufferPointer { entries in
+    StartupMessageContract.validateParentEntries(entries)
+  }
+  #expect(assessment == .valid)
+  #expect(StartupMessageContract.effectiveRights(of: attached[0]) == 0b0101)
+  #expect(StartupMessageContract.effectiveRights(of: attached[1]) == 0b1000)
+}
+
+@Test func parentStartupEntryWireDecodeStaysBoundedAtMaximumCapacity() {
+  let entries = (0..<64).map { index in
+    (tag: 4096 + UInt32(index), rights: UInt32(index), handle: UInt64(1_000 + index))
+  }
+  let wire = parentEntryReferenceWire(entries)
+  var records = [ParentStartupEntryWireRecord](
+    repeating: ParentStartupEntryWireRecord(tag: 0, rights: 0, handle: 0), count: 64)
+  measureKernelOperations {
+    var decodedEntries = 0
+    var handleSum: UInt64 = 0
+    for _ in 0..<128 {
+      let outcome = wire.withUnsafeBytes { raw in
+        records.withUnsafeMutableBufferPointer { output in
+          StartupMessageContract.parseParentEntryWire(bytes: raw, into: output)
+        }
+      }
+      if case .written(let count) = outcome {
+        decodedEntries += count
+        handleSum &+= records[63].handle
+      }
+    }
+    #expect(decodedEntries == 128 * 64)
+    #expect(handleSum == UInt64(128) * 1_063)
+  }
+}
