@@ -260,14 +260,19 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   /// Restore one processor's scheduler registration as it returns from the
   /// offline transition. Restoration registers a new center generation when
   /// withdrawal killed the old one and discards comparator belief that the
-  /// powered-down architectural timer may no longer have. The first settle of
-  /// the returning processor publishes whatever wake its restored scheduler
-  /// owns.
+  /// powered-down architectural timer may no longer have. The same hardware
+  /// power loss destroys a per-CPU performance-request register, so the
+  /// owner's frequency composition is asked for its exact invalidation here
+  /// rather than left believing a request such a register no longer holds.
+  /// The first settle of the returning processor publishes whatever wake its
+  /// restored scheduler owns and rewrites whatever frequency register the
+  /// loss invalidated.
   @discardableResult
   public func restoreOfflineDeepDeadline(
     _ cpu: Int
   ) -> KernelSchedulerDeepDeadlineBinding? {
-    scheduler.restoreOfflineDeepDeadline(cpu)
+    Owner.frequencyRegisterContextLost(on: cpu)
+    return scheduler.restoreOfflineDeepDeadline(cpu)
   }
 
   /// Start every secondary processor through the machine's start firmware

@@ -8,6 +8,22 @@ import TarwinTime
 import TarwinTimeDeep
 import XCTest
 
+/// Exercise frequency operations through the generic kernel-platform witness
+/// table, exactly as `KernelScheduler` does. Calling a concrete owner's static
+/// member directly would not prove that the refined hosted frequency-owner
+/// implementation is the witness the scheduler receives.
+private func kernelPlatformRequestFrequency<Platform: KernelSchedulerPlatform>(
+  for _: Platform.Type, cluster: UInt32, hz: UInt64, now: UInt64
+) -> UInt64? {
+  Platform.requestFrequency(cluster: cluster, hz: hz, now: now)
+}
+
+private func kernelPlatformApplyPendingFrequency<Platform: KernelSchedulerPlatform>(
+  for _: Platform.Type, on cpu: Int, report: (UInt64) -> Void
+) {
+  Platform.applyPendingFrequency(on: cpu, report: report)
+}
+
 private struct HostedLaneTestHardware: DeepDeadlineTimerHardware {
   var counter: UInt64 = 0
   var programmed: UInt64?
@@ -62,13 +78,12 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   let processClock: UnsafeMutablePointer<ProcessCPUTime>
   let threadClocks: UnsafeMutablePointer<ThreadCPUTime>
   let energy: HostedKernelEnergyComposition
+  let frequencyActuator: HostedKernelFrequencyActuator
   var energyRunBook: SchedulerEnergyRunBook { energy.runBook }
   private let energyLedgerLock = NSLock()
   private var openEnergyAccountStorage: [SchedulerEnergyAccount?] = [nil, nil]
   private let accountingAdvanceLock = NSLock()
   private var accountingBeginAdvanceStorage: UInt64 = 0
-  private let frequencyBoundaryLock = NSLock()
-  private var pendingFrequencyBoundaryStorage: [UInt64] = []
   private let realtimeLock = NSLock()
   private var realtimeUsedPpb: UInt64 = 0
   private var realtimeHeldByThread: [UInt64: UInt64] = [:]
@@ -113,23 +128,6 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     accountingAdvanceLock.lock()
     defer { accountingAdvanceLock.unlock() }
     return accountingBeginAdvanceStorage
-  }
-
-  /// The fixture's owner-level actuator model treats an accepted hosted
-  /// request as synchronous write evidence and queues its certified control
-  /// point until the owning CPU's scheduler pass drains it.
-  func noteFrequencyWriteAccepted(_ hz: UInt64) {
-    frequencyBoundaryLock.lock()
-    pendingFrequencyBoundaryStorage.append(hz)
-    frequencyBoundaryLock.unlock()
-  }
-
-  func takeFrequencyWriteBoundaries() -> [UInt64] {
-    frequencyBoundaryLock.lock()
-    defer { frequencyBoundaryLock.unlock() }
-    let pending = pendingFrequencyBoundaryStorage
-    pendingFrequencyBoundaryStorage.removeAll()
-    return pending
   }
 
   /// Open once, then reuse, one fixture process-energy account. The account
@@ -177,6 +175,10 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
     precondition(machine.installClusters([
       HostedClusterDescription(cpus: 0..<2, points: points, transitionLatency: 40)
     ]))
+    precondition(machine.installPerformanceControls([
+      HostedPerformanceControlDescription(
+        cluster: 0, controls: [10, 20], coordination: .anyCPU)
+    ]))
     let light = Self.require(
       HostedIdleState(
         entryLatency: 20, wakeLatency: 80, minResidency: 200,
@@ -197,6 +199,9 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
         idlePower: [[20, 5], [20, 5]], idleLatencyPolicy: latency),
       "the fixed machine tables are valid")
     self.machine = machine
+    frequencyActuator = Self.require(
+      HostedKernelFrequencyActuator(machine: machine, remoteDelayNanoseconds: 5),
+      "the fixed machine's coordinated frequency actuator is valid")
 
     records = UnsafeMutableBufferPointer<KernelSchedulerThread>.allocate(capacity: 8)
     for index in records.indices {
@@ -257,7 +262,7 @@ final class HostedKernelPlatformFixture: @unchecked Sendable {
   }
 }
 
-private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
+private enum HostedKernelPlatformOwner: HostedKernelFrequencyOwner {
   static let fixture = HostedKernelPlatformFixture()
 
   static var machine: HostedMachine { fixture.machine }
@@ -284,18 +289,7 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
 
   static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }
 
-  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
-    guard let index = Int(exactly: cluster),
-      case .accepted(let effectiveAt) = fixture.machine.requestFrequency(cluster: index, hz: hz)
-    else { return nil }
-    fixture.noteFrequencyWriteAccepted(hz)
-    return effectiveAt
-  }
-
-  static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {
-    guard cpu >= 0, cpu < fixture.machine.cpuCount else { return }
-    for hz in fixture.takeFrequencyWriteBoundaries() { report(hz) }
-  }
+  static var frequencyActuator: HostedKernelFrequencyActuator { fixture.frequencyActuator }
 
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 { 0 }
   static func workIntervalSlice(
@@ -615,7 +609,7 @@ final class HostedKernelPlatformTests: XCTestCase {
     let machine = fixture.machine
     var boundary = HostedTestPlatform.machine(on: 0)
 
-    try XCTUnwrap(machine.run(cpu: 0) {
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
       boundary.beginCPUAccounting(executing: 7, charging: 3)
       XCTAssertTrue(machine.advanceCounter(by: 42))
       boundary.endCPUAccounting(executing: 7, charging: 3)
@@ -786,26 +780,27 @@ final class HostedKernelPlatformTests: XCTestCase {
   func testHostedPlatformRequestsMachineFrequency() throws {
     let fixture = HostedKernelPlatformOwner.fixture
     let machine = fixture.machine
-    _ = fixture.takeFrequencyWriteBoundaries()
     let askedAt = machine.counter()
-    let effectiveAt = try XCTUnwrap(
-      HostedTestPlatform.requestFrequency(cluster: 0, hz: 1_200, now: askedAt))
-    XCTAssertEqual(effectiveAt, askedAt + 40)
-    XCTAssertEqual(machine.frequency(ofCPU: 0), 600)
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      let effectiveAt = try XCTUnwrap(
+        kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 0, hz: 1_200, now: askedAt))
+      XCTAssertEqual(effectiveAt, askedAt + 40)
+      XCTAssertEqual(machine.frequency(ofCPU: 0), 600)
 
-    var first: [UInt64] = []
-    HostedTestPlatform.applyPendingFrequency(on: 0) { first.append($0) }
-    XCTAssertEqual(first, [1_200])
+      var first: [UInt64] = []
+      kernelPlatformApplyPendingFrequency(for: HostedTestPlatform.self, on: 0) { first.append($0) }
+      XCTAssertEqual(first, [1_200])
 
-    machine.advanceCounter(by: 40)
-    XCTAssertEqual(machine.frequency(ofCPU: 0), 1_200)
-    XCTAssertNotNil(HostedTestPlatform.requestFrequency(cluster: 0, hz: 600, now: machine.counter()))
-    XCTAssertNotNil(HostedTestPlatform.requestFrequency(cluster: 0, hz: 1_200, now: machine.counter()))
-    var catchUp: [UInt64] = []
-    HostedTestPlatform.applyPendingFrequency(on: 0) { catchUp.append($0) }
-    XCTAssertEqual(catchUp, [600, 1_200])
-    XCTAssertTrue(machine.advanceCounter(by: 40))
-    XCTAssertNil(HostedTestPlatform.requestFrequency(cluster: 2, hz: 1_200, now: askedAt))
+      XCTAssertTrue(machine.advanceCounter(by: 40))
+      XCTAssertEqual(machine.frequency(ofCPU: 0), 1_200)
+      XCTAssertNotNil(kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 0, hz: 600, now: machine.counter()))
+      XCTAssertNotNil(kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 0, hz: 1_200, now: machine.counter()))
+      var catchUp: [UInt64] = []
+      kernelPlatformApplyPendingFrequency(for: HostedTestPlatform.self, on: 0) { catchUp.append($0) }
+      XCTAssertEqual(catchUp, [600, 1_200])
+      XCTAssertTrue(machine.advanceCounter(by: 40))
+    })
+    XCTAssertNil(kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 2, hz: 1_200, now: askedAt))
   }
 
   /// Preemption work is only requested on the exception stack and runs after
@@ -1105,23 +1100,28 @@ final class HostedKernelPlatformTests: XCTestCase {
     // Other platform tests legitimately exercise frequency transitions on
     // this shared machine. Return the cluster to its slow point before the
     // measured interval so the two rates below are the behavior under test.
-    if case .accepted = machine.requestFrequency(cluster: 0, hz: 600) {
-      XCTAssertTrue(machine.advanceCounter(by: 40))
-    }
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      XCTAssertNotNil(kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 0, hz: 600, now: machine.counter()))
+      kernelPlatformApplyPendingFrequency(for: HostedTestPlatform.self, on: 0) { _ in }
+    })
+    XCTAssertTrue(machine.advanceCounter(by: 40))
     XCTAssertEqual(machine.frequency(ofCPU: 0), 600)
     var settledRuntime = UInt64(0)
 
-    try XCTUnwrap(machine.run(cpu: 0) {
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
       boundary.beginCPUAccounting(executing: 5, charging: 5)
       XCTAssertEqual(fixture.energyRunBook.boundAccountSlot(cpu: 0), 1)
       XCTAssertTrue(machine.advanceCounter(by: 10_000_000))
 
-      guard case .accepted(let effectiveAt) = machine.requestFrequency(cluster: 0, hz: 1_200)
+      guard let effectiveAt = kernelPlatformRequestFrequency(
+        for: HostedTestPlatform.self, cluster: 0, hz: 1_200, now: machine.counter())
       else {
         XCTFail("the fixed fast operating point is accepted")
         return
       }
-      boundary.frequencyWriteAccepted(cpu: 0, hz: 1_200)
+      kernelPlatformApplyPendingFrequency(for: HostedTestPlatform.self, on: 0) { hz in
+        boundary.frequencyWriteAccepted(cpu: 0, hz: hz)
+      }
       XCTAssertTrue(machine.advanceCounter(by: 40))
       XCTAssertGreaterThanOrEqual(machine.counter(), effectiveAt)
       XCTAssertEqual(fixture.energyRunBook.boundAccountSlot(cpu: 0), 1)
@@ -1152,9 +1152,11 @@ final class HostedKernelPlatformTests: XCTestCase {
     // pre-transition point through the delivery wait.
     XCTAssertEqual(sample.usage.cpuFemtojoules, 24_000)
 
-    if case .accepted = machine.requestFrequency(cluster: 0, hz: 600) {
-      XCTAssertTrue(machine.advanceCounter(by: 40))
-    }
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      XCTAssertNotNil(kernelPlatformRequestFrequency(for: HostedTestPlatform.self, cluster: 0, hz: 600, now: machine.counter()))
+      kernelPlatformApplyPendingFrequency(for: HostedTestPlatform.self, on: 0) { _ in }
+    })
+    XCTAssertTrue(machine.advanceCounter(by: 40))
   }
 }
 

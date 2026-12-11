@@ -523,14 +523,27 @@ public protocol HostedKernelSchedulerOwner {
   /// a kernel that composes coordinated performance-request hardware must
   /// override this together with `applyPendingFrequency(on:report:)` so the
   /// exact accepted-write evidence reaches process-energy accounting.
+  /// `HostedKernelFrequencyActuator` is the hosted composition of that pair:
+  /// it stages the local request evidence this hook cannot report and drains
+  /// it on the owning CPU's serialized pass.
   static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64?
   /// Apply pending coordinated-frequency work on the owning CPU and report
   /// every certified control-point boundary newly crossed, in hardware order.
-  /// The owner normally forwards this to the power package's actuator. It is
-  /// bounded, allocation-free and non-sleeping, and must not re-enter the
+  /// The owner normally forwards this to `HostedKernelFrequencyActuator`. It
+  /// is bounded, allocation-free and non-sleeping, and must not re-enter the
   /// scheduler; the default means the simple hosted frequency model has no
   /// pending per-CPU write boundary to observe.
   static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void)
+  /// The CPU's own performance-request register was destroyed with the rest
+  /// of its hardware context, normally by a deep idle state or a CPU reset.
+  /// Coordinated frequency composition invalidates its record of that
+  /// register here so the next CPU pass writes the cluster's request again.
+  /// A register shared by the cluster is not the CPU's to lose in the hosted
+  /// machine, so that composition leaves its accepted and observed state
+  /// intact. The default is for the simple hosted frequency model, whose
+  /// requests are cluster state rather than a per-CPU register the scheduler
+  /// owns.
+  static func frequencyRegisterContextLost(on cpu: Int)
   /// A non-preemptible window ended.
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int)
   /// The earliest instant a timer object needs a processor at.
@@ -635,6 +648,47 @@ extension HostedKernelSchedulerOwner {
   }
 
   public static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {}
+
+  /// No per-CPU frequency register exists in the fallback machine model.
+  @_semantics("tarwin.context.any")
+  public static func frequencyRegisterContextLost(on cpu: Int) {}
+}
+
+/// A hosted scheduler owner whose frequency boundary is the coordinated
+/// performance-request actuator composition. Supplying the pinned actuator
+/// once installs both sides of the scheduler hook pair with exact accepted
+/// write evidence; owners with a different frequency controller still
+/// implement the underlying hooks themselves.
+public protocol HostedKernelFrequencyOwner: HostedKernelSchedulerOwner {
+  /// The machine lifetime's coordinated frequency actuator. The object owns
+  /// its tables and fixed boundary evidence; this requirement does not copy
+  /// or transfer that ownership.
+  static var frequencyActuator: HostedKernelFrequencyActuator { get }
+}
+
+extension HostedKernelFrequencyOwner {
+  @_semantics("tarwin.context.any")
+  public static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    frequencyActuator.requestFrequency(cluster: cluster, hz: hz, now: now)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {
+    _ = frequencyActuator.applyPendingFrequency(on: cpu, report: report)
+  }
+
+  /// Forget the CPU's register after firmware/reset context loss. This is a
+  /// machine-composition operation, not a scheduler pass: the owner calls it
+  /// from the same hotplug or reset serialization that established the loss.
+  @_semantics("tarwin.context.any")
+  public static func invalidateFrequencyRegister(on cpu: Int) {
+    frequencyActuator.invalidate(cpu: cpu)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func frequencyRegisterContextLost(on cpu: Int) {
+    invalidateFrequencyRegister(on: cpu)
+  }
 }
 
 /// The hosted machine's invariant counter as the CPU-accounting counter.
@@ -989,7 +1043,10 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       machine.waitForInterrupt()
       return
     }
-    if case .refused = machine.enterIdleState(state) {
+    switch machine.enterIdleState(state) {
+    case .stayed(let stay):
+      if stay.contextLost { Owner.frequencyRegisterContextLost(on: cpu) }
+    case .refused:
       // The governor's table names this state, so a refusal is the machine's
       // own entry constraint rather than a bad index. The architectural wait
       // is always a shallower correct state.
