@@ -124,7 +124,9 @@ struct KiosModuleSupportTests {
     let lines = manifest.split(separator: "\n").map {
       $0.trimmingCharacters(in: .whitespaces)
     }
+    #expect(lines.contains("name: \"\(KiosTree.openSourceCoreFoundationBootstrapTarget)\","))
     #expect(lines.contains("name: \"\(KiosTree.openSourceFoundationBootstrapTarget)\","))
+    #expect(lines.contains(".product(name: \"CoreFoundation\", package: \"swift-corelibs-foundation\")"))
     #expect(lines.contains(".product(name: \"Foundation\", package: \"swift-corelibs-foundation\"),"))
     #expect(lines.contains(".product(name: \"FoundationXML\", package: \"swift-corelibs-foundation\"),"))
     #expect(lines.contains(".product(name: \"FoundationNetworking\", package: \"swift-corelibs-foundation\")"))
@@ -132,6 +134,9 @@ struct KiosModuleSupportTests {
     #expect(lines.contains("name: \"_PhotosUI_SwiftUI\","))
     #expect(!lines.contains("name: \"_AuthenticationServices_SwiftUI\","))
     #expect(lines.contains("\"_PhotosUI_SwiftUI\","))
+    #expect(FileManager.default.fileExists(
+      atPath: umbrella.directory.appending(
+        path: "Sources/\(KiosTree.openSourceCoreFoundationBootstrapTarget)/Bootstrap.swift").path))
     #expect(FileManager.default.fileExists(
       atPath: umbrella.directory.appending(
         path: "Sources/\(KiosTree.openSourceFoundationBootstrapTarget)/Bootstrap.swift").path))
@@ -158,6 +163,16 @@ struct KiosModuleSupportTests {
     #expect(bootstrap?.destination == request.destination)
     #expect(bootstrap?.extraSwiftFlags == request.extraSwiftFlags)
     #expect(KiosTree.openSourceFoundationBootstrapRequest(for: request, packages: ["KPhotosUI"]) == nil)
+
+    let coreFoundationBootstrap = KiosTree.openSourceCoreFoundationBootstrapRequest(
+      for: request, packages: ["KFoundation", "KPhotosUI"])
+    #expect(coreFoundationBootstrap?.target == KiosTree.openSourceCoreFoundationBootstrapTarget)
+    #expect(coreFoundationBootstrap?.product == nil)
+    #expect(coreFoundationBootstrap?.configuration == .release)
+    #expect(coreFoundationBootstrap?.buildSystem == .native)
+    #expect(coreFoundationBootstrap?.destination == request.destination)
+    #expect(coreFoundationBootstrap?.extraSwiftFlags == request.extraSwiftFlags)
+    #expect(KiosTree.openSourceCoreFoundationBootstrapRequest(for: request, packages: ["KPhotosUI"]) == nil)
   }
 
   @Test func umbrellaManifestsUseTheRequestedToolchain() async throws {

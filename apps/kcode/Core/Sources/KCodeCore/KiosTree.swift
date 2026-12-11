@@ -29,6 +29,26 @@ public struct KiosTree: Sendable {
   /// Foundation instead.
   static let openSourceFoundationBootstrapTarget = "KiosFoundationBootstrap"
 
+  /// The umbrella target whose dependency closure is only the portable
+  /// CoreFoundation Swift module. It must compile before KCoreGraphics and
+  /// replacement Foundation because Foundation's package depends on
+  /// KCoreGraphics while KCoreGraphics and Foundation both import the
+  /// CoreFoundation overlay.
+  static let openSourceCoreFoundationBootstrapTarget = "KiosCoreFoundationBootstrap"
+
+  /// The CoreFoundation bootstrap build for one umbrella request, inheriting
+  /// the build's platform, configuration, toolchain, build system and flags.
+  static func openSourceCoreFoundationBootstrapRequest(
+    for request: BuildRequest,
+    packages: [String]
+  ) -> BuildRequest? {
+    guard packages.contains("KFoundation") else { return nil }
+    var bootstrap = request
+    bootstrap.product = nil
+    bootstrap.target = openSourceCoreFoundationBootstrapTarget
+    return bootstrap
+  }
+
   /// The bootstrap build for one umbrella request, inheriting the build's
   /// platform, configuration, toolchain, build system and compiler flags.
   static func openSourceFoundationBootstrapRequest(
@@ -358,6 +378,11 @@ public struct KiosTree: Sendable {
       extraSwiftFlags += ["-Xcc", "-fmodule-map-file=\(sqliteMap.path)"]
     }
     request.extraSwiftFlags = extraSwiftFlags
+    if let coreFoundationBootstrap = Self.openSourceCoreFoundationBootstrapRequest(
+      for: request, packages: umbrella.packages) {
+      driver.console("Building the open-source Core Foundation before the framework set")
+      try await driver.build(coreFoundationBootstrap)
+    }
     if let bootstrap = Self.openSourceFoundationBootstrapRequest(for: request, packages: umbrella.packages) {
       driver.console("Building the open-source Foundation before the framework set")
       try await driver.build(bootstrap)
@@ -561,6 +586,16 @@ public struct KiosTree: Sendable {
       targetBlocks.append(
         """
             .target(
+              name: "\(Self.openSourceCoreFoundationBootstrapTarget)",
+              dependencies: [
+                .product(name: "CoreFoundation", package: "swift-corelibs-foundation")
+              ],
+              path: "Sources/\(Self.openSourceCoreFoundationBootstrapTarget)"
+            )
+        """)
+      targetBlocks.append(
+        """
+            .target(
               name: "\(Self.openSourceFoundationBootstrapTarget)",
               dependencies: [
                 .product(name: "Foundation", package: "swift-corelibs-foundation"),
@@ -627,17 +662,30 @@ public struct KiosTree: Sendable {
     try Data(manifest.utf8).write(to: directory.appending(path: "Package.swift"))
     try Data("// Generated: the umbrella's only source; the SDK is its dependencies.\n".utf8)
       .write(to: sources.appending(path: "KiOSSDK.swift"))
+    let coreFoundationBootstrapSources = directory.appending(
+      path: "Sources/\(Self.openSourceCoreFoundationBootstrapTarget)", directoryHint: .isDirectory)
     let bootstrapSources = directory.appending(
       path: "Sources/\(Self.openSourceFoundationBootstrapTarget)", directoryHint: .isDirectory)
     if names.contains("KFoundation") {
+      try FileManager.default.createDirectory(at: coreFoundationBootstrapSources, withIntermediateDirectories: true)
+      try Data("""
+        // Generated: building this target first makes the vendored CoreFoundation
+        // Swift module available before KCoreGraphics and Foundation compile.
+
+        """.utf8).write(to: coreFoundationBootstrapSources.appending(path: "Bootstrap.swift"))
       try FileManager.default.createDirectory(at: bootstrapSources, withIntermediateDirectories: true)
       try Data("""
         // Generated: building this target first makes the vendored Foundation
         // module available before framework siblings compile their Foundation imports.
 
         """.utf8).write(to: bootstrapSources.appending(path: "Bootstrap.swift"))
-    } else if FileManager.default.fileExists(atPath: bootstrapSources.path) {
-      try FileManager.default.removeItem(at: bootstrapSources)
+    } else {
+      if FileManager.default.fileExists(atPath: coreFoundationBootstrapSources.path) {
+        try FileManager.default.removeItem(at: coreFoundationBootstrapSources)
+      }
+      if FileManager.default.fileExists(atPath: bootstrapSources.path) {
+        try FileManager.default.removeItem(at: bootstrapSources)
+      }
     }
     for integration in Self.appleSwiftUIIntegrationModules {
       let integrationSources = directory.appending(

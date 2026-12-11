@@ -23,6 +23,8 @@ enum KiosArchives {
   /// names Swift Build uses and the target names the native build system uses
   /// for Foundation's aliased swift-collections copy.
   static let foundationObjectModules = [
+    "CoreFoundation",
+    "KObjectiveC",
     "Foundation",
     "FoundationEssentials",
     "FoundationInternationalization",
@@ -205,12 +207,13 @@ enum KiosArchives {
   }
 
   /// Whether `module` belongs in the framework aggregate. The umbrella target
-  /// itself is empty; KCoreGraphics and KIOSurface are already part of the
-  /// Foundation archive because Foundation re-exports them. App, test,
+  /// itself is empty; CoreFoundation, KObjectiveC, KCoreGraphics and KIOSurface
+  /// are already part of the Foundation archive because Foundation re-exports
+  /// or implements that object-model surface. App, test,
   /// scenario, reference and compiler-tool products are not framework API.
   static func isFrameworkArchiveModule(_ module: String) -> Bool {
     guard module.hasPrefix("K") || module.hasPrefix("CK") else { return false }
-    guard !["KCoreGraphics", "KIOSurface", "KiosFrameworkSet", "KiOSSDK"].contains(module)
+    guard !["CoreFoundation", "KObjectiveC", "KCoreGraphics", "KIOSurface", "KiosFrameworkSet", "KiOSSDK"].contains(module)
     else { return false }
     return !module.hasSuffix("-tool")
       && !module.hasSuffix("App")

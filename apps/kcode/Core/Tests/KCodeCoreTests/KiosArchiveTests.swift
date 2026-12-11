@@ -45,6 +45,8 @@ struct KiosArchiveTests {
     let fixture = try Fixture()
     let coreZ = try fixture.addNativeObject("CoreFoundationOpenSource", "z.o")
     let coreA = try fixture.addNativeObject("CoreFoundationOpenSource", "a.o")
+    let coreSwift = try fixture.addNativeObject("CoreFoundation", "CoreFoundation.o")
+    let objectiveC = try fixture.addNativeObject("KObjectiveC", "KObjectiveC.o")
     let foundation = try fixture.addNativeObject("Foundation", "Foundation.o")
     let networking = try fixture.addNativeObject("FoundationNetworking", "FoundationNetworking.o")
     let graphics = try fixture.addNativeObject("KCoreGraphics", "KCoreGraphics.o")
@@ -54,7 +56,7 @@ struct KiosArchiveTests {
       appleObjectFormat: false,
       aliasList: fixture.root.appending(path: "missing-aliases.txt"))
 
-    #expect(objects == [coreA, coreZ, foundation, networking, graphics])
+    #expect(objects == [coreA, coreZ, coreSwift, objectiveC, foundation, networking, graphics])
   }
 
   @Test func appleFoundationObjectsUseTheRelocatedCoreFoundationObject() throws {
@@ -91,6 +93,7 @@ struct KiosArchiveTests {
     let clang = try fixture.addNativeObject("CKAlpha", "c.o")
     let ui = try fixture.addNativeObject("KwiftUI", "u.o")
     _ = try fixture.addNativeObject("KCoreGraphics", "cg.o")
+    _ = try fixture.addNativeObject("KObjectiveC", "object-model.o")
     _ = try fixture.addNativeObject("KIOSurface", "surface.o")
     _ = try fixture.addNativeObject("KiosFrameworkSet", "umbrella.o")
     _ = try fixture.addNativeObject("KiOSSDK", "kcode-umbrella.o")
