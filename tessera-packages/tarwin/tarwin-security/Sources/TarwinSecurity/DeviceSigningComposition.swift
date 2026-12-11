@@ -132,6 +132,94 @@ extension KernelKeyring {
       UnsafeRawBufferPointer(transcript), classical: pair.classical,
       postQuantum: pair.postQuantum, random: random, into: signature, work: work)
   }
+
+  /// Write and sign the canonical compile-service seal transcript through
+  /// fixed key-object custody.
+  ///
+  /// All memory-shape facts independent of object state are proved before
+  /// object lookup, so malformed public operation storage cannot be used as
+  /// an object-existence oracle. The fixed table then resolves both
+  /// generation-checked object references and narrowed rights, admitting
+  /// Ed25519 signing for the classical half and ML-DSA-65 signing for the
+  /// post-quantum half before transcript construction. The capability-checked
+  /// keyring operation repeats those exact admissions at the signing edge;
+  /// no raw backend reference is supplied by the caller. False writes no
+  /// signature and writes no transcript when the refusal occurs before
+  /// construction, which is every malformed-shape, object-custody or rights
+  /// refusal.
+  public func writeAndSignSealedCodeObjectTranscript(
+    kind: SealedCodeKind, architecture: CpuArchitecture, train: TarwinTrainVersion,
+    pageBytes: UInt32, pageCount: UInt64, digest: Measurement256,
+    objects: borrowing KernelKeyObjectTable,
+    classicalObjectReference: UInt64, classicalRights: UInt64,
+    postQuantumObjectReference: UInt64, postQuantumRights: UInt64,
+    random: UnsafeRawBufferPointer,
+    transcript: UnsafeMutableRawBufferPointer,
+    signature: UnsafeMutableRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>
+  ) -> Bool {
+    guard random.count == 32,
+      transcript.count == sealedCodeTranscriptByteCount,
+      signature.count == deviceSignatureByteCount,
+      work.count >= mldsa65SeedSigningWorkCount,
+      sealedCodeOperationStorageDisjoint(
+        transcript: transcript, signature: signature, random: random, work: work),
+      storageIsDisjoint(from: random),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(transcript)),
+      storageIsDisjoint(from: UnsafeRawBufferPointer(signature)),
+      storageIsDisjoint(fromWork: work)
+    else { return false }
+    guard objects.admission(
+      objectReference: classicalObjectReference, rights: classicalRights,
+      use: .signEd25519, keyring: self) == .admitted,
+      objects.admission(
+        objectReference: postQuantumObjectReference, rights: postQuantumRights,
+        use: .signMLDSA65, keyring: self) == .admitted,
+      let classical = objects.capability(
+        objectReference: classicalObjectReference, rights: classicalRights,
+        keyring: self),
+      let postQuantum = objects.capability(
+        objectReference: postQuantumObjectReference, rights: postQuantumRights,
+        keyring: self),
+      writeSealedCodeTranscript(
+        kind: kind, architecture: architecture, train: train, pageBytes: pageBytes,
+        pageCount: pageCount, digest: digest, into: transcript)
+    else { return false }
+    return signAsDevice(
+      UnsafeRawBufferPointer(transcript), classical: classical,
+      postQuantum: postQuantum, random: random, into: signature, work: work)
+  }
+
+  /// Copy the device public signing identity through fixed key-object
+  /// custody. Memory shape is proved before object lookup; the table then
+  /// resolves both objects and admits exact public-key read rights, and the
+  /// keyring repeats capability admission at the operation boundary. False
+  /// writes no output byte.
+  public func copyDeviceObjectPublicKey(
+    objects: borrowing KernelKeyObjectTable,
+    classicalObjectReference: UInt64, classicalRights: UInt64,
+    postQuantumObjectReference: UInt64, postQuantumRights: UInt64,
+    into output: UnsafeMutableRawBufferPointer,
+    work: UnsafeMutableBufferPointer<Int32>
+  ) -> Bool {
+    guard devicePublicKeyOperationShapeValid(keyring: self, output: output, work: work)
+    else { return false }
+    guard objects.admission(
+      objectReference: classicalObjectReference, rights: classicalRights,
+      use: .readEd25519PublicKey, keyring: self) == .admitted,
+      objects.admission(
+        objectReference: postQuantumObjectReference, rights: postQuantumRights,
+        use: .readMLDSA65PublicKey, keyring: self) == .admitted,
+      let classical = objects.capability(
+        objectReference: classicalObjectReference, rights: classicalRights,
+        keyring: self),
+      let postQuantum = objects.capability(
+        objectReference: postQuantumObjectReference, rights: postQuantumRights,
+        keyring: self)
+    else { return false }
+    return copyDevicePublicKey(
+      classical: classical, postQuantum: postQuantum, into: output, work: work)
+  }
 }
 
 /// Verify a device signature against the canonical compile-service seal

@@ -259,6 +259,89 @@ private func runTpmSealedUnseal(
   return (result, command, response, secret)
 }
 
+private final class TpmSealedObjectTableFixture {
+  let keyStorage: UnsafeMutableBufferPointer<KeyringSlot>
+  let referenceStorage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>
+  let objectStorage: UnsafeMutableBufferPointer<KernelKeyObjectSlot>
+  let ownerStorage: UnsafeMutableBufferPointer<KernelKeyObjectBackendOwner>
+  var keyring: KernelKeyring
+  var table: KernelKeyObjectTable
+
+  init?(objectCapacity: Int, keyringCapacity: Int) {
+    guard objectCapacity > 0, keyringCapacity >= objectCapacity else { return nil }
+    keyStorage = .allocate(capacity: keyringCapacity + 1)
+    referenceStorage = .allocate(capacity: objectCapacity + 1)
+    objectStorage = .allocate(capacity: objectCapacity + 1)
+    ownerStorage = .allocate(capacity: keyringCapacity + 1)
+    guard let keyring = KernelKeyring(storage: keyStorage),
+      let table = KernelKeyObjectTable(
+        referenceStorage: referenceStorage, objectStorage: objectStorage,
+        backendOwnerStorage: ownerStorage, keyringCapacity: keyringCapacity)
+    else {
+      keyStorage.deallocate()
+      referenceStorage.deallocate()
+      objectStorage.deallocate()
+      ownerStorage.deallocate()
+      return nil
+    }
+    self.keyring = keyring
+    self.table = table
+  }
+
+  deinit {
+    keyStorage.deallocate()
+    referenceStorage.deallocate()
+    objectStorage.deallocate()
+    ownerStorage.deallocate()
+  }
+
+  func installAuthenticationKey() -> UInt64? {
+    var material = [UInt8](repeating: 0x41, count: KeyringKeyClass.authentication.byteCount)
+    return material.withUnsafeMutableBytes {
+      keyring.install(material: $0, as: .authentication)
+    }
+  }
+
+  func installAuthenticationObject() -> UInt64? {
+    guard let backend = installAuthenticationKey() else { return nil }
+    return table.install(
+      kind: .user, backendReference: backend,
+      maximumTypeRights: KernelKeyRights.authenticate, keyring: keyring)
+  }
+}
+
+private func runTpmSealedObjectTableUnseal(
+  port: inout TpmSealedTestPort,
+  fixture: TpmSealedObjectTableFixture,
+  record: [UInt8] = tpmSealedRecord(),
+  maximumTypeRights: UInt64 = KernelKeyRights.seal | KernelKeyRights.open,
+  overlap: Bool = false
+) -> TpmSealedKeyObjectTableUnsealResult {
+  var command = [UInt8](repeating: 0x6d, count: 256)
+  var response = [UInt8](repeating: 0x6d, count: 256)
+  var secret = [UInt8](repeating: 0x6d, count: 64)
+  return record.withUnsafeBytes { recordBytes in
+    tpmSealedCallerNonce.withUnsafeBytes { nonceBytes in
+      command.withUnsafeMutableBytes { commandBytes in
+        response.withUnsafeMutableBytes { responseBytes in
+          secret.withUnsafeMutableBytes { secretBytes in
+            let responseArea = overlap
+              ? UnsafeMutableRawBufferPointer(
+                start: commandBytes.baseAddress.map { $0 + 64 }, count: 96)
+              : responseBytes
+            return unsealTpmSealedKeyObject(
+              port: &port, parentHandle: 0x8100_0001, record: recordBytes,
+              nonceCaller: nonceBytes, keyring: &fixture.keyring,
+              objects: &fixture.table, maximumTypeRights: maximumTypeRights,
+              sealedTo: tpmSealedMeasurements(), commandScratch: commandBytes,
+              responseScratch: responseArea, secretScratch: secretBytes)
+          }
+        }
+      }
+    }
+  }
+}
+
 private func runTpmSealedProvision(
   port: inout TpmSealedTestPort,
   overlap: Bool = false,
@@ -541,6 +624,89 @@ final class TpmSealedKeyTests: XCTestCase {
       })
       XCTAssertTrue(keyring.usable(backend))
     }
+  }
+
+  func testObjectTableCompositionInstallsExactlyOneSealedBootObject() throws {
+    let fixture = try XCTUnwrap(
+      TpmSealedObjectTableFixture(objectCapacity: 2, keyringCapacity: 3))
+    var port = TpmSealedTestPort()
+    let result = runTpmSealedObjectTableUnseal(port: &port, fixture: fixture)
+    guard case .installed(let objectReference) = result else {
+      XCTFail("expected fixed-object installation, got \(result)")
+      return
+    }
+
+    XCTAssertEqual(port.submissions, 5)
+    XCTAssertEqual(port.commandCodes, [0x157, 0x176, 0x17f, 0x15e, 0x165])
+    XCTAssertEqual(fixture.keyring.liveCount, 1)
+    XCTAssertEqual(fixture.table.liveCount, 1)
+    let snapshot = try XCTUnwrap(fixture.table.snapshot(
+      of: objectReference, keyring: fixture.keyring))
+    XCTAssertEqual(snapshot.kind, .sealedBoot)
+    XCTAssertEqual(snapshot.keyClass, .sealing)
+    XCTAssertEqual(
+      snapshot.maximumTypeRights, KernelKeyRights.seal | KernelKeyRights.open)
+    XCTAssertEqual(snapshot.bootMeasurements, tpmSealedMeasurements())
+    XCTAssertEqual(snapshot.backendState, .ready)
+    XCTAssertEqual(
+      fixture.table.admission(
+        objectReference: objectReference,
+        rights: KernelKeyRights.seal, use: .seal, keyring: fixture.keyring),
+      .admitted)
+  }
+
+  func testObjectTableCompositionPreflightsCustodyShapeAndCapacityBeforeTPM() throws {
+    let malformedFixture = try XCTUnwrap(
+      TpmSealedObjectTableFixture(objectCapacity: 2, keyringCapacity: 3))
+    var port = TpmSealedTestPort()
+    let malformedRights = runTpmSealedObjectTableUnseal(
+      port: &port, fixture: malformedFixture,
+      maximumTypeRights: KernelKeyRights.authenticate)
+    XCTAssertEqual(malformedRights, .malformedCustodyRequest)
+    XCTAssertEqual(port.submissions, 0)
+    XCTAssertEqual(malformedFixture.keyring.liveCount, 0)
+    XCTAssertEqual(malformedFixture.table.liveCount, 0)
+
+    let fullObjects = try XCTUnwrap(
+      TpmSealedObjectTableFixture(objectCapacity: 1, keyringCapacity: 3))
+    XCTAssertNotNil(fullObjects.installAuthenticationObject())
+    port = TpmSealedTestPort()
+    let objectFull = runTpmSealedObjectTableUnseal(port: &port, fixture: fullObjects)
+    XCTAssertEqual(objectFull, .objectTableFull)
+    XCTAssertEqual(port.submissions, 0)
+    XCTAssertEqual(fullObjects.keyring.liveCount, 1)
+    XCTAssertEqual(fullObjects.table.liveCount, 1)
+
+    let fullKeyring = try XCTUnwrap(
+      TpmSealedObjectTableFixture(objectCapacity: 1, keyringCapacity: 1))
+    XCTAssertNotNil(fullKeyring.installAuthenticationKey())
+    port = TpmSealedTestPort()
+    let keyringFull = runTpmSealedObjectTableUnseal(port: &port, fixture: fullKeyring)
+    XCTAssertEqual(keyringFull, .keyringFull)
+    XCTAssertEqual(port.submissions, 0)
+    XCTAssertEqual(fullKeyring.keyring.liveCount, 1)
+    XCTAssertEqual(fullKeyring.table.liveCount, 0)
+  }
+
+  func testObjectTableCompositionPutsMalformedEvidenceAndMemoryBeforeCapacity() throws {
+    let fixture = try XCTUnwrap(
+      TpmSealedObjectTableFixture(objectCapacity: 1, keyringCapacity: 3))
+    XCTAssertNotNil(fixture.installAuthenticationObject())
+    var malformedRecord = tpmSealedRecord()
+    malformedRecord[8] ^= 1
+    var port = TpmSealedTestPort()
+    let malformed = runTpmSealedObjectTableUnseal(
+      port: &port, fixture: fixture, record: malformedRecord)
+    XCTAssertEqual(malformed, .unsealIncomplete(.malformedRecord))
+    XCTAssertEqual(port.submissions, 0)
+
+    port = TpmSealedTestPort()
+    let overlapping = runTpmSealedObjectTableUnseal(
+      port: &port, fixture: fixture, overlap: true)
+    XCTAssertEqual(overlapping, .unsealIncomplete(.invalidRequest))
+    XCTAssertEqual(port.submissions, 0)
+    XCTAssertEqual(fixture.keyring.liveCount, 1)
+    XCTAssertEqual(fixture.table.liveCount, 1)
   }
 
   /// The hardware transfer is fixed-shape plus indexed keyring installation.

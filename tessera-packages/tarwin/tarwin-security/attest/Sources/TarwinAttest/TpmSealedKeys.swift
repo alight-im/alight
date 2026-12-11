@@ -225,6 +225,63 @@ public func provisionTpmSealedKey<Port: TpmPort>(
   return .sealed(byteCount: recordBytes)
 }
 
+private enum TpmSealedKeyUnsealPreflight {
+  case invalidRequest
+  case malformedRecord
+  case admitted(TarwinTpmSealedKeyRecord, Int, Int)
+}
+
+/// Validate every property of a TPM unseal transfer that can be known before
+/// the first port byte. The object-table composition uses the same proof to
+/// order malformed public evidence and memory shape before capacity admission;
+/// the raw keyring composition repeats it at its own boundary because either
+/// entry point may be reached without the other.
+private func preflightTpmSealedKeyUnseal<Port: TpmPort>(
+  port: borrowing Port,
+  parentHandle: UInt32,
+  record: UnsafeRawBufferPointer,
+  nonceCaller: UnsafeRawBufferPointer,
+  sealedTo bootMeasurements: BootMeasurements,
+  keyring: borrowing KernelKeyring,
+  commandScratch: UnsafeMutableRawBufferPointer,
+  responseScratch: UnsafeMutableRawBufferPointer,
+  secretScratch: UnsafeMutableRawBufferPointer
+) -> TpmSealedKeyUnsealPreflight {
+  guard tarwinTpmObjectHandleAdmitted(parentHandle), nonceCaller.count == 32
+  else { return .invalidRequest }
+  guard let parsed = parseTarwinTpmSealedKeyRecord(record) else { return .malformedRecord }
+  let keyBytes = parsed.keyClass.byteCount
+  let publicBlob = UnsafeRawBufferPointer(
+    start: record.baseAddress.map { $0 + parsed.publicBlob.lowerBound },
+    count: parsed.publicBlob.count)
+  let privateBlob = UnsafeRawBufferPointer(
+    start: record.baseAddress.map { $0 + parsed.privateBlob.lowerBound },
+    count: parsed.privateBlob.count)
+  guard tarwinTpmPublicBlobSealedToMeasurements(publicBlob, measurements: bootMeasurements)
+  else { return .malformedRecord }
+  guard let loadCommandBytes = tarwinTpmLoadCommandByteCount(
+    publicBlobBytes: publicBlob.count, privateBlobBytes: privateBlob.count),
+    secretScratch.count >= keyBytes,
+    commandScratch.count >= max(
+      max(loadCommandBytes, tarwinTpmPolicyUnsealCommandByteCount()),
+      max(
+        max(tarwinTpmPolicySessionStartCommandByteCount(), tarwinTpmPolicyPCRCommandByteCount()),
+        tarwinTpmFlushContextCommandByteCount())),
+    responseScratch.count >= 85 + keyBytes,
+    outputDisjoint(from: nonceCaller, into: commandScratch),
+    outputDisjoint(from: nonceCaller, into: responseScratch),
+    outputDisjoint(from: nonceCaller, into: secretScratch),
+    tarwinTpmKeyTransferStorageDisjoint(
+      record: record, commandScratch: commandScratch,
+      responseScratch: responseScratch, secretScratch: secretScratch),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(commandScratch)),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(responseScratch)),
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(secretScratch)),
+    port.byteCount() >= UInt64(loadCommandBytes)
+  else { return .invalidRequest }
+  return .admitted(parsed, keyBytes, loadCommandBytes)
+}
+
 /// Unseal one canonical `TTK1` TPM object into the kernel keyring.
 ///
 /// `parentHandle` is the boot storage-primary object under which the record's
@@ -264,38 +321,21 @@ public func unsealTpmSealedKeyIntoKeyring<Port: TpmPort>(
   responseScratch: UnsafeMutableRawBufferPointer,
   secretScratch: UnsafeMutableRawBufferPointer
 ) -> TpmSealedKeyUnsealResult {
-  guard tarwinTpmObjectHandleAdmitted(parentHandle), nonceCaller.count == 32
-  else { return .invalidRequest }
-  guard let parsed = parseTarwinTpmSealedKeyRecord(record) else { return .malformedRecord }
-  let keyBytes = parsed.keyClass.byteCount
+  let preflight = preflightTpmSealedKeyUnseal(
+    port: port, parentHandle: parentHandle, record: record, nonceCaller: nonceCaller,
+    sealedTo: bootMeasurements, keyring: keyring,
+    commandScratch: commandScratch, responseScratch: responseScratch,
+    secretScratch: secretScratch)
+  guard case let .admitted(parsed, keyBytes, loadCommandBytes) = preflight else {
+    if case .malformedRecord = preflight { return .malformedRecord }
+    return .invalidRequest
+  }
   let publicBlob = UnsafeRawBufferPointer(
     start: record.baseAddress.map { $0 + parsed.publicBlob.lowerBound },
     count: parsed.publicBlob.count)
   let privateBlob = UnsafeRawBufferPointer(
     start: record.baseAddress.map { $0 + parsed.privateBlob.lowerBound },
     count: parsed.privateBlob.count)
-  guard tarwinTpmPublicBlobSealedToMeasurements(publicBlob, measurements: bootMeasurements)
-  else { return .malformedRecord }
-  guard let loadCommandBytes = tarwinTpmLoadCommandByteCount(
-    publicBlobBytes: publicBlob.count, privateBlobBytes: privateBlob.count),
-    secretScratch.count >= keyBytes,
-    commandScratch.count >= max(
-      max(loadCommandBytes, tarwinTpmPolicyUnsealCommandByteCount()),
-      max(
-        max(tarwinTpmPolicySessionStartCommandByteCount(), tarwinTpmPolicyPCRCommandByteCount()),
-        tarwinTpmFlushContextCommandByteCount())),
-    responseScratch.count >= 85 + keyBytes,
-    outputDisjoint(from: nonceCaller, into: commandScratch),
-    outputDisjoint(from: nonceCaller, into: responseScratch),
-    outputDisjoint(from: nonceCaller, into: secretScratch),
-    tarwinTpmKeyTransferStorageDisjoint(
-      record: record, commandScratch: commandScratch,
-      responseScratch: responseScratch, secretScratch: secretScratch),
-    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(commandScratch)),
-    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(responseScratch)),
-    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(secretScratch)),
-    port.byteCount() >= UInt64(loadCommandBytes)
-  else { return .invalidRequest }
 
   var commandEraseCount = 0
   var responseEraseCount = 0
@@ -494,4 +534,106 @@ public func unsealTpmSealedKeyObject<Port: TpmPort>(
     return nil
   }
   return key
+}
+
+/// The result of TPM measurement-sealed unseal directly into fixed key-object
+/// custody.
+public enum TpmSealedKeyObjectTableUnsealResult: Equatable, Sendable {
+  /// The object unsealed, its transient TPM copy was flushed, the keyring
+  /// accepted the key and exactly one fixed-table object now owns it. The
+  /// associated value is the generation-checked object reference; no raw
+  /// keyring reference left the composition.
+  case installed(objectReference: UInt64)
+  /// The requested maximum key-type rights cannot describe a `.sealedBoot`
+  /// object for the record's key class. No TPM byte was written.
+  case malformedCustodyRequest
+  /// The fixed object table has no free object row. No TPM byte was written.
+  case objectTableFull
+  /// The keyring has no free backend slot. No TPM byte was written.
+  case keyringFull
+  /// The canonical transfer did not install a key. The precise record,
+  /// memory-shape, transport, policy-session, flush or keyring outcome of
+  /// the lower custody boundary is preserved.
+  case unsealIncomplete(TpmSealedKeyUnsealResult)
+  /// The prevalidated object mint unexpectedly failed after keyring
+  /// installation. The backend copy was destroyed immediately rather than
+  /// escaping as unowned custody.
+  case objectInstallFailed
+}
+
+/// Unseal one TPM measurement-sealed key directly into the fixed key-object
+/// table as one hardware-custody boundary.
+///
+/// This is the object-first form of `unsealTpmSealedKeyObject` for kernels
+/// whose persistent key custody is `KernelKeyObjectTable` rather than a
+/// caller-held object value. Every fact independent of object capacity is
+/// proved first: parent-handle shape, nonce shape, canonical `TTK1` record
+/// shape, the record's exact measurement-policy binding, transfer-memory
+/// capacity and isolation, keyring-backing isolation and transport capacity.
+/// A malformed or wrongly sealed record therefore cannot use table or keyring
+/// fullness as an oracle and never reaches the TPM. The composition then
+/// proves that a `.sealedBoot` object with `maximumTypeRights` can be
+/// represented and that the keyring has backend capacity, so either resource
+/// exhaustion is reported before the Load transaction rather than after the
+/// hardware policy has been exercised.
+///
+/// The lower transfer still performs exactly the canonical Load,
+/// StartAuthSession, PolicyPCR, Unseal and FlushContext sequence and erases
+/// transport and clear-secret copies on every entered path. Success installs
+/// exactly one `.sealedBoot` object whose measurement binding is the trusted
+/// boot state supplied to the TPM policy proof. Object provenance is custody
+/// evidence, not a replacement for the TPM's measurement enforcement. A
+/// defensive object-install failure after keyring installation destroys the
+/// backend copy immediately; no raw backend authority escapes on any path.
+public func unsealTpmSealedKeyObject<Port: TpmPort>(
+  port: inout Port,
+  parentHandle: UInt32,
+  record: UnsafeRawBufferPointer,
+  nonceCaller: UnsafeRawBufferPointer,
+  keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  maximumTypeRights: UInt64,
+  sealedTo bootMeasurements: BootMeasurements,
+  commandScratch: UnsafeMutableRawBufferPointer,
+  responseScratch: UnsafeMutableRawBufferPointer,
+  secretScratch: UnsafeMutableRawBufferPointer
+) -> TpmSealedKeyObjectTableUnsealResult {
+  let preflight = preflightTpmSealedKeyUnseal(
+    port: port, parentHandle: parentHandle, record: record, nonceCaller: nonceCaller,
+    sealedTo: bootMeasurements, keyring: keyring,
+    commandScratch: commandScratch, responseScratch: responseScratch,
+    secretScratch: secretScratch)
+  guard case let .admitted(parsed, _, _) = preflight else {
+    if case .malformedRecord = preflight {
+      return .unsealIncomplete(.malformedRecord)
+    }
+    return .unsealIncomplete(.invalidRequest)
+  }
+  guard objects.installationShapeValid(
+    kind: .sealedBoot, keyClass: parsed.keyClass,
+    maximumTypeRights: maximumTypeRights, sealedTo: bootMeasurements)
+  else {
+    return objects.liveCount >= objects.capacity
+      ? .objectTableFull : .malformedCustodyRequest
+  }
+  guard keyring.liveCount < keyring.capacity else { return .keyringFull }
+
+  let result = unsealTpmSealedKeyIntoKeyring(
+    port: &port, parentHandle: parentHandle, record: record, nonceCaller: nonceCaller,
+    sealedTo: bootMeasurements, keyring: &keyring,
+    commandScratch: commandScratch, responseScratch: responseScratch,
+    secretScratch: secretScratch)
+  guard case .installed(let backendReference) = result else {
+    return .unsealIncomplete(result)
+  }
+  guard
+    let objectReference = objects.install(
+      kind: .sealedBoot, backendReference: backendReference,
+      maximumTypeRights: maximumTypeRights,
+      keyring: keyring, sealedTo: bootMeasurements)
+  else {
+    _ = keyring.destroy(backendReference)
+    return .objectInstallFailed
+  }
+  return .installed(objectReference: objectReference)
 }

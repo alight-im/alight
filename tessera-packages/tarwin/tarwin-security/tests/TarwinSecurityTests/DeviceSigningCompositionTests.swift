@@ -14,6 +14,57 @@ private final class DeviceCompositionFixture {
   deinit { storage.deallocate() }
 }
 
+private final class DeviceObjectCompositionFixture {
+  let keyStorage: UnsafeMutableBufferPointer<KeyringSlot>
+  let referenceStorage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>
+  let objectStorage: UnsafeMutableBufferPointer<KernelKeyObjectSlot>
+  let ownerStorage: UnsafeMutableBufferPointer<KernelKeyObjectBackendOwner>
+  var keyring: KernelKeyring
+  var objects: KernelKeyObjectTable
+
+  init?(keyringCapacity: Int = 4, objectCapacity: Int = 4) {
+    keyStorage = .allocate(capacity: keyringCapacity + 1)
+    referenceStorage = .allocate(capacity: objectCapacity + 1)
+    objectStorage = .allocate(capacity: objectCapacity + 1)
+    ownerStorage = .allocate(capacity: keyringCapacity + 1)
+    guard let keyring = KernelKeyring(storage: keyStorage),
+      let objects = KernelKeyObjectTable(
+        referenceStorage: referenceStorage, objectStorage: objectStorage,
+        backendOwnerStorage: ownerStorage, keyringCapacity: keyringCapacity)
+    else {
+      keyStorage.deallocate()
+      referenceStorage.deallocate()
+      objectStorage.deallocate()
+      ownerStorage.deallocate()
+      return nil
+    }
+    self.keyring = keyring
+    self.objects = objects
+  }
+
+  deinit {
+    keyStorage.deallocate()
+    referenceStorage.deallocate()
+    objectStorage.deallocate()
+    ownerStorage.deallocate()
+  }
+
+  func installDevicePairObjects(
+    classical: UInt64, postQuantum: UInt64
+  ) -> (classicalObject: UInt64, postQuantumObject: UInt64)? {
+    let rights = KernelKeyRights.sign | KernelKeyRights.publicKey
+    guard
+      let classicalObject = objects.install(
+        kind: .user, backendReference: classical,
+        maximumTypeRights: rights, keyring: keyring),
+      let postQuantumObject = objects.install(
+        kind: .user, backendReference: postQuantum,
+        maximumTypeRights: rights, keyring: keyring)
+    else { return nil }
+    return (classicalObject, postQuantumObject)
+  }
+}
+
 private let compositionTrain = TarwinTrainVersion(year: 26, month: 11, week: 1)!
 private let compositionDigest = Measurement256(w0: 0x11, w1: 0x22, w2: 0x33, w3: 0x44)
 
@@ -26,6 +77,21 @@ final class DeviceSigningCompositionTests: XCTestCase {
       return true
     }) else {
       XCTFail("device key generation refused")
+      return DeviceSigningKeyPair(classical: 1, postQuantum: 2)!
+    }
+    return pair
+  }
+
+  private func generatedObjectPair(
+    _ fixture: DeviceObjectCompositionFixture
+  ) -> DeviceSigningKeyPair {
+    var byte: UInt8 = 0x40
+    guard let pair = fixture.keyring.generateDeviceSigningKeys(fill: { output in
+      byte &+= 1
+      for index in 0..<output.count { output[index] = byte &+ UInt8(truncatingIfNeeded: index) }
+      return true
+    }) else {
+      XCTFail("object device key generation refused")
       return DeviceSigningKeyPair(classical: 1, postQuantum: 2)!
     }
     return pair
@@ -114,6 +180,127 @@ final class DeviceSigningCompositionTests: XCTestCase {
         }
       }
     }
+  }
+
+  func testObjectFirstDeviceSigningRoundTripAndRightsRefusal() throws {
+    let fixture = try XCTUnwrap(DeviceObjectCompositionFixture())
+    let pair = generatedObjectPair(fixture)
+    let objects = try XCTUnwrap(
+      fixture.installDevicePairObjects(
+        classical: pair.classical, postQuantum: pair.postQuantum))
+    var transcript = [UInt8](repeating: 0, count: sealedCodeTranscriptByteCount)
+    var signature = [UInt8](repeating: 0, count: deviceSignatureByteCount)
+    var publicKey = [UInt8](repeating: 0x99, count: devicePublicKeyByteCount)
+    var signingWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+    var verifyWork = [Int32](repeating: 0, count: mldsa65VerificationWorkCount)
+    let random = [UInt8](repeating: 0x42, count: 32)
+
+    publicKey.withUnsafeMutableBytes { publicKey in
+      signingWork.withUnsafeMutableBufferPointer { work in
+        XCTAssertFalse(
+          fixture.keyring.copyDeviceObjectPublicKey(
+            objects: fixture.objects,
+            classicalObjectReference: objects.classicalObject,
+            classicalRights: KernelKeyRights.sign,
+            postQuantumObjectReference: objects.postQuantumObject,
+            postQuantumRights: KernelKeyRights.publicKey,
+            into: publicKey, work: work))
+      }
+    }
+    XCTAssertTrue(publicKey.allSatisfy { $0 == 0x99 })
+    publicKey = [UInt8](repeating: 0, count: devicePublicKeyByteCount)
+
+    publicKey.withUnsafeMutableBytes { publicKey in
+      signingWork.withUnsafeMutableBufferPointer { work in
+        XCTAssertTrue(
+          fixture.keyring.copyDeviceObjectPublicKey(
+            objects: fixture.objects,
+            classicalObjectReference: objects.classicalObject,
+            classicalRights: KernelKeyRights.publicKey,
+            postQuantumObjectReference: objects.postQuantumObject,
+            postQuantumRights: KernelKeyRights.publicKey,
+            into: publicKey, work: work))
+      }
+    }
+    random.withUnsafeBytes { random in
+      transcript.withUnsafeMutableBytes { transcript in
+        signature.withUnsafeMutableBytes { signature in
+          signingWork.withUnsafeMutableBufferPointer { work in
+            XCTAssertTrue(
+              fixture.keyring.writeAndSignSealedCodeObjectTranscript(
+                kind: .dynamicTIR, architecture: .aarch64, train: compositionTrain,
+                pageBytes: 16_384, pageCount: 4, digest: compositionDigest,
+                objects: fixture.objects,
+                classicalObjectReference: objects.classicalObject,
+                classicalRights: KernelKeyRights.sign,
+                postQuantumObjectReference: objects.postQuantumObject,
+                postQuantumRights: KernelKeyRights.sign,
+                random: random, transcript: transcript,
+                signature: signature, work: work))
+          }
+        }
+      }
+    }
+    publicKey.withUnsafeBytes { publicKey in
+      signature.withUnsafeBytes { signature in
+        verifyWork.withUnsafeMutableBufferPointer { work in
+          XCTAssertTrue(
+            sealedCodeDeviceSignatureValid(
+              kind: .dynamicTIR, architecture: .aarch64, train: compositionTrain,
+              pageBytes: 16_384, pageCount: 4, digest: compositionDigest,
+              publicKey: publicKey, signature: signature, work: work))
+        }
+      }
+    }
+
+    transcript = [UInt8](repeating: 0xc1, count: sealedCodeTranscriptByteCount)
+    signature = [UInt8](repeating: 0xc2, count: deviceSignatureByteCount)
+    random.withUnsafeBytes { random in
+      transcript.withUnsafeMutableBytes { transcript in
+        signature.withUnsafeMutableBytes { signature in
+          signingWork.withUnsafeMutableBufferPointer { work in
+            XCTAssertFalse(
+              fixture.keyring.writeAndSignSealedCodeObjectTranscript(
+                kind: .dynamicTIR, architecture: .aarch64, train: compositionTrain,
+                pageBytes: 16_384, pageCount: 4, digest: compositionDigest,
+                objects: fixture.objects,
+                classicalObjectReference: objects.classicalObject,
+                classicalRights: KernelKeyRights.publicKey,
+                postQuantumObjectReference: objects.postQuantumObject,
+                postQuantumRights: KernelKeyRights.sign,
+                random: random, transcript: transcript,
+                signature: signature, work: work))
+          }
+        }
+      }
+    }
+    XCTAssertTrue(transcript.allSatisfy { $0 == 0xc1 })
+    XCTAssertTrue(signature.allSatisfy { $0 == 0xc2 })
+
+    XCTAssertEqual(
+      fixture.objects.retire(objects.postQuantumObject, keyring: &fixture.keyring)?.complete,
+      true)
+    random.withUnsafeBytes { random in
+      transcript.withUnsafeMutableBytes { transcript in
+        signature.withUnsafeMutableBytes { signature in
+          signingWork.withUnsafeMutableBufferPointer { work in
+            XCTAssertFalse(
+              fixture.keyring.writeAndSignSealedCodeObjectTranscript(
+                kind: .dynamicTIR, architecture: .aarch64, train: compositionTrain,
+                pageBytes: 16_384, pageCount: 4, digest: compositionDigest,
+                objects: fixture.objects,
+                classicalObjectReference: objects.classicalObject,
+                classicalRights: KernelKeyRights.sign,
+                postQuantumObjectReference: objects.postQuantumObject,
+                postQuantumRights: KernelKeyRights.sign,
+                random: random, transcript: transcript,
+                signature: signature, work: work))
+          }
+        }
+      }
+    }
+    XCTAssertTrue(transcript.allSatisfy { $0 == 0xc1 })
+    XCTAssertTrue(signature.allSatisfy { $0 == 0xc2 })
   }
 
   func testSigningRefusalWritesNeitherTranscriptNorSignature() {

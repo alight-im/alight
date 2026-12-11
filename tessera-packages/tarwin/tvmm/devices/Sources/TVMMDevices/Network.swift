@@ -21,6 +21,8 @@ public enum VirtioNetworkFeature {
   public static let guestAnnounce: UInt64 = 1 << 21
   public static let multiQueue: UInt64 = 1 << 22
   public static let controlMACAddress: UInt64 = 1 << 23
+  public static let virtqueueNotificationCoalescing: UInt64 = 1 << 52
+  public static let notificationCoalescing: UInt64 = 1 << 53
   public static let guestUso4: UInt64 = 1 << 54
   public static let guestUso6: UInt64 = 1 << 55
   public static let hostUso: UInt64 = 1 << 56
@@ -88,6 +90,36 @@ public enum VirtioNetworkQueueResult: Equatable, Sendable {
   case idle
   case waiting
   case completed(interrupt: Bool)
+}
+
+/// One data virtqueue of the network device, in the control command's pair
+/// numbering rather than the wire's even/odd virtqueue numbering.
+public struct VirtioNetworkQueueSelector: Equatable, Sendable {
+  public var receive: Bool
+  public var pair: Int
+
+  public init(receive: Bool, pair: Int) {
+    self.receive = receive
+    self.pair = pair
+  }
+}
+
+/// The complete effect of processing one controlq command. A transport uses
+/// `completionInterrupt` for the control virtqueue and immediately services
+/// each queue in `dueCoalescingNotifications`: virtio requires a parameter
+/// change that already satisfies its new condition to produce the data
+/// queue's notification without waiting for another packet or timer tick.
+public struct VirtioNetworkControlResult: Equatable, Sendable {
+  public var completionInterrupt: Bool
+  public var dueCoalescingNotifications: [VirtioNetworkQueueSelector]
+
+  public init(
+    completionInterrupt: Bool,
+    dueCoalescingNotifications: [VirtioNetworkQueueSelector] = []
+  ) {
+    self.completionInterrupt = completionInterrupt
+    self.dueCoalescingNotifications = dueCoalescingNotifications
+  }
 }
 
 /// The host end of the virtual Ethernet link. Transmit completion means the
@@ -160,9 +192,11 @@ private struct RetainedNetworkTransmit: Equatable, Sendable {
 /// mergeable receive buffers, multi-queue automatic steering, configurable
 /// receive-side scaling with exact last-command-wins mode selection,
 /// hash reporting with exact RSS-precedence calculation parameters, dynamic
-/// guest offload state through VIRTIO_NET_CTRL_GUEST_OFFLOADS,
-/// status/announce, MAC/RX/VLAN filtering and speed/duplex reporting. It
-/// deliberately does not offer fragmentation or notification coalescing.
+/// guest offload state through VIRTIO_NET_CTRL_GUEST_OFFLOADS, exact
+/// packet-count and externally clocked microsecond notification coalescing
+/// for every transmit and receive virtqueue, status/announce, MAC/RX/VLAN
+/// filtering and speed/duplex reporting. It deliberately does not offer
+/// fragmentation.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
 
@@ -221,6 +255,14 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// Absence is virtio's initial state: every hash type disabled, the wire
   /// report NONE.
   private(set) var hashParameters: VirtioNetworkHashParameters?
+  /// Class-wide transmit and receive coalescing parameters, retained
+  /// separately because virtio makes them the power-on state of a queue that
+  /// is disabled and later enabled again. The per-queue arrays are the live
+  /// state commands and completions actually use.
+  private var transmitCoalescingClass = VirtioNetworkCoalescingParameters()
+  private var receiveCoalescingClass = VirtioNetworkCoalescingParameters()
+  private var transmitCoalescing: [VirtioNetworkCoalescingState]
+  private var receiveCoalescing: [VirtioNetworkCoalescingState]
 
   public init(
     mac: [UInt8], maximumQueuePairs: Int = 1, mtu: UInt16 = 1500,
@@ -243,6 +285,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       | VirtioNetworkFeature.controlReceive
       | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
       | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.controlMACAddress
+      | VirtioNetworkFeature.virtqueueNotificationCoalescing
+      | VirtioNetworkFeature.notificationCoalescing
       | VirtioNetworkFeature.rss | VirtioNetworkFeature.hashReport
       | VirtioNetworkFeature.speedDuplex
     if maximumQueuePairs > 1 { features |= VirtioNetworkFeature.multiQueue }
@@ -262,6 +306,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     pendingReceive = [[VirtioNetworkRxPacket]](repeating: [], count: maximumQueuePairs)
     retainedTransmit = [RetainedNetworkTransmit?](repeating: nil, count: maximumQueuePairs)
     pendingReceiveBuffers = [[VirtioDescriptorChain]](repeating: [], count: maximumQueuePairs)
+    transmitCoalescing = [VirtioNetworkCoalescingState](
+      repeating: VirtioNetworkCoalescingState(), count: maximumQueuePairs)
+    receiveCoalescing = [VirtioNetworkCoalescingState](
+      repeating: VirtioNetworkCoalescingState(), count: maximumQueuePairs)
   }
 
   public mutating func reset() {
@@ -276,6 +324,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     rss = nil
     hashParameters = nil
     enabledGuestOffloads = 0
+    transmitCoalescingClass = VirtioNetworkCoalescingParameters()
+    receiveCoalescingClass = VirtioNetworkCoalescingParameters()
+    for i in transmitCoalescing.indices { transmitCoalescing[i].reset() }
+    for i in receiveCoalescing.indices { receiveCoalescing[i].reset() }
     promiscuous = false; allMulticast = false; allUnicast = false
     noMulticast = false; noUnicast = false; noBroadcast = false
     unicastFilter = []; multicastFilter = []
@@ -310,6 +362,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       (VirtioNetworkFeature.guestAnnounce, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.multiQueue, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlMACAddress, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.virtqueueNotificationCoalescing, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.notificationCoalescing, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.rss, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.hashReport, VirtioNetworkFeature.controlQueue),
     ]
@@ -469,11 +523,12 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// Host `.wait` retains the validated chain and packet inside the device:
   /// no byte changes ownership, no used element is published and no younger
   /// transmit buffer on this queue may pass it. Device reset is the
-  /// cancellation point.
+  /// cancellation point. `nowMicroseconds` is the same monotonic clock handed
+  /// to receive processing, control processing and coalescing timer service.
   @discardableResult
   public mutating func processTransmit(
     queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
-    backend: any VirtioNetworkBackend
+    backend: any VirtioNetworkBackend, nowMicroseconds: UInt64 = 0
   ) throws -> VirtioNetworkQueueResult {
     guard queuePair >= 0 && queuePair < activeTransmitPairs else {
       throw VirtioNetworkError.invalidQueuePair
@@ -499,9 +554,22 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
         // transmit: the link already has the packet exactly once.
         retainedTransmit[queuePair] = nil
         automaticSteering.sent(request.packet.frame, pair: queuePair)
-        let interrupt = try transmitQueues[queuePair].complete(
+        let completionStart = transmitQueues[queuePair].nextUsedIndex
+        let notificationStart = transmitCoalescing[queuePair].notificationStartUsedIndex
+          ?? completionStart
+        _ = try transmitQueues[queuePair].complete(
           request.chain, bytesWritten: 0, layout: layout, memory: memory,
           features: state.acceptedFeatures)
+        let notification = transmitCoalescing[queuePair].completePacket(
+          nowMicroseconds: nowMicroseconds, usedIndex: completionStart)
+        let interrupt: Bool
+        if notification {
+          interrupt = try transmitQueues[queuePair].interruptNeeded(
+            newIndex: transmitQueues[queuePair].nextUsedIndex, oldIndex: notificationStart,
+            layout: layout, memory: memory, features: state.acceptedFeatures)
+        } else {
+          interrupt = false
+        }
         return .completed(interrupt: interrupt)
       }
     } catch {
@@ -654,16 +722,140 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     return hashParameters?.hash(for: frame)
   }
 
+  private func receivePairEnabled(_ pair: Int) -> Bool {
+    pair >= 0 && pair < activeQueuePairs
+  }
+
+  private func transmitPairEnabled(_ pair: Int) -> Bool {
+    pair >= 0 && pair < activeTransmitPairs
+  }
+
+  /// Decode virtio-net's queue numbering for the coalescing control: receive
+  /// pair p is virtqueue 2p and transmit pair p is virtqueue 2p + 1. Only a
+  /// pair the driver currently uses is enabled; the control queue is never a
+  /// transmit or receive virtqueue for this command.
+  private func enabledCoalescingQueue(_ virtqueueIndex: Int) -> (receive: Bool, pair: Int)? {
+    guard virtqueueIndex >= 0, virtqueueIndex < maximumQueuePairs * 2 else { return nil }
+    if virtqueueIndex & 1 == 0 {
+      let pair = virtqueueIndex / 2
+      return receivePairEnabled(pair) ? (receive: true, pair: pair) : nil
+    }
+    let pair = (virtqueueIndex - 1) / 2
+    return transmitPairEnabled(pair) ? (receive: false, pair: pair) : nil
+  }
+
+  /// The live parameters of one queue pair, including a per-queue override.
+  /// This is transport evidence for arming timers and diagnostics; control
+  /// commands remain the only mutation path.
+  public func notificationCoalescingParameters(
+    receive: Bool, queuePair: Int
+  ) -> VirtioNetworkCoalescingParameters? {
+    guard queuePair >= 0, queuePair < maximumQueuePairs else { return nil }
+    return receive
+      ? receiveCoalescing[queuePair].parameters
+      : transmitCoalescing[queuePair].parameters
+  }
+
+  /// Whether the queue has an incomplete moderated group whose timer half is
+  /// still running. A false answer means there is no time-based notification
+  /// to arm; the packet half may still complete future work immediately.
+  public func notificationCoalescingTimerArmed(receive: Bool, queuePair: Int) -> Bool {
+    guard queuePair >= 0, queuePair < maximumQueuePairs else { return false }
+    return receive
+      ? receiveCoalescing[queuePair].timerArmed
+      : transmitCoalescing[queuePair].timerArmed
+  }
+
+  /// The monotonic microsecond count at which the queue's armed moderation
+  /// timer expires, or nil when no timer is armed. A transport uses this
+  /// deadline to schedule the call to `serviceNotificationCoalescingTimer`;
+  /// the device model itself remains clock-free.
+  public func notificationCoalescingTimerDeadline(
+    receive: Bool, queuePair: Int
+  ) -> UInt64? {
+    guard queuePair >= 0, queuePair < maximumQueuePairs else { return nil }
+    return receive
+      ? receiveCoalescing[queuePair].timerDeadlineMicroseconds
+      : transmitCoalescing[queuePair].timerDeadlineMicroseconds
+  }
+
+  /// Service the timer half of notification coalescing for one enabled
+  /// transmit or receive queue. The transport-independent model has no clock
+  /// or interrupt controller: the embedder supplies a monotonic microsecond
+  /// count when its moderation timer (or ordinary device loop) runs, and the
+  /// answer is whether virtio's ring event rules permit an interrupt now.
+  /// A met condition is consumed even when driver suppression makes the
+  /// answer false; the next packet starts a new group exactly as virtio
+  /// specifies. Timer service never publishes or consumes a ring entry.
+  @discardableResult
+  public mutating func serviceNotificationCoalescingTimer(
+    receive: Bool, queuePair: Int, layout: SplitVirtqueueLayout,
+    memory: any VirtioMemory, nowMicroseconds: UInt64
+  ) throws -> Bool {
+    let enabled = receive ? receivePairEnabled(queuePair) : transmitPairEnabled(queuePair)
+    guard enabled, queuePair < maximumQueuePairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    var coalescing = receive ? receiveCoalescing[queuePair] : transmitCoalescing[queuePair]
+    let notificationStart = coalescing.notificationStartUsedIndex
+    guard coalescing.serviceTimer(nowMicroseconds: nowMicroseconds) else { return false }
+    let queue = receive ? receiveQueues[queuePair] : transmitQueues[queuePair]
+    // A timer has no fresh publication of its own. Judge the deferred
+    // notification over the whole interval published by its group: event-index
+    // suppression is therefore exactly the union of the answers the individual
+    // completions would have produced had coalescing not held them.
+    let interrupt: Bool
+    if let notificationStart {
+      interrupt = try queue.interruptNeeded(
+        newIndex: queue.nextUsedIndex, oldIndex: notificationStart,
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+    } else {
+      // A met group always has a first publication. If future composition
+      // ever loses that evidence, a spurious interrupt is the safe virtio
+      // answer; suppressing it could lose completion evidence permanently.
+      interrupt = true
+    }
+    if receive { receiveCoalescing[queuePair] = coalescing }
+    else { transmitCoalescing[queuePair] = coalescing }
+    return interrupt
+  }
+
+  /// A queue that becomes enabled starts with the class-wide parameters of
+  /// its direction, or zero when no class command exists. virtio's queue
+  /// re-enable rule is not a per-queue override preserving mechanism.
+  private mutating func replaceActiveCoalescingPairs(receive: Bool, count: Int) {
+    if receive {
+      let old = activeQueuePairs
+      activeQueuePairs = count
+      guard count > old else { return }
+      for pair in old..<count {
+        receiveCoalescing[pair].reset()
+        receiveCoalescing[pair].setParameters(receiveCoalescingClass, nowMicroseconds: 0)
+      }
+    } else {
+      let old = activeTransmitPairs
+      activeTransmitPairs = count
+      guard count > old else { return }
+      for pair in old..<count {
+        transmitCoalescing[pair].reset()
+        transmitCoalescing[pair].setParameters(transmitCoalescingClass, nowMicroseconds: 0)
+      }
+    }
+  }
+
   /// Fill receive buffers with the packet at the head of the host link.
   /// One available chain is one virtio receive buffer, however many
   /// descriptor elements that buffer is scattered over. Without
   /// MERGE_RXBUF the packet must fit that one buffer. With MERGE_RXBUF the
   /// device may hold consumed buffers privately until enough exist, but it
   /// publishes every buffer of one packet together: the driver never sees a
-  /// partial packet as completed receive work.
+  /// partial packet as completed receive work. `nowMicroseconds` is the same
+  /// monotonic clock handed to transmit processing, control processing and
+  /// coalescing timer service.
   @discardableResult
   public mutating func processReceive(
-    queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory
+    queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    nowMicroseconds: UInt64 = 0
   ) throws -> Bool? {
     let queueLimit = steeringUsesRss ? maximumQueuePairs : activeQueuePairs
     guard queuePair >= 0 && queuePair < queueLimit else {
@@ -700,9 +892,18 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
       try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
       _ = pendingReceive[queuePair].removeFirst()
-      return try receiveQueues[queuePair].complete(
+      let completionStart = receiveQueues[queuePair].nextUsedIndex
+      let notificationStart = receiveCoalescing[queuePair].notificationStartUsedIndex
+        ?? completionStart
+      _ = try receiveQueues[queuePair].complete(
         chain, bytesWritten: UInt64(needed), layout: layout, memory: memory,
         features: state.acceptedFeatures)
+      let notification = receiveCoalescing[queuePair].completePacket(
+        nowMicroseconds: nowMicroseconds, usedIndex: completionStart)
+      guard notification else { return false }
+      return try receiveQueues[queuePair].interruptNeeded(
+        newIndex: receiveQueues[queuePair].nextUsedIndex, oldIndex: notificationStart,
+        layout: layout, memory: memory, features: state.acceptedFeatures)
     }
 
     var buffers = pendingReceiveBuffers[queuePair]
@@ -750,23 +951,49 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       throw VirtioNetworkError.receiveBufferTooSmall
     }
 
-    let interrupt = try receiveQueues[queuePair].completeAll(
+    let completionStart = receiveQueues[queuePair].nextUsedIndex
+    let notificationStart = receiveCoalescing[queuePair].notificationStartUsedIndex
+      ?? completionStart
+    _ = try receiveQueues[queuePair].completeAll(
       completions, layout: layout, memory: memory, features: state.acceptedFeatures)
     _ = pendingReceive[queuePair].removeFirst()
     pendingReceiveBuffers[queuePair] = []
-    return interrupt
+    let notification = receiveCoalescing[queuePair].completePacket(
+      nowMicroseconds: nowMicroseconds, usedIndex: completionStart)
+    guard notification else { return false }
+    return try receiveQueues[queuePair].interruptNeeded(
+      newIndex: receiveQueues[queuePair].nextUsedIndex, oldIndex: notificationStart,
+      layout: layout, memory: memory, features: state.acceptedFeatures)
   }
 
   private func controlBoolean(_ data: [UInt8]) -> Bool? {
     data.count == 1 && data[0] <= 1 ? data[0] == 1 : nil
   }
 
-  /// Consume one controlq command. The command-specific data is the readable
-  /// stream after class/command; the final writable byte is the ack.
+  /// Consume one controlq command and report only whether completing that
+  /// command interrupts the control virtqueue. Transports implementing
+  /// notification coalescing should use `processControlDetailed`, whose result
+  /// also names data queues made due by a parameter change.
   @discardableResult
   public mutating func processControl(
-    layout: SplitVirtqueueLayout, memory: any VirtioMemory
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    nowMicroseconds: UInt64 = 0
   ) throws -> Bool? {
+    let result = try processControlDetailed(
+      layout: layout, memory: memory, nowMicroseconds: nowMicroseconds)
+    return result?.completionInterrupt
+  }
+
+  /// Consume one controlq command. The command-specific data is the readable
+  /// stream after class/command; the final writable byte is the ack.
+  /// `nowMicroseconds` is the same monotonic clock handed to queue processing
+  /// and coalescing timer service, because a replacement parameter block is
+  /// checked against completions already counted in that time domain.
+  @discardableResult
+  public mutating func processControlDetailed(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    nowMicroseconds: UInt64 = 0
+  ) throws -> VirtioNetworkControlResult? {
     guard state.acceptedFeatures & VirtioNetworkFeature.controlQueue != 0 else { return nil }
     guard let chain = try controlQueue.pop(
       layout: layout, memory: memory, features: state.acceptedFeatures)
@@ -777,6 +1004,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     let cls = bytes[0], command = bytes[1]
     let data = Array(bytes.dropFirst(2))
     var ack: UInt8 = 1
+    var deviceResponse: [UInt8] = []
+    var dueCoalescingNotifications: [VirtioNetworkQueueSelector] = []
 
     switch (cls, command) {
     case (0, 0), (0, 1):
@@ -865,8 +1094,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
         data.count == 2 else { break }
       let pairs = Int(le16(data[0..<2]))
       guard pairs >= 1 && pairs <= maximumQueuePairs else { break }
-      activeQueuePairs = pairs
-      activeTransmitPairs = pairs
+      replaceActiveCoalescingPairs(receive: true, count: pairs)
+      replaceActiveCoalescingPairs(receive: false, count: pairs)
       // Virtio's steering mode is last-command-wins whenever both automatic
       // steering and configurable RSS are negotiated.
       steeringUsesRss = false
@@ -913,7 +1142,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
           pairLimit: maximumQueuePairs)
       else { break }
       rss = acceptedRss
-      activeTransmitPairs = maximumTransmit
+      replaceActiveCoalescingPairs(receive: false, count: maximumTransmit)
       steeringUsesRss = true
       ack = 0
     case (4, 2):
@@ -943,13 +1172,79 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       }
       steeringUsesRss = false
       ack = 0
+    case (6, 0), (6, 1):
+      // TX_SET/RX_SET apply to every queue of their direction, including a
+      // pair a later multiqueue command enables. This is what makes a later
+      // class command override an earlier per-queue command, as virtio's
+      // last-command-wins example requires.
+      guard state.acceptedFeatures & VirtioNetworkFeature.notificationCoalescing != 0,
+        data.count == 8, let parameters = VirtioNetworkCoalescingParameters(wireBytes: data)
+      else { break }
+      if command == 0 {
+        transmitCoalescingClass = parameters
+        for pair in 0..<activeTransmitPairs {
+          transmitCoalescing[pair].setParameters(parameters, nowMicroseconds: nowMicroseconds)
+          if transmitCoalescing[pair].notificationPending {
+            dueCoalescingNotifications.append(
+              VirtioNetworkQueueSelector(receive: false, pair: pair))
+          }
+        }
+      } else {
+        receiveCoalescingClass = parameters
+        for pair in 0..<activeQueuePairs {
+          receiveCoalescing[pair].setParameters(parameters, nowMicroseconds: nowMicroseconds)
+          if receiveCoalescing[pair].notificationPending {
+            dueCoalescingNotifications.append(
+              VirtioNetworkQueueSelector(receive: true, pair: pair))
+          }
+        }
+      }
+      ack = 0
+    case (6, 2):
+      // VQ_SET is vq_index, reserved, then the parameter structure. The
+      // reserved field is ignored exactly as the device requirement states.
+      guard state.acceptedFeatures & VirtioNetworkFeature.virtqueueNotificationCoalescing != 0,
+        data.count == 12,
+        let queue = enabledCoalescingQueue(Int(le16(data[0..<2]))),
+        let parameters = VirtioNetworkCoalescingParameters(wireBytes: Array(data[4..<12]))
+      else { break }
+      if queue.receive {
+        receiveCoalescing[queue.pair].setParameters(parameters, nowMicroseconds: nowMicroseconds)
+        if receiveCoalescing[queue.pair].notificationPending {
+          dueCoalescingNotifications.append(
+            VirtioNetworkQueueSelector(receive: true, pair: queue.pair))
+        }
+      } else {
+        transmitCoalescing[queue.pair].setParameters(parameters, nowMicroseconds: nowMicroseconds)
+        if transmitCoalescing[queue.pair].notificationPending {
+          dueCoalescingNotifications.append(
+            VirtioNetworkQueueSelector(receive: false, pair: queue.pair))
+        }
+      }
+      ack = 0
+    case (6, 3):
+      // VQ_GET reads only vq_index and reserved from the driver and writes
+      // the parameter structure before the final ack. Too little writable
+      // space is a malformed driver request, not a queue-breaking device
+      // fault: the answer is simply VIRTIO_NET_ERR.
+      guard state.acceptedFeatures & VirtioNetworkFeature.virtqueueNotificationCoalescing != 0,
+        data.count == 4, chain.writableBytes >= 9,
+        let queue = enabledCoalescingQueue(Int(le16(data[0..<2])))
+      else { break }
+      deviceResponse = queue.receive
+        ? receiveCoalescing[queue.pair].parameters.wireBytes
+        : transmitCoalescing[queue.pair].parameters.wireBytes
+      ack = 0
     default:
       ack = 1
     }
 
-    try writeWritableBytes([ack], at: 0, into: chain, memory: memory)
-    return try controlQueue.complete(
-      chain, bytesWritten: 1, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+    try writeWritableBytes(deviceResponse + [ack], at: 0, into: chain, memory: memory)
+    let completionInterrupt = try controlQueue.complete(
+      chain, bytesWritten: UInt64(deviceResponse.count + 1), layout: layout,
+      memory: memory, features: state.acceptedFeatures)
+    return VirtioNetworkControlResult(
+      completionInterrupt: completionInterrupt,
+      dueCoalescingNotifications: dueCoalescingNotifications)
   }
 }

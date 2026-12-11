@@ -68,3 +68,109 @@ public func installSecureElementDeviceSigningKeys<R: SecureElementRegisters>(
   }
   return pair
 }
+
+/// The result of secure-element device-signing installation directly into
+/// fixed key-object custody.
+public enum SecureElementDeviceSigningObjectInstallResult: Equatable, Sendable {
+  /// Both hardware-root-derived halves were installed and exactly one fixed
+  /// object owns each backend. No raw keyring reference left the composition.
+  case installed(classicalObjectReference: UInt64, postQuantumObjectReference: UInt64)
+  /// Transfer memory is too small or overlaps keyring backing. No mailbox
+  /// command was sent.
+  case malformedCustodyRequest
+  /// The fixed object table cannot represent both halves. No mailbox command
+  /// was sent.
+  case objectTableFull
+  /// The keyring cannot hold both backends. No mailbox command was sent.
+  case keyringFull
+  /// A secure-element derivation or keyring installation failed. Any
+  /// already installed raw half was destroyed before this result and no
+  /// object was minted.
+  case keyInstallFailed
+  /// The prevalidated object mint unexpectedly failed after keyring
+  /// installation. Both backend copies were destroyed or retired immediately
+  /// rather than escaping as unowned custody.
+  case objectInstallFailed
+}
+
+/// Install the boot-local hybrid device signing identity directly as two
+/// hardware-root key objects.
+///
+/// This is the fixed-table production form of
+/// `installSecureElementDeviceSigningKeys`. Transfer memory shape and
+/// keyring-backing isolation are proved first. The composition then proves
+/// two object rows and two keyring backend slots before the first mailbox
+/// command, so resource exhaustion cannot consume either hardware-root
+/// derivation. Both objects are `.hardwareRoot` and their maximum type rights
+/// are exactly `sign | publicKey`: the compile-service identity must sign and
+/// publish its verification identity, while hardware-root custody is never
+/// exportable even in wrapped form.
+///
+/// The lower canonical-label boundary still performs the two independent
+/// derivations using the fixed purpose context `Tarwin device signing v1`;
+/// the hardware root and compound device identifier never enter kernel
+/// memory. Raw backend references exist only inside this composition. If the
+/// second derivation fails the first backend is destroyed before object
+/// minting begins. If a defensive object-install failure nevertheless occurs,
+/// every installed backend copy is destroyed or retired through the canonical
+/// object custody path before `.objectInstallFailed` returns. Success returns
+/// only the two generation-checked object references.
+public func installSecureElementDeviceSigningKeyObjects<R: SecureElementRegisters>(
+  secureElement: inout SecureElementMailbox<R>, keyring: inout KernelKeyring,
+  objects: inout KernelKeyObjectTable,
+  scratch: UnsafeMutableRawBufferPointer
+) -> SecureElementDeviceSigningObjectInstallResult {
+  let context = secureElementDeviceSigningContextBytes()
+  guard scratch.count >= KeyringKeyClass.signing.byteCount,
+    scratch.count >= KeyringKeyClass.postQuantumSigning.byteCount,
+    keyring.storageIsDisjoint(from: UnsafeRawBufferPointer(scratch))
+  else { return .malformedCustodyRequest }
+  guard objects.capacity - objects.liveCount >= 2 else { return .objectTableFull }
+  guard keyring.capacity - keyring.liveCount >= 2 else { return .keyringFull }
+
+  let maximumTypeRights = KernelKeyRights.sign | KernelKeyRights.publicKey
+  guard objects.installationShapeValid(
+    kind: .hardwareRoot, keyClass: .signing,
+    maximumTypeRights: maximumTypeRights),
+    objects.installationShapeValid(
+      kind: .hardwareRoot, keyClass: .postQuantumSigning,
+      maximumTypeRights: maximumTypeRights)
+  else { return .malformedCustodyRequest }
+
+  guard
+    let classical = installSecureElementRootKey(
+      secureElement: &secureElement, keyring: &keyring, keyClass: .signing,
+      context: context, scratch: scratch)
+  else { return .keyInstallFailed }
+  guard
+    let postQuantum = installSecureElementRootKey(
+      secureElement: &secureElement, keyring: &keyring, keyClass: .postQuantumSigning,
+      context: context, scratch: scratch)
+  else {
+    _ = keyring.destroy(classical)
+    return .keyInstallFailed
+  }
+
+  guard
+    let classicalObject = objects.install(
+      kind: .hardwareRoot, backendReference: classical,
+      maximumTypeRights: maximumTypeRights, keyring: keyring)
+  else {
+    _ = keyring.destroy(classical)
+    _ = keyring.destroy(postQuantum)
+    return .objectInstallFailed
+  }
+  guard
+    let postQuantumObject = objects.install(
+      kind: .hardwareRoot, backendReference: postQuantum,
+      maximumTypeRights: maximumTypeRights, keyring: keyring)
+  else {
+    let retirement = objects.retire(classicalObject, keyring: &keyring)
+    if retirement?.backendDestroyed != true { _ = keyring.destroy(classical) }
+    _ = keyring.destroy(postQuantum)
+    return .objectInstallFailed
+  }
+  return .installed(
+    classicalObjectReference: classicalObject,
+    postQuantumObjectReference: postQuantumObject)
+}

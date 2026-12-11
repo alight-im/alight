@@ -47,7 +47,8 @@ final class NetworkTests: XCTestCase {
     guestUso4: Bool = false, guestUso6: Bool = false, hostUso: Bool = false,
     guestHeaderLength: Bool = false, controlVLAN: Bool = true,
     multiQueue: Bool = true, rss: Bool = false, hashReport: Bool = false,
-    controlGuestOffloads: Bool = false
+    controlGuestOffloads: Bool = false, notificationCoalescing: Bool = false,
+    virtqueueNotificationCoalescing: Bool = false, ringEventIndex: Bool = false
   ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
@@ -78,6 +79,11 @@ final class NetworkTests: XCTestCase {
     if rss { accepted |= VirtioNetworkFeature.rss }
     if hashReport { accepted |= VirtioNetworkFeature.hashReport }
     if controlGuestOffloads { accepted |= VirtioNetworkFeature.controlGuestOffloads }
+    if notificationCoalescing { accepted |= VirtioNetworkFeature.notificationCoalescing }
+    if virtqueueNotificationCoalescing {
+      accepted |= VirtioNetworkFeature.virtqueueNotificationCoalescing
+    }
+    if ringEventIndex { accepted |= VirtioFeature.ringEventIndex }
     try device.selectFeatures(accepted)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
@@ -163,13 +169,46 @@ final class NetworkTests: XCTestCase {
   private func controlAck(
     _ device: inout VirtioNetworkDevice, memory: ByteMemory,
     layout: SplitVirtqueueLayout, controlClass: UInt8 = 4,
-    command: UInt8, payload: [UInt8], slot: Int
+    command: UInt8, payload: [UInt8], slot: Int,
+    nowMicroseconds: UInt64 = 0
   ) throws -> UInt8 {
     try publish(
       memory, layout: layout, readable: [controlClass, command] + payload,
       writable: 1, slot: slot)
-    _ = try XCTUnwrap(device.processControl(layout: layout, memory: memory))
+    _ = try XCTUnwrap(
+      device.processControl(layout: layout, memory: memory, nowMicroseconds: nowMicroseconds))
     return try memory.readUInt8(at: 0x5000)
+  }
+
+  private func controlResult(
+    _ device: inout VirtioNetworkDevice, memory: ByteMemory,
+    layout: SplitVirtqueueLayout, controlClass: UInt8 = 6,
+    command: UInt8, payload: [UInt8], slot: Int,
+    nowMicroseconds: UInt64 = 0
+  ) throws -> (ack: UInt8, result: VirtioNetworkControlResult) {
+    try publish(
+      memory, layout: layout, readable: [controlClass, command] + payload,
+      writable: 1, slot: slot)
+    let result = try XCTUnwrap(
+      device.processControlDetailed(
+        layout: layout, memory: memory, nowMicroseconds: nowMicroseconds))
+    return (try memory.readUInt8(at: 0x5000), result)
+  }
+
+  /// Run a control command whose device-visible answer is data followed by
+  /// the ack byte, the shape of VIRTIO_NET_CTRL_NOTF_COAL_VQ_GET.
+  private func controlResponse(
+    _ device: inout VirtioNetworkDevice, memory: ByteMemory,
+    layout: SplitVirtqueueLayout, controlClass: UInt8 = 6,
+    command: UInt8, payload: [UInt8], slot: Int, responseBytes: Int
+  ) throws -> (bytes: [UInt8], ack: UInt8) {
+    try publish(
+      memory, layout: layout, readable: [controlClass, command] + payload,
+      writable: responseBytes + 1, slot: slot)
+    _ = try XCTUnwrap(device.processControl(layout: layout, memory: memory))
+    return (
+      try memory.readBytes(at: 0x5000, count: responseBytes),
+      try memory.readUInt8(at: 0x5000 + UInt64(responseBytes)))
   }
 
   private func rssReceiveLayouts() -> (
@@ -2075,5 +2114,453 @@ final class NetworkTests: XCTestCase {
       let written = try memory.readBytes(at: 0x9000 + UInt64(index) * 0x800, count: count)
       XCTAssertTrue(hashEvidence(written) == (0, 0, 0))
     }
+  }
+
+  private func coalescingPayload(maxPackets: UInt32, maxMicroseconds: UInt32) -> [UInt8] {
+    var bytes: [UInt8] = []
+    appendControlWord(&bytes, Int(maxPackets), 4)
+    appendControlWord(&bytes, Int(maxMicroseconds), 4)
+    return bytes
+  }
+
+  private func virtqueueCoalescingPayload(
+    index: UInt16, reserved: UInt16 = 0,
+    maxPackets: UInt32? = nil, maxMicroseconds: UInt32 = 0
+  ) -> [UInt8] {
+    var bytes: [UInt8] = []
+    appendControlWord(&bytes, Int(index), 2)
+    appendControlWord(&bytes, Int(reserved), 2)
+    if let maxPackets {
+      appendControlWord(&bytes, Int(maxPackets), 4)
+      appendControlWord(&bytes, Int(maxMicroseconds), 4)
+    }
+    return bytes
+  }
+
+  private func transmitLayout() -> SplitVirtqueueLayout {
+    layout(driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+  }
+
+  private func transmitOne(
+    _ device: inout VirtioNetworkDevice, memory: ByteMemory,
+    layout: SplitVirtqueueLayout, backend: NetworkBackend,
+    slot: Int, nowMicroseconds: UInt64
+  ) throws -> VirtioNetworkQueueResult {
+    try publish(
+      memory, layout: layout, readable: [UInt8](repeating: 0, count: 12) + frame(),
+      slot: slot)
+    return try device.processTransmit(
+      queuePair: 0, layout: layout, memory: memory, backend: backend,
+      nowMicroseconds: nowMicroseconds)
+  }
+
+  func testNotificationCoalescingFeaturesRequireControlQueue() {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 2, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(
+        VirtioFeature.version1 | VirtioNetworkFeature.notificationCoalescing)
+    ) { error in
+      XCTAssertEqual(error as? VirtioDeviceStateError, .unofferedFeature)
+    }
+    XCTAssertThrowsError(
+      try device.selectFeatures(
+        VirtioFeature.version1 | VirtioNetworkFeature.virtqueueNotificationCoalescing)
+    ) { error in
+      XCTAssertEqual(error as? VirtioDeviceStateError, .unofferedFeature)
+    }
+  }
+
+  func testNotificationCoalescingControlIsLastCommandWinsPerVirtqueue() throws {
+    var device = try device(
+      notificationCoalescing: true, virtqueueNotificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitClass = coalescingPayload(maxPackets: 3, maxMicroseconds: 40)
+    let receiveClass = coalescingPayload(maxPackets: 4, maxMicroseconds: 50)
+
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: transmitClass, slot: 0), 0)
+    XCTAssertEqual(
+      device.notificationCoalescingParameters(receive: false, queuePair: 0),
+      VirtioNetworkCoalescingParameters(maxPackets: 3, maxMicroseconds: 40))
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 1, payload: receiveClass, slot: 1), 0)
+    XCTAssertEqual(
+      device.notificationCoalescingParameters(receive: true, queuePair: 1),
+      VirtioNetworkCoalescingParameters(maxPackets: 4, maxMicroseconds: 50))
+
+    // Receive pair one (virtqueue index two) is not enabled while the driver
+    // uses one pair, even though the device has two pairs of rings.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 2,
+        payload: virtqueueCoalescingPayload(index: 2, maxPackets: 2, maxMicroseconds: 20),
+        slot: 2), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: [2, 0], slot: 3), 0)
+
+    // The reserved field is ignored, and GET returns exactly the live
+    // per-queue override in virtio's little-endian wire order.
+    let receiveOverride = virtqueueCoalescingPayload(
+      index: 2, reserved: 0xffff, maxPackets: 2, maxMicroseconds: 20)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 2, payload: receiveOverride, slot: 4), 0)
+    var response = try controlResponse(
+      &device, memory: memory, layout: controlLayout,
+      command: 3, payload: virtqueueCoalescingPayload(index: 2, reserved: 0xffff),
+      slot: 5, responseBytes: 8)
+    XCTAssertEqual(response.bytes, coalescingPayload(maxPackets: 2, maxMicroseconds: 20))
+    XCTAssertEqual(response.ack, 0)
+
+    // A later class command overrides the earlier per-queue command for that
+    // queue, exactly as virtio's last-command-wins example requires.
+    let replacement = coalescingPayload(maxPackets: 5, maxMicroseconds: 60)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 1, payload: replacement, slot: 6), 0)
+    response = try controlResponse(
+      &device, memory: memory, layout: controlLayout,
+      command: 3, payload: virtqueueCoalescingPayload(index: 2),
+      slot: 7, responseBytes: 8)
+    XCTAssertEqual(response.bytes, replacement)
+    XCTAssertEqual(response.ack, 0)
+  }
+
+  func testNotificationCoalescingSuppressesTransmitInterruptsUntilPacketCount() throws {
+    var device = try device(notificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitLayout = self.transmitLayout()
+    let backend = NetworkBackend()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 3, maxMicroseconds: 1_000),
+        slot: 0), 0)
+
+    for index in 0..<4 {
+      let result = try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: index, nowMicroseconds: UInt64(100 + index))
+      XCTAssertEqual(result, .completed(interrupt: index == 2))
+    }
+  }
+
+  func testNotificationCoalescingTimerExpiresAndSuppressionConsumesTheGroup() throws {
+    var device = try device(notificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitLayout = self.transmitLayout()
+    let backend = NetworkBackend()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 3, maxMicroseconds: 50),
+        slot: 0), 0)
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 0, nowMicroseconds: 100),
+      .completed(interrupt: false))
+    XCTAssertTrue(device.notificationCoalescingTimerArmed(receive: false, queuePair: 0))
+    XCTAssertEqual(
+      device.notificationCoalescingTimerDeadline(receive: false, queuePair: 0), 150)
+
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 149))
+    XCTAssertTrue(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 150))
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 160))
+
+    // Driver suppression decides whether the interrupt is generated, not
+    // whether the met condition ends the group: the group is consumed even
+    // when the flags byte suppresses this notification.
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 1, nowMicroseconds: 200),
+      .completed(interrupt: false))
+    try memory.writeUInt16(at: transmitLayout.availableFlagsAddress, value: 1)
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 250))
+    try memory.writeUInt16(at: transmitLayout.availableFlagsAddress, value: 0)
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 300))
+  }
+
+  func testNotificationCoalescingReceiveCountsWholePackets() throws {
+    var device = try device(notificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 1, payload: coalescingPayload(maxPackets: 2, maxMicroseconds: 100),
+        slot: 0), 0)
+
+    for index in 0..<2 {
+      try receiveBuffer(
+        memory, layout: receiveLayout, index: index,
+        address: 0x9000 + UInt64(index) * 0x800, length: 1600)
+      device.enqueueReceive(.plain(frame()), queuePair: 0)
+      let interrupt = try XCTUnwrap(
+        device.processReceive(
+          queuePair: 0, layout: receiveLayout, memory: memory,
+          nowMicroseconds: UInt64(500 + index)))
+      XCTAssertEqual(interrupt, index == 1)
+    }
+  }
+
+  func testNotificationCoalescingParameterChangePendsADueNotification() throws {
+    var device = try device(notificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitLayout = self.transmitLayout()
+    let backend = NetworkBackend()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 3, maxMicroseconds: 100),
+        slot: 0), 0)
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 0, nowMicroseconds: 100),
+      .completed(interrupt: false))
+
+    // One packet is already in the group. Lowering max_packets to one makes
+    // the condition met immediately: detailed control processing names the
+    // queue at once, and timer service converts that due edge into the data
+    // queue's interrupt decision even though the time half has not expired.
+    let change = try controlResult(
+      &device, memory: memory, layout: controlLayout, controlClass: 6,
+      command: 0, payload: coalescingPayload(maxPackets: 1, maxMicroseconds: 100),
+      slot: 1, nowMicroseconds: 101)
+    XCTAssertEqual(change.ack, 0)
+    XCTAssertEqual(
+      change.result.dueCoalescingNotifications,
+      [VirtioNetworkQueueSelector(receive: false, pair: 0)])
+    XCTAssertTrue(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 101))
+  }
+
+
+
+  func testNotificationCoalescingPendingParameterChangeDoesNotSwallowNextPacket() throws {
+    var device = try device(notificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitLayout = self.transmitLayout()
+    let backend = NetworkBackend()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 3, maxMicroseconds: 100),
+        slot: 0), 0)
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 0, nowMicroseconds: 100),
+      .completed(interrupt: false))
+
+    // At 160 the fifty-microsecond replacement is already satisfied by the
+    // packet timestamped at 100. The next packet both reports that older edge
+    // and opens the next moderation group; it is not absorbed into the older
+    // group's notification.
+    let change = try controlResult(
+      &device, memory: memory, layout: controlLayout, controlClass: 6,
+      command: 0, payload: coalescingPayload(maxPackets: 3, maxMicroseconds: 50),
+      slot: 1, nowMicroseconds: 160)
+    XCTAssertEqual(change.ack, 0)
+    XCTAssertEqual(
+      change.result.dueCoalescingNotifications,
+      [VirtioNetworkQueueSelector(receive: false, pair: 0)])
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 1, nowMicroseconds: 170),
+      .completed(interrupt: true))
+    XCTAssertEqual(
+      device.notificationCoalescingTimerDeadline(receive: false, queuePair: 0), 220)
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 219))
+    XCTAssertTrue(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 220))
+  }
+
+  func testNotificationCoalescingDeferredTimerUsesTheWholeEventInterval() throws {
+    var device = try device(notificationCoalescing: true, ringEventIndex: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitLayout = self.transmitLayout()
+    let backend = NetworkBackend()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 3, maxMicroseconds: 50),
+        slot: 0), 0)
+
+    // The first completion crosses event index zero, but coalescing holds its
+    // notification. At expiry the device must still see that crossing even
+    // though there is no fresh publication: using only the next hypothetical
+    // used index would lose this interrupt permanently.
+    try memory.writeUInt16(at: transmitLayout.usedEventAddress, value: 0)
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 0, nowMicroseconds: 100),
+      .completed(interrupt: false))
+    XCTAssertTrue(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 150))
+
+    // An event beyond the whole deferred interval really is suppressed. The
+    // timer consumes the group without manufacturing an interrupt.
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 1, nowMicroseconds: 200),
+      .completed(interrupt: false))
+    try memory.writeUInt16(at: transmitLayout.usedEventAddress, value: 3)
+    XCTAssertFalse(
+      try device.serviceNotificationCoalescingTimer(
+        receive: false, queuePair: 0, layout: transmitLayout, memory: memory,
+        nowMicroseconds: 250))
+  }
+
+
+  func testNotificationCoalescingPacketCountUsesTheWholeEventInterval() throws {
+    var device = try device(notificationCoalescing: true, ringEventIndex: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let transmitLayout = self.transmitLayout()
+    let backend = NetworkBackend()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 2, maxMicroseconds: 1_000),
+        slot: 0), 0)
+    try memory.writeUInt16(at: transmitLayout.usedEventAddress, value: 0)
+
+    // Event index zero is crossed by the first, coalesced completion. The
+    // second completion meets max_packets; although its one-publication
+    // interval no longer crosses zero, the completed group's whole interval
+    // does, so the notification is due rather than lost.
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 0, nowMicroseconds: 100),
+      .completed(interrupt: false))
+    XCTAssertEqual(
+      try transmitOne(
+        &device, memory: memory, layout: transmitLayout, backend: backend,
+        slot: 1, nowMicroseconds: 101),
+      .completed(interrupt: true))
+  }
+
+  func testNotificationCoalescingReenabledQueueUsesClassParameters() throws {
+    var device = try device(
+      notificationCoalescing: true, virtqueueNotificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let classParameters = coalescingPayload(maxPackets: 7, maxMicroseconds: 70)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: [2, 0], slot: 0), 0)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: classParameters, slot: 1), 0)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 2,
+        payload: virtqueueCoalescingPayload(index: 3, maxPackets: 2, maxMicroseconds: 20),
+        slot: 2), 0)
+
+    // Dropping to one pair and returning to two re-enables transmit pair one.
+    // Its per-queue override is gone; the class command's parameters are the
+    // power-on state virtio requires for a re-enabled queue.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: [1, 0], slot: 3), 0)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 0, payload: [2, 0], slot: 4), 0)
+    let response = try controlResponse(
+      &device, memory: memory, layout: controlLayout,
+      command: 3, payload: virtqueueCoalescingPayload(index: 3),
+      slot: 5, responseBytes: 8)
+    XCTAssertEqual(response.bytes, classParameters)
+    XCTAssertEqual(response.ack, 0)
+  }
+
+  func testNotificationCoalescingCommandsAreFeatureGatedAndResetClearsState() throws {
+    var classOnly = try device(notificationCoalescing: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    XCTAssertEqual(
+      try controlAck(
+        &classOnly, memory: memory, layout: controlLayout, controlClass: 6,
+        command: 2,
+        payload: virtqueueCoalescingPayload(index: 1, maxPackets: 2, maxMicroseconds: 20),
+        slot: 0), 1)
+
+    var queueOnly = try device(virtqueueNotificationCoalescing: true)
+    let queueOnlyMemory = ByteMemory(size: 0x10000)
+    XCTAssertEqual(
+      try controlAck(
+        &queueOnly, memory: queueOnlyMemory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 2, maxMicroseconds: 20),
+        slot: 0), 1)
+
+    var device = try device(
+      notificationCoalescing: true, virtqueueNotificationCoalescing: true)
+    let bothMemory = ByteMemory(size: 0x10000)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: bothMemory, layout: controlLayout, controlClass: 6,
+        command: 0, payload: coalescingPayload(maxPackets: 2, maxMicroseconds: 20),
+        slot: 0), 0)
+    XCTAssertEqual(
+      device.notificationCoalescingParameters(receive: false, queuePair: 0),
+      VirtioNetworkCoalescingParameters(maxPackets: 2, maxMicroseconds: 20))
+    device.reset()
+    XCTAssertEqual(
+      device.notificationCoalescingParameters(receive: false, queuePair: 0),
+      VirtioNetworkCoalescingParameters())
   }
 }

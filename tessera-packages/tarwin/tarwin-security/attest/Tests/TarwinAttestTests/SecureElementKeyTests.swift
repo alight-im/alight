@@ -1287,6 +1287,83 @@ final class SecureElementKeyTests: XCTestCase {
     }
   }
 
+  func testSecureElementDeviceSigningObjectsPreflightAndInstallBothHalves() throws {
+    try withSecureElementKeyringAndObjects(keyringCapacity: 2, objectCapacity: 1) { keyring, objects in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x94)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let objectFull = installSecureElementDeviceSigningKeyObjects(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          scratch: keyScratch)
+        XCTAssertEqual(objectFull, .objectTableFull)
+        XCTAssertEqual(registers.commands, [])
+      }
+    }
+
+    try withSecureElementKeyringAndObjects(keyringCapacity: 1, objectCapacity: 2) { keyring, objects in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x95)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let keyringFull = installSecureElementDeviceSigningKeyObjects(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          scratch: keyScratch)
+        XCTAssertEqual(keyringFull, .keyringFull)
+        XCTAssertEqual(registers.commands, [])
+      }
+    }
+
+    try withSecureElementKeyringAndObjects(keyringCapacity: 2, objectCapacity: 2) { keyring, objects in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x96)
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let installed = installSecureElementDeviceSigningKeyObjects(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          scratch: keyScratch)
+        guard case .installed(
+          classicalObjectReference: let classicalObject,
+          postQuantumObjectReference: let postQuantumObject) = installed
+        else {
+          XCTFail("device-signing object composition refused installation: \(installed)")
+          return
+        }
+        XCTAssertEqual(registers.commands, [.deriveKey, .deriveKey])
+        XCTAssertEqual(keyring.liveCount, 2)
+        XCTAssertEqual(objects.liveCount, 2)
+        for (object, keyClass) in [
+          (classicalObject, KeyringKeyClass.signing),
+          (postQuantumObject, KeyringKeyClass.postQuantumSigning),
+        ] {
+          let snapshot = try XCTUnwrap(objects.snapshot(of: object, keyring: keyring))
+          XCTAssertEqual(snapshot.kind, .hardwareRoot)
+          XCTAssertEqual(snapshot.keyClass, keyClass)
+          XCTAssertEqual(
+            snapshot.maximumTypeRights, KernelKeyRights.sign | KernelKeyRights.publicKey)
+          XCTAssertEqual(snapshot.backendState, .ready)
+        }
+        XCTAssertTrue(keyScratch[0..<32].allSatisfy { $0 == 0 })
+      }
+    }
+  }
+
+  func testSecureElementDeviceSigningObjectPartialFailureLeavesNoCustody() throws {
+    try withSecureElementKeyringAndObjects(keyringCapacity: 2, objectCapacity: 2) { keyring, objects in
+      try withSecureElementScratchPair { mailboxScratch, keyScratch in
+        let registers = SecureElementKeyModelRegisters(chainByte: 0x97)
+        registers.refuseDeriveKeyAfterSuccesses = 1
+        var element = try XCTUnwrap(secureElementMailbox(registers, scratch: mailboxScratch))
+        let result = installSecureElementDeviceSigningKeyObjects(
+          secureElement: &element, keyring: &keyring, objects: &objects,
+          scratch: keyScratch)
+        XCTAssertEqual(result, .keyInstallFailed)
+        XCTAssertEqual(registers.commands, [.deriveKey, .deriveKey])
+        XCTAssertEqual(registers.deriveKeyLabels.count, 1)
+        XCTAssertEqual(keyring.liveCount, 0)
+        XCTAssertEqual(objects.liveCount, 0)
+        XCTAssertTrue(keyScratch[0..<32].allSatisfy { $0 == 0 })
+      }
+    }
+  }
+
   func testSecureElementDeviceSigningRejectsShortScratchBeforeHardwareCommand() throws {
     try withSecureElementKeyring(capacity: 1) { keyring, _ in
       try withSecureElementScratchPair { mailboxScratch, _ in
