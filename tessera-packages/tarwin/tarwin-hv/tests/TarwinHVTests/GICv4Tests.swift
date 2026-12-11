@@ -123,6 +123,22 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   let accepted = coordinator.synchronizeVpeMove(corrupted, vpeID: 12, doorbell: 9000)
   #expect(!accepted)
   #expect(recording.batches.count == 1)
+
+  // The coordinator's load convenience uses that same checked primitive for
+  // a later migration, with the vPE's own doorbell rather than a caller copy.
+  let quiet = vpe.put(readback: 12)
+  #expect(quiet == false)
+  let convenienceLoad = coordinator.loadVpe(
+    &vpe, cpu: 2, redistributor: 0x4_0000, itsList: 1, group0: false, group1: true)
+  let convenienceBase = try #require(convenienceLoad)
+  #expect(convenienceBase & 0xffff == 12)
+  #expect(vpe.residency == .resident(cpu: 2))
+  #expect(recording.batches.count == 2)
+  let migration = recording.batches[1]
+  #expect(field(migration.commands[0], 0, 7, 0) == 0x22)
+  #expect(field(migration.commands[0], 2, 51, 16) == 4)
+  #expect(field(migration.commands[0], 3, 31, 0) == 9000)
+  #expect(field(migration.commands[1], 0, 7, 0) == 0x25)
 }
 
 @Test func directInjectionIsOfferedOnlyOnGICv41() {
