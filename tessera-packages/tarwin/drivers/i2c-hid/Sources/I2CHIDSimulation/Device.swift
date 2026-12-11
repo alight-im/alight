@@ -35,6 +35,15 @@ public struct SimulatedI2CHIDConfiguration: Sendable {
   /// by type (1 input, 3 feature) and ID, each with its ID when IDs are
   /// used.
   public var defaults: [UInt16: [UInt8]] = [:]
+  /// Whether the optional GET_IDLE and SET_IDLE requests are implemented.
+  public var idleRequests = false
+  /// Whether the optional GET_PROTOCOL and SET_PROTOCOL requests are
+  /// implemented. A device that implements them starts in report protocol,
+  /// as the specification requires.
+  public var protocolRequests = false
+  /// Idle durations by input report ID as firmware leaves them and after
+  /// every reset. A missing entry is the specification's infinite duration.
+  public var idleMilliseconds: [UInt8: UInt16] = [:]
 
   public init(
     reportDescriptor: [UInt8], maxInputLength: Int, maxOutputLength: Int = 0,
@@ -84,6 +93,12 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
     var owedToHost = false
     var queue: [[UInt8]] = []
     var reports: [UInt16: [UInt8]] = [:]
+    /// The data register's current bytes, including its two-byte length.
+    /// Empty is the post-reset zero register: clocking it reads zeroes.
+    var dataRegister: [UInt8] = []
+    var idleRates: [UInt8: UInt16] = [:]
+    /// 0 boot, 1 report. Every reset selects report protocol.
+    var protocolMode: UInt16 = 1
     var written: [Written] = []
     var findings: [String] = []
     var transactions = 0
@@ -96,6 +111,7 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
   public init(_ configuration: SimulatedI2CHIDConfiguration) {
     var initial = State(configuration: configuration)
     initial.reports = configuration.defaults
+    initial.idleRates = configuration.idleMilliseconds
     state = Mutex(initial)
   }
 
@@ -128,6 +144,15 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
   public var written: [Written] { state.withLock { $0.written } }
   public var asleep: Bool { state.withLock { $0.asleep } }
   public var milliseconds: UInt64 { state.withLock { $0.milliseconds } }
+  /// The idle duration SET_IDLE last put on `reportID`, or the configured
+  /// reset value. Nil is the infinite duration a missing entry represents.
+  public func idleRate(reportID: UInt8) -> UInt16? {
+    state.withLock { $0.idleRates[reportID] }
+  }
+  /// The protocol mode the model is in: zero boot, one report.
+  public var protocolMode: UInt16 { state.withLock { $0.protocolMode } }
+  /// The data register exactly as the device holds it, length included.
+  public var dataRegisterBytes: [UInt8] { state.withLock { $0.dataRegister } }
 
   /// What GET_REPORT would answer now.
   public func stored(type: UInt8, reportID: UInt8) -> [UInt8]? {
@@ -172,6 +197,9 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
   private static func clear(_ state: inout State) {
     state.queue.removeAll()
     state.reports = state.configuration.defaults
+    state.dataRegister.removeAll()
+    state.idleRates = state.configuration.idleMilliseconds
+    state.protocolMode = 1
     state.asleep = false
     state.resetUntil = nil
     state.resetNotice = false
@@ -266,6 +294,7 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
         }
         return clocked(configuration.reportDescriptor, readLength)
       case configuration.inputRegister: return input(&state, readLength)
+      case configuration.dataRegister: return clocked(state.dataRegister, readLength)
       default:
         state.findings.append("read of register \(register), which the device does not have")
         return clocked([], readLength)
@@ -273,6 +302,10 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
     }
     if register == configuration.outputRegister, configuration.maxOutputLength > 0 {
       output(&state, Array(write.dropFirst(2)), readLength)
+      return clocked([], readLength)
+    }
+    if register == configuration.dataRegister {
+      writeData(&state, Array(write.dropFirst(2)), readLength)
       return clocked([], readLength)
     }
     guard register == configuration.commandRegister else {
@@ -300,6 +333,23 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
     return true
   }
 
+  /// A direct data-register write. SET_IDLE and SET_PROTOCOL are the only
+  /// commands of specification 1.0 that use this path. The bytes are held
+  /// exactly, even malformed ones, so the later command judges what the
+  /// host actually left rather than what it meant to leave.
+  private static func writeData(_ state: inout State, _ body: [UInt8], _ readLength: Int) {
+    guard ready(&state, "data-register write") else { return }
+    guard readLength == 0 else {
+      state.findings.append("data-register write that also reads")
+      return
+    }
+    state.dataRegister = body
+    guard body.count == 4, Int(body[0]) | Int(body[1]) << 8 == 4 else {
+      state.findings.append("data-register write is not a length-four control value")
+      return
+    }
+  }
+
   private static func output(_ state: inout State, _ body: [UInt8], _ readLength: Int) {
     guard ready(&state, "output report") else { return }
     guard readLength == 0, body.count >= 2,
@@ -313,6 +363,20 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
     state.written.append(Written(path: .outputRegister, type: 2, reportID: reportID, bytes: report))
   }
 
+  /// The two-byte value a host most recently wrote to the data register.
+  /// Both SET_IDLE and SET_PROTOCOL consume that register only when their
+  /// command arrives; this helper is where the model applies the exact
+  /// four-byte length-prefixed shape section 7.2 defines.
+  private static func controlValue(_ state: inout State, _ what: String) -> UInt16? {
+    guard state.dataRegister.count == 4,
+      Int(state.dataRegister[0]) | Int(state.dataRegister[1]) << 8 == 4
+    else {
+      state.findings.append("\(what) without a length-four data-register value")
+      return nil
+    }
+    return UInt16(state.dataRegister[2]) | UInt16(state.dataRegister[3]) << 8
+  }
+
   private static func command(_ state: inout State, _ body: [UInt8], _ readLength: Int) -> [UInt8] {
     let configuration = state.configuration
     let silence = clocked([], readLength)
@@ -320,11 +384,15 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
       state.findings.append("command of fewer than two bytes")
       return silence
     }
+    guard body[1] & 0xf0 == 0, body[0] & 0xc0 == 0 else {
+      state.findings.append("command with a reserved bit set")
+      return silence
+    }
     let opcode = body[1] & 0x0f
     let type = body[0] >> 4 & 3
     var reportID = body[0] & 0x0f
     var at = 2
-    if opcode == 2 || opcode == 3, reportID == 15 {
+    if opcode == 2 || opcode == 3 || opcode == 4 || opcode == 5, reportID == 15 {
       guard body.count > at else {
         state.findings.append("command names report 15 or above without its third byte")
         return silence
@@ -335,7 +403,7 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
     }
     switch opcode {
     case 1:
-      guard body.count == 2, readLength == 0 else {
+      guard body.count == 2, readLength == 0, body[0] == 0 else {
         state.findings.append("reset with trailing bytes")
         return silence
       }
@@ -392,8 +460,74 @@ public final class SimulatedI2CHIDDevice: I2CDeviceEndpoint {
       }
       state.written.append(Written(path: .setReport, type: type, reportID: reportID, bytes: report))
       return silence
+    case 4:
+      guard ready(&state, "GET_IDLE") else { return silence }
+      guard configuration.idleRequests else {
+        state.findings.append("GET_IDLE, which the device does not implement")
+        return silence
+      }
+      guard body.count == at + 2,
+        UInt16(body[at]) | UInt16(body[at + 1]) << 8 == configuration.dataRegister,
+        readLength >= 2, type == 0
+      else {
+        state.findings.append("GET_IDLE that is not formed as the specification says")
+        return silence
+      }
+      let rate = state.idleRates[reportID] ?? 0
+      let answer = prefixed([
+        UInt8(truncatingIfNeeded: rate), UInt8(truncatingIfNeeded: rate >> 8),
+      ])
+      state.dataRegister = answer
+      return clocked(answer, readLength)
+    case 5:
+      guard ready(&state, "SET_IDLE") else { return silence }
+      guard configuration.idleRequests else {
+        state.findings.append("SET_IDLE, which the device does not implement")
+        return silence
+      }
+      guard body.count == at, readLength == 0, type == 0 else {
+        state.findings.append("SET_IDLE that is not formed as the specification says")
+        return silence
+      }
+      guard let rate = controlValue(&state, "SET_IDLE") else { return silence }
+      state.idleRates[reportID] = rate
+      return silence
+    case 6:
+      guard ready(&state, "GET_PROTOCOL") else { return silence }
+      guard configuration.protocolRequests else {
+        state.findings.append("GET_PROTOCOL, which the device does not implement")
+        return silence
+      }
+      guard body.count == 4, body[0] == 0, readLength >= 2,
+        UInt16(body[2]) | UInt16(body[3]) << 8 == configuration.dataRegister
+      else {
+        state.findings.append("GET_PROTOCOL that is not formed as the specification says")
+        return silence
+      }
+      let mode = state.protocolMode
+      let answer = prefixed([
+        UInt8(truncatingIfNeeded: mode), UInt8(truncatingIfNeeded: mode >> 8),
+      ])
+      state.dataRegister = answer
+      return clocked(answer, readLength)
+    case 7:
+      guard ready(&state, "SET_PROTOCOL") else { return silence }
+      guard configuration.protocolRequests else {
+        state.findings.append("SET_PROTOCOL, which the device does not implement")
+        return silence
+      }
+      guard body.count == 2, body[0] == 0, readLength == 0 else {
+        state.findings.append("SET_PROTOCOL that is not formed as the specification says")
+        return silence
+      }
+      guard let mode = controlValue(&state, "SET_PROTOCOL") else { return silence }
+      guard mode <= 1 else {
+        state.findings.append("SET_PROTOCOL to a reserved protocol")
+        return silence
+      }
+      state.protocolMode = mode
+      return silence
     default:
-      // The optional requests (idle, protocol): this device has none.
       state.findings.append("request \(opcode), which the device does not implement")
       return silence
     }

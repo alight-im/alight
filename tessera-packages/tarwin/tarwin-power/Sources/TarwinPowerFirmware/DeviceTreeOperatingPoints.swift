@@ -39,8 +39,38 @@ public struct DeviceTreeOperatingPoint: Equatable, Sendable {
   /// `opp-level`: the performance level that asks firmware-controlled
   /// frequency hardware for this point; nil when the node does not state one.
   public var performanceLevel: UInt32?
+  /// Absolute byte offset of the first 32-bit `opp-supported-hw` cell in the
+  /// immutable tree; zero when the point does not state the property.
+  public var supportedHardwareOffset: UInt64 = 0
+  /// Number of 32-bit `opp-supported-hw` cells, zero when absent.
+  public var supportedHardwareCount: UInt32 = 0
 
   public init() {}
+
+  /// Hardware bitfield entry `index` of `opp-supported-hw`, or nil when out
+  /// of range.
+  public func supportedHardwareCell<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> UInt32? {
+    guard index < supportedHardwareCount else { return nil }
+    return treeCell(tree, at: supportedHardwareOffset + UInt64(index) * 4)
+  }
+
+  /// Whether the point supports hardware masks under the platform's
+  /// hierarchy.
+  ///
+  /// `masks` has one bitmask per hierarchy level. `opp-supported-hw` is a
+  /// sequence of same-length subgroups; a subgroup matches when its bitwise
+  /// AND with the machine mask is nonzero at every level, and the point
+  /// matches when any subgroup does. A point without `opp-supported-hw` is
+  /// unrestricted and returns true. Nil means the caller supplied no levels
+  /// or a hierarchy depth that does not divide the validated cell count.
+  public func supportsHardware<Tree: ByteSource>(
+    _ tree: Tree, masks: UnsafeBufferPointer<UInt32>, levels: Int
+  ) -> Bool? {
+    guard supportedHardwareCount != 0 else { return true }
+    return operatingPointSupportsHardware(
+      tree, offset: supportedHardwareOffset, cellCount: supportedHardwareCount,
+      masks: masks, levels: levels)
+  }
 }
 
 /// One `operating-points-v2` table while the tree is being read and after:
@@ -324,6 +354,95 @@ public func deviceTreeFrequencyControlPoints(
   return operating.count
 }
 
+/// Copy the operating points available on one hardware variant into
+/// caller-pinned storage, preserving their input order.
+///
+/// `opp-supported-hw` filtering is machine evidence, not firmware status: the
+/// original decoded rows remain the exact table evidence, while this fixed
+/// compaction is the slice a composition passes to frequency and energy
+/// conversion. A point without the property is unrestricted. Nil means the
+/// hierarchy depth is incompatible with a validated property, the masks are
+/// too short or the output cannot hold the supported points; nothing is
+/// written on failure. Output storage must be disjoint from the input or be
+/// exactly the input's leading storage; because compaction never writes ahead
+/// of the read position, that in-place form is safe.
+public func deviceTreeCopySupportedOperatingPoints<Tree: ByteSource>(
+  _ tree: Tree, operating: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  hardwareMasks: UnsafeBufferPointer<UInt32>, hardwareLevels: Int,
+  into supported: UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>
+) -> Int? {
+  var count = 0
+  for point in operating {
+    guard let matches = point.supportsHardware(
+      tree, masks: hardwareMasks, levels: hardwareLevels)
+    else { return nil }
+    if matches { count += 1 }
+  }
+  guard supported.count >= count else { return nil }
+  var written = 0
+  for point in operating {
+    guard point.supportsHardware(tree, masks: hardwareMasks, levels: hardwareLevels) == true
+    else { continue }
+    supported.initializeElement(at: written, to: point)
+    written += 1
+  }
+  return written
+}
+
+/// The microwatts one operating point contributes to the energy model, using
+/// the binding's dynamic-power expression when the point does not state power.
+/// Zero means the point is unmodelled: its frequency remains frequency
+/// evidence, but there is no certified power for accounting.
+private func operatingPointPowerMicrowatts(
+  _ point: DeviceTreeOperatingPoint, dynamicPowerCoefficient: UInt32
+) -> UInt32 {
+  if point.statedMicrowatts != 0 { return point.statedMicrowatts }
+  guard dynamicPowerCoefficient != 0, point.voltageMicrovolts != 0 else { return 0 }
+  return deviceTreeDynamicPowerMicrowatts(
+    dynamicPowerCoefficient: dynamicPowerCoefficient,
+    voltageMicrovolts: point.voltageMicrovolts,
+    frequencyHz: point.frequencyHz) ?? 0
+}
+
+/// Convert one CPU's ascending operating points to its certified energy
+/// points.
+///
+/// Points with stated power use it exactly; otherwise a nonzero dynamic-power
+/// coefficient and one target voltage produce the binding's coefficient × V²
+/// × f value. Points with neither evidence, or whose computed power cannot be
+/// represented, are left out of the energy model rather than given an
+/// estimated zero. Input must be strictly ascending in frequency, as the
+/// decoder's table slices are. Nil means the input is not ascending or the
+/// output cannot hold the modelled points; nothing is written on failure.
+public func deviceTreeOperatingPointEnergy(
+  _ operating: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  dynamicPowerCoefficient: UInt32,
+  into energy: UnsafeMutableBufferPointer<CPUEnergyPoint>
+) -> Int? {
+  var count = 0
+  var previousFrequency: UInt64 = 0
+  for point in operating {
+    guard point.frequencyHz > previousFrequency else { return nil }
+    previousFrequency = point.frequencyHz
+    let power = operatingPointPowerMicrowatts(
+      point, dynamicPowerCoefficient: dynamicPowerCoefficient)
+    if CPUEnergyPoint(frequencyHz: point.frequencyHz, powerMicrowatts: power) != nil {
+      count += 1
+    }
+  }
+  guard energy.count >= count else { return nil }
+  var written = 0
+  for point in operating {
+    let power = operatingPointPowerMicrowatts(
+      point, dynamicPowerCoefficient: dynamicPowerCoefficient)
+    guard let model = CPUEnergyPoint(frequencyHz: point.frequencyHz, powerMicrowatts: power)
+    else { continue }
+    energy.initializeElement(at: written, to: model)
+    written += 1
+  }
+  return written
+}
+
 /// The energy slice of a table for one coefficient: the slice last written
 /// for it when the coefficient is the same or plays no part, otherwise a new
 /// one after the points already written. Nil when `energyPoints` is full.
@@ -337,23 +456,13 @@ private func energySlice(
     return CPUEnergyRange(start: table.energyStart, count: table.energyCount)
   }
   let start = used
-  var written = 0
-  for index in table.start..<table.start + table.count {
-    let point = points[index]
-    var power = point.statedMicrowatts
-    if power == 0, key != 0, point.voltageMicrovolts != 0 {
-      // A power 32 bits of microwatts cannot hold is no point.
-      power =
-        deviceTreeDynamicPowerMicrowatts(
-          dynamicPowerCoefficient: key, voltageMicrovolts: point.voltageMicrovolts,
-          frequencyHz: point.frequencyHz) ?? 0
-    }
-    guard let energy = CPUEnergyPoint(frequencyHz: point.frequencyHz, powerMicrowatts: power)
-    else { continue }
-    guard start + written < energyPoints.count else { return nil }
-    energyPoints.initializeElement(at: start + written, to: energy)
-    written += 1
-  }
+  let tablePoints = UnsafeBufferPointer(
+    rebasing: points[table.start..<table.start + table.count])
+  let output = UnsafeMutableBufferPointer(rebasing: energyPoints[start...])
+  guard
+    let written = deviceTreeOperatingPointEnergy(
+      tablePoints, dynamicPowerCoefficient: key, into: output)
+  else { return nil }
   used += written
   table.energyStart = start
   table.energyCount = written
@@ -369,6 +478,7 @@ private struct PendingOperatingPoint {
   var sawPower = false
   var sawLatency = false
   var sawLevel = false
+  var sawSupportedHardware = false
   var sawStatus = false
   var enabled = true
 }
@@ -486,6 +596,14 @@ private func readOperatingTables<Tree: ByteSource>(
         }
         node.sawLevel = true
         node.point.performanceLevel = treeCell(tree, at: item.valueAt)
+      } else if named("opp-supported-hw") {
+        good = !node.sawSupportedHardware && item.valueLength != 0
+          && item.valueLength % 4 == 0 && item.valueLength / 4 <= 32
+        if good {
+          node.point.supportedHardwareOffset = item.valueAt
+          node.point.supportedHardwareCount = UInt32(item.valueLength / 4)
+        }
+        node.sawSupportedHardware = true
       } else if named("turbo-mode") {
         good = !node.point.turbo && item.valueLength == 0
         node.point.turbo = true

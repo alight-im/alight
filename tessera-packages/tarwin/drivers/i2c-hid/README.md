@@ -16,8 +16,13 @@ descriptor parsing, report checking and ring records as a USB one.
   address firmware gave a device.
 - `I2CHIDDescriptor` is the 30-byte HID descriptor of protocol 1.0, checked
   before anything in it is used. `I2CHIDTransport` is the protocol on the
-  bus: RESET, SET_POWER, GET_REPORT, SET_REPORT, the output register, and
-  the input read; it is the `HIDTransport` of `HIDInputDevice`.
+  bus: RESET, SET_POWER, GET_REPORT, SET_REPORT, the output register, the
+  input read, and the optional GET_IDLE, SET_IDLE, GET_PROTOCOL and
+  SET_PROTOCOL requests. Ordinary bring-up still sends no idle or protocol
+  request: devices initialize in report protocol, modern hosts do not use
+  these legacy controls, and a device may omit them. They are available as
+  bus-specific operations for a caller that knows they are needed. The
+  transport is the `HIDTransport` of `HIDInputDevice`.
 - `I2CHIDDevice` is one device: bring-up (HID descriptor, power on, reset,
   the wait for the reset to be acknowledged, report descriptor, native
   mode), then `interrupt(timestampNanoseconds:)` for each delivery of the
@@ -47,17 +52,19 @@ descriptor parsing, report checking and ring records as a USB one.
   interrupt is left masked and served by `resume`, so the touch or key that
   woke the system is not lost. `manifestEntry` is the manifest entry.
 - `I2CHIDSimulation` is a Swift model of a device at the level of bus
-  transactions (DeviceKit.md 20.3): registers, requests, the interrupt
-  line, reset timing, sleep, with hooks to make it lie, fall silent or
+  transactions (DeviceKit.md 20.3): registers, mandatory and optional
+  requests, data-register state, the interrupt line, reset timing, sleep,
+  with hooks to make it lie, fall silent or
   disappear. It records as `findings` what a real device would answer with
   silence (a request before the reset is over, a malformed request, a read
   with nothing to read).
 
 Tests (`tests/I2CHIDTests`) run the shipped driver against the model:
 bring-up, reports, touchpad native mode, output and feature reports with
-report IDs above 14, hostile devices, the DeviceKit lifecycle, device-side
-fuzzing (DeviceKit.md 20.4), and `testReportCostStaysFlat`, which shows a
-report costs one bus transaction however many came before.
+report IDs above 14, the exact wire form and malformed answers of the idle
+and legacy-protocol requests, hostile devices, the DeviceKit lifecycle,
+device-side fuzzing (DeviceKit.md 20.4), and `testReportCostStaysFlat`,
+which shows a report costs one bus transaction however many came before.
 `SensorHubTests` do the same for a hub: which family it gets, samples,
 sleep with and without a wake sensor, a hub that resets itself, stop,
 removal, a hub whose answers are damaged, and `testSampleCostStaysFlat`.
@@ -66,6 +73,4 @@ between the device's line and the driver.
 
     nice -n 10 swift test -j 2 --filter I2CHIDTests
 
-Not here: an I2C controller driver (`drivers/i2c-designware` is one), and the
-optional GET_IDLE, SET_IDLE, GET_PROTOCOL and SET_PROTOCOL requests, which
-the driver does not need.
+Not here: an I2C controller driver (`drivers/i2c-designware` is one).

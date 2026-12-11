@@ -104,26 +104,9 @@ public struct DeviceTreeOperatingPointNode: Equatable, Sendable {
     _ tree: Tree, masks: UnsafeBufferPointer<UInt32>, levels: Int
   ) -> Bool? {
     guard supportedHardwareCount != 0 else { return true }
-    guard levels != 0, masks.count >= levels,
-      Int(supportedHardwareCount) % levels == 0
-    else { return nil }
-    var subgroup = 0
-    let subgroupCount = Int(supportedHardwareCount) / levels
-    while subgroup < subgroupCount {
-      var level = 0
-      var matches = true
-      while level < levels {
-        let index = UInt32(subgroup * levels + level)
-        guard let cell = supportedHardwareCell(tree, at: index), cell & masks[level] != 0 else {
-          matches = false
-          break
-        }
-        level += 1
-      }
-      if matches { return true }
-      subgroup += 1
-    }
-    return false
+    return operatingPointSupportsHardware(
+      tree, offset: supportedHardwareOffset, cellCount: supportedHardwareCount,
+      masks: masks, levels: levels)
   }
 
   /// Peak bandwidth entry `index` of `opp-peak-kBps`, or nil when out of range.

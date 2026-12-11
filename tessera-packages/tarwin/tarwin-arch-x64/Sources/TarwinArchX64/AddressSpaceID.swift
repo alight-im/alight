@@ -193,8 +193,11 @@ public struct X64ProcessorPCIDs: ~Copyable {
   /// (CR3 bit 63) when `processor` shows this CPU saw the address space's
   /// current `epoch`; otherwise the CR3 load drops them. All PCIDs are
   /// dropped first when the allocator started a new generation since this
-  /// CPU last switched. false means nothing changed: PCIDs are off, the
-  /// allocator is not one for PCIDs 1...4095, or the root is not a root
+  /// CPU last switched. `lam` is written into the same architectural CR3
+  /// value; composition must pass `.disabled` on a machine without LAM
+  /// evidence and must keep one address space's mode stable while any CPU
+  /// can hold its translations. false means nothing changed: PCIDs are off,
+  /// the allocator is not one for PCIDs 1...4095, or the root is not a root
   /// address of `paBits` bits.
   // Invariant: The caller of this `@unsafe` function holds the root pinned
   // and complete (it shares the kernel half this code runs in), runs with
@@ -209,12 +212,14 @@ public struct X64ProcessorPCIDs: ~Copyable {
   @unsafe public func switchX64UserRoot(
     rootPhysical: UInt64, paBits: UInt8, context: borrowing KernelContextID,
     identifiers: borrowing ContextIDGenerations, cpu: Int,
-    epoch: borrowing X64TranslationEpoch, processor: inout X64ProcessorPCIDs, invpcid: Bool
+    epoch: borrowing X64TranslationEpoch, processor: inout X64ProcessorPCIDs, invpcid: Bool,
+    lam: X64LinearAddressMaskingMode = .disabled
   ) -> Bool {
     guard identifiers.capacity == x64PCIDCapacity,
       identifiers.firstIdentifier >= x64FirstUserPCID, x64PCIDsEnabled(),
       x64CR3Value(
-        rootPhysical: rootPhysical, paBits: paBits, pcid: 0, pcidEnabled: true, noFlush: false)
+        rootPhysical: rootPhysical, paBits: paBits, pcid: 0, pcidEnabled: true, noFlush: false,
+        lam: lam)
         != nil
     else { return false }
     let assignment = identifiers.assign(context, cpu: cpu, pause: { relaxForSwitch() })
@@ -225,7 +230,7 @@ public struct X64ProcessorPCIDs: ~Copyable {
     guard
       let value = x64CR3Value(
         rootPhysical: rootPhysical, paBits: paBits, pcid: assignment.identifier,
-        pcidEnabled: true, noFlush: keep)
+        pcidEnabled: true, noFlush: keep, lam: lam)
     else { return false }
     writeCR3ForSwitch(value)
     return true
@@ -238,10 +243,12 @@ public struct X64ProcessorPCIDs: ~Copyable {
   @unsafe public func switchX64UserRoot(
     _ user: borrowing X64FinishedUserRoot, context: borrowing KernelContextID,
     identifiers: borrowing ContextIDGenerations, cpu: Int,
-    epoch: borrowing X64TranslationEpoch, processor: inout X64ProcessorPCIDs, invpcid: Bool
+    epoch: borrowing X64TranslationEpoch, processor: inout X64ProcessorPCIDs, invpcid: Bool,
+    lam: X64LinearAddressMaskingMode = .disabled
   ) -> Bool {
     unsafe switchX64UserRoot(
       rootPhysical: user.physical, paBits: user.paBits, context: context,
-      identifiers: identifiers, cpu: cpu, epoch: epoch, processor: &processor, invpcid: invpcid)
+      identifiers: identifiers, cpu: cpu, epoch: epoch, processor: &processor, invpcid: invpcid,
+      lam: lam)
   }
 #endif

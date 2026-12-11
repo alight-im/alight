@@ -85,14 +85,17 @@ private func hz(_ value: UInt64) -> TreeNode.Value {
 
 private func point(
   _ frequency: UInt64, microvolts: [UInt32]? = nil, microwatts: [UInt32]? = nil,
-  latency: UInt32? = nil, level: UInt32? = nil, turbo: Bool = false, suspend: Bool = false,
-  status: String? = nil
+  latency: UInt32? = nil, level: UInt32? = nil, supportedHardware: [UInt32]? = nil,
+  turbo: Bool = false, suspend: Bool = false, status: String? = nil
 ) -> TreeNode {
   var properties: [(String, TreeNode.Value)] = [("opp-hz", hz(frequency))]
   if let microvolts { properties.append(("opp-microvolt", .cells(microvolts))) }
   if let microwatts { properties.append(("opp-microwatt", .cells(microwatts))) }
   if let latency { properties.append(("clock-latency-ns", .cells([latency]))) }
   if let level { properties.append(("opp-level", .cells([level]))) }
+  if let supportedHardware {
+    properties.append(("opp-supported-hw", .cells(supportedHardware)))
+  }
   if turbo { properties.append(("turbo-mode", .empty)) }
   if suspend { properties.append(("opp-suspend", .empty)) }
   if let status { properties.append(("status", .text(status))) }
@@ -212,6 +215,125 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     XCTAssertEqual(little.map(\.statedMicrowatts), [0, 0, 0])
     XCTAssertEqual(little.map(\.performanceLevel), [1, 2, 3])
     XCTAssertEqual(big.map(\.performanceLevel), [0x20, 0x21, 0x22, 0x23])
+  }
+
+  func testSupportedHardwareEvidenceFiltersAVariantWithoutLosingOrder() throws {
+    let root = machine(
+      cpus: [cpu(0, table: [1], coefficient: 100)],
+      before: [
+        table("opp-table", handle: 1, [
+          point(500_000_000, microvolts: [600_000], level: 1, supportedHardware: [1, 1]),
+          point(1_000_000_000, microwatts: [70_000], level: 2, supportedHardware: [2, 1]),
+          point(1_500_000_000, microwatts: [130_000], level: 3),
+          point(2_000_000_000, level: 4),
+        ])
+      ])
+    let blob = flatten(root)
+    let decoded = try decode(blob, hardwareIDs: [0]).get()
+    let operating = decoded.points(cpu: 0)
+    XCTAssertEqual(operating.count, 4)
+    XCTAssertEqual(operating[0].supportedHardwareCount, 2)
+    XCTAssertEqual(operating[0].supportedHardwareCell(blob, at: 0), 1)
+    XCTAssertEqual(operating[0].supportedHardwareCell(blob, at: 1), 1)
+    XCTAssertNil(operating[0].supportedHardwareCell(blob, at: 2))
+    XCTAssertEqual(operating[2].supportedHardwareCount, 0)
+
+    var maskStorage = [UInt32(1), 1]
+    let copied = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: 4)
+    defer { copied.deallocate() }
+    let count = try XCTUnwrap(
+      operating.withUnsafeBufferPointer { points in
+        maskStorage.withUnsafeBufferPointer { masks in
+          deviceTreeCopySupportedOperatingPoints(
+            blob, operating: points, hardwareMasks: masks, hardwareLevels: 2, into: copied)
+        }
+      })
+    XCTAssertEqual(count, 3)
+    let supported = Array(copied[0..<count])
+    XCTAssertEqual(supported.map(\.frequencyHz), [500_000_000, 1_500_000_000, 2_000_000_000])
+
+    let controls = UnsafeMutableBufferPointer<FrequencyControlPoint>.allocate(capacity: count)
+    defer { controls.deallocate() }
+    XCTAssertEqual(
+      supported.withUnsafeBufferPointer { deviceTreeFrequencyControlPoints($0, into: controls) },
+      count)
+    XCTAssertEqual(Array(controls[0..<count]).map(\.control), [1, 3, 4])
+
+    let energy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: count)
+    defer { energy.deallocate() }
+    let energyCount = try XCTUnwrap(
+      supported.withUnsafeBufferPointer {
+        deviceTreeOperatingPointEnergy($0, dynamicPowerCoefficient: 100, into: energy)
+      })
+    XCTAssertEqual(energyCount, 2)
+    XCTAssertEqual(
+      energy[0], try XCTUnwrap(CPUEnergyPoint(frequencyHz: 500_000_000, powerMicrowatts: 18_000)))
+    XCTAssertEqual(
+      energy[1], try XCTUnwrap(CPUEnergyPoint(frequencyHz: 1_500_000_000, powerMicrowatts: 130_000)))
+
+    let inPlace = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: operating.count)
+    defer { inPlace.deallocate() }
+    for index in 0..<operating.count {
+      inPlace.initializeElement(at: index, to: operating[index])
+    }
+    let inPlaceInput = UnsafeBufferPointer(start: inPlace.baseAddress, count: operating.count)
+    let inPlaceCount = try XCTUnwrap(
+      maskStorage.withUnsafeBufferPointer { masks in
+        deviceTreeCopySupportedOperatingPoints(
+          blob, operating: inPlaceInput, hardwareMasks: masks, hardwareLevels: 2, into: inPlace)
+      })
+    XCTAssertEqual(inPlaceCount, count)
+    XCTAssertEqual(
+      Array(inPlace[0..<inPlaceCount]).map(\.frequencyHz),
+      [500_000_000, 1_500_000_000, 2_000_000_000])
+
+    let shortCopy = UnsafeMutableBufferPointer<DeviceTreeOperatingPoint>.allocate(capacity: 2)
+    let shortEnergy = UnsafeMutableBufferPointer<CPUEnergyPoint>.allocate(capacity: 1)
+    defer {
+      shortCopy.deallocate()
+      shortEnergy.deallocate()
+    }
+    var untouched = DeviceTreeOperatingPoint()
+    untouched.frequencyHz = 12345
+    shortCopy.initializeElement(at: 0, to: untouched)
+    shortCopy.initializeElement(at: 1, to: untouched)
+    maskStorage.withUnsafeBufferPointer { masks in
+      XCTAssertNil(
+        operating.withUnsafeBufferPointer { points in
+          deviceTreeCopySupportedOperatingPoints(
+            blob, operating: points, hardwareMasks: masks, hardwareLevels: 2, into: shortCopy)
+        })
+    }
+    XCTAssertEqual(shortCopy[0].frequencyHz, 12345)
+    XCTAssertEqual(shortCopy[1].frequencyHz, 12345)
+    XCTAssertNil(
+      supported.withUnsafeBufferPointer {
+        deviceTreeOperatingPointEnergy($0, dynamicPowerCoefficient: 100, into: shortEnergy)
+      })
+
+    maskStorage = [4, 1]
+    maskStorage.withUnsafeBufferPointer { masks in
+      XCTAssertEqual(operating[0].supportsHardware(blob, masks: masks, levels: 2), false)
+    }
+    XCTAssertNil(
+      operating[0].supportsHardware(
+        blob, masks: UnsafeBufferPointer(start: nil, count: 0), levels: 0))
+  }
+
+  func testMalformedSupportedHardwareEvidenceFailsClosed() throws {
+    func refusal(_ properties: [(String, TreeNode.Value)]) -> DeviceTreeOperatingPointFailure? {
+      let malformed = TreeNode("opp-bad", [("opp-hz", hz(1_000_000))] + properties)
+      let root = machine(
+        cpus: [cpu(0, table: [1])], before: [table("opp-table", handle: 1, [malformed])])
+      guard case .failure(let failure) = decode(root, hardwareIDs: [0]) else { return nil }
+      return failure
+    }
+    XCTAssertEqual(refusal([("opp-supported-hw", .cells([]))]), .malformedTable)
+    XCTAssertEqual(refusal([("opp-supported-hw", .cells(Array(repeating: 1, count: 33)))]), .malformedTable)
+    XCTAssertEqual(
+      refusal([
+        ("opp-supported-hw", .cells([1])), ("opp-supported-hw", .cells([1])),
+      ]), .malformedTable)
   }
 
   /// Parity with the scheduler's exact form of the binding's dynamic power:

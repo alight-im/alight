@@ -1,11 +1,13 @@
 /// Architectural CR3 encoding for one x64 address-space root.  When
 /// CR4.PCIDE is active, CR3[11:0] is the 12-bit PCID and CR3[63] is the
-/// no-flush bit; Tarwin never uses the legacy PWT/PCD forms because the
-/// first-level table memory type stays write-back.  PCIDs are assigned, and
-/// the no-flush bit decided, by `switchX64UserRoot` in `AddressSpaceID.swift`.
+/// no-flush bit; CR3[62:61] is the address space's Linear Address Masking
+/// mode. Tarwin never uses the legacy PWT/PCD forms because the first-level
+/// table memory type stays write-back. PCIDs are assigned, and the no-flush
+/// bit decided, by `switchX64UserRoot` in `AddressSpaceID.swift`.
 @_semantics("tarwin.context.any")
 public func x64CR3Value(
-  rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool
+  rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool,
+  lam: X64LinearAddressMaskingMode = .disabled
 ) -> UInt64? {
   guard paBits >= 32 && paBits <= 52, rootPhysical != 0, rootPhysical & 4095 == 0,
     rootPhysical < UInt64(1) << UInt64(paBits), pcid & 0xf000 == 0
@@ -15,22 +17,26 @@ public func x64CR3Value(
     // and bit 63 reads as zero. Tarwin's write-back table policy encodes all
     // of them as zero.
     guard pcid == 0, !noFlush else { return nil }
-    return rootPhysical
+    return rootPhysical | lam.cr3Bits
   }
-  return rootPhysical | UInt64(pcid) | (noFlush ? UInt64(1) << 63 : 0)
+  return rootPhysical | UInt64(pcid) | (noFlush ? UInt64(1) << 63 : 0) | lam.cr3Bits
 }
 
 extension X64FinishedUserRoot {
   /// Encode this finished root for activation in one PCID context.  The
   /// caller owns PCID allocation, has already proved that the root contains
-  /// the kernel upper half required by Tarwin's single-CR3 model, and chooses
+  /// the kernel upper half required by Tarwin's single-CR3 model, chooses
   /// noFlush only when the shootdown protocol permits preserving this PCID's
-  /// translations across the switch.
+  /// translations across the switch, and selects a nonzero `lam` mode only
+  /// from machine-wide CPUID evidence.
   @_semantics("tarwin.context.any")
-  public func cr3Value(pcid: UInt16, pcidEnabled: Bool, noFlush: Bool) -> UInt64? {
+  public func cr3Value(
+    pcid: UInt16, pcidEnabled: Bool, noFlush: Bool,
+    lam: X64LinearAddressMaskingMode = .disabled
+  ) -> UInt64? {
     x64CR3Value(
       rootPhysical: physical, paBits: paBits, pcid: pcid, pcidEnabled: pcidEnabled,
-      noFlush: noFlush)
+      noFlush: noFlush, lam: lam)
   }
 }
 
@@ -44,11 +50,12 @@ extension X64FinishedUserRoot {
   /// the architectural CR3 write.
   @_semantics("tarwin.context.any")
   @unsafe public func activateX64UserRoot(
-    rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool
+    rootPhysical: UInt64, paBits: UInt8, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool,
+    lam: X64LinearAddressMaskingMode = .disabled
   ) -> Bool {
     guard let value = x64CR3Value(
       rootPhysical: rootPhysical, paBits: paBits, pcid: pcid, pcidEnabled: pcidEnabled,
-      noFlush: noFlush)
+      noFlush: noFlush, lam: lam)
     else { return false }
     writeCR3ForRootSwitch(value)
     return true
@@ -60,11 +67,12 @@ extension X64FinishedUserRoot {
   // is complete and that the shootdown protocol permits `noFlush`.
   @_semantics("tarwin.context.any")
   @unsafe public func activateX64UserRoot(
-    _ root: borrowing X64FinishedUserRoot, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool
+    _ root: borrowing X64FinishedUserRoot, pcid: UInt16, pcidEnabled: Bool, noFlush: Bool,
+    lam: X64LinearAddressMaskingMode = .disabled
   ) -> Bool {
     unsafe activateX64UserRoot(
       rootPhysical: root.physical, paBits: root.paBits, pcid: pcid,
-      pcidEnabled: pcidEnabled, noFlush: noFlush)
+      pcidEnabled: pcidEnabled, noFlush: noFlush, lam: lam)
   }
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_enter_translation") private func enterTranslation(

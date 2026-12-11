@@ -22,6 +22,11 @@ public enum X64CR4 {
   /// primitives are unchanged; the kernel arms it per CPU at the first
   /// point all execution is upper-half (AX-066).
   public static let lass: UInt64 = 1 << 27
+  /// CR4.LAM_SUP, Linear Address Masking for supervisor linear addresses.
+  /// Tarwin keeps this control clear in baseline state: user masking is the
+  /// per-address-space CR3 mode, while masking supervisor addresses would
+  /// change the canonical kernel-half contract rather than accelerate it.
+  public static let lamSupervisor: UInt64 = 1 << 28
 
   /// Mandatory controls only. PKS remains an optional accelerator for the
   /// gated writer because §5.1 lists it under "used when present"; absence of

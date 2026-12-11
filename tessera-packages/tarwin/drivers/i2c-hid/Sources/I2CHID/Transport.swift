@@ -11,7 +11,18 @@ enum I2CHIDOpcode: UInt8 {
   case reset = 1
   case getReport = 2
   case setReport = 3
+  case getIdle = 4
+  case setIdle = 5
+  case getProtocol = 6
+  case setProtocol = 7
   case setPower = 8
+}
+
+/// The protocol modes of section 7.2.6. Values outside these two are
+/// reserved by the specification and are never accepted as device evidence.
+public enum I2CHIDProtocol: UInt16, Equatable, Sendable {
+  case boot = 0
+  case report = 1
 }
 
 /// What reading the device's input gave.
@@ -81,6 +92,40 @@ public struct I2CHIDTransport: HIDTransport, Sendable {
     return length == 2 ? .empty : .report(Array(bytes[2..<length]))
   }
 
+  /// The two payload bytes of a four-byte data-register answer. GET_IDLE
+  /// and GET_PROTOCOL have exactly this shape; a zero length is the
+  /// untouched data register of a device that ignored the optional request,
+  /// while any other length or truncation is malformed device evidence.
+  private static func controlWord(_ bytes: [UInt8], opcode: I2CHIDOpcode) -> Result<UInt16, DriverError> {
+    guard bytes.count == 4 else {
+      return .failure(.hardware(UInt32(opcode.rawValue), "data-register answer is not length four"))
+    }
+    if case .reset? = unprefixed(bytes) {
+      return .failure(.unsupported("device does not implement the optional request"))
+    }
+    guard case .report(let payload)? = unprefixed(bytes), payload.count == 2 else {
+      return .failure(.hardware(UInt32(opcode.rawValue), "data-register answer is not length four"))
+    }
+    return .success(UInt16(payload[0]) | UInt16(payload[1]) << 8)
+  }
+
+  /// Writes one two-byte control value to the data register in the exact
+  /// length-prefixed form SET_IDLE and SET_PROTOCOL define, then issues
+  /// `command`. The specification sequences these as separate writes: the
+  /// device interprets the data register only when the command arrives.
+  private func writeControlWordThenCommand(
+    _ value: UInt16, _ command: [UInt8]
+  ) -> Result<Void, DriverError> {
+    let data = Self.register(descriptor.dataRegister) + Self.prefixed([
+      UInt8(truncatingIfNeeded: value), UInt8(truncatingIfNeeded: value >> 8),
+    ])
+    switch bus.transfer(write: data, readLength: 0) {
+    case .failure(let error): return .failure(error)
+    case .success:
+      return bus.transfer(write: command, readLength: 0).map { _ in }
+    }
+  }
+
   public mutating func readReportDescriptor() -> Result<[UInt8], DriverError> {
     bus.transfer(
       write: Self.register(descriptor.reportDescriptorRegister),
@@ -136,12 +181,67 @@ public struct I2CHIDTransport: HIDTransport, Sendable {
   /// anyway (section 7.2.5): nothing is sent.
   public mutating func setIdleIndefinite() -> Result<Void, DriverError> { .success(()) }
 
-  /// There is no boot protocol on this bus to leave.
+  /// There is no boot protocol to leave during ordinary bring-up: every
+  /// HID over I2C device initializes in report protocol. SET_PROTOCOL is
+  /// optional legacy compatibility and section 7.2.7 says modern hosts do
+  /// not use it, so the generic hook does not spend a transaction on it.
+  /// The bus-specific `setProtocol` below remains available to a caller
+  /// that knows a legacy device needs it.
   public mutating func selectReportProtocol() -> Result<Void, DriverError> {
-    .failure(.unsupported("HID over I2C devices speak the report protocol only"))
+    .failure(.unsupported("HID over I2C devices initialize in the report protocol"))
   }
 
   // MARK: What only this bus has
+
+  /// GET_IDLE: the idle duration of one input-report collection in
+  /// milliseconds, zero being the specification's infinite duration. A
+  /// device that leaves its data register untouched is reported as not
+  /// supporting this optional request. The report-ID sentinel expansion is
+  /// the same as GET_REPORT's, including identifiers above fourteen.
+  public func getIdle(reportID: UInt8 = 0) -> Result<UInt16, DriverError> {
+    let request = command(.getIdle, reportID: reportID) + Self.register(descriptor.dataRegister)
+    switch bus.transfer(write: request, readLength: 4) {
+    case .failure(let error): return .failure(error)
+    case .success(let answer): return Self.controlWord(answer, opcode: .getIdle)
+    }
+  }
+
+  /// SET_IDLE: asks the device to repeat one input-report collection no
+  /// more often than `durationMilliseconds`, with zero requesting reports
+  /// only on change. The data register is filled first and the command
+  /// second, exactly as section 7.2.5 sequences them.
+  public func setIdle(reportID: UInt8 = 0, durationMilliseconds: UInt16) -> Result<Void, DriverError> {
+    writeControlWordThenCommand(
+      durationMilliseconds, command(.setIdle, reportID: reportID))
+  }
+
+  /// GET_PROTOCOL: the mode the device says it is operating in. Reserved
+  /// values are hardware evidence of a malformed answer, not a protocol.
+  /// A device that leaves its data register untouched is reported as not
+  /// supporting this optional request.
+  public func getProtocol() -> Result<I2CHIDProtocol, DriverError> {
+    let request = command(.getProtocol) + Self.register(descriptor.dataRegister)
+    switch bus.transfer(write: request, readLength: 4) {
+    case .failure(let error): return .failure(error)
+    case .success(let answer):
+      switch Self.controlWord(answer, opcode: .getProtocol) {
+      case .failure(let error): return .failure(error)
+      case .success(let value):
+        guard let mode = I2CHIDProtocol(rawValue: value) else {
+          return .failure(.hardware(
+            UInt32(I2CHIDOpcode.getProtocol.rawValue), "device answered with a reserved protocol"))
+        }
+        return .success(mode)
+      }
+    }
+  }
+
+  /// SET_PROTOCOL: boot or report protocol. As with SET_IDLE, the value is
+  /// written to the data register before the command register is written.
+  public func setProtocol(_ protocol: I2CHIDProtocol) -> Result<Void, DriverError> {
+    writeControlWordThenCommand(
+      `protocol`.rawValue, command(.setProtocol))
+  }
 
   /// Asks the device to reset itself. It answers by raising its interrupt
   /// with a length of zero to read.

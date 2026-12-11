@@ -4,9 +4,9 @@
 /// AMX) keep their exact decomposed evidence types rather than collapsing to
 /// one bit here.
 public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
-  public let rawValue: UInt8
+  public let rawValue: UInt16
   @_semantics("tarwin.context.any")
-  public init(rawValue: UInt8) { self.rawValue = rawValue }
+  public init(rawValue: UInt16) { self.rawValue = rawValue }
 
   public static let la57 = Self(rawValue: 1 << 0)
   public static let supervisorProtectionKeys = Self(rawValue: 1 << 1)
@@ -27,6 +27,10 @@ public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
   /// This is processor evidence only: usable TME/TDX memory encryption still
   /// requires locked firmware activation and exact KeyID partition evidence.
   public static let totalMemoryEncryption = Self(rawValue: 1 << 7)
+  /// CPUID.7.1:EAX[26], Linear Address Masking. The machine-wide bit is
+  /// hardware evidence only; the mode itself is per-address-space CR3 state
+  /// and must not become a baseline CR4 or context-switch invariant.
+  public static let linearAddressMasking = Self(rawValue: 1 << 8)
 }
 
 
@@ -342,6 +346,7 @@ public struct X64TargetFeatures: Sendable {
     if cacheLineMaintenance != nil { optional.insert(.cacheLineMaintenance) }
     if optionalMachineFeatures.lass { optional.insert(.linearAddressSpaceSeparation) }
     if optionalMachineFeatures.fred { optional.insert(.flexibleReturnAndEventDelivery) }
+    if optionalMachineFeatures.linearAddressMasking { optional.insert(.linearAddressMasking) }
     if totalMemoryEncryption { optional.insert(.totalMemoryEncryption) }
     optionalFeatures = optional
     // CPUID.1:ECX (SSE3,PCLMUL,SSSE3,FMA,CX16,SSE4.1/2,MOVBE,POPCNT,

@@ -404,7 +404,7 @@ import TarwinArchX64
     | (UInt64(1) << 12) | (UInt64(1) << 14)
   base[15] = (UInt64(1) << 22) | (UInt64(1) << 23) | (UInt64(1) << 24) | (UInt64(1) << 25)
   base[24] = x64XSaveEagerAVX512Mask | x64XSaveAMXComponentMask | x64XSaveAPXComponentMask
-  base[32] = (UInt64(1) << 5) | (UInt64(1) << 6) | (UInt64(1) << 17)
+  base[32] = (UInt64(1) << 5) | (UInt64(1) << 6) | (UInt64(1) << 17) | (UInt64(1) << 26)
   base[35] = (UInt64(1) << 19) | (UInt64(1) << 21)
   base[37] = 2 | (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
   base[44] = 46 | 57 << 8
@@ -424,6 +424,7 @@ import TarwinArchX64
   #expect(full.optionalMachineFeatures.tesseraAVX102PublicationClosure)
   #expect(full.optionalFeatures.contains(.linearAddressSpaceSeparation))
   #expect(full.optionalFeatures.contains(.flexibleReturnAndEventDelivery))
+  #expect(full.optionalFeatures.contains(.linearAddressMasking))
 
   // Tarboot's stable 44-word contract carries APX/AVX10 rows but neither the
   // runtime width row nor XFD. The decoder treats those as absent evidence,
@@ -458,6 +459,7 @@ import TarwinArchX64
   #expect(!noSubleaf.optionalMachineFeatures.avx10.usableInstructions)
   #expect(!noSubleaf.optionalFeatures.contains(.linearAddressSpaceSeparation))
   #expect(!noSubleaf.optionalFeatures.contains(.flexibleReturnAndEventDelivery))
+  #expect(!noSubleaf.optionalFeatures.contains(.linearAddressMasking))
 
   var uncoveredLeaf24 = base
   uncoveredLeaf24[0] = 0x13
@@ -481,7 +483,7 @@ import TarwinArchX64
     secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
     svmCPUID: false, svmFeaturesEDX: 0)
 
-  func target(apxState: Bool, avx10Version: UInt64, fred: Bool) -> X64TargetFeatures {
+  func target(apxState: Bool, avx10Version: UInt64, fred: Bool, lam: Bool = true) -> X64TargetFeatures {
     var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
     words[0] = 0x24
     words[4] = 0x80000008
@@ -505,6 +507,7 @@ import TarwinArchX64
     if !apxState { xsave &= ~x64XSaveAPXComponentMask }
     words[24] |= xsave
     words[32] = (UInt64(1) << 5) | (UInt64(1) << 6) | (fred ? UInt64(1) << 17 : 0)
+      | (lam ? UInt64(1) << 26 : 0)
     words[35] = (UInt64(1) << 19) | (UInt64(1) << 21)
     words[37] = avx10Version | (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
     words[48] = UInt64(1) << 4
@@ -520,12 +523,14 @@ import TarwinArchX64
   #expect(machine.usableLazyAMXOnEveryCPU)
   #expect(machine.tesseraAVX102PublicationClosureOnEveryCPU)
   #expect(machine.featureIsMachineWide(.flexibleReturnAndEventDelivery))
+  #expect(machine.featureIsMachineWide(.linearAddressMasking))
 
-  machine.insert(evidence(target(apxState: false, avx10Version: 1, fred: false)))
+  machine.insert(evidence(target(apxState: false, avx10Version: 1, fred: false, lam: false)))
   #expect(machine.supportsTarwin)
   #expect(!machine.usableAPXEagerStateOnEveryCPU)
   #expect(!machine.tesseraAVX102PublicationClosureOnEveryCPU)
   #expect(!machine.featureIsMachineWide(.flexibleReturnAndEventDelivery))
+  #expect(!machine.featureIsMachineWide(.linearAddressMasking))
   #expect(machine.machineWideOptionalMachineFeatures?.amx.usableLazyAMX == true)
   #expect(machine.machineWideOptionalMachineFeatures?.lass == true)
 }

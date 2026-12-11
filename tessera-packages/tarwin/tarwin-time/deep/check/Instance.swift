@@ -702,6 +702,96 @@ public func checkUTCClockTransitionInstance(
   return seen
 }
 
+// Instantiate the typed system-clock clock-refresh binding with heap
+// allocation disabled. `memory` begins with one 16 KiB-aligned time page,
+// followed by `slotCount` Monotonic timer slots, `slotCount` Boot timer
+// slots, `slotCount` center slots and `slotCount` external Monotonic queue
+// slots, followed by one refresh mailbox state, one mailbox reference and
+// one Int of coordinator scratch. The compile proves the typed projection
+// closure, lane refresh and target-service passes allocate nothing.
+// Invariant: `memory` is 16 KiB-aligned pinned backing for those regions,
+// exclusively held for the clock, lane, queue and rendezvous this instance
+// represents.
+public func checkSystemClockRefreshInstance(
+  _ memory: UnsafeMutableRawPointer, _ slotCount: Int
+) -> UInt64 {
+  guard slotCount >= 2, ((unsafe UInt(bitPattern: memory)) & 16_383) == 0 else { return 0 }
+  let page = unsafe UnsafeMutableRawBufferPointer(start: memory, count: 16_384)
+  let timerStride = MemoryLayout<TimerSlot>.stride
+  let centerStride = MemoryLayout<DeepDeadlineSlot>.stride
+  var cursor = unsafe memory + 16_384
+  let monotonicSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let bootSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let centerSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: DeepDeadlineSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + centerStride * slotCount
+  let queueSlots = unsafe UnsafeMutableBufferPointer(
+    start: cursor.bindMemory(to: TimerSlot.self, capacity: slotCount), count: slotCount)
+  unsafe cursor = unsafe cursor + timerStride * slotCount
+  let stateStride = MemoryLayout<DeepClockRefreshCpuState>.stride
+  let referenceStride = MemoryLayout<DeepClockRefreshCpuReference>.stride
+  let intStride = MemoryLayout<Int>.stride
+  let stateBase = unsafe cursor.bindMemory(to: DeepClockRefreshCpuState.self, capacity: 1)
+  unsafe cursor = unsafe cursor + stateStride
+  let referenceBase = unsafe cursor.bindMemory(
+    to: DeepClockRefreshCpuReference.self, capacity: 1)
+  unsafe cursor = unsafe cursor + referenceStride
+  let scratchBase = unsafe cursor.bindMemory(to: Int.self, capacity: 1)
+  let scratch = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: 1)
+  for index in 0..<slotCount {
+    unsafe monotonicSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe bootSlots.initializeElement(at: index, to: TimerSlot())
+    unsafe centerSlots.initializeElement(at: index, to: DeepDeadlineSlot())
+    unsafe queueSlots.initializeElement(at: index, to: TimerSlot())
+  }
+  let states = unsafe UnsafeMutableBufferPointer(start: stateBase, count: 1)
+  let references = unsafe UnsafeMutableBufferPointer(start: referenceBase, count: 1)
+  unsafe states.initializeElement(at: 0, to: DeepClockRefreshCpuState())
+  unsafe references.initializeElement(
+    at: 0, to: DeepClockRefreshCpuReference(UnsafePointer(stateBase)))
+  unsafe scratch.initializeElement(at: 0, to: 0)
+  guard let start = DeepClockStart(
+      calibration: CalibratedCounter(frequency: 1_000_000_000, evidence: .reported),
+      reference: nil, originCounter: 0),
+    var clock = unsafe DeepTimePageClock(
+      freshPage: page, start: start, clockResource: 7, powerResource: 9,
+      verificationCounter: { 0 }),
+    let identities = DeepTimerLaneIdentities(monotonicQueue: 101, bootQueue: 102, center: 103),
+    var lane = unsafe DeepTimerLane(
+      monotonicStorage: monotonicSlots, bootStorage: bootSlots,
+      centerStorage: centerSlots, identities: identities, wakesSystem: true),
+    let queue = unsafe OneShotTimers(
+      storage: queueSlots, identity: 105, domain: .monotonic, wakesSystem: true),
+    let key = lane.registerDeadlineSource(token: 5, domain: .monotonic)
+  else { return 0 }
+  var hardware = DeepCheckHardware()
+  let binding = DeepSystemClockRefreshBinding(domain: .monotonic, key: key)
+  var seen: UInt64 = 1
+  if binding.refreshLaneAfterClockPublicationInterrupts(
+    queue: queue, clock: clock, into: &lane, hardware: &hardware,
+    mask: { 91 }, restore: { _ in }) != nil
+  {
+    seen &+= 2
+  }
+  guard let rendezvous = DeepClockRefreshRendezvous(
+    cpus: UnsafeBufferPointer(start: references.baseAddress, count: references.count),
+    targetScratch: scratch)
+  else { return 0 }
+  let outcome = binding.serveClockRefreshInterrupts(
+    queue: queue, on: 0, clock: clock, into: &lane, hardware: &hardware,
+    rendezvous: rendezvous, mask: { 92 }, restore: { _ in })
+  if case .none = outcome { seen &+= 4 }
+  let resumeOutcome = binding.serveClockResumeRefreshInterrupts(
+    queue: queue, on: 0, clock: clock, into: &lane, hardware: &hardware,
+    rendezvous: rendezvous, mask: { 93 }, restore: { _ in })
+  if case .none = resumeOutcome { seen &+= 8 }
+  return seen
+}
+
 // Instantiate the machine clock-refresh rendezvous with heap allocation
 // disabled. `memory` carries, in order, `cpuCount` mailbox states, `cpuCount`
 // mailbox references, `cpuCount` coordinator scratch indexes and `cpuCount`

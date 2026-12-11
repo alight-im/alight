@@ -66,6 +66,8 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
   public let lass: Bool
   /// CPUID.7.1:EAX[17], Flexible Return and Event Delivery.
   public let fred: Bool
+  /// CPUID.7.1:EAX[26], Linear Address Masking.
+  public let linearAddressMasking: Bool
   /// CPUID.7.0:ECX[3], Protection Keys for User instruction evidence.
   public let userProtectionKeys: Bool
   /// CPUID.D.0:EAX[9], the PKRU XSAVE component evidence. It is tracked
@@ -130,6 +132,7 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
     if avx512.bf16, other.avx512.bf16 { subleaf1EAX |= UInt64(1) << 5 }
     if lass, other.lass { subleaf1EAX |= UInt64(1) << 6 }
     if fred, other.fred { subleaf1EAX |= UInt64(1) << 17 }
+    if linearAddressMasking, other.linearAddressMasking { subleaf1EAX |= UInt64(1) << 26 }
 
     var subleaf1EDX: UInt64 = 0
     if apx.foundation, other.apx.foundation { subleaf1EDX |= UInt64(1) << 21 }
@@ -191,6 +194,7 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
       cpuid7Subleaf1EDX: cpuid7Subleaf1EDX, xcr0ValidLow32: xsaveSubleaf0EAX)
     lass = cpuid7Subleaf1EAX & (UInt64(1) << 6) != 0
     fred = cpuid7Subleaf1EAX & (UInt64(1) << 17) != 0
+    linearAddressMasking = cpuid7Subleaf1EAX & (UInt64(1) << 26) != 0
     userProtectionKeys = cpuid7ECX & (UInt64(1) << 3) != 0
     userProtectionKeyXSAVEComponent = xsaveSubleaf0EAX
       & X64UserProtectionKeys.xsaveComponentMask != 0
@@ -284,6 +288,12 @@ public struct X64OptionalMachineFeatureSet: Sendable {
   public var fredOnEveryCPU: Bool {
     guard let evidence = machineWideEvidence else { return false }
     return evidence.fred
+  }
+
+  @_semantics("tarwin.context.any")
+  public var linearAddressMaskingOnEveryCPU: Bool {
+    guard let evidence = machineWideEvidence else { return false }
+    return evidence.linearAddressMasking
   }
 
   @_semantics("tarwin.context.any")

@@ -176,6 +176,7 @@ final class DeviceTreeOperatingPointDependencyTests: XCTestCase {
       XCTAssertEqual(point.supportsHardware(blob, masks: mask, levels: 2), true)
       XCTAssertEqual(decoded.points[1].supportsHardware(blob, masks: mask, levels: 2), true)
       XCTAssertNil(point.supportsHardware(blob, masks: mask, levels: 3))
+      XCTAssertNil(point.supportsHardware(blob, masks: mask, levels: -1))
     }
     masks[0] = 4
     masks.withUnsafeBufferPointer { mask in
