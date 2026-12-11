@@ -46,7 +46,8 @@ final class NetworkTests: XCTestCase {
     hostTso4: Bool = false, hostTso6: Bool = false, hostEcn: Bool = false,
     guestUso4: Bool = false, guestUso6: Bool = false, hostUso: Bool = false,
     guestHeaderLength: Bool = false, controlVLAN: Bool = true,
-    multiQueue: Bool = true, rss: Bool = false
+    multiQueue: Bool = true, rss: Bool = false, hashReport: Bool = false,
+    controlGuestOffloads: Bool = false
   ) throws -> VirtioNetworkDevice {
     var device = VirtioNetworkDevice(
       mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: pairs, mtu: 1500)
@@ -75,6 +76,8 @@ final class NetworkTests: XCTestCase {
     if mergeable { accepted |= VirtioNetworkFeature.mergeableReceiveBuffers }
     if !multiQueue { accepted &= ~VirtioNetworkFeature.multiQueue }
     if rss { accepted |= VirtioNetworkFeature.rss }
+    if hashReport { accepted |= VirtioNetworkFeature.hashReport }
+    if controlGuestOffloads { accepted |= VirtioNetworkFeature.controlGuestOffloads }
     try device.selectFeatures(accepted)
     try device.writeStatus(
       VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
@@ -91,11 +94,16 @@ final class NetworkTests: XCTestCase {
   ) throws {
     try memory.writeBytes(at: 0x4000, bytes: readable)
     if writable == 0 {
-      try descriptor(memory, index: 0, address: 0x4000, length: UInt32(readable.count), flags: 0)
+      try descriptor(
+        memory, index: 0, address: 0x4000, length: UInt32(readable.count), flags: 0,
+        table: layout.descriptorTable)
     } else {
       try descriptor(
-        memory, index: 0, address: 0x4000, length: UInt32(readable.count), flags: 1, next: 1)
-      try descriptor(memory, index: 1, address: 0x5000, length: UInt32(writable), flags: 2)
+        memory, index: 0, address: 0x4000, length: UInt32(readable.count), flags: 1, next: 1,
+        table: layout.descriptorTable)
+      try descriptor(
+        memory, index: 1, address: 0x5000, length: UInt32(writable), flags: 2,
+        table: layout.descriptorTable)
     }
     try memory.writeUInt16(at: layout.availableRingAddress(slot), value: 0)
     try memory.writeUInt16(at: layout.availableIndexAddress, value: UInt16(slot + 1))
@@ -515,6 +523,48 @@ final class NetworkTests: XCTestCase {
     XCTAssertFalse(device.transmitQueues[0].broken)
   }
 
+
+  func testTransmitRejectsReservedFlagsAndReceiveBufferCount() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device()
+
+    var header = transmitHeader(flags: 2, gso: 0, headerLength: 0, segmentSize: 0, checksumStart: 0)
+    try publish(memory, layout: layout, readable: header + frame())
+    XCTAssertThrowsError(
+      try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitFrameMalformed)
+    }
+    XCTAssertTrue(backend.packets.isEmpty)
+
+    try device.writeStatus(0)
+    device = try self.device()
+    header = transmitHeader(flags: 0, gso: 0, headerLength: 0, segmentSize: 0, checksumStart: 0)
+    header[10] = 1
+    try publish(memory, layout: layout, readable: header + frame(), slot: 1)
+    XCTAssertThrowsError(
+      try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .transmitFrameMalformed)
+    }
+    XCTAssertTrue(backend.packets.isEmpty)
+  }
+
+
+  func testTransmitIgnoresUnrecognizedFutureFlagBits() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    let backend = NetworkBackend()
+    var device = try device()
+    let header = transmitHeader(flags: 0x08, gso: 0, headerLength: 0, segmentSize: 0, checksumStart: 0)
+    try publish(memory, layout: layout, readable: header + frame())
+    let result = try device.processTransmit(queuePair: 0, layout: layout, memory: memory, backend: backend)
+    XCTAssertEqual(result, .completed(interrupt: true))
+    XCTAssertEqual(backend.frames.map { $0.1 }, [frame()])
+  }
+
   func testHostTso4PublishesWholeSuperframeAndParsedHeaderLength() throws {
     let memory = ByteMemory(size: 0x10000)
     let layout = layout()
@@ -744,6 +794,303 @@ final class NetworkTests: XCTestCase {
     let written = try memory.readBytes(at: 0x5000, count: 12 + packet.frame.count)
     XCTAssertEqual(written[0], 0)
     XCTAssertTrue(transportChecksumValid(Array(written.dropFirst(12))))
+  }
+
+
+  private func offloadPayload(_ offloads: UInt64) -> [UInt8] {
+    bytesLE64(offloads)
+  }
+
+  private func setGuestOffloads(
+    _ device: inout VirtioNetworkDevice, memory: ByteMemory,
+    layout: SplitVirtqueueLayout, offloads: UInt64, slot: Int,
+    bytes: [UInt8]? = nil
+  ) throws -> UInt8 {
+    try controlAck(
+      &device, memory: memory, layout: layout, controlClass: 5,
+      command: 0, payload: bytes ?? offloadPayload(offloads), slot: slot)
+  }
+
+  func testGuestOffloadControlStartsNegotiatedOffloadsEnabledAndValidatesCommands() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device(
+      guestChecksum: true, guestTso4: true, controlGuestOffloads: true)
+    let initial = VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.guestTso4
+    XCTAssertEqual(device.enabledGuestOffloads, initial)
+
+    // Wrong shape, non-configurable feature bits, unnegotiated offload bits
+    // and the unimplemented UFO bit are definite control errors. None of
+    // them partially replaces the current offload state.
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: layout, offloads: 0, slot: 0,
+        bytes: Array(offloadPayload(0).dropLast())), 1)
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: layout,
+        offloads: VirtioNetworkFeature.hostTso4, slot: 1), 1)
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: layout,
+        offloads: VirtioNetworkFeature.guestTso6, slot: 2), 1)
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: layout, offloads: 1 << 10, slot: 3), 1)
+    XCTAssertEqual(device.enabledGuestOffloads, initial)
+
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: layout,
+        offloads: VirtioNetworkFeature.guestChecksum, slot: 4), 0)
+    XCTAssertEqual(device.enabledGuestOffloads, VirtioNetworkFeature.guestChecksum)
+    XCTAssertEqual(
+      try setGuestOffloads(&device, memory: memory, layout: layout, offloads: 0, slot: 5), 0)
+    XCTAssertEqual(device.enabledGuestOffloads, 0)
+    device.reset()
+    XCTAssertEqual(device.enabledGuestOffloads, 0)
+  }
+
+  func testControlSurfaceFeaturesRequireControlQueue() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 2, mtu: 1500)
+    for feature in [
+      VirtioNetworkFeature.controlGuestOffloads, VirtioNetworkFeature.controlReceiveExtra,
+    ] {
+      XCTAssertThrowsError(try device.selectFeatures(VirtioFeature.version1 | feature)) { error in
+        XCTAssertEqual(error as? VirtioDeviceStateError, .unofferedFeature)
+      }
+    }
+  }
+
+
+  func testGuestOffloadCommandRequiresItsFeature() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device()
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: layout,
+        offloads: VirtioNetworkFeature.guestChecksum, slot: 0), 1)
+    XCTAssertEqual(device.enabledGuestOffloads, VirtioNetworkFeature.guestChecksum)
+  }
+
+
+  func testDisabledGuestChecksumSuppressesDataValidUntilReenabled() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    var device = try device(controlGuestOffloads: true)
+    XCTAssertEqual(
+      try setGuestOffloads(&device, memory: memory, layout: controlLayout, offloads: 0, slot: 0), 0)
+
+    device.enqueueReceive(.plain(frame(), checksumValid: true), queuePair: 0)
+    try receiveBuffer(memory, layout: receiveLayout, index: 0, address: 0x9000, length: 1600)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    XCTAssertEqual(try memory.readBytes(at: 0x9000, count: 1)[0], 0)
+
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: controlLayout,
+        offloads: VirtioNetworkFeature.guestChecksum, slot: 1), 0)
+    device.enqueueReceive(.plain(frame(), checksumValid: true), queuePair: 0)
+    try receiveBuffer(memory, layout: receiveLayout, index: 1, address: 0xa000, length: 1600)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    XCTAssertEqual(try memory.readBytes(at: 0xa000, count: 1)[0], 2)
+  }
+
+  func testDisabledGuestChecksumCompletesPartialChecksumAndReenableDefersIt() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    var device = try device(controlGuestOffloads: true)
+    XCTAssertEqual(
+      try setGuestOffloads(&device, memory: memory, layout: controlLayout, offloads: 0, slot: 0), 0)
+
+    var partial = largeTcpPacket(payloadBytes: 40, segmentSize: 100)
+    partial.segmentSize = 0
+    device.enqueueReceive(partial, queuePair: 0)
+    try receiveBuffer(memory, layout: receiveLayout, index: 0, address: 0x9000, length: 1600)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    var written = try memory.readBytes(at: 0x9000, count: 12 + partial.frame.count)
+    XCTAssertEqual(written[0], 0)
+    XCTAssertTrue(transportChecksumValid(Array(written.dropFirst(12))))
+
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: controlLayout,
+        offloads: VirtioNetworkFeature.guestChecksum, slot: 1), 0)
+    device.enqueueReceive(partial, queuePair: 0)
+    try receiveBuffer(memory, layout: receiveLayout, index: 1, address: 0xa000, length: 1600)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    written = try memory.readBytes(at: 0xa000, count: 12 + partial.frame.count)
+    XCTAssertEqual(written[0], 1)
+    XCTAssertEqual(le16(written[6..<8]), 34)
+    XCTAssertEqual(le16(written[8..<10]), 16)
+    XCTAssertEqual(Array(written.dropFirst(12)), partial.frame)
+  }
+
+  func testDisabledGuestTsoSegmentsAndReenabledTsoPublishesWholePacket() throws {
+    let memory = ByteMemory(size: 0x18000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    var device = try device(guestTso4: true, controlGuestOffloads: true)
+    let tsoAndChecksum = VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.guestTso4
+    XCTAssertEqual(device.enabledGuestOffloads, tsoAndChecksum)
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: controlLayout,
+        offloads: VirtioNetworkFeature.guestChecksum, slot: 0), 0)
+
+    let packet = largeTcpPacket()
+    device.enqueueReceive(packet, queuePair: 0)
+    var segments: [[UInt8]] = []
+    for index in 0..<3 {
+      try receiveBuffer(
+        memory, layout: receiveLayout, index: index,
+        address: 0x9000 + UInt64(index) * 0x800, length: 1600)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+      let count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(index) + 4))
+      let written = try memory.readBytes(
+        at: 0x9000 + UInt64(index) * 0x800, count: count)
+      segments.append(Array(written.dropFirst(12)))
+    }
+    XCTAssertEqual(segments.map(\.count), [154, 154, 104])
+    XCTAssertTrue(segments.allSatisfy(transportChecksumValid))
+
+    XCTAssertEqual(
+      try setGuestOffloads(
+        &device, memory: memory, layout: controlLayout, offloads: tsoAndChecksum, slot: 1), 0)
+    device.enqueueReceive(packet, queuePair: 0)
+    try receiveBuffer(memory, layout: receiveLayout, index: 3, address: 0xc000, length: 1600)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    let count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(3) + 4))
+    XCTAssertEqual(count, packet.frame.count + 12)
+    let written = try memory.readBytes(at: 0xc000, count: count)
+    XCTAssertEqual(Array(written[0..<2]), [1, 1])
+    XCTAssertEqual(Array(written.dropFirst(12)), packet.frame)
+  }
+
+  private func macTablePayload(unicastCount: Int, multicastCount: Int) -> [UInt8] {
+    var bytes: [UInt8] = []
+    appendControlWord(&bytes, unicastCount, 4)
+    for index in 0..<unicastCount {
+      bytes += [0x02, 0x20, 0, 0, UInt8(index >> 8), UInt8(index & 0xff)]
+    }
+    appendControlWord(&bytes, multicastCount, 4)
+    for index in 0..<multicastCount {
+      bytes += [0x03, 0x30, 0, 0, UInt8(index >> 8), UInt8(index & 0xff)]
+    }
+    return bytes
+  }
+
+  func testReceiveFilterOverflowAdmitsEveryAddressOfThatKind() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device()
+
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 1,
+        command: 0, payload: macTablePayload(unicastCount: 257, multicastCount: 0), slot: 0), 0)
+    XCTAssertTrue(device.unicastOverflow)
+    XCTAssertFalse(device.multicastOverflow)
+    XCTAssertTrue(device.unicastFilter.isEmpty)
+    var foreignUnicast = frame()
+    foreignUnicast[0] = 0x22
+    XCTAssertTrue(device.acceptsForReceive(foreignUnicast))
+    var foreignMulticast = frame()
+    foreignMulticast[0] = 0x23
+    XCTAssertFalse(device.acceptsForReceive(foreignMulticast))
+
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 1,
+        command: 0, payload: macTablePayload(unicastCount: 0, multicastCount: 257), slot: 1), 0)
+    XCTAssertFalse(device.unicastOverflow)
+    XCTAssertTrue(device.multicastOverflow)
+    XCTAssertTrue(device.multicastFilter.isEmpty)
+    XCTAssertFalse(device.acceptsForReceive(foreignUnicast))
+    XCTAssertTrue(device.acceptsForReceive(foreignMulticast))
+  }
+
+  func testReceiveFilterAtDeviceLimitRemainsAnExactFilterAndMalformedTablesRefuse() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 1,
+        command: 0, payload: macTablePayload(unicastCount: 256, multicastCount: 0), slot: 0), 0)
+    XCTAssertFalse(device.unicastOverflow)
+    XCTAssertEqual(device.unicastFilter.count, 256)
+    var listed = frame()
+    listed[0..<6] = [0x02, 0x20, 0, 0, 0, 255]
+    XCTAssertTrue(device.acceptsForReceive(listed))
+    var foreign = frame()
+    foreign[0] = 0x22
+    XCTAssertFalse(device.acceptsForReceive(foreign))
+
+    // A table count beyond its bytes is malformed, not an overflow table:
+    // the command errors and the prior exact filter remains in force.
+    var malformed = macTablePayload(unicastCount: 256, multicastCount: 0)
+    malformed[0] = 255
+    malformed[1] = 1
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 1,
+        command: 0, payload: malformed, slot: 1), 1)
+    XCTAssertEqual(device.unicastFilter.count, 256)
+    XCTAssertFalse(device.unicastOverflow)
+  }
+
+  func testStationAddressRejectsGroupAddressesAndVlanCommandsAreExactTwelveBits() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device()
+    let original = device.mac
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 1,
+        command: 1, payload: [3, 4, 5, 6, 7, 8], slot: 0), 1)
+    XCTAssertEqual(device.mac, original)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 1,
+        command: 1, payload: [2, 4, 5, 6, 7, 8], slot: 1), 0)
+    XCTAssertEqual(device.mac, [2, 4, 5, 6, 7, 8])
+
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 2,
+        command: 0, payload: [0x34, 0x12], slot: 2), 1)
+    XCTAssertTrue(device.vlanFilter.isEmpty)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 2,
+        command: 0, payload: [0x34, 0x02], slot: 3), 0)
+    XCTAssertEqual(device.vlanFilter, [0x234])
+  }
+
+  func testProviderTaggedFramesUseTheSameVlanFilter() throws {
+    let deviceStatic = try device()
+    var device = deviceStatic
+    var tagged = frame()
+    tagged[12] = 0x88
+    tagged[13] = 0xa8
+    tagged.insert(contentsOf: [0x02, 0x34], at: 14)
+    XCTAssertFalse(device.acceptsForReceive(tagged))
+    // Exercise the exact public insertion state through the control path:
+    // empty filtering rejects, adding 0x234 admits the outer 802.1ad tag.
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: layout, controlClass: 2,
+        command: 0, payload: [0x34, 0x02], slot: 0), 0)
+    XCTAssertTrue(device.acceptsForReceive(tagged))
   }
 
   func testControlEnablesSecondQueuePairAndMacFilterDropsOtherUnicast() throws {
@@ -1401,5 +1748,332 @@ final class NetworkTests: XCTestCase {
     XCTAssertNil(device.rss)
     XCTAssertEqual(device.activeQueuePairs, 1)
     XCTAssertEqual(device.activeTransmitPairs, 1)
+  }
+
+  /// Canonical VIRTIO_NET_CTRL_MQ_HASH_CONFIG command-specific data: the
+  /// hash type mask, eight reserved zero bytes, the key length and key.
+  private func hashPayload(
+    hashTypes: UInt32 = 2, key: [UInt8]? = nil, reservedByte: Int? = nil
+  ) -> [UInt8] {
+    let key = key ?? rssVectorKey
+    var bytes: [UInt8] = []
+    appendControlWord(&bytes, Int(hashTypes), 4)
+    appendControlWord(&bytes, 0, 8)
+    if let reservedByte { bytes[reservedByte] = 1 }
+    bytes.append(UInt8(key.count))
+    bytes += key
+    return bytes
+  }
+
+  private func hashEvidence(_ written: [UInt8]) -> (value: UInt32, report: UInt16, padding: UInt16) {
+    (
+      le32(written[12..<16]), le16(written[16..<18]), le16(written[18..<20])
+    )
+  }
+
+  func testHashReportValidationAndExactExtendedReceiveHeader() throws {
+    var device = try device(hashReport: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+
+    // Before configuration every hash type is disabled: even a classified
+    // TCP flow is REPORT_NONE with a zero value in a twenty-byte header.
+    let vector = rssVectorFrame(mark: 1)
+    try receiveBuffer(memory, layout: receiveLayout, index: 0, address: 0x9000, length: 1600)
+    device.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(try device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    var count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(0) + 4))
+    XCTAssertEqual(count, vector.count + 20)
+    var written = try memory.readBytes(at: 0x9000, count: count)
+    XCTAssertEqual(Array(written.dropFirst(20)), vector)
+    XCTAssertTrue(hashEvidence(written) == (0, 0, 0))
+
+    // Malformed shapes, unsupported types, nonzero reserved bytes, a
+    // missing key for enabled types and a trailing-length mismatch are all
+    // definite control errors.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(hashTypes: 0x40), slot: 0), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(reservedByte: 4), slot: 1), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(key: []), slot: 2), 1)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: Array(hashPayload().dropLast()), slot: 3), 1)
+    var longKey = hashPayload()
+    longKey[12] = 41
+    longKey += [0]
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: longKey, slot: 4), 1)
+    XCTAssertNil(device.hashParameters)
+
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(), slot: 5), 0)
+    XCTAssertEqual(device.hashParameters?.hashTypes, 2)
+    try receiveBuffer(memory, layout: receiveLayout, index: 1, address: 0x9800, length: 1600)
+    device.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(try device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(1) + 4))
+    XCTAssertEqual(count, vector.count + 20)
+    written = try memory.readBytes(at: 0x9800, count: count)
+    XCTAssertEqual(Array(written.dropFirst(20)), vector)
+    // The first Intel 82599 RSS verification vector's TCP/IPv4 hash.
+    XCTAssertTrue(hashEvidence(written) == (0x51cc_c178, 2, 0))
+
+    // A frame outside every enabled hash type is explicitly REPORT_NONE,
+    // not a stale or zero-key classification.
+    let arp: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x06]
+      + [UInt8](repeating: 5, count: 28)
+    try receiveBuffer(memory, layout: receiveLayout, index: 2, address: 0xa000, length: 1600)
+    device.enqueueReceive(.plain(arp))
+    XCTAssertNotNil(try device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+    count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(2) + 4))
+    written = try memory.readBytes(at: 0xa000, count: count)
+    XCTAssertTrue(hashEvidence(written) == (0, 0, 0))
+
+    // An empty mask with an empty key returns to the initial state.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(hashTypes: 0, key: []), slot: 6), 0)
+    XCTAssertNil(device.hashParameters)
+  }
+
+  func testHashReportFeatureRequiresControlQueue() throws {
+    var device = VirtioNetworkDevice(mac: [2, 3, 4, 5, 6, 7], maximumQueuePairs: 2, mtu: 1500)
+    XCTAssertThrowsError(
+      try device.selectFeatures(VirtioFeature.version1 | VirtioNetworkFeature.hashReport)
+    ) { error in
+      XCTAssertEqual(error as? VirtioDeviceStateError, .unofferedFeature)
+    }
+  }
+
+  func testHashConfigRefusedWithRssAndRssPrecedesInReports() throws {
+    var steered = try device(rss: true, hashReport: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayouts = rssReceiveLayouts()
+
+    // HASH_CONFIG belongs to a device without RSS: it is a definite
+    // control error here even when well formed.
+    XCTAssertEqual(
+      try controlAck(
+        &steered, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(), slot: 0), 1)
+    XCTAssertNil(steered.hashParameters)
+
+    // With RSS negotiated the accepted RSS configuration supplies the
+    // reported hash: the vector classifies as TCP/IPv4 exactly as with
+    // HASH_CONFIG, but queue indirection follows the table.
+    XCTAssertEqual(
+      try controlAck(
+        &steered, memory: memory, layout: controlLayout,
+        command: 1, payload: rssPayload(), slot: 1), 0)
+    let vector = rssVectorFrame(mark: 8)
+    try receiveBuffer(
+      memory, layout: receiveLayouts.one, index: 0, address: 0xd000, length: 1600)
+    steered.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(
+      try steered.processReceive(queuePair: 1, layout: receiveLayouts.one, memory: memory))
+    let count = Int(try memory.readUInt32(at: receiveLayouts.one.usedRingAddress(0) + 4))
+    XCTAssertEqual(count, vector.count + 20)
+    let written = try memory.readBytes(at: 0xd000, count: count)
+    XCTAssertEqual(Array(written.dropFirst(20)), vector)
+    XCTAssertTrue(hashEvidence(written) == (0x51cc_c178, 2, 0))
+
+    // Before any RSS command is accepted at all there is no classification
+    // source: the report is NONE even though the feature is negotiated.
+    var fresh = try device(rss: true, hashReport: true)
+    try receiveBuffer(
+      memory, layout: receiveLayouts.zero, index: 0, address: 0x9000, length: 1600)
+    fresh.enqueueReceive(.plain(vector))
+    XCTAssertNotNil(
+      try fresh.processReceive(queuePair: 0, layout: receiveLayouts.zero, memory: memory))
+    let freshCount = Int(try memory.readUInt32(at: receiveLayouts.zero.usedRingAddress(0) + 4))
+    let freshWritten = try memory.readBytes(at: 0x9000, count: freshCount)
+    XCTAssertTrue(hashEvidence(freshWritten) == (0, 0, 0))
+  }
+
+  func testHashReportExtendsTheTransmitHeaderAndResetDiscardsParameters() throws {
+    var device = try device(hashReport: true)
+    let memory = ByteMemory(size: 0x10000)
+    let transmitLayout = layout()
+    let controlLayout = layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    let backend = NetworkBackend()
+
+    // The one virtio-net header layout grows in both directions: a frame
+    // after a twenty-byte transmit header is the same transmit.
+    let frame = [UInt8](repeating: 0, count: 20) + rssVectorFrame(mark: 19)
+    try publish(memory, layout: transmitLayout, readable: frame)
+    _ = try device.processTransmit(
+      queuePair: 0, layout: transmitLayout, memory: memory, backend: backend)
+    XCTAssertEqual(backend.frames.first?.1, rssVectorFrame(mark: 19))
+
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(), slot: 0), 0)
+    XCTAssertNotNil(device.hashParameters)
+    device.reset()
+    XCTAssertNil(device.hashParameters)
+    XCTAssertNil(device.rss)
+  }
+
+  func testHashReportMergeableReceiveSpreadsTheExtendedHeader() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device(mergeable: true, hashReport: true)
+    let controlLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(), slot: 0), 0)
+
+    let vector = rssVectorFrame(mark: 3)
+    device.enqueueReceive(.plain(vector), queuePair: 0)
+    // Buffers smaller than the packet: the twenty-byte header leads the
+    // first exactly as the twelve-byte one does without the feature.
+    try descriptor(memory, index: 0, address: 0x9000, length: 24, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+    XCTAssertNil(try device.processReceive(queuePair: 0, layout: layout, memory: memory))
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    try descriptor(memory, index: 1, address: 0x9800, length: 1600, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+    _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: layout, memory: memory))
+
+    let first = try memory.readBytes(at: 0x9000, count: 24)
+    let secondCount = vector.count - 4
+    let second = try memory.readBytes(at: 0x9800, count: secondCount)
+    XCTAssertEqual(le16(first[10..<12]), 2)  // two buffers carry the packet
+    XCTAssertTrue(hashEvidence(Array(first[0..<20])) == (0x51cc_c178, 2, 0))
+    XCTAssertEqual(Array(first.dropFirst(20)) + second, vector)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 24)
+  }
+
+  /// A mergeable buffer below the architectural minimum of one extended
+  /// virtio-net header breaks the queue exactly as a short plain buffer does.
+  func testHashReportMergeableReceiveRejectsSubHeaderBuffers() throws {
+    let memory = ByteMemory(size: 0x10000)
+    let layout = layout()
+    var device = try device(mergeable: true, hashReport: true)
+    device.enqueueReceive(.plain(rssVectorFrame(mark: 3)), queuePair: 0)
+    try descriptor(memory, index: 0, address: 0x9000, length: 19, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+    XCTAssertThrowsError(try device.processReceive(queuePair: 0, layout: layout, memory: memory)) { error in
+      XCTAssertEqual(error as? VirtioNetworkError, .receiveBufferTooSmall)
+    }
+  }
+
+  private func hashIPv4Frame(protocolNumber: UInt8) -> [UInt8] {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x08, 0x00]
+    frame += [0x45, 0, 0, 32, 0, 0, 0, 0, 64, protocolNumber, 0, 0]
+    frame += [66, 9, 149, 187, 161, 142, 100, 80]
+    frame += [UInt8(2794 >> 8), UInt8(2794 & 255), UInt8(1766 >> 8), UInt8(1766 & 255)]
+    frame += [UInt8](repeating: 7, count: 8)
+    return frame
+  }
+
+  private func hashIPv6Frame(protocolNumber: UInt8) -> [UInt8] {
+    var frame: [UInt8] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x86, 0xdd]
+    frame += [0x60, 0, 0, 0, 0, 12, protocolNumber, 64]
+    frame += (0..<16).map { UInt8(0x20 + $0) }
+    frame += (0..<16).map { UInt8(0x50 + $0) }
+    if protocolNumber == 6 || protocolNumber == 17 {
+      frame += [UInt8(2794 >> 8), UInt8(2794 & 255), UInt8(1766 >> 8), UInt8(1766 & 255)]
+      frame += [UInt8](repeating: 9, count: 8)
+    } else {
+      frame += [UInt8](repeating: 11, count: 12)
+    }
+    return frame
+  }
+
+  func testHashReportPublishesEveryUntunneledReportType() throws {
+    var device = try device(hashReport: true)
+    let memory = ByteMemory(size: 0x20000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    let hashTypes = VirtioNetworkRssState.supportedHashTypes
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(hashTypes: hashTypes), slot: 0), 0)
+
+    let frames = [
+      rssVectorFrame(mark: 5), hashIPv4Frame(protocolNumber: 17), hashIPv4Frame(protocolNumber: 1),
+      hashIPv6Frame(protocolNumber: 6), hashIPv6Frame(protocolNumber: 17),
+      hashIPv6Frame(protocolNumber: 58),
+    ]
+    let reports: [UInt16] = [2, 3, 1, 5, 6, 4]
+    for (position, frame) in frames.enumerated() {
+      let index = position % 4
+      try receiveBuffer(
+        memory, layout: receiveLayout, index: index,
+        address: 0x9000 + UInt64(position) * 0x800, length: 1600)
+      try memory.writeUInt16(at: receiveLayout.availableIndexAddress, value: UInt16(position + 1))
+      device.enqueueReceive(.plain(frame), queuePair: 0)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+      let count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(position % 4) + 4))
+      XCTAssertEqual(count, frame.count + 20)
+      let written = try memory.readBytes(at: 0x9000 + UInt64(position) * 0x800, count: count)
+      XCTAssertEqual(Array(written.dropFirst(20)), frame)
+      let evidence = hashEvidence(written)
+      let parameters = try XCTUnwrap(
+        VirtioNetworkHashParameters(hashTypes: hashTypes, key: rssVectorKey))
+      XCTAssertEqual(evidence.value, parameters.hash(for: frame)?.value ?? 0)
+      XCTAssertEqual(evidence.report, reports[position])
+      XCTAssertEqual(evidence.padding, 0)
+    }
+  }
+
+  func testHashReportDoesNotReadTransportPortsFromEthernetPadding() throws {
+    var device = try device(hashReport: true)
+    let memory = ByteMemory(size: 0x10000)
+    let controlLayout = layout()
+    let receiveLayout = self.layout(
+      driverArea: 0x7000, deviceArea: 0x8000, descriptorTable: 0x6000)
+    // Only transport hashes are enabled, so falling back to address bits
+    // is not an answer: bytes outside the IP payload must be REPORT_NONE.
+    XCTAssertEqual(
+      try controlAck(
+        &device, memory: memory, layout: controlLayout,
+        command: 2, payload: hashPayload(hashTypes: 0x12), slot: 0), 0)
+
+    var tcp4 = rssVectorFrame(mark: 8)
+    tcp4[16] = 0
+    tcp4[17] = 20  // IPv4 header alone; the ports remain only as padding.
+    var tcp6 = hashIPv6Frame(protocolNumber: 6)
+    tcp6[18] = 0
+    tcp6[19] = 0  // No IPv6 payload at all.
+    for (index, frame) in [tcp4, tcp6].enumerated() {
+      try receiveBuffer(
+        memory, layout: receiveLayout, index: index,
+        address: 0x9000 + UInt64(index) * 0x800, length: 1600)
+      device.enqueueReceive(.plain(frame), queuePair: 0)
+      _ = try XCTUnwrap(device.processReceive(queuePair: 0, layout: receiveLayout, memory: memory))
+      let count = Int(try memory.readUInt32(at: receiveLayout.usedRingAddress(index) + 4))
+      let written = try memory.readBytes(at: 0x9000 + UInt64(index) * 0x800, count: count)
+      XCTAssertTrue(hashEvidence(written) == (0, 0, 0))
+    }
   }
 }

@@ -198,6 +198,88 @@ final class TaskInfoTests: XCTestCase {
     XCTAssertNotEqual(half(host, 24), killing)
   }
 
+  /// Event and event-pair registration storage is charged to the owning job
+  /// as one occupied slot for the pair's whole lifetime. Closing one end does
+  /// not release shared storage early, final close does not release it before
+  /// handle-read epochs drain, and post-epoch reclamation reverses exactly the
+  /// admitted charge once (Tarwin §§9.1, 9.2, 9.3, 13.13).
+  func testEventObjectMemoryIsChargedAndReclaimedExactly() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 16)
+    let root = host.install(host.tasks.pointee.rootJob, in: process)
+    var kernel = info(host, process)
+    var objects = calls(host, process)
+    let topic = UInt64(TarwinKind.job)
+    let sharedBytes = UInt64(MemoryLayout<EventSlot>.stride + MemoryLayout<EventEndpoints>.stride)
+    let headerBytes = UInt64(MemoryLayout<ObjectHeader>.stride)
+    let eventBytes = sharedBytes + headerBytes
+    let pairBytes = sharedBytes + 2 * headerBytes
+
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    let baseline = word(host, 32)
+    let event = objects.call(TarwinCall.eventCreate, [0])
+    XCTAssertEqual(event.status, 0)
+    let pair = objects.call(TarwinCall.eventPairCreate, [])
+    XCTAssertEqual(pair.status, 0)
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + eventBytes + pairBytes)
+
+    XCTAssertEqual(objects.call(TarwinCall.handleClose, [event.first]).status, 0)
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + eventBytes + pairBytes)
+    host.settleEpoch()
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + pairBytes)
+
+    // The first end of a pair is only half the object population: the shared
+    // slot, record and remaining header are still occupied, so nothing is
+    // released. The second end retires the slot, but reuse is still epoch-
+    // gated; reclamation is the exact release edge.
+    XCTAssertEqual(objects.call(TarwinCall.handleClose, [pair.first]).status, 0)
+    host.settleEpoch()
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + pairBytes)
+    XCTAssertEqual(objects.call(TarwinCall.handleClose, [pair.second]).status, 0)
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline + pairBytes)
+    host.settleEpoch()
+    XCTAssertEqual(kernel.call(TarwinCall.objectInfo, [root, topic, 1, out, 256]).status, 0)
+    XCTAssertEqual(word(host, 32), baseline)
+  }
+
+  /// Event registration consumes the same job memory ceiling as process
+  /// footprint. One missing byte refuses creation before pool occupancy,
+  /// while the exact byte admits the event and charges its occupied slot,
+  /// endpoint record and object header atomically.
+  func testEventObjectMemoryConsumesTheJobMemoryCeilingExactly() {
+    let registrationBytes = UInt64(
+      MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+        + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    let processFootprint = registrationBytes + UInt64(
+      4 * MemoryLayout<ThreadSlot>.stride + 16 * MemoryLayout<HandleCell>.stride)
+    let memberBytes = UInt64(MemoryLayout<JobMember>.stride)
+    let eventBytes = UInt64(
+      MemoryLayout<EventSlot>.stride + MemoryLayout<EventEndpoints>.stride
+        + MemoryLayout<ObjectHeader>.stride)
+    let residentWithoutEvent = processFootprint + memberBytes
+
+    var narrow = Host.wide
+    narrow.footprint = residentWithoutEvent + eventBytes - 1
+    let refusedHost = Host(events: 2, rootLimits: narrow)
+    let refusedProcess = refusedHost.process(handles: 16)
+    var refusedCalls = calls(refusedHost, refusedProcess)
+    XCTAssertEqual(code(refusedCalls.call(TarwinCall.eventCreate, [0])), 30)
+    XCTAssertEqual(refusedHost.space.pointee.eventCount, 0)
+
+    var exact = Host.wide
+    exact.footprint = residentWithoutEvent + eventBytes
+    let exactHost = Host(events: 2, rootLimits: exact)
+    let exactProcess = exactHost.process(handles: 16)
+    var exactCalls = calls(exactHost, exactProcess)
+    XCTAssertEqual(code(exactCalls.call(TarwinCall.eventCreate, [0])), 0)
+    XCTAssertEqual(exactHost.space.pointee.eventCount, 1)
+  }
+
   /// A central thread object charges its exact fixed storage — header, pool
   /// slot and execution record — to the owning job while it exists, and the
   /// storage-reclamation edge after the final close returns exactly that

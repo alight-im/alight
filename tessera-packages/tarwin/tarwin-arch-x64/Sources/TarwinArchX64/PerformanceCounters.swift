@@ -782,6 +782,70 @@ public struct X64PerformanceCounterSession: Equatable, Sendable {
     return restartAfterOverflow(&registers)
   }
 
+  /// The one-snapshot sampling form of `serviceOverflow`. The interrupt
+  /// handler must pass the same masked bitmap used for ownership attribution;
+  /// sampling must never re-read shared status and thereby attribute a later
+  /// counter generation to this frame. The frame-pointer chain is captured
+  /// only after the counter has been acknowledged and restarted, and a chain
+  /// capture failure loses that one sample rather than manufacturing partial
+  /// ownership or caller evidence.
+  @_semantics("tarwin.context.any")
+  public mutating func serviceOverflowSample<
+    R: X64PerformanceRegisters,
+    M: X64CallChainMemory
+  >(
+    pendingOverflows: UInt64,
+    registers: inout R,
+    frame: borrowing X64TrapFrame,
+    walker: X64FramePointerCallChainWalker,
+    memory: inout M
+  ) -> (claim: X64PerformanceCounterOverflowClaim, sample: X64PerformanceSampleEvidence?) {
+    let claim = serviceOverflow(pendingOverflows: pendingOverflows, registers: &registers)
+    guard claim == .restarted, mode.samplePeriod != nil,
+      let chain = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
+    else { return (claim, nil) }
+    return (
+      claim,
+      X64PerformanceSampleEvidence(
+        counterSlot: shape.slot, event: event, scope: scope,
+        sampleOrdinal: overflows, frameCallChain: chain))
+  }
+
+  /// The user-shadow-stack sampling form of `serviceOverflowSample`. Both
+  /// chains are captured only after the same counter-ownership claim. The
+  /// frame-pointer chain remains the primary architectural chain; the shadow
+  /// chain is independent backward-edge corroboration because its entries are
+  /// installed by CALL/RET transfer machinery rather than ordinary writable
+  /// stack memory. Nil shadow evidence means a kernel frame or absent user
+  /// SSP authority, not an empty user chain. A malformed shadow chain is
+  /// returned beside the frame chain as exact partial evidence.
+  @_semantics("tarwin.context.any")
+  public mutating func serviceOverflowSampleWithShadow<
+    R: X64PerformanceRegisters,
+    M: X64CallChainMemory,
+    S: X64CallChainMemory
+  >(
+    pendingOverflows: UInt64,
+    registers: inout R,
+    frame: borrowing X64TrapFrame,
+    walker: X64FramePointerCallChainWalker,
+    memory: inout M,
+    shadowWalker: X64UserShadowChainWalker,
+    shadowMemory: inout S
+  ) -> (claim: X64PerformanceCounterOverflowClaim, sample: X64PerformanceSampleEvidence?) {
+    let claim = serviceOverflow(pendingOverflows: pendingOverflows, registers: &registers)
+    guard claim == .restarted, mode.samplePeriod != nil,
+      let chain = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
+    else { return (claim, nil) }
+    let shadow = frame.captureUserShadowCallChain(
+      walker: shadowWalker, memory: &shadowMemory)
+    return (
+      claim,
+      X64PerformanceSampleEvidence(
+        counterSlot: shape.slot, event: event, scope: scope,
+        sampleOrdinal: overflows, frameCallChain: chain, shadowCallChain: shadow))
+  }
+
   /// AMD before PerfMonV2 has no architectural overflow-status register.
   /// For a counter armed in the upper half of its width, a reading in the
   /// lower half is exact overflow evidence. This method performs that

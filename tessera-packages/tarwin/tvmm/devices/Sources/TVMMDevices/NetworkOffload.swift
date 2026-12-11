@@ -367,12 +367,22 @@ enum VirtioNetworkOffload {
   /// checksum; the GSO type, header length and segment size only for a
   /// large packet the driver agreed to take whole. The ECN bit rides with
   /// TCP alone: UDP_L4 has no ECN modifier. UDP_L4 is the one GSO type for
-  /// both IP families.
-  static func receiveHeader(_ packet: VirtioNetworkRxPacket, buffers: Int) -> [UInt8] {
-    var bytes = [UInt8](repeating: 0, count: 12)
+  /// both IP families. With `extended` the header is the negotiated
+  /// HASH_REPORT layout of twenty bytes: the calculated hash value and
+  /// virtio hash-report type follow the ordinary twelve, with a zero value
+  /// and the NONE report type when no enabled classification applies. The
+  /// two padding bytes remain zero.
+  static func receiveHeader(
+    _ packet: VirtioNetworkRxPacket, buffers: Int,
+    extended: Bool = false, hash: VirtioNetworkRssHash? = nil
+  ) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: extended ? 20 : 12)
     func put(_ at: Int, _ value: UInt16) {
       bytes[at] = UInt8(truncatingIfNeeded: value)
       bytes[at + 1] = UInt8(value >> 8)
+    }
+    func put32(_ at: Int, _ value: UInt32) {
+      for index in 0..<4 { bytes[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
     }
     if packet.partialChecksum {
       bytes[0] = 1  // VIRTIO_NET_HDR_F_NEEDS_CSUM
@@ -388,6 +398,10 @@ enum VirtioNetworkOffload {
       put(4, packet.segmentSize)
     }
     put(10, UInt16(buffers))
+    if extended, let hash {
+      put32(12, hash.value)
+      put(16, hash.report)
+    }
     return bytes
   }
 }

@@ -305,6 +305,40 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     return result
   }
 
+  /// Charge fixed kernel memory owned by the job object whose koid is
+  /// `ownerJob`, for object registrations whose lifetime is not the lifetime
+  /// of exactly one header. Shared event endpoints are the example: one slot
+  /// and record can survive the end whose destruction edge object accounting
+  /// otherwise uses. Resolution, the killed-subtree refusal and the recursive
+  /// ceiling check happen in the same tree serialization edge, so a published
+  /// registration never appears with only part of its ancestry charged
+  /// (Tarwin §§9.1, 13.13).
+  // Invariant: `bytes` is the complete fixed occupied registration memory of
+  // the object edge being admitted; callers pair one success with exactly one
+  // `unchargeObjectMemory` at the matching storage-reclamation edge.
+  @_semantics("tarwin.context.any")
+  func chargeObjectMemory(ownerJob: UInt64, bytes: UInt64) -> Bool {
+    treeLock.lock()
+    defer { treeLock.unlock() }
+    guard let owner = tree.key(ofKoid: ownerJob) else { return false }
+    return tree.chargeKernelMemory(owner, bytes: bytes)
+  }
+
+  /// Reverse one successful `chargeObjectMemory` of the same owner and size.
+  /// As with per-header object memory, job removal is impossible while the
+  /// charge stands, so failure here is fixed-registry corruption evidence and
+  /// never a retryable teardown outcome.
+  // Invariant: the caller is at the exact storage-reclamation edge whose
+  // charge this reverses; the tree lock is the registry mutation edge.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  func unchargeObjectMemory(ownerJob: UInt64, bytes: UInt64) -> Bool {
+    treeLock.lock()
+    defer { treeLock.unlock() }
+    guard let owner = tree.key(ofKoid: ownerJob) else { return false }
+    return tree.unchargeKernelMemory(owner, bytes: bytes)
+  }
+
   // MARK: Pools
 
   @_semantics("tarwin.context.any")

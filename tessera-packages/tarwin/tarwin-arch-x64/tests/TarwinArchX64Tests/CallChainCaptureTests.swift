@@ -21,6 +21,27 @@ private struct ChainMemory: X64CallChainMemory {
   }
 }
 
+private func withSampleTrapFrame(
+  fromUser: UInt64,
+  rip: UInt64,
+  rbp: UInt64,
+  _ body: (borrowing X64TrapFrame) -> Void
+) {
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: X64TrapLayout.allocationSize,
+    alignment: X64TrapLayout.alignment)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  guard let base = storage.baseAddress, let frame = X64TrapFrame(bytes: storage) else {
+    Issue.record("trap-frame fixture construction failed")
+    return
+  }
+  base.storeBytes(of: rip, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
+  base.storeBytes(of: rbp, toByteOffset: X64TrapLayout.rbp, as: UInt64.self)
+  base.storeBytes(of: fromUser, toByteOffset: X64TrapLayout.fromUser, as: UInt64.self)
+  body(frame)
+}
+
 private func userBounds(
   _ lower: UInt64 = user(0x1000),
   _ upper: UInt64 = user(0x5000)
@@ -54,6 +75,9 @@ private func walkUser(
   let bounds = try userBounds()
   #expect(bounds.containsFrame(at: user(0x1000)))
   #expect(!bounds.containsFrame(at: user(0x1001)))
+  // The x64 frame record is sixteen-byte aligned; an eight-byte-aligned
+  // pointer is merely qword-aligned memory, not an ABI frame base.
+  #expect(!bounds.containsFrame(at: user(0x1008)))
   #expect(!bounds.containsFrame(at: 0x0fff))
   #expect(!bounds.containsFrame(at: user(0x4ff8)))
   #expect(bounds.containsFrame(at: user(0x4ff0)))
@@ -68,6 +92,49 @@ private func walkUser(
       lowerBound: x64KernelHalfBase(la57: false),
       upperBound: x64KernelHalfBase(la57: false) + 0x1000,
       space: .kernel) != nil)
+}
+
+@Test func performanceFrameContextBindsPrivilegeModeAndFrameAlignment() {
+  var extracted: X64PerformanceFrameContext?
+  withSampleTrapFrame(fromUser: 1, rip: user(0x200), rbp: user(0x1100)) { frame in
+    extracted = X64PerformanceFrameContext(frame: frame)
+  }
+  #expect(extracted?.space == .user)
+  #expect(extracted?.interruptedPC == user(0x200))
+  #expect(extracted?.framePointer == user(0x1100))
+
+  var misalignedRejected = false
+  withSampleTrapFrame(fromUser: 1, rip: user(0x200), rbp: user(0x1108)) { frame in
+    misalignedRejected = X64PerformanceFrameContext(frame: frame) == nil
+  }
+  #expect(misalignedRejected)
+
+  var crossHalfRejected = false
+  withSampleTrapFrame(
+    fromUser: 1, rip: x64KernelHalfBase(la57: false) + 0x200, rbp: 0
+  ) { frame in
+    crossHalfRejected = X64PerformanceFrameContext(frame: frame) == nil
+  }
+  #expect(crossHalfRejected)
+}
+
+@Test func trapFrameCaptureRefusesAWalkerForAnotherPrivilege() throws {
+  let kernelBase = x64KernelHalfBase(la57: false)
+  let bounds = try #require(
+    X64FrameChainBounds(
+      lowerBound: kernelBase + 0x1000, upperBound: kernelBase + 0x5000, space: .kernel))
+  guard let walker = X64FramePointerCallChainWalker(bounds: bounds, depth: 8, space: .kernel)
+  else {
+    Issue.record("kernel walker construction failed")
+    return
+  }
+  var memory = ChainMemory([:])
+  var captureWasRefused = false
+  withSampleTrapFrame(fromUser: 1, rip: user(0x200), rbp: user(0x1100)) { frame in
+    captureWasRefused = frame.captureFramePointerCallChain(walker: walker, memory: &memory) == nil
+  }
+  #expect(captureWasRefused)
+  #expect(memory.reads.isEmpty)
 }
 
 @Test func frameChainWalkProducesSeedThenExactCallers() throws {

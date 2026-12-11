@@ -303,3 +303,33 @@ struct VirtioNetworkRssState: Equatable, Sendable {
     return Int(indirection[Int(result.value & mask)])
   }
 }
+
+/// Accepted hash-calculation parameters for HASH_REPORT without RSS (the
+/// VIRTIO_NET_CTRL_MQ_HASH_CONFIG command). The initial virtio state is
+/// represented by absence of this value: every hash type is disabled and the
+/// report field is NONE. A nonzero enabled mask requires a key, because a
+/// zero-length Toeplitz key would silently turn every classified flow into
+/// the same all-zero-key hash rather than being the driver's explicit
+/// configuration.
+struct VirtioNetworkHashParameters: Equatable, Sendable {
+  var hashTypes: UInt32
+  var key: [UInt8]
+  var keyBits: [UInt8]
+  var hashTable: [UInt32]
+
+  init?(hashTypes: UInt32, key: [UInt8]) {
+    guard hashTypes & ~VirtioNetworkRssState.supportedHashTypes == 0,
+      key.count <= VirtioNetworkRssState.keyByteLimit,
+      hashTypes == 0 || !key.isEmpty
+    else { return nil }
+    self.hashTypes = hashTypes
+    self.key = key
+    keyBits = VirtioNetworkRssState.keyBits(key)
+    hashTable = VirtioNetworkToeplitz.byteTable(keyBits)
+  }
+
+  /// The calculated hash of one frame, nil when no enabled type applies.
+  func hash(for frame: [UInt8]) -> VirtioNetworkRssHash? {
+    VirtioNetworkToeplitz.classify(frame, enabled: hashTypes, keyBits: keyBits, hashTable: hashTable)
+  }
+}

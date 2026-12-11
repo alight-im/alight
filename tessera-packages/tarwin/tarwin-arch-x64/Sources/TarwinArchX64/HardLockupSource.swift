@@ -110,6 +110,23 @@ public struct X64LockupCounter: Equatable, Sendable {
     }
   }
 
+  /// The watchdog counter in Tarwin's x64 overflow-slot namespace. Intel
+  /// fixed counters zero, one and two are slots 32, 33 and 34 respectively;
+  /// AMD's watchdog uses programmable core counter zero. This identity is
+  /// architectural ownership evidence shared with the interrupt router.
+  @_semantics("tarwin.context.any")
+  public var slot: UInt8 {
+    switch kind {
+    case .intelReferenceCycles: return 34
+    case .intelCoreCycles: return 33
+    case .amdCoreCycles: return 0
+    }
+  }
+
+  /// The Tarwin overflow-namespace bit of `slot`.
+  @_semantics("tarwin.context.any")
+  public var bit: UInt64 { UInt64(1) << slot }
+
   /// Whether the counter advances at a rate that does not change with the
   /// core's frequency (the TSC's). Otherwise it advances at the frequency
   /// the core is running at.
@@ -293,6 +310,29 @@ public struct X64HardLockupSource: Equatable, Sendable {
   /// counter, the platform).
   @_semantics("tarwin.context.any")
   public func claim<R: X64PerformanceRegisters>(_ registers: inout R) -> Bool {
+    claim(&registers, reopeningPerformanceEntry: true)
+  }
+
+  /// Claim the watchdog counter while a shared performance-overflow service
+  /// is already holding the local-APIC entry masked. The counter restart and
+  /// overflow acknowledgement are identical to `claim`, but the entry is not
+  /// reopened here: simultaneous profiling overflow bits must be serviced
+  /// from the same already-sampled bitmap before the route's single owner
+  /// unmasks the shared interrupt. Using ordinary `claim` in that position
+  /// would reopen the line in the middle of the generation and could deliver
+  /// a recursive interrupt for evidence already being consumed.
+  @_semantics("tarwin.context.any")
+  public func claimDuringSharedOverflowService<R: X64PerformanceRegisters>(
+    _ registers: inout R
+  ) -> Bool {
+    claim(&registers, reopeningPerformanceEntry: false)
+  }
+
+  @_semantics("tarwin.context.any")
+  private func claim<R: X64PerformanceRegisters>(
+    _ registers: inout R,
+    reopeningPerformanceEntry: Bool
+  ) -> Bool {
     guard running(&registers) else { return false }
     switch counter.kind {
     case .intelReferenceCycles, .intelCoreCycles:
@@ -310,7 +350,9 @@ public struct X64HardLockupSource: Equatable, Sendable {
         registers.writeMSR(X64PerformanceMSR.amdGlobalStatusClear, counter.globalBit)
       }
     }
-    registers.writeMSR(X64X2APICMSR.lvtPerformance, Self.performanceEntry)
+    if reopeningPerformanceEntry {
+      registers.writeMSR(X64X2APICMSR.lvtPerformance, Self.performanceEntry)
+    }
     return true
   }
 }

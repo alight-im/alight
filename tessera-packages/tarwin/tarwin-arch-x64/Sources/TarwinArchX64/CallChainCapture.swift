@@ -67,11 +67,12 @@ public struct X64FrameChainBounds: Equatable, Sendable {
   }
 
   /// Whether one aligned complete frame record can exist at `framePointer`.
-  /// Checking containment before the memory read prevents a corrupted high
-  /// frame pointer from carrying the arithmetic around the end of memory.
+  /// Sixteen-byte alignment is the x64 ABI frame-base shape; checking it with
+  /// containment before the memory read prevents a corrupted high frame
+  /// pointer from carrying the arithmetic around the end of memory.
   @_semantics("tarwin.context.any")
   public func containsFrame(at framePointer: UInt64) -> Bool {
-    framePointer & 7 == 0
+    framePointer & 15 == 0
       && framePointer >= lowerBound
       && framePointer <= upperBound - X64FrameChainLayout.frameRecordBytes
   }
@@ -278,4 +279,367 @@ public func x64CallerChainsAgree(
   let frameCaller = unsafe frameBase[callerIndex + 1]
   let shadowCaller = unsafe shadowBase[callerIndex]
   return frameCaller == shadowCaller
+}
+
+// MARK: - Fixed-depth performance-sample capture
+
+/// A fixed-depth x64 frame-pointer call chain. Element zero is the sampled
+/// instruction pointer and later elements are caller return addresses. The
+/// depth is architectural sampling evidence, not a dynamic profile buffer:
+/// interrupt-context capture must stay bounded independent of stack depth or
+/// session population.
+public struct X64FramePointerCallChain: Equatable, Sendable {
+  public static let maximumDepth = 32
+
+  private var addresses = InlineArray<32, UInt64>(repeating: 0)
+  public private(set) var count: UInt8 = 0
+  public private(set) var termination: X64CallChainTermination = .completed
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Equality is semantic capture evidence: termination, live count and the
+  /// live addresses. Unwritten fixed storage is not evidence.
+  @_semantics("tarwin.context.any")
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.count == rhs.count, lhs.termination == rhs.termination else { return false }
+    var index: UInt8 = 0
+    while index < lhs.count {
+      guard lhs.addresses[Int(index)] == rhs.addresses[Int(index)] else { return false }
+      index += 1
+    }
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  public subscript(index: UInt8) -> UInt64? {
+    guard index < count else { return nil }
+    return addresses[Int(index)]
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func append(_ address: UInt64) -> Bool {
+    guard count < Self.maximumDepth else { return false }
+    addresses[Int(count)] = address
+    count += 1
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func terminate(_ reason: X64CallChainTermination) {
+    termination = reason
+  }
+}
+
+/// Bounded frame-pointer capture configuration for one sampled stack. The
+/// bounds prove only geometry and canonical-half membership; the composition
+/// still owns stack identity and the recoverable memory authority.
+public struct X64FramePointerCallChainWalker: Equatable, Sendable {
+  public let bounds: X64FrameChainBounds
+  public let depth: UInt8
+  public let space: X64CallChainAddressSpace
+  public let la57: Bool
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    bounds: X64FrameChainBounds,
+    depth: UInt8,
+    space: X64CallChainAddressSpace,
+    la57: Bool = false
+  ) {
+    guard depth > 0, depth <= X64FramePointerCallChain.maximumDepth else { return nil }
+    self.bounds = bounds
+    self.depth = depth
+    self.space = space
+    self.la57 = la57
+  }
+
+  /// Capture the interrupted program counter and the caller chain rooted at
+  /// `framePointer`. A zero frame pointer is the ABI root. Every later frame
+  /// must lie inside the configured stack window and move upward because x64
+  /// stacks grow downward; cycles and descending pointers are malformed
+  /// evidence rather than something a sampler may follow.
+  @_semantics("tarwin.context.any")
+  public func capture<M: X64CallChainMemory>(
+    interruptedPC: UInt64,
+    framePointer: UInt64,
+    memory: inout M
+  ) -> X64FramePointerCallChain {
+    var chain = X64FramePointerCallChain()
+    guard interruptedPC != 0, space.containsCanonical(interruptedPC, la57: la57) else {
+      chain.terminate(.invalidSeed)
+      return chain
+    }
+    guard chain.append(interruptedPC) else {
+      chain.terminate(.capacityReached)
+      return chain
+    }
+
+    var current = framePointer
+    while current != 0 {
+      guard chain.count < depth else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      guard bounds.containsFrame(at: current),
+        space.containsCanonical(current, la57: la57)
+      else {
+        chain.terminate(.invalidFramePointer)
+        return chain
+      }
+      guard current <= UInt64.max - X64FrameChainLayout.returnAddressOffset,
+        let previous = memory.readWord(
+          at: current + X64FrameChainLayout.previousFramePointerOffset),
+        let returnAddress = memory.readWord(
+          at: current + X64FrameChainLayout.returnAddressOffset)
+      else {
+        chain.terminate(.unreadableMemory)
+        return chain
+      }
+      guard returnAddress != 0,
+        space.containsCanonical(returnAddress, la57: la57)
+      else {
+        chain.terminate(.invalidReturnAddress)
+        return chain
+      }
+      guard chain.append(returnAddress) else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      if previous == 0 {
+        chain.terminate(.completed)
+        return chain
+      }
+      guard previous > current else {
+        chain.terminate(.invalidFramePointer)
+        return chain
+      }
+      current = previous
+    }
+    chain.terminate(.completed)
+    return chain
+  }
+}
+
+/// The interrupted x64 instruction and frame-pointer evidence needed for one
+/// non-statistical performance sample. The type binds the trap frame's own
+/// privilege to the canonical half used for the chain: a user program counter
+/// and user frame pointer cannot be walked as kernel evidence, nor the
+/// reverse. A zero frame pointer is the ABI's empty-chain root; every nonzero
+/// one must have the sixteen-byte alignment of an x64 frame base.
+public struct X64PerformanceFrameContext: Equatable, Sendable {
+  public let space: X64CallChainAddressSpace
+  public let interruptedPC: UInt64
+  public let framePointer: UInt64
+  public let la57: Bool
+
+  @_semantics("tarwin.context.any")
+  public init?(frame: borrowing X64TrapFrame, la57: Bool = false) {
+    let chainSpace: X64CallChainAddressSpace = frame.isUserException ? .user : .kernel
+    let pc = frame.instructionPointer
+    guard pc != 0, chainSpace.containsCanonical(pc, la57: la57),
+      let fp = frame.integerRegister(6),
+      fp == 0 || (fp & 15 == 0 && chainSpace.containsCanonical(fp, la57: la57))
+    else { return nil }
+    space = chainSpace
+    interruptedPC = pc
+    framePointer = fp
+    self.la57 = la57
+  }
+
+  /// Capture this context through one bounded walker. Nil means the walker
+  /// was configured for another privilege or paging mode; that mismatch is
+  /// composition damage, not a partial call chain.
+  @_semantics("tarwin.context.any")
+  public func capture<M: X64CallChainMemory>(
+    walker: X64FramePointerCallChainWalker,
+    memory: inout M
+  ) -> X64FramePointerCallChain? {
+    guard walker.space == space, walker.la57 == la57 else { return nil }
+    return walker.capture(
+      interruptedPC: interruptedPC,
+      framePointer: framePointer,
+      memory: &memory)
+  }
+}
+
+extension X64TrapFrame {
+  /// Capture the interrupted frame-pointer chain after binding the frame's
+  /// own privilege, program counter, RBP and paging mode together. Nil means
+  /// the frame evidence or walker configuration is malformed. A zero RBP is
+  /// not nil: it is the ABI root and produces a complete seed-only chain.
+  @_semantics("tarwin.context.any")
+  public func captureFramePointerCallChain<M: X64CallChainMemory>(
+    walker: X64FramePointerCallChainWalker,
+    memory: inout M
+  ) -> X64FramePointerCallChain? {
+    guard let context = X64PerformanceFrameContext(frame: self, la57: walker.la57)
+    else { return nil }
+    return context.capture(walker: walker, memory: &memory)
+  }
+}
+
+/// A fixed-depth user-shadow-stack return chain. Element zero is the first
+/// caller, matching the shadow stack's architectural contents; unlike the
+/// frame chain it has no sampled-instruction seed.
+public struct X64UserShadowCallChain: Equatable, Sendable {
+  public static let maximumDepth = 32
+
+  private var addresses = InlineArray<32, UInt64>(repeating: 0)
+  public private(set) var count: UInt8 = 0
+  public private(set) var termination: X64CallChainTermination = .completed
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Equality is semantic capture evidence only. Unused fixed storage is not
+  /// part of the profile sample.
+  @_semantics("tarwin.context.any")
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.count == rhs.count, lhs.termination == rhs.termination else { return false }
+    var index: UInt8 = 0
+    while index < lhs.count {
+      guard lhs.addresses[Int(index)] == rhs.addresses[Int(index)] else { return false }
+      index += 1
+    }
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  public subscript(index: UInt8) -> UInt64? {
+    guard index < count else { return nil }
+    return addresses[Int(index)]
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func append(_ address: UInt64) -> Bool {
+    guard count < Self.maximumDepth else { return false }
+    addresses[Int(count)] = address
+    count += 1
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func terminate(_ reason: X64CallChainTermination) {
+    termination = reason
+  }
+}
+
+/// Bounded user-shadow-stack capture configuration. `end` is the architectural
+/// end of the thread's shadow-stack extent. The current pointer is sampled
+/// from the interrupted frame rather than configured here, so the sampler
+/// cannot accidentally attribute the kernel's own shadow stack or sampling
+/// context to user execution.
+public struct X64UserShadowChainWalker: Equatable, Sendable {
+  public let end: UInt64
+  public let depth: UInt8
+  public let la57: Bool
+
+  @_semantics("tarwin.context.any")
+  public init?(end: UInt64, depth: UInt8, la57: Bool = false) {
+    guard depth > 0, depth <= X64UserShadowCallChain.maximumDepth,
+      end != 0, end & 7 == 0,
+      x64CanonicalUserAddress(end - 1, la57: la57)
+    else { return nil }
+    self.end = end
+    self.depth = depth
+    self.la57 = la57
+  }
+
+  /// Capture the active shadow-stack window beginning at
+  /// `shadowStackPointer`. Every published word is a canonical nonzero user
+  /// return address. Malformed or unreadable memory ends the chain without
+  /// discarding entries already proved.
+  @_semantics("tarwin.context.any")
+  public func capture<M: X64CallChainMemory>(
+    shadowStackPointer: UInt64,
+    memory: inout M
+  ) -> X64UserShadowCallChain {
+    var chain = X64UserShadowCallChain()
+    guard let window = X64UserShadowChainWindow(
+      pointer: shadowStackPointer, end: end, la57: la57)
+    else {
+      chain.terminate(.invalidShadowStack)
+      return chain
+    }
+
+    var address = window.pointer
+    while address < window.end {
+      guard chain.count < depth else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      guard let returnAddress = memory.readWord(at: address) else {
+        chain.terminate(.unreadableMemory)
+        return chain
+      }
+      guard returnAddress != 0,
+        x64CanonicalUserAddress(returnAddress, la57: la57)
+      else {
+        chain.terminate(.invalidReturnAddress)
+        return chain
+      }
+      guard chain.append(returnAddress) else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      address += 8
+    }
+    chain.terminate(.completed)
+    return chain
+  }
+}
+
+extension X64TrapFrame {
+  /// Capture the interrupted user shadow-stack chain, or nil when this is a
+  /// kernel frame or the frame carries no architectural user SSP. Kernel
+  /// supervisor shadow stacks carry context-switch machine state outside the
+  /// ordinary return-chain contract and are deliberately not decoded as user
+  /// profile evidence.
+  @_semantics("tarwin.context.any")
+  public func captureUserShadowCallChain<M: X64CallChainMemory>(
+    walker: X64UserShadowChainWalker,
+    memory: inout M
+  ) -> X64UserShadowCallChain? {
+    guard isUserException, let pointer = userShadowStackPointer else { return nil }
+    return walker.capture(shadowStackPointer: pointer, memory: &memory)
+  }
+}
+
+/// Exact evidence a sampling x64 performance session can hand to its owner
+/// after proving counter ownership. Process identity, timestamp policy,
+/// profile-record serialization and aggregate storage remain composition
+/// responsibilities above the architecture port.
+public struct X64PerformanceSampleEvidence: Equatable, Sendable {
+  /// Tarwin x64 counter slot: programmable counters 0...31 and Intel fixed
+  /// counters 32...34.
+  public let counterSlot: UInt8
+  public let event: X64PerformanceCounterEvent
+  public let scope: X64PerformanceCounterScope
+  /// One-based-in-practice overflow ordinal of the owning session. Zero is
+  /// not synthesized here; the session increments its exact counter before
+  /// evidence is constructed.
+  public let sampleOrdinal: UInt64
+  public let frameCallChain: X64FramePointerCallChain
+  /// User shadow-stack corroboration when the interrupted context is ring 3
+  /// and the composition proved its shadow-stack extent. Nil is absence of
+  /// authority or applicability, never evidence of an empty or complete chain.
+  public let shadowCallChain: X64UserShadowCallChain?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    counterSlot: UInt8,
+    event: X64PerformanceCounterEvent,
+    scope: X64PerformanceCounterScope,
+    sampleOrdinal: UInt64,
+    frameCallChain: X64FramePointerCallChain,
+    shadowCallChain: X64UserShadowCallChain? = nil
+  ) {
+    self.counterSlot = counterSlot
+    self.event = event
+    self.scope = scope
+    self.sampleOrdinal = sampleOrdinal
+    self.frameCallChain = frameCallChain
+    self.shadowCallChain = shadowCallChain
+  }
 }

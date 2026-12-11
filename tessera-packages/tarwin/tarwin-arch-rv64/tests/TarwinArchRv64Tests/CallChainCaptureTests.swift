@@ -332,3 +332,232 @@ private func userReader(_ words: [UInt64: UInt64]) -> (UInt64) -> UInt64? {
       ordinaryStack: stackBase..<(stackBase + 0x1000),
       shadowStack: shadowBase..<(shadowBase + 0x1000)) != nil)
 }
+
+private struct FixedChainMemory: RvCallChainMemory {
+  var words: [UInt64: UInt64]
+  var reads: [UInt64] = []
+
+  init(_ words: [UInt64: UInt64]) { self.words = words }
+
+  mutating func readWord(at address: UInt64) -> UInt64? {
+    reads.append(address)
+    return words[address]
+  }
+}
+
+private func fixedUser(_ offset: UInt64) -> UInt64 { 0x0000_0001_0000_0000 + offset }
+
+private func fixedSampleFrame(
+  user: Bool = true,
+  pc: UInt64,
+  fp: UInt64,
+  ssp: UInt64,
+  body: (borrowing Rv64TrapFrame) -> Void
+) {
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: Rv64TrapLayout.allocationSize, alignment: Rv64TrapLayout.alignment)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  guard var frame = Rv64TrapFrame(base: UInt64(UInt(bitPattern: storage.baseAddress!)))
+  else {
+    Issue.record("fixed sample frame construction failed")
+    return
+  }
+  frame.storeWord(Rv64TrapLayout.sepc, pc)
+  frame.storeWord(Rv64TrapLayout.s0, fp)
+  frame.storeWord(Rv64TrapLayout.sstatus, user ? 0 : Rv64TrapLayout.sstatusSPP)
+  if user {
+    frame.storeWord(Rv64TrapLayout.userSSP, ssp)
+  } else {
+    frame.storeWord(Rv64TrapLayout.kernelSSP, ssp)
+  }
+  body(frame)
+}
+
+@Test func rv64FixedFrameChainCapturesSeedAndExactCallers() throws {
+  let stackBase = fixedUser(0x4000_0000)
+  let walker = try #require(
+    RvFramePointerCallChainWalker(
+      stack: stackBase..<(stackBase + 0x8000), privilege: .user, depth: 8))
+  let leaf = stackBase + 0x2000
+  let caller = stackBase + 0x3000
+  let outer = stackBase + 0x4000
+  var memory = FixedChainMemory([
+    leaf - 16: caller,
+    leaf - 8: fixedUser(0x2100),
+    caller - 16: outer,
+    caller - 8: fixedUser(0x3100),
+    outer - 16: 0,
+    outer - 8: fixedUser(0x4100),
+  ])
+
+  let chain = walker.captureChain(
+    interruptedPC: fixedUser(0x1200), framePointer: leaf, memory: &memory)
+  #expect(chain.termination == .completed)
+  #expect(chain.count == 4)
+  #expect(chain[0] == fixedUser(0x1200))
+  #expect(chain[1] == fixedUser(0x2100))
+  #expect(chain[2] == fixedUser(0x3100))
+  #expect(chain[3] == fixedUser(0x4100))
+  #expect(memory.reads == [leaf - 16, leaf - 8, caller - 16, caller - 8, outer - 16, outer - 8])
+}
+
+@Test func rv64FixedFrameChainPreservesExactPartialEvidence() throws {
+  let stackBase = fixedUser(0x5000_0000)
+  let walker = try #require(
+    RvFramePointerCallChainWalker(
+      stack: stackBase..<(stackBase + 0x8000), privilege: .user, depth: 3))
+  let leaf = stackBase + 0x2000
+  let caller = stackBase + 0x3000
+  var cyclic = FixedChainMemory([
+    leaf - 16: leaf,
+    leaf - 8: fixedUser(0x2100),
+  ])
+  let invalid = walker.captureChain(
+    interruptedPC: fixedUser(0x1200), framePointer: leaf, memory: &cyclic)
+  #expect(invalid.termination == .invalidFramePointer)
+  #expect(invalid.count == 1)
+  #expect(invalid[0] == fixedUser(0x1200))
+
+  var memory = FixedChainMemory([
+    leaf - 16: caller,
+    leaf - 8: fixedUser(0x2100),
+    caller - 16: 0,
+    caller - 8: fixedUser(0x3100),
+  ])
+  let shallowWalker = try #require(
+    RvFramePointerCallChainWalker(
+      stack: stackBase..<(stackBase + 0x8000), privilege: .user, depth: 2))
+  let limited = shallowWalker.captureChain(
+    interruptedPC: fixedUser(0x1200), framePointer: leaf, memory: &memory)
+  #expect(limited.termination == .capacityReached)
+  #expect(limited.count == 2)
+
+  var unreadable = FixedChainMemory([leaf - 16: caller])
+  let missing = walker.captureChain(
+    interruptedPC: fixedUser(0x1200), framePointer: leaf, memory: &unreadable)
+  #expect(missing.termination == .unreadableMemory)
+  #expect(missing.count == 1)
+
+  var crossHalf = FixedChainMemory([
+    leaf - 16: 0,
+    leaf - 8: 0xffff_8000_0000_2000,
+  ])
+  let crossed = walker.captureChain(
+    interruptedPC: fixedUser(0x1200), framePointer: leaf, memory: &crossHalf)
+  #expect(crossed.termination == .invalidReturnAddress)
+  #expect(crossed.count == 1)
+}
+
+@Test func rv64TrapFrameFixedCaptureBindsPrivilegeAndProducesSeedOnlyRoot() throws {
+  let stackBase = fixedUser(0x6000_0000)
+  let walker = try #require(
+    RvFramePointerCallChainWalker(
+      stack: stackBase..<(stackBase + 0x8000), privilege: .user, depth: 8))
+  var memory = FixedChainMemory([:])
+  var captured: RvFramePointerCallChain?
+  fixedSampleFrame(
+    pc: fixedUser(0x1200), fp: 0, ssp: fixedUser(0x7000_0000)
+  ) { frame in
+    captured = frame.captureFramePointerCallChain(walker: walker, memory: &memory)
+  }
+  #expect(captured?.termination == .completed)
+  #expect(captured?.count == 1)
+  #expect(captured?[0] == fixedUser(0x1200))
+  #expect(memory.reads.isEmpty)
+
+  var refused = false
+  fixedSampleFrame(
+    user: false,
+    pc: 0xffff_8000_0000_2000,
+    fp: 0,
+    ssp: 0xffff_8000_4000_0000
+  ) { frame in
+    refused = frame.captureFramePointerCallChain(walker: walker, memory: &memory) == nil
+  }
+  #expect(refused)
+}
+
+@Test func rv64FixedShadowChainCapturesNewestThenOlderEntries() throws {
+  let shadowBase = fixedUser(0x7000_0000)
+  let walker = try #require(
+    RvShadowCallChainWalker(
+      shadow: shadowBase..<(shadowBase + 0x318), privilege: .user, depth: 8))
+  let ssp = shadowBase + 0x300
+  var memory = FixedChainMemory([
+    ssp: fixedUser(0x7200),
+    ssp + 8: fixedUser(0x7100),
+    ssp + 16: fixedUser(0x7000),
+  ])
+
+  let chain = walker.captureChain(shadowStackPointer: ssp, memory: &memory)
+  #expect(chain.termination == .completed)
+  #expect(chain.count == 3)
+  #expect(chain[0] == fixedUser(0x7200))
+  #expect(chain[1] == fixedUser(0x7100))
+  #expect(chain[2] == fixedUser(0x7000))
+  #expect(memory.reads == [ssp, ssp + 8, ssp + 16])
+
+  var emptyMemory = FixedChainMemory([:])
+  let empty = walker.captureChain(
+    shadowStackPointer: shadowBase + 0x318, memory: &emptyMemory)
+  #expect(empty.termination == .completed)
+  #expect(empty.count == 0)
+  #expect(emptyMemory.reads.isEmpty)
+}
+
+@Test func rv64FixedShadowChainStopsBeforeMalformedOrExcessEvidence() throws {
+  let shadowBase = fixedUser(0x7100_0000)
+  let walker = try #require(
+    RvShadowCallChainWalker(
+      shadow: shadowBase..<(shadowBase + 0x1000), privilege: .user, depth: 2))
+  let ssp = shadowBase
+  var malformed = FixedChainMemory([ssp: fixedUser(0x7201)])
+  let invalid = walker.captureChain(shadowStackPointer: ssp, memory: &malformed)
+  #expect(invalid.termination == .invalidReturnAddress)
+  #expect(invalid.count == 0)
+
+  var memory = FixedChainMemory([
+    ssp: fixedUser(0x7200),
+    ssp + 8: fixedUser(0x7100),
+    ssp + 16: fixedUser(0x7000),
+  ])
+  let limited = walker.captureChain(shadowStackPointer: ssp, memory: &memory)
+  #expect(limited.termination == .capacityReached)
+  #expect(limited.count == 2)
+  #expect(memory.reads == [ssp, ssp + 8])
+
+  var missing = FixedChainMemory([:])
+  let unreadable = walker.captureChain(shadowStackPointer: ssp, memory: &missing)
+  #expect(unreadable.termination == .unreadableMemory)
+  #expect(unreadable.count == 0)
+}
+
+@Test func rv64TrapFrameShadowCaptureUsesInterruptedUserOrKernelSSP() throws {
+  let shadowBase = fixedUser(0x7200_0000)
+  let walker = try #require(
+    RvShadowCallChainWalker(
+      shadow: shadowBase..<(shadowBase + 0x108), privilege: .user, depth: 8))
+  let ssp = shadowBase + 0x100
+  var memory = FixedChainMemory([ssp: fixedUser(0x7300)])
+  var captured: RvShadowCallChain?
+  fixedSampleFrame(
+    pc: fixedUser(0x1200), fp: 0, ssp: ssp
+  ) { frame in
+    captured = frame.captureShadowCallChain(walker: walker, memory: &memory)
+  }
+  #expect(captured?.termination == .completed)
+  #expect(captured?.count == 1)
+  #expect(captured?[0] == fixedUser(0x7300))
+
+  var kernelRefused = false
+  fixedSampleFrame(
+    user: false,
+    pc: 0xffff_8000_0000_2000,
+    fp: 0,
+    ssp: 0xffff_8000_4000_0000
+  ) { frame in
+    kernelRefused = frame.captureShadowCallChain(walker: walker, memory: &memory) == nil
+  }
+  #expect(kernelRefused)
+}

@@ -2,6 +2,7 @@
 public enum VirtioNetworkFeature {
   public static let checksum: UInt64 = 1 << 0
   public static let guestChecksum: UInt64 = 1 << 1
+  public static let controlGuestOffloads: UInt64 = 1 << 2
   public static let guestTso4: UInt64 = 1 << 7
   public static let guestTso6: UInt64 = 1 << 8
   public static let guestEcn: UInt64 = 1 << 9
@@ -23,6 +24,7 @@ public enum VirtioNetworkFeature {
   public static let guestUso4: UInt64 = 1 << 54
   public static let guestUso6: UInt64 = 1 << 55
   public static let hostUso: UInt64 = 1 << 56
+  public static let hashReport: UInt64 = 1 << 57
   public static let rss: UInt64 = 1 << 60
   public static let speedDuplex: UInt64 = 1 << 63
 }
@@ -147,8 +149,9 @@ private struct RetainedNetworkTransmit: Equatable, Sendable {
   var packet: VirtioNetworkTxPacket
 }
 
-/// virtio-net device ID 1. This reference configuration implements modern
-/// 12-byte headers, transmit checksum completion, TCP/IPv4 and TCP/IPv6
+/// virtio-net device ID 1. This reference configuration implements the modern
+/// twelve-byte virtio-net header and its twenty-byte HASH_REPORT extension,
+/// transmit checksum completion, TCP/IPv4 and TCP/IPv6
 /// transmit segmentation offload with negotiated ECN marking, UDP_L4 transmit
 /// segmentation, receive checksum validation and completion signalling,
 /// TCP/IPv4 and TCP/IPv6 receive segmentation offload with negotiated ECN
@@ -156,9 +159,10 @@ private struct RetainedNetworkTransmit: Equatable, Sendable {
 /// GUEST_USO4/GUEST_USO6 are, exact transmit header-length publication,
 /// mergeable receive buffers, multi-queue automatic steering, configurable
 /// receive-side scaling with exact last-command-wins mode selection,
+/// hash reporting with exact RSS-precedence calculation parameters, dynamic
+/// guest offload state through VIRTIO_NET_CTRL_GUEST_OFFLOADS,
 /// status/announce, MAC/RX/VLAN filtering and speed/duplex reporting. It
-/// deliberately does not offer fragmentation, hash reporting or
-/// notification coalescing.
+/// deliberately does not offer fragmentation or notification coalescing.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
 
@@ -187,6 +191,12 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public private(set) var noBroadcast = false
   public private(set) var unicastFilter: [[UInt8]] = []
   public private(set) var multicastFilter: [[UInt8]] = []
+  /// A table longer than the device keeps admits every address of that
+  /// kind. This is the device's explicit overflow choice; virtio permits a
+  /// filter that becomes less selective rather than dropping the tail of the
+  /// driver-supplied table.
+  public private(set) var unicastOverflow = false
+  public private(set) var multicastOverflow = false
   public private(set) var vlanFilter: Set<UInt16> = []
   private var pendingReceive: [[VirtioNetworkRxPacket]]
   /// Transmit requests held behind link backpressure, one at most a queue.
@@ -202,6 +212,15 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// receive steering to automatic mode; only device reset discards it.
   private var steeringUsesRss = false
   private(set) var rss: VirtioNetworkRssState?
+  /// Guest receive offloads currently enabled by the dynamic offload
+  /// control. Feature negotiation starts each negotiated offload enabled for
+  /// backward compatibility; CTRL_GUEST_OFFLOADS_SET replaces exactly the
+  /// configurable bits and never widens them beyond the negotiated features.
+  private(set) var enabledGuestOffloads: UInt64 = 0
+  /// The HASH_CONFIG parameters of a hash-reporting device without RSS.
+  /// Absence is virtio's initial state: every hash type disabled, the wire
+  /// report NONE.
+  private(set) var hashParameters: VirtioNetworkHashParameters?
 
   public init(
     mac: [UInt8], maximumQueuePairs: Int = 1, mtu: UInt16 = 1500,
@@ -220,10 +239,12 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       | VirtioNetworkFeature.mtu
       | VirtioNetworkFeature.mac | VirtioNetworkFeature.mergeableReceiveBuffers
       | VirtioNetworkFeature.status
-      | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
+      | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlGuestOffloads
+      | VirtioNetworkFeature.controlReceive
       | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
       | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.controlMACAddress
-      | VirtioNetworkFeature.rss | VirtioNetworkFeature.speedDuplex
+      | VirtioNetworkFeature.rss | VirtioNetworkFeature.hashReport
+      | VirtioNetworkFeature.speedDuplex
     if maximumQueuePairs > 1 { features |= VirtioNetworkFeature.multiQueue }
     state = VirtioDeviceState(offeredFeatures: features)
     receiveQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: maximumQueuePairs)
@@ -253,9 +274,13 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     automaticSteering.clear()
     steeringUsesRss = false
     rss = nil
+    hashParameters = nil
+    enabledGuestOffloads = 0
     promiscuous = false; allMulticast = false; allUnicast = false
     noMulticast = false; noUnicast = false; noBroadcast = false
-    unicastFilter = []; multicastFilter = []; vlanFilter = []
+    unicastFilter = []; multicastFilter = []
+    unicastOverflow = false; multicastOverflow = false
+    vlanFilter = []
     announceRequested = false
     for i in pendingReceive.indices { pendingReceive[i] = [] }
     for i in retainedTransmit.indices { retainedTransmit[i] = nil }
@@ -278,12 +303,15 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       (VirtioNetworkFeature.hostTso4, VirtioNetworkFeature.checksum),
       (VirtioNetworkFeature.hostTso6, VirtioNetworkFeature.checksum),
       (VirtioNetworkFeature.hostUso, VirtioNetworkFeature.checksum),
+      (VirtioNetworkFeature.controlGuestOffloads, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlReceive, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlVLAN, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.controlReceiveExtra, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.guestAnnounce, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.multiQueue, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlMACAddress, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.rss, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.hashReport, VirtioNetworkFeature.controlQueue),
     ]
     for (dependent, required) in pairs where selection & dependent != 0 && selection & required == 0 {
       throw VirtioDeviceStateError.unofferedFeature
@@ -295,7 +323,17 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       selection & (VirtioNetworkFeature.guestTso4 | VirtioNetworkFeature.guestTso6) == 0
     { throw VirtioDeviceStateError.unofferedFeature }
     try state.selectFeatures(selection)
+    enabledGuestOffloads = selection & Self.configurableGuestOffloads
   }
+
+  /// The receive offload bits VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET may name.
+  /// UFO is absent because this model does not offer or implement UDP
+  /// fragmentation offload; every other bit is one this reference device
+  /// can actually honor.
+  private static let configurableGuestOffloads = VirtioNetworkFeature.guestChecksum
+    | VirtioNetworkFeature.guestTso4 | VirtioNetworkFeature.guestTso6
+    | VirtioNetworkFeature.guestEcn | VirtioNetworkFeature.guestUso4
+    | VirtioNetworkFeature.guestUso6
 
   private var statusBits: UInt16 {
     (linkUp ? 1 : 0) | (announceRequested ? 2 : 0)
@@ -328,6 +366,13 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       announceRequested = true
       state.configurationChanged()
     }
+  }
+
+  /// The negotiated modern header length in bytes. HASH_REPORT extends
+  /// the one virtio-net header layout used in both directions; the extra
+  /// fields are written only for receive packets and ignored on transmit.
+  private var headerBytes: Int {
+    state.acceptedFeatures & VirtioNetworkFeature.hashReport != 0 ? 20 : 12
   }
 
   private func frameLengthValid(_ count: Int) -> Bool {
@@ -363,7 +408,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       throw VirtioNetworkError.transmitContainsWritableBuffer
     }
     let bytes = try gatherReadableBytes(chain, memory: memory)
-    guard bytes.count >= 12 + 14 else { throw VirtioNetworkError.transmitFrameMalformed }
+    guard bytes.count >= headerBytes + 14 else { throw VirtioNetworkError.transmitFrameMalformed }
     let flags = bytes[0]
     let gsoType = bytes[1]
     let headerLength = le16(bytes[2..<4])
@@ -371,8 +416,12 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     let checksumStart = le16(bytes[6..<8])
     let checksumOffset = le16(bytes[8..<10])
     let numBuffers = le16(bytes[10..<12])
-    guard numBuffers == 0 else { throw VirtioNetworkError.transmitFrameMalformed }
-    var frame = Array(bytes.dropFirst(12))
+    // DATA_VALID and RSC_INFO are receive-only flags the driver must never
+    // transmit. Higher unrecognized bits are ignored exactly as virtio's
+    // transmit rule requires, so future flag extensions do not break the queue.
+    guard flags & 0x06 == 0, numBuffers == 0
+    else { throw VirtioNetworkError.transmitFrameMalformed }
+    var frame = Array(bytes.dropFirst(headerBytes))
     var packet = VirtioNetworkTxPacket(frame: frame)
     if gsoType == 0 {
       guard frameLengthValid(frame.count) else { throw VirtioNetworkError.transmitFrameMalformed }
@@ -414,8 +463,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       nextUsedIndex: queue.nextUsedIndex, broken: true)
   }
 
-  /// Service one transmit buffer. The header is exactly the modern 12-byte
-  /// virtio_net_hdr; `num_buffers` is transmit-side reserved and must be zero.
+  /// Service one transmit buffer. The header is the negotiated modern
+  /// virtio_net_hdr layout; `num_buffers` is transmit-side reserved and must
+  /// be zero.
   /// Host `.wait` retains the validated chain and packet inside the device:
   /// no byte changes ownership, no used element is published and no younger
   /// transmit buffer on this queue may pass it. Device reset is the
@@ -470,7 +520,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public func acceptsForReceive(_ frame: [UInt8], vlan explicitVLAN: UInt16? = nil) -> Bool {
     guard frame.count >= 14 else { return false }
     var vlan = explicitVLAN
-    if vlan == nil, frame.count >= 18, frame[12] == 0x81, frame[13] == 0x00 {
+    if vlan == nil, frame.count >= 18,
+      (frame[12] == 0x81 && frame[13] == 0x00)
+        || (frame[12] == 0x88 && frame[13] == 0xa8)
+    {
       vlan = UInt16(frame[14]) << 8 | UInt16(frame[15])
     }
     if let vlan {
@@ -487,9 +540,10 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     if !multicast && !broadcast && noUnicast { return false }
     if broadcast { return true }
     if multicast {
-      return allMulticast || multicastFilter.contains(destination)
+      return allMulticast || multicastOverflow || multicastFilter.contains(destination)
     }
-    return allUnicast || destination == mac || unicastFilter.contains(destination)
+    return allUnicast || unicastOverflow || destination == mac
+      || unicastFilter.contains(destination)
   }
 
   /// Put a host packet in the form the negotiated driver can consume. A
@@ -501,7 +555,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// completed here. Malformed offload descriptions are consumed by the
   /// virtual link, never reinterpreted as plain packets.
   private func normalizedForReceive(_ packet: VirtioNetworkRxPacket) -> [VirtioNetworkRxPacket] {
-    let accepted = state.acceptedFeatures
+    let accepted = enabledGuestOffloads
     let guestChecksum = accepted & VirtioNetworkFeature.guestChecksum != 0
     if packet.large {
       guard VirtioNetworkOffload.validLargePacket(packet),
@@ -586,6 +640,20 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     pendingReceive[pair].append(contentsOf: normalizedForReceive(packet))
   }
 
+  /// The hash evidence the negotiated receive header carries for one
+  /// frame. virtio gives the RSS configuration precedence whenever RSS
+  /// itself was negotiated; otherwise HASH_CONFIG supplies the parameters.
+  /// In both cases nil is the wire's REPORT_NONE state.
+  private func calculatedHash(for frame: [UInt8]) -> VirtioNetworkRssHash? {
+    guard state.acceptedFeatures & VirtioNetworkFeature.hashReport != 0 else { return nil }
+    if state.acceptedFeatures & VirtioNetworkFeature.rss != 0 {
+      guard let rss else { return nil }
+      return VirtioNetworkToeplitz.classify(
+        frame, enabled: rss.hashTypes, keyBits: rss.keyBits, hashTable: rss.hashTable)
+    }
+    return hashParameters?.hash(for: frame)
+  }
+
   /// Fill receive buffers with the packet at the head of the host link.
   /// One available chain is one virtio receive buffer, however many
   /// descriptor elements that buffer is scattered over. Without
@@ -602,7 +670,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       throw VirtioNetworkError.invalidQueuePair
     }
     guard let packet = pendingReceive[queuePair].first else { return nil }
-    let needed = 12 + packet.frame.count
+    let needed = headerBytes + packet.frame.count
     let mergeable = state.acceptedFeatures & VirtioNetworkFeature.mergeableReceiveBuffers != 0
 
     func validatedBuffer(_ chain: VirtioDescriptorChain) throws {
@@ -611,7 +679,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       }
       // With mergeable buffers the driver architectural minimum is one
       // virtio_net_hdr per buffer, even though only the first carries it.
-      if mergeable, chain.writableBytes < 12 {
+      if mergeable, chain.writableBytes < UInt64(headerBytes) {
         throw VirtioNetworkError.receiveBufferTooSmall
       }
     }
@@ -624,9 +692,11 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       guard UInt64(needed) <= chain.writableBytes else {
         throw VirtioNetworkError.receiveBufferTooSmall
       }
-      var header = VirtioNetworkOffload.receiveHeader(packet, buffers: 1)
+      var header = VirtioNetworkOffload.receiveHeader(
+        packet, buffers: 1, extended: headerBytes == 20,
+        hash: calculatedHash(for: packet.frame))
       if packet.checksumValid, !packet.partialChecksum,
-        state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
+        enabledGuestOffloads & VirtioNetworkFeature.guestChecksum != 0
       { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
       try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
       _ = pendingReceive[queuePair].removeFirst()
@@ -650,18 +720,21 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     }
     guard let first = buffers.first else { throw VirtioNetworkError.receiveBufferTooSmall }
 
-    var header = VirtioNetworkOffload.receiveHeader(packet, buffers: buffers.count)
+    var header = VirtioNetworkOffload.receiveHeader(
+      packet, buffers: buffers.count, extended: headerBytes == 20,
+      hash: calculatedHash(for: packet.frame))
     if packet.checksumValid, !packet.partialChecksum,
-      state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
+      enabledGuestOffloads & VirtioNetworkFeature.guestChecksum != 0
     { header[0] |= 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
 
     var completions: [(chain: VirtioDescriptorChain, bytesWritten: UInt64)] = []
     completions.reserveCapacity(buffers.count)
-    let firstPayloadCount = Int(min(UInt64(packet.frame.count), first.writableBytes - 12))
+    let firstPayloadCount = Int(
+      min(UInt64(packet.frame.count), first.writableBytes - UInt64(headerBytes)))
     try writeWritableBytes(
       header + Array(packet.frame.prefix(firstPayloadCount)), at: 0, into: first,
       memory: memory)
-    completions.append((chain: first, bytesWritten: UInt64(12 + firstPayloadCount)))
+    completions.append((chain: first, bytesWritten: UInt64(headerBytes + firstPayloadCount)))
 
     var frameOffset = firstPayloadCount
     for chain in buffers.dropFirst() {
@@ -720,37 +793,72 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       else { noBroadcast = value }
       ack = 0
     case (1, 0):
-      guard state.acceptedFeatures & VirtioNetworkFeature.controlReceive != 0,
-        data.count >= 4 else { break }
-      let unicastCount = Int(le32(data[0..<4]))
-      let unicastEnd = 4 + unicastCount * 6
-      guard unicastCount <= (data.count - 4) / 6, data.count >= unicastEnd + 4 else { break }
-      let multicastCount = Int(le32(data[unicastEnd..<(unicastEnd + 4)]))
-      guard multicastCount == (data.count - unicastEnd - 4) / 6,
-        data.count == unicastEnd + 4 + multicastCount * 6 else { break }
-      unicastFilter = (0..<unicastCount).map { Array(data[(4 + $0 * 6)..<(10 + $0 * 6)]) }
-      multicastFilter = (0..<multicastCount).map {
-        let base = unicastEnd + 4 + $0 * 6
-        return Array(data[base..<(base + 6)])
+      // Two tables, each a count and that many addresses: unicast, then
+      // multicast. The device keeps at most 256 entries of each kind. A
+      // longer table is well formed but becomes the virtio overflow state,
+      // which admits every address of that kind rather than acting as a
+      // truncated filter.
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlReceive != 0 else { break }
+      var tables: [[[UInt8]]] = []
+      var at = 0
+      var malformed = false
+      for _ in 0..<2 {
+        guard data.count - at >= 4 else { malformed = true; break }
+        let count = Int(le32(data[at..<(at + 4)]))
+        at += 4
+        guard count <= (data.count - at) / 6 else { malformed = true; break }
+        var table: [[UInt8]] = []
+        for index in 0..<min(count, 257) {
+          let base = at + index * 6
+          table.append(Array(data[base..<(base + 6)]))
+        }
+        at += count * 6
+        tables.append(table)
       }
+      guard !malformed, at == data.count, tables.count == 2 else { break }
+      unicastOverflow = tables[0].count > 256
+      unicastFilter = unicastOverflow ? [] : tables[0]
+      multicastOverflow = tables[1].count > 256
+      multicastFilter = multicastOverflow ? [] : tables[1]
       ack = 0
     case (1, 1):
+      // A station address belongs to one station: the group bit is not a
+      // unicast address the device may adopt.
       guard state.acceptedFeatures & VirtioNetworkFeature.controlMACAddress != 0,
-        data.count == 6 else { break }
+        data.count == 6, data[0] & 1 == 0
+      else { break }
       mac = data
       state.configurationChanged()
       ack = 0
     case (2, 0), (2, 1):
+      // VLAN_ADD/DEL carry exactly one little-endian twelve-bit VLAN id;
+      // the high TCI bits are reserved rather than part of the identifier.
       guard state.acceptedFeatures & VirtioNetworkFeature.controlVLAN != 0,
-        data.count == 2 else { break }
-      let vlan = le16(data[0..<2]) & 0x0fff
-      if command == 0 { vlanFilter.insert(vlan) } else { vlanFilter.remove(vlan) }
+        data.count == 2
+      else { break }
+      let encoded = le16(data[0..<2])
+      guard encoded <= 0x0fff else { break }
+      if command == 0 { vlanFilter.insert(encoded) } else { vlanFilter.remove(encoded) }
       ack = 0
     case (3, 0):
       guard state.acceptedFeatures & VirtioNetworkFeature.guestAnnounce != 0,
         data.isEmpty else { break }
       announceRequested = false
       state.configurationChanged()
+      ack = 0
+    case (5, 0):
+      // CTRL_GUEST_OFFLOADS_SET carries exactly the little-endian feature
+      // bitmask of guest receive offloads. Negotiated offloads begin enabled;
+      // this command replaces that dynamic state but cannot enable an
+      // offload whose feature negotiation did not admit it.
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlGuestOffloads != 0,
+        data.count == 8
+      else { break }
+      let offloads = le64(data[0..<8])
+      guard offloads & ~Self.configurableGuestOffloads == 0,
+        offloads & ~state.acceptedFeatures == 0
+      else { break }
+      enabledGuestOffloads = offloads
       ack = 0
     case (4, 0):
       guard state.acceptedFeatures & VirtioNetworkFeature.multiQueue != 0,
@@ -807,6 +915,33 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       rss = acceptedRss
       activeTransmitPairs = maximumTransmit
       steeringUsesRss = true
+      ack = 0
+    case (4, 2):
+      // HASH_CONFIG is the hash-report parameter command of a device that
+      // does not use RSS. virtio gives the RSS command this role when RSS
+      // is negotiated, so accepting both parameter spaces would make the
+      // last-command-wins rule ambiguous here.
+      guard state.acceptedFeatures & VirtioNetworkFeature.hashReport != 0,
+        state.acceptedFeatures & VirtioNetworkFeature.rss == 0,
+        data.count >= 13
+      else { break }
+      let hashTypes = le32(data[0..<4])
+      guard hashTypes & ~VirtioNetworkRssState.supportedHashTypes == 0,
+        data[4..<12].allSatisfy({ $0 == 0 })
+      else { break }
+      let keyLength = Int(data[12])
+      guard keyLength <= VirtioNetworkRssState.keyByteLimit,
+        data.count == 13 + keyLength
+      else { break }
+      let key = keyLength == 0 ? [] : Array(data[13..<(13 + keyLength)])
+      if hashTypes == 0, key.isEmpty {
+        hashParameters = nil
+      } else {
+        guard let parameters = VirtioNetworkHashParameters(hashTypes: hashTypes, key: key)
+        else { break }
+        hashParameters = parameters
+      }
+      steeringUsesRss = false
       ack = 0
     default:
       ack = 1

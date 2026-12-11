@@ -274,3 +274,383 @@ public struct RvCallChainCapture: Equatable, Sendable {
     shadowStack?.pc(index, read: read)
   }
 }
+
+// MARK: - Fixed-depth interrupt-time capture
+
+/// Recoverable word access used by fixed-depth rv64 chain walkers. The
+/// implementation owns translation, copy-fault recovery and memory ownership;
+/// it returns nil rather than inventing a word when any of those proofs is
+/// absent. The walker validates every returned word before publishing it.
+public protocol RvCallChainMemory {
+  @_semantics("tarwin.context.any")
+  mutating func readWord(at address: UInt64) -> UInt64?
+}
+
+/// Why a bounded rv64 chain walk ended. `capacityReached` is not corruption:
+/// the returned prefix is exact as far as the configured depth allowed. Every
+/// other non-complete outcome stopped before the malformed or unreadable
+/// element, which is not included in the chain.
+public enum RvCallChainTermination: UInt8, Equatable, Sendable {
+  case completed = 0
+  case capacityReached = 1
+  case invalidSeed = 2
+  case invalidFramePointer = 3
+  case invalidReturnAddress = 4
+  case invalidShadowStack = 5
+  case unreadableMemory = 6
+}
+
+/// Detailed result of decoding one rv64 frame-pointer step. The existing
+/// incremental `step` API intentionally collapses every failure to nil for
+/// iterator composition; interrupt-time capture needs the exact reason so a
+/// partial chain remains diagnosable evidence rather than silent truncation.
+public enum RvFramePointerDetailedStep: Equatable, Sendable {
+  case step(next: UInt64, pc: UInt64)
+  case invalidFramePointer
+  case invalidReturnAddress
+  case unreadableMemory
+}
+
+extension RvFramePointerCapture {
+  /// Decode one frame step through the caller's recoverable memory authority,
+  /// preserving the failure classification. Validation is exactly the
+  /// incremental walker's architectural rule: the current frame record must
+  /// be contained and sixteen-byte aligned, its return PC must be nonzero,
+  /// even and in the chain's canonical half, and a nonzero caller frame must
+  /// move strictly upward in the downward-growing stack.
+  @_semantics("tarwin.context.any")
+  public func detailedStep<M: RvCallChainMemory>(
+    _ frame: UInt64, memory: inout M
+  ) -> RvFramePointerDetailedStep {
+    guard let record = frameRecordRange(frame) else { return .invalidFramePointer }
+    guard let previous = memory.readWord(at: record.lowerBound),
+      let returnPC = memory.readWord(at: record.lowerBound + 8)
+    else { return .unreadableMemory }
+    guard returnPC != 0, returnPC & 1 == 0,
+      privilege.validAddress(returnPC, sv57: sv57)
+    else { return .invalidReturnAddress }
+    if previous == 0 { return .step(next: 0, pc: returnPC) }
+    guard previous > frame, previous & 15 == 0,
+      frameRecordRange(previous) != nil
+    else { return .invalidFramePointer }
+    return .step(next: previous, pc: returnPC)
+  }
+}
+
+/// A fixed-depth rv64 frame-pointer call chain. Element zero is the sampled
+/// instruction pointer and later elements are caller return PCs. The fixed
+/// storage is architectural evidence capture for interrupt context, not a
+/// dynamically sized profile buffer.
+public struct RvFramePointerCallChain: Equatable, Sendable {
+  public static let maximumDepth = 32
+
+  private var addresses = InlineArray<32, UInt64>(repeating: 0)
+  public private(set) var count: UInt8 = 0
+  public private(set) var termination: RvCallChainTermination = .completed
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Semantic equality over termination and live entries only. Unwritten
+  /// fixed storage is not evidence.
+  @_semantics("tarwin.context.any")
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.count == rhs.count, lhs.termination == rhs.termination else { return false }
+    var index: UInt8 = 0
+    while index < lhs.count {
+      guard lhs.addresses[Int(index)] == rhs.addresses[Int(index)] else { return false }
+      index += 1
+    }
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  public subscript(index: UInt8) -> UInt64? {
+    guard index < count else { return nil }
+    return addresses[Int(index)]
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func append(_ address: UInt64) -> Bool {
+    guard count < Self.maximumDepth else { return false }
+    addresses[Int(count)] = address
+    count += 1
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func terminate(_ reason: RvCallChainTermination) {
+    termination = reason
+  }
+}
+
+/// Bounded frame-pointer capture configuration for one rv64 ordinary stack.
+/// The stack extent and privilege are composition evidence; this type adds
+/// architectural geometry and keeps every interrupt-time walk bounded.
+public struct RvFramePointerCallChainWalker: Equatable, Sendable {
+  public let capture: RvFramePointerCapture
+  public let depth: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    stack: Range<UInt64>, privilege: RvCallChainPrivilege, depth: UInt8,
+    sv57: Bool = false
+  ) {
+    guard depth > 0, depth <= RvFramePointerCallChain.maximumDepth,
+      let capture = RvFramePointerCapture(stack: stack, privilege: privilege, sv57: sv57)
+    else { return nil }
+    self.capture = capture
+    self.depth = depth
+  }
+
+  /// Capture the interrupted PC and the caller chain rooted at
+  /// `framePointer`. A zero frame pointer is the ABI's empty-chain root. The
+  /// depth counts the sampled PC as element zero, matching the performance
+  /// record's chain shape.
+  @_semantics("tarwin.context.any")
+  public func captureChain<M: RvCallChainMemory>(
+    interruptedPC: UInt64,
+    framePointer: UInt64,
+    memory: inout M
+  ) -> RvFramePointerCallChain {
+    var chain = RvFramePointerCallChain()
+    guard interruptedPC != 0, interruptedPC & 1 == 0,
+      capture.privilege.validAddress(interruptedPC, sv57: capture.sv57)
+    else {
+      chain.terminate(.invalidSeed)
+      return chain
+    }
+    guard chain.append(interruptedPC) else {
+      chain.terminate(.capacityReached)
+      return chain
+    }
+
+    var current = framePointer
+    while current != 0 {
+      guard chain.count < depth else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      switch capture.detailedStep(current, memory: &memory) {
+      case .step(let next, let pc):
+        guard chain.append(pc) else {
+          chain.terminate(.capacityReached)
+          return chain
+        }
+        current = next
+      case .invalidFramePointer:
+        chain.terminate(.invalidFramePointer)
+        return chain
+      case .invalidReturnAddress:
+        chain.terminate(.invalidReturnAddress)
+        return chain
+      case .unreadableMemory:
+        chain.terminate(.unreadableMemory)
+        return chain
+      }
+    }
+    chain.terminate(.completed)
+    return chain
+  }
+}
+
+extension Rv64TrapFrame {
+  /// Capture the interrupted frame-pointer chain after binding the frame's
+  /// own privilege, program counter, s0 and translation mode together. Nil
+  /// means the frame evidence or walker configuration is malformed. A zero s0
+  /// is not nil: it is the ABI empty-chain root and produces a complete
+  /// seed-only chain.
+  @_semantics("tarwin.context.any")
+  public func captureFramePointerCallChain<M: RvCallChainMemory>(
+    walker: RvFramePointerCallChainWalker,
+    memory: inout M
+  ) -> RvFramePointerCallChain? {
+    let framePrivilege: RvCallChainPrivilege = isUser ? .user : .kernel
+    guard walker.capture.privilege == framePrivilege else { return nil }
+    let pc = loadWord(Rv64TrapLayout.sepc)
+    let fp = loadWord(Rv64TrapLayout.s0)
+    guard pc != 0, pc & 1 == 0,
+      framePrivilege.validAddress(pc, sv57: walker.capture.sv57),
+      fp == 0 || (fp & 15 == 0 && framePrivilege.validAddress(fp, sv57: walker.capture.sv57))
+    else { return nil }
+    return walker.captureChain(interruptedPC: pc, framePointer: fp, memory: &memory)
+  }
+}
+
+/// A fixed-depth rv64 Zicfiss shadow-stack return chain. Element zero is the
+/// newest return PC. Unlike the frame chain it has no sampled-instruction
+/// seed because the interrupted PC is not a shadow-stack entry. The 128-entry
+/// bound is the architecture-neutral sample record's per-chain capacity.
+public struct RvShadowCallChain: Equatable, Sendable {
+  public static let maximumDepth = 128
+
+  private var addresses = InlineArray<128, UInt64>(repeating: 0)
+  public private(set) var count: UInt8 = 0
+  public private(set) var termination: RvCallChainTermination = .completed
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Semantic equality over termination and live entries only.
+  @_semantics("tarwin.context.any")
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    guard lhs.count == rhs.count, lhs.termination == rhs.termination else { return false }
+    var index: UInt8 = 0
+    while index < lhs.count {
+      guard lhs.addresses[Int(index)] == rhs.addresses[Int(index)] else { return false }
+      index += 1
+    }
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  public subscript(index: UInt8) -> UInt64? {
+    guard index < count else { return nil }
+    return addresses[Int(index)]
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func append(_ address: UInt64) -> Bool {
+    guard count < Self.maximumDepth else { return false }
+    addresses[Int(count)] = address
+    count += 1
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func terminate(_ reason: RvCallChainTermination) {
+    termination = reason
+  }
+}
+
+/// Bounded Zicfiss shadow-chain capture configuration. The shadow extent is
+/// composition-owned memory evidence; the interrupted SSP is supplied at
+/// capture time so a sampler cannot accidentally attribute its own shadow
+/// stack to the interrupted context.
+public struct RvShadowCallChainWalker: Equatable, Sendable {
+  public let shadow: Range<UInt64>
+  public let privilege: RvCallChainPrivilege
+  public let sv57: Bool
+  public let depth: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    shadow: Range<UInt64>, privilege: RvCallChainPrivilege, depth: UInt8,
+    sv57: Bool = false
+  ) {
+    guard depth > 0, depth <= RvShadowCallChain.maximumDepth,
+      !shadow.isEmpty, shadow.lowerBound < shadow.upperBound,
+      shadow.lowerBound & 7 == 0, shadow.upperBound & 7 == 0,
+      privilege.validAddress(shadow.lowerBound, sv57: sv57),
+      privilege.validAddress(shadow.upperBound - 1, sv57: sv57)
+    else { return nil }
+    self.shadow = shadow
+    self.privilege = privilege
+    self.sv57 = sv57
+    self.depth = depth
+  }
+
+  /// Capture the active shadow-chain window rooted at
+  /// `shadowStackPointer`. Every published entry is a nonzero even PC in the
+  /// chain's canonical half. Unreadable or malformed memory terminates the
+  /// chain without discarding entries already proved.
+  @_semantics("tarwin.context.any")
+  public func captureChain<M: RvCallChainMemory>(
+    shadowStackPointer: UInt64,
+    memory: inout M
+  ) -> RvShadowCallChain {
+    var chain = RvShadowCallChain()
+    guard let geometry = RvShadowStackCapture(
+      shadow: shadow, pointer: shadowStackPointer, privilege: privilege, sv57: sv57)
+    else {
+      chain.terminate(.invalidShadowStack)
+      return chain
+    }
+
+    var index: UInt64 = 0
+    while let address = geometry.slotAddress(index) {
+      guard chain.count < depth else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      guard let pc = memory.readWord(at: address) else {
+        chain.terminate(.unreadableMemory)
+        return chain
+      }
+      guard pc != 0, pc & 1 == 0, privilege.validAddress(pc, sv57: sv57) else {
+        chain.terminate(.invalidReturnAddress)
+        return chain
+      }
+      guard chain.append(pc) else {
+        chain.terminate(.capacityReached)
+        return chain
+      }
+      index += 1
+    }
+    chain.terminate(.completed)
+    return chain
+  }
+}
+
+extension Rv64TrapFrame {
+  /// Capture the interrupted context's shadow-stack chain, or nil when the
+  /// frame carries no architectural SSP for the walker's privilege. Kernel
+  /// capture uses the kernel SSP recorded at trap delivery rather than the
+  /// sampler's live SSP; user capture uses userSSP.
+  @_semantics("tarwin.context.any")
+  public func captureShadowCallChain<M: RvCallChainMemory>(
+    walker: RvShadowCallChainWalker,
+    memory: inout M
+  ) -> RvShadowCallChain? {
+    let framePrivilege: RvCallChainPrivilege = isUser ? .user : .kernel
+    guard walker.privilege == framePrivilege else { return nil }
+    let pointer: UInt64?
+    if isUser {
+      pointer = userShadowStackPointer
+    } else {
+      pointer = kernelShadowStackPointer
+    }
+    guard let ssp = pointer, ssp != 0, ssp & 7 == 0,
+      framePrivilege.validAddress(ssp, sv57: walker.sv57)
+    else { return nil }
+    return walker.captureChain(shadowStackPointer: ssp, memory: &memory)
+  }
+}
+
+/// Exact evidence a sampling rv64 performance session can hand to its owner
+/// after proving counter ownership. Process identity, timestamp policy,
+/// profile-record serialization and aggregate storage remain composition
+/// responsibilities above the architecture port.
+public struct RvPerformanceSampleEvidence: Equatable, Sendable {
+  /// Architectural hpmcounter number, also the bit number in scountovf.
+  public let hpmIndex: UInt8
+  public let event: Rv64PerformanceEvent
+  public let privilege: Rv64PerformancePrivilege
+  /// One-based-in-practice ordinal of the newest completed sample period in
+  /// the owning counter. Delayed interrupt service can account for several
+  /// periods, but one overflow interrupt still produces this one interrupted
+  /// context sample.
+  public let sampleOrdinal: UInt64
+  public let frameCallChain: RvFramePointerCallChain
+  /// Shadow-stack corroboration when the composition proved the interrupted
+  /// context's shadow extent. Nil is absence of authority or applicability,
+  /// never evidence of an empty or complete chain.
+  public let shadowCallChain: RvShadowCallChain?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    hpmIndex: UInt8,
+    event: Rv64PerformanceEvent,
+    privilege: Rv64PerformancePrivilege,
+    sampleOrdinal: UInt64,
+    frameCallChain: RvFramePointerCallChain,
+    shadowCallChain: RvShadowCallChain? = nil
+  ) {
+    self.hpmIndex = hpmIndex
+    self.event = event
+    self.privilege = privilege
+    self.sampleOrdinal = sampleOrdinal
+    self.frameCallChain = frameCallChain
+    self.shadowCallChain = shadowCallChain
+  }
+}

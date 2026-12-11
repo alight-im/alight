@@ -112,11 +112,14 @@ private func counter(for model: Machine.Model) throws -> X64LockupCounter {
 @Test func theCounterIsChosenFromWhatTheProcessorEnumerates() throws {
   let reference = try #require(X64LockupCounter(vendor: .intel, leafA: leafA()))
   #expect(reference.kind == .intelReferenceCycles)
+  #expect(reference.slot == 34)
+  #expect(reference.bit == UInt64(1) << 34)
   #expect(reference.countsAtFixedRate)
   // Reference cycles not counted, or no third fixed counter: core cycles.
   for leaf in [leafA(absent: 1 << 2), leafA(fixed: 2)] {
     let core = try #require(X64LockupCounter(vendor: .intel, leafA: leaf))
     #expect(core.kind == .intelCoreCycles)
+    #expect(core.slot == 33)
     #expect(!core.countsAtFixedRate)
   }
   // The version 5 bitmap names a fixed counter the count does not reach.
@@ -133,6 +136,7 @@ private func counter(for model: Machine.Model) throws -> X64LockupCounter {
   // AMD: the base counters on hardware; under a hypervisor only where
   // CPUID names counters.
   #expect(X64LockupCounter(vendor: .amd, leafA: none)?.kind == .amdCoreCycles)
+  #expect(X64LockupCounter(vendor: .amd, leafA: none)?.slot == 0)
   #expect(X64LockupCounter(vendor: .amd, leafA: none, hypervisor: true) == nil)
   #expect(
     X64LockupCounter(vendor: .amd, leafA: none, hypervisor: true, extendedFeaturesECX: 1 << 23)
@@ -255,4 +259,31 @@ private func everyNMIAsksTheCounterAtScale(model: Machine.Model) throws {
   #expect(periods == 2_000)
   #expect(machine.delivered == 2_000)
   print("x64 hard-lockup source (\(model)): 1000000 foreign NMIs asked in \(elapsed), 2000 periods claimed in \(rearm)")
+}
+
+@Test func sharedOverflowServiceClaimKeepsThePerformanceEntryMasked() throws {
+  var machine = Machine(.intel)
+  let source = try #require(X64HardLockupSource(counter: try counter(for: .intel), period: 1000))
+  #expect(source.arm(&machine))
+  machine.run(1000)
+  #expect(machine.delivered == 1)
+  let deliveredEntry = machine.msr[X64X2APICMSR.lvtPerformance, default: 0]
+  #expect(deliveredEntry & (1 << 16) != 0)
+
+  #expect(source.claimDuringSharedOverflowService(&machine))
+  // The watchdog counter is restarted and acknowledged, but reopening the
+  // shared interrupt remains the router's single decision after simultaneous
+  // profiling bits have been serviced.
+  #expect(machine.msr[X64X2APICMSR.lvtPerformance, default: 0] == deliveredEntry)
+  #expect(machine.msr[X64PerformanceMSR.intelGlobalStatus, default: 0]
+    & (UInt64(1) << 34) == 0)
+
+  machine.run(1000)
+  // The masked entry cannot deliver a second interrupt, although the counter
+  // overflowed. The ordinary NMI-owner claim remains the form that reopens
+  // delivery when no shared router is in control.
+  #expect(machine.delivered == 1)
+  #expect(source.claim(&machine))
+  #expect(
+    machine.msr[X64X2APICMSR.lvtPerformance, default: 0] == X64HardLockupSource.performanceEntry)
 }

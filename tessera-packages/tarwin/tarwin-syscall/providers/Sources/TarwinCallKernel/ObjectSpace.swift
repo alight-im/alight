@@ -16,6 +16,13 @@ public struct EventSlot: ~Copyable {
   fileprivate var nextFree = -1
   fileprivate var chain: (Int, Int) = (-1, -1)
   fileprivate var koid: (UInt64, UInt64) = (0, 0)
+  /// Exact occupied-storage charge admitted for this slot, and the job object
+  /// koid it was charged to. Zero in both fields means empty or uncharged
+  /// storage. The values are immutable while the slot is occupied because the
+  /// epoch-reclamation edge reverses exactly what creation admitted; it does
+  /// not recompute a possibly different layout or owner.
+  fileprivate var chargedOwnerJob: UInt64 = 0
+  fileprivate var chargedMemory: UInt64 = 0
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -218,9 +225,51 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     }
   }
 
-  /// Take a slot and build its headers and record, or nil when the pool is
-  /// exhausted or koids ran out. The creator owns one reference to each
-  /// header, released with `releaseCreator` after the record is published.
+  /// Fixed memory occupied for the whole lifetime of one event slot once it
+  /// is taken: the slot bookkeeping, its endpoint record and the one or two
+  /// object headers in the parallel slab. The koid hash chains are fields of
+  /// this same slot, so they are already inside the first term; the bucket
+  /// array itself is fixed pool capacity, never an occupied per-object charge.
+  /// A pair does not double the shared slot or record, while each end does
+  /// occupy its own header.
+  private static var occupiedEventFixedMemory: UInt64 {
+    @_semantics("tarwin.context.any")
+    get {
+      UInt64(MemoryLayout<EventSlot>.stride + MemoryLayout<EventEndpoints>.stride)
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private static func occupiedEventMemory(pair: Bool) -> UInt64 {
+    let headers = UInt64(MemoryLayout<ObjectHeader>.stride) * (pair ? 2 : 1)
+    return occupiedEventFixedMemory + headers
+  }
+
+  /// Reverse the occupied-storage charge carried by `slot`, if creation had
+  /// admitted one. This is used both for pre-publication rollback and for the
+  /// post-epoch storage-reclamation edge; the stored bytes make the reversal
+  /// exact rather than a recomputation.
+  // Invariant: `slot` is occupied by this creation edge and is not visible in
+  // the free chain while its charge evidence is cleared.
+  @_semantics("tarwin.context.any")
+  private func unchargeEvent(_ slot: Int) {
+    let ownerJob = slots[slot].chargedOwnerJob
+    let bytes = slots[slot].chargedMemory
+    guard bytes != 0 else { return }
+    if let tasks = unsafe self.tasks {
+      unsafe tasks.pointee.unchargeObjectMemory(ownerJob: ownerJob, bytes: bytes)
+    }
+    slots[slot].chargedOwnerJob = 0
+    slots[slot].chargedMemory = 0
+  }
+
+  /// Take a slot and build its headers and record, or nil when the pool,
+  /// identity or memory accounting of the owning job is exhausted. The
+  /// creator owns one reference to each header, released with
+  /// `releaseCreator` after the record is published. Occupied slot, record
+  /// and header memory is charged before construction; rollback reverses it
+  /// immediately, while publication leaves it charged until the destroyed
+  /// slot's post-epoch reclamation edge.
   // Invariant: The slot was taken from the free chain, so its header and
   // record storage is this caller's alone until the slot is indexed, and the
   // header addresses given to the record stay inside the slab.
@@ -244,12 +293,23 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
       else { return nil }
       slot = waited
     }
+    let occupiedMemory = Self.occupiedEventMemory(pair: pair)
+    guard let tasks = unsafe self.tasks,
+      unsafe tasks.pointee.chargeObjectMemory(ownerJob: ownerJob, bytes: occupiedMemory)
+    else {
+      free(slot)
+      return nil
+    }
+    slots[slot].chargedOwnerJob = ownerJob
+    slots[slot].chargedMemory = occupiedMemory
+
     let kind = pair ? TarwinKind.eventPair : TarwinKind.event
     let rights = EventEndpoints.initialRights
     guard
       let first = unsafe ObjectHeader(
         source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)
     else {
+      unchargeEvent(slot)
       free(slot)
       return nil
     }
@@ -259,6 +319,7 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
         let second = unsafe ObjectHeader(
           source: koids.pointee, ownerJob: ownerJob, kind: kind, maximumRights: rights)
       else {
+        unchargeEvent(slot)
         free(slot)
         return nil
       }
@@ -267,6 +328,7 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     let a = unsafe UnsafePointer(headers.address(slot * 2))
     let b = unsafe pair ? UnsafePointer(headers.address(slot * 2 + 1)) : nil
     guard let record = unsafe EventEndpoints(first: a, second: b) else {
+      unchargeEvent(slot)
       free(slot)
       return nil
     }
@@ -405,6 +467,7 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
         unsafe tasks?.pointee.reclaimed(UnsafeRawPointer(node))
         return
       }
+      unchargeEvent(slot)
       liveEvents.wrappingSubtract(1, ordering: .relaxed)
       free(slot)
     }

@@ -634,6 +634,14 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
   /// Number of overflow stops whose modular count was inconsistent with the
   /// period that should have produced the overflow.
   public private(set) var inconsistentOverflows: UInt64 = 0
+  /// Sampling boundaries completed by the overflow stop currently waiting
+  /// for its restart. Zero means the pending stop was a counting checkpoint
+  /// or inconsistent machine evidence. This is exact interrupt-generation
+  /// state for the overflow router, not a sample count to serialize twice.
+  public private(set) var stoppedOverflowPeriods: UInt64 = 0
+  /// Whether the overflow stop currently waiting for its restart had modular
+  /// evidence inconsistent with the period that should have produced it.
+  public private(set) var stoppedOverflowInconsistent = false
 
   private var lastRaw: UInt64 = 0
   private var sampleProgress: UInt64 = 0
@@ -675,6 +683,8 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
     }
     lastRaw = program.initialValue
     sampleProgress = 0
+    stoppedOverflowPeriods = 0
+    stoppedOverflowInconsistent = false
     running = true
     startedOnce = true
     // LCOFIE is hart-wide and never closed by an individual profiling
@@ -750,8 +760,25 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
   public mutating func stopForOverflow<M: Rv64PerformanceCounterMachine>(
     _ machine: inout M
   ) -> Rv64PerformanceOverflowStopResult {
+    let overflowWord = machine.readSCounterOverflow()
+    guard overflowWord <= UInt64(UInt32.max) else { return .notOverflowing }
+    return stopForOverflow(pendingOverflows: UInt32(overflowWord), &machine)
+  }
+
+  /// The one-snapshot form of `stopForOverflow`. `pendingOverflows` must be
+  /// the same validated `scountovf` bitmap the shared router attributed;
+  /// reading status again after another owner has acknowledged would risk
+  /// attaching this frame to a later counter generation. Even here the
+  /// counter is stopped before accounting and is not restarted: the router
+  /// acknowledges the shared pending bit only after every owned bit in that
+  /// snapshot has stopped.
+  @_semantics("tarwin.context.any")
+  public mutating func stopForOverflow<M: Rv64PerformanceCounterMachine>(
+    pendingOverflows: UInt32,
+    _ machine: inout M
+  ) -> Rv64PerformanceOverflowStopResult {
     guard running, !awaitingOverflowRestart, !measurementLost else { return .notRunning }
-    guard machine.readSCounterOverflow() & UInt64(program.counter.overflowBit) != 0
+    guard pendingOverflows & program.counter.overflowBit != 0
     else { return .notOverflowing }
     let stopError = machine.pmuStopCounter(
       base: program.counter.sbiBase,
@@ -760,6 +787,8 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
     guard stopError == 0 else { return .stopFailed(stopError) }
     running = false
     awaitingOverflowRestart = true
+    stoppedOverflowPeriods = 0
+    stoppedOverflowInconsistent = false
 
     guard let sample = machine.pmuReadHpmCounter(program.counter.hpmIndex) else {
       measurementLost = true
@@ -789,6 +818,8 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
       pendingExcess = 0
     }
     sampleProgress = 0
+    stoppedOverflowPeriods = periods
+    stoppedOverflowInconsistent = inconsistent
     return .stopped(Rv64PerformanceOverflowStop(
       delta: delta,
       total: total,
@@ -818,6 +849,8 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
     lastRaw = initial
     sampleProgress = pendingExcess
     pendingExcess = 0
+    stoppedOverflowPeriods = 0
+    stoppedOverflowInconsistent = false
     awaitingOverflowRestart = false
     running = true
     return true
@@ -846,6 +879,8 @@ public enum Rv64PerformanceOverflowStopResult: Equatable, Sendable {
     awaitingOverflowRestart = false
     sampleProgress = 0
     pendingExcess = 0
+    stoppedOverflowPeriods = 0
+    stoppedOverflowInconsistent = false
     return true
   }
 }
