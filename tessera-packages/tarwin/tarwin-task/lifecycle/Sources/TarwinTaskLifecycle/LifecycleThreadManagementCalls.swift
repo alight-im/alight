@@ -83,7 +83,7 @@ public struct LifecycleThreadManagementCalls<C: ThreadManagementContext>: CallPr
       thread = handle
       operation = .kill
     }
-    return unsafe Self.map(
+    return Self.map(
       context.applyThread(named: thread, need: TarwinRights.manage, operation: operation))
   }
 }

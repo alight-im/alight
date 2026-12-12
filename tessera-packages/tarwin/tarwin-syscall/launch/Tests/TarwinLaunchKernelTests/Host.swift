@@ -322,7 +322,9 @@ struct Caller {
   mutating func object(
     _ kind: UInt32, rights: UInt64 = TarwinRights.read | TarwinRights.write | TarwinRights.transfer
   ) -> (name: UInt64, koid: UInt64) {
-    let header = host.make(kind)
+    let maximumRights =
+      kind == TarwinKind.process ? TarwinObjectRights.processObjectCeiling : TarwinRights.genericMask
+    let header = host.make(kind, rights: maximumRights)
     return (install(header, rights: rights, owned: true), header.pointee.koid)
   }
 

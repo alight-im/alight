@@ -317,7 +317,7 @@ extension ServiceWaiters where CPU: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
-    unsafe withUnsafeMutablePointer(to: &receiver) {
+    withUnsafeMutablePointer(to: &receiver) {
       unsafe submitCall(
         service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
@@ -430,7 +430,7 @@ extension ActiveServiceCalls where CPU: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void,
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
-    unsafe withUnsafeMutablePointer(to: &receiver) {
+    withUnsafeMutablePointer(to: &receiver) {
       unsafe submitTracked(
         service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,

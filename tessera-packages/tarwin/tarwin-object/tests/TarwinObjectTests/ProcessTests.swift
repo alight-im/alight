@@ -50,7 +50,8 @@ private func fixture(
   let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: ceiling)!
   parent.initialize(
     to: ObjectHeader(
-      source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process, maximumRights: 0x7ff)!)
+      source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process,
+      maximumRights: TarwinObjectRights.processObjectCeiling)!)
   var p = ProcessExecution(
     header: .init(parent), job: tree.root, tree: tree, slots: slots, cells: cells, salt: 33,
     executableEntitlements: entitlements)!
@@ -125,7 +126,7 @@ final class ProcessTests: XCTestCase {
         case .found(let grant) = process.handleReader.pinWithinEpoch(
           name, kind: TarwinKind.process, need: 0)
       else { return XCTFail() }
-      XCTAssertEqual(grant.rights, 0x500)
+      XCTAssertEqual(grant.rights, TarwinObjectRights.processCurrent)
       XCTAssertEqual(grant.header, process.header)
       XCTAssertEqual(process.header.pointee.handleReferenceCount, 0)
       grant.drop { _ in XCTFail() }
@@ -284,13 +285,13 @@ final class ProcessTests: XCTestCase {
         name, kind: TarwinKind.thread, need: 0)
       else { return XCTFail() }
       XCTAssertEqual(grant.header, a.pointee.header)
-      XCTAssertEqual(grant.rights, 0x700)
+      XCTAssertEqual(grant.rights, TarwinObjectRights.threadCurrent)
       grant.drop { _ in XCTFail() }
       XCTAssertEqual(process.withHandles(tree: tree) { $0.count }, 2)
       let closed = process.withHandles(tree: tree) { $0.close(name) { _ in XCTFail() } }
       XCTAssertEqual(closed, false)
       guard case .invalidHandle = process.withHandles(tree: tree, {
-        $0.derive(name, rights: 0x700, duplicate: false)
+        $0.derive(name, rights: TarwinObjectRights.threadCurrent, duplicate: false)
       }) else { return XCTFail() }
       let kernelMove = process.withHandles(tree: tree) { table in
         [name].withUnsafeBufferPointer { batch in

@@ -25,6 +25,7 @@ let package = Package(
     .package(path: "../../tarwin-sync"),
     .package(name: "tarwin-gpu", path: ".."),
     .package(path: "../../tarwin-device"),
+    .package(path: "../../tarwin-device/kernel"),
     .package(path: "../../tarwin-object"),
   ],
   targets: [
@@ -39,6 +40,7 @@ let package = Package(
         .product(name: "TarwinWaitDonation", package: "TarwinWaitDonation"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinDeviceKernel", package: "kernel"),
         .product(name: "TarwinObject", package: "tarwin-object"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
@@ -53,6 +55,7 @@ let package = Package(
         .product(name: "TarwinWaitDonation", package: "TarwinWaitDonation"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinDeviceKernel", package: "kernel"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinSync", package: "tarwin-sync"),

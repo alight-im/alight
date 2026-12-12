@@ -105,7 +105,7 @@ public struct LifecycleThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
         guard unsafe context.readBytes(from: request.nameAddress, into: nameBytes)
         else { return Self.error(1) }
       }
-      let nameInput = unsafe UnsafeRawBufferPointer(nameBytes)
+      let nameInput = UnsafeRawBufferPointer(nameBytes)
       let assessment = unsafe request.normalizedOptions(
         isa: isa, copiedName: nameInput, defaultStackSize: defaultStackSize)
       guard case .valid(let contract) = assessment else { return Self.error(1) }

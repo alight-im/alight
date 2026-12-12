@@ -160,7 +160,7 @@ extension KernelRingPortContext {
     _ transfers: inout Transfers
   ) -> Bool {
     var words: (UInt64, UInt64, UInt64) = (0, 0, 0)
-    return unsafe withUnsafeMutableBytes(of: &words) { scratch in
+    return withUnsafeMutableBytes(of: &words) { scratch in
       guard let length = unsafe pair.peekPrefix(at: end, into: scratch, transfers: &transfers)
       else { return false }
       return unsafe serviceReplyTransactionValid(
@@ -183,7 +183,7 @@ extension KernelRingPortContext {
     var words: (UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0)
     var size = ChannelSize()
     guard pair.peek(at: end, size: &size) == .ok, size.bytes == 40 else { return nil }
-    return unsafe withUnsafeMutableBytes(of: &words) { scratch in
+    return withUnsafeMutableBytes(of: &words) { scratch in
       guard unsafe pair.peekPrefix(at: end, into: scratch, transfers: &transfers) == 40
       else { return nil }
       let bytes = unsafe UnsafeRawBufferPointer(start: scratch.baseAddress, count: 40)
@@ -215,7 +215,7 @@ extension KernelRingPortContext {
             let end = unsafe pair.end(of: header)
           else { return }
           if work.extra & callWorkReply != 0 {
-            unsafe routing.endCompletionWork(
+            routing.endCompletionWork(
               port: koid, source: work.operation.source, operation: work.operands.2,
               machine: machine)
             if Self.headAnswers(&pair, end, work.operands.2, &transfers) {
@@ -226,7 +226,7 @@ extension KernelRingPortContext {
           } else if let pending = unsafe routing.calls.pointee.cancel(
             end: index, operation: work.operation)
           {
-            unsafe routing.endCompletionWork(
+            routing.endCompletionWork(
               port: pending.port, source: pending.operation.source,
               operation: pending.transaction, machine: machine)
           }
@@ -405,7 +405,7 @@ extension KernelRingPortContext {
     var calls = ports.calls
     defer { ports.calls = calls }
     let range = memory.userRange
-    let parameters = unsafe withUnsafeMutableBytes(of: &block) { raw -> ChannelCallParameters? in
+    let parameters = withUnsafeMutableBytes(of: &block) { raw -> ChannelCallParameters? in
       let words = unsafe raw.bindMemory(to: UInt64.self)
       guard work.operands.0 & 7 == 0, unsafe calls.readWords(from: work.operands.0, into: words),
         let read = unsafe ChannelCallParameters(words: UnsafeBufferPointer(words)),
@@ -479,7 +479,7 @@ extension KernelRingPortContext {
     // own; the kernel routes by it and by nothing else of the request.
     var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
     if copyOnWrite {
-      let read = unsafe withUnsafeMutableBytes(of: &head) { raw in
+      let read = withUnsafeMutableBytes(of: &head) { raw in
         unsafe calls.readWords(from: address, into: raw.bindMemory(to: UInt64.self))
       }
       guard read else { return 1 }
@@ -500,12 +500,12 @@ extension KernelRingPortContext {
           code = 1
           return CallResult()
         }
-        unsafe withUnsafeMutableBytes(of: &head) { raw in
+        withUnsafeMutableBytes(of: &head) { raw in
           unsafe raw.copyMemory(from: UnsafeRawBufferPointer(rebasing: data[0..<24]))
         }
       }
       let transaction = UInt64(littleEndian: head.0)
-      let valid = unsafe withUnsafeBytes(of: &head) {
+      let valid = withUnsafeBytes(of: &head) {
         unsafe serviceRequestTransactionValid($0, transaction: transaction)
       }
       guard valid else {
@@ -656,7 +656,7 @@ extension KernelRingPortContext {
           let pending = unsafe callSpace.pointee.cancel(end: index, operation: operation)
         {
           // The channel refused the request: the call's error completion.
-          unsafe routing.endCompletionWork(
+          routing.endCompletionWork(
             port: pending.port, source: pending.operation.source,
             operation: pending.transaction, machine: machine)
           finish(operation, port: port) { callFailed(channelError(status)) }

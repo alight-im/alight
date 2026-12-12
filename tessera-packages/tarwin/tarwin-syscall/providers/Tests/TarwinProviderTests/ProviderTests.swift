@@ -207,7 +207,8 @@ private final class ThreadCurrentFixture {
     tree.initialize(to: builtTree)
     (headers.baseAddress! + 1).initialize(
       to: ObjectHeader(
-        source: ids, ownerJob: headers[0].koid, kind: TarwinKind.process, maximumRights: 0x7ff)!)
+        source: ids, ownerJob: headers[0].koid, kind: TarwinKind.process,
+        maximumRights: TarwinObjectRights.processObjectCeiling)!)
     guard let builtProcess = ProcessExecution(
       header: .init(headers.baseAddress! + 1), job: tree.pointee.root, tree: tree.pointee,
       slots: slots, cells: cells, salt: 9)

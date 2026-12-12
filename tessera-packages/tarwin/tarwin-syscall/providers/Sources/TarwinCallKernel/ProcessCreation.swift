@@ -278,9 +278,7 @@ extension KernelTaskContext: ProcessCreationContext where M: ProcessLaunchMachin
 
     // The commit: the caller's table gains the process and loses the
     // bootstrap handle together, or keeps what it had.
-    let granted =
-      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage | TarwinRights.duplicate
-      | TarwinRights.transfer
+    let granted = TarwinObjectRights.processCreated
     let object = unsafe child.pointee.header
     let name = request.bootstrap
     unsafe caller.pointee.lock.lock()

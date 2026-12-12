@@ -324,6 +324,7 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(allowed(rv(address: 0x4000_1000, r: true), .rv64, depth: 1, space: .kernel, role: .kernelData))
     XCTAssertFalse(allowed(rv(address: 0x4000_0000, r: true) | (1 << 54), .rv64, space: .kernel, role: .kernelData))
     XCTAssertFalse(allowed(rv(address: 0x4000_0000, user: true), .rv64, depth: 1, space: .user, role: .pageTable))
+    XCTAssertFalse(allowed(rv(address: 0x4000_0000) | (1 << 5), .rv64, depth: 1, space: .user, role: .pageTable))
     XCTAssertFalse(allowed(rv(address: 0x4000_1000, r: true) | (1 << 63), .rv64, space: .kernel, role: .kernelData))
     // Depths the architecture does not have.
     XCTAssertFalse(allowed(arm(address: 0x4000_0000), .aarch64, depth: 4, space: .kernel, role: .kernelData))
@@ -367,13 +368,68 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(
       allowed(
         rv256TiB, .rv64, depth: 4, space: .kernel, role: .kernelData,
-        format: .rv64(sv57: true, extendedSoftwareBits: false)))
+        format: .rv64(
+          sv57: true, extendedSoftwareBits: false,
+          addressing: .architecturalMaximum)))
 
     // Evidence for one architecture is malformed evidence for another.
     XCTAssertFalse(
       allowed(
         rv(address: 0x4000_0000, r: true), .rv64, space: .kernel, role: .kernelData,
         format: .aarch64(lpa2: false, permissionIndirection: false)))
+  }
+
+  func testRv64PhysicalWidthAndExtentAreExact() throws {
+    XCTAssertNil(Rv64PageTableAddressing(physicalAddressBits: 31))
+    XCTAssertNil(Rv64PageTableAddressing(physicalAddressBits: 57))
+    XCTAssertNotNil(Rv64PageTableAddressing(physicalAddressBits: 32))
+    XCTAssertNotNil(Rv64PageTableAddressing(physicalAddressBits: 56))
+
+    // As on x64, omission is the fail-closed 32-bit profile rather than an
+    // assumption that the architectural PPN field is implemented in full.
+    let firstAbove32Bit = rv(address: 0x1_0000_0000, r: true, user: true)
+    XCTAssertFalse(allowed(firstAbove32Bit, .rv64, space: .user, role: .anonymous))
+    let width40 = try XCTUnwrap(Rv64PageTableAddressing(physicalAddressBits: 40))
+    let format40 = ProtectedPageTableFormat.rv64(
+      sv57: false, extendedSoftwareBits: false, addressing: width40)
+    XCTAssertTrue(
+      allowed(firstAbove32Bit, .rv64, space: .user, role: .anonymous, format: format40))
+    XCTAssertFalse(
+      allowed(
+        rv(address: UInt64(1) << 40, r: true, user: true), .rv64,
+        space: .user, role: .anonymous, format: format40))
+
+    // Branch pointers use the same implemented-width boundary because the
+    // walker must be able to read the child table they name.
+    let highBranch = rv(address: 0x1_0000_0000)
+    XCTAssertFalse(
+      allowed(highBranch, .rv64, depth: 1, space: .user, role: .pageTable))
+    XCTAssertTrue(
+      allowed(
+        highBranch, .rv64, depth: 1, space: .user, role: .pageTable,
+        format: format40))
+
+    // Extent validity is exact through the top byte. A 64 KiB NAPOT leaf
+    // ending exactly at 4 GiB fits the minimum width; one frame later does
+    // not. The constructor's low-PPN pattern places the base 32 KiB before
+    // the address spelling used here.
+    let napotAtEnd = rv(address: 0xffff_8000, r: true, user: true) | (UInt64(1) << 63)
+    XCTAssertTrue(allowed(napotAtEnd, .rv64, space: .user, role: .anonymous))
+    let napotPastEnd = rv(address: 0x1_0000_8000, r: true, user: true) | (UInt64(1) << 63)
+    XCTAssertFalse(allowed(napotPastEnd, .rv64, space: .user, role: .anonymous))
+
+    // Large-leaf byte count is part of the same boundary. A 512 GiB leaf at
+    // physical zero cannot fit a 32-bit machine even though its start is
+    // representable; the architectural maximum admits it as a shape.
+    let hugeLeaf = rv(address: 0, r: true)
+    XCTAssertFalse(
+      allowed(hugeLeaf, .rv64, depth: 3, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        hugeLeaf, .rv64, depth: 3, space: .kernel, role: .kernelData,
+        format: .rv64(
+          sv57: false, extendedSoftwareBits: false,
+          addressing: .architecturalMaximum)))
   }
 
   func testX64PhysicalWidthAndEncryptionGeometryAreExact() throws {

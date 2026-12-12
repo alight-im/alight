@@ -181,7 +181,7 @@ public struct KernelCallRouting {
     while true {
       var words: (UInt64, UInt64, UInt64) = (0, 0, 0)
       var readable = false
-      let transaction = unsafe withUnsafeMutableBytes(of: &words) { scratch -> UInt64? in
+      let transaction = withUnsafeMutableBytes(of: &words) { scratch -> UInt64? in
         guard let length = unsafe pair.peekPrefix(at: end, into: scratch, transfers: &transfers)
         else { return nil }
         readable = true
@@ -194,7 +194,7 @@ public struct KernelCallRouting {
         // outstanding will never be answered.
         if !readable, pair.isShut(at: end) {
           while let pending = unsafe calls.pointee.takeClosed(end: index) {
-            unsafe endCompletionWork(
+            endCompletionWork(
               port: pending.port, source: pending.operation.source,
               operation: pending.transaction, machine: machine)
             _ = unsafe park(
@@ -212,7 +212,7 @@ public struct KernelCallRouting {
       case .expired(let pending):
         // The deadline passed before the reply came: the call ends as
         // Timeout and the reply to it is discarded (Tarwin §16.5).
-        unsafe endCompletionWork(
+        endCompletionWork(
           port: pending.port, source: pending.operation.source,
           operation: pending.transaction, machine: machine)
         _ = unsafe park(
@@ -223,7 +223,7 @@ public struct KernelCallRouting {
         // The serving thread has produced the reply; its completion is now
         // only kernel transport state, so the donation edge ends before the
         // completion is parked on the port.
-        unsafe endCompletionWork(
+        endCompletionWork(
           port: pending.port, source: pending.operation.source,
           operation: pending.transaction, machine: machine)
         let response = pending.response

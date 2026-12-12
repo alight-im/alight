@@ -156,7 +156,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       ofMember.count == jobMembers.count,
       let root = unsafe ObjectHeader(
         source: space.pointee.koids.pointee, ownerJob: 0, kind: TarwinKind.job,
-        maximumRights: TarwinRights.defaultCreated)
+        maximumRights: TarwinObjectRights.jobCreated)
     else { return nil }
     headers.initialize(0, to: root)
     guard
@@ -475,7 +475,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     guard
       let header = unsafe ObjectHeader(
         source: space.pointee.koids.pointee, ownerJob: ownerJob, kind: TarwinKind.job,
-        maximumRights: TarwinRights.defaultCreated)
+        maximumRights: TarwinObjectRights.jobCreated)
     else {
       freeJob(slot)
       return nil
@@ -642,7 +642,7 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     if let tasks = unsafe tasks, let slot = takeProcess() {
       if let header = unsafe ObjectHeader(
         source: space.pointee.koids.pointee, ownerJob: jobHeaders[jobSlot].koid,
-        kind: TarwinKind.process, maximumRights: TarwinRights.defaultCreated)
+        kind: TarwinKind.process, maximumRights: TarwinObjectRights.processObjectCeiling)
       {
         processHeaders.initialize(slot, to: header)
         treeLock.lock()

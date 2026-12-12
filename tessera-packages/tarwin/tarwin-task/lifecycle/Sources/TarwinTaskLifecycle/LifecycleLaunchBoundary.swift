@@ -59,7 +59,7 @@ public struct LifecycleProcessCreationContext<C: ProcessCreationContext>: Proces
   }
 
   public mutating func preflight(launch: UInt64, job: UInt64) -> ProcessCreateOutcome? {
-    unsafe base.preflight(launch: launch, job: job)
+    base.preflight(launch: launch, job: job)
   }
 
   // Invariant: `request` is the provider's complete decoded fixed record. The
@@ -94,11 +94,11 @@ public struct LifecycleProcessCreationContext<C: ProcessCreationContext>: Proces
     case .refused:
       return .invalidArgument
     }
-    return unsafe base.createProcess(request)
+    return base.createProcess(request)
   }
 
   public mutating func startProcess(named process: UInt64) -> ProcessStartOutcome {
-    unsafe base.startProcess(named: process)
+    base.startProcess(named: process)
   }
 }
 
@@ -136,7 +136,7 @@ public struct LifecycleProcessCreationCalls<C: ProcessCreationContext>: CallProv
   public func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    base.copyUserWords(from: address, into: destination)
+    unsafe base.copyUserWords(from: address, into: destination)
   }
 
   private static func error(_ code: UInt32) -> CallResult {
@@ -155,7 +155,7 @@ public struct LifecycleProcessCreationCalls<C: ProcessCreationContext>: CallProv
       guard case .valid(.start(_)) = unsafe ProcessLifecycleScalarContract.assessStart(words: words)
       else { return Self.error(1) }
     }
-    return base.invoke(number: number, words: words)
+    return unsafe base.invoke(number: number, words: words)
   }
 }
 
@@ -234,7 +234,7 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
     let optionsAddress = scalar.optionsAddress
     let port = scalar.port
     let key = scalar.key
-    if let failure = unsafe context.preflight(executable: executable, job: 0, port: port) {
+    if let failure = context.preflight(executable: executable, job: 0, port: port) {
       return Self.preflightError(failure)
     }
 
@@ -258,7 +258,7 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
         request.initialEntriesAddress, initialByteCount,
         context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
-    if let failure = unsafe context.preflight(
+    if let failure = context.preflight(
       executable: executable, job: request.job, port: port)
     {
       return Self.preflightError(failure)
@@ -281,7 +281,7 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
           else { return Self.error(1) }
         }
 
-        let entryInput = unsafe UnsafeRawBufferPointer(entryBytes)
+        let entryInput = UnsafeRawBufferPointer(entryBytes)
         switch unsafe StartupMessageContract.validateParentEntryWire(bytes: entryInput) {
         case .valid:
           break
@@ -289,7 +289,7 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
           return Self.error(1)
         }
 
-        let nameInput = unsafe UnsafeRawBufferPointer(nameBytes)
+        let nameInput = UnsafeRawBufferPointer(nameBytes)
         let assessment = unsafe request.normalizedOptions(
           copiedName: nameInput, defaultStackSize: defaultStackSize)
         guard case .valid(let contract) = assessment else { return Self.error(1) }

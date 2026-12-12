@@ -15,6 +15,7 @@ final class WorkIntervalTests: XCTestCase {
     var client = Client(host)
     let made = client.create()
     XCTAssertEqual(made.status, 0)
+    XCTAssertEqual(KernelWorkIntervalSpace.intervalRights, TarwinObjectRights.workIntervalCreated)
     XCTAssertNotEqual(made.first, 0)
     XCTAssertTrue(
       client.holds(

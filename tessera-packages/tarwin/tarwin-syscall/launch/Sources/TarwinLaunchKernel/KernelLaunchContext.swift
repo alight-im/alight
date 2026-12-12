@@ -620,8 +620,7 @@ extension KernelLaunchContext {
     }
     let child = unsafe grants[base].header.pointee.koid
     let space = unsafe calls.space
-    let rights =
-      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage | TarwinRights.duplicate
+    let rights = TarwinObjectRights.processLaunched
 
     var parent: UnsafeMutablePointer<ProcessCallState>? = nil
     if let header = unsafe launches.pointee.records[record].parent {

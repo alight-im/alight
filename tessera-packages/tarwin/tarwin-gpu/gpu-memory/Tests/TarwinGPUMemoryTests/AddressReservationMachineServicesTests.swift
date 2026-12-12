@@ -95,19 +95,29 @@ private final class AddressRandomRig {
   var generation: RandomEpoch? = .physical
   var generationReads: Int { interrupts.generationReads }
 
-  static func makeGenerator() -> KernelRandom? {
+  static func makeGenerator() -> UnsafeMutablePointer<KernelRandom>? {
+    let random = UnsafeMutablePointer<KernelRandom>.allocate(capacity: 1)
+    var made = false
     [UInt8](0..<64).withUnsafeBytes { boot in
       let sample = UnsafeRawBufferPointer(rebasing: boot[..<32])
-      return KernelRandom(
+      if let generator = KernelRandom(
         policy: .certified, bootSeed: boot, hardware: sample,
         source: .physicalHardware, generation: .physical)
+      {
+        random.initialize(to: generator)
+        made = true
+      }
     }
+    guard made else {
+      random.deallocate()
+      return nil
+    }
+    return random
   }
 
   init?() {
     guard let generator = Self.makeGenerator() else { return nil }
-    random = UnsafeMutablePointer<KernelRandom>.allocate(capacity: 1)
-    random.initialize(to: consume generator)
+    random = generator
     gate = UnsafeMutablePointer<KernelSpinLock>.allocate(capacity: 1)
     gate.initialize(to: KernelSpinLock())
   }

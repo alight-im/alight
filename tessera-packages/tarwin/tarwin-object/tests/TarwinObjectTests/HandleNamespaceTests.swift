@@ -61,7 +61,7 @@ private func withProcessBacking(
   processObject.initialize(
     to: ObjectHeader(
       source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process,
-      maximumRights: TarwinRights.defaultCreated)!)
+      maximumRights: TarwinObjectRights.processObjectCeiling)!)
   let limits = JobLimits(
     processes: processLimit, threadsPerProcess: 2, handlesPerProcess: 32, footprint: 8192,
     cpuShare: 10, maxQos: 5, jetsamBand: 3, ioRank: 2, entitlements: .max,

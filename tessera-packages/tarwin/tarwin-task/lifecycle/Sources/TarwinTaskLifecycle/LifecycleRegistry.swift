@@ -659,7 +659,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
         return nil
       }
       gate.unlock()
-      return body(expectedProcess)
+      return unsafe body(expectedProcess)
     }
   }
 
@@ -777,7 +777,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     // the caller can legally observe; `admit` remains the serialization point
     // for any internal race.
     gate.lock()
-    let alreadyAdmitted = index.find(process.pointee.koid) != nil
+    let alreadyAdmitted = index.find(unsafe process.pointee.koid) != nil
     gate.unlock()
     if alreadyAdmitted { return .failure(.duplicate) }
 
@@ -1509,10 +1509,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   ) -> (accepted: Bool, token: LifecycleProcessToken)? {
     let space = unsafe tasks.pointee.space
     return unsafe space.pointee.reclaimer.domain.withRead(slot: machine.cpuSlot) { () -> (accepted: Bool, token: LifecycleProcessToken)? in
-      guard let target = terminationTarget(forKoid: koid) else { return nil }
+      guard let target = unsafe terminationTarget(forKoid: koid) else { return nil }
       let accepted = unsafe tasks.pointee.terminate(
         target.process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: machine)
-      return (accepted: accepted, token: target.token)
+      return (accepted: accepted, token: unsafe target.token)
     }
   }
 
@@ -1814,7 +1814,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   public mutating func drainStandingKicks<M: CallMachine>(
     tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M
   ) -> LifecycleStandingDrain {
-    drainStandingKicks(tasks: tasks, maximum: maximum, machine: machine) { _ in }
+    unsafe drainStandingKicks(tasks: tasks, maximum: maximum, machine: machine) { _ in }
   }
 
   /// Drain at most `maximum` queued job-footprint refusals. The worker first
@@ -1846,25 +1846,28 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     var result = LifecycleFootprintViolationDrain()
     while result.popped < maximum {
       guard let violation = unsafe takeFootprintViolation() else { break }
+      let violationToken = unsafe violation.token
+      let violationProcess = unsafe violation.process
+      let violationKoid = unsafe violation.koid
       result.popped += 1
       let space = unsafe tasks.pointee.space
       let accounting: LifecycleFootprintAccountingOutcome? = unsafe space.pointee.reclaimer.domain
         .withRead(slot: machine.cpuSlot) { () -> LifecycleFootprintAccountingOutcome? in
           gate.lock()
-          guard isLive(violation.token),
-            unsafe records[violation.token.slot].process == UInt(bitPattern: violation.process)
+          guard isLive(violationToken),
+            unsafe records[violationToken.slot].process == UInt(bitPattern: violationProcess)
           else {
             gate.unlock()
             return nil
           }
-          let total = unsafe records[violation.token.slot].footprint
-          let publication = unsafe records[violation.token.slot].footprintPublication
+          let total = unsafe records[violationToken.slot].footprint
+          let publication = unsafe records[violationToken.slot].footprintPublication
           gate.unlock()
-          let accepted = unsafe tasks.pointee.setFootprint(of: violation.process, to: total)
+          let accepted = unsafe tasks.pointee.setFootprint(of: violationProcess, to: total)
           observingAccounting?()
           gate.lock()
-          let stillLive = unsafe isLive(violation.token)
-          let current = unsafe records[violation.token.slot].footprintPublication == publication
+          let stillLive = isLive(violationToken)
+          let current = unsafe records[violationToken.slot].footprintPublication == publication
           gate.unlock()
           guard stillLive else {
             return LifecycleFootprintAccountingOutcome(kind: .missing, accepted: accepted)
@@ -1883,7 +1886,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
         result.resolved += 1
       case .accounted:
         if unsafe terminateForMemory(
-          violation.koid, reason: .footprintLimit, tasks: tasks, machine: machine)
+          violationKoid, reason: .footprintLimit, tasks: tasks, machine: machine)
         {
           result.terminationRequested += 1
         } else {
@@ -1895,7 +1898,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
         // entry no longer represents the process's current footprint. Requeue
         // one enforcement edge for the newest composition rather than letting
         // either acceptance or refusal of the older level decide death.
-        queueFootprintViolation(slot: violation.token.slot, generation: violation.token.generation)
+        queueFootprintViolation(slot: violationToken.slot, generation: violationToken.generation)
         result.superseded += 1
       case .missing:
         result.missing += 1

@@ -59,12 +59,12 @@ public struct LifecycleThreadControlCalls<C: ThreadControlContext>: CallProvider
       context.yieldNow()
       return CallResult()
     case .sleep(let deadline):
-      guard unsafe context.sleep(until: deadline) else { return Self.error(26) }
+      guard context.sleep(until: deadline) else { return Self.error(26) }
       return CallResult()
     case .tlsBase:
       return CallResult(first: context.tlsBase())
     case .setTlsBase(let base):
-      guard unsafe context.replaceTlsBase(base) else { return Self.error(1) }
+      guard context.replaceTlsBase(base) else { return Self.error(1) }
       return CallResult()
     }
   }

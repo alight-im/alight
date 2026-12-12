@@ -75,10 +75,10 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
     processStates: UnsafeMutableBufferPointer<ProcessCallState>,
     stamps stampStorage: UnsafeMutableBufferPointer<Atomic<UInt64>>
   ) {
-    guard processStates.baseAddress != nil, !processStates.isEmpty,
+    guard unsafe processStates.baseAddress != nil, !processStates.isEmpty,
       let stamps = unsafe ChannelSlab(stampStorage), stamps.count == processStates.count
     else { return nil }
-    self.processStates = processStates
+    unsafe self.processStates = processStates
     self.stamps = stamps
     for slot in 0..<stamps.count {
       stamps.initialize(slot, to: Atomic<UInt64>(0))
@@ -94,15 +94,15 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
   // process state is dereferenced here.
   @_semantics("tarwin.context.any")
   public func slot(of process: UnsafeMutablePointer<ProcessCallState>) -> Int? {
-    guard let base = processStates.baseAddress else { return nil }
-    let first = unsafe UInt(bitPattern: base)
+    guard let base = unsafe processStates.baseAddress else { return nil }
+    let first = UInt(bitPattern: base)
     let at = UInt(bitPattern: UnsafeRawPointer(process))
     let stride = UInt(MemoryLayout<ProcessCallState>.stride)
     guard stride != 0, at >= first else { return nil }
     let displacement = at - first
     guard displacement % stride == 0 else { return nil }
     let slot = displacement / stride
-    guard slot < UInt(processStates.count), slot <= UInt(Int.max) else { return nil }
+    guard unsafe slot < UInt(processStates.count), slot <= UInt(Int.max) else { return nil }
     return Int(slot)
   }
 
@@ -121,7 +121,7 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
   public func publish(
     process: UnsafeMutablePointer<ProcessCallState>, account: UInt64
   ) -> Bool {
-    guard let slot = slot(of: process) else { return false }
+    guard let slot = unsafe slot(of: process) else { return false }
     stamps[slot].store(account, ordering: .releasing)
     return true
   }
@@ -136,7 +136,7 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
   @_semantics("tarwin.context.any")
   @discardableResult
   public func withdraw(process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
-    guard let slot = slot(of: process) else { return 0 }
+    guard let slot = unsafe slot(of: process) else { return 0 }
     return stamps[slot].exchange(0, ordering: .acquiringAndReleasing)
   }
 
@@ -160,7 +160,7 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
   public func openAccount(
     for process: UnsafeMutablePointer<ProcessCallState>, in accounts: ChannelBufferAccounts
   ) -> UInt64? {
-    guard let slot = slot(of: process), slot < accounts.count else { return nil }
+    guard let slot = unsafe slot(of: process), slot < accounts.count else { return nil }
     precondition(
       stamps[slot].load(ordering: .acquiring) == 0,
       "process ring-polling buffer account opened twice")
@@ -184,7 +184,7 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
   public func closeAccount(
     for process: UnsafeMutablePointer<ProcessCallState>, in accounts: ChannelBufferAccounts
   ) -> Bool {
-    guard let slot = slot(of: process), slot < accounts.count else { return false }
+    guard let slot = unsafe slot(of: process), slot < accounts.count else { return false }
     let stamp = stamps[slot].exchange(0, ordering: .acquiringAndReleasing)
     guard stamp != 0 else { return false }
     accounts.close(stamp)
@@ -199,7 +199,7 @@ public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked S
   // state, so no second field can be read inconsistently.
   @_semantics("tarwin.context.any")
   public func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
-    guard let slot = slot(of: process) else { return 0 }
+    guard let slot = unsafe slot(of: process) else { return 0 }
     return stamps[slot].load(ordering: .acquiring)
   }
 }

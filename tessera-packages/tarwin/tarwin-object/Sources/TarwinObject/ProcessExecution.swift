@@ -684,7 +684,7 @@ public struct ProcessExecution: ~Copyable {
     if handles.contains(selfName) { return .installed(selfName) }
     handles.tighten(to: limits.handlesPerProcess)
     let result = unsafe handles.installCloseableBorrowed(
-      header, rights: TarwinRights.inspect | TarwinRights.setProperty)
+      header, rights: TarwinObjectRights.processCurrent)
     if case .installed(let name) = result { selfName = name }
     return result
   }
@@ -702,7 +702,7 @@ public struct ProcessExecution: ~Copyable {
     else { return .invalidHandle }
     if handles.contains(t.pointee.selfName) { return .installed(t.pointee.selfName) }
     handles.tighten(to: limits.handlesPerProcess)
-    let rights = TarwinRights.inspect | TarwinRights.setProperty | TarwinRights.manage
+    let rights = TarwinObjectRights.threadCurrent
     let result = unsafe handles.installBorrowed(t.pointee.header, rights: rights)
     if case .installed(let name) = result { t.pointee.selfName = name }
     return result

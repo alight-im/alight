@@ -55,6 +55,11 @@ public enum GpuSharedVirtualRefusal: Equatable, Error {
   case alreadyBound
   /// The memory manager has no free binding, or the IOMMU refused.
   case attachFailed
+  /// The function's shared-virtual features are not enabled for the exact
+  /// lease inside the consent. Without ATS there is no device translation
+  /// cache the retirement order can invalidate, and without PRI there is no
+  /// page-request channel the memory manager can service.
+  case deviceSvaNotEnabled
 }
 
 /// A shared-virtual GPU address space joined to the device's PASIDs and to
@@ -104,8 +109,17 @@ public struct GpuSharedVirtualSpace: ~Copyable {
   /// device may be given. `storage` holds pristine records, one for each
   /// range admitted at once, and is the space's until `retired`; the caller
   /// makes the records pristine again before another space is given them.
-  // Invariant: `hardware` is addressed only for the duration of the bind,
-  // through a pointer that does not leave it.
+  ///
+  /// `sharedVirtualEnablement` is the PCIe-mediated composition's pinned
+  /// evidence that the exact consenting lease completed ATS/PRI/PASID
+  /// enablement. When supplied, it is consulted twice: exact lease evidence
+  /// must exist before the domain's authority checks, and the domain's
+  /// selected PASID must fit the enabled width immediately before either
+  /// side of the install is touched. The optional nil form is only for a
+  /// translation-unit composition whose device model is not PCIe-mediated;
+  /// a PCIe root-complex composition never passes nil.
+  // Invariant: `hardware` and a non-nil gate are addressed only for the
+  // duration of the bind, through pointers that do not leave it.
   public init<H: GpuSharedVirtualHardware & ~Copyable>(
     process: ProcessKey, memorySpace: UInt64, consent: SvaConsentProof,
     validateLease: (GroupLease) -> Bool,
@@ -114,9 +128,20 @@ public struct GpuSharedVirtualSpace: ~Copyable {
     geometry: GpuAddressSpaceGeometry,
     storage: UnsafeMutableBufferPointer<GpuTranslationRecord>,
     domain: inout SvaDomain, bindings: borrowing SharedVirtualAddressingTable,
-    hardware: inout H
+    hardware: inout H,
+    sharedVirtualEnablement gate: UnsafePointer<SvaEnablementGate>? = nil
   ) throws(GpuSharedVirtualRefusal) {
     guard memorySpace != 0, consent.process == process.id else { throw .invalid }
+    // A PCIe function's completed ATS/PRI/PASID enablement is continuing
+    // admission evidence, not a capability the driver restates. As at the
+    // device kernel's gated bridge, absence or a lease mismatch is decided
+    // before the domain's authority order consumes consent evidence. The
+    // optional nil form exists only for a non-PCIe-mediated translation
+    // composition whose device model has no such feature gate.
+    if let gate = unsafe gate {
+      guard unsafe gate.pointee.evidence(forNode: consent.lease.node)?.lease == consent.lease
+      else { throw .deviceSvaNotEnabled }
+    }
     // The PASID the domain will choose: the address space is made first, so
     // that nothing is bound when its arguments are refused. The domain is
     // serialized by its caller, so no other binding can take it before the
@@ -144,6 +169,16 @@ public struct GpuSharedVirtualSpace: ~Copyable {
         validateLease: validateLease,
         validateConsent: validateConsent
       ) { pasid in
+        // Width admission is decided against the PASID the domain actually
+        // selected, immediately before either side of the install is
+        // touched. The precheck above only proves the exact lease has
+        // enablement evidence; this second consult proves the selected
+        // PASID fits the width that evidence admits.
+        if let gate = unsafe gate,
+          !(unsafe gate.pointee.admits(lease: consent.lease, pasid: pasid))
+        {
+          return false
+        }
         guard pasid == chosen,
           let record = bindings.bind(device: group, pasid: pasid, process: memorySpace)
         else { return false }
@@ -166,6 +201,7 @@ public struct GpuSharedVirtualSpace: ~Copyable {
       case .failure(.consentInvalid): throw .consentInvalid
       case .failure(.capacity): throw .capacity
       case .failure(.duplicateProcess): throw .alreadyBound
+      case .failure(.deviceSvaNotEnabled): throw .deviceSvaNotEnabled
       case .failure(.attachFailed), .success: throw .attachFailed
       }
     }

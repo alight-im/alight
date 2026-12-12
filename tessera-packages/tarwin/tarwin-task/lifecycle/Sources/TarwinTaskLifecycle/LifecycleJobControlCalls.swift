@@ -198,7 +198,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     }
 
     var ownerJob: UInt64 = 0
-    switch unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, _, _, _, _ in key.id }) {
+    switch context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, _, _, _, _ in key.id }) {
     case .invalidHandle: return Self.error(2)
     case .wrongType: return Self.error(3)
     case .accessDenied: return Self.error(4)
@@ -206,7 +206,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     }
 
     if number == TarwinCall.jobKill || number == TarwinCall.jobFreeze || number == TarwinCall.jobThaw {
-      switch unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, tree, _, kick, _ in
+      switch context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, tree, _, kick, _ in
         let transition: JobStateTransition
         switch number {
         case TarwinCall.jobKill:
@@ -227,9 +227,9 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
       }
     }
 
-    guard let request = unsafe decodeRequest(optionsAddress) else { return Self.error(1) }
+    guard let request = decodeRequest(optionsAddress) else { return Self.error(1) }
     if number == TarwinCall.jobSetPolicy {
-      switch unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, tree, _, kick, realtimeSerialization in
+      switch context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, tree, _, kick, realtimeSerialization in
         guard let ceiling = tree.policy(key),
           let limits = Self.normalizedLimits(for: request, inheriting: ceiling, creating: false)
         else { return LifecycleJobControlOutcome.loose }
@@ -251,7 +251,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
 
     guard let header = unsafe context.mintJob(ownerJob: ownerJob) else { return Self.error(30) }
     let additionalOccupiedBytes = context.additionalOccupiedJobMemory
-    let outcome = unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage) { key, tree, table, _, realtimeSerialization in
+    let outcome = context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage) { key, tree, table, _, realtimeSerialization in
       guard let ceiling = tree.policy(key),
         let limits = Self.normalizedLimits(for: request, inheriting: ceiling, creating: true)
       else { return LifecycleJobControlOutcome.loose }

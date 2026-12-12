@@ -262,7 +262,7 @@ public struct KernelServiceNotificationEdge<Platform: KernelSchedulerPlatform>: 
   ) -> Int? {
     guard let index = Int(exactly: cpu) else { return nil }
     return unsafe router.pointee.interrupt(on: index) {
-      _ = KernelServiceWorkBridge.runWork(
+      _ = unsafe KernelServiceWorkBridge.runWork(
         scheduler: scheduler, services: services, now: now, limit: limit,
         retire: retire, notify: { self.notify(cpu: $0) })
     }

@@ -39,7 +39,7 @@ public enum LifecycleExceptionRegisterProjection {
     x64FSBase: UInt64
   ) -> Bool {
     guard output.count == ExceptionRegisterSnapshotShape.wordCount(for: isa),
-      unsafe output.baseAddress != nil, let base = unsafe frame.baseAddress
+      unsafe (output.baseAddress != nil), let base = frame.baseAddress
     else { return false }
     let required: Int
     let alignment: Int
@@ -54,7 +54,7 @@ public enum LifecycleExceptionRegisterProjection {
       required = Rv64TrapLayout.allocationSize
       alignment = Rv64TrapLayout.alignment
     }
-    let frameAddress = unsafe UInt(bitPattern: base)
+    let frameAddress = UInt(bitPattern: base)
     guard frame.count >= required, frameAddress & UInt(alignment - 1) == 0
     else { return false }
     if isa == .x64, x64FSBase == 0 { return false }

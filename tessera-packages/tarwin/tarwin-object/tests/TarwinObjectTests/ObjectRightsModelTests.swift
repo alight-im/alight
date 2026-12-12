@@ -44,6 +44,64 @@ final class ObjectRightsModelTests: XCTestCase {
       expected)
     XCTAssertEqual(expected & TarwinRights.transfer, 0)
     XCTAssertEqual(expected & (TarwinRights.read | TarwinRights.write | TarwinRights.signal), 0)
+    XCTAssertEqual(
+      TarwinObjectRights.threadCurrent,
+      TarwinRights.inspect | TarwinRights.setProperty | TarwinRights.manage)
+    XCTAssertEqual(expected & TarwinObjectRights.threadCurrent, TarwinObjectRights.threadCurrent)
+  }
+
+  func testProcessCreationAndLaunchRightsAreTheExactCapabilityChain() {
+    let created =
+      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage
+      | TarwinRights.duplicate | TarwinRights.transfer
+    XCTAssertEqual(TarwinObjectRights.processCreated, created)
+    XCTAssertEqual(
+      TarwinObjectRights.processLaunched,
+      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage
+        | TarwinRights.duplicate)
+    XCTAssertEqual(TarwinObjectRights.processLaunched, created & ~TarwinRights.transfer)
+    XCTAssertEqual(
+      TarwinObjectRights.defaultCreatedRights(
+        kind: TarwinKind.process, nodeFilesystemRightsAllowed: true),
+      created)
+    XCTAssertEqual(
+      created & (TarwinRights.read | TarwinRights.write | TarwinRights.signal
+        | TarwinRights.setProperty), 0)
+    XCTAssertEqual(TarwinObjectRights.processObjectCeiling, created | TarwinRights.setProperty)
+    XCTAssertEqual(
+      TarwinObjectRights.processCurrent, TarwinRights.inspect | TarwinRights.setProperty)
+    XCTAssertEqual(
+      TarwinObjectRights.processObjectCeiling & TarwinObjectRights.processCurrent,
+      TarwinObjectRights.processCurrent)
+    XCTAssertEqual(
+      TarwinObjectRights.processObjectCeiling
+        & (TarwinRights.read | TarwinRights.write | TarwinRights.signal), 0)
+  }
+
+  func testJobCreationRightsUseTheGenericDefaultExactly() {
+    XCTAssertEqual(TarwinObjectRights.jobCreated, TarwinRights.defaultCreated)
+    XCTAssertEqual(
+      TarwinObjectRights.defaultCreatedRights(
+        kind: TarwinKind.job, nodeFilesystemRightsAllowed: false),
+      TarwinObjectRights.jobCreated)
+    XCTAssertEqual(
+      TarwinObjectRights.defaultCreatedRights(
+        kind: TarwinKind.job, nodeFilesystemRightsAllowed: true),
+      TarwinObjectRights.jobCreated)
+  }
+
+  func testWorkIntervalCreationRightsAreTheExactSchedulingGrant() {
+    let expected =
+      TarwinRights.duplicate | TarwinRights.transfer | TarwinRights.write
+      | TarwinRights.manage | TarwinRights.inspect
+    XCTAssertEqual(TarwinObjectRights.workIntervalCreated, expected)
+    XCTAssertEqual(
+      TarwinObjectRights.defaultCreatedRights(
+        kind: TarwinKind.workInterval, nodeFilesystemRightsAllowed: true),
+      expected)
+    XCTAssertEqual(
+      expected & (TarwinRights.wait | TarwinRights.read | TarwinRights.signal
+        | TarwinRights.setProperty), 0)
   }
 
   func testPresenceDefaultRightsNeverIncludeDuplicateOrTransfer() {

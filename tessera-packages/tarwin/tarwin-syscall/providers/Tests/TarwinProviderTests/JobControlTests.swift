@@ -38,7 +38,7 @@ private final class JobFixture: JobControlContext {
     members.initialize(repeating: JobMember())
     slab.initialize(repeating: 0)
     extra.initialize(
-      to: ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: TarwinRights.defaultCreated)!)
+      to: ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: TarwinObjectRights.jobCreated)!)
     var rootLimits = limits
     rootLimits.denials = denials
     guard let tree = JobTree(
@@ -48,7 +48,7 @@ private final class JobFixture: JobControlContext {
     guard let table = HandleTable(storage: cells, salt: 5) else { return nil }
     self.table = table
     guard case .installed(let name) = self.table.install(
-      UnsafePointer(extra), rights: TarwinRights.defaultCreated)
+      UnsafePointer(extra), rights: TarwinObjectRights.jobCreated)
     else { return nil }
     rootName = name
     (extra + 1).initialize(
@@ -82,7 +82,7 @@ private final class JobFixture: JobControlContext {
     (minted + mintUsed).initialize(
       to: ObjectHeader(
         source: source, ownerJob: ownerJob, kind: TarwinKind.job,
-        maximumRights: TarwinRights.defaultCreated)!)
+        maximumRights: TarwinObjectRights.jobCreated)!)
     mintUsed += 1
     return UnsafePointer(minted + mintUsed - 1)
   }
@@ -148,6 +148,16 @@ private final class JobFixture: JobControlContext {
     self.memory[4] = UInt64(flags)
     for i in 5..<8 { self.memory[i] = 0 }
   }
+  func rights(of name: UInt64) -> UInt64? {
+    switch table.reader.pinWithinEpoch(name, kind: TarwinKind.job, need: 0) {
+    case .found(let grant):
+      let rights = grant.rights
+      grant.drop { _ in }
+      return rights
+    default: return nil
+    }
+  }
+
   func childKey(of name: UInt64) -> JobKey? {
     switch table.reader.pinWithinEpoch(name, kind: TarwinKind.job, need: 0) {
     case .found(let grant):
@@ -241,6 +251,7 @@ final class JobControlTests: XCTestCase {
     let created = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
     XCTAssertEqual(created.status, 0)
     XCTAssertNotEqual(created.first, 0)
+    XCTAssertEqual(f.rights(of: created.first), TarwinObjectRights.jobCreated)
     guard let key = f.childKey(of: created.first), let policy = f.tree.policy(key) else {
       return XCTFail()
     }

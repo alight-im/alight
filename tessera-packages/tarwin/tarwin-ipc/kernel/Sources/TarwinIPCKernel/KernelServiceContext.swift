@@ -169,7 +169,7 @@ public struct KernelServiceAreas: @unchecked Sendable {
     guard threads.count > 0, pageBytes >= KernelServiceAreaLayout.endOffset,
       pageBytes % 8 == 0,
       pages.count % pageBytes == 0, pages.count / pageBytes == threads.count,
-      let base = unsafe pages.baseAddress,
+      let base = pages.baseAddress,
       UInt(bitPattern: base) % 8 == 0
     else { return nil }
     let byteBase = unsafe base.advanced(by: KernelServiceAreaLayout.messageBytesOffset)

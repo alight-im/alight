@@ -14,6 +14,18 @@ private func x64Entry(
   return word
 }
 
+private func rv64Entry(
+  address: UInt64, readable: Bool = false, writable: Bool = false, executable: Bool = false,
+  user: Bool = false
+) -> UInt64 {
+  var word = ((address >> 12) << 10) | 1
+  if readable { word |= 2 }
+  if writable { word |= 4 }
+  if executable { word |= 8 }
+  if user { word |= 16 }
+  return word
+}
+
 /// Section 25.2.1 over a kernel composition's protected translation tables:
 /// the memory manager can store an entry only through the protected-data
 /// gate, and the store is judged from the entry's exact hardware encoding.
@@ -241,6 +253,49 @@ final class KernelProtectedPageTableTests: XCTestCase {
       XCTAssertEqual(data.readPageTableEntry(1), oneGiB)
       XCTAssertFalse(port.interruptsMasked)
       XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
+  func testRv64ConstructionWidthEvidenceReachesTheProtocolEntryPoint() throws {
+    let width40 = try XCTUnwrap(Rv64PageTableAddressing(physicalAddressBits: 40))
+    let format = ProtectedPageTableFormat.rv64(
+      sv57: false, extendedSoftwareBits: false, addressing: width40)
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1, pageTableFormat: format))
+    let (port, data) = (fixture.port, fixture.data)
+    let firstAbove32Bit = rv64Entry(
+      address: 0x1_0000_0000, readable: true, user: true)
+    let firstAbove40Bit = rv64Entry(
+      address: UInt64(1) << 40, readable: true, user: true)
+    port.run(cpu: 0) {
+      // The machine format installed at construction is what the protocol
+      // entry point uses: a frame above the fail-closed 32-bit profile but
+      // inside the exact admitted 40-bit width is admitted without a
+      // per-write format override, while the first frame outside that width
+      // writes nothing.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: firstAbove32Bit, architecture: .rv64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(0), firstAbove32Bit)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: firstAbove40Bit, architecture: .rv64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(1), 0)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+
+    let baseFixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    baseFixture.port.run(cpu: 0) {
+      XCTAssertEqual(
+        baseFixture.data.writeProtectedPageTableEntry(
+          0, value: firstAbove32Bit, architecture: .rv64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(baseFixture.data.readPageTableEntry(0), 0)
     }
   }
 

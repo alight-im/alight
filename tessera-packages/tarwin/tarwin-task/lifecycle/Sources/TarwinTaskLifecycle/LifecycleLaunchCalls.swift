@@ -97,7 +97,7 @@ public struct LifecycleLaunchCalls<
       // launch-queue or table state. Prove them before resource authority is
       // consulted; the handle word itself remains opaque object-owner
       // evidence inside the valid shape.
-      guard case .valid = LaunchNextScalarContract.assess(
+      guard case .valid = unsafe LaunchNextScalarContract.assess(
         words: words, userRange: launchService.context.userRange)
       else {
         return CallResult(status: syscallStatus(1, 1))
@@ -108,7 +108,7 @@ public struct LifecycleLaunchCalls<
       // it at the composition edge before the service provider can interpret
       // any handle or claim any request. Type, rights, request existence and
       // handle movement remain the provider's object-owner work.
-      switch LaunchCompletionContract.assess(words: words) {
+      switch unsafe LaunchCompletionContract.assess(words: words) {
       case .valid: break
       case .refused: return CallResult(status: syscallStatus(1, 1))
       }

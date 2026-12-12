@@ -72,12 +72,12 @@ public struct LifecycleExceptionControlCalls<C: ExceptionControlContext>: CallPr
 
     switch scalar {
     case .bind(let resource, let subject, let channel):
-      return unsafe Self.map(
+      return Self.map(
         context.bindException(resource: resource, subject: subject, channel: channel))
     case .unbind(let resource, let subject):
-      return unsafe Self.map(context.unbindException(resource: resource, subject: subject))
+      return Self.map(context.unbindException(resource: resource, subject: subject))
     case .answer(let channel, let thread, let exchange, let response):
-      return unsafe Self.map(
+      return Self.map(
         context.answerException(
           channel: channel, thread: thread, exchange: exchange, response: response))
     }

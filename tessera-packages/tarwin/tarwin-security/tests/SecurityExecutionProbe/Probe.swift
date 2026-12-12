@@ -969,7 +969,16 @@ func protectedData(_ report: inout Report) {
     return
   }
   #elseif arch(riscv64)
-  let hardware = Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false)
+  // The probe composition deliberately uses the narrowest rv64 physical
+  // profile: every frame in its fixed low-memory layout is inside it, and
+  // the width exercises fail-closed evidence rather than implying the
+  // architectural PPN field is implemented.
+  guard
+    let hardware = Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false, physicalAddressBits: 32)
+  else {
+    report.check(suite, "alias-port", "built", false)
+    return
+  }
   #endif
   guard let frames = pinned.take(UInt64.self, 4), let slots = pinned.take(ProtectedAliasSlot.self, 1),
     let entry = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.aliasTable)),
@@ -1232,6 +1241,30 @@ func protectedData(_ report: inout Report) {
     executable: "overlay-execution-mark", entitled: "overlay-other-pages",
     overlap: "overlay-overlap-refused",
     after: "direct-store-after-overlay", removed: "overlay-removal")
+  #endif
+  #if arch(riscv64)
+  // Width evidence is exact rather than an architectural-field assumption:
+  // the minimum-width port names the last frame below 4 GiB, refuses the
+  // first frame at 4 GiB, and rejects malformed width evidence at
+  // construction. A composition admitting forty physical bits encodes that
+  // same frame. The expected low bits are V, R, W, A and D for a supervisor
+  // writable non-executable leaf.
+  let width40 = Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false, physicalAddressBits: 40)
+  let last32BitFrame = (UInt64(1) << 32) - 0x1000
+  let firstAbove32Bit = UInt64(1) << 32
+  let leafLowBits = UInt64(1) | 2 | 4 | 64 | 128
+  report.check(
+    suite, "alias-rv64-width", "exact",
+    hardware.writableLeaf(physical: last32BitFrame)
+      == ((last32BitFrame >> 12) << 10) | leafLowBits
+      && hardware.writableLeaf(physical: firstAbove32Bit) == 0
+      && width40?.writableLeaf(physical: firstAbove32Bit)
+        == ((firstAbove32Bit >> 12) << 10) | leafLowBits)
+  report.check(
+    suite, "alias-rv64-width-evidence", "refused",
+    width40 != nil
+      && Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false, physicalAddressBits: 31) == nil
+      && Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false, physicalAddressBits: 57) == nil)
   #endif
 }
 

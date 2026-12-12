@@ -96,7 +96,7 @@ public enum LifecycleArchitectureTrapComposition {
   // sixteen-byte alignment proof; all offsets are ArmTrapLayout words inside
   // the complete 864-byte entry allocation.
   @_semantics("tarwin.context.any")
-  private static func validAarch64Evidence(
+  @unsafe private static func validAarch64Evidence(
     frame: UnsafeRawBufferPointer,
     slot: ArmExceptionVectorSlot,
     syndrome: ArmExceptionSyndrome,
@@ -106,10 +106,11 @@ public enum LifecycleArchitectureTrapComposition {
     guard frame.count >= ArmTrapLayout.allocationSize, let base = frame.baseAddress,
       UInt(bitPattern: base) & 15 == 0
     else { return false }
-    return frameWord(frame, at: ArmTrapLayout.vectorSlotKind) == UInt64(slot.rawValue)
-      && frameWord(frame, at: ArmTrapLayout.faultAddress) == faultAddress
-      && frameWord(frame, at: ArmTrapLayout.esr) == syndrome.rawValue
-      && frameWord(frame, at: ArmTrapLayout.elr) == exceptionLink
+    return unsafe (
+      frameWord(frame, at: ArmTrapLayout.vectorSlotKind) == UInt64(slot.rawValue)
+        && frameWord(frame, at: ArmTrapLayout.faultAddress) == faultAddress
+        && frameWord(frame, at: ArmTrapLayout.esr) == syndrome.rawValue
+        && frameWord(frame, at: ArmTrapLayout.elr) == exceptionLink)
   }
 
   /// Prove the same scalar/frame binding for one x64 trap allocation.
@@ -117,7 +118,7 @@ public enum LifecycleArchitectureTrapComposition {
   // X64TrapLayout alignment proof; all offsets are public words inside the
   // complete allocation.
   @_semantics("tarwin.context.any")
-  private static func validX64Evidence(
+  @unsafe private static func validX64Evidence(
     frame: UnsafeRawBufferPointer,
     vector: UInt64,
     errorCode: UInt64,
@@ -129,12 +130,13 @@ public enum LifecycleArchitectureTrapComposition {
     guard frame.count >= X64TrapLayout.allocationSize, let base = frame.baseAddress,
       UInt(bitPattern: base) & UInt(X64TrapLayout.alignment - 1) == 0
     else { return false }
-    return frameWord(frame, at: X64TrapLayout.vector) == vector
-      && frameWord(frame, at: X64TrapLayout.error) == errorCode
-      && frameWord(frame, at: X64TrapLayout.cr2) == faultAddress
-      && frameWord(frame, at: X64TrapLayout.rip) == instructionPointer
-      && frameWord(frame, at: X64TrapLayout.fromUser) == (fromUser ? 1 : 0)
-      && frameWord(frame, at: X64TrapLayout.xfdError) == xfdError
+    return unsafe (
+      frameWord(frame, at: X64TrapLayout.vector) == vector
+        && frameWord(frame, at: X64TrapLayout.error) == errorCode
+        && frameWord(frame, at: X64TrapLayout.cr2) == faultAddress
+        && frameWord(frame, at: X64TrapLayout.rip) == instructionPointer
+        && frameWord(frame, at: X64TrapLayout.fromUser) == (fromUser ? 1 : 0)
+        && frameWord(frame, at: X64TrapLayout.xfdError) == xfdError)
   }
 
   /// Prove the same scalar/frame binding for one rv64 trap allocation.
@@ -142,7 +144,7 @@ public enum LifecycleArchitectureTrapComposition {
   // Rv64TrapLayout alignment proof; all offsets are public words inside the
   // complete allocation.
   @_semantics("tarwin.context.any")
-  private static func validRv64Evidence(
+  @unsafe private static func validRv64Evidence(
     frame: UnsafeRawBufferPointer,
     cause: RvTrapCause,
     trapValue: UInt64,
@@ -152,10 +154,11 @@ public enum LifecycleArchitectureTrapComposition {
     guard frame.count >= Rv64TrapLayout.allocationSize, let base = frame.baseAddress,
       UInt(bitPattern: base) & UInt(Rv64TrapLayout.alignment - 1) == 0
     else { return false }
-    return frameWord(frame, at: Rv64TrapLayout.scause) == cause.rawValue
-      && frameWord(frame, at: Rv64TrapLayout.stval) == trapValue
-      && frameWord(frame, at: Rv64TrapLayout.sepc) == exceptionPC
-      && frameWord(frame, at: Rv64TrapLayout.fromUser) == (fromUser ? 1 : 0)
+    return unsafe (
+      frameWord(frame, at: Rv64TrapLayout.scause) == cause.rawValue
+        && frameWord(frame, at: Rv64TrapLayout.stval) == trapValue
+        && frameWord(frame, at: Rv64TrapLayout.sepc) == exceptionPC
+        && frameWord(frame, at: Rv64TrapLayout.fromUser) == (fromUser ? 1 : 0))
   }
 
   /// Whether the aarch64 trap is in an instruction/data-abort class the
@@ -252,7 +255,7 @@ public enum LifecycleArchitectureTrapComposition {
     recordBackingCrashReport: (BackingFailureEvidence) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> Aarch64Outcome {
-    guard validAarch64Evidence(
+    guard unsafe validAarch64Evidence(
       frame: frame,
       slot: slot,
       syndrome: syndrome,
@@ -399,7 +402,7 @@ public enum LifecycleArchitectureTrapComposition {
     recordBackingCrashReport: (BackingFailureEvidence) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> X64Outcome {
-    guard validX64Evidence(
+    guard unsafe validX64Evidence(
       frame: frame,
       vector: vector,
       errorCode: errorCode,
@@ -558,7 +561,7 @@ public enum LifecycleArchitectureTrapComposition {
     recordBackingCrashReport: (BackingFailureEvidence) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> Rv64Outcome {
-    guard validRv64Evidence(
+    guard unsafe validRv64Evidence(
       frame: frame,
       cause: cause,
       trapValue: trapValue,

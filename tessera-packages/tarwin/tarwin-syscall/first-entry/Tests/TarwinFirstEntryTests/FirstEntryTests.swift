@@ -19,8 +19,11 @@ final class FirstEntryTests: XCTestCase {
     heads.initialize(
       to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 258)!)
     for (index, kind) in [TarwinKind.process, TarwinKind.channel, TarwinKind.channel].enumerated() {
+      let maximumRights: UInt64 =
+        kind == TarwinKind.process ? TarwinObjectRights.processObjectCeiling : 7
       (heads + index + 1).initialize(
-        to: ObjectHeader(source: ids, ownerJob: heads.pointee.koid, kind: kind, maximumRights: 7)!)
+        to: ObjectHeader(
+          source: ids, ownerJob: heads.pointee.koid, kind: kind, maximumRights: maximumRights)!)
     }
     let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 1)
     let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 1)

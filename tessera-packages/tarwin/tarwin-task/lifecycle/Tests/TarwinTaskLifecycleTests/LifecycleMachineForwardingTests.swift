@@ -167,13 +167,13 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
     _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
     to handler: UnsafePointer<ObjectHeader>
   ) -> Bool {
-    unsafe probe.offeredExceptions.append(
+    probe.offeredExceptions.append(
       (exchange, lane, UInt64(UInt(bitPattern: handler)), message.faultingAddress))
     return probe.offerOutcome
   }
 
   func recordCrash(_ message: borrowing ExceptionMessage) {
-    unsafe probe.crashRecords.append((message.cause, 0))
+    probe.crashRecords.append((message.cause, 0))
   }
 
   func recordCrash(
@@ -186,7 +186,7 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
   func sendCrashReport(
     _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
-    unsafe probe.crashReports.append((UInt64(UInt(bitPattern: reporter)), message.cause))
+    probe.crashReports.append((UInt64(UInt(bitPattern: reporter)), message.cause))
     return probe.crashReportOutcome
   }
 
@@ -221,7 +221,7 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
     _ evidence: borrowing MemoryErrorCrashEvidence,
     to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
-    unsafe probe.memoryErrorReports.append(
+    probe.memoryErrorReports.append(
       (UInt64(UInt(bitPattern: reporter)), evidence.threadKoid, evidence.processKoid,
        evidence.retiredPage))
     return probe.memoryErrorReportOutcome

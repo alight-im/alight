@@ -132,14 +132,14 @@ public struct LargeCallServiceCalls<
       return result
     case TarwinCall.channelCall:
       if unsafe words.count == 12 && words[10] != 0 {
-        var serialized = SerializedLargeChannelCallCaller(
+        let serialized = SerializedLargeChannelCallCaller(
           context: asynchronous, serialization: serialization)
         var provider = AsyncChannelCalls(context: serialized)
         let result = unsafe provider.invoke(number: number, words: words)
         asynchronous = provider.context.context
         return result
       }
-      var serialized = SerializedLargeBlockingChannelCallCaller(
+      let serialized = SerializedLargeBlockingChannelCallCaller(
         context: context, serialization: serialization)
       var provider = BlockingChannelCalls(context: serialized)
       let result = unsafe provider.invoke(number: number, words: words)

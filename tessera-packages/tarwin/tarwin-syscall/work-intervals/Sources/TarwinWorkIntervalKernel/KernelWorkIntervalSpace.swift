@@ -109,12 +109,11 @@ public enum WorkIntervalOutcome: Equatable, Sendable {
 @safe
 public struct KernelWorkIntervalSpace: ~Copyable, @unchecked Sendable {
   /// The rights of a new WorkInterval handle: `write` declares intervals,
-  /// `manage` changes the membership.
+  /// `manage` changes the membership. The exact mask is owned by the object
+  /// layer's central rights vocabulary so the object ceiling and initial
+  /// handle cannot drift apart.
   public static var intervalRights: UInt64 {
-    @_semantics("tarwin.context.any") get {
-      TarwinRights.duplicate | TarwinRights.transfer | TarwinRights.write | TarwinRights.manage
-        | TarwinRights.inspect
-    }
+    @_semantics("tarwin.context.any") get { TarwinObjectRights.workIntervalCreated }
   }
 
   public let objects: UnsafePointer<KernelObjectSpace>

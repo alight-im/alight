@@ -41,6 +41,108 @@ struct ProbeIommu: GpuSharedVirtualHardware {
   }
 }
 
+struct ProbeProcessTables {
+  let root: UInt64
+}
+
+struct ProbeSvaDomain {
+  let id: UInt16
+}
+
+struct ProbeSvaBinding {
+  let requester: UInt32
+}
+
+/// An inert translation unit used only to specialize the backend-neutral
+/// adapter's embedded code. It has no hardware state because the probe never
+/// runs; the real backends supply these operations in TarwinDevice.
+struct ProbeSvaTranslation: DmaTranslation, SvaTranslation {
+  typealias Domain = ProbeSvaDomain
+  typealias Binding = ProbeSvaBinding
+  typealias ProcessTables = ProbeProcessTables
+
+  var aperture: DeviceRange { DeviceRange(base: 4096, length: 1 << 32) }
+  var pageBytes: UInt64 { 4096 }
+  var domainLimit: UInt16 { 1 }
+  var deviceCaches: Bool { true }
+  var sharedContextInvalidationScope: SvaContextInvalidationScope { .domain }
+
+  mutating func makeDomain(id: UInt16) -> ProbeSvaDomain? { ProbeSvaDomain(id: id) }
+  mutating func bind(_ domain: borrowing ProbeSvaDomain, requester: UInt32, deviceCache: Bool)
+    -> ProbeSvaBinding?
+  { ProbeSvaBinding(requester: requester) }
+  mutating func activate(_ binding: inout ProbeSvaBinding) -> Bool { true }
+  mutating func retire(_ binding: inout ProbeSvaBinding) -> Bool { true }
+  mutating func leaf(_ domain: borrowing ProbeSvaDomain, iova: UInt64) -> DmaLeaf { .vacant }
+  mutating func mapPage(
+    _ domain: borrowing ProbeSvaDomain, iova: UInt64, frame: UInt64, access: DmaAccess,
+    memoryReadable: Bool
+  ) -> Bool { false }
+  mutating func detach(_ domain: borrowing ProbeSvaDomain, iova: UInt64, frame: UInt64) -> Bool {
+    false
+  }
+  mutating func drainDetached(_ domain: borrowing ProbeSvaDomain, iova: UInt64, frame: UInt64)
+    -> Bool
+  { false }
+  mutating func releaseDetached(_ domain: borrowing ProbeSvaDomain, iova: UInt64, frame: UInt64)
+    -> Bool
+  { false }
+  mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8) -> Bool {
+    true
+  }
+
+  func sharedPasidBits(of domain: borrowing ProbeSvaDomain) -> UInt8 { 8 }
+  mutating func installSharedContext(
+    _ domain: borrowing ProbeSvaDomain, pasid: UInt32, tables: ProbeProcessTables
+  ) -> SvaContextKey? {
+    pasid == 0 ? nil : SvaContextKey(addressSpace: tables.root)
+  }
+  mutating func detachSharedContext(_ domain: borrowing ProbeSvaDomain, pasid: UInt32) -> Bool {
+    true
+  }
+  mutating func invalidateSharedContext(
+    _ domain: borrowing ProbeSvaDomain, pasid: UInt32, key: SvaContextKey, requester: UInt32?
+  ) -> Bool { requester == nil }
+  mutating func invalidateSharedContextPage(
+    _ domain: borrowing ProbeSvaDomain, pasid: UInt32, key: SvaContextKey, address: UInt64
+  ) -> Bool { true }
+  mutating func invalidateSharedDeviceCache(
+    requester: UInt32, pasid: UInt32, address: UInt64, span: UInt8
+  ) -> Bool { true }
+  mutating func releaseSharedContext(_ domain: borrowing ProbeSvaDomain, pasid: UInt32) -> Bool {
+    true
+  }
+}
+
+struct ProbeDmaPins: DmaMemoryPins {
+  mutating func bytes(of memory: UnsafePointer<ObjectHeader>) -> UInt64? { nil }
+  mutating func pin(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> UInt64 { 0 }
+  mutating func frame(pin: UInt64, page: UInt64) -> UInt64? { nil }
+  mutating func unpin(_ pin: UInt64) -> Bool { false }
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool { false }
+  mutating func releasePeerConsent(_ consent: UInt64) -> Bool { false }
+  mutating func randomWord() -> UInt64? { nil }
+}
+
+struct ProbeSharedTables: GpuSharedProcessTableProvider {
+  typealias Tables = ProbeProcessTables
+  mutating func pinSharedProcessTables(of process: UInt64) -> ProbeProcessTables? {
+    ProbeProcessTables(root: process)
+  }
+  mutating func releaseSharedProcessTables(
+    of process: UInt64, tables: ProbeProcessTables
+  ) -> SvaCompletion { .complete }
+}
+
+struct ProbeSharedLane: GpuSharedVirtualDeviceLane {
+  mutating func stopSharedVirtualPageRequests(group: UInt64, pasid: UInt32) -> SvaCompletion {
+    .complete
+  }
+  mutating func drainSharedVirtualWrites(group: UInt64, pasid: UInt32) -> SvaCompletion {
+    .complete
+  }
+}
+
 struct ProbeConfig: SlotConfigSpace {
   func policy(offset: UInt32, width: UInt32) -> ConfigPolicy {
     ConfigPolicy(writable: 0, plainReadWrite: false)
@@ -175,8 +277,13 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine,
   func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {}
 }
 
+typealias ProbeIommuDma = IommuDma<ProbeSvaTranslation, ProbeDmaPins>
+typealias ProbeIommuAdapter = GpuIommuSharedVirtualHardware<
+  ProbeSvaTranslation, ProbeDmaPins, ProbeSharedTables, ProbeSharedLane
+>
+
 // Invariant: Every pointer is the caller's pinned, initialized storage.
-public func probe(
+func probe(
   graph: UnsafePointer<WaitDonation>,
   memory: UnsafePointer<MemoryComposition>,
   donation: FenceDonation,
@@ -186,7 +293,14 @@ public func probe(
   random: UnsafeMutablePointer<KernelRandom>,
   randomGate: UnsafePointer<KernelSpinLock>,
   object: UnsafePointer<ObjectHeader>,
-  lent: UnsafeMutablePointer<UInt8>
+  lent: UnsafeMutablePointer<UInt8>,
+  svaRecords: UnsafeMutableBufferPointer<IommuGroupRecord<ProbeSvaTranslation>>,
+  svaRequesters: UnsafeMutableBufferPointer<IommuRequesterRecord<ProbeSvaTranslation>>,
+  svaIndex: UnsafeMutableBufferPointer<Int32>,
+  svaKeys: IommuSvaKeys,
+  svaSlots: UnsafeMutableBufferPointer<GpuSharedProcessSlot<ProbeProcessTables>>,
+  svaTables: UnsafeMutablePointer<ProbeSharedTables>,
+  svaLane: UnsafeMutablePointer<ProbeSharedLane>
 ) -> UInt32 {
   let invalidation = GpuSharedVirtualInvalidation(entries: entries)
   let machine = ProbeMachine(
@@ -214,6 +328,26 @@ public func probe(
     machine.unpinFenceWord(pin)
   case .refused(let code):
     status &+= code
+  }
+  if let domains = IommuDomains(
+    records: svaRecords, requesters: svaRequesters, index: svaIndex)
+  {
+    var dma = ProbeIommuDma(
+      domains: domains, unit: ProbeSvaTranslation(), pins: ProbeDmaPins())
+    withUnsafeMutablePointer(to: &dma) { dma in
+      if var adapter = ProbeIommuAdapter(
+        lease: GroupLease(node: 1, group: 7, process: 1, epoch: 1),
+        dma: dma, keys: svaKeys, tables: svaTables, lane: svaLane, slots: svaSlots)
+      {
+        if !adapter.attach(group: 7, pasid: 1, process: 0x1000) { status &+= 8 }
+        if adapter.retire(.stoppingRequests, group: 7, pasid: 1) != .complete { status &+= 16 }
+        if !adapter.invalidateRange(group: 7, pasid: 1, base: 0, size: 4096) { status &+= 32 }
+      } else {
+        status &+= 64
+      }
+    }
+  } else {
+    status &+= 128
   }
   return status
 }

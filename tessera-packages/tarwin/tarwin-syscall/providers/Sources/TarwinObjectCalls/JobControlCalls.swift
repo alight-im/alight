@@ -267,7 +267,7 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
         additionalOccupiedBytes: additionalOccupiedBytes)
       realtimeSerialization.unlock()
       guard let child = createdKey else { return .noSlots }
-      switch unsafe table.install(header, rights: TarwinRights.defaultCreated) {
+      switch unsafe table.install(header, rights: TarwinObjectRights.jobCreated) {
       case .installed(let name): return .installed(name)
       default:
         realtimeSerialization.lock()

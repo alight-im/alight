@@ -569,9 +569,9 @@ public struct KernelEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
   @_semantics("tarwin.context.any")
   public mutating func makePair(for process: UInt64) -> (child: End, peer: End)? {
     guard let state = unsafe processes.pointee.process(process) else { return nil }
-    if let ringPollAccounts, ringPollAccounts.bufferAccount(for: state) == 0 {
+    if let ringPollAccounts, unsafe ringPollAccounts.bufferAccount(for: state) == 0 {
       guard let accounts = unsafe channels.pointee.accounts,
-        ringPollAccounts.openAccount(for: state, in: accounts) != nil
+        unsafe ringPollAccounts.openAccount(for: state, in: accounts) != nil
       else { return nil }
     }
     let ownerJob = unsafe state.pointee.job

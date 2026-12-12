@@ -291,7 +291,7 @@ public struct BootStartupChannelWrite<Owner: StartupChannelWriteOwner>: StartupW
       reservation.byteCount == bytes.count && reservation.handleCount == handles.count,
       "startup publication shape differs from its reservation")
     var names = reservation.names
-    let result = unsafe withUnsafeMutableBytes(of: &names) { raw in
+    let result = withUnsafeMutableBytes(of: &names) { raw in
       let stagedNames = unsafe UnsafeBufferPointer(
         start: raw.baseAddress?.assumingMemoryBound(to: UInt64.self),
         count: reservation.staged)

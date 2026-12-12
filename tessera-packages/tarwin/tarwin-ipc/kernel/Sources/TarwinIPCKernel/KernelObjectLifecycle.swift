@@ -263,7 +263,7 @@ public struct KernelObjectLifecycle {
     guard let ringPollAccounts, let accounts = unsafe channels.pointee.accounts else {
       return nil
     }
-    return ringPollAccounts.openAccount(for: process, in: accounts)
+    return unsafe ringPollAccounts.openAccount(for: process, in: accounts)
   }
 
   /// The currently published channel-buffer account stamp of `process`, zero
@@ -278,7 +278,7 @@ public struct KernelObjectLifecycle {
     for process: UnsafeMutablePointer<ProcessCallState>
   ) -> UInt64 {
     guard let ringPollAccounts else { return 0 }
-    return ringPollAccounts.bufferAccount(for: process)
+    return unsafe ringPollAccounts.bufferAccount(for: process)
   }
 
   /// Withdraw and close the process's channel-buffer account publication.
@@ -298,7 +298,7 @@ public struct KernelObjectLifecycle {
     guard let ringPollAccounts, let accounts = unsafe channels.pointee.accounts else {
       return false
     }
-    return ringPollAccounts.closeAccount(for: process, in: accounts)
+    return unsafe ringPollAccounts.closeAccount(for: process, in: accounts)
   }
 
   /// The IPC half of `CallMachine.terminated`: while the boot window is
@@ -368,9 +368,9 @@ public struct KernelObjectLifecycle {
     bootDeathReport report: UnsafeMutableBufferPointer<UInt8>? = nil,
     bootServiceDeath outcome: UnsafeMutablePointer<BootServiceDeathOutcome>? = nil
   ) -> RingPollRevocation? {
-    _ = closeProcessBufferAccount(for: state)
+    _ = unsafe closeProcessBufferAccount(for: state)
     let process = unsafe state.pointee.koid
-    return processTerminated(
+    return unsafe processTerminated(
       process: process, machine: machine,
       bootDeathReport: report, bootServiceDeath: outcome)
   }

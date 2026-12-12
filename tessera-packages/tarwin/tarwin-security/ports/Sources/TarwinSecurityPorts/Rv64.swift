@@ -12,11 +12,20 @@
     private let cpus: CPUs
     private let mask = Rv64InterruptEnableMask()
     private let sv57: Bool
+    private let physicalAddressBits: UInt8
 
-    /// `sv57` is the machine's translation mode.
-    public init(cpus: CPUs, sv57: Bool) {
+    /// `sv57` is the machine's translation mode and `physicalAddressBits`
+    /// the width this composition has proved it may encode, never wider than
+    /// the narrowest implemented width of the harts this port serves. The
+    /// width is machine evidence in Tarwin's inclusive 32...56-bit rv64
+    /// range, not an assumption from the architectural PPN field. Nil for
+    /// malformed evidence: an alias port that cannot encode its frames
+    /// exactly must not exist.
+    public init?(cpus: CPUs, sv57: Bool, physicalAddressBits: UInt8) {
+      guard physicalAddressBits >= 32, physicalAddressBits <= 56 else { return nil }
       self.cpus = cpus
       self.sv57 = sv57
+      self.physicalAddressBits = physicalAddressBits
     }
 
     public var cpuCount: Int { cpus.cpuCount }
@@ -25,14 +34,20 @@
     public func restoreInterrupts(_ state: UInt64) { mask.restoreInterrupts(state) }
     public func spinPause() { rv64SpinPause() }
 
-    /// Zero, an invalid entry, when the frame is not one the page-table
-    /// entry's physical field can name. The field is the same width in
-    /// every translation mode — Sv48 and Sv57 differ in walk depth, not in
-    /// leaf encoding — so the mode evidence the constructor carries decides
-    /// only the invalidation form, and the architecture package's leaf
-    /// constructor alone judges the frame.
+    /// Zero, an invalid entry, when the frame is not wholly representable in
+    /// the composition's proved physical width or in the page-table entry's
+    /// architectural physical field. The field is the same width in every
+    /// translation mode — Sv48 and Sv57 differ in walk depth, not in leaf
+    /// encoding — but bits above the implemented width are reserved rather
+    /// than spare address space, and bits outside a deliberately narrower
+    /// composition profile are not memory the owner named. A writable leaf
+    /// that crosses the end of the admitted width would give its tail an
+    /// address outside that ownership, so the complete 4 KiB extent is
+    /// proved before the leaf is encoded.
     public func writableLeaf(physical: UInt64) -> UInt64 {
-      rvKernelPage(physical, write: true, execute: false)
+      let limit = UInt64(1) << UInt64(physicalAddressBits)
+      guard physical < limit, UInt64(4_096) <= limit - physical else { return 0 }
+      return rvKernelPage(physical, write: true, execute: false)
     }
 
     // Invariant (both fences): `address` is this hart's alias page, a

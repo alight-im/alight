@@ -110,6 +110,57 @@ public struct X64PageTableAddressing: Equatable, Sendable {
   }
 }
 
+/// rv64 physical-address geometry for page-table entries.
+///
+/// Sv48 and Sv57 use the same architectural 44-bit PPN field, but a hart may
+/// implement fewer than the field's 56 bits of physical address space. Bits
+/// above the implemented width are reserved rather than spare address space.
+/// The width is composition-proved machine evidence: it is normally the
+/// narrowest implemented width of the machine's harts, may be narrower as a
+/// deliberate fail-closed physical-memory profile, and must never be wider
+/// than the implementation. Without that evidence validation cannot
+/// distinguish a representable high frame from a word whose upper PPN bits
+/// the walker will fault on or interpret as malformed state.
+public struct Rv64PageTableAddressing: Equatable, Sendable {
+  /// Proved physical-address bits, machine-wide. Heterogeneous harts use the
+  /// narrowest implemented width rather than the widest discovered anywhere,
+  /// and a composition may deliberately admit a narrower memory profile.
+  /// Tarwin's rv64 machine profile admits widths from 32 through the
+  /// architectural 56-bit PPN range.
+  public let physicalAddressBits: UInt8
+
+  private init(uncheckedPhysicalAddressBits physicalAddressBits: UInt8) {
+    self.physicalAddressBits = physicalAddressBits
+  }
+
+  /// The narrowest profile. With no machine width evidence this is the
+  /// fail-closed geometry: translations at or above 4 GiB are refused rather
+  /// than assumed representable.
+  public static let minimum = Self(uncheckedPhysicalAddressBits: 32)
+
+  /// The architectural maximum width of the Sv48/Sv57 PPN field. This
+  /// constant only names a geometry; it is valid evidence only when the
+  /// machine really implements all 56 physical-address bits.
+  public static let architecturalMaximum = Self(uncheckedPhysicalAddressBits: 56)
+
+  /// Exact machine evidence for an admitted rv64 physical-address width.
+  public init?(physicalAddressBits: UInt8) {
+    guard physicalAddressBits >= 32, physicalAddressBits <= 56 else { return nil }
+    self.physicalAddressBits = physicalAddressBits
+  }
+
+  /// Whether the whole physically contiguous extent is inside the evidenced
+  /// address space. A naturally aligned large or NAPOT leaf may not cross the
+  /// top of the admitted width: missing upper PPN bits are reserved, and even
+  /// representable bits outside a deliberately narrower composition profile
+  /// are not memory the owner described.
+  func extentRepresentable(physicalAddress: UInt64, byteCount: UInt64) -> Bool {
+    let limit = UInt64(1) << UInt64(physicalAddressBits)
+    return byteCount != 0 && physicalAddress < limit
+      && byteCount <= limit - physicalAddress
+  }
+}
+
 /// The active translation format for whose entries a write is being checked.
 ///
 /// The format is machine evidence, not a caller preference. A table built for
@@ -125,9 +176,9 @@ public struct X64PageTableAddressing: Equatable, Sendable {
 /// not pass a format receive the unconditional base profile: aarch64 48-bit
 /// descriptors with direct permissions, x64 four-level paging without 1 GiB
 /// leaves and with only 32-bit unencrypted physical addressing, and Sv48
-/// without extended software bits. Omitting evidence
-/// therefore fails closed for a format or feature that has not been proved,
-/// never open.
+/// without extended software bits and with only 32-bit physical addressing.
+/// Omitting evidence therefore fails closed for a format or feature that has
+/// not been proved, never open.
 public struct ProtectedPageTableFormat: Equatable, Sendable {
   public let architecture: CpuArchitecture
   let aarch64LPA2: Bool
@@ -145,6 +196,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let x64ProtectedSupervisorKey: UInt8
   let rv64Sv57: Bool
   let rv64ExtendedSoftwareBits: Bool
+  let rv64Addressing: Rv64PageTableAddressing
 
   private init(
     architecture: CpuArchitecture, aarch64LPA2: Bool = false,
@@ -157,7 +209,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
     x64UserProtectionKeys: Bool = false, x64SupervisorProtectionKeys: Bool = false,
     x64ProtectedSupervisorKey: UInt8 = 0,
-    rv64Sv57: Bool = false, rv64ExtendedSoftwareBits: Bool = false
+    rv64Sv57: Bool = false, rv64ExtendedSoftwareBits: Bool = false,
+    rv64Addressing: Rv64PageTableAddressing = .minimum
   ) {
     self.architecture = architecture
     self.aarch64LPA2 = aarch64LPA2
@@ -175,6 +228,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.x64ProtectedSupervisorKey = x64ProtectedSupervisorKey
     self.rv64Sv57 = rv64Sv57
     self.rv64ExtendedSoftwareBits = rv64ExtendedSoftwareBits
+    self.rv64Addressing = rv64Addressing
   }
 
   /// AArch64 stage-one 16 KiB-granule descriptors. `lpa2` is exact
@@ -238,12 +292,18 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// RISC-V first-stage paging. `sv57` is exact evidence that the active SATP
   /// mode is Sv57 rather than Sv48. `extendedSoftwareBits` is machine-wide
   /// Svrsw60t59b evidence; without it PTE bits 60:59 remain nonzero-reserved.
-  /// Svpbmt, Svnapot and Zicfiss are mandatory Tarwin rv64 features and are
-  /// therefore part of both profiles rather than optional inputs.
-  public static func rv64(sv57: Bool, extendedSoftwareBits: Bool) -> Self {
+  /// `addressing` is exact machine-wide evidence for the admitted
+  /// physical-address width; its conservative default is the 32-bit minimum
+  /// rather than the architectural PPN field's full 56-bit span. Svpbmt,
+  /// Svnapot and Zicfiss are mandatory Tarwin rv64 features and are therefore
+  /// part of both profiles rather than optional inputs.
+  public static func rv64(
+    sv57: Bool, extendedSoftwareBits: Bool,
+    addressing: Rv64PageTableAddressing = .minimum
+  ) -> Self {
     Self(
       architecture: .rv64, rv64Sv57: sv57,
-      rv64ExtendedSoftwareBits: extendedSoftwareBits)
+      rv64ExtendedSoftwareBits: extendedSoftwareBits, rv64Addressing: addressing)
   }
 
   static func base(for architecture: CpuArchitecture) -> Self {
@@ -786,13 +846,17 @@ private func decodeRV64(
   let frame = (word >> 10) & 0x0000_0FFF_FFFF_FFFF
   if !readable && !writable && !executable {
     // A pointer to the next level: the last level cannot hold one, and the
-    // user, accessed, dirty, memory-type, metadata, software and contiguous
-    // bits are reserved or have no owner in a branch entry. Tarwin's RSW
+    // user, global, accessed, dirty, memory-type, metadata, software and
+    // contiguous bits are reserved or have no owner in a branch entry. Tarwin's RSW
     // dirty-tracking marker is leaf ownership evidence only.
-    guard depth > 0, !user, !bit(word, 6), !bit(word, 7), memoryType == 0,
-      extendedMetadata == 0, !contiguous, word & 0x300 == 0
+    guard depth > 0, !user, !bit(word, 5), !bit(word, 6), !bit(word, 7),
+      memoryType == 0, extendedMetadata == 0, !contiguous, word & 0x300 == 0
     else { return nil }
-    return .table(physicalAddress: frame << 12)
+    let tableAddress = frame << 12
+    guard format.rv64Addressing.extentRepresentable(
+      physicalAddress: tableAddress, byteCount: pageTableByteCount(.rv64))
+    else { return nil }
+    return .table(physicalAddress: tableAddress)
   }
   if writable && !readable {
     // Zicfiss gives the W-without-R final-level encoding to shadow-stack
@@ -844,11 +908,20 @@ private func decodeRV64(
     guard user, readable, !executable, !bit(word, 5), memoryType != 2
     else { return nil }
   }
+  let physicalAddress = base << 12
+  // The PPN field is an architectural container, not proof of implemented
+  // physical space. Both small and naturally aligned large/NAPOT extents must
+  // fit completely inside the evidenced admitted width; otherwise publishing
+  // the word would make the walker fault on reserved high PPN evidence or
+  // give the extent a tail outside the memory owner's physical vocabulary.
+  guard format.rv64Addressing.extentRepresentable(
+    physicalAddress: physicalAddress, byteCount: byteCount)
+  else { return nil }
   // Supervisor mode never executes a user page; user mode reaches only
   // user pages.
   return .leaf(
     PageTableLeaf(
-      physicalAddress: base << 12, byteCount: byteCount, writable: writable,
+      physicalAddress: physicalAddress, byteCount: byteCount, writable: writable,
       userAccessible: user, userExecutable: user && executable,
       kernelExecutable: !user && executable, memoryAttribute: UInt8(memoryType),
       global: bit(word, 5), controlFlowWritable: controlFlowWritable))

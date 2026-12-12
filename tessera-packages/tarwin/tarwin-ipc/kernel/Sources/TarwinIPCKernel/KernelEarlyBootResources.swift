@@ -33,7 +33,7 @@ public enum KernelEarlyBootResourceEvidence {
     guard objects.count == count, names.count == count, output.count == count,
       directory.isSealed
     else { return false }
-    let base = unsafe objects.baseAddress!
+    let base = objects.baseAddress!
     for index in 0..<count {
       let object = unsafe base.advanced(by: index)
       let name = unsafe names[index]

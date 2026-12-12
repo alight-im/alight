@@ -309,13 +309,13 @@ final class SharedVirtualSpaceTests: XCTestCase {
       do {
         _ = try host.open(client, consent: stale, liveLease: replacementLease)
         XCTFail("a stale lease was admitted at capacity")
-      } catch { XCTAssertEqual(error, .leaseNotLive) }
+      } catch { XCTAssertEqual(error as? GpuSharedVirtualRefusal, .leaseNotLive) }
       let presented = host.consent(process: client.id)
       let managerCopy = host.consent(process: client.id)
       do {
         _ = try host.open(client, consent: presented, validConsent: managerCopy)
         XCTFail("a forged consent was admitted at capacity")
-      } catch { XCTAssertEqual(error, .consentInvalid) }
+      } catch { XCTAssertEqual(error as? GpuSharedVirtualRefusal, .consentInvalid) }
       XCTAssertNil(host.domain.pointee.binding(forProcess: client.id))
       XCTAssertTrue(host.iommu.steps.isEmpty)
     }
