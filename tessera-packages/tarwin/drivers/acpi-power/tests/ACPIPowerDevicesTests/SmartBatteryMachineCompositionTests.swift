@@ -5,6 +5,15 @@ import Synchronization
 import TarwinDeviceKit
 import XCTest
 
+private let hostA = "\\_SB.PCI0.EC0.SMB0"
+private let hostB = "\\_SB.PCI0.EC1.SMB1"
+
+private func smartBatteryTargets() -> SmartBatteryPowerTargets {
+  SmartBatteryPowerTargets(
+    batteryPathsBySlot: [1: "\\_SB.BAT0", 2: "\\_SB.BAT1"], chargerPath: "\\_SB.AC0"
+  ) { _, _ in }
+}
+
 /// The machine-level composition: exact per-host attachment, replacement
 /// and detachment of smart-battery power compositions keyed by host path.
 final class SmartBatteryMachineCompositionTests: XCTestCase {
@@ -62,11 +71,33 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
       case removed(String)
     }
 
-    var endpoints: [String: any EmbeddedControllerSMBusEndpoint] = [:]
+    private struct EndpointState: Sendable {
+      var byHost: [String: any EmbeddedControllerSMBusEndpoint] = [:]
+      var loseAfterLookup = false
+    }
+
+    private let endpointState = Mutex(EndpointState())
     private let recorded = Mutex<[Event]>([])
 
+    func setEndpoint(_ endpoint: any EmbeddedControllerSMBusEndpoint, hostPath: String) {
+      endpointState.withLock { $0.byHost[hostPath] = endpoint }
+    }
+    func removeEndpoint(hostPath: String) {
+      endpointState.withLock { $0.byHost[hostPath] = nil }
+    }
+    func loseEndpointAfterLookup() {
+      endpointState.withLock { $0.loseAfterLookup = true }
+    }
+
     func smbusEndpoint(hostPath: String) -> (any EmbeddedControllerSMBusEndpoint)? {
-      endpoints[hostPath]
+      endpointState.withLock { state in
+        let endpoint = state.byHost[hostPath]
+        if state.loseAfterLookup {
+          state.loseAfterLookup = false
+          state.byHost[hostPath] = nil
+        }
+        return endpoint
+      }
     }
     func routeSmartBatteryAlarms(hostPath: String, bridge: SmartBatteryAlarmBridge) {
       recorded.withLock { $0.append(.routed(hostPath)) }
@@ -92,18 +123,20 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
     ])
   }
 
-  private let hostA = "\\_SB.PCI0.EC0.SMB0"
-  private let hostB = "\\_SB.PCI0.EC1.SMB1"
-
-  private func targets() -> SmartBatteryPowerTargets {
-    SmartBatteryPowerTargets(
-      batteryPathsBySlot: [1: "\\_SB.BAT0", 2: "\\_SB.BAT1"], chargerPath: "\\_SB.AC0"
-    ) { _, _ in }
-  }
-
   func testHostWithoutTopologyAttachesAsNoComposition() throws {
     let runtime = MachineRuntime()
-    runtime.endpoints[hostA] = fixtureEndpoint()
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { _ in nil }
+
+    let composition = try machine.attach(hostPath: hostA)
+
+    XCTAssertNil(composition)
+    XCTAssertTrue(machine.hostPaths.isEmpty)
+    XCTAssertTrue(runtime.events.isEmpty)
+  }
+
+  func testHostWithoutTopologyAttachesAsNoCompositionEvenWithoutAnEndpoint() throws {
+    let runtime = MachineRuntime()
     let machine = SmartBatteryMachineComposition(runtime: runtime) { _ in nil }
 
     let composition = try machine.attach(hostPath: hostA)
@@ -115,8 +148,8 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
 
   func testHostWithoutEndpointThrowsBeforeTouchingRouting() {
     let runtime = MachineRuntime()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] path in
-      path == hostA ? SmartBatteryHostTopology(targets: targets()) : nil
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
+      path == hostA ? SmartBatteryHostTopology(targets: smartBatteryTargets()) : nil
     }
 
     XCTAssertThrowsError(try machine.attach(hostPath: hostA)) { error in
@@ -130,9 +163,9 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
   func testAttachInventoriesAndRoutesExactlyOneHost() throws {
     let runtime = MachineRuntime()
     let endpoint = fixtureEndpoint()
-    runtime.endpoints[hostA] = endpoint
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] path in
-      path == hostA ? SmartBatteryHostTopology(targets: targets()) : nil
+    runtime.setEndpoint(endpoint, hostPath: hostA)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
+      path == hostA ? SmartBatteryHostTopology(targets: smartBatteryTargets()) : nil
     }
 
     let composition = try machine.attach(hostPath: hostA)
@@ -146,9 +179,9 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
 
   func testReattachRetiresThePreviousCompositionBeforeRoutingTheReplacement() throws {
     let runtime = MachineRuntime()
-    runtime.endpoints[hostA] = fixtureEndpoint()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] path in
-      path == hostA ? SmartBatteryHostTopology(targets: targets()) : nil
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
+      path == hostA ? SmartBatteryHostTopology(targets: smartBatteryTargets()) : nil
     }
 
     let first = try machine.attach(hostPath: hostA)
@@ -163,13 +196,13 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
 
   func testFailedReattachLeavesTheLiveCompositionUntouched() throws {
     let runtime = MachineRuntime()
-    runtime.endpoints[hostA] = fixtureEndpoint()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] path in
-      path == hostA ? SmartBatteryHostTopology(targets: targets()) : nil
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
+      path == hostA ? SmartBatteryHostTopology(targets: smartBatteryTargets()) : nil
     }
 
     let first = try machine.attach(hostPath: hostA)
-    runtime.endpoints.removeValue(forKey: hostA)
+    runtime.removeEndpoint(hostPath: hostA)
 
     XCTAssertThrowsError(try machine.attach(hostPath: hostA)) { error in
       XCTAssertEqual(
@@ -179,11 +212,29 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
     XCTAssertEqual(runtime.events, [.routed(hostA)])
   }
 
+  func testEndpointLostDuringReattachRetiresTheOldCompositionExactly() throws {
+    let runtime = MachineRuntime()
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
+      path == hostA ? SmartBatteryHostTopology(targets: smartBatteryTargets()) : nil
+    }
+
+    try machine.attach(hostPath: hostA)
+    runtime.loseEndpointAfterLookup()
+
+    XCTAssertThrowsError(try machine.attach(hostPath: hostA)) { error in
+      XCTAssertEqual(
+        error as? SmartBatteryPowerCompositionError, .endpointUnavailable(hostA))
+    }
+    XCTAssertNil(machine.composition(hostPath: hostA))
+    XCTAssertEqual(runtime.events, [.routed(hostA), .removed(hostA)])
+  }
+
   func testDetachRemovesExactlyTheHostCompositionOnce() throws {
     let runtime = MachineRuntime()
-    runtime.endpoints[hostA] = fixtureEndpoint()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] path in
-      path == hostA ? SmartBatteryHostTopology(targets: targets()) : nil
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
+      path == hostA ? SmartBatteryHostTopology(targets: smartBatteryTargets()) : nil
     }
 
     try machine.attach(hostPath: hostA)
@@ -206,10 +257,10 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
 
   func testTwoHostsAreIndependentCompositions() throws {
     let runtime = MachineRuntime()
-    runtime.endpoints[hostA] = fixtureEndpoint()
-    runtime.endpoints[hostB] = fixtureEndpoint()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] _ in
-      SmartBatteryHostTopology(targets: targets())
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostB)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { _ in
+      SmartBatteryHostTopology(targets: smartBatteryTargets())
     }
 
     try machine.attach(hostPath: hostA)
@@ -223,10 +274,10 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
 
   func testDetachAllRetiresEveryCompositionInPathOrder() throws {
     let runtime = MachineRuntime()
-    runtime.endpoints[hostA] = fixtureEndpoint()
-    runtime.endpoints[hostB] = fixtureEndpoint()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] _ in
-      SmartBatteryHostTopology(targets: targets())
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostA)
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostB)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { _ in
+      SmartBatteryHostTopology(targets: smartBatteryTargets())
     }
 
     try machine.attach(hostPath: hostB)
@@ -242,14 +293,14 @@ final class SmartBatteryMachineCompositionTests: XCTestCase {
   func testPacketErrorCheckingAndControlLocationPropagatePerHost() throws {
     let runtime = MachineRuntime()
     let endpoint = fixtureEndpoint()
-    runtime.endpoints[hostA] = endpoint
-    runtime.endpoints[hostB] = fixtureEndpoint()
-    let machine = SmartBatteryMachineComposition(runtime: runtime) { [self] path in
+    runtime.setEndpoint(endpoint, hostPath: hostA)
+    runtime.setEndpoint(fixtureEndpoint(), hostPath: hostB)
+    let machine = SmartBatteryMachineComposition(runtime: runtime) { path in
       if path == hostA {
         return SmartBatteryHostTopology(
-          targets: targets(), usesPacketErrorChecking: true)
+          targets: smartBatteryTargets(), usesPacketErrorChecking: true)
       }
-      return SmartBatteryHostTopology(targets: targets())
+      return SmartBatteryHostTopology(targets: smartBatteryTargets())
     }
 
     try machine.attach(hostPath: hostA)

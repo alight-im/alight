@@ -933,6 +933,29 @@ final class LoopbackQueueStore {
   }
 }
 
+/// Hosted memory owner of the pump's UDP/IPv6 fragmentation scratch
+/// (decision NET-180). Kernel composition measures the two fixed packet
+/// extents beside the pump; this owner retains them while hosted
+/// composition uses the same bounded streaming mechanism. `bytes` is the
+/// capacity of each extent, never their combined total.
+final class UdpFragmentationScratchStore {
+  let datagram: UnsafeMutableRawBufferPointer
+  let fragment: UnsafeMutableRawBufferPointer
+
+  init?(bytes: Int) {
+    guard bytes > 0, bytes <= UdpFragmentation.packetByteLimit else { return nil }
+    let datagram = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+    let fragment = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+    self.datagram = datagram
+    self.fragment = fragment
+  }
+
+  deinit {
+    fragment.deallocate()
+    datagram.deallocate()
+  }
+}
+
 extension LoopbackFrame {
   /// Array rendering of one frame for the hosted input surface. The kernel
   /// mechanism lends `first` and `second` directly and never materializes

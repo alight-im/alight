@@ -9,6 +9,15 @@ import PlatformDevices
 import Synchronization
 import TarwinDeviceKit
 
+/// One exact lifecycle change of an EC SMBus host endpoint. Attachment
+/// carries the endpoint itself because the observation is made only after
+/// the runtime has accepted it for its firmware node; detachment carries
+/// the path alone because the endpoint is already leaving composition use.
+public enum ECSMBusAttachmentEvent: Sendable {
+  case attached(path: String, endpoint: any EmbeddedControllerSMBusEndpoint)
+  case detached(path: String)
+}
+
 /// The ACPI runtime half of an EC-based SMBus host driver. The platform
 /// process knows both halves of the identity the driver itself cannot
 /// recover: which device slot belongs to which namespace node. It binds
@@ -24,12 +33,15 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
   ECSMBusRegionAttachment, @unchecked Sendable
 {
   public typealias SMBusAlarmHandler = @Sendable (ECSMBusAlarm) -> Void
+  public typealias SMBusAttachmentObserver = @Sendable (ECSMBusAttachmentEvent) -> Void
 
   private struct State: Sendable {
     var smbusPaths: [DeviceSlotHandle: String] = [:]
     var attachedSMBuses: [DeviceSlotHandle: String] = [:]
     var attachedEndpoints: [DeviceSlotHandle: any EmbeddedControllerSMBusEndpoint] = [:]
     var alarmHandlers: [String: [UInt8: SMBusAlarmHandler]] = [:]
+    var attachmentObservers: [UInt64: SMBusAttachmentObserver] = [:]
+    var nextAttachmentObserver: UInt64 = 1
   }
 
   public let platform: ACPIPlatform
@@ -41,6 +53,57 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
     self.platform = platform
     self.regionHost = regionHost
     smbusClock = clock
+  }
+
+  /// Observes endpoint attachment and detachment of every SMBus host this
+  /// runtime owns. Registration first replays the endpoints already attached,
+  /// in namespace-path order, so composition that starts after a host driver
+  /// sees the same lifecycle as composition present from the beginning.
+  /// Later events are made in registration order. As with the rest of this
+  /// runtime, registration and lifecycle calls are serialized by the platform
+  /// process; the replay and later events run synchronously in that domain.
+  ///
+  /// The returned token removes exactly this registration. Each lifecycle
+  /// event is delivered from a snapshot in registration order, so removal
+  /// during a callback takes effect with the next event.
+  @discardableResult
+  public func observeSMBusAttachments(_ observer: @escaping SMBusAttachmentObserver) -> UInt64 {
+    let registration = state.withLock { state -> (
+      token: UInt64, attached: [(path: String, endpoint: any EmbeddedControllerSMBusEndpoint)]
+    ) in
+      var token = state.nextAttachmentObserver
+      while token == 0 || state.attachmentObservers[token] != nil { token &+= 1 }
+      state.attachmentObservers[token] = observer
+      state.nextAttachmentObserver = token &+ 1
+      var attached: [(path: String, endpoint: any EmbeddedControllerSMBusEndpoint)] = []
+      attached.reserveCapacity(state.attachedSMBuses.count)
+      for (slot, path) in state.attachedSMBuses {
+        guard let endpoint = state.attachedEndpoints[slot] else { continue }
+        attached.append((path: path, endpoint: endpoint))
+      }
+      attached.sort { $0.path < $1.path }
+      return (token, attached)
+    }
+    for attachment in registration.attached {
+      let stillRegistered = state.withLock { $0.attachmentObservers[registration.token] != nil }
+      guard stillRegistered else { break }
+      observer(.attached(path: attachment.path, endpoint: attachment.endpoint))
+    }
+    return registration.token
+  }
+
+  /// Removes one attachment observation. Removing a token twice is a no-op.
+  /// Tokens are runtime-local and must be presented only to the runtime that
+  /// issued them.
+  public func removeSMBusAttachmentObserver(_ token: UInt64) {
+    state.withLock { $0.attachmentObservers[token] = nil }
+  }
+
+  private func emitSMBusAttachment(_ event: ECSMBusAttachmentEvent) {
+    let observers = state.withLock {
+      $0.attachmentObservers.sorted { $0.key < $1.key }.map(\.value)
+    }
+    for observer in observers { observer(event) }
   }
 
   /// Binds the slot a host-controller node was published with to its
@@ -58,7 +121,9 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
     guard platform.smbusAttributes(of: path) != nil else {
       return .failure(.firmwareRejected("\(path) has no well-formed _EC"))
     }
-    let outcome: Result<String?, DriverError> = state.withLock { state in
+    let outcome: Result<
+      (bound: String?, attached: String?)?, DriverError
+    > = state.withLock { state in
       if state.smbusPaths.contains(where: { $0.key != slot && $0.value == path }) {
         return .failure(.invalidRequest("\(path) is already bound to a device slot"))
       }
@@ -66,12 +131,14 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
       state.smbusPaths[slot] = path
       guard old != path else { return .success(nil) }
       state.attachedEndpoints.removeValue(forKey: slot)
-      return .success(state.attachedSMBuses.removeValue(forKey: slot) ?? old)
+      return .success((bound: old, attached: state.attachedSMBuses.removeValue(forKey: slot)))
     }
     switch outcome {
     case .failure(let error): return .failure(error)
-    case .success(let old):
-      if let old { regionHost.detachSMBus(old) }
+    case .success(let paths):
+      guard let paths else { return .success(()) }
+      if let regionPath = paths.attached ?? paths.bound { regionHost.detachSMBus(regionPath) }
+      if let attached = paths.attached { emitSMBusAttachment(.detached(path: attached)) }
       return .success(())
     }
   }
@@ -89,6 +156,7 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
     }
     let path = paths.attached ?? paths.bound
     if let path { regionHost.detachSMBus(path) }
+    if let attached = paths.attached { emitSMBusAttachment(.detached(path: attached)) }
     return path
   }
 
@@ -126,10 +194,14 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
       return .failure(.invalidRequest("SMBus endpoint query does not match _EC"))
     }
     regionHost.attachSMBus(path, endpoint)
-    state.withLock {
-      $0.attachedSMBuses[slot] = path
-      $0.attachedEndpoints[slot] = endpoint
+    let replaced = state.withLock { state -> String? in
+      let replaced = state.attachedSMBuses[slot]
+      state.attachedSMBuses[slot] = path
+      state.attachedEndpoints[slot] = endpoint
+      return replaced
     }
+    if let replaced { emitSMBusAttachment(.detached(path: replaced)) }
+    emitSMBusAttachment(.attached(path: path, endpoint: endpoint))
     return .success(())
   }
 
@@ -139,6 +211,7 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
       return state.attachedSMBuses.removeValue(forKey: slot)
     }) else { return }
     regionHost.detachSMBus(path)
+    emitSMBusAttachment(.detached(path: path))
   }
 
   /// The endpoint currently attached for the host-controller firmware node

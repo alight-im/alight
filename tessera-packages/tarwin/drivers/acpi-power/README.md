@@ -137,10 +137,22 @@ changed.
     keyed exactly by host path. Hosts the topology does not map attach as
     no composition rather than an error; re-attaching a host retires its
     previous composition before the replacement routes so the retired
-    service never removes the replacement's routes, and a re-attach whose
-    endpoint is unavailable leaves the live routing untouched. Detaching
-    an unattached host is a no-op, and `detachAll` retires every
-    composition in path order when the machine is torn down.
+    service never removes the replacement's routes. A re-attach whose
+    endpoint is already unavailable leaves the live routing untouched; one
+    lost between attachment evidence and construction retires the old
+    composition because the host no longer has an endpoint either way.
+    Detaching an unattached host is a no-op, and `detachAll`
+    retires every composition in path order when the machine is torn down.
+    `SmartBatteryMachineRuntime` is the driver-runtime invocation of that
+    machine composition. It observes `EmbeddedControllerACPIRuntime`'s exact
+    endpoint lifecycle: hosts already attached when it is constructed are
+    replayed in namespace-path order, each later attachment is inventoried
+    through the endpoint the event itself carries rather than a second lookup,
+    and detachment, replacement, rebinding or unbinding removes exactly the
+    host's composition. The object is the invocation's lifetime owner;
+    deinitializing it removes the observation before retiring every route.
+    The remaining machine-specific input is the topology closure: SMBus
+    evidence never names namespace battery and charger devices by itself.
 
 A reading is held by the driver and changes only when firmware notifies,
 when the device resumes, or when a client asks (`refresh`). A reading that
@@ -169,9 +181,14 @@ exactly-once composition detach.
 `SmartBatteryMachineCompositionTests` checks the machine-level keying:
 unmapped hosts attaching as no composition, endpoint refusal before any
 routing is touched, exact replacement order on re-attach, live routing
-surviving a failed re-attach, exactly-once and no-op detachment,
+surviving a failed re-attach, exact retirement when the endpoint is lost
+during that re-attach, exactly-once and no-op detachment,
 independence of two hosts, path-ordered `detachAll` retirement, and
-per-host packet-error-checking propagation.
+per-host packet-error-checking propagation. `SmartBatteryRuntimeTests`
+drives the real runtime lifecycle: construction after attachment replays and
+inventories the live host, driver attach inventories the event's exact
+endpoint, detach and unbind remove the composition, and tearing down the
+invocation ends both routing and later observation.
 `SmartBatteryReadingTests` checks charge-mode and power-mode unit
 conversion, health rounding, raw-ratio and exact-rational time conversion
 including a denominator wider than UInt64, full and critical status

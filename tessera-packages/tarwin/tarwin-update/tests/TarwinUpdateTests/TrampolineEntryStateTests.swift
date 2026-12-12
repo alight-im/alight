@@ -447,7 +447,7 @@ import Testing
     #expect(!neutral(host: 0x3b, filter: 1 << 7))
     #expect(!neutral(nonHost: 0x3b, filter: 1 << 7))
     #expect(!neutral(filter: (1 << 7) | (1 << 16)))
-    #expect(!neutral(timestamp: 0x5151, filter: 1 << 7))
+    #expect(!neutral(filter: 1 << 7, timestamp: 0x5151))
   }
 
   /// aarch64 scalable-vector control has exact polarity rather than generic
@@ -870,7 +870,7 @@ import Testing
   /// and every optional component belong to the entered kernel's composition.
   @Test func x64ExtendedStateControlNeutralStateIsExact() {
     #expect(SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: 1))
-    for residue in [UInt64(0), 3, 7 | (1 << 5), 7 | (1 << 9), 7 | (1 << 16), UInt64.max] {
+    for residue in [UInt64(0), 3, 7 | (1 << 5), 7 | (1 << 9), 7 | (1 << 16), UInt64.max] as [UInt64] {
       #expect(!SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: residue))
     }
     #expect(SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 0))
@@ -1628,8 +1628,9 @@ import Testing
   }
 
   /// rv64's unrelated environment and floating-point/vector state survive;
-  /// pointer masking, control-flow enforcement and supervisor user access are
-  /// trampoline-owned residue.
+  /// pointer masking, control-flow enforcement, supervisor user access,
+  /// executable-memory data reads, user endianness, landing-pad expectation
+  /// and the armed double-trap edge are trampoline-owned residue.
   @Test func rv64NeutralStateIsExact() {
     let configuration: UInt64 = 1 | (1 << 4) | (1 << 6)
     let status: UInt64 = 0x6600  // FS=Dirty and VS=Dirty, as kernel entry establishes.
@@ -1647,9 +1648,11 @@ import Testing
     #expect(
       !SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: configuration | (1 << 33), sstatus: status))
-    #expect(
-      !SoftRebootTrampolineEntryControl.rv64Neutral(
-        senvcfg: configuration, sstatus: status | (1 << 18)))
+    for control in [UInt64(1) << 6, 1 << 18, 1 << 19, 1 << 23, 1 << 24] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.rv64Neutral(
+          senvcfg: configuration, sstatus: status | control))
+    }
     for lazyOrUnknown in [UInt64(0), 0x200, 0x400, 0x2000, 0x4000, 0x600, 0x6000] {
       #expect(
         !SoftRebootTrampolineEntryControl.rv64Neutral(
@@ -1693,6 +1696,19 @@ import Testing
     exact = exact && !neutral(stvec: 4)
     exact = exact && !neutral(sie: 1)
     exact = exact && !neutral(stvec: 0x8000_1000, sie: 0x222)
+    #expect(exact)
+  }
+
+  /// rv64 supervisor scratch is exact kernel-mode ownership: only zero is
+  /// the state in which kernel text may trap, while any residue can become
+  /// live context-exchange memory identity after a new vector is installed.
+  @Test func rv64SupervisorScratchNeutralStateIsExact() {
+    var exact = SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(sscratch: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(sscratch: 1)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(
+      sscratch: 0x8000_1000)
+    exact = exact && !SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(
+      sscratch: UInt64.max)
     #expect(exact)
   }
 

@@ -816,8 +816,9 @@ func busyWait(nanoseconds wait: UInt64) {
         a0: probe_evidence(0), a1: probe_evidence(1), bootHartID: state(.bootProcessor),
         tbibPhysical: block))
       // senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE), together with
-      // sstatus.SUM, are the pointer-masking, control-flow and supervisor
-      // user-access state the reserved trampoline must leave clear.
+      // sstatus.UBE/SUM/MXR/SPELP/SDT, are the pointer-masking, control-flow,
+      // supervisor user-access, executable-read, endianness and trap-edge
+      // state the reserved trampoline must leave clear.
       && SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: probe_evidence(4), sstatus: probe_evidence(3))
       // FS/VS availability is not lane erasure. The old kernel fills every
@@ -836,6 +837,12 @@ func busyWait(nanoseconds wait: UInt64) {
       // zero rather than state that survives into the first trap window.
       && SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(
         stvec: probe_evidence(43), sie: probe_evidence(44))
+      // sscratch is the trap entry's user/kernel ownership word. The old
+      // kernel leaves its live kernel stack pointer there before jumping;
+      // only exact zero is the kernel-mode invariant the entered kernel may
+      // inherit before publishing any trap or per-CPU composition.
+      && SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(
+        sscratch: probe_evidence(46))
       // The mandatory H extension has no VMXON-like global enable. The exact
       // baseline is therefore VSXL=2 alone in hstatus, with no guest
       // second-stage translation or inherited delegation, interrupt pending/enable,

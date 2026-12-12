@@ -4,9 +4,10 @@
 // segment in flight, fixed in-window input reassembly, ordered peer-window
 // flow control with zero-window persistence, bounded backoff retransmission
 // plus exact fast-retransmit loss evidence, exactly attributed ICMP error
-// evidence, RFC 1191 path-MTU resegmentation of the connection's output and
-// canonical refusal of wire forms the endpoint did not negotiate. The
-// network stack of the stopped kernel is never touched.
+// evidence, RFC 1191 path-MTU resegmentation of the connection's output,
+// RFC 5961 challenge-acknowledgement hardening and canonical refusal of wire
+// forms the endpoint did not negotiate. The network stack of the stopped
+// kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -33,12 +34,22 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// one fixed slot, so later fragments must not be able to extend the first
   /// fragment's deadline indefinitely.
   public let fragmentReassemblyNanoseconds: UInt64
+  /// Length of the fixed accounting interval for RFC 5961 challenge
+  /// acknowledgements. The default is five seconds; zero deliberately
+  /// disables throttling, while `challengeAcknowledgementsPerInterval` zero
+  /// disables challenge acknowledgements entirely.
+  public let challengeAckNanoseconds: UInt64
+  /// Maximum number of challenge acknowledgements emitted in one accounting
+  /// interval. The default is RFC 5961's example of ten in five seconds.
+  public let challengeAcknowledgementsPerInterval: UInt64
 
   public init(
     localMAC: DebugMacAddress, localIPv4: UInt32, port: UInt16,
     initialSequence: UInt32, retransmitNanoseconds: UInt64 = 200_000_000,
     icmpErrorNanoseconds: UInt64 = 1_000_000_000,
-    fragmentReassemblyNanoseconds: UInt64 = 15_000_000_000
+    fragmentReassemblyNanoseconds: UInt64 = 15_000_000_000,
+    challengeAckNanoseconds: UInt64 = 5_000_000_000,
+    challengeAcknowledgementsPerInterval: UInt64 = 10
   ) {
     self.localMAC = localMAC
     self.localIPv4 = localIPv4
@@ -47,6 +58,8 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
     self.retransmitNanoseconds = retransmitNanoseconds
     self.icmpErrorNanoseconds = icmpErrorNanoseconds
     self.fragmentReassemblyNanoseconds = fragmentReassemblyNanoseconds
+    self.challengeAckNanoseconds = challengeAckNanoseconds
+    self.challengeAcknowledgementsPerInterval = challengeAcknowledgementsPerInterval
   }
 }
 
@@ -158,6 +171,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var localNext: UInt32 = 0
   private var maximumSegmentBytes: UInt64 = 536
   private var peerWindowBytes: UInt32 = 0
+  /// Largest peer receive window ever accepted on this connection. RFC 5961
+  /// uses that maximum, not the possibly retracted current window, to scope
+  /// which old acknowledgement numbers can still be connection evidence.
+  private var maximumPeerWindowBytes: UInt32 = 0
   private var peerWindowUpdateSequence: UInt32 = 0
   private var peerWindowUpdateAcknowledgement: UInt32 = 0
   private var acknowledgementPending = false
@@ -174,6 +191,13 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var inputFinSequence: UInt32 = 0
   private var icmpErrorAt: UInt64 = 0
   private var icmpErrorEmitted = false
+  /// Endpoint-wide RFC 5961 challenge-ACK throttle state. It deliberately
+  /// survives connection teardown: the limit exists because control traffic
+  /// may be forged or reference a stale control block, so making a new
+  /// connection must not reset the budget.
+  private var challengeAckWindowStartedAt: UInt64 = 0
+  private var challengeAckWindowActive = false
+  private var challengeAcknowledgementsInWindow: UInt64 = 0
   /// Newest RFC 9293 soft/hard ICMP error exactly attributed to this TCP
   /// connection. It survives connection teardown precisely so the transport
   /// owner can inspect why the byte stream disappeared; a later error
@@ -369,6 +393,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     localNext = 0
     maximumSegmentBytes = 536
     peerWindowBytes = 0
+    maximumPeerWindowBytes = 0
     peerWindowUpdateSequence = 0
     peerWindowUpdateAcknowledgement = 0
     acknowledgementPending = false
@@ -1280,6 +1305,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     localNext = configuration.initialSequence
     maximumSegmentBytes = max(1, optionsMSS)
     peerWindowBytes = UInt32(tcp.window)
+    maximumPeerWindowBytes = UInt32(tcp.window)
     peerWindowUpdateSequence = tcp.sequence
     peerWindowUpdateAcknowledgement = 0
     acknowledgementPending = false
@@ -1362,13 +1388,25 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard tcp.sourcePort == peerPort else { return }
-    // Established-input control validation comes before reset handling. A
-    // SYN-bearing or urgent segment and unnegotiated ECE/CWR are forms this
-    // endpoint refuses as a whole; setting RST in the same damaged segment
-    // cannot promote it into teardown evidence. The urgent pointer is zero
-    // even when URG is clear because this endpoint has no use for nonzero
-    // bytes it would otherwise have to remember were meaningless.
-    guard tcp.flags & (DebugTCPFlag.syn | DebugTCPFlag.urg | DebugTCPFlag.ece | DebugTCPFlag.cwr) == 0,
+    // RFC 5961 makes every SYN in a synchronized state challenge evidence,
+    // irrespective of its sequence number. The acknowledgement carries the
+    // endpoint's current SND.NXT/RCV.NXT and no connection state changes;
+    // only a genuine peer that no longer owns its old control block can use
+    // that evidence to return an exact reset. This rule deliberately runs
+    // before the endpoint's urgent/ECN control refusal because even a SYN
+    // combined with otherwise unsupported control evidence is still a blind
+    // reset attempt against the connection tuple.
+    if tcp.flags & DebugTCPFlag.syn != 0 {
+      sendChallengeAcknowledgement(now: now, emitFrame: emitFrame)
+      return
+    }
+    // Established-input control validation comes before reset handling. An
+    // urgent segment and unnegotiated ECE/CWR are forms this endpoint refuses
+    // as a whole; setting RST in the same damaged segment cannot promote it
+    // into teardown evidence. The urgent pointer is zero even when URG is
+    // clear because this endpoint has no use for nonzero bytes it would
+    // otherwise have to remember were meaningless.
+    guard tcp.flags & (DebugTCPFlag.urg | DebugTCPFlag.ece | DebugTCPFlag.cwr) == 0,
       tcp.urgent == 0
     else { return }
 
@@ -1378,6 +1416,19 @@ public struct DebugNetworkEndpoint: ~Copyable {
     let acknowledgementState = tcp.flags & DebugTCPFlag.ack != 0
       ? tcpAcknowledgementState(tcp.acknowledgement) : .duplicate
     guard acknowledgementState != .invalid else { return }
+    // RFC 5961's optional data-injection mitigation narrows duplicate
+    // acknowledgement evidence to ACKs no older than SND.UNA - MAX.SND.WND.
+    // The endpoint's exact partial/future acknowledgement refusal above is
+    // unchanged: this check only rejects otherwise duplicate evidence too
+    // old for the largest receive window the peer has ever advertised. Such
+    // a segment receives the same current-state challenge acknowledgement
+    // and no stream processing.
+    if tcp.flags & DebugTCPFlag.ack != 0,
+      !tcpAcknowledgementWithinMaximumWindow(tcp.acknowledgement)
+    {
+      sendChallengeAcknowledgement(now: now, emitFrame: emitFrame)
+      return
+    }
 
     // FIN is the end of the peer's sequence space. Once it has been accepted,
     // bytes or another FIN at the exact next sequence are not retransmission
@@ -1389,16 +1440,22 @@ public struct DebugNetworkEndpoint: ~Copyable {
     { return }
 
     if tcp.flags & DebugTCPFlag.rst != 0 {
-      // A reset is connection evidence only at the exact next input
-      // sequence. An in-window but out-of-order reset is wire damage or loss
-      // evidence, never proof that the peer has torn down this connection.
-      guard tcp.sequence == peerNext else { return }
-      if connected { reportDisconnect(disconnect) }
-      // TCP never answers a reset with another reset. Whatever output still
-      // waited on this connection is undeliverable as a byte stream because
-      // earlier bytes may have been lost; a later connection starts clean.
-      stream.removeAll()
-      resetState()
+      // RFC 5961 reset validation: exact RCV.NXT is connection-ending
+      // evidence; a later sequence inside the advertised receive window is
+      // not ignored silently but answered with one current-state challenge
+      // ACK. If the reset was genuine stale-control-block evidence, that
+      // challenge is what lets the peer answer with an exact reset. A reset
+      // outside the window remains wire noise and is dropped silently.
+      if tcp.sequence == peerNext {
+        if connected { reportDisconnect(disconnect) }
+        // TCP never answers a reset with another reset. Whatever output still
+        // waited on this connection is undeliverable as a byte stream because
+        // earlier bytes may have been lost; a later connection starts clean.
+        stream.removeAll()
+        resetState()
+      } else if inputSequenceInWindow(tcp.sequence) {
+        sendChallengeAcknowledgement(now: now, emitFrame: emitFrame)
+      }
       return
     }
     guard tcp.flags & DebugTCPFlag.ack != 0 else { return }
@@ -1542,8 +1599,62 @@ public struct DebugNetworkEndpoint: ~Copyable {
           peerWindowUpdateAcknowledgement, tcp.acknowledgement))
     else { return }
     peerWindowBytes = UInt32(tcp.window)
+    if maximumPeerWindowBytes < peerWindowBytes {
+      maximumPeerWindowBytes = peerWindowBytes
+    }
     peerWindowUpdateSequence = tcp.sequence
     peerWindowUpdateAcknowledgement = tcp.acknowledgement
+  }
+
+  /// RFC 5961 ACK-scope test. `SND.UNA` is the first byte of the one frame
+  /// in flight, or `localNext` when nothing is unacknowledged; `SND.NXT` is
+  /// always `localNext` because stop-and-wait output never creates a second
+  /// unsent sequence-consuming range. The lower edge is exactly
+  /// `SND.UNA - MAX.SND.WND` in TCP's modulo sequence arithmetic. Since the
+  /// unscaled window and one frame are both far below half the sequence
+  /// space, inclusive wrapping distances decide membership without a branch
+  /// on sequence-number wrap.
+  private func tcpAcknowledgementWithinMaximumWindow(_ acknowledgement: UInt32) -> Bool {
+    let una = hasInFlight ? inFlightStart : localNext
+    let lower = una &- maximumPeerWindowBytes
+    let upperDistance = localNext &- lower
+    return acknowledgement &- lower <= upperDistance
+  }
+
+  /// Admit one RFC 5961 challenge acknowledgement under the composition's
+  /// fixed count-per-interval throttle. The accounting interval begins at
+  /// the first challenge rather than consuming timer work; wrapping elapsed
+  /// arithmetic matches the endpoint's other monotonic deadlines. A zero
+  /// interval is deliberate composition policy for no throttling, while a
+  /// zero count fails closed by suppressing challenge acknowledgements.
+  private mutating func admitChallengeAcknowledgement(now: UInt64) -> Bool {
+    let limit = configuration.challengeAcknowledgementsPerInterval
+    guard limit != 0 else { return false }
+    let interval = configuration.challengeAckNanoseconds
+    guard interval != 0 else { return true }
+    if !challengeAckWindowActive
+      || now &- challengeAckWindowStartedAt >= interval
+    {
+      challengeAckWindowActive = true
+      challengeAckWindowStartedAt = now
+      challengeAcknowledgementsInWindow = 0
+    }
+    guard challengeAcknowledgementsInWindow < limit else { return false }
+    challengeAcknowledgementsInWindow += 1
+    return true
+  }
+
+  /// Emit RFC 5961's current-state challenge acknowledgement,
+  /// `<SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>`, when the endpoint-wide throttle
+  /// admits it. The frame is untracked exactly like every other pure
+  /// acknowledgement: it neither consumes sequence nor disturbs
+  /// retransmission ownership of the one frame that may already be in flight.
+  private mutating func sendChallengeAcknowledgement(
+    now: UInt64,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    guard admitChallengeAcknowledgement(now: now) else { return }
+    sendUntrackedControl(flags: DebugTCPFlag.ack, emitFrame: emitFrame)
   }
 
   private mutating func reportDisconnect(_ disconnect: () -> Void) {

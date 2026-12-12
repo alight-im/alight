@@ -230,7 +230,7 @@ final class NodeCapabilityTests: XCTestCase {
   }
 
   func testOpenFileSurvivesUnlinkAndAppendAndSyncFollowDataRules() throws {
-    let disk = NamespaceDisk()
+    let disk = NamespaceDisk(blocks: 192)
     var volume = TrfsVolume(media: disk, scratch: scratch)!
     let namespace = TrfsNamespace(volume: 0x5150, mount: 7)!
     _ = disk
@@ -521,9 +521,11 @@ final class NodeCapabilityTests: XCTestCase {
       in: &volume, file: writer, offset: 80, length: 20, options: 0, limit: 100,
       mergePage: merge))
     XCTAssertEqual(try namespace.fileInfo(in: volume, file: writer).get().size, 6)
-    XCTAssertNil(namespace.allocateFile(
-      in: &volume, file: writer, offset: .max, length: 0,
-      options: TrfsAllocateOptions.zeroRange, limit: 100, mergePage: merge))
+    XCTAssertEqual(
+      namespace.allocateFile(
+        in: &volume, file: writer, offset: .max, length: 0,
+        options: TrfsAllocateOptions.zeroRange, limit: 100, mergePage: merge),
+      .invalidArgument)
   }
 
   func testCapacityExhaustionIsNoSpaceAndMediaFailureIsNotMisclassified() throws {

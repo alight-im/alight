@@ -7,15 +7,15 @@
  * page holding this code mapped at its physical address.  It leaves the hart
  * in the kernel entry state of section 6.6: S-mode, satp = 0, interrupts
  * disabled, a0 = hart identifier, a1 = physical address of the boot
- * information block.  Trap-vector, interrupt-enable, control-flow,
- * hypervisor, state-enable and supervisor-access control of the kernel being
- * replaced is neutralized before the branch, scalar floating-point and vector
- * lane state is erased, the FS/VS fields are restored to tarboot's exact
- * eager Dirty handoff, and the branch history and return-stack predictions
- * trained before the jump are overwritten by the
- * trampoline's own bounded instruction sequence.  The jump is made through
- * t2, the software-guarded register, so it needs no landing pad at the new
- * kernel's entry.
+ * information block.  Trap-vector, supervisor-scratch, interrupt-enable,
+ * control-flow, hypervisor, state-enable, memory-access/endianness and
+ * supervisor-access control of the kernel being replaced is neutralized
+ * before the branch, scalar floating-point and vector lane state is erased,
+ * the FS/VS fields are restored to tarboot's exact eager Dirty handoff, and
+ * the branch history and return-stack predictions trained before the jump
+ * are overwritten by the trampoline's own bounded instruction sequence.  The
+ * jump is made through t2, the software-guarded register, so it needs no
+ * landing pad at the new kernel's entry.
  *
  * The code is position independent and uses no stack or data, so the kernel
  * copies [tarwin_soft_reboot_trampoline, tarwin_soft_reboot_trampoline_end)
@@ -33,33 +33,48 @@ tarwin_soft_reboot_trampoline:
     .4byte 0x00000017             /* lpad 0 */
     csrci sstatus, 2              /* SIE */
     csrw sie, zero
-    /* The trap vector and interrupt-enable file are execution-control
-     * residue of the kernel being replaced.  sstatus.SIE alone does not make
-     * sie inert: its nonzero bits are the old kernel's policy over which
-     * pending interrupt becomes deliverable first, while stvec chooses where
-     * every synchronous exception transfers control even with interrupts
-     * globally disabled.  Clear both before any later copied instruction can
-     * trap.  A zero vector is fail-closed rather than serviceable state: an
-     * unexpected exception before the entered kernel publishes its own trap
-     * composition cannot meaningfully resume and must never enter memory the
-     * handoff has released.  sip is not control state and is owned at its
-     * device or timer source by quiesce. */
+    /* The trap vector, supervisor scratch and interrupt-enable file are
+     * execution-control residue of the kernel being replaced.  sstatus.SIE
+     * alone does not make sie inert: its nonzero bits are the old kernel's
+     * policy over which pending interrupt becomes deliverable first, while
+     * stvec chooses where every synchronous exception transfers control even
+     * with interrupts globally disabled.  sscratch is the trap entry's
+     * user/kernel per-CPU ownership word: Tarwin's invariant is zero while
+     * kernel text can trap, and a nonzero residue would make the first later
+     * trap exchange context with memory the handoff has released.  Clear all
+     * three before any later copied instruction can trap.  A zero vector is
+     * fail-closed rather than serviceable state: an unexpected exception
+     * before the entered kernel publishes its own trap composition cannot
+     * meaningfully resume and must never enter memory the handoff has
+     * released.  sip is not control state and is owned at its device or
+     * timer source by quiesce. */
     csrw stvec, zero
+    csrw sscratch, zero
     /* senvcfg bits 33...32 (PMM), 3 (SSE) and 2 (LPE) are the user
      * pointer-masking and supervisor control-flow enables of the kernel being
-     * replaced; sstatus.SUM is its supervisor access to user memory.  Clear
-     * them before the jump: the entered kernel proves pointer masking disabled
-     * and enables and proves its own access policy and Zicfiss/Zicfilp state
-     * before kernel code runs.  A call made with the old control-flow state
-     * would push onto the old kernel's shadow stack, while inherited SUM or
-     * PMM would change the meaning of the first user-memory access or address
-     * proof.  Tarwin's rv64 profile makes the CSR and control-flow mechanisms
-     * mandatory; PMM is WARL, and writing zero is architecturally legal whether
-     * or not the machine implements pointer masking. */
+     * replaced.  sstatus.SUM is its supervisor access to user memory, MXR its
+     * permission to read executable memory as data, UBE its user-memory
+     * endianness policy, SPELP its dormant expected-landing-pad state and
+     * SDT its armed double-trap edge.  Clear them before the jump: the
+     * entered kernel proves pointer masking disabled and enables and proves
+     * its own access, endianness and Zicfiss/Zicfilp state before kernel
+     * code runs.  A call made with the old control-flow state would push
+     * onto the old kernel's shadow stack, while inherited SUM, MXR, UBE or
+     * PMM would change the meaning of the first user-memory access,
+     * instruction data read or address proof.  A nonzero SPELP is not made
+     * inert by clearing LPE: it is the replaced kernel's expectation state
+     * and becomes live again when the entered kernel republishes landing
+     * pads.  A nonzero SDT is worse than an inert residue: the first trap of
+     * the replacement kernel would escalate as a machine-mode double trap
+     * instead of reaching the trap composition that kernel publishes.
+     * Tarwin's rv64 profile is little-endian and makes the CSR and
+     * control-flow mechanisms mandatory; PMM and UBE are WARL, and writing
+     * zero is architecturally legal whether or not the machine implements
+     * the wider mode. */
+    li t3, 0x18c0040              /* UBE, SUM, MXR, SPELP and SDT */
+    csrc sstatus, t3
     li t3, 0x30000000c
     csrc senvcfg, t3
-    li t3, 0x40000
-    csrc sstatus, t3
     /* sstatus.FS and VS are exact boot state rather than residue to erase:
      * tarboot hands a kernel to its entry with both fields Dirty, making
      * ordinary floating-point and vector state eager rather than inheriting

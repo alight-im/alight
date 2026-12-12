@@ -239,7 +239,7 @@ public final class SmartBatteryPowerComposition: Sendable {
   public let slotInventory: SmartBatterySlotInventory
   private let service: SmartBatteryAlarmService
 
-  public init(
+  public convenience init(
     runtime: any SmartBatteryPowerRuntime, hostPath: String,
     targets: SmartBatteryPowerTargets,
     usesPacketErrorChecking: Bool = false,
@@ -248,7 +248,22 @@ public final class SmartBatteryPowerComposition: Sendable {
     guard let endpoint = runtime.smbusEndpoint(hostPath: hostPath) else {
       throw .endpointUnavailable(hostPath)
     }
+    self.init(
+      routes: runtime, endpoint: endpoint, hostPath: hostPath, targets: targets,
+      usesPacketErrorChecking: usesPacketErrorChecking, controlLocation: controlLocation)
+  }
 
+  /// Composition over endpoint evidence the runtime has just attached.
+  /// Attachment events carry the exact endpoint, so this form has no lookup
+  /// that can fail or race with the lifecycle being observed. `routes` still
+  /// owns the host-keyed alarm table; it is not a transaction endpoint.
+  public init(
+    routes: any SmartBatteryAlarmRouteTable,
+    endpoint: any EmbeddedControllerSMBusEndpoint, hostPath: String,
+    targets: SmartBatteryPowerTargets,
+    usesPacketErrorChecking: Bool = false,
+    controlLocation: SmartBatterySlotControlLocation = .systemManagerOrSelector
+  ) {
     let slots = SmartBatterySlotInventoryProbe(
       bus: endpoint, usesPacketErrorChecking: usesPacketErrorChecking,
       controlLocation: controlLocation
@@ -261,7 +276,7 @@ public final class SmartBatteryPowerComposition: Sendable {
     fixedInventory = fixed
     slotInventory = slots
     service = SmartBatteryAlarmService(
-      routes: runtime, hostPath: hostPath, targets: targets, inventory: fixed)
+      routes: routes, hostPath: hostPath, targets: targets, inventory: fixed)
   }
 
   /// Ends alarm routing. The inventories remain exactly what construction

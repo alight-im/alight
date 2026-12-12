@@ -103,29 +103,60 @@ public final class SmartBatteryMachineComposition: Sendable {
   /// previous composition is detached before the replacement routes, so no
   /// alarm is ever delivered to a retired bridge and the replacement's
   /// routes are never removed by the retired service. When the endpoint is
-  /// unavailable the error is reported before anything is detached, so a
-  /// mistimed attach does not tear down live routing.
+  /// already unavailable the error is reported before anything is detached,
+  /// so a mistimed attach does not tear down live routing; if it is lost
+  /// between that evidence and construction, the retiring re-attach remains
+  /// exact because the host no longer has an endpoint either way.
   @discardableResult
   public func attach(hostPath: String) throws(SmartBatteryPowerCompositionError)
     -> SmartBatteryPowerComposition?
   {
     guard let hostTopology = topology(hostPath) else { return nil }
     // Endpoint evidence is checked before anything is detached, so a
-    // mistimed attach never tears down live routing. Construction probes
+    // mistimed attach never tears down live routing. Construction checks
     // the endpoint again for its own refusal; an endpoint lost between the
-    // two reads fails the construction with the same error after the
-    // retired composition is already gone, which is exact: the host no
-    // longer has an endpoint either way.
+    // two reads fails construction after the retired composition is gone,
+    // which is exact: the host no longer has an endpoint either way.
     guard runtime.smbusEndpoint(hostPath: hostPath) != nil else {
       throw .endpointUnavailable(hostPath)
     }
+    retire(hostPath: hostPath)
+    guard let endpoint = runtime.smbusEndpoint(hostPath: hostPath) else {
+      throw .endpointUnavailable(hostPath)
+    }
+    return install(hostPath: hostPath, endpoint: endpoint, topology: hostTopology)
+  }
+
+  /// Attaches one host through the exact endpoint its lifecycle event
+  /// carried. The endpoint is attachment evidence rather than a second
+  /// lookup, so this form cannot lose the endpoint between the event and the
+  /// probe. Its replacement, probing and routing order is otherwise exactly
+  /// `attach(hostPath:)`; callers serialize it with the endpoint lifecycle
+  /// just as the platform serializes the runtime events it observes.
+  @discardableResult
+  public func attach(
+    hostPath: String, endpoint: any EmbeddedControllerSMBusEndpoint
+  ) -> SmartBatteryPowerComposition? {
+    guard let hostTopology = topology(hostPath) else { return nil }
+    retire(hostPath: hostPath)
+    return install(hostPath: hostPath, endpoint: endpoint, topology: hostTopology)
+  }
+
+  private func retire(hostPath: String) {
     // The previous composition is retired before the replacement routes,
     // so no alarm is ever delivered to a retired bridge and the retired
     // service never removes the replacement's routes.
     let retired = state.withLock { $0.compositions.removeValue(forKey: hostPath) }
     retired?.detach()
-    let composition = try SmartBatteryPowerComposition(
-      runtime: runtime, hostPath: hostPath, targets: hostTopology.targets,
+  }
+
+  private func install(
+    hostPath: String, endpoint: any EmbeddedControllerSMBusEndpoint,
+    topology hostTopology: SmartBatteryHostTopology
+  ) -> SmartBatteryPowerComposition {
+    let composition = SmartBatteryPowerComposition(
+      routes: runtime, endpoint: endpoint, hostPath: hostPath,
+      targets: hostTopology.targets,
       usesPacketErrorChecking: hostTopology.usesPacketErrorChecking,
       controlLocation: hostTopology.controlLocation)
     state.withLock { $0.compositions[hostPath] = composition }

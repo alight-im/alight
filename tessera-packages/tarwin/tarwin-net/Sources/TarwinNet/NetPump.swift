@@ -209,6 +209,11 @@ public final class NetPump {
   /// destination is stronger than the RFC 8200 per-(source,destination)
   /// uniqueness requirement; composition entropy chooses its starting point.
   private var ipv6FragmentIdentification: UInt32 = 0
+  /// Fixed unfragmented-datagram and current-fragment scratch of source
+  /// fragmentation (decision NET-180). Oversized UDP output streams one
+  /// fragment at a time through this memory rather than materializing a
+  /// vector whose size peer-visible payload length chooses.
+  private let udpFragmentationStore: UdpFragmentationScratchStore
   /// IGMP/MLD host state per interface in fixed owner memory (decision
   /// NET-160). Tables are created lazily inside premeasured interface slots;
   /// reports and leaves emit paced like all egress, and an idle interface
@@ -532,6 +537,12 @@ public final class NetPump {
   /// beyond it is refused honestly. Source capacity bounds the addresses a
   /// group-and-source query can carry before the table answers for the whole
   /// group, and 1024 is the mechanism's completeness threshold.
+  ///
+  /// `udpFragmentationBytes` is the capacity of each of the two fixed packet
+  /// extents used for UDP/IPv6 source fragmentation (decision NET-180), at
+  /// most `UdpFragmentation.packetByteLimit`. The default admits every
+  /// non-jumbogram UDP/IPv6 datagram; a smaller explicit composition bound
+  /// honestly refuses what its scratch cannot encode.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
@@ -541,7 +552,8 @@ public final class NetPump {
     pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024, sessionCapacity: Int = 1024,
     multipathTokenCapacity requestedMultipathTokenCapacity: Int? = nil,
     membershipInterfaceCapacity: Int = 8, membershipGroupCapacity: Int = 1024,
-    membershipSourceCapacity: Int = 1024
+    membershipSourceCapacity: Int = 1024,
+    udpFragmentationBytes: Int = UdpFragmentation.packetByteLimit
   ) {
     self.sessionCapacity = sessionCapacity
     let multipathTokenCapacity: Int
@@ -580,6 +592,9 @@ public final class NetPump {
     self.transitionStore = transitionStore
     transitions = transitionStore.log
     reassembler = IpReassembler(key: demuxKey)!
+    guard let udpFragmentationStore = UdpFragmentationScratchStore(bytes: udpFragmentationBytes)
+    else { preconditionFailure("pump UDP fragmentation memory does not format") }
+    self.udpFragmentationStore = udpFragmentationStore
     let foldedEntropy = demuxKey.0 ^ (demuxKey.1 &* 0x9e37_79b9_7f4a_7c15)
     ipv6FragmentIdentification = UInt32(
       truncatingIfNeeded: foldedEntropy ^ (foldedEntropy >> 32))
@@ -2388,16 +2403,9 @@ public final class NetPump {
       // IPv6 fragments at the source as RFC 8200 requires; every fragment
       // carries pieces of the same UDP datagram and reassembles to one
       // endpoint delivery.
-      guard route.family == .v6, let packets = fragmentedDatagrams(route, payload)
-      else { return .tooLarge }
-      for bytes in packets {
-        publishDatagram(
-          route, bytes, at: now, background: background, checksumPartial: false,
-          publish: publish)
-      }
-      // The result carries the final fragment as proof of encoding: the
-      // caller's contract uses the packet case only as a validity signal.
-      return .packet(packets[packets.count - 1])
+      guard route.family == .v6 else { return .tooLarge }
+      return publishFragmentedDatagrams(
+        route, payload, at: now, background: background, publish: publish)
     }
     let result = udpOutput(route, payload, checksumOffload: udpChecksumOffload)
     guard case .packet(let bytes) = result else { return result }
@@ -2407,44 +2415,49 @@ public final class NetPump {
     return .packet(bytes)
   }
 
-  /// Encode one oversized IPv6 UDP datagram, then divide exactly that wire
-  /// datagram with the RFC 8200/7112 fragmentation planner. The checksum is
-  /// always completed in software before division: checksum offload cannot
-  /// finish a datagram after its UDP header exists only in the first
-  /// fragment. `nil` is an encoding/path refusal, never a partial emission.
-  private func fragmentedDatagrams(_ route: UdpRoute, _ payload: [UInt8]) -> [[UInt8]]? {
-    guard route.mtu >= 1280 else { return nil }
-    let unfragmentedRoute = UdpRoute(
-      family: route.family, source: route.source, destination: route.destination,
-      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
-      hops: route.hops, mtu: UInt32.max, dscp: route.dscp)
-    guard case .packet(let datagram) = udpOutput(
-      unfragmentedRoute, payload, checksumOffload: false)
-    else { return nil }
+  /// Encode one oversized IPv6 UDP datagram in fixed scratch, divide exactly
+  /// that wire datagram with the RFC 8200/7112 fragmentation planner and
+  /// publish the train one fragment at a time. The checksum is always
+  /// completed in software before division: checksum offload cannot finish a
+  /// datagram after its UDP header exists only in the first fragment. A
+  /// refusal publishes no fragment; the returned packet is the final fragment
+  /// only because the hosted output contract uses one as encoding evidence.
+  private func publishFragmentedDatagrams(
+    _ route: UdpRoute, _ payload: [UInt8], at now: UInt64, background: Bool,
+    publish: (NetEgress) -> Bool
+  ) -> OutputResult {
+    guard let source = NetAddress(route.source), let destination = NetAddress(route.destination),
+      source.family == .v6, destination.family == .v6
+    else { return .tooLarge }
+    let path = IpPath(
+      source: source, destination: destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp)
     ipv6FragmentIdentification &+= 1
     let identification = ipv6FragmentIdentification
-    guard
-      let plan = datagram.withPacketBytes({
-        IPv6FragmentationPlan(
-          packet: $0, identification: identification, mtu: Int(route.mtu))
-      })
-    else { return nil }
-    var packets: [[UInt8]] = []
-    packets.reserveCapacity(plan.fragmentCount)
-    for index in 0..<plan.fragmentCount {
-      var bytes = [UInt8](repeating: 0, count: plan.mtu)
-      let written: Int? = bytes.withUnsafeMutableBytes { raw in
-        var writer = PacketWriter(raw)
-        let wrote = datagram.withPacketBytes {
-          plan.write(fragment: index, from: $0, into: &writer)
-        }
-        return wrote ? writer.count : nil
+    var finalFragment: [UInt8]?
+    let outcome = payload.withPacketBytes { payloadView in
+      UdpFragmentation.write(
+        path: path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+        payload: payloadView, identification: identification,
+        datagramStorage: udpFragmentationStore.datagram,
+        fragmentStorage: udpFragmentationStore.fragment
+      ) { fragment in
+        let bytes = packetCopy(fragment)
+        publishDatagram(
+          route, bytes, at: now, background: background, checksumPartial: false,
+          publish: publish)
+        finalFragment = bytes
       }
-      guard let written else { return nil }
-      bytes.removeSubrange(written...)
-      packets.append(bytes)
     }
-    return packets
+    switch outcome {
+    case .written:
+      guard let finalFragment else { return .invalid }
+      return .packet(finalFragment)
+    case .tooLarge, .noRoom, .invalid:
+      return .tooLarge
+    case .unfragmented:
+      return .invalid
+    }
   }
 
   /// How far past the clock a sender's transmit time may lie (NET-047). A

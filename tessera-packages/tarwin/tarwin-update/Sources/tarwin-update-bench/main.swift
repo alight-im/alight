@@ -391,22 +391,23 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// Trap-vector and interrupt-enable neutrality is a fixed five-control-word
+// Trap-vector and interrupt-enable neutrality is a fixed six-control-word
 // sample across the three reference ISAs: one aarch64 vector base, x64's
-// IDTR base and limit, and rv64's trap vector and supervisor interrupt
-// enable file. The predicates run in the same failure-edge class because a
-// sample is useful only before the entered kernel installs its own trap
-// composition.
+// IDTR base and limit, and rv64's trap vector, supervisor scratch and
+// supervisor interrupt-enable file. The predicates run in the same
+// failure-edge class because a sample is useful only before the entered
+// kernel installs its own trap composition.
 for samples in [1_024, 16_384] {
   measure(
     "trampoline trap-control residue, \(samples) samples",
-    units: samples * 13, unit: "control word"
+    units: samples * 6, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0),
         SoftRebootTrampolineEntryControl.x64InterruptVectorNeutral(idtBase: 0, idtLimit: 0),
-        SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(stvec: 0, sie: 0)
+        SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(stvec: 0, sie: 0),
+        SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(sscratch: 0)
       {
         total &+= 1
       }

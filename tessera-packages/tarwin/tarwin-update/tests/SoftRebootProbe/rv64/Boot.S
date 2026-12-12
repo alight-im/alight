@@ -65,8 +65,9 @@ _start:
     sd t1, 24(t0)
     /* The environment configuration the entered kernel inherited; bits
      * 33...32 (PMM), 3 (SSE) and 2 (LPE) must be clear after the reserved
-     * trampoline, as must sstatus.SUM in the sample above.  The same sample
-     * must carry FS and VS Dirty, tarboot's eager vector boot contract. */
+     * trampoline, as must sstatus.UBE, SUM, MXR, SPELP and SDT in the sample
+     * above.  The same sample must carry FS and VS Dirty, tarboot's eager
+     * vector boot contract. */
     csrr t1, senvcfg
     sd t1, 32(t0)
     /* The hypervisor controls the entered kernel inherited.  These are
@@ -101,10 +102,16 @@ _start:
     sd t1, 352(t0)
     csrr t1, scounteren
     sd t1, 360(t0)
-    /* The supervisor and hypervisor state-enable files at the same first
-     * instruction.  Offsets 368 and 376 are padding already reserved in the
-     * evidence page; these eight words occupy 392 through 448 so the
+    /* The supervisor scratch word at the same first instruction.  It is
+     * sampled before this image installs trap composition because Tarwin's
+     * kernel-mode invariant is sscratch zero; a residue would become live
+     * context-exchange ownership when the entered kernel later published a
+     * vector.  Offset 376 remains padding already reserved in the evidence
+     * page.  The supervisor and hypervisor state-enable files are sampled at
+     * the same boundary; their eight words occupy 392 through 448 so the
      * instruction-counter sample keeps its existing index. */
+    csrr t1, sscratch
+    sd t1, 368(t0)
     csrr t1, 0x10c                /* sstateen0...3 */
     sd t1, 392(t0)
     csrr t1, 0x10d
@@ -324,13 +331,16 @@ address_of probe_train, probe_train_table
  * residue in place. a0 through a3 carry its inputs, a4 carries the nonzero
  * copied entry address, a5 carries the machine state page and every other
  * clearable register is poisoned. The wrapper first opens supervisor
- * user-memory access, requests the PMM mode that masks sixteen bits and
+ * user-memory access, executable-memory data reads, user big-endian mode,
+ * expected-landing-pad state and the double-trap edge where each WARL
+ * control is writable, requests the PMM mode that masks sixteen bits and
  * poisons the hypervisor and state-enable controls with architecturally
  * writable nonzero state, so the entered kernel's clear or exact-baseline
  * evidence is positive where each WARL field is implemented rather than
- * observation of reset state. Apart from the machine-state evidence words
- * written through a5, it uses no memory and never returns, so poisoning sp
- * cannot corrupt the kernel that made the jump. */
+ * observation of reset state.
+ * Apart from the machine-state evidence words written through a5, it uses
+ * no memory and never returns, so poisoning sp cannot corrupt the kernel
+ * that made the jump. */
 function probe_enter_trampoline
     /* Leave the exact copied instruction count in the machine state page,
      * which neither kernel owns and which therefore survives at the same
@@ -345,8 +355,8 @@ function probe_enter_trampoline
     sd t0, 112(a5)
     li t0, TARWIN_RV64_SOFT_REBOOT_RETURN_STACK
     sd t0, 120(a5)
-    li t1, 0x40000
-    csrs sstatus, t1                /* SUM */
+    li t1, 0x18c0040              /* UBE, SUM, MXR, SPELP and SDT */
+    csrs sstatus, t1
     li t1, 0x6600
     csrc sstatus, t1                /* FS/VS off: positive lazy-state residue */
     li t1, 0x300000000
@@ -385,9 +395,13 @@ function probe_enter_trampoline
     /* Positive trap-control residue.  Interrupts remain globally disabled
      * and no pending source is armed, so these bits cannot fire in the jump;
      * they prove the copied trampoline removed the old kernel's vector and
-     * interrupt-enable policy rather than observing reset state. */
+     * interrupt-enable policy rather than observing reset state.  The live
+     * kernel stack pointer in sscratch is positive trap-context ownership:
+     * a first trap in the replacement kernel would otherwise exchange tp
+     * with memory whose ownership ended at the jump. */
     lla t1, probe_trap
     csrw stvec, t1
+    csrw sscratch, sp
     li t1, 0x222                  /* SSIE, STIE and SEIE */
     csrw sie, t1
     /* Positive supervisor counter-access residue: time, cycle and instret

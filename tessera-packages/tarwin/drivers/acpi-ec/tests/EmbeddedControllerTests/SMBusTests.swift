@@ -109,6 +109,45 @@ private final class SMBusAlarmRecorder: Sendable {
   var alarms: [ECSMBusAlarm] { recorded.withLock { $0 } }
 }
 
+/// The smallest endpoint the runtime lifecycle tests need: a marker carried
+/// through attachment events exactly, with transactions outside this test's
+/// concern refused.
+private final class LifecycleSMBusEndpoint: EmbeddedControllerSMBusEndpoint {
+  let query: UInt8
+  let marker: UInt8
+  init(query: UInt8, marker: UInt8) {
+    self.query = query
+    self.marker = marker
+  }
+  func execute(
+    protocol protocolValue: UInt8, address: UInt8, command: UInt8, data: [UInt8]
+  ) -> Result<ECSMBusReply, DriverError> {
+    .failure(.unsupported("lifecycle endpoint carries no transactions"))
+  }
+  func takeAlarm() -> Result<(address: UInt8, data: ECSMBusAlarmData)?, DriverError> {
+    .success(nil)
+  }
+}
+
+private final class SMBusAttachmentRecorder: Sendable {
+  enum Event: Equatable, Sendable {
+    case attached(String, UInt8)
+    case detached(String)
+  }
+
+  private let recorded = Mutex<[Event]>([])
+  func record(_ event: ECSMBusAttachmentEvent) {
+    switch event {
+    case .attached(path: let path, endpoint: let endpoint):
+      let endpoint = endpoint as! LifecycleSMBusEndpoint
+      recorded.withLock { $0.append(.attached(path, endpoint.marker)) }
+    case .detached(path: let path):
+      recorded.withLock { $0.append(.detached(path)) }
+    }
+  }
+  var events: [Event] { recorded.withLock { $0 } }
+}
+
 private final class SMBusChildManager: DriverContextBackend, @unchecked Sendable {
   let info: NodeInfo
   let parent: any EmbeddedControllerEndpoint
@@ -275,24 +314,30 @@ final class SMBusTests: XCTestCase {
     XCTAssertEqual(machine.bench.model.now - before, 1_000_000)
   }
 
-  private func smbusFirmwareTable() -> [UInt8] {
-    SMBusAML.table([
+  private func smbusFirmwareTable(secondHost: Bool = false) -> [UInt8] {
+    var hosts: [SMBusAML.Code] = [
+      SMBusAML.device(
+        "SMB0",
+        [
+          SMBusAML.name("_HID", SMBusAML.string("ACPI0001")),
+          SMBusAML.name("_EC_", SMBusAML.integer(0x2031)),
+          SMBusAML.region("SMBR", space: AMLSpace.smBus, base: 0x0b09, length: 0x100),
+          SMBusAML.bufferField("SMBR", attribute: 0x06, "RBYT"),
+        ])
+    ]
+    if secondHost {
+      hosts.append(
+        SMBusAML.device(
+          "SMB1",
+          [
+            SMBusAML.name("_HID", SMBusAML.string("ACPI0001")),
+            SMBusAML.name("_EC_", SMBusAML.integer(0x2132)),
+          ]))
+    }
+    return SMBusAML.table([
       SMBusAML.scope(
         "\\_SB_",
-        [
-          SMBusAML.device(
-            "EC0_",
-            [
-              SMBusAML.device(
-                "SMB0",
-                [
-                  SMBusAML.name("_HID", SMBusAML.string("ACPI0001")),
-                  SMBusAML.name("_EC_", SMBusAML.integer(0x2031)),
-                  SMBusAML.region("SMBR", space: AMLSpace.smBus, base: 0x0b09, length: 0x100),
-                  SMBusAML.bufferField("SMBR", attribute: 0x06, "RBYT"),
-                ])
-            ])
-        ])
+        [SMBusAML.device("EC0_", hosts)])
     ])
   }
 
@@ -518,6 +563,88 @@ final class SMBusTests: XCTestCase {
       XCTFail("a stopped SMBus host still served its operation region")
     }
     XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testRuntimeAttachmentObservationFollowsEndpointLifecycleExactly() throws {
+    let host = ECRegionHost()
+    let platform = try ACPIPlatform.make(
+      definitionBlocks: [smbusFirmwareTable(secondHost: true)], host: host
+    ).get()
+    let runtime = EmbeddedControllerACPIRuntime(
+      platform: platform, regionHost: host, clock: SimulatedEmbeddedController())
+    let path = "\\_SB_.EC0_.SMB0"
+    let secondPath = "\\_SB_.EC0_.SMB1"
+    let slot = try XCTUnwrap(DeviceSlotHandle(rawValue: 23))
+    let recorder = SMBusAttachmentRecorder()
+    let token = runtime.observeSMBusAttachments { recorder.record($0) }
+
+    try runtime.bindSMBus(path, slot: slot).get()
+    XCTAssertEqual(recorder.events, [])
+    try runtime.attachSMBus(
+      slot, endpoint: LifecycleSMBusEndpoint(query: 0x31, marker: 0x31)
+    ).get()
+    try runtime.attachSMBus(
+      slot, endpoint: LifecycleSMBusEndpoint(query: 0x31, marker: 0x32)
+    ).get()
+    runtime.detachSMBus(slot)
+    runtime.detachSMBus(slot)
+    try runtime.attachSMBus(
+      slot, endpoint: LifecycleSMBusEndpoint(query: 0x31, marker: 0x33)
+    ).get()
+    try runtime.bindSMBus(secondPath, slot: slot).get()
+
+    XCTAssertEqual(
+      recorder.events,
+      [
+        .attached(path, 0x31),
+        .detached(path), .attached(path, 0x32),
+        .detached(path),
+        .attached(path, 0x33),
+        .detached(path),
+      ])
+
+    runtime.removeSMBusAttachmentObserver(token)
+    try runtime.bindSMBus(path, slot: slot).get()
+    try runtime.attachSMBus(
+      slot, endpoint: LifecycleSMBusEndpoint(query: 0x31, marker: 0x34)
+    ).get()
+    XCTAssertEqual(recorder.events.count, 6)
+  }
+
+  func testAttachmentObservationReplaysLiveHostsInPathOrderAndStopsExactly() throws {
+    let host = ECRegionHost()
+    let platform = try ACPIPlatform.make(
+      definitionBlocks: [smbusFirmwareTable(secondHost: true)], host: host
+    ).get()
+    let runtime = EmbeddedControllerACPIRuntime(
+      platform: platform, regionHost: host, clock: SimulatedEmbeddedController())
+    let firstPath = "\\_SB_.EC0_.SMB0"
+    let secondPath = "\\_SB_.EC0_.SMB1"
+    let firstSlot = try XCTUnwrap(DeviceSlotHandle(rawValue: 23))
+    let secondSlot = try XCTUnwrap(DeviceSlotHandle(rawValue: 24))
+    try runtime.bindSMBus(firstPath, slot: firstSlot).get()
+    try runtime.bindSMBus(secondPath, slot: secondSlot).get()
+    try runtime.attachSMBus(
+      secondSlot, endpoint: LifecycleSMBusEndpoint(query: 0x32, marker: 0x42)
+    ).get()
+    try runtime.attachSMBus(
+      firstSlot, endpoint: LifecycleSMBusEndpoint(query: 0x31, marker: 0x41)
+    ).get()
+
+    let recorder = SMBusAttachmentRecorder()
+    let token = runtime.observeSMBusAttachments { recorder.record($0) }
+    XCTAssertEqual(
+      recorder.events, [.attached(firstPath, 0x41), .attached(secondPath, 0x42)])
+
+    runtime.detachSMBus(firstSlot)
+    runtime.removeSMBusAttachmentObserver(token)
+    runtime.detachSMBus(secondSlot)
+    XCTAssertEqual(
+      recorder.events,
+      [
+        .attached(firstPath, 0x41), .attached(secondPath, 0x42),
+        .detached(firstPath),
+      ])
   }
 
   func testRuntimeBindingRefusesNodesThatAreNotDistinctWellFormedHosts() throws {

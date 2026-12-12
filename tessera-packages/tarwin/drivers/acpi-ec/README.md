@@ -61,10 +61,15 @@ thermal devices firmware describes answer nothing.
     `EmbeddedControllerACPIRuntime` is the platform-process composition:
     it binds a published host node's slot to its namespace path, evaluates
     `_EC` for the driver, attaches the endpoint to `ECRegionHost` for
-    exactly the driver's lifetime, exposes that currently attached endpoint
-    by host path for serialized machine-composition inventory, and routes
-    each alarm taken while events are served to the consumer registered for
-    its exact host and address.
+    exactly the driver's lifetime, and exposes that currently attached
+    endpoint by host path for serialized machine-composition inventory.
+    `observeSMBusAttachments` is the exact lifecycle composition point:
+    registration replays already attached hosts in namespace-path order and
+    later carries the endpoint itself on attachment, the host path on
+    detachment, replacement as detachment before the newer attachment, and
+    binding removal or rebinding as the same detachment evidence. Alarms
+    taken while events are served route to the consumer registered for
+    their exact host and address.
     `SmartBatteryAlarmEvidence` decodes alarms from the reserved Smart
     Battery charger, manager or selector, and battery addresses into the
     source-specific ChargerStatus, BatterySystemState or SelectorState, and
@@ -183,9 +188,10 @@ read its events.
   operation-region buffer translation, bus errors as status answers rather
   than endpoint failures, bounded waiting when a host never completes,
   alarm taking and clearing, query-event alarm service, exact alarm routing,
-  runtime `_EC` evaluation, host-path endpoint lookup and region attachment
-  for exactly the driver lifetime, and the DeviceKit child driver's provider
-  connection and lifecycle.
+  runtime `_EC` evaluation, host-path endpoint lookup, region attachment for
+  exactly the driver lifetime, attachment-observation replay and replacement,
+  detach, unbind, rebind and exact observer removal, and the DeviceKit child
+  driver's provider connection and lifecycle.
 - `SmartBatteryCommandTests` runs the typed Smart Battery, charger and
   manager/selector command channel through the same host model: exact
   command numbers and word byte order, bit-field decoding, block commands,
@@ -218,16 +224,13 @@ the interface.
 
 ## Not implemented
 
-- Smart-battery devices behind the SMBus host are not yet driven as power
-  devices end to end. Their commands can be transmitted, their fixed
-  subsystem endpoints inventoried, supported and present manager or selector
-  slots enumerated by identity, their selection words written and their
-  alarm words decoded here, and `drivers/acpi-power` can translate and route
-  the alarms to control-method power devices. `SmartBatteryPowerComposition`
-  combines those inventories and routes for one attached host and
-  `SmartBatteryMachineComposition` keys those compositions by host for a
-  machine, but no system boot or driver runtime invokes either composition
-  yet.
+- Smart-battery devices behind the SMBus host have their command channel,
+  fixed subsystem inventory, manager or selector slot enumeration, alarm
+  decoding, control-method power routing and driver-runtime lifecycle
+  composition. `SmartBatteryMachineRuntime` follows this runtime's endpoint
+  attachment events in `drivers/acpi-power`; a system boot still has to
+  construct it with the machine's host-to-namespace topology for smart
+  batteries to appear on a physical machine end to end.
 - Using the controller before its driver starts still requires the boot
   process to map the ECDT registers and construct `ECBootController`;
   `EmbeddedControllerBootRuntime` performs the ownership handoff after

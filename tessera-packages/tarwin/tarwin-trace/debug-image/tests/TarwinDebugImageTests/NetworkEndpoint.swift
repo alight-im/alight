@@ -203,12 +203,18 @@ private final class EndpointHarness {
   var onConnect: (() -> Bool)?
   var reply: (UInt8) -> [UInt8] = { _ in [] }
 
-  init(initialSequence: UInt32 = 5000) {
+  init(
+    initialSequence: UInt32 = 5000,
+    challengeAckNanoseconds: UInt64 = 5_000_000_000,
+    challengeAcknowledgementsPerInterval: UInt64 = 10
+  ) {
     self.initialSequence = initialSequence
     endpoint = DebugNetworkEndpoint(
       configuration: DebugNetworkConfiguration(
         localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
-        initialSequence: initialSequence, retransmitNanoseconds: 200))
+        initialSequence: initialSequence, retransmitNanoseconds: 200,
+        challengeAckNanoseconds: challengeAckNanoseconds,
+        challengeAcknowledgementsPerInterval: challengeAcknowledgementsPerInterval))
   }
 
   func emit(_ length: UInt64, _ byte: (UInt64) -> UInt8) {
@@ -2074,29 +2080,233 @@ func networkEndpointRefusesNonUnicastPeerEvidenceAndInvalidConfiguration() {
 }
 
 @Test
-func networkEndpointIgnoresResetUnlessItCarriesTheExactNextInputSequence() {
+func networkEndpointInWindowResetAndSynProduceChallengeAcknowledgements() {
   let harness = EndpointHarness()
   harness.handshake()
+  harness.emitted.removeAll()
+
+  // Sequence 5097 is the first position outside the advertised
+  // [1001, 1001 + 4096) receive window and remains silent.
   harness.receive(
     peerTCPFrame(
       sequence: 1001 &+ 4096, acknowledgement: 5001,
       flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.emitted.isEmpty)
   #expect(harness.endpoint.phase == .established)
   #expect(harness.disconnects == 0)
 
+  // One sequence position inside the window is not proof of teardown, but it
+  // is enough evidence for RFC 5961's current-state challenge ACK.
   harness.receive(
     peerTCPFrame(
       sequence: 1002, acknowledgement: 5001,
-      flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 10)
+  #expect(harness.emitted.count == 1)
+  guard let resetChallenge = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("in-window reset challenge did not parse")
+    return
+  }
+  #expect(resetChallenge.tcp.flags == DebugTCPFlag.ack)
+  #expect(resetChallenge.tcp.sequence == 5001)
+  #expect(resetChallenge.tcp.acknowledgement == 1001)
+  #expect(resetChallenge.tcp.payloadBytes == 0)
   #expect(harness.endpoint.phase == .established)
   #expect(harness.disconnects == 0)
 
+  // A SYN in a synchronized state is challenge evidence irrespective of its
+  // sequence number. It does not reuse or alter the live connection.
+  harness.receive(
+    peerTCPFrame(sequence: 3000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 11)
+  #expect(harness.emitted.count == 2)
+  guard let synChallenge = parseEndpointFrame(harness.emitted[1]) else {
+    Issue.record("synchronized-state SYN challenge did not parse")
+    return
+  }
+  #expect(synChallenge.tcp.flags == DebugTCPFlag.ack)
+  #expect(synChallenge.tcp.sequence == 5001)
+  #expect(synChallenge.tcp.acknowledgement == 1001)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+
+  // The genuine exact-sequence reset still closes without answering reset
+  // with reset.
   harness.receive(
     peerTCPFrame(
       sequence: 1001, acknowledgement: 5001,
-      flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 12)
   #expect(harness.endpoint.phase == .listen)
   #expect(harness.disconnects == 1)
+  #expect(harness.emitted.count == 2)
+}
+
+@Test
+func networkEndpointChallengeAcknowledgementsAreThrottledAcrossConnections() {
+  let harness = EndpointHarness(
+    challengeAckNanoseconds: 1_000, challengeAcknowledgementsPerInterval: 3)
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  for offset in UInt32(0)..<UInt32(3) {
+    harness.receive(
+      peerTCPFrame(
+        sequence: 1002 &+ offset, acknowledgement: 5001,
+        flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: UInt64(offset))
+  }
+  #expect(harness.emitted.count == 3)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1006, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 999)
+  #expect(harness.emitted.count == 3)
+
+  // The exact interval end opens a new fixed accounting window.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1006, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 1_000)
+  #expect(harness.emitted.count == 4)
+
+  // Connection teardown does not reset the endpoint-wide budget: it exists
+  // precisely because stale or forged control traffic can reference control
+  // blocks that no longer exist.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 1_001)
+  #expect(harness.endpoint.phase == .listen)
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 1_100)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 1_200)
+  #expect(harness.emitted.count == 2)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1004, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 1_300)
+  #expect(harness.emitted.count == 2)
+
+  let suppressed = EndpointHarness(challengeAcknowledgementsPerInterval: 0)
+  suppressed.handshake()
+  suppressed.emitted.removeAll()
+  suppressed.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 0)
+  #expect(suppressed.emitted.isEmpty)
+
+  let unthrottled = EndpointHarness(
+    challengeAckNanoseconds: 0, challengeAcknowledgementsPerInterval: 2)
+  unthrottled.handshake()
+  unthrottled.emitted.removeAll()
+  for offset in UInt32(0)..<UInt32(3) {
+    unthrottled.receive(
+      peerTCPFrame(
+        sequence: 1002 &+ offset, acknowledgement: 5001,
+        flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 0)
+  }
+  #expect(unthrottled.emitted.count == 3)
+}
+
+@Test
+func networkEndpointScopesAcknowledgementEvidenceByMaximumPeerWindow() {
+  let harness = EndpointHarness()
+  // Start with a sixteen-byte peer window. The scoped lower edge is
+  // 5001 - 16 = 4985 once the handshake completes.
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn, window: 16))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 16))
+  #expect(harness.endpoint.phase == .established)
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 4984,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [65], window: 16), now: 20)
+  #expect(harness.received.isEmpty)
+  #expect(harness.emitted.count == 1)
+  guard let staleChallenge = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("stale-acknowledgement challenge did not parse")
+    return
+  }
+  #expect(staleChallenge.tcp.flags == DebugTCPFlag.ack)
+  #expect(staleChallenge.tcp.sequence == 5001)
+  #expect(staleChallenge.tcp.acknowledgement == 1001)
+
+  harness.emitted.removeAll()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 4985,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [65], window: 16), now: 21)
+  #expect(harness.received == [65])
+  #expect(harness.emitted.count == 1)  // the ordinary acknowledgement of byte 65
+
+  // A fresh update may grow MAX.SND.WND. Later retraction of the current
+  // window does not retract that maximum, as RFC 5961 requires.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 4096), now: 22)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 16), now: 23)
+  harness.emitted.removeAll()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 1000,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [66], window: 16), now: 24)
+  #expect(harness.received == [65, 66])
+}
+
+@Test
+func networkEndpointAcknowledgementScopeUsesModuloSequenceArithmetic() {
+  let harness = EndpointHarness(initialSequence: 12)
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  // SND.UNA/SND.NXT is 13 and MAX.SND.WND is 4096, so the lower edge wraps
+  // near zero. Acknowledgement 5 is only eight positions behind SND.UNA in
+  // modulo arithmetic and must remain acceptable duplicate evidence.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [67]))
+  #expect(harness.received == [67])
+  #expect(harness.emitted.count == 1)
+}
+
+@Test
+func networkEndpointChallengeAcknowledgementDoesNotDisturbInFlightOutput() {
+  let harness = EndpointHarness()
+  _ = establishedOutputFrame(harness)
+  let emissions = harness.emitted.count
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001,
+      flags: DebugTCPFlag.rst | DebugTCPFlag.ack), now: 30)
+  #expect(harness.emitted.count == emissions + 1)
+  #expect(harness.outputInFlight())
+  guard let challenge = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("in-flight challenge acknowledgement did not parse")
+    return
+  }
+  #expect(challenge.tcp.flags == DebugTCPFlag.ack)
+  #expect(challenge.tcp.sequence == 5003)
+  #expect(challenge.tcp.acknowledgement == 1002)
+  #expect(challenge.tcp.payloadBytes == 0)
+
+  // The untracked challenge consumed no sequence and displaced no recovery
+  // state: the original two output bytes still complete exactly at 5003.
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.ack))
+  #expect(!harness.outputInFlight())
+  #expect(harness.endpoint.phase == .established)
 }
 
 @Test

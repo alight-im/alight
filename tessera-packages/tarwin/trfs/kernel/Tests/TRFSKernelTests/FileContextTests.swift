@@ -549,17 +549,18 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(create(&c, root, "shared", directory: true).error, 0)
     XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [lookup(&c, root, "shared").result0, c.address(8192), 128]).error, 0)
     let object = load(c, 8208, as: UInt64.self)
+    let containerRights = TarwinRights.read | TarwinRights.enumerate | TarwinRights.traverse
+      | TarwinRights.inspect
     host.containers["group.docs"] = .found(
       FileRoot(
         volume: CallHost.volume, mount: CallHost.mount, object: object,
-        rights: TarwinRights.read | TarwinRights.enumerate | TarwinRights.traverse
-          | TarwinRights.inspect))
+        rights: containerRights))
     host.containers["group.secret"] = .notEntitled
     func openContainer(_ c: inout Caller, _ id: String, _ rights: UInt64) -> Completion {
       let at = c.put(id, at: 0)
       return c.submit(TarwinCall.sharedContainerOpen, [at, UInt64(id.utf8.count), rights])
     }
-    let opened = openContainer(&c, "group.docs", all)
+    let opened = openContainer(&c, "group.docs", containerRights)
     XCTAssertEqual(opened.error, 0)
     XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [opened.result0, c.address(8192), 128]).error, 0)
     XCTAssertEqual(load(c, 8208, as: UInt64.self), object)
@@ -569,8 +570,8 @@ final class FileContextTests: XCTestCase {
       c.call(TarwinCall.nodeCreate, [opened.result0, name, 1, 0, 0, all, c.port, 1]).status,
       status(4))
     XCTAssertEqual(openContainer(&c, "group.docs", TarwinRights.write).error, 4)
-    XCTAssertEqual(openContainer(&c, "group.secret", all).error, 5)
-    XCTAssertEqual(openContainer(&c, "group.none", all).error, 20)
+    XCTAssertEqual(openContainer(&c, "group.secret", containerRights).error, 5)
+    XCTAssertEqual(openContainer(&c, "group.none", containerRights).error, 20)
 
     host.paths[object] = "Shared Documents"
     let path = c.submit(TarwinCall.nodeDisplayPath, [opened.result0, c.address(8192), 256])

@@ -1941,8 +1941,19 @@ public enum SoftRebootTrampolineEntryControl {
   /// architectural addresses the new kernel validated. `sstatus.SUM` (bit
   /// 18) is supervisor access to user memory, the same class of replaced
   /// access policy as aarch64 PAN and x64 SMAP; only a user-copy primitive
-  /// may open it after the entered kernel installs its own state. All three
-  /// controls must therefore be clear at the first entered instruction.
+  /// may open it after the entered kernel installs its own state.
+  /// `sstatus.MXR` (bit 19) changes execute-only memory into readable data
+  /// memory, `sstatus.UBE` (bit 6) changes user memory endianness away from
+  /// Tarwin's fixed little-endian rv64 contract where implemented.
+  /// `sstatus.SPELP` (bit 23) is dormant expected-landing-pad state of the
+  /// replaced kernel, and `sstatus.SDT` (bit 24) is its armed double-trap
+  /// edge where Ssdbltrp is implemented. Disabling `senvcfg.LPE` does not
+  /// erase SPELP: the bit becomes live again when the entered kernel
+  /// republishes landing pads. A surviving SDT would instead make the first
+  /// trap escalate to machine mode as a double trap rather than reach the
+  /// replacement kernel's trap composition. Every one of those access,
+  /// endianness, control-flow and trap-critical controls must be clear at
+  /// the first entered instruction.
   ///
   /// The two `sstatus` vector-state fields are exact boot state rather than
   /// zero residue: FS and VS must both be Dirty (the mask `0x6600`) at
@@ -1954,7 +1965,7 @@ public enum SoftRebootTrampolineEntryControl {
   /// outside this predicate because they are architectural mode or transient
   /// state owned elsewhere.
   public static func rv64Neutral(senvcfg: UInt64, sstatus: UInt64) -> Bool {
-    senvcfg & (0xc | 0x3_0000_0000) == 0 && sstatus & (1 << 18) == 0
+    senvcfg & (0xc | 0x3_0000_0000) == 0 && sstatus & 0x18c0040 == 0
       && sstatus & 0x6600 == 0x6600
   }
 
@@ -2006,6 +2017,25 @@ public enum SoftRebootTrampolineEntryControl {
   /// its own trap composition before exceptions can be meaningful.
   public static func rv64TrapControlNeutral(stvec: UInt64, sie: UInt64) -> Bool {
     stvec == 0 && sie == 0
+  }
+
+  /// rv64: whether inherited supervisor scratch ownership is neutral.
+  ///
+  /// `sscratch` is the value at the first instruction of the entered kernel
+  /// and must be exactly zero. Tarwin's rv64 trap-entry contract is that
+  /// `tp` names the pinned per-CPU block while `sscratch` is zero whenever
+  /// kernel text can trap; the same register carries that per-CPU identity
+  /// only while a user thread is running. A nonzero inherited word is
+  /// therefore not inert scratch data: it names memory of the machine being
+  /// replaced and decides how the first later trap entry exchanges kernel
+  /// and user context. Clearing `stvec` prevents immediate transfer through
+  /// the old vector but does not erase this dormant ownership, which would
+  /// become live again when the entered kernel installed its own vector.
+  /// Zero is the kernel-mode handoff invariant; the entered kernel publishes
+  /// a nonzero user-transition value only for a thread and per-CPU block it
+  /// owns.
+  public static func rv64SupervisorScratchNeutral(sscratch: UInt64) -> Bool {
+    sscratch == 0
   }
 
   /// rv64: whether user counter access control is neutral.
