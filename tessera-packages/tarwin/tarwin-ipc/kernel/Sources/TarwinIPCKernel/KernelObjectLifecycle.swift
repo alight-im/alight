@@ -50,7 +50,11 @@ import TarwinSync
 ///   (Tarwin §10.5 rule 2), because the handle table the CPU locks belongs
 ///   to the dead process. The rings are handed back to notifications by the
 ///   polling CPU's next passes before the CPU is free, exactly as
-///   `KernelPollSpace.revoke` specifies.
+///   `KernelPollSpace.revoke` specifies. When the lifecycle also carries a
+///   `KernelRingPollAccountTable`, the state-pointer form withdraws the
+///   dead process's channel-buffer account publication in the same edge, so
+///   a later process of the same slot can never inherit or be charged for
+///   the dead process's queued ring bytes.
 ///
 /// The value is a copyable arrangement of pointers: the spaces are pinned
 /// kernel storage that outlive every hook routed here, exactly as for
@@ -81,10 +85,19 @@ public struct KernelObjectLifecycle {
   /// attribution cannot rely on termination being globally serial. The lock
   /// protects only the fixed boot table and its bounded name copy.
   public let bootServicesLock: UnsafePointer<KernelSpinLock>?
+  /// Process-state to channel-buffer-account routing, when the kernel gives
+  /// every process slot one account of the channel space. The table's fixed
+  /// storage is pinned exactly as the object spaces are; this copy is routing
+  /// evidence, not a second owner of the accounts.
+  public let ringPollAccounts: KernelRingPollAccountTable?
 
   /// The spaces are the kernel's pinned object pools, alive for every hook
   /// that can be routed through this value. When `bootServices` is present it
   /// is pinned boot-window storage serialized by `bootServicesLock`.
+  /// `ringPollAccounts` covers the pinned process-state slots, and `channels`
+  /// must carry an account at every such slot. The account table may be
+  /// larger: extra slots can be fixed kernel or job accounts and are simply
+  /// never routed through the process-state table.
   // Invariant: the caller's pinning promise above is taken once; each hook
   // uses only the spaces it is documented to reach.
   public init(
@@ -92,13 +105,22 @@ public struct KernelObjectLifecycle {
     observers: UnsafePointer<KernelObserverSpace>, timers: UnsafePointer<KernelTimerSpace>,
     polling: UnsafePointer<KernelPollSpace>? = nil,
     bootServices: UnsafeMutablePointer<BootServiceTable>? = nil,
-    bootServicesLock: UnsafePointer<KernelSpinLock>? = nil
+    bootServicesLock: UnsafePointer<KernelSpinLock>? = nil,
+    ringPollAccounts: KernelRingPollAccountTable? = nil
   ) {
     let noBootServices = unsafe bootServices == nil
     let hasBootServicesLock = unsafe bootServicesLock != nil
     precondition(
       noBootServices || hasBootServicesLock,
       "a boot service registry without its mutation lock cannot be terminated into")
+    if let ringPollAccounts {
+      guard let accounts = unsafe channels.pointee.accounts else {
+        preconditionFailure("ring-polling account routing without channel buffer accounts")
+      }
+      precondition(
+        accounts.count >= ringPollAccounts.count,
+        "ring-polling account routing and channel buffer accounts do not cover every process slot")
+    }
     unsafe self.channels = channels
     unsafe self.ports = ports
     unsafe self.observers = observers
@@ -106,6 +128,7 @@ public struct KernelObjectLifecycle {
     unsafe self.polling = polling
     unsafe self.bootServices = bootServices
     unsafe self.bootServicesLock = bootServicesLock
+    self.ringPollAccounts = ringPollAccounts
   }
 
   /// `CallMachine.destroy`: the last reference to `header` is gone. True
@@ -217,6 +240,67 @@ public struct KernelObjectLifecycle {
     unsafe observers.pointee.portClosed(operation)
   }
 
+  /// Open and publish the channel-buffer account of a newly created process.
+  /// The composition calls this after `KernelTaskSpace.createProcess` has made
+  /// the state pointer exact and before the process can perform or be polled
+  /// for IPC. Nil means this lifecycle carries no account routing, the state
+  /// is outside the pinned process slab, or the account slot's generation
+  /// space is exhausted. In the last two cases the process must not be
+  /// admitted: its channel and ring writes would be footprint-free.
+  ///
+  /// The returned stamp is the value channel and service contexts install in
+  /// their `buffers` field for ordinary system calls made by the process.
+  /// `processBufferAccount` is the same lookup for contexts made later.
+  // Invariant: the initializer proved that the channel-space account array
+  // covers every slot the process-state table can route. Publication
+  // serialization with the process slot's creation lifetime is the caller's
+  // contract, exactly as `KernelRingPollAccountTable.openAccount` documents.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func openProcessBufferAccount(
+    for process: UnsafeMutablePointer<ProcessCallState>
+  ) -> UInt64? {
+    guard let ringPollAccounts, let accounts = unsafe channels.pointee.accounts else {
+      return nil
+    }
+    return ringPollAccounts.openAccount(for: process, in: accounts)
+  }
+
+  /// The currently published channel-buffer account stamp of `process`, zero
+  /// when this lifecycle has no routing or none is published. Contexts use
+  /// the atomic answer at construction; account generation checking inside
+  /// `ChannelBufferAccounts` prevents a stamp whose process has terminated
+  /// from being charged afterward.
+  // Invariant: as `openProcessBufferAccount`; the lookup is bounded atomic
+  // routing evidence and dereferences no process state.
+  @_semantics("tarwin.context.any")
+  public func processBufferAccount(
+    for process: UnsafeMutablePointer<ProcessCallState>
+  ) -> UInt64 {
+    guard let ringPollAccounts else { return 0 }
+    return ringPollAccounts.bufferAccount(for: process)
+  }
+
+  /// Withdraw and close the process's channel-buffer account publication.
+  /// False means there is no routing or the state had no published account.
+  /// Withdrawal precedes the account close inside the table implementation,
+  /// so new polling lookups immediately become uncharged while a racing
+  /// operation that already copied the old stamp fails that stamp's
+  /// generation check rather than charging a later use of the slot.
+  // Invariant: as `openProcessBufferAccount`. Termination serialization is
+  // supplied by the caller; this leaf performs only the atomic withdrawal and
+  // one account-lock generation transition.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func closeProcessBufferAccount(
+    for process: UnsafeMutablePointer<ProcessCallState>
+  ) -> Bool {
+    guard let ringPollAccounts, let accounts = unsafe channels.pointee.accounts else {
+      return false
+    }
+    return ringPollAccounts.closeAccount(for: process, in: accounts)
+  }
+
   /// The IPC half of `CallMachine.terminated`: while the boot window is
   /// live, first attribute the death through the boot service registry and
   /// withdraw a hit exactly once; then revoke the process's dedicated polling
@@ -260,5 +344,34 @@ public struct KernelObjectLifecycle {
     if let outcome = unsafe outcome { unsafe outcome.pointee = attribution }
     guard let polling = unsafe polling else { return nil }
     return unsafe polling.pointee.revoke(process: process, machine: machine)
+  }
+
+  /// The state-pointer form of `CallMachine.terminated`, the form the task
+  /// space actually raises. It first withdraws the process's channel-buffer
+  /// account publication when this lifecycle carries the process-slot table,
+  /// then performs the boot-death and polling-grant routing of the koid form.
+  /// Closing first is deliberate: ring drain operations already carrying the
+  /// old stamp fail its generation check, new polling lookups see zero, and
+  /// neither can charge bytes to the next process admitted to the same slot.
+  ///
+  /// A process that never opened an account is valid and simply has nothing
+  /// to close; `closeProcessBufferAccount`'s false answer is not a
+  /// termination failure because kernels may run without IPC buffer accounts
+  /// or admit uncharged kernel-internal process records deliberately.
+  // Invariant: `state` is the pinned live process state supplied by the task
+  // space at its cleanup edge. The koid read is immutable object identity;
+  // the independent account, boot-registry and polling mutations retain the
+  // serialization documented on their own operations.
+  @discardableResult
+  public func processTerminated<M: CallMachine>(
+    state: UnsafeMutablePointer<ProcessCallState>, machine: M,
+    bootDeathReport report: UnsafeMutableBufferPointer<UInt8>? = nil,
+    bootServiceDeath outcome: UnsafeMutablePointer<BootServiceDeathOutcome>? = nil
+  ) -> RingPollRevocation? {
+    _ = closeProcessBufferAccount(for: state)
+    let process = unsafe state.pointee.koid
+    return processTerminated(
+      process: process, machine: machine,
+      bootDeathReport: report, bootServiceDeath: outcome)
   }
 }

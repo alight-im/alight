@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinABI
 import TarwinCallKernel
 import TarwinChannelCalls
@@ -78,12 +79,15 @@ private final class EarlyBootKernelFixture {
   }
 
 
-  func machine(for host: Host) -> KernelEarlyBootMachine<Host.Machine> {
+  func machine(
+    for host: Host, ringPollAccounts: KernelRingPollAccountTable? = nil
+  ) -> KernelEarlyBootMachine<Host.Machine> {
     KernelEarlyBootMachine(
       channels: UnsafePointer(host.channels), objects: UnsafePointer(host.space),
       startupObjects: objectDirectory, staging: staging,
       processes: processes,
-      machine: Host.Machine(host: host, threadSlot: 0, cpuSlot: 0, objectWait: false))
+      machine: Host.Machine(host: host, threadSlot: 0, cpuSlot: 0, objectWait: false),
+      ringPollAccounts: ringPollAccounts)
   }
 }
 
@@ -281,6 +285,56 @@ final class KernelEarlyBootTests: XCTestCase {
     XCTAssertEqual(calls.withWriter { table, _ in table.count }, 1)
     machine.closeKernelEnd(pair.child)
     machine.closeKernelEnd(pair.peer)
+  }
+
+  /// Bootstrap pair creation is the fail-closed account admission edge for a
+  /// suspended early service: a service process whose creation did not
+  /// publish an account receives the exact slot use before its first channel
+  /// exists, while a publication the central process lifecycle already made
+  /// is preserved rather than opened twice.
+  func testMakePairOpensOrPreservesProcessBufferAccount() {
+    let fixture = EarlyBootKernelFixture()
+    defer { fixture.destroy() }
+    let host = Host(channels: 2, messages: 2, queueBytes: 256, processes: 4)
+    let stamps = UnsafeMutableBufferPointer<Atomic<UInt64>>.allocate(
+      capacity: host.processStates.count)
+    defer {
+      stamps.baseAddress?.deinitialize(count: stamps.count)
+      stamps.deallocate()
+    }
+    guard
+      let table = KernelRingPollAccountTable(
+        processStates: host.processStates, stamps: stamps),
+      let accounts = host.channels.pointee.accounts
+    else {
+      return XCTFail("valid ring-polling account geometry was refused")
+    }
+    let first = host.process(handles: 4)
+    let second = host.process(handles: 4)
+    XCTAssertTrue(fixture.processes.pointee.bind(process: first.pointee.koid, state: first))
+    XCTAssertTrue(fixture.processes.pointee.bind(process: second.pointee.koid, state: second))
+    var machine = fixture.machine(for: host, ringPollAccounts: table)
+
+    XCTAssertEqual(table.bufferAccount(for: first), 0)
+    guard let firstPair = machine.makePair(for: first.pointee.koid) else {
+      return XCTFail("the first bootstrap channel pair was not created")
+    }
+    let opened = table.bufferAccount(for: first)
+    XCTAssertNotEqual(opened, 0)
+
+    guard let existing = table.openAccount(for: second, in: accounts) else {
+      return XCTFail("the second process account did not open")
+    }
+    guard let secondPair = machine.makePair(for: second.pointee.koid) else {
+      return XCTFail("the second bootstrap channel pair was not created")
+    }
+    XCTAssertEqual(table.bufferAccount(for: second), existing)
+    XCTAssertNotEqual(existing, opened)
+
+    machine.closeKernelEnd(firstPair.child)
+    machine.closeKernelEnd(firstPair.peer)
+    machine.closeKernelEnd(secondPair.child)
+    machine.closeKernelEnd(secondPair.peer)
   }
 
   /// Closing an unpublished pair is the boot-failure inverse of publication:

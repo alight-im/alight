@@ -339,14 +339,26 @@ enum KiosArchives {
   /// One of `names` beside `swiftExecutable`, or nil when the executable is
   /// only a program name or none of the sibling tools exists.
   static func toolBesideSwift(_ names: [String], swiftExecutable: String?) -> String? {
-    guard let swiftExecutable, swiftExecutable.contains("/") else { return nil }
-    let bin = URL(fileURLWithPath: swiftExecutable).deletingLastPathComponent()
-    for name in names {
-      let candidate = bin.appending(path: name)
-      if FileManager.default.isExecutableFile(atPath: candidate.path) {
-        return candidate.path
+    if let swiftExecutable, swiftExecutable.contains("/") {
+      let bin = URL(fileURLWithPath: swiftExecutable).deletingLastPathComponent()
+      for name in names {
+        let candidate = bin.appending(path: name)
+        if FileManager.default.isExecutableFile(atPath: candidate.path) {
+          return candidate.path
+        }
       }
     }
+    #if os(macOS)
+    // `/usr/bin/swift` (and shims that forward to it) is Xcode's xcrun launcher rather than a
+    // toolchain sibling. The matching tool shims select the active developer toolchain without
+    // encoding one Xcode installation's layout here; this also covers Command Line Tools installs.
+    for name in names {
+      let shim = "/usr/bin/\(name)"
+      if FileManager.default.isExecutableFile(atPath: shim) {
+        return shim
+      }
+    }
+    #endif
     return nil
   }
 }

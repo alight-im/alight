@@ -282,7 +282,6 @@ public struct Bundler: Sendable {
     if let selected = Self.selectedDeveloperDirectory() {
       candidates.append(selected.appending(path: "usr/bin/actool"))
     }
-    candidates.append(URL(fileURLWithPath: "/Applications/Xcode.app/Contents/Developer/usr/bin/actool"))
     for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate.path) {
       return candidate
     }

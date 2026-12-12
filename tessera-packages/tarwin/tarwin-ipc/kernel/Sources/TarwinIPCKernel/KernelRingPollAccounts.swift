@@ -42,6 +42,15 @@ public protocol KernelRingPollAccounting {
 ///
 /// All storage is pinned and fixed. Every operation is constant-time in the
 /// number of processes, ports, channels and messages.
+///
+/// The production lifecycle edges are in the kernel module rather than left
+/// for every composition to rediscover: `KernelObjectLifecycle` opens and
+/// looks up these stamps for ordinary process contexts and withdraws them in
+/// the state-pointer form of `CallMachine.terminated`, while
+/// `KernelEarlyBootMachine` fails closed unless it can open the account of a
+/// suspended early service before its first bootstrap channel exists. These
+/// primitives remain public because kernels with a different process-slot
+/// ownership shape still need to compose those edges themselves.
 @safe
 public struct KernelRingPollAccountTable: KernelRingPollAccounting, @unchecked Sendable {
   private let processStates: UnsafeMutableBufferPointer<ProcessCallState>

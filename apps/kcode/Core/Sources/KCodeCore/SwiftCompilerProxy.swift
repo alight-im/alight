@@ -98,6 +98,16 @@ public enum SwiftCompilerProxy {
       }
     }
 
+    #if os(macOS)
+    // Xcode's command-line `swift` may be reached through a launcher outside the toolchain (the
+    // `/usr/bin` xcrun shim or a wrapper around it). In that arrangement the compiler entry point
+    // with the same platform-environment behavior is the sibling xcrun shim, not the toolchain's
+    // bare `swiftc` executable: the shim supplies the default SDK context Xcode expects.
+    if FileManager.default.isExecutableFile(atPath: "/usr/bin/swiftc") {
+      return "/usr/bin/swiftc"
+    }
+    #endif
+
     let command = Command(executable: resolvedSwift, arguments: ["-print-target-info"])
     let process = try ProcessRunner.makeProcess(command)
     let pipe = Pipe()

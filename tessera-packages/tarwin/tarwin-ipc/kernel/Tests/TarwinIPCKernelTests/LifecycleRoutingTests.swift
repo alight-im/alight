@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TarwinABI
 import TarwinCallKernel
 import TarwinIPC
@@ -23,6 +24,25 @@ final class LifecycleRoutingTests: XCTestCase {
 
   private func machine(_ host: Host) -> Host.Machine {
     Host.Machine(host: host, threadSlot: 0, cpuSlot: 0, objectWait: false)
+  }
+
+  private func stampStorage(
+    for host: Host
+  ) -> UnsafeMutableBufferPointer<Atomic<UInt64>> {
+    UnsafeMutableBufferPointer<Atomic<UInt64>>.allocate(capacity: host.processStates.count)
+  }
+
+  private func lifecycleWithAccounts(
+    _ host: Host, stamps storage: UnsafeMutableBufferPointer<Atomic<UInt64>>
+  ) -> KernelObjectLifecycle? {
+    guard
+      let accounts = KernelRingPollAccountTable(
+        processStates: host.processStates, stamps: storage)
+    else { return nil }
+    return KernelObjectLifecycle(
+      channels: UnsafePointer(host.channels), ports: UnsafePointer(host.ports),
+      observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
+      polling: host.polling.map { UnsafePointer($0) }, ringPollAccounts: accounts)
   }
 
   /// `destroy` routing claims exactly the objects the IPC spaces own: a
@@ -130,6 +150,81 @@ final class LifecycleRoutingTests: XCTestCase {
     let host = Host(channels: 1)
     let process = host.process(handles: 8)
     XCTAssertNil(host.lifecycle.processTerminated(process: process.pointee.koid, machine: machine(host)))
+  }
+
+  /// The lifecycle-owned account routing opens the exact process-slot use of
+  /// the channel space's account table, exposes it for later context
+  /// construction, and closes the publication exactly once.
+  func testProcessBufferAccountLifecycleUsesTheChannelSpaceAccounts() {
+    let host = Host(channels: 1, processes: 4)
+    let storage = stampStorage(for: host)
+    defer {
+      storage.baseAddress?.deinitialize(count: storage.count)
+      storage.deallocate()
+    }
+    guard let lifecycle = lifecycleWithAccounts(host, stamps: storage) else {
+      return XCTFail("valid ring-polling account geometry was refused")
+    }
+    let process = host.process(handles: 8)
+
+    XCTAssertEqual(lifecycle.processBufferAccount(for: process), 0)
+    guard let firstUse = lifecycle.openProcessBufferAccount(for: process) else {
+      return XCTFail("the process buffer account did not open")
+    }
+    XCTAssertNotEqual(firstUse, 0)
+    XCTAssertEqual(lifecycle.processBufferAccount(for: process), firstUse)
+    XCTAssertEqual(host.channels.pointee.accounts?.bytes(firstUse), 0)
+
+    XCTAssertTrue(lifecycle.closeProcessBufferAccount(for: process))
+    XCTAssertEqual(lifecycle.processBufferAccount(for: process), 0)
+    XCTAssertFalse(lifecycle.closeProcessBufferAccount(for: process))
+
+    guard let secondUse = lifecycle.openProcessBufferAccount(for: process) else {
+      return XCTFail("the process slot's next buffer account use did not open")
+    }
+    XCTAssertNotEqual(secondUse, firstUse)
+    XCTAssertEqual(lifecycle.processBufferAccount(for: process), secondUse)
+  }
+
+  /// The state-pointer termination edge retires the account generation that
+  /// charged a live channel write. Bytes already queued remain readable
+  /// under their message ownership, but they no longer count against the
+  /// dead process and can never be moved onto a later use of the slot; the
+  /// same edge still revokes the dead service's polling CPU.
+  func testStateTerminationClosesChargedBufferAccountAndRevokesPolling() {
+    let host = Host(channels: 1, processes: 4, pollCPUs: 1)
+    let storage = stampStorage(for: host)
+    defer {
+      storage.baseAddress?.deinitialize(count: storage.count)
+      storage.deallocate()
+    }
+    guard let lifecycle = lifecycleWithAccounts(host, stamps: storage) else {
+      return XCTFail("valid ring-polling account geometry was refused")
+    }
+    let process = host.process(handles: 16)
+    guard let stamp = lifecycle.openProcessBufferAccount(for: process) else {
+      return XCTFail("the process buffer account did not open")
+    }
+    var kernel = Kernel(host, process, buffers: stamp)
+    let (a, b) = kernel.createPair()
+    let payload = Array(repeating: UInt8(0x5a), count: 32)
+    XCTAssertEqual(kernel.send(a, payload).status, 0)
+    XCTAssertEqual(host.channels.pointee.accounts?.bytes(stamp), UInt64(payload.count))
+
+    let space = host.polling!
+    XCTAssertEqual(
+      space.pointee.grant(
+        process: process.pointee.header, cpu: 0, policy: AllowAll(), machine: machine(host)),
+      .admitted(.granted))
+    XCTAssertEqual(
+      lifecycle.processTerminated(state: process, machine: machine(host)),
+      .released(cpu: 0))
+
+    XCTAssertEqual(lifecycle.processBufferAccount(for: process), 0)
+    XCTAssertEqual(host.channels.pointee.accounts?.bytes(stamp), 0)
+    XCTAssertNil(space.pointee.pollingCPU(of: process.pointee.koid))
+    XCTAssertEqual(kernel.take(b).bytes, payload)
+    XCTAssertEqual(host.channels.pointee.accounts?.bytes(stamp), 0)
   }
 
   /// While the kernel-owned boot window is live, process termination is also

@@ -42,6 +42,8 @@ struct KiosModuleSupportTests {
       "-Xswiftc", "-driver-batch-size-limit", "-Xswiftc", "1",
     ])
     #expect(!KiosTree.frameworkBuildSwiftFlags(["-Xswiftc", "-typecheck"]).contains("--use-integrated-swift-driver"))
+    #expect(!KiosTree.frameworkBuildSwiftFlags([], buildSystem: .native).contains("--use-integrated-swift-driver"))
+    #expect(KiosTree.frameworkBuildSwiftFlags([], buildSystem: .swiftbuild).contains("--use-integrated-swift-driver"))
   }
 
   @Test func compilerToolNamesDecodeTheirMacroModule() {
@@ -160,7 +162,7 @@ struct KiosModuleSupportTests {
     #expect(lines.contains("name: \"\(KiosTree.combineGateModule)\","))
     #expect(lines.contains("name: \"\(KiosTree.openSourceCoreFoundationBootstrapTarget)\","))
     #expect(lines.contains("name: \"\(KiosTree.openSourceFoundationBootstrapTarget)\","))
-    #expect(lines.contains(".product(name: \"CoreFoundation\", package: \"swift-corelibs-foundation\")"))
+    #expect(lines.contains(".product(name: \"CoreFoundation\", package: \"swift-corefoundation\")"))
     #expect(lines.contains(".product(name: \"Foundation\", package: \"swift-corelibs-foundation\"),"))
     #expect(lines.contains(".product(name: \"FoundationXML\", package: \"swift-corelibs-foundation\"),"))
     #expect(lines.contains(".product(name: \"FoundationNetworking\", package: \"swift-corelibs-foundation\")"))

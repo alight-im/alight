@@ -463,6 +463,15 @@ public struct KernelBootStartupWriteOwner<M: CallMachine>: StartupChannelWriteOw
 /// object space are all pinned kernel storage. The boot chain serializes every
 /// use; nothing here allocates or introduces a second ordering of boot
 /// writes.
+///
+/// When the machine carries `KernelRingPollAccountTable` routing, making the
+/// bootstrap pair is also the bounded point at which a suspended early
+/// service's channel-buffer account is opened if process creation did not
+/// already publish one. The child cannot have performed IPC yet, so this is
+/// still before its first charge. A state outside the process slab or an
+/// exhausted account generation refuses the pair before a channel slot is
+/// consumed; a running boot service never becomes an uncharged ring-polling
+/// process by accident.
 @safe
 public struct KernelEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
   public typealias End = KernelEarlyBootEnd
@@ -473,6 +482,12 @@ public struct KernelEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
   public let startupObjects: UnsafeMutablePointer<BootStartupObjectDirectory>
   public let staging: UnsafeMutablePointer<HandleTable>
   public let processes: UnsafeMutablePointer<KernelEarlyBootProcessDirectory>
+  /// Optional process-slot routing to the buffer accounts carried by
+  /// `channels`. Every process-state slot must have an account slot; extra
+  /// account slots may serve fixed kernel or job accounts. The table's atomic
+  /// publication is safe because the boot chain is serialized while process
+  /// termination uses the same atomic withdrawal discipline.
+  public let ringPollAccounts: KernelRingPollAccountTable?
   public var machine: M
   /// The process and channel slot of the most recently created bootstrap
   /// pair, plus whether its one startup writer was vended. `EarlyServiceBoot`
@@ -492,13 +507,23 @@ public struct KernelEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
     channels: UnsafePointer<KernelChannelSpace>, objects: UnsafePointer<KernelObjectSpace>,
     startupObjects: UnsafeMutablePointer<BootStartupObjectDirectory>,
     staging: UnsafeMutablePointer<HandleTable>,
-    processes: UnsafeMutablePointer<KernelEarlyBootProcessDirectory>, machine: M
+    processes: UnsafeMutablePointer<KernelEarlyBootProcessDirectory>, machine: M,
+    ringPollAccounts: KernelRingPollAccountTable? = nil
   ) {
+    if let ringPollAccounts {
+      guard let accounts = unsafe channels.pointee.accounts else {
+        preconditionFailure("early-service ring account routing without channel buffer accounts")
+      }
+      precondition(
+        accounts.count >= ringPollAccounts.count,
+        "early-service ring account routing and channel buffer accounts do not cover every process slot")
+    }
     unsafe self.channels = channels
     unsafe self.objects = objects
     unsafe self.startupObjects = startupObjects
     unsafe self.staging = staging
     unsafe self.processes = processes
+    self.ringPollAccounts = ringPollAccounts
     self.machine = machine
   }
 
@@ -530,13 +555,25 @@ public struct KernelEarlyBootMachine<M: CallMachine>: EarlyBootMachine {
   /// of a newly created channel. Charging both end objects to the child's job
   /// makes the fixed kernel-memory ownership of the bootstrap channel follow
   /// the process being started rather than the kernel's otherwise invisible
-  /// boot actuator.
+  /// boot actuator. When ring-polling account routing is present, the
+  /// suspended process must already have a published account or acquire its
+  /// one slot use here before the channel slot is taken; otherwise the pair
+  /// is refused with no channel mutation. An account opened here is process
+  /// lifetime state, so later boot-pair failure does not close it behind the
+  /// process lifecycle's back.
   // Invariant: the slot is fresh, so only this machine can publish or close
   // its ends. Registration failure happens before any token escapes; both
   // creator references are then still present and are dropped exactly once.
+  // Account publication is atomic and process-lifecycle owned; it is not a
+  // reference of this channel pair.
   @_semantics("tarwin.context.any")
   public mutating func makePair(for process: UInt64) -> (child: End, peer: End)? {
     guard let state = unsafe processes.pointee.process(process) else { return nil }
+    if let ringPollAccounts, ringPollAccounts.bufferAccount(for: state) == 0 {
+      guard let accounts = unsafe channels.pointee.accounts,
+        ringPollAccounts.openAccount(for: state, in: accounts) != nil
+      else { return nil }
+    }
     let ownerJob = unsafe state.pointee.job
     guard let slot = unsafe channels.pointee.create(ownerJob: ownerJob) else { return nil }
     let ends = unsafe channels.pointee.ends(of: slot)

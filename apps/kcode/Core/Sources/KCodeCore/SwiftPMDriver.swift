@@ -476,13 +476,44 @@ public struct SwiftPMDriver: Sendable {
 
     let swift = try swiftExecutable(for: request)
     let realCompiler = try SwiftCompilerProxy.swiftCompiler(forSwift: swift)
+    // SwiftPM's native engine derives the compiler driver's mode from the basename in
+    // `SWIFT_EXEC`. The proxy still has to be this KCode executable, so give SwiftPM a
+    // generated `swiftc` filesystem link back to it; the proxy activates from its marker
+    // environment, not from its display name. Swift Build accepts the same shape, keeping
+    // one proxy layout across engines.
+    let proxyExecutable = SwiftCompilerProxy.proxyExecutablePath()
+    let proxyDirectory = derivedData(for: request).appending(path: "CompilerProxy", directoryHint: .isDirectory)
+    let proxyName = realCompiler.hasSuffix(".exe") ? "swiftc.exe" : "swiftc"
+    let compilerNamedProxy = proxyDirectory.appending(path: proxyName).path
+    func removeCompilerNamedProxy() throws {
+      // `fileExists` follows the link and therefore misses a broken proxy left by an earlier
+      // KCode installation. Asking for its destination detects the symlink entry itself.
+      guard FileManager.default.fileExists(atPath: compilerNamedProxy)
+              || (try? FileManager.default.destinationOfSymbolicLink(atPath: compilerNamedProxy)) != nil
+      else { return }
+      try FileManager.default.removeItem(atPath: compilerNamedProxy)
+    }
+    do {
+      try FileManager.default.createDirectory(at: proxyDirectory, withIntermediateDirectories: true)
+      try removeCompilerNamedProxy()
+      try FileManager.default.createSymbolicLink(
+        atPath: compilerNamedProxy, withDestinationPath: proxyExecutable)
+    } catch {
+      // Some Windows filesystems or privileges deny symlinks. A copy is equivalent for the
+      // lifetime of one build invocation and still carries the required `swiftc` basename.
+      try removeCompilerNamedProxy()
+      try FileManager.default.copyItem(atPath: proxyExecutable, toPath: compilerNamedProxy)
+    }
+    let effectiveProxy = FileManager.default.isExecutableFile(atPath: compilerNamedProxy)
+      ? compilerNamedProxy
+      : proxyExecutable
     var command = command
     command.environment.merge(
       SwiftCompilerProxy.environment(
         targetTriple: targetTriple ?? "",
         moduleDirectories: kiosModules.directories,
         realCompiler: realCompiler,
-        proxyExecutable: SwiftCompilerProxy.proxyExecutablePath()),
+        proxyExecutable: effectiveProxy),
       uniquingKeysWith: { _, new in new })
     return command
   }
@@ -1026,7 +1057,9 @@ public struct SwiftPMDriver: Sendable {
       let configuration = request.configuration.swiftPMValue
       if let triple = request.destination?.targetTriple {
         let versionless = KiosRuntimeEnvironment.versionlessTriple(triple)
-        let triples = triple == versionless ? [triple] : [triple, versionless]
+        // SwiftPM 6.4's native cross-build layout strips the OS version. Keep the full-triple
+        // spelling as a compatibility candidate for artifacts produced by older toolchains.
+        let triples = triple == versionless ? [triple] : [versionless, triple]
         return triples.map { triple in
           scratch.appending(path: triple, directoryHint: .isDirectory)
             .appending(path: configuration, directoryHint: .isDirectory)

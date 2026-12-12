@@ -249,7 +249,7 @@ public struct KiosTree: Sendable {
   }
 
   /// SwiftPM arguments every framework-set build carries before caller-supplied flags.
-  static func frameworkBuildSwiftFlags(_ callerFlags: [String]) -> [String] {
+  static func frameworkBuildSwiftFlags(_ callerFlags: [String], buildSystem: BuildSystem? = nil) -> [String] {
     var flags: [String] = []
 
     // SwiftPM's default swiftbuild planning can otherwise combine several primary files in one frontend and
@@ -259,9 +259,12 @@ public struct KiosTree: Sendable {
     // deliberately supplies a debug-info setting replaces the default.
     let compilerFlags = forwardedSwiftCompilerArguments(callerFlags)
     // The integrated driver plans emit-module jobs as consumers of object files. That is correct for a
-    // normal compile, but a typecheck-only module pass deliberately has no object outputs; forcing the
-    // integrated driver there makes native SwiftPM report those intentionally absent objects as missing.
-    if !compilerFlags.contains("-typecheck"), !callerFlags.contains("--use-integrated-swift-driver") {
+    // normal Swift Build compile, but a typecheck-only module pass deliberately has no object outputs;
+    // forcing the integrated driver there makes native SwiftPM report those intentionally absent objects
+    // as missing. Native SwiftPM's integrated-driver mode itself is incomplete, so normal native builds
+    // keep the compiler-driver default rather than entering that unsupported job-output shape.
+    if buildSystem != .native,
+       !compilerFlags.contains("-typecheck"), !callerFlags.contains("--use-integrated-swift-driver") {
       flags.append("--use-integrated-swift-driver")
     }
     if !callerFlags.contains("-debug-info-format") {
@@ -470,12 +473,21 @@ public struct KiosTree: Sendable {
        !Self.forwardedSwiftCompilerArguments(callerSwiftFlags).contains("-typecheck") {
       callerSwiftFlags += ["-Xswiftc", "-typecheck"]
     }
-    let baseSwiftFlags = Self.frameworkBuildSwiftFlags(callerSwiftFlags)
+    let baseSwiftFlags = Self.frameworkBuildSwiftFlags(callerSwiftFlags, buildSystem: request.buildSystem)
     let sqliteMap: URL? = KiosClangModules.sqliteNeedsModuleShim(for: destination)
       ? try KiosClangModules.prepareSQLiteShim(in: scratch)
       : nil
     let includesOpenSourceFoundation = umbrella.packages.contains("KFoundation")
-    let productsForLayout = try await driver.binPath(for: request)
+    // The umbrella's products layout is determined by the build engine and destination. Infer it
+    // directly rather than asking SwiftPM: `--show-bin-path` evaluates the generated package and can
+    // fail before the first framework target even though no product-query result is needed here.
+    func productsDirectory() async throws -> URL {
+      if let inferred = driver.inferredProductsDirectories(for: request).first {
+        return inferred
+      }
+      return try await driver.binPath(for: request)
+    }
+    let productsForLayout = try await productsDirectory()
     let icuMap = KiosClangModules.foundationICUGeneratedModuleMap(
       scratchDirectory: scratch,
       productsDirectory: productsForLayout,
@@ -556,7 +568,7 @@ public struct KiosTree: Sendable {
         request.extraSwiftFlags += ["-Xswiftc", "-no-verify-emitted-module-interface"]
       }
     }
-    let bin = try await driver.binPath(for: request)
+    let bin = try await productsDirectory()
 
     func stageBuildProducts(overwrite: Bool) throws {
       // A compile that fails before its first successful target must not leave an empty module

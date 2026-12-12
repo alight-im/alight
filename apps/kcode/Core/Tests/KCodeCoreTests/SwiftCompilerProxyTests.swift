@@ -332,6 +332,30 @@ struct SwiftCompilerProxyTests {
     #expect(command.environment[SwiftCompilerProxy.realCompilerVariable]?.contains("swiftc") == true)
   }
 
+  #if !os(Windows)
+  @Test func aBrokenCompilerProxyLinkIsReplaced() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-broken-proxy-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let proxyDirectory = root.appending(path: "CompilerProxy", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: proxyDirectory, withIntermediateDirectories: true)
+    let proxy = proxyDirectory.appending(path: "swiftc")
+    try FileManager.default.createSymbolicLink(
+      at: proxy, withDestinationURL: root.appending(path: "removed-kcode"))
+
+    var request = BuildRequest(package: FileManager.default.temporaryDirectory)
+    request.destination = Destination(platform: .macCatalyst)
+    request.buildSystem = .swiftbuild
+    request.derivedData = root
+    let command = try SwiftPMDriver(store: fakeToolchainStore(), console: .quiet).buildCommand(
+      for: request,
+      kiosModules: KiosModuleSet(directories: [targetModuleDirectory()], modules: ["KwiftUI"]))
+
+    #expect(command.environment["SWIFT_EXEC"] == proxy.path)
+    #expect(FileManager.default.isExecutableFile(atPath: proxy.path))
+  }
+  #endif
+
   @Test func hostBuildsWithModulesUseTheProxyAndModulelessSwiftBuildsStayDirect() throws {
     let modules = FileManager.default.temporaryDirectory
       .appending(path: "target-modules", directoryHint: .isDirectory)
