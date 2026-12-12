@@ -37,9 +37,14 @@ final class EvacuationTests: XCTestCase {
     self.memory = memory
     self.clocks = clocks
     let described = (0..<processors).map { cpu in
+      // One compact physical core per logical processor: the topology
+      // storage represents at most eight hardware threads of one core, so
+      // leaving every processor on the default core 0 is a machine the
+      // composition rightly refuses past that width rather than a machine
+      // the benchmark measures.
       KernelSchedulerCPU(
         cluster: clusterWidth == 0 ? 0 : UInt32(cpu / clusterWidth), features: .max,
-        capacity: 1_000, energy: 1, efficiency: false)
+        capacity: 1_000, energy: 1, efficiency: false, core: UInt32(cpu))
     }
     let scheduler = described.withUnsafeBufferPointer { described in
       Scheduler.compose(
@@ -364,14 +369,18 @@ final class EvacuationTests: XCTestCase {
     XCTAssertEqual(scheduler.timers(target).pointee.count, 0)
   }
 
-  /// Hotplug evacuation on the section 32 machine ceiling: every resident
-  /// and timer of one processor moves to the one survivor initially left in
-  /// placement, then rebalanced and woken work runs on the re-opened machine.
+  /// The worst hotplug shape at the section 32 machine ceiling: every
+  /// resident and timer of one processor moves to the one survivor initially
+  /// left in placement, the balancers wake behind it while it is still
+  /// alone, and the machine is then reopened except the evacuated processor.
   /// The machine has thousands of processors, while the pass itself may
   /// touch only the evacuating queue, the migrated threads and the CPUs the
   /// placement board chooses. The compact pending-interrupt list keeps the
   /// host harness from hiding a regression behind a scan of the machine.
-  func testEvacuationAndPostHotplugOperationsBenchmarkAtMachineCeiling() {
+  /// The composition and evacuation evidence is exact; the two benchmark
+  /// methods below measure their own operation over the same shape because
+  /// XCTest records one set of metrics per method.
+  private func evacuatedMachineAtCeiling() -> KernelScheduler<FlatPlatform> {
     let ceiling = SchedulerSMPCoordinator<HostMachine>.maximumCPUs
     let sleepers = 6
     let balancers = 48
@@ -420,17 +429,26 @@ final class EvacuationTests: XCTestCase {
     for cpu in 2..<ceiling { XCTAssertTrue(scheduler.setOnline(cpu, true)) }
     XCTAssertTrue(scheduler.balance(cluster: 0))
     FlatPlatform.drain()
+    return scheduler
+  }
+
+  func testPostEvacuationBalancingBenchmarkAtMachineCeiling() {
+    let scheduler = evacuatedMachineAtCeiling()
     measure {
       for _ in 0..<2 {
         if scheduler.balance(cluster: 0) { FlatPlatform.drain() }
       }
     }
+  }
 
+  func testPostEvacuationWakeAndBlockBenchmarkAtMachineCeiling() {
+    let scheduler = evacuatedMachineAtCeiling()
     // Wake/block is the hot path after hotplug: with the evacuated CPU
     // closed and the machine reopened, repeating it must remain placement
     // work, not a scan of the machine. Draining takes exactly the interrupts
-    // the operations sent, through the compact pending list above.
-    let thread = UInt64(sleepers + 1)
+    // the operations sent, through the compact pending list above. Thread 7
+    // is the first balancer the shape above woke behind the survivor.
+    let thread = UInt64(7)
     measure {
       for _ in 0..<8 {
         XCTAssertTrue(scheduler.block(thread))
