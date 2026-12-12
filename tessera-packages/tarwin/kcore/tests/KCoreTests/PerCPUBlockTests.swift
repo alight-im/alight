@@ -338,3 +338,43 @@ private func scaleNanoseconds(_ duration: ContinuousClock.Duration) -> Double {
   print("per-CPU slot resolution: \(small) ns at 8 CPUs, \(large) ns at 512 CPUs")
   #expect(large < small * 8 + 100)
 }
+
+@Test func perCPUBlockZeroingIsExactAcrossBaseAlignmentsAndOddSizes() {
+  var layout = PerCPUSectionLayout()
+  guard layout.place(UInt8.self) != nil, let stride = layout.blockStride else {
+    Issue.record()
+    return
+  }
+  #expect(stride == 1)
+
+  let allocated = 160
+  let raw = UnsafeMutableRawPointer.allocate(byteCount: allocated, alignment: 64)
+  defer { raw.deallocate() }
+  for byte in 0..<allocated {
+    raw.storeBytes(of: UInt8(0x5a), toByteOffset: byte, as: UInt8.self)
+  }
+
+  for offset in 0..<8 {
+    for cpuCount in [1, 2, 3, 7, 17, 31, 64] {
+      for byte in 0..<allocated {
+        raw.storeBytes(of: UInt8(0x5a), toByteOffset: byte, as: UInt8.self)
+      }
+      let base = raw.advanced(by: offset)
+      let storage = UnsafeMutableRawBufferPointer(start: base, count: allocated - offset)
+      guard let block = PerCPUBlock(storage: storage, cpuCount: cpuCount, layout: layout) else {
+        Issue.record()
+        continue
+      }
+      unsafe block.zeroUsedBytes()
+      for byte in 0..<cpuCount {
+        #expect(base.load(fromByteOffset: byte, as: UInt8.self) == 0)
+      }
+      // Both the byte before the replicated array and the first byte after
+      // it are outside the block format and keep their seeded contents.
+      if offset != 0 {
+        #expect(base.load(fromByteOffset: -1, as: UInt8.self) == 0x5a)
+      }
+      #expect(base.load(fromByteOffset: cpuCount, as: UInt8.self) == 0x5a)
+    }
+  }
+}

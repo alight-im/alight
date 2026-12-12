@@ -63,6 +63,7 @@ private func tcpChecksum(source: UInt32, destination: UInt32, segment: [UInt8]) 
 private func peerTCPFrame(
   sequence: UInt32, acknowledgement: UInt32, flags: UInt8, payload: [UInt8] = [],
   options: [UInt8] = [], sourcePort: UInt16 = endpointPeerPort,
+  destinationPort: UInt16 = endpointPort,
   sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
   destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP,
   controlLowBits: UInt8 = 0, urgent: UInt16 = 0, window: UInt16 = 4096
@@ -70,8 +71,8 @@ private func peerTCPFrame(
   var tcp = [UInt8](repeating: 0, count: 20 + options.count + payload.count)
   tcp[0] = UInt8(sourcePort >> 8)
   tcp[1] = UInt8(sourcePort & 0xff)
-  tcp[2] = UInt8(endpointPort >> 8)
-  tcp[3] = UInt8(endpointPort & 0xff)
+  tcp[2] = UInt8(destinationPort >> 8)
+  tcp[3] = UInt8(destinationPort & 0xff)
   tcp[4] = UInt8(sequence >> 24)
   tcp[5] = UInt8((sequence >> 16) & 0xff)
   tcp[6] = UInt8((sequence >> 8) & 0xff)
@@ -291,6 +292,152 @@ func networkEndpointHandshakeDeliversStreamAndStopsAtOutputAcknowledgement() {
   let outputAcknowledged = !harness.endpoint.outputInFlight
   #expect(outputAcknowledged)
   #expect(harness.emitted.count == framesBeforeAck)
+}
+
+@Test
+func networkEndpointResetsClosedPortInputUsingRfc9293Evidence() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 0xffff_fffe, acknowledgement: 0,
+      flags: DebugTCPFlag.syn, payload: [1, 2], destinationPort: endpointPort &+ 1))
+
+  #expect(harness.emitted.count == 1)
+  #expect(harness.emitted[0].count == 60)
+  guard let reset = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("closed-port reset did not parse")
+    return
+  }
+  #expect(reset.ethernet.destination == endpointPeerMAC)
+  #expect(reset.ethernet.source == endpointLocalMAC)
+  #expect(reset.ipv4.source == endpointLocalIP)
+  #expect(reset.ipv4.destination == endpointPeerIP)
+  #expect(reset.tcp.sourcePort == endpointPort &+ 1)
+  #expect(reset.tcp.destinationPort == endpointPeerPort)
+  #expect(reset.tcp.flags == DebugTCPFlag.rst | DebugTCPFlag.ack)
+  #expect(reset.tcp.sequence == 0)
+  #expect(reset.tcp.acknowledgement == 1)  // fffffffe + SYN + two data bytes
+  #expect(reset.tcp.window == 0)
+  #expect(reset.tcp.payloadBytes == 0)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1, acknowledgement: 0, flags: DebugTCPFlag.rst,
+      destinationPort: endpointPort &+ 1))
+  #expect(harness.emitted.count == 1)
+}
+
+@Test
+func networkEndpointListenResetFollowsAckAndSynchronizerRules() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 400, acknowledgement: 777, flags: DebugTCPFlag.ack))
+  #expect(harness.emitted.count == 1)
+  guard let ackReset = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("LISTEN ACK reset did not parse")
+    return
+  }
+  #expect(ackReset.tcp.flags == DebugTCPFlag.rst)
+  #expect(ackReset.tcp.sequence == 777)
+  #expect(ackReset.tcp.acknowledgement == 0)
+
+  // A non-ACK segment that is not a synchronizer is dropped in LISTEN.
+  harness.receive(
+    peerTCPFrame(sequence: 500, acknowledgement: 0, flags: DebugTCPFlag.psh, payload: [1]))
+  #expect(harness.emitted.count == 1)
+
+  // This endpoint does not accept data on its synchronizer; the refusal is
+  // still TCP's exact closed-connection answer and accounts for SYN+data.
+  harness.receive(
+    peerTCPFrame(sequence: 600, acknowledgement: 0, flags: DebugTCPFlag.syn, payload: [9, 9]))
+  #expect(harness.emitted.count == 2)
+  guard let synDataReset = parseEndpointFrame(harness.emitted[1]) else {
+    Issue.record("SYN data reset did not parse")
+    return
+  }
+  #expect(synDataReset.tcp.flags == DebugTCPFlag.rst | DebugTCPFlag.ack)
+  #expect(synDataReset.tcp.sequence == 0)
+  #expect(synDataReset.tcp.acknowledgement == 603)
+
+  harness.receive(
+    peerTCPFrame(sequence: 700, acknowledgement: 999, flags: DebugTCPFlag.syn | DebugTCPFlag.ack))
+  #expect(harness.emitted.count == 3)
+  guard let synAckReset = parseEndpointFrame(harness.emitted[2]) else {
+    Issue.record("SYN+ACK reset did not parse")
+    return
+  }
+  #expect(synAckReset.tcp.flags == DebugTCPFlag.rst)
+  #expect(synAckReset.tcp.sequence == 999)
+  #expect(harness.endpoint.phase == .listen)
+}
+
+@Test
+func networkEndpointResetsForeignTcpTuplesWithoutTouchingTheConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  #expect(harness.endpoint.phase == .established)
+  harness.emitted.removeAll()
+
+  // The same Internet tuple on conflicting Ethernet evidence is ambiguous at
+  // this polled station and is dropped, not reset.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack,
+      sourceMAC: endpointMac(0x02, 0, 0, 0, 0, 9)))
+  #expect(harness.emitted.isEmpty)
+  #expect(harness.endpoint.phase == .established)
+
+  // A different source port is a different TCP tuple and therefore has no
+  // connection control block even though the debugger has one connection.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 800, acknowledgement: 5001, flags: DebugTCPFlag.ack,
+      sourcePort: endpointPeerPort &+ 1))
+  #expect(harness.emitted.count == 1)
+  guard let reset = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("foreign-tuple reset did not parse")
+    return
+  }
+  #expect(reset.tcp.sourcePort == endpointPort)
+  #expect(reset.tcp.destinationPort == endpointPeerPort &+ 1)
+  #expect(reset.tcp.flags == DebugTCPFlag.rst)
+  #expect(reset.tcp.sequence == 5001)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.connects == 1)
+  #expect(harness.disconnects == 0)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [65]))
+  #expect(harness.received == [65])
+}
+
+@Test
+func networkEndpointResetsForeignTcpTuplesDuringHalfOpenHandshake() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  #expect(harness.endpoint.phase == .synReceived)
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 700, acknowledgement: 5001, flags: DebugTCPFlag.ack,
+      sourcePort: endpointPeerPort &+ 1))
+  #expect(harness.emitted.count == 1)
+  guard let reset = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("half-open foreign-tuple reset did not parse")
+    return
+  }
+  #expect(reset.tcp.sourcePort == endpointPort)
+  #expect(reset.tcp.destinationPort == endpointPeerPort &+ 1)
+  #expect(reset.tcp.flags == DebugTCPFlag.rst)
+  #expect(reset.tcp.sequence == 5001)
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.connects == 0)
+
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.connects == 1)
 }
 
 @Test
@@ -1022,7 +1169,7 @@ func networkTransportOffersNoAcknowledgeModeOverReliableTcp() {
     return
   }
   let reply = String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self)
-  #expect(reply == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(reply == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
 }
 
 @Test

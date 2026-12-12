@@ -37,10 +37,18 @@ public func alignedDown<T: FixedWidthInteger>(_ value: T, alignment: T) -> T? {
   return value & ~(alignment - 1)
 }
 
-/// Divide a nonnegative size by a positive divisor, rounding up without
-/// letting the rounding addition wrap into a smaller allocation or extent.
+/// Divide a nonnegative size by a positive divisor, rounding up exactly.
+/// The subtraction form is the same ceiling division for every positive
+/// dividend and never wraps at the top of the integer width. In particular,
+/// a representable ceiling such as `UInt64.max / 2` rounded up is not
+/// confused with the unrepresentable addition `dividend + divisor - 1`.
 @_semantics("tarwin.context.any")
 public func quotientRoundedUp<T: FixedWidthInteger>(_ dividend: T, divisor: T) -> T? {
-  guard dividend >= 0, divisor > 0, let sum = checkedSum(dividend, divisor - 1) else { return nil }
-  return sum / divisor
+  guard dividend >= 0, divisor > 0 else { return nil }
+  guard dividend != 0 else { return 0 }
+  // `dividend` is positive here, so the subtraction cannot underflow even
+  // for a signed type. Ceiling division of a positive dividend by a positive
+  // divisor never exceeds the dividend itself, so the exact result is
+  // representable even when the intermediate addition form would overflow.
+  return (dividend - 1) / divisor + 1
 }

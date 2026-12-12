@@ -2114,12 +2114,17 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0xFFF8, 16]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0x2000, 4]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.1, 512)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0x2000, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0x2000, 5]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 10, 0x2000, 35]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 10, 0x2000, 36]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointGetOption, [11, 5, 0x2000, 4]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.1, 256)
-    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0, 0]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 18, 0, 0]).status, 0)
 
     // Accept and connect: address spans, port preflight.
     XCTAssertEqual(invoke(TarwinCall.endpointAccept, [11, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointAccept, [11, 0, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.1, 4)
     XCTAssertEqual(calls.context.preflights.last?.2, 22)
     XCTAssertEqual(invoke(TarwinCall.endpointAccept, [11, 0xFFF0, 22, 33]).code, 1)
@@ -2129,27 +2134,33 @@ final class ProviderTests: XCTestCase {
 
     // Scatter send/receive: cap, range, send flags bits 0-2 and receive
     // flags bits 0-1.
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 1025, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0xFFF8, 2, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 8, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 4, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 3, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceive, [11, 0x2000, 0, 1, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointReceive, [11, 0x2000, 2, 1, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointReceive, [11, 0x2000, 2, 4, 22, 33]).code, 1)
     XCTAssertEqual(calls.context.preflights.last?.1, 4)
 
     // Datagram batches use 56-byte entries.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0x2000, 0, 4, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0x2000, 2, 4, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0x2000, 2, 0, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0xFFF0, 2, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceiveMany, [11, 0x2000, 0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointReceiveMany, [11, 0x2000, 1, 0, 22, 33]).status, 0)
 
     // Addressed datagrams validate the address span too; transmit-time is a
     // send flag only.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 0, 0x3000, 4, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0x3000, 4, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0x3000, 8, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0xFFF0, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceiveFrom, [11, 0x2000, 0, 0x3000, 1, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointReceiveFrom, [11, 0x2000, 1, 0x3000, 1, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointReceiveFrom, [11, 0x2000, 1, 0x3000, 4, 22, 33]).code, 1)
     XCTAssertEqual(calls.context.preflights.last?.1, 4)

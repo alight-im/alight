@@ -140,9 +140,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -451,7 +451,7 @@ func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
     packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
   #expect(
     result.0 == .replied
-      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
+      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
 
   result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
@@ -470,7 +470,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -495,7 +495,7 @@ func remoteProtocolAdvertisesAndTransfersTheCanonicalThreadListXml() {
   #expect(
     result.0 == .replied
       && unpack(result.1)
-        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
 
   result = run("qfThreadInfo", &machine, session: session, threadCount: 3)
   #expect(unpack(result.1) == "m1,2,3")
@@ -580,6 +580,121 @@ func threadListXmlUsesCanonicalHexadecimalProcessorIDsAtTheMachineBoundary() {
   }
   #expect(chunks < 512)
   #expect(transferred == text)
+}
+
+@Test
+func remoteProtocolAdvertisesAndTransfersExactOsdataInventories() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  let typesText =
+    "<?xml version=\"1.0\"?><osdata type=\"types\">"
+    + "<item><column name=\"Type\">cpus</column><column name=\"Description\">Listing of all cpus/cores on the system</column><column name=\"Title\">CPUs</column></item>"
+    + "</osdata>"
+  let cpusText =
+    "<?xml version=\"1.0\"?><osdata type=\"cpus\">"
+    + "<item><column name=\"processor\">0</column></item>"
+    + "<item><column name=\"processor\">1</column></item>"
+    + "<item><column name=\"processor\">2</column></item>"
+    + "</osdata>"
+
+  // The empty annex is the discovery inventory; naming `types` explicitly is
+  // the same document. A small hexadecimal request length proves continuation
+  // framing through the same bounded chunk machinery as a large object.
+  var result = run("qXfer:osdata:read::0,20", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "m" + typesText.prefix(32))
+  result = run("qXfer:osdata:read::20,1000", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "l" + typesText.dropFirst(32))
+  result = run("qXfer:osdata:read:types:0,20", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "m" + typesText.prefix(32))
+
+  result = run("qXfer:osdata:read:cpus:0,1000", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "l" + cpusText)
+
+  // Out-of-range transfer is the defined empty final chunk. Unknown inventory
+  // names are unsupported, while malformed fields are not machine errors.
+  let typesBytes = UInt64(typesText.utf8.count)
+  result = run(
+    "qXfer:osdata:read:types:\(String(typesBytes, radix: 16)),10", &machine,
+    session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "l")
+  for packet in [
+    "qXfer:osdata:read:processes:0,10",
+    "qXfer:osdata:read:files:0,10",
+    "qXfer:osdata:read:CPUs:0,10",
+    "qXfer:osdata:read:cpus",
+    "qXfer:osdata:read:cpus:x,10",
+    "qXfer:osdata:read:cpus:0",
+    "qXfer:osdata:read:cpus:0,0",
+    "qXfer:osdata:read:cpus:0,10x",
+  ] {
+    result = run(packet, &machine, session: session, threadCount: 3)
+    #expect(result.0 == .replied && unpack(result.1) == "")
+  }
+
+  // A composition outside the machine's validated processor contract does
+  // not advertise or answer discovery or the processor inventory.
+  result = run("qSupported", &machine, session: session, threadCount: 0)
+  #expect(unpack(result.1)?.contains("qXfer:osdata:read+") == false)
+  result = run("qXfer:osdata:read:types:0,10", &machine, session: session, threadCount: 0)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qXfer:osdata:read:cpus:0,10", &machine, session: session, threadCount: 4_097)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func osdataCpuInventoryUsesCanonicalMachineProcessorNumbersAtTheBoundary() {
+  let count = debugOsdataXmlBytes(.cpus, threadCount: 4_096)
+  #expect(count != nil)
+  var bytes: [UInt8] = []
+  walkDebugOsdataXml(.cpus, threadCount: 4_096) { bytes.append($0) }
+  #expect(UInt64(bytes.count) == count)
+  let text = String(decoding: bytes, as: UTF8.self)
+  #expect(text.hasPrefix("<?xml version=\"1.0\"?><osdata type=\"cpus\"><item><column name=\"processor\">0</column></item>"))
+  #expect(text.hasSuffix("<item><column name=\"processor\">4094</column></item><item><column name=\"processor\">4095</column></item></osdata>"))
+  #expect(text.contains("<column name=\"processor\">4096</column>") == false)
+  #expect(text.contains("thread") == false)
+
+  for processorCount in [1, 2, 9, 10, 11, 99, 100, 101, 999, 1_000, 1_001, 4_095, 4_096] as [UInt64] {
+    var walked: UInt64 = 0
+    walkDebugOsdataXml(.cpus, threadCount: processorCount) { _ in walked &+= 1 }
+    #expect(debugOsdataXmlBytes(.cpus, threadCount: processorCount) == walked)
+  }
+}
+
+@Test
+func osdataCpuChunksMatchTheCanonicalDocumentAcrossDigitBoundariesAndEnd() {
+  let threadCount: UInt64 = 4_096
+  var canonical: [UInt8] = []
+  walkDebugOsdataXml(.cpus, threadCount: threadCount) { canonical.append($0) }
+  let total = UInt64(canonical.count)
+  let text = String(decoding: canonical, as: UTF8.self)
+  func offsetOf(_ needle: String) -> UInt64 {
+    guard let range = text.range(of: needle) else { return total }
+    return UInt64(text[..<range.lowerBound].utf8.count)
+  }
+
+  var offsets: [UInt64] = [0, 1, total / 2, total - 1, total]
+  for processor in [9, 10, 99, 100, 999, 1_000, 4_095] {
+    let start = offsetOf("<item><column name=\"processor\">\(processor)</column></item>")
+    offsets.append(contentsOf: [start - 1, start, start + 1, start + 17])
+  }
+  var unique: [UInt64] = []
+  for offset in offsets where offset <= total && !unique.contains(offset) {
+    unique.append(offset)
+  }
+
+  for offset in unique {
+    var wire: [UInt8] = []
+    #expect(replyOsdataXml(.cpus, offset, 256, threadCount: threadCount) { wire.append($0) })
+    guard let payload = unpack(wire) else {
+      Issue.record("osdata chunk reply did not unpack")
+      return
+    }
+    let available = total - offset
+    let count = min(UInt64(256), available)
+    let expected = String(decoding: canonical[Int(offset)..<Int(offset + count)], as: UTF8.self)
+    #expect(payload == (count < available ? "m" : "l") + expected)
+  }
 }
 
 @Test

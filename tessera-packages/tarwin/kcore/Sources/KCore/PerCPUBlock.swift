@@ -118,29 +118,30 @@ public struct PerCPUBlock: ~Copyable, @unchecked Sendable {
     let address = UInt(bitPattern: base)
     var index = 0
 
-    // Format with the widest naturally aligned word the concrete base offers.
-    // Layout alignment is often already cache-line or page scale; falling back
-    // to one byte at a time would make SMP bring-up cost depend on artificial
-    // byte traffic rather than the memory that must actually be written.
-    if address & 7 == 0 {
-      while index + 8 <= usedBytes {
+    // Format with the widest naturally aligned word available at each byte
+    // position. A replicated block stride need not itself be a multiple of
+    // eight merely because the first base happens to be; deciding the width
+    // once from that base would form misaligned typed stores in later blocks.
+    // Byte stores reach the next alignment boundary, wide stores cover the
+    // aligned middle and byte stores cover the tail, so SMP bring-up cost is
+    // still a function of the memory actually written rather than artificial
+    // byte-at-a-time traffic.
+    while index < usedBytes {
+      let remaining = usedBytes - index
+      let current = address &+ UInt(index)
+      if remaining >= 8, current & 7 == 0 {
         unsafe base.storeBytes(of: UInt64(0), toByteOffset: index, as: UInt64.self)
         index += 8
-      }
-    } else if address & 3 == 0 {
-      while index + 4 <= usedBytes {
+      } else if remaining >= 4, current & 3 == 0 {
         unsafe base.storeBytes(of: UInt32(0), toByteOffset: index, as: UInt32.self)
         index += 4
-      }
-    } else if address & 1 == 0 {
-      while index + 2 <= usedBytes {
+      } else if remaining >= 2, current & 1 == 0 {
         unsafe base.storeBytes(of: UInt16(0), toByteOffset: index, as: UInt16.self)
         index += 2
+      } else {
+        unsafe base.storeBytes(of: UInt8(0), toByteOffset: index, as: UInt8.self)
+        index += 1
       }
-    }
-    while index < usedBytes {
-      unsafe base.storeBytes(of: UInt8(0), toByteOffset: index, as: UInt8.self)
-      index += 1
     }
   }
 

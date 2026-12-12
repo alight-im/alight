@@ -105,26 +105,21 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
     }
   }
 
+  /// The selector-dependent value length LibTessera proves before entering
+  /// Endpoint.setOption. Selector 18 is variable-length UTF-8; all other
+  /// version-1 scalar options are exact fixed-width input.
+  private static func setOptionLengthValid(_ option: UInt64, _ length: UInt64) -> Bool {
+    if option == 10 || option == 11 { return length == 36 }
+    if option == 18 { return true }
+    return length == 4
+  }
+
   private mutating func preflightResult(
     _ endpoint: UInt64, _ need: UInt64, _ port: UInt64
   ) -> CallResult? {
     guard let failure = context.preflight(endpoint: endpoint, need: need, port: port)
     else { return nil }
     return Self.map(failure)
-  }
-
-  // Invariant: The dispatcher's `words` buffer is handed on unchanged; nothing
-  // is read through it here.
-  private mutating func scatterChecked(
-    _ endpoint: UInt64, _ need: UInt64, _ buffers: UInt64, _ count: UInt64, _ flags: UInt64,
-    _ port: UInt64, number: UInt64, words: UnsafeBufferPointer<UInt64>
-  ) -> CallResult {
-    if let failure = preflightResult(endpoint, need, port) { return failure }
-    guard count <= Self.maximumScatterEntries,
-      context.spanInRange(buffers, count &* 16),
-      flags & ~3 == 0
-    else { return Self.error(1) }
-    return unsafe Self.map(context.async(number: number, words: words))
   }
 
   // Invariant: `words` holds exactly this call's argument count, checked before
@@ -158,7 +153,7 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       return unsafe Self.map(context.state(number: number, words: words))
     case TarwinCall.endpointAccept:
       if let failure = unsafe preflightResult(words[0], 4, words[2]) { return failure }
-      guard unsafe context.spanInRange(words[1], 32) else { return Self.error(1) }
+      guard unsafe words[1] == 0 || context.spanInRange(words[1], 32) else { return Self.error(1) }
       return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointConnect:
       if let failure = unsafe preflightResult(words[0], 8, words[2]) { return failure }
@@ -168,7 +163,7 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       let send = number == TarwinCall.endpointSend
       let spanEntry: UInt64 = send ? 16 : 56
       if let failure = unsafe preflightResult(words[0], 8, words[4]) { return failure }
-      guard unsafe words[2] <= Self.maximumScatterEntries,
+      guard unsafe words[2] != 0, unsafe words[2] <= Self.maximumScatterEntries,
         unsafe context.spanInRange(words[1], words[2] &* spanEntry),
         unsafe words[3] & ~7 == 0
       else { return Self.error(1) }
@@ -177,14 +172,14 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       let receive = number == TarwinCall.endpointReceive
       let spanEntry: UInt64 = receive ? 16 : 56
       if let failure = unsafe preflightResult(words[0], 4, words[4]) { return failure }
-      guard unsafe words[2] <= Self.maximumScatterEntries,
+      guard unsafe words[2] != 0, unsafe words[2] <= Self.maximumScatterEntries,
         unsafe context.spanInRange(words[1], words[2] &* spanEntry),
         unsafe words[3] & ~3 == 0
       else { return Self.error(1) }
       return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointSendTo:
       if let failure = unsafe preflightResult(words[0], 8, words[5]) { return failure }
-      guard unsafe words[2] <= Self.maximumScatterEntries,
+      guard unsafe words[2] != 0, unsafe words[2] <= Self.maximumScatterEntries,
         unsafe context.spanInRange(words[1], words[2] &* 16),
         unsafe context.spanInRange(words[3], 32),
         unsafe words[4] & ~7 == 0
@@ -192,7 +187,7 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointReceiveFrom:
       if let failure = unsafe preflightResult(words[0], 4, words[5]) { return failure }
-      guard unsafe words[2] <= Self.maximumScatterEntries,
+      guard unsafe words[2] != 0, unsafe words[2] <= Self.maximumScatterEntries,
         unsafe context.spanInRange(words[1], words[2] &* 16),
         unsafe context.spanInRange(words[3], 32),
         unsafe words[4] & ~3 == 0
@@ -201,6 +196,7 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
     case TarwinCall.endpointSetOption:
       if let failure = unsafe preflightResult(words[0], 512, 0) { return failure }
       guard unsafe words[1] <= 21, unsafe words[3] <= UInt64(UInt32.max),
+        unsafe Self.setOptionLengthValid(words[1], words[3]),
         unsafe words[3] == 0 || context.spanInRange(words[2], words[3])
       else { return Self.error(1) }
       return unsafe Self.map(context.state(number: number, words: words))

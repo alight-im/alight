@@ -338,6 +338,52 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame(max(14 + 20 + 8 + echo.dataBytes, 60)) { frame[Int($0)] }
   }
 
+  /// Emit RFC 9293's reset for TCP input that has no connection control
+  /// block. A reset-bearing input is never answered; otherwise an ACK-bearing
+  /// offender is answered at its acknowledgement number, while a non-ACK
+  /// offender is answered with sequence zero and an acknowledgement covering
+  /// its data, SYN and FIN sequence consumption. The answer reverses exactly
+  /// the offending segment's port pair, so a closed-port probe is refused by
+  /// the port it addressed rather than by the debugger's listener.
+  private func sendNoConnectionReset(
+    _ tcp: DebugTCPSegment,
+    ethernet: DebugEthernetFrame,
+    ipv4: DebugIPv4Packet,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    guard tcp.flags & DebugTCPFlag.rst == 0 else { return }
+    var sequence: UInt32 = 0
+    var acknowledgement: UInt32 = 0
+    var flags = DebugTCPFlag.rst
+    if tcp.flags & DebugTCPFlag.ack != 0 {
+      sequence = tcp.acknowledgement
+    } else {
+      var end = tcp.sequence &+ UInt32(truncatingIfNeeded: tcp.payloadBytes)
+      if tcp.flags & DebugTCPFlag.syn != 0 { end &+= 1 }
+      if tcp.flags & DebugTCPFlag.fin != 0 { end &+= 1 }
+      acknowledgement = end
+      flags |= DebugTCPFlag.ack
+    }
+
+    var frame = InlineArray<60, UInt8>(repeating: 0)
+    writeDebugEthernetHeader(
+      destination: ethernet.source, source: configuration.localMAC,
+      etherType: DebugEtherType.ipv4
+    ) { frame[Int($0)] = $1 }
+    _ = writeDebugIPv4Header(
+      source: configuration.localIPv4, destination: ipv4.source, proto: 6,
+      identification: 0, timeToLive: 64,
+      payloadBytes: DebugNetworkLayout.tcpHeaderBytes
+    ) { frame[Int($0) + 14] = $1 }
+    _ = writeDebugTCPHeader(
+      sourcePort: tcp.destinationPort, destinationPort: tcp.sourcePort,
+      sequence: sequence, acknowledgement: acknowledgement, flags: flags,
+      window: 0, source: configuration.localIPv4, destination: ipv4.source,
+      payloadBytes: 0, payload: { _ in 0 }
+    ) { frame[Int($0) + 34] = $1 }
+    emitFrame(60) { frame[Int($0)] }
+  }
+
   private mutating func receiveIPv4(
     ethernet: DebugEthernetFrame,
     byte: (UInt64) -> UInt8,
@@ -367,26 +413,70 @@ public struct DebugNetworkEndpoint: ~Copyable {
       let tcp = parseDebugTCPSegment(
         length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
         byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }),
-      tcp.destinationPort == configuration.port, tcp.sourcePort != 0
+      tcp.sourcePort != 0
     else { return }
+
+    // TCP input for a port with no listener is in the protocol's CLOSED
+    // state even while the debugger's one listener is open. RFC 9293's
+    // closed-state reset tells scan and connect probes that refusal is final
+    // instead of letting them retransmit until their own timeout.
+    if tcp.destinationPort != configuration.port {
+      sendNoConnectionReset(tcp, ethernet: ethernet, ipv4: ipv4, emitFrame: emitFrame)
+      return
+    }
 
     let tcpBase = ethernet.payloadOffset + ipv4.payloadOffset
-    guard let options = inspectTCPOptions(
-      tcp, byte: byte, base: tcpBase, syn: tcp.flags & DebugTCPFlag.syn != 0)
-    else { return }
-
     switch phase {
     case .listen:
+      // RFC 9293 LISTEN input order: ignore RST, reset ACK-bearing input,
+      // then synchronize. A non-ACK control or data segment that is not a
+      // synchronizer is dropped. A data-bearing synchronizer is a connection
+      // request this narrow endpoint refuses, so it receives the same
+      // closed-connection refusal rather than silent retransmission.
+      if tcp.flags & DebugTCPFlag.rst != 0 { return }
+      if tcp.flags & DebugTCPFlag.ack != 0 {
+        sendNoConnectionReset(tcp, ethernet: ethernet, ipv4: ipv4, emitFrame: emitFrame)
+        return
+      }
+      if !debugTCPSynchronizingFlags(tcp.flags) || tcp.payloadBytes != 0 {
+        if tcp.flags & DebugTCPFlag.syn != 0 {
+          sendNoConnectionReset(tcp, ethernet: ethernet, ipv4: ipv4, emitFrame: emitFrame)
+        }
+        return
+      }
+      guard let options = inspectTCPOptions(
+        tcp, byte: byte, base: tcpBase, syn: true)
+      else { return }
       receiveListen(
         tcp, optionsMSS: options, ethernet: ethernet, ipv4: ipv4, now: now,
         emitFrame: emitFrame)
     case .synReceived:
+      // A different Internet protocol/source-port pair has no TCB here and
+      // is reset as closed input. The Ethernet address is deliberately not
+      // part of that identity: it is only this station's current peer-link
+      // evidence, and conflicting link evidence is dropped rather than
+      // allowed to reset a TCP tuple it cannot disprove.
+      if ipv4.source != peerIPv4 || tcp.sourcePort != peerPort {
+        sendNoConnectionReset(tcp, ethernet: ethernet, ipv4: ipv4, emitFrame: emitFrame)
+        return
+      }
+      guard ethernet.source == peerMAC else { return }
+      guard inspectTCPOptions(
+        tcp, byte: byte, base: tcpBase, syn: tcp.flags & DebugTCPFlag.syn != 0) != nil
+      else { return }
       receiveSynReceived(
         tcp, frameByte: byte, tcpBase: tcpBase, ethernet: ethernet, ipv4: ipv4, now: now, stream: &stream,
         connect: connect, disconnect: disconnect, receiveByte: receiveByte,
         emitFrame: emitFrame)
     case .established, .closeWait, .lastAck:
-      guard ethernet.source == peerMAC, ipv4.source == peerIPv4 else { return }
+      if ipv4.source != peerIPv4 || tcp.sourcePort != peerPort {
+        sendNoConnectionReset(tcp, ethernet: ethernet, ipv4: ipv4, emitFrame: emitFrame)
+        return
+      }
+      guard ethernet.source == peerMAC else { return }
+      guard inspectTCPOptions(
+        tcp, byte: byte, base: tcpBase, syn: tcp.flags & DebugTCPFlag.syn != 0) != nil
+      else { return }
       receiveEstablished(
         tcp, frameByte: byte, tcpBase: tcpBase, now: now, stream: &stream, disconnect: disconnect,
         receiveByte: receiveByte, emitFrame: emitFrame)

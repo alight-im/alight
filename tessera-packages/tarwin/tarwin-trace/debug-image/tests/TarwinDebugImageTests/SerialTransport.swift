@@ -212,7 +212,7 @@ private final class SerialTransportRig {
   let rig = try #require(SerialTransportRig())
   _ = rig.feed(serialRSPPacket("qSupported"))
   rig.pollIdle(64)
-  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;qXfer:osdata:read+;jThreadsInfo+")
 
   let beforeNegotiation = rig.model.sent.count
   _ = rig.feed(serialRSPPacket("QStartNoAckMode"))
