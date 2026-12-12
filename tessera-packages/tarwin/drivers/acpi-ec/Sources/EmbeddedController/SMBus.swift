@@ -35,6 +35,28 @@ public struct ECSMBusAttributes: Equatable, Sendable {
   }
 }
 
+/// SMBus protocol numbers in the host controller's protocol register
+/// (ACPI 6.4 section 12.9.7). Bit zero of paired protocols already selects
+/// write or read in these numbers; bit seven separately enables packet
+/// error checking.
+public enum ECSMBusProtocol {
+  public static let writeQuick: UInt8 = 0x02
+  public static let readQuick: UInt8 = 0x03
+  public static let sendByte: UInt8 = 0x04
+  public static let receiveByte: UInt8 = 0x05
+  public static let writeByte: UInt8 = 0x06
+  public static let readByte: UInt8 = 0x07
+  public static let writeWord: UInt8 = 0x08
+  public static let readWord: UInt8 = 0x09
+  public static let writeBlock: UInt8 = 0x0a
+  public static let readBlock: UInt8 = 0x0b
+  public static let processCall: UInt8 = 0x0c
+  public static let blockProcessCall: UInt8 = 0x0d
+  /// ORed into the protocol value when the transaction uses packet error
+  /// checking.
+  public static let packetErrorChecking: UInt8 = 0x80
+}
+
 /// SMBus status codes (ACPI 6.4 table 12.10). These are also the status
 /// byte firmware finds in an SMBus operation-region transaction buffer.
 public enum ECSMBusStatus {

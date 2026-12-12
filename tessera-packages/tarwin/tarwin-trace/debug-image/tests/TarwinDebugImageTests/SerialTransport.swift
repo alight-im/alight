@@ -56,7 +56,15 @@ private struct SerialTransportMachine {
 }
 
 private func serialRSPPacket(_ text: String) -> [UInt8] {
-  let payload = Array(text.utf8)
+  var payload: [UInt8] = []
+  for byte in Array(text.utf8) {
+    if byte == 36 || byte == 35 || byte == 125 || byte == 42 {  // $ # } *
+      payload.append(125)
+      payload.append(byte ^ 0x20)
+    } else {
+      payload.append(byte)
+    }
+  }
   var sum: UInt8 = 0
   for byte in payload { sum = sum &+ byte }
   let digits = Array("0123456789abcdef".utf8)

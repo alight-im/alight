@@ -230,12 +230,21 @@ public func x64GuestSegmentPrivilegeValid(
 /// is all or nothing over AVX.
 @_semantics("tarwin.context.any")
 public func x64GuestExtendedControlValid(
-  _ value: UInt64, capabilities: X64GuestSystemCapabilities
+  _ value: UInt64, components: UInt64
 ) -> Bool {
-  let components = capabilities.extendedStateComponents
   let avx512 = value & 0xe0
   return value & 1 != 0 && value & ~components == 0 && (value & 4 == 0 || value & 2 != 0)
     && (avx512 == 0 || (avx512 == 0xe0 && value & 4 != 0))
+}
+
+/// Validate one XCR0 image against the machine capabilities' offered
+/// component closure.
+@_semantics("tarwin.context.any")
+public func x64GuestExtendedControlValid(
+  _ value: UInt64, capabilities: X64GuestSystemCapabilities
+) -> Bool {
+  x64GuestExtendedControlValid(
+    value, components: capabilities.extendedStateComponents)
 }
 
 /// Validate one PAT image: every one of the eight entries is a defined

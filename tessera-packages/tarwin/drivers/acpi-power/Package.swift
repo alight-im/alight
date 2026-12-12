@@ -9,25 +9,30 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
-    .package(path: "../input"), .package(path: "../platform"),
+    .package(path: "../acpi-ec"), .package(path: "../input"), .package(path: "../platform"),
   ],
   targets: [
     .target(
       name: "ACPIPowerDevices",
       dependencies: [
+        .product(name: "EmbeddedController", package: "acpi-ec"),
         .product(name: "HIDInput", package: "input"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
       ]),
     .target(
       name: "ACPIPowerFirmware",
       dependencies: [
-        "ACPIPowerDevices", .product(name: "PlatformDevices", package: "platform"),
+        "ACPIPowerDevices", .product(name: "EmbeddedController", package: "acpi-ec"),
+        .product(name: "EmbeddedControllerFirmware", package: "acpi-ec"),
+        .product(name: "PlatformDevices", package: "platform"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
       ]),
     .testTarget(
       name: "ACPIPowerDevicesTests",
       dependencies: [
         "ACPIPowerDevices", "ACPIPowerFirmware",
+        .product(name: "EmbeddedController", package: "acpi-ec"),
+        .product(name: "EmbeddedControllerFirmware", package: "acpi-ec"),
         .product(name: "HIDInput", package: "input"),
         .product(name: "PlatformDevices", package: "platform"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),

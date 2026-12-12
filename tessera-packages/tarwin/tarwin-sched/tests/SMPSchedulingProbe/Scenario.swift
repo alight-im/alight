@@ -52,6 +52,14 @@
 // - a Background member of a work interval receives no processor behind a
 //   full machine of Default work until the interval's boost raises it, and
 //   completing the interval clears that boost again (section 12.4);
+// - a thermal-pressure reaction that caps Background work to a tenth of
+//   every window cuts a Background spinner from a whole processor to that
+//   allowance without starving it, the windows renewing its service while
+//   an uncapped Default thread keeps its whole processor beside it, the
+//   reaction with no policy restores the whole processor when the zone
+//   cools, and the propagated decision of a machine-wide evaluation
+//   enforces and lifts the same cap through its own entry (section 26.4
+//   rule 1);
 // - a deadline thread is released ahead of every other class on whichever
 //   processor it wakes on, two deadline threads that together need more
 //   than one processor both get their budget, and admission is against the
@@ -1707,6 +1715,106 @@ func controller() -> Never {
 
     stop(7)
     for thread in firstSpinner...lastSpinner { stop(thread) }
+  }
+
+  // Thermal class caps across processors (section 26.4 rule 1): three
+  // Default spinners and the Background thread have a processor each, so
+  // the Background thread first receives a whole processor. A pressure
+  // reaction whose policy allows Background work a tenth of every
+  // ten-millisecond window cuts it to that allowance without starving it —
+  // the windows renew, so service continues at the capped rate — and the
+  // reaction with no policy, the zone having cooled, returns the whole
+  // processor to it. The platform publishes no operating points yet, so
+  // the reaction's frequency step is absent and the class caps are its
+  // enforceable half, exactly the composition a platform without frequency
+  // hardware runs.
+  do {
+    resume(2)
+    resume(3)
+    resume(4)
+    word(7, Field.mode).pointee = Mode.spin
+    resume(7)
+    rest(20 * millisecond)
+
+    let freeBefore = service(7)
+    var began = monotonic()
+    rest(40 * millisecond)
+    var elapsed = monotonic() &- began
+    let free = service(7) &- freeBefore
+    guard free * 100 >= elapsed * 75 else { fail(0xc8) }
+    note("thermal.uncapped.share.percent", free * 100 / elapsed)
+
+    let policy = ThermalThrottlePolicy(windowNS: 10 * millisecond, backgroundCapPpb: 100_000_000)
+    guard let reaction = scheduler.applyThermalReaction(cluster: 0, policy: policy),
+      reaction.frequency == nil, reaction.throttle.complete,
+      reaction.throttle.applied == cpuCount
+    else { fail(0xc9) }
+
+    // The reschedule interrupts the installation sent are taken first; the
+    // measurement below is steady state, several whole windows long.
+    rest(5 * millisecond)
+    let cappedBefore = service(7)
+    let defaultBefore = service(2)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let capped = service(7) &- cappedBefore
+    let uncappedDefault = service(2) &- defaultBefore
+    // A tenth of four windows is four milliseconds of forty. Zero service
+    // would be starvation or a window that never renews; anything near the
+    // free share is the cap not enforced. The cap is class-directed, not a
+    // machine-wide pause: the Default spinner beside it keeps its whole
+    // processor throughout.
+    guard capped != 0, capped * 100 <= elapsed * 30 else { fail(0xca) }
+    guard uncappedDefault * 100 >= elapsed * 85 else { fail(0xcd) }
+    note("thermal.capped.share.percent", capped * 100 / elapsed)
+    note("thermal.capped.default-share.percent", uncappedDefault * 100 / elapsed)
+
+    guard let lifted = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      lifted.throttle.complete
+    else { fail(0xcb) }
+    rest(5 * millisecond)
+    let liftedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let restored = service(7) &- liftedBefore
+    guard restored * 100 >= elapsed * 75 else { fail(0xcc) }
+    note("thermal.restored.share.percent", restored * 100 / elapsed)
+
+    // The propagated decision of a machine-wide thermal evaluation takes
+    // the same enforcement through its own entry: the cap returns, and the
+    // lifted decision clears it again.
+    guard let propagated = scheduler.enforcePropagatedThermalDecision(
+      cluster: 0, throttle: policy, thermalHeadroom: false),
+      propagated.complete
+    else { fail(0xce) }
+    rest(5 * millisecond)
+    let propagatedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let propagatedCapped = service(7) &- propagatedBefore
+    guard propagatedCapped != 0, propagatedCapped * 100 <= elapsed * 30 else { fail(0xcf) }
+    note("thermal.propagated.share.percent", propagatedCapped * 100 / elapsed)
+
+    guard let clearedPropagation = scheduler.enforcePropagatedThermalDecision(
+      cluster: 0, throttle: nil, thermalHeadroom: true),
+      clearedPropagation.complete
+    else { fail(0xd0) }
+    rest(5 * millisecond)
+    let clearedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let clearedService = service(7) &- clearedBefore
+    guard clearedService * 100 >= elapsed * 75 else { fail(0xd1) }
+    note("thermal.propagated.restored.percent", clearedService * 100 / elapsed)
+
+    stop(7)
+    stop(2)
+    stop(3)
+    stop(4)
   }
 
   // Deadline class across processors (section 12.3 rule 2): with a

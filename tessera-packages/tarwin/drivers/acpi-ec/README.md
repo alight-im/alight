@@ -63,6 +63,42 @@ thermal devices firmware describes answer nothing.
     `_EC` for the driver, attaches the endpoint to `ECRegionHost` for
     exactly the driver's lifetime, and routes each alarm taken while events
     are served to the consumer registered for its exact host and address.
+    `SmartBatteryAlarmEvidence` decodes alarms from the reserved Smart
+    Battery charger, manager or selector, and battery addresses into the
+    source-specific ChargerStatus, BatterySystemState or SelectorState, and
+    BatteryStatus words ACPI says the alarm carries, without deciding power
+    policy in the host driver. `SmartBatterySMBusClient` is the typed
+    command channel over that host: exact Smart Battery, charger,
+    system-manager and selector command numbers, low-byte-first word order,
+    block commands, signed current and AtRate words, BatteryMode,
+    SpecificationInfo, ManufactureDate and ChargerMode decoding, optional
+    packet error checking, and nonzero SMBus statuses preserved as device
+    answers rather than transport failures. ChargerMode, ChargingCurrent,
+    ChargingVoltage and AlarmWarning are write-only charger slave functions
+    and have no typed read operation; a combined charger/selector's optional
+    SelectorState, SelectorPresets and SelectorInfo commands are reachable at
+    command numbers 0x21, 0x22 and 0x24 exactly as the charger specification
+    defines. The common manager/selector
+    state word is decoded as raw presence, charging, powering and SMB
+    selection nibbles; command 0x02 is deliberately split into the manager's
+    BatterySystemStateCont and the selector's SelectorPresets, and command
+    0x04 into their different scale/revision fields. Selection operations
+    write the exact one-hot or composite manager SMB nibble, or the
+    selector's all-ones do-not-modify nibbles when changing only
+    communication, power or charging connections.
+    `SmartBatteryProbe` reads the slow identity command set and
+    the seven-measurement present-state command set as separate all-or-nothing
+    samples, reads the charger, common manager/selector, manager-specific
+    and selector-specific command sets the same way, carries
+    SpecificationInfo's decimal voltage/current scaling beside
+    the raw words and names the exact command whose failure discards a
+    sample. `SmartBatteryInventoryProbe` probes the three reserved subsystem
+    addresses independently: a complete charger or manager/selector sample,
+    the identity of the battery presently selected behind the shared battery
+    address, address-not-acknowledged as that exact SMBus evidence, and any
+    other partial or failed sample with the exact command failure. The
+    inventory never treats an unreadable endpoint as absent and never claims
+    that the shared battery address enumerates unselected slots.
     `serveEmbeddedControllerEvents` serves the host query's two independent
     halves: it takes a pending host alarm and runs firmware's `_Qxx` method
     when one exists, while completion-only queries are consumed without
@@ -125,6 +161,15 @@ read its events.
   alarm taking and clearing, query-event alarm service, exact alarm routing,
   runtime `_EC` evaluation and region attachment, and the DeviceKit child
   driver's provider connection and lifecycle.
+- `SmartBatteryCommandTests` runs the typed Smart Battery, charger and
+  manager/selector command channel through the same host model: exact
+  command numbers and word byte order, bit-field decoding, block commands,
+  writes, packet error checking, identity/present-state probing with exact
+  decimal scaling, and missing devices and missing commands as distinct
+  SMBus statuses. `SmartBatteryInventoryTests` checks the fixed-address
+  inventory's independent endpoint evidence, especially the distinction
+  between address-not-acknowledged and a present endpoint whose sample is
+  unreadable.
 - Benchmarks (`testByteCostStaysFlat`, `testEventCostStaysFlat`,
   `testInterruptCostStaysFlat`,
   `testServingAnEventCostsTheSameHoweverManyCameBefore`) hold the port
@@ -139,10 +184,13 @@ the interface.
 
 ## Not implemented
 
-- SMBus alarm events can be taken through `serveEmbeddedControllerEvents`
-  and routed by `EmbeddedControllerACPIRuntime`, but nothing yet interprets
-  a smart-battery alarm's device-specific data or turns one into the
-  battery client's notification.
+- Smart-battery devices behind the SMBus host are not yet enumerated slot by
+  slot or driven as power devices. Their commands can be transmitted, their
+  fixed subsystem endpoints inventoried, their manager or selector selection
+  words written and their alarm words decoded here, and
+  `drivers/acpi-power` can translate and route the alarms to control-method
+  power devices, but no selector-slot selection or boot/platform runtime
+  yet composes a machine's smart batteries end to end.
 - Using the controller before its driver starts still requires the boot
   process to map the ECDT registers and construct `ECBootController`;
   `EmbeddedControllerBootRuntime` performs the ownership handoff after

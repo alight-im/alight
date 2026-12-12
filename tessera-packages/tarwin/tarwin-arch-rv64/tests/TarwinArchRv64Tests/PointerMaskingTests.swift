@@ -49,9 +49,9 @@ import Testing
 
   // PMLEN=16 uses bit 47 as the virtual sign source. With that bit clear the
   // upper sixteen bits disappear; with it set they become one.
-  let lowSign: UInt64 = 0xbeef_8000_1234_5000
-  #expect(rv64PointerMaskTransformVirtual(lowSign, mask: .sixteen) == 0x0000_8000_1234_5000)
-  #expect(rv64PointerMaskTransformPhysical(lowSign, mask: .sixteen) == 0x0000_8000_1234_5000)
+  let lowSign: UInt64 = 0xbeef_0000_1234_5000
+  #expect(rv64PointerMaskTransformVirtual(lowSign, mask: .sixteen) == 0x0000_0000_1234_5000)
+  #expect(rv64PointerMaskTransformPhysical(lowSign, mask: .sixteen) == 0x0000_0000_1234_5000)
   let highSign = lowSign | (UInt64(1) << 47)
   #expect(rv64PointerMaskTransformVirtual(highSign, mask: .sixteen) == 0xffff_8000_1234_5000)
   #expect(rv64PointerMaskTransformPhysical(highSign, mask: .sixteen) == 0x0000_8000_1234_5000)
@@ -65,8 +65,10 @@ import Testing
   #expect(!rvUserByteSpanValid(address: tagged, count: 32, in: range))
 
   // The end proof is still exact after transformation, not merely a nonzero
-  // start in the user range.
-  #expect(!rvUserByteSpanValid(address: tagged, count: 4070, in: range, pointerMask: .seven))
+  // start in the user range: the untagged start is 24 bytes into the range,
+  // so exactly 4072 bytes fit and one more does not.
+  #expect(rvUserByteSpanValid(address: tagged, count: 4072, in: range, pointerMask: .seven))
+  #expect(!rvUserByteSpanValid(address: tagged, count: 4073, in: range, pointerMask: .seven))
 
   // Bit 56 is the PMLEN=7 sign source. Setting it makes the transformed
   // address upper-half canonical state, which must not become a user alias.

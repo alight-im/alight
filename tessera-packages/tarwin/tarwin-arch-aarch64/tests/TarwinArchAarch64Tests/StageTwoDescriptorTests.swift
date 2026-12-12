@@ -139,7 +139,10 @@ private func hypervisorPrototypeLeaf(
   for corruptingBit in [UInt64(1) << 11, UInt64(1) << 50, UInt64(1) << 55, UInt64(1) << 56] {
     #expect(armStage2LeafDecode(valid | corruptingBit, level: 3, format: .bits48) == nil)
   }
-  #expect(armStage2LeafDecode(valid & ~(UInt64(1) << 6), level: 3, format: .bits48) == nil)
+  // Clearing the readable bit while retaining the writable bit is the
+  // architectural write-only HAP encoding, which decodes as write-only
+  // memory rather than malformed evidence.
+  #expect(armStage2LeafDecode(valid & ~(UInt64(1) << 6), level: 3, format: .bits48)?.access == .writeOnly)
   #expect(armStage2LeafDecode((valid & ~(UInt64(3) << 53)) | (UInt64(1) << 53), level: 3, format: .bits48) == nil)
   #expect(armStage2LeafDecode((valid & ~(UInt64(3) << 53)) | (UInt64(3) << 53), level: 3, format: .bits48) == nil)
   // Clearing the writable bit while retaining execute-never produces valid

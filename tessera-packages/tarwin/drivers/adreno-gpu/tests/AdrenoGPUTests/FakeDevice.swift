@@ -1,4 +1,3 @@
-import TarwinDevice
 
 @testable import AdrenoGPU
 
@@ -183,13 +182,14 @@ final class FakeAdreno: AdrenoPlatform, @unchecked Sendable {
 }
 
 func s23PlusNode(identity: UInt64 = AdrenoDiscovery.adreno740, bytes: UInt64 = 1 << 20, interrupts: UInt16 = 1)
-  -> HardwareDevice
+  -> AdrenoDiscoveredDevice
 {
-  HardwareDevice(
-    location: .firmware(0x3d00000), parent: nil, stable: StableDeviceID(high: 1, low: 2),
-    identity: identity, deviceClass: 0x30000, group: 4,
-    mmio: [MmioAperture(range: DeviceRange(base: 0x3d00000, length: bytes), frameBuffer: false)],
-    wiredInterrupts: interrupts, powerStates: 2, wakeCapable: false)
+  AdrenoDiscoveredDevice(
+    identity: identity,
+    mmio: AdrenoMmioApertureList([
+      AdrenoMmioAperture(range: DeviceRange(base: 0x3d00000, length: bytes), frameBuffer: false)
+    ])!,
+    wiredInterrupts: interrupts)!
 }
 
 func testProfile(

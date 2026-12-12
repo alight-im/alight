@@ -69,6 +69,21 @@ changed.
   - `PowerSupplySummary` is the arithmetic from every battery's and
     adapter's reading to the machine's figures: one percentage weighted by
     capacity, one state, external power, time left and draw.
+  - `SmartBatteryAlarmBridge` translates SMBus alarms from the reserved
+    Smart Battery charger, system manager or selector, and battery
+    addresses into the notifications control-method power devices already
+    understand. It tracks the previous status word for each alarm source:
+    manager presence-bit transitions become battery-information
+    notifications for exactly the slots whose bits changed, selector
+    transitions require static identity to be reread, charger battery-present
+    transitions are insertion or removal evidence, charger AC and power-fail
+    transitions become charger-status notifications, and battery alarms are
+    dynamic status. The bridge can be seeded with the exact charger and
+    manager or selector words a fixed-address inventory probe read before
+    routing. Without such a word the first alarm from that source has no
+    prior evidence to compare, and ambiguous manager operating bits have no
+    portable battery-versus-input distinction; both conservatively use
+    ACPI's device check rather than a falsely precise notification.
 - `ACPIPowerFirmware` joins the drivers to `drivers/platform`.
   - `ACPINamespaceMethods` evaluates a device's methods with the platform's
     AML interpreter; `ACPIPlatform.powerDevices` lists the devices.
@@ -76,6 +91,23 @@ changed.
     the driver of the device each names and returns the rest. Drivers of
     other ACPI objects (`drivers/acpi-thermal`) attach to it by path and
     read their firmware through the same `ACPIDeviceMethods`.
+  - `SmartBatteryPowerTargets` maps subsystem slots one through four and
+    the smart charger to the machine's control-method namespace devices and
+    makes the bridge that delivers notifications to exactly those paths.
+    `EmbeddedControllerACPIRuntime.routeSmartBatteryAlarms` is the
+    composition glue that registers one such bridge for the charger,
+    manager or selector, and battery addresses of one EC SMBus host. SMBus
+    addressing alone does not name the control-method devices, so the
+    machine composition supplies the topology explicitly.
+    `SmartBatteryAlarmService` is the live routing for one host: at most
+    one service per host at a time, exact removal of only its three routes
+    on `detach()` or deinitialization, so a torn-down machine composition
+    never leaves its notify closure registered for devices without
+    drivers. The service accepts the same optional pre-routing charger and
+    manager or selector status words and passes them unchanged into the
+    bridge it routes; given a `SmartBatterySubsystemInventory`, it seeds
+    exactly the complete charger and manager or selector samples and does
+    not invent words for endpoints that were missing or unreadable.
 
 A reading is held by the driver and changes only when firmware notifies,
 when the device resumes, or when a client asks (`refresh`). A reading that
@@ -91,6 +123,11 @@ on the platform's interpreter, with the drivers started on the nodes the
 platform enumerates from it, and decode generated malformed answers.
 `ScaleTests` measures a status notification (the same method evaluations
 the first time and the twenty-thousandth), a notification finding its
-driver among 4,096, and the summary per battery.
+driver among 4,096, and the summary per battery. `SmartBatteryAlarmTests`
+decodes alarm word order and source-specific status fields and checks the
+exact conservative notification transitions of the alarm bridge, precise
+first-alarm transitions from seeded inventory words, plus the service
+composition's exact host routing, notification delivery into the machine's
+slot mapping and exactly-once detach.
 
     nice -n 10 swift test -j 2 --filter ACPIPowerDevicesTests

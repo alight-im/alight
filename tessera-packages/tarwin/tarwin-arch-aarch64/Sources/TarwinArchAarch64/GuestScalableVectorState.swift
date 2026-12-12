@@ -54,11 +54,11 @@ public func armGuestScalableVectorHeaderReservedZero(
 private func armGuestTransferImageConsistent(
   _ image: UnsafeRawBufferPointer, sizeForEmbeddedLength size: Int?
 ) -> Bool {
-  guard let lengthWord = armGuestScalableVectorTransferLengthWord(image),
+  guard let lengthWord = unsafe armGuestScalableVectorTransferLengthWord(image),
     ArmSVEStateLayout.validVectorLengthBytes(lengthWord),
     let size,
     image.count == size,
-    armGuestScalableVectorHeaderReservedZero(image)
+    unsafe armGuestScalableVectorHeaderReservedZero(image)
   else { return false }
   return true
 }
@@ -76,8 +76,8 @@ public func armGuestSVETransferImageValid(
   machineWideFeatures: ArmOptionalProcessorFeatures
 ) -> Bool {
   guard machineWideFeatures.contains(.sve2) else { return false }
-  let length = armGuestScalableVectorTransferLengthWord(image)
-  return armGuestTransferImageConsistent(
+  let length = unsafe armGuestScalableVectorTransferLengthWord(image)
+  return unsafe armGuestTransferImageConsistent(
     image, sizeForEmbeddedLength: length.flatMap { ArmSVEStateLayout.size(vectorLengthBytes: $0) })
 }
 
@@ -91,8 +91,8 @@ public func armGuestStreamingSVETransferImageValid(
   machineWideFeatures: ArmOptionalProcessorFeatures
 ) -> Bool {
   guard machineWideFeatures.contains(.sme2) else { return false }
-  let length = armGuestScalableVectorTransferLengthWord(image)
-  return armGuestTransferImageConsistent(
+  let length = unsafe armGuestScalableVectorTransferLengthWord(image)
+  return unsafe armGuestTransferImageConsistent(
     image,
     sizeForEmbeddedLength: length.flatMap { ArmStreamingSVEStateLayout.size(vectorLengthBytes: $0) })
 }
@@ -107,8 +107,8 @@ public func armGuestSMEZATransferImageValid(
   machineWideFeatures: ArmOptionalProcessorFeatures
 ) -> Bool {
   guard machineWideFeatures.contains(.sme2) else { return false }
-  let length = armGuestScalableVectorTransferLengthWord(image)
-  return armGuestTransferImageConsistent(
+  let length = unsafe armGuestScalableVectorTransferLengthWord(image)
+  return unsafe armGuestTransferImageConsistent(
     image,
     sizeForEmbeddedLength: length.flatMap { ArmSMEZAStateLayout.size(vectorLengthBytes: $0) })
 }
@@ -179,12 +179,12 @@ public func armGuestScalableVectorSnapshotValid(
   let sve = machineWideFeatures.contains(.sve2)
   let sme = machineWideFeatures.contains(.sme2)
   if !sve {
-    guard nonStreaming == nil, streaming == nil, za == nil, svcr == nil
+    guard unsafe nonStreaming == nil, unsafe streaming == nil, unsafe za == nil, svcr == nil
     else { return false }
     return true
   }
   if !sme {
-    guard svcr == nil, streaming == nil, za == nil else { return false }
+    guard svcr == nil, unsafe streaming == nil, unsafe za == nil else { return false }
   }
 
   var streamingMode = false
@@ -197,20 +197,20 @@ public func armGuestScalableVectorSnapshotValid(
   }
 
   if streamingMode {
-    guard let streaming, nonStreaming == nil else { return false }
-    guard armGuestStreamingSVETransferImageValid(
+    guard let streaming = unsafe streaming, unsafe nonStreaming == nil else { return false }
+    guard unsafe armGuestStreamingSVETransferImageValid(
       streaming, machineWideFeatures: machineWideFeatures),
-      let length = armGuestScalableVectorTransferLengthWord(streaming),
+      let length = unsafe armGuestScalableVectorTransferLengthWord(streaming),
       armGuestScalableVectorLengthMatchesMachine(
         imageLengthBytes: length,
         machineVectorLengthBytes: machineStreamingVectorLengthBytes)
     else { return false }
   } else {
-    guard streaming == nil else { return false }
-    if let nonStreaming {
-      guard armGuestSVETransferImageValid(
+    guard unsafe streaming == nil else { return false }
+    if let nonStreaming = unsafe nonStreaming {
+      guard unsafe armGuestSVETransferImageValid(
         nonStreaming, machineWideFeatures: machineWideFeatures),
-        let length = armGuestScalableVectorTransferLengthWord(nonStreaming),
+        let length = unsafe armGuestScalableVectorTransferLengthWord(nonStreaming),
         armGuestScalableVectorLengthMatchesMachine(
           imageLengthBytes: length,
           machineVectorLengthBytes: machineVectorLengthBytes)
@@ -219,15 +219,15 @@ public func armGuestScalableVectorSnapshotValid(
   }
 
   if zaActive {
-    guard let za else { return false }
-    guard armGuestSMEZATransferImageValid(za, machineWideFeatures: machineWideFeatures),
-      let length = armGuestScalableVectorTransferLengthWord(za),
+    guard let za = unsafe za else { return false }
+    guard unsafe armGuestSMEZATransferImageValid(za, machineWideFeatures: machineWideFeatures),
+      let length = unsafe armGuestScalableVectorTransferLengthWord(za),
       armGuestScalableVectorLengthMatchesMachine(
         imageLengthBytes: length,
         machineVectorLengthBytes: machineStreamingVectorLengthBytes)
     else { return false }
   } else {
-    guard za == nil else { return false }
+    guard unsafe za == nil else { return false }
   }
   return true
 }
@@ -337,13 +337,13 @@ public func armGuestScalableVectorImagesDisjoint(
   machineWideFeatures: ArmOptionalProcessorFeatures
 ) -> Bool {
   guard source.count == destination.count,
-    armGuestSVETransferImageValid(source, machineWideFeatures: machineWideFeatures),
-    armGuestScalableVectorImagesDisjoint(source, UnsafeRawBufferPointer(destination)),
+    unsafe armGuestSVETransferImageValid(source, machineWideFeatures: machineWideFeatures),
+    unsafe armGuestScalableVectorImagesDisjoint(source, UnsafeRawBufferPointer(destination)),
     let sourceBase = source.baseAddress,
     let destinationBase = destination.baseAddress
   else { return false }
   unsafe destinationBase.copyMemory(from: sourceBase, byteCount: source.count)
-  return armGuestSVETransferImageValid(
+  return unsafe armGuestSVETransferImageValid(
     UnsafeRawBufferPointer(destination), machineWideFeatures: machineWideFeatures)
 }
 
@@ -463,9 +463,9 @@ public enum ArmGuestScalableVectorExposure {
     _ image: UnsafeRawBufferPointer,
     machineWideFeatures: ArmOptionalProcessorFeatures
   ) -> Bool {
-    guard armGuestSVETransferImageValid(image, machineWideFeatures: machineWideFeatures),
+    guard unsafe armGuestSVETransferImageValid(image, machineWideFeatures: machineWideFeatures),
       let base = image.baseAddress,
-      let length = armGuestScalableVectorTransferLengthWord(image)
+      let length = unsafe armGuestScalableVectorTransferLengthWord(image)
     else { return false }
     let machineLength = unsafe armSVEVectorLengthBytes()
     guard armGuestScalableVectorLengthMatchesMachine(
@@ -501,10 +501,10 @@ public enum ArmGuestScalableVectorExposure {
     _ image: UnsafeRawBufferPointer,
     machineWideFeatures: ArmOptionalProcessorFeatures
   ) -> Bool {
-    guard armGuestStreamingSVETransferImageValid(
+    guard unsafe armGuestStreamingSVETransferImageValid(
       image, machineWideFeatures: machineWideFeatures),
       let base = image.baseAddress,
-      let length = armGuestScalableVectorTransferLengthWord(image)
+      let length = unsafe armGuestScalableVectorTransferLengthWord(image)
     else { return false }
     let machineLength = unsafe armStreamingSVEVectorLengthBytes()
     guard armGuestScalableVectorLengthMatchesMachine(
@@ -538,9 +538,9 @@ public enum ArmGuestScalableVectorExposure {
     _ image: UnsafeRawBufferPointer,
     machineWideFeatures: ArmOptionalProcessorFeatures
   ) -> Bool {
-    guard armGuestSMEZATransferImageValid(image, machineWideFeatures: machineWideFeatures),
+    guard unsafe armGuestSMEZATransferImageValid(image, machineWideFeatures: machineWideFeatures),
       let base = image.baseAddress,
-      let length = armGuestScalableVectorTransferLengthWord(image)
+      let length = unsafe armGuestScalableVectorTransferLengthWord(image)
     else { return false }
     let machineLength = unsafe armStreamingSVEVectorLengthBytes()
     guard armGuestScalableVectorLengthMatchesMachine(

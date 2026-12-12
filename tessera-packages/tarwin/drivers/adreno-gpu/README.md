@@ -7,14 +7,19 @@ buffer handles, provider-chosen GPU addresses, persistent local mappings,
 exact per-buffer read/write usage, one ordered ring and a timeline that
 completes only when the job's fence write has landed.
 
-**Discovery is not admission.** `AdrenoDiscovery.match` recognizes a registry
-node by identity, register window and wired interrupt. It grants nothing.
-`AdrenoGPUOpener.open` touches the platform only after a trusted platform
-profile admits the device, proving the requester and its IOMMU domain,
-narrowly scoped register and DMA grants, checked queue/command isolation, and
-drain/revocation on that hardware. No such profile exists, so every device,
-matching or not, is reported unavailable. Firmware (SQE), power and GMU
-bring-up also belong to that profile and are not done here.
+**Discovery is not admission.** `AdrenoDiscovery.match` recognizes the plain
+user-space discovery snapshot `AdrenoDiscoveredDevice` by identity, register
+window and wired interrupt. The provider never links or receives the kernel's
+hardware-registry record; a driver runtime must project only the slot it was
+granted into those facts. The snapshot's MMIO inventory is fixed at the
+hardware inventory's sixteen apertures and an overflowing description is not
+representable. Matching grants nothing. `AdrenoGPUOpener.open`
+touches the platform only after a trusted platform profile admits the device,
+proving the requester and its IOMMU domain, narrowly scoped register and DMA
+grants, checked queue/command isolation, and drain/revocation on that
+hardware. No such profile exists, so every device, matching or not, is
+reported unavailable. Firmware (SQE), power and GMU bring-up also belong to
+that profile and are not done here.
 
 **Ring.** Each job becomes `CP_INDIRECT_BUFFER` packets followed by a
 `CP_EVENT_WRITE7` `CACHE_FLUSH_TS` that writes the 32-bit timeline value to a

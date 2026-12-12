@@ -4,12 +4,10 @@ import PackageDescription
 let package = Package(
   name: "AdrenoGPU", platforms: [.macOS(.v26)],
   products: [.library(name: "AdrenoGPU", targets: ["AdrenoGPU"])],
-  dependencies: [.package(path: "../../tarwin-device")],
   targets: [
-    .target(
-      name: "AdrenoGPU", dependencies: [.product(name: "TarwinDevice", package: "tarwin-device")]),
+    .target(name: "AdrenoGPU"),
     .testTarget(
       name: "AdrenoGPUTests",
-      dependencies: ["AdrenoGPU", .product(name: "TarwinDevice", package: "tarwin-device")],
+      dependencies: ["AdrenoGPU"],
       path: "tests/AdrenoGPUTests"),
   ])

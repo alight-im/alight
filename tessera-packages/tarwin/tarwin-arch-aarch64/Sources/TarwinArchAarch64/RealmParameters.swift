@@ -328,7 +328,7 @@ public struct ArmRECParameters: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public func admitted(ipaBits: UInt8) -> Bool {
     guard ipaBits >= 32 && ipaBits <= 52, pc & 3 == 0, pc < UInt64(1) << ipaBits,
-      mpidr & ~UInt64(0x8000_00ff_ffff) == 0
+      mpidr & ~UInt64(0x8000_0000_01ff_ffff) == 0
     else { return false }
     return true
   }

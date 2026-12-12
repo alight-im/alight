@@ -1,0 +1,184 @@
+// Composition glue between an EC SMBus host and the smart-battery alarm
+// bridge.
+
+import ACPIPowerDevices
+import EmbeddedController
+import EmbeddedControllerFirmware
+import Synchronization
+
+/// How the smart batteries of one subsystem map to control-method devices
+/// in the ACPI namespace. SMBus alarm data knows subsystem slots one
+/// through four, not namespace paths; the machine composition supplies that
+/// mapping explicitly. Missing or contradictory topology is never inferred
+/// from the alarm.
+public struct SmartBatteryPowerTargets: Sendable {
+  public typealias Notify = @Sendable (_ path: String, _ value: UInt64) -> Void
+
+  /// Namespace paths keyed by smart-battery slot number, one through four.
+  public let batteryPathsBySlot: [UInt8: String]
+  public let chargerPath: String?
+  private let notify: Notify
+
+  public init(
+    batteryPathsBySlot: [UInt8: String], chargerPath: String?, notify: @escaping Notify
+  ) {
+    precondition(batteryPathsBySlot.keys.allSatisfy { (UInt8(1)...UInt8(4)).contains($0) })
+    self.batteryPathsBySlot = batteryPathsBySlot
+    self.chargerPath = chargerPath
+    self.notify = notify
+  }
+
+  /// Makes the alarm bridge that delivers notifications to the mapped
+  /// namespace devices. An update naming a slot mask reaches exactly the
+  /// registered slots in ascending order; an update without slot evidence
+  /// reaches every registered battery. A slot or charger with no mapped
+  /// namespace device receives nothing rather than having another device
+  /// guessed for it.
+  /// The optional initial words are evidence probed before alarm routing
+  /// began. They let the first alarm be compared with the subsystem as it
+  /// was at composition time; unreadable or absent endpoints remain nil.
+  public func makeAlarmBridge(
+    initialChargerStatus: SmartBatteryChargerStatus? = nil,
+    initialSystemState: SmartBatterySystemState? = nil
+  ) -> SmartBatteryAlarmBridge {
+    let batteryPathsBySlot = self.batteryPathsBySlot
+    let chargerPath = self.chargerPath
+    let notify = self.notify
+    return SmartBatteryAlarmBridge(
+      battery: { value, slots in
+        if let slots {
+          for slot in UInt8(1)...UInt8(4) where slots & (UInt8(1) << (slot - 1)) != 0 {
+            if let path = batteryPathsBySlot[slot] { notify(path, value) }
+          }
+        } else {
+          for slot in UInt8(1)...UInt8(4) {
+            if let path = batteryPathsBySlot[slot] { notify(path, value) }
+          }
+        }
+      },
+      charger: { value in
+        if let chargerPath { notify(chargerPath, value) }
+      },
+      initialChargerStatus: initialChargerStatus,
+      initialSystemState: initialSystemState)
+  }
+
+  /// Makes a bridge seeded from the endpoints of `inventory` that produced
+  /// complete samples. Missing and unreadable endpoints contribute no seed:
+  /// an absent manager is not a zero state word and a failed charger probe
+  /// is not a zero charger status.
+  public func makeAlarmBridge(inventory: SmartBatterySubsystemInventory) -> SmartBatteryAlarmBridge {
+    makeAlarmBridge(
+      initialChargerStatus: inventory.charger.sample?.status,
+      initialSystemState: inventory.managerOrSelector.sample?.state)
+  }
+}
+
+extension EmbeddedControllerACPIRuntime {
+  /// Routes the three reserved smart-battery subsystem addresses on
+  /// `hostPath` to `bridge`. The registrations replace one another on their
+  /// exact `(host, address)` keys, so repeating this composition for the
+  /// same host leaves only the latest bridge. Other SMBus devices on the
+  /// host keep their own exact alarm routes.
+  public func routeSmartBatteryAlarms(hostPath: String, bridge: SmartBatteryAlarmBridge) {
+    routeSMBusAlarm(hostPath: hostPath, address: SmartBatteryAddress.charger.rawValue) {
+      bridge.handle($0)
+    }
+    routeSMBusAlarm(
+      hostPath: hostPath, address: SmartBatteryAddress.systemManagerOrSelector.rawValue
+    ) {
+      bridge.handle($0)
+    }
+    routeSMBusAlarm(hostPath: hostPath, address: SmartBatteryAddress.battery.rawValue) {
+      bridge.handle($0)
+    }
+  }
+
+  /// Removes the three smart-battery routes of `hostPath` without touching
+  /// routes other SMBus devices registered on the same host.
+  public func removeSmartBatteryAlarmRoutes(hostPath: String) {
+    removeSMBusAlarmRoute(hostPath: hostPath, address: SmartBatteryAddress.charger.rawValue)
+    removeSMBusAlarmRoute(
+      hostPath: hostPath, address: SmartBatteryAddress.systemManagerOrSelector.rawValue)
+    removeSMBusAlarmRoute(hostPath: hostPath, address: SmartBatteryAddress.battery.rawValue)
+  }
+}
+
+/// What a smart-battery alarm service needs of the platform process's EC
+/// runtime: routing the three reserved subsystem addresses of one host to
+/// a bridge and removing exactly those routes again. The production table
+/// is `EmbeddedControllerACPIRuntime`; the protocol exists so a test can
+/// record the composition without a machine.
+public protocol SmartBatteryAlarmRouteTable: Sendable {
+  func routeSmartBatteryAlarms(hostPath: String, bridge: SmartBatteryAlarmBridge)
+  func removeSmartBatteryAlarmRoutes(hostPath: String)
+}
+
+extension EmbeddedControllerACPIRuntime: SmartBatteryAlarmRouteTable {}
+
+/// The live routing of smart-battery SMBus alarms from one embedded-
+/// controller host to the machine's control-method power devices.
+///
+/// A machine composition constructs one service per smart-battery host
+/// once it has decided the slot mapping `SmartBatteryPowerTargets` carries;
+/// the service is the exact lifetime of that routing. At most one service
+/// may be live for a host at a time: alarm routes are keyed by `(host,
+/// address)`, so a second service for the same host replaces the first
+/// one's routes, and the first one's `detach()` would then remove routes
+/// it no longer owns. Deinitializing without detaching is the same as
+/// detaching: a torn-down machine composition must never leave its notify
+/// closure registered to receive alarms for devices that no longer have
+/// drivers.
+public final class SmartBatteryAlarmService: Sendable {
+  public let hostPath: String
+  private let routes: any SmartBatteryAlarmRouteTable
+  private let attached = Mutex(true)
+
+  /// Builds the alarm bridge of `targets` and routes the host's three
+  /// smart-battery addresses to it. Other SMBus devices on the same host
+  /// keep their own exact routes. The optional initial words are the exact
+  /// charger and manager or selector samples read before routing; leave them
+  /// nil when inventory probing did not answer them.
+  public init(
+    routes: any SmartBatteryAlarmRouteTable, hostPath: String,
+    targets: SmartBatteryPowerTargets,
+    initialChargerStatus: SmartBatteryChargerStatus? = nil,
+    initialSystemState: SmartBatterySystemState? = nil
+  ) {
+    self.routes = routes
+    self.hostPath = hostPath
+    routes.routeSmartBatteryAlarms(
+      hostPath: hostPath,
+      bridge: targets.makeAlarmBridge(
+        initialChargerStatus: initialChargerStatus,
+        initialSystemState: initialSystemState))
+  }
+
+  /// Routes a service seeded by the complete charger and manager or
+  /// selector samples of one fixed-address inventory probe. The inventory's
+  /// selected-battery identity is deliberately not seed evidence for alarm
+  /// transitions: battery-address alarms already carry the battery's new
+  /// status word and need no previous-word comparison.
+  public convenience init(
+    routes: any SmartBatteryAlarmRouteTable, hostPath: String,
+    targets: SmartBatteryPowerTargets, inventory: SmartBatterySubsystemInventory
+  ) {
+    self.init(
+      routes: routes, hostPath: hostPath, targets: targets,
+      initialChargerStatus: inventory.charger.sample?.status,
+      initialSystemState: inventory.managerOrSelector.sample?.state)
+  }
+
+  /// Removes exactly this service's three routes. Detaching twice is a
+  /// no-op; the routes are keyed exactly, so nothing registered for another
+  /// host or another SMBus address is touched either way.
+  public func detach() {
+    let wasAttached = attached.withLock { attached -> Bool in
+      defer { attached = false }
+      return attached
+    }
+    if wasAttached { routes.removeSmartBatteryAlarmRoutes(hostPath: hostPath) }
+  }
+
+  deinit { detach() }
+}

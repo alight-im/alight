@@ -133,7 +133,7 @@ private func armGuestVectorTransferCopy(
       address: UInt64(UInt(bitPattern: contextBase)), count: machineContext.count),
     ArmGuestVectorStateLayout.validStorage(
       address: UInt64(UInt(bitPattern: imageBase)), count: image.count),
-    armGuestVectorImagesDisjoint(
+    unsafe armGuestVectorImagesDisjoint(
       machineContext, UnsafeRawBufferPointer(image))
   else { return false }
 
@@ -151,7 +151,7 @@ private func armGuestVectorTransferCopy(
     of: fpcr, toByteOffset: ArmGuestVectorStateLayout.fpcr, as: UInt64.self)
   unsafe imageBase.storeBytes(
     of: fpsr, toByteOffset: ArmGuestVectorStateLayout.fpsr, as: UInt64.self)
-  return armGuestVectorImageValid(UnsafeRawBufferPointer(image))
+  return unsafe armGuestVectorImageValid(UnsafeRawBufferPointer(image))
 }
 
 /// Install one validated base vector transfer image into the corresponding
@@ -175,8 +175,8 @@ private func armGuestVectorTransferCopy(
       address: UInt64(UInt(bitPattern: contextBase)), count: machineContext.count),
     ArmGuestVectorStateLayout.validStorage(
       address: UInt64(UInt(bitPattern: imageBase)), count: image.count),
-    armGuestVectorImagesDisjoint(image, UnsafeRawBufferPointer(machineContext)),
-    armGuestVectorImageValid(image)
+    unsafe armGuestVectorImagesDisjoint(image, UnsafeRawBufferPointer(machineContext)),
+    unsafe armGuestVectorImageValid(image)
   else { return false }
 
   unsafe armGuestVectorTransferCopy(
@@ -223,7 +223,7 @@ private func armGuestVectorTransferCopy(
   @unsafe public func captureArmGuestVectorState(
     into image: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard let address = armGuestVectorImageAddress(UnsafeRawBufferPointer(image))
+    guard let address = unsafe armGuestVectorImageAddress(UnsafeRawBufferPointer(image))
     else { return false }
     guestVectorSave(address)
     return true
@@ -237,8 +237,8 @@ private func armGuestVectorTransferCopy(
   @unsafe public func installArmGuestVectorState(
     _ image: UnsafeRawBufferPointer
   ) -> Bool {
-    guard let address = armGuestVectorImageAddress(image),
-      armGuestVectorImageValid(image)
+    guard let address = unsafe armGuestVectorImageAddress(image),
+      unsafe armGuestVectorImageValid(image)
     else { return false }
     guestVectorRestore(address)
     return true
@@ -250,7 +250,7 @@ private func armGuestVectorTransferCopy(
   // one exact bracket, never for untrusted migration input.
   @_semantics("tarwin.context.any")
   @unsafe private func armRestoreCapturedVectorState(_ image: UnsafeRawBufferPointer) {
-    if let address = armGuestVectorImageAddress(image) { guestVectorRestore(address) }
+    if let address = unsafe armGuestVectorImageAddress(image) { guestVectorRestore(address) }
   }
 
   /// Run an AArch64 guest with its base AdvSIMD/floating-point state
@@ -271,9 +271,9 @@ private func armGuestVectorTransferCopy(
     hostImage: UnsafeMutableRawBufferPointer,
     guestImage: UnsafeMutableRawBufferPointer
   ) -> ArmGuestRunOutcome {
-    guard armGuestVectorImagesDisjoint(
+    guard unsafe armGuestVectorImagesDisjoint(
       UnsafeRawBufferPointer(hostImage), UnsafeRawBufferPointer(guestImage)),
-      armGuestVectorImageValid(UnsafeRawBufferPointer(guestImage)),
+      unsafe armGuestVectorImageValid(UnsafeRawBufferPointer(guestImage)),
       unsafe captureArmGuestVectorState(into: hostImage)
     else { return .refused }
     guard unsafe installArmGuestVectorState(UnsafeRawBufferPointer(guestImage))

@@ -155,16 +155,16 @@ private func domain(_ sources: UInt16 = 96, children: UInt16 = 0) -> RvAPLICMSID
   #expect({ state.write32(offset: configOffset, value: RvAPLICSourceMode.detached.rawValue) }())
   #expect(state.read32(offset: configOffset) == RvAPLICSourceMode.detached.rawValue)
   #expect({ state.write32(offset: targetOffset, value: (9 << 18) | 65 | (1 << 11)) }())
-  #expect(state.read32(offset: targetOffset) == (9 << 18) | 65)
+  #expect(state.read32(offset: targetOffset)! == (9 << 18) | 65)
 
   #expect({ state.write32(offset: RvAPLICRegister.setIPNumber, value: 33) }())
   let pendingOffset = try #require(RvAPLICRegister.indexedOffset(
     base: RvAPLICRegister.setIPBase, source: 33, sources: 96))
-  #expect(state.read32(offset: pendingOffset.offset) == pendingOffset.mask)
+  #expect(state.read32(offset: pendingOffset.offset)! == pendingOffset.mask)
   #expect({ state.write32(offset: RvAPLICRegister.setIENumber, value: 33) }())
   let enableOffset = try #require(RvAPLICRegister.indexedOffset(
     base: RvAPLICRegister.setIEBase, source: 33, sources: 96))
-  #expect(state.read32(offset: enableOffset.offset) == enableOffset.mask)
+  #expect(state.read32(offset: enableOffset.offset)! == enableOffset.mask)
   #expect({ state.nextDelivery() == RvAPLICMSIDelivery(
     source: 33, hartIndex: 9, guestIndex: 0, identity: 65) }())
   #expect(state.read32(offset: pendingOffset.offset) == 0)

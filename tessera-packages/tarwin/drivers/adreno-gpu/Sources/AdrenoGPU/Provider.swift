@@ -1,5 +1,4 @@
 import Synchronization
-import TarwinDevice
 
 public enum AdrenoGPUStatus: Error, Equatable, Sendable {
   /// Rejected before any state change.
@@ -218,10 +217,9 @@ public final class AdrenoGPUProvider: Sendable {
     throws(AdrenoGPUStatus) -> AdrenoGPUGrant
   {
     let page = profile.page
-    guard length > 0, length <= profile.gpuAddresses.length - (page - 1) else {
-      throw .invalidArgument
-    }
+    guard length > 0, length <= UInt64.max - (page - 1) else { throw .invalidArgument }
     let bytes = (length + page - 1) & ~(page - 1)
+    guard bytes <= profile.gpuAddresses.length else { throw .invalidArgument }
     return try state.withLock { (state) throws(AdrenoGPUStatus) -> AdrenoGPUGrant in
       guard !state.lost else { throw .deviceLost }
       guard state.nextHandle < .max else { throw .outOfMemory }

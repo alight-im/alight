@@ -682,7 +682,10 @@ public func armRMIDiscoverCapabilities<Machine: ArmRMICallMachine>(
   while index < 5 {
     guard let command = ArmRMICommand.features(index: UInt8(index)) else { return nil }
     let answer = machine.callRMI(command)
-    guard answer.result.succeeded, answer.x1 >> 32 == 0 else { return nil }
+    // Feature registers are full 64-bit evidence words: register zero carries
+    // output-address width above bit 32, so no truncation is admitted here.
+    // Malformed content fails closed in the capability decode below.
+    guard answer.result.succeeded else { return nil }
     words[index] = answer.x1
     index += 1
   }

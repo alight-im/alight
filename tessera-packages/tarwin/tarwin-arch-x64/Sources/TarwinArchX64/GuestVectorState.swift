@@ -223,14 +223,14 @@ private func x64GuestVectorTransferCopy(
       capabilities: capabilities),
     X64GuestVectorStateLayout.validStorage(
       address: UInt64(UInt(bitPattern: imageBase)), count: image.count),
-    x64GuestVectorImagesDisjoint(savedArea, UnsafeRawBufferPointer(image)),
+    unsafe x64GuestVectorImagesDisjoint(savedArea, UnsafeRawBufferPointer(image)),
     unsafe x64GuestVectorAreaValid(savedArea, capabilities: capabilities)
   else { return false }
 
   unsafe x64ZeroGuestVectorImage(image)
   unsafe x64GuestVectorTransferCopy(
     from: savedArea, into: image, byteCount: capabilities.areaBytes)
-  return x64GuestVectorImageValid(
+  return unsafe x64GuestVectorImageValid(
     UnsafeRawBufferPointer(image), capabilities: capabilities)
 }
 
@@ -253,8 +253,8 @@ private func x64GuestVectorTransferCopy(
     x64GuestVectorSavedAreaValid(
       address: UInt64(UInt(bitPattern: savedBase)), count: savedArea.count,
       capabilities: capabilities),
-    x64GuestVectorImagesDisjoint(image, UnsafeRawBufferPointer(savedArea)),
-    x64GuestVectorImageValid(image, capabilities: capabilities)
+    unsafe x64GuestVectorImagesDisjoint(image, UnsafeRawBufferPointer(savedArea)),
+    unsafe x64GuestVectorImageValid(image, capabilities: capabilities)
   else { return false }
 
   unsafe x64GuestVectorTransferCopy(
@@ -306,7 +306,7 @@ private func x64GuestVectorTransferCopy(
     guard let base = image.baseAddress,
       X64GuestVectorStateLayout.validStorage(
         address: UInt64(UInt(bitPattern: base)), count: image.count),
-      x64GuestVectorImageValid(image, capabilities: capabilities)
+      unsafe x64GuestVectorImageValid(image, capabilities: capabilities)
     else { return false }
     guestVectorXRestore(UInt64(UInt(bitPattern: base)), capabilities.components)
     return true
@@ -332,9 +332,9 @@ private func x64GuestVectorTransferCopy(
     guestImage: UnsafeMutableRawBufferPointer,
     capabilities: X64GuestVectorCapabilities
   ) -> Bool {
-    guard x64GuestVectorImagesDisjoint(
+    guard unsafe x64GuestVectorImagesDisjoint(
       UnsafeRawBufferPointer(hostImage), UnsafeRawBufferPointer(guestImage)),
-      x64GuestVectorImageValid(
+      unsafe x64GuestVectorImageValid(
         UnsafeRawBufferPointer(guestImage), capabilities: capabilities),
       unsafe captureX64GuestVectorState(into: hostImage, capabilities: capabilities)
     else { return false }
@@ -363,9 +363,9 @@ private func x64GuestVectorTransferCopy(
     guestImage: UnsafeMutableRawBufferPointer,
     capabilities: X64GuestVectorCapabilities
   ) -> X64VMXRunResult? {
-    guard x64GuestVectorImagesDisjoint(
+    guard unsafe x64GuestVectorImagesDisjoint(
       UnsafeRawBufferPointer(hostImage), UnsafeRawBufferPointer(guestImage)),
-      x64GuestVectorImageValid(
+      unsafe x64GuestVectorImageValid(
         UnsafeRawBufferPointer(guestImage), capabilities: capabilities),
       unsafe captureX64GuestVectorState(into: hostImage, capabilities: capabilities)
     else { return nil }

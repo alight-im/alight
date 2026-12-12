@@ -150,8 +150,9 @@ private struct RecordingRMM: ArmRMICallMachine {
   var words = [UInt64](repeating: 0xffff_ffff_ffff_ffff, count: 8)
   let wrote = words.withUnsafeMutableBufferPointer { unsafe command.writeImage(to: $0) }
   #expect(wrote)
+  // a0...a6 are the x1...x7 argument words in order: a5 is image word six.
   #expect(words == [
-    UInt64(ArmRMIFunctionID.recEnter.rawValue), 0x11, 0x22, 0, 0, 0x55, 0, 0,
+    UInt64(ArmRMIFunctionID.recEnter.rawValue), 0x11, 0x22, 0, 0, 0, 0x55, 0,
   ])
   var short = [UInt64](repeating: 1, count: 7)
   let before = short

@@ -145,9 +145,17 @@ private func makeStage2Control(
 /// architecture package does not synthesize are not silently ignored.
 @Test func stage2ControlDecoderRejectsForeignOrReservedMechanisms() throws {
   let control = try #require(makeStage2Control())
-  for bit in [UInt64(20), UInt64(23), UInt64(30), UInt64(33), UInt64(34), UInt64(35), UInt64(36), UInt64(37), UInt64(38), UInt64(40), UInt64(41), UInt64(63)] {
+  for bit in [UInt64(20), UInt64(23), UInt64(30), UInt64(33), UInt64(34), UInt64(35), UInt64(38), UInt64(40), UInt64(41), UInt64(63)] {
     #expect(ArmStage2TranslationControl(rawValue: control.rawValue | (1 << bit)) == nil)
   }
+  // Permission indirection and overlay are produced mechanisms rather than
+  // foreign bits; the overlay is malformed without the indirection it
+  // extends, exactly as the architecture pairs them.
+  #expect(ArmStage2TranslationControl(rawValue: control.rawValue | (1 << 36))?.permissionIndirection == true)
+  #expect(ArmStage2TranslationControl(rawValue: control.rawValue | (1 << 37)) == nil)
+  #expect(
+    ArmStage2TranslationControl(rawValue: control.rawValue | (1 << 36) | (1 << 37))?
+      .permissionOverlay == true)
   // Hardware dirty state without architecturally required access update is
   // not a coherent control value.
   let withoutAccess = (control.rawValue & ~(UInt64(1) << 21)) | (UInt64(1) << 22)

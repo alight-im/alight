@@ -191,7 +191,7 @@ private func control() -> ArmVirtualGICVMControl {
   // confused with the software-state EOI bit.
   let physicalWithBit41 = hardware.rawValue | (1 << 41)
   let decodedPhysical = try #require(ArmVirtualGICListRegister(rawValue: physicalWithBit41))
-  #expect(decodedPhysical.physicalInterruptID == 33 | 512)
+  #expect(decodedPhysical.physicalInterruptID! == 33 | 512)
 
   #expect(ArmVirtualGICListRegister(rawValue: 1 << 59) == nil)
   #expect(ArmVirtualGICListRegister(rawValue: 1 << 42) == nil)

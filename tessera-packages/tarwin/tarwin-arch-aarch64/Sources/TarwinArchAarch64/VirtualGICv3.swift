@@ -749,12 +749,14 @@ public struct ArmVirtualGICListRegisterBank: Equatable, Sendable {
   /// groups do not participate, and ties select the lower list-register index.
   @_semantics("tarwin.context.any")
   public func highestPriorityPending(
-    visibleThrough vmcr: ArmVirtualGICVMControl
+    visibleThrough vmcr: ArmVirtualGICVMControl,
+    group1: Bool? = nil
   ) -> (index: Int, value: ArmVirtualGICListRegister)? {
     var bestIndex = -1
     var best: ArmVirtualGICListRegister?
     for index in 0..<Int(capabilities.listRegisterCount) {
       guard let value = registers[index], value.state == .pending else { continue }
+      if let group1, value.group1 != group1 { continue }
       if value.group1 {
         guard vmcr.group1Enabled else { continue }
       } else {
@@ -1029,8 +1031,7 @@ public func armVirtualGICAcknowledge(
   listRegisters: inout ArmVirtualGICListRegisterBank,
   activePriorities: inout ArmVirtualGICActivePriorities
 ) -> ArmVirtualGICAcknowledgeOutcome {
-  guard let candidate = listRegisters.highestPriorityPending(visibleThrough: vmcr),
-    candidate.value.group1 == group1,
+  guard let candidate = listRegisters.highestPriorityPending(visibleThrough: vmcr, group1: group1),
     candidate.value.priority < vmcr.priorityMask
   else { return .spurious }
   let preemption = armVirtualGICPreemptionPriority(
