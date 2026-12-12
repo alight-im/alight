@@ -501,3 +501,376 @@ private func withBuddy<R>(
   }
   #expect(outcome == true)
 }
+
+
+/// Construct a three-node object space with one frame in each node. Node 2
+/// is deliberately nearer to node 0 than node 1 so numeric node order and
+/// firmware distance order are observably different.
+private func withThreeNodeObjectSpace<R>(
+  frameBase: UInt64 = 0x10_0000,
+  use: (borrowing MemoryObjectSpace) -> R
+) -> R {
+  let frameCount = 3
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 4)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 16)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: frameCount)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  var cpuNode: [UInt8] = [0, 1, 2]
+  var distances: [UInt8] = [
+    10, 30, 20,
+    30, 10, 40,
+    20, 40, 10,
+  ]
+  let pageBytes = UInt64(4096)
+  var ranges = [
+    MemoryNodeRange(base: frameBase, length: pageBytes, node: 0),
+    MemoryNodeRange(base: frameBase + pageBytes, length: pageBytes, node: 1),
+    MemoryNodeRange(base: frameBase + pageBytes * 2, length: pageBytes, node: 2),
+  ]
+  var rankings = [UInt8](repeating: 0, count: 9)
+  var nodeCPUs = [UInt16](repeating: 0, count: 3)
+  var nodeCPUStart = [UInt16](repeating: 0, count: 4)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: frameCount * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  return objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        cpuNode.withUnsafeMutableBufferPointer { cpuNodeBuffer in
+          distances.withUnsafeMutableBufferPointer { distanceBuffer in
+            ranges.withUnsafeMutableBufferPointer { rangeBuffer in
+              rankings.withUnsafeMutableBufferPointer { rankingBuffer in
+                nodeCPUs.withUnsafeMutableBufferPointer { nodeCPUBuffer in
+                  nodeCPUStart.withUnsafeMutableBufferPointer { startBuffer in
+                    guard let topology = MemoryNodeTopology(
+                      nodeCount: 3, cpuCount: 3,
+                      cpuNode: cpuNodeBuffer, distances: distanceBuffer,
+                      ranges: rangeBuffer, rankings: rankingBuffer,
+                      nodeCPUs: nodeCPUBuffer, nodeCPUStart: startBuffer)
+                    else {
+                      fatalError("valid three-node topology refused")
+                    }
+                    let bytes = UnsafeMutableRawBufferPointer(
+                      start: backing, count: frameCount * 4096)
+                    guard let space = MemoryObjectSpace(
+                      objects: objects, entries: entries, pages: pages, bytes: bytes,
+                      index: &memoryIndex, pageCapacity: 4, pageSize: 4096,
+                      nodeTopology: topology, frameBase: frameBase)
+                    else {
+                      fatalError("valid three-node object space refused")
+                    }
+                    return use(space)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func memoryObjectFallbackFollowsDistanceRatherThanNodeNumber() {
+  withThreeNodeObjectSpace { space in
+    guard let first = space.create(kind: .anonymous, pages: 1),
+      let second = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("object creation failed")
+      return
+    }
+    var byte = UInt8(1)
+    let wrote = space.withAllocationNode(0) {
+      withUnsafeBytes(of: &byte) { space.write(first, offset: 0, from: $0) }
+        && withUnsafeBytes(of: &byte) { space.write(second, offset: 0, from: $0) }
+    }
+    #expect(wrote)
+    guard case .frame(let firstFrame)? = space.translationFrame(first, page: 0)?.location,
+      case .frame(let secondFrame)? = space.translationFrame(second, page: 0)?.location
+    else {
+      Issue.record("written backing is not resident")
+      return
+    }
+    #expect(firstFrame == 0)
+    // Node numbering would choose frame 1. Firmware distance makes frame 2,
+    // in nearer node 2, the correct first fallback.
+    #expect(secondFrame == 2)
+    #expect(space.frameMemoryNode(secondFrame) == 2)
+  }
+}
+
+/// Construct a two-node object space whose frame slots exactly follow the
+/// firmware memory ranges. The topology's tables, the object records and the
+/// backing bytes all live for the closure, matching the kernel's pinned-
+/// storage contract in host-test form.
+private func withTwoNodeObjectSpace<R>(
+  frameCount: Int, nodeZeroFrames: Int, frameBase: UInt64 = 0x10_0000,
+  coveredFrames: Int? = nil,
+  use: (borrowing MemoryObjectSpace) -> R
+) -> R {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 4)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 16)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: frameCount)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  var cpuNode: [UInt8] = [0, 0, 1, 1]
+  var distances: [UInt8] = [10, 20, 30, 10]
+  let pageBytes = UInt64(4096)
+  let topologyFrames = coveredFrames ?? frameCount
+  var ranges = [
+    MemoryNodeRange(
+      base: frameBase, length: UInt64(nodeZeroFrames) * pageBytes, node: 0),
+    MemoryNodeRange(
+      base: frameBase + UInt64(nodeZeroFrames) * pageBytes,
+      length: UInt64(topologyFrames - nodeZeroFrames) * pageBytes, node: 1),
+  ]
+  var rankings = [UInt8](repeating: 0, count: 4)
+  var nodeCPUs = [UInt16](repeating: 0, count: 4)
+  var nodeCPUStart = [UInt16](repeating: 0, count: 3)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: frameCount * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  return objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        cpuNode.withUnsafeMutableBufferPointer { cpuNodeBuffer in
+          distances.withUnsafeMutableBufferPointer { distanceBuffer in
+            ranges.withUnsafeMutableBufferPointer { rangeBuffer in
+              rankings.withUnsafeMutableBufferPointer { rankingBuffer in
+                nodeCPUs.withUnsafeMutableBufferPointer { nodeCPUBuffer in
+                  nodeCPUStart.withUnsafeMutableBufferPointer { startBuffer in
+                    guard let topology = MemoryNodeTopology(
+                      nodeCount: 2, cpuCount: 4,
+                      cpuNode: cpuNodeBuffer, distances: distanceBuffer,
+                      ranges: rangeBuffer, rankings: rankingBuffer,
+                      nodeCPUs: nodeCPUBuffer, nodeCPUStart: startBuffer)
+                    else {
+                      fatalError("valid two-node topology refused")
+                    }
+                    let bytes = UnsafeMutableRawBufferPointer(
+                      start: backing, count: frameCount * 4096)
+                    guard let space = MemoryObjectSpace(
+                      objects: objects, entries: entries, pages: pages, bytes: bytes,
+                      index: &memoryIndex, pageCapacity: 4, pageSize: 4096,
+                      nodeTopology: topology, frameBase: frameBase)
+                    else {
+                      fatalError("valid two-node object space refused")
+                    }
+                    return use(space)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func memoryObjectFirstTouchUsesTheFaultingNode() {
+  withTwoNodeObjectSpace(frameCount: 8, nodeZeroFrames: 4) { space in
+    guard let local = space.create(kind: .anonymous, pages: 2),
+      let remote = space.create(kind: .anonymous, pages: 2)
+    else {
+      Issue.record("object creation failed")
+      return
+    }
+    var byte = UInt8(1)
+    let localWrite = space.withAllocationNode(0) {
+      withUnsafeBytes(of: &byte) { space.write(local, offset: 0, from: $0) }
+    }
+    let remoteWrite = space.withAllocationNode(1) {
+      withUnsafeBytes(of: &byte) { space.write(remote, offset: 0, from: $0) }
+    }
+    #expect(localWrite)
+    #expect(remoteWrite)
+    guard case .frame(let localFrame)? = space.translationFrame(local, page: 0)?.location,
+      case .frame(let remoteFrame)? = space.translationFrame(remote, page: 0)?.location
+    else {
+      Issue.record("written backing is not resident")
+      return
+    }
+    #expect(space.frameMemoryNode(localFrame) == 0)
+    #expect(space.frameMemoryNode(remoteFrame) == 1)
+    // Two-page objects use the transparent large-page reservation path.
+    // The exact frame must therefore be both node-local and extent-aligned.
+    #expect(localFrame % 2 == 0)
+    #expect(remoteFrame % 2 == 0)
+    #expect(space.allocationNode(forCPU: 0) == 0)
+    #expect(space.allocationNode(forCPU: 2) == 1)
+  }
+}
+
+@Test func memoryObjectPlacementFallsBackByFirmwareDistance() {
+  withTwoNodeObjectSpace(frameCount: 8, nodeZeroFrames: 1) { space in
+    guard let first = space.create(kind: .anonymous, pages: 1),
+      let second = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("object creation failed")
+      return
+    }
+    var byte = UInt8(1)
+    let wrote = space.withAllocationNode(0) {
+      withUnsafeBytes(of: &byte) { space.write(first, offset: 0, from: $0) }
+        && withUnsafeBytes(of: &byte) { space.write(second, offset: 0, from: $0) }
+    }
+    #expect(wrote)
+    guard case .frame(let firstFrame)? = space.translationFrame(first, page: 0)?.location,
+      case .frame(let secondFrame)? = space.translationFrame(second, page: 0)?.location
+    else {
+      Issue.record("written backing is not resident")
+      return
+    }
+    #expect(space.frameMemoryNode(firstFrame) == 0)
+    // Node zero owned only one frame. The second first-touch allocation must
+    // fall back through the distance ranking rather than failing while node
+    // one has free memory.
+    #expect(space.frameMemoryNode(secondFrame) == 1)
+  }
+}
+
+@Test func memoryObjectBuddyBlocksDoNotCrossNodeOwnership() {
+  withTwoNodeObjectSpace(frameCount: 8, nodeZeroFrames: 4) { space in
+    // Four physically contiguous frames per node would make one order-three
+    // block without topology. Splitting at firmware ownership preserves the
+    // invariant that a block allocated as node-local is wholly node-local.
+    #expect(space.largestFreeOrdinaryOrder() == 2)
+    #expect(space.freeOrdinaryPages() == 8)
+  }
+}
+
+@Test func memoryObjectTopologyRejectsAMisalignedFrameBase() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 1)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  var cpuNode: [UInt8] = [0]
+  var distances: [UInt8] = [10]
+  var ranges = [MemoryNodeRange(base: 0x10_0000, length: 4096, node: 0)]
+  var rankings = [UInt8](repeating: 0, count: 1)
+  var nodeCPUs = [UInt16](repeating: 0, count: 1)
+  var nodeCPUStart = [UInt16](repeating: 0, count: 2)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        cpuNode.withUnsafeMutableBufferPointer { cpuNodeBuffer in
+          distances.withUnsafeMutableBufferPointer { distanceBuffer in
+            ranges.withUnsafeMutableBufferPointer { rangeBuffer in
+              rankings.withUnsafeMutableBufferPointer { rankingBuffer in
+                nodeCPUs.withUnsafeMutableBufferPointer { nodeCPUBuffer in
+                  nodeCPUStart.withUnsafeMutableBufferPointer { startBuffer in
+                    let topology = MemoryNodeTopology(
+                      nodeCount: 1, cpuCount: 1,
+                      cpuNode: cpuNodeBuffer, distances: distanceBuffer,
+                      ranges: rangeBuffer, rankings: rankingBuffer,
+                      nodeCPUs: nodeCPUBuffer, nodeCPUStart: startBuffer)
+                    let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4096)
+                    var refused = true
+                    if let rejected = MemoryObjectSpace(
+                      objects: objects, entries: entries, pages: pages, bytes: bytes,
+                      index: &memoryIndex, pageCapacity: 4, pageSize: 4096,
+                      nodeTopology: topology, frameBase: 0x10_0800)
+                    {
+                      _ = rejected.freeOrdinaryPages()
+                      refused = false
+                    }
+                    #expect(refused)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func memoryObjectAllocationNodeScopeRestoresThePriorHint() {
+  withTwoNodeObjectSpace(frameCount: 8, nodeZeroFrames: 4) { space in
+    guard let hinted = space.create(kind: .anonymous, pages: 1),
+      let unhinted = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("object creation failed")
+      return
+    }
+    var byte = UInt8(1)
+    let hintedWrite = space.withAllocationNode(1) {
+      withUnsafeBytes(of: &byte) { space.write(hinted, offset: 0, from: $0) }
+    }
+    let unhintedWrite = withUnsafeBytes(of: &byte) {
+      space.write(unhinted, offset: 0, from: $0)
+    }
+    #expect(hintedWrite)
+    #expect(unhintedWrite)
+    guard case .frame(let hintedFrame)? = space.translationFrame(hinted, page: 0)?.location,
+      case .frame(let unhintedFrame)? = space.translationFrame(unhinted, page: 0)?.location
+    else {
+      Issue.record("written backing is not resident")
+      return
+    }
+    #expect(space.frameMemoryNode(hintedFrame) == 1)
+    // Restoration is part of the scoped contract: without a live hint the
+    // allocator falls back to its deterministic machine-wide order rather
+    // than inheriting the prior caller's affinity.
+    #expect(space.frameMemoryNode(unhintedFrame) == 0)
+  }
+}
+
+@Test func memoryObjectPlacementWithoutEvidenceUsesEveryNode() {
+  withTwoNodeObjectSpace(frameCount: 2, nodeZeroFrames: 1) { space in
+    guard let first = space.create(kind: .anonymous, pages: 1),
+      let second = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("object creation failed")
+      return
+    }
+    var byte = UInt8(1)
+    let wrote = withUnsafeBytes(of: &byte) { space.write(first, offset: 0, from: $0) }
+      && withUnsafeBytes(of: &byte) { space.write(second, offset: 0, from: $0) }
+    #expect(wrote)
+    guard case .frame(let firstFrame)? = space.translationFrame(first, page: 0)?.location,
+      case .frame(let secondFrame)? = space.translationFrame(second, page: 0)?.location
+    else {
+      Issue.record("written backing is not resident")
+      return
+    }
+    // No first-touch evidence is not a node-zero claim: after that memory is
+    // gone, allocation must still reach the other firmware node.
+    #expect(space.frameMemoryNode(firstFrame) == 0)
+    #expect(space.frameMemoryNode(secondFrame) == 1)
+  }
+}
+
+@Test func memoryObjectPlacementUsesUnownedMemoryOnlyAfterEveryNode() {
+  withTwoNodeObjectSpace(frameCount: 8, nodeZeroFrames: 1, coveredFrames: 2) { space in
+    guard let local = space.create(kind: .anonymous, pages: 1),
+      let remote = space.create(kind: .anonymous, pages: 1),
+      let unowned = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("object creation failed")
+      return
+    }
+    var byte = UInt8(1)
+    let wrote = space.withAllocationNode(0) {
+      withUnsafeBytes(of: &byte) { space.write(local, offset: 0, from: $0) }
+        && withUnsafeBytes(of: &byte) { space.write(remote, offset: 0, from: $0) }
+        && withUnsafeBytes(of: &byte) { space.write(unowned, offset: 0, from: $0) }
+    }
+    #expect(wrote)
+    guard case .frame(let localFrame)? = space.translationFrame(local, page: 0)?.location,
+      case .frame(let remoteFrame)? = space.translationFrame(remote, page: 0)?.location,
+      case .frame(let unownedFrame)? = space.translationFrame(unowned, page: 0)?.location
+    else {
+      Issue.record("written backing is not resident")
+      return
+    }
+    #expect(space.frameMemoryNode(localFrame) == 0)
+    #expect(space.frameMemoryNode(remoteFrame) == 1)
+    // The first two frames are the only memory firmware assigns to a node.
+    // Unowned memory is not nearer than remote memory, so it is exactly the
+    // final fallback rather than an attractive low-address alternative.
+    #expect(space.frameMemoryNode(unownedFrame) == nil)
+    #expect(unownedFrame == 2)
+  }
+}

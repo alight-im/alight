@@ -109,6 +109,20 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   updates decode the same timestamped reading shape as a read. The family
   drains events from a bounded 64-event queue and reports whole dropped
   events exactly.
+  Power domains carry the attributes' transition evidence: bit 29 is a
+  domain the platform changes before it answers, bit 30 one it may finish
+  only after answering. A domain with the synchronous bit keeps the
+  synchronous state set exactly, whatever else it advertises. An
+  asynchronous-only domain is turned through the agent-directed lane when
+  the composition supplies one: the state set's flag bit asks for the
+  asynchronous form, the immediate answer must be bare acceptance, the
+  delayed response of the same token is the completion and the domain is
+  in the state when the call returns, as the family contract requires.
+  Without the lane the transition cannot be promised, so the domain is
+  `unsupported` rather than turned early; a domain advertising neither
+  form is `unsupported` before the platform is asked at all. Sensor
+  notifications interleaved with the wait are routed exactly as in a
+  delayed sensor read.
   Powercap domains cross the channel as their attributes publish them:
   the cap bounds, measurement-interval bounds, power unit and parent are
   immutable discovery evidence asked once, a cap or interval outside the
@@ -167,9 +181,12 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   direction and interrupt line; asynchronous sensor reads are accepted
   immediately and their delayed responses are published after the modeled
   delay, including the repeated sensor identifier and exact scalar or
-  per-axis reading shape. Sensor trip-point and continuous-update
-  notifications share the same lane in FIFO order, back-pressured while
-  the agent owns it, and the test side can emit their exact wire payloads.
+  per-axis reading shape. Asynchronous power-domain transitions complete
+  the same way: the state itself changes when the delayed response is
+  published, and one the platform reports as failed never happens.
+  Sensor trip-point and continuous-update notifications share the same
+  lane in FIFO order, back-pressured while the agent owns it, and the
+  test side can emit their exact wire payloads.
   Its delayed-response faults cover late, foreign-token, error-status and
   truncated completions; the model answers a further asynchronous read
   busy while its advertised one-request pending capacity is occupied.
@@ -193,7 +210,10 @@ area cannot carry the form, malformed and late delayed completions,
 configuration, trip points, notification subscriptions and dispatch,
 interleaving with delayed reads, bounded queue overflow, suspended-event
 ordering, version 2 behavior and malformed inventory evidence;
-`DescriptionTests` the flattened-device-tree pin states;
+`PowerDomainAsyncTests` asynchronous power-domain transitions through
+the event lane, synchronous-form preservation on domains that have it,
+refusals before the platform is asked and malformed or failed delayed
+completions; `DescriptionTests` the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
 misbehaves; `ScaleTests` what each operation costs the platform, the same
 with 2 and with 60,000 resources of each kind, pin-control operations
@@ -208,10 +228,9 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 
 - Notification subscription and event dispatch outside sensors. Sensor
   trip-point and continuous-update notifications exist, but power-domain,
-  performance, powercap and system-power notifications do not. Power
-  domains and powercap operations still use only synchronous forms: a
-  power domain the platform only changes after answering is `unsupported`,
-  and no powercap cap change requests the asynchronous form.
+  performance, powercap and system-power notifications do not. Powercap
+  operations still use only synchronous forms: no cap change requests the
+  asynchronous form.
 - Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
 - The performance protocol's fastchannels, its statistics region and its
   change notifications, and the powercap protocol's fastchannels and change

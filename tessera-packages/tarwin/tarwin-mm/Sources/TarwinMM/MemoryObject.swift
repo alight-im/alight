@@ -356,6 +356,17 @@ public let ordinaryFrameMaximumOrder = 18
 /// visits its frames, so this bounds that work.
 public let largePageReservationMaximumOrder = 9
 
+/// Node marker used when firmware owns no whole frame extent. It never
+/// collides with a valid node because section 32 caps the machine at 64.
+private let memoryNodeUnowned: UInt8 = 0xff
+
+/// One ordinary-pool class per firmware memory node, plus one class for
+/// frames no range owns wholly. Section 32 bounds the first part at 64.
+private let ordinaryMemoryClassCount = 65
+
+/// Number of buddy orders, 0 through `ordinaryFrameMaximumOrder`.
+private let ordinaryMemoryOrderCount = 19
+
 /// Where a faulting page sits in the smallest transparent large-page extent
 /// of its mapping (§13.2): the object page that maps the extent's first
 /// base page, and the extent's size as a power of two of base pages. The
@@ -412,6 +423,11 @@ public struct MemoryPageSlot {
   /// Head entry index of the reverse share list for this resident frame.
   /// The list length is exactly `references` while entries own the frame.
   fileprivate var frameShareHead = -1
+  /// Firmware memory node owning this frame slot, or `memoryNodeUnowned`
+  /// when no topology range owns the whole frame. With no topology installed
+  /// every frame carries node zero, which is also the single untopologized
+  /// allocation class.
+  fileprivate var memoryNode: UInt8 = 0
   /// Permanently withdrawn after memory-health evacuation. A retired frame
   /// is outside every free list and reservation and is never reused, even
   /// though its slot remains in the caller-owned physical frame array.
@@ -432,10 +448,27 @@ public struct MemoryPageSlot {
 /// noncopyable space value. Initialization builds the index once; allocation
 /// and release then update it with each page operation.
 public struct MemoryObjectSpaceIndex {
-  /// Heads of the ordinary pool's free buddy blocks by order, and the mask
-  /// of orders whose list is nonempty.
-  public fileprivate(set) var ordinaryFreeHeads = InlineArray<19, Int>(repeating: -1)
+  /// Heads of the ordinary pool's free buddy blocks by memory class and
+  /// order. The index is `memoryClass * 19 + order`; without node topology
+  /// class zero is the whole pool, preserving the original one-list-per-order
+  /// layout at the same positions. There are 1235 entries: the 64 section-32
+  /// nodes plus the unowned-memory class, times orders 0 through 18.
+  public fileprivate(set) var ordinaryFreeHeads = InlineArray<1235, Int>(repeating: -1)
+  /// Per-memory-class masks of nonempty free orders. The class count is
+  /// fixed by section 32, so selection never scans memory-sized state.
+  public fileprivate(set) var ordinaryFreeNodeOrders = InlineArray<65, UInt32>(repeating: 0)
+  /// Number of memory classes whose list is nonempty at each order. This is
+  /// the aggregate-mask reference count: setting and clearing
+  /// `ordinaryFreeOrders` stays constant time while free blocks move.
+  public fileprivate(set) var ordinaryFreeOrderClassCounts = InlineArray<19, UInt8>(repeating: 0)
+  /// Mask of orders with a free block in at least one memory class.
   public fileprivate(set) var ordinaryFreeOrders: UInt32 = 0
+  /// Serialized allocation placement hint: a firmware memory node number,
+  /// or -1 while no thread-local first-touch placement is active. It lives
+  /// in the caller-owned index because `MemoryObjectSpace` operations are
+  /// borrowing even though backing state is mutable under memory
+  /// serialization.
+  public fileprivate(set) var allocationNode = -1
   /// Ordinary frames not in use: free buddy blocks plus the frames of
   /// large-page reservations nobody has touched yet.
   public fileprivate(set) var ordinaryFreeCount = 0
@@ -562,9 +595,31 @@ public struct MemoryObjectSpace: ~Copyable {
   private let index: RecordCell<MemoryObjectSpaceIndex>
   private let contiguousReserve: UnsafeBufferPointer<UInt64>?
   private let physicalMemory: UnsafeBufferPointer<UInt64>?
+  /// Firmware memory-node topology and the physical address of frame slot
+  /// zero. The topology is a value whose record tables are caller-pinned for
+  /// the machine lifetime; installation at construction is what lets free
+  /// blocks start out node-uniform without a later memory-sized rebuild.
+  private let nodeTopology: MemoryNodeTopology?
+  private let frameBase: UInt64
   public let pageCapacity: Int
   public let pageSize: Int
 
+  /// Construct the fixed object space over caller-owned records and frame
+  /// bytes. `frameBase` is the physical address translations and memory
+  /// topology assign to frame slot zero; it is not the host or direct-map
+  /// address of `bytes`. With `nodeTopology`, every frame's node is classified
+  /// once at construction and the ordinary buddy pool is built node-uniform:
+  /// allocation can choose the faulting thread's local node and fall back by
+  /// firmware distance without scanning memory. The topology value borrows
+  /// the same caller-pinned tables it was validated over, so those tables
+  /// must live at least as long as this space, exactly like the object and
+  /// frame storage. Without topology the pool keeps one deterministic
+  /// machine-wide allocator and every placement hint is absent.
+  ///
+  /// A topology is refused when `frameBase` is not frame-aligned or the whole
+  /// frame extent leaves the architectural physical-address range. Memory a
+  /// topology range does not wholly cover remains allocatable, but only after
+  /// every node in distance order because it has no honest local affinity.
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while this
   // structure is used (the initializer's contract). It is kept as given, and
@@ -577,7 +632,8 @@ public struct MemoryObjectSpace: ~Copyable {
     index: UnsafeMutablePointer<MemoryObjectSpaceIndex>,
     pageCapacity: Int, pageSize: Int,
     contiguousReserve: UnsafeBufferPointer<UInt64>? = nil,
-    physicalMemory: UnsafeBufferPointer<UInt64>? = nil
+    physicalMemory: UnsafeBufferPointer<UInt64>? = nil,
+    nodeTopology: MemoryNodeTopology? = nil, frameBase: UInt64 = 0
   ) {
     guard let pageLimit = memoryObjectPageLimit(pageSize: pageSize),
       objects.count > 0, pageCapacity > 0, pageCapacity <= pageLimit,
@@ -600,9 +656,26 @@ public struct MemoryObjectSpace: ~Copyable {
         guard unsafe contiguousReserve[word] & physicalMemory[word] == 0 else { return nil }
       }
     }
+    if nodeTopology != nil {
+      let physicalBytes = UInt64(requiredBytes)
+      guard alignedTo(frameBase, alignment: UInt64(pageSize)),
+        validExtent(frameBase, length: physicalBytes),
+        frameBase + physicalBytes <= physicalMemoryAddressLimit
+      else { return nil }
+    }
     for i in objects.indices { unsafe objects[i] = MemoryObjectRecord() }
     for i in entries.indices { unsafe entries[i] = MemoryObjectPage() }
-    for i in pages.indices { unsafe pages[i] = MemoryPageSlot() }
+    for i in pages.indices {
+      unsafe pages[i] = MemoryPageSlot()
+      if let nodeTopology {
+        let physical = frameBase + UInt64(i * pageSize)
+        if let node = nodeTopology.node(forMemoryBase: physical, length: UInt64(pageSize)) {
+          unsafe pages[i].memoryNode = UInt8(node)
+        } else {
+          unsafe pages[i].memoryNode = memoryNodeUnowned
+        }
+      }
+    }
     unsafe index.pointee = MemoryObjectSpaceIndex()
     var objectFreeHead = -1
     for object in stride(from: objects.count - 1, through: 0, by: -1) {
@@ -639,17 +712,27 @@ public struct MemoryObjectSpace: ~Copyable {
     self.index = unsafe RecordCell(index)
     unsafe self.contiguousReserve = contiguousReserve
     unsafe self.physicalMemory = physicalMemory
+    self.nodeTopology = nodeTopology
+    self.frameBase = frameBase
     self.pageCapacity = pageCapacity
     self.pageSize = pageSize
 
     // Ordinary frames enter the buddy lists as the largest aligned blocks
     // each run of them holds, highest address first so the lists hand out
-    // the lowest addresses first.
+    // the lowest addresses first. A node transition ends the run even when
+    // the frames are physically contiguous: free blocks are node-uniform,
+    // so later buddy merges never manufacture a local block that crosses
+    // into remote memory.
     var runEnd = -1
+    var runNode: UInt8 = 0
     for page in stride(from: pages.count - 1, through: -1, by: -1) {
       let ordinary = page >= 0 && pageOrdinary(page)
-      if ordinary && runEnd < 0 { runEnd = page + 1 }
-      if !ordinary && runEnd >= 0 {
+      let node = ordinary ? pages[page].memoryNode : memoryNodeUnowned
+      if ordinary && runEnd < 0 {
+        runEnd = page + 1
+        runNode = node
+      }
+      if (!ordinary || node != runNode) && runEnd >= 0 {
         var end = runEnd
         let start = page + 1
         unsafe index.pointee.ordinaryFreeCount += end - start
@@ -660,6 +743,10 @@ public struct MemoryObjectSpace: ~Copyable {
           linkFreeBlock(end, order: order)
         }
         runEnd = -1
+        if ordinary {
+          runEnd = page + 1
+          runNode = node
+        }
       }
     }
 
@@ -1566,6 +1653,66 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.ordinaryFreeCount
   }
 
+  /// Physical address assigned to frame slot zero when topology is
+  /// installed, nil otherwise. Translation and physical-page-role composition
+  /// use this as a consistency proof: they may not publish one physical
+  /// object extent while node placement classifies another.
+  @_semantics("tarwin.context.any")
+  public borrowing func framePhysicalBase() -> UInt64? {
+    nodeTopology == nil ? nil : frameBase
+  }
+
+  /// Firmware memory node used for first-touch allocation by the thread on
+  /// `cpu`, or nil without topology or for a CPU outside the topology.
+  /// The scheduler/machine owner supplies the CPU; the memory owner keeps
+  /// the CPU-to-node rule in exactly the validated firmware topology.
+  @_semantics("tarwin.context.any")
+  public borrowing func allocationNode(forCPU cpu: Int) -> Int? {
+    nodeTopology?.node(ofCPU: cpu)
+  }
+
+  /// The firmware node wholly owning frame `frame`, or nil when the frame
+  /// is outside the slots, no topology is installed, or memory no range owns
+  /// the whole frame. This is placement evidence, not permission to access
+  /// the frame's bytes.
+  @_semantics("tarwin.context.any")
+  public borrowing func frameMemoryNode(_ frame: Int) -> Int? {
+    guard nodeTopology != nil, pages.indices.contains(frame) else { return nil }
+    let node = pages[frame].memoryNode
+    return node == memoryNodeUnowned ? nil : Int(node)
+  }
+
+  /// Replace the serialized allocation placement hint and return the old
+  /// one. The hint is validated against installed topology; invalid input is
+  /// no hint rather than a quiet remote-memory claim. It governs ordinary
+  /// frame allocation; physically contiguous reserve placement remains a
+  /// contiguity contract first. Memory serialization
+  /// makes this thread-local in effect even though the index cell is shared:
+  /// a memory operation installs it only while that operation can allocate.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func exchangeAllocationNode(_ node: Int?) -> Int? {
+    let previous = index.pointee.allocationNode
+    if let node, let topology = nodeTopology, node >= 0, node < topology.nodeCount {
+      index.pointee.allocationNode = node
+    } else {
+      index.pointee.allocationNode = -1
+    }
+    return previous >= 0 ? previous : nil
+  }
+
+  /// Run `body` with a first-touch allocation node installed, restoring the
+  /// previous hint on every exit. The scope must be inside memory
+  /// serialization; backing operations supplied by other subsystems need no
+  /// signature change because restoration reads the object space's scoped
+  /// placement state when it allocates.
+  @_semantics("tarwin.context.any")
+  public borrowing func withAllocationNode<R>(_ node: Int?, _ body: () -> R) -> R {
+    let previous = exchangeAllocationNode(node)
+    defer { exchangeAllocationNode(previous) }
+    return body()
+  }
+
   /// Ordinary frames permanently withdrawn by memory-health evacuation.
   /// This is accounting evidence for the platform health monitor and memory
   /// reporter: a retired frame is neither free nor resident and can never
@@ -1612,27 +1759,68 @@ public struct MemoryObjectSpace: ~Copyable {
 
   // MARK: Ordinary frame pool (§14.4 buddy, §13.2 large-page reservations)
 
+  /// Number of free-list memory classes: one without topology, otherwise
+  /// every firmware node plus the class of memory no node owns wholly.
+  private func memoryClassCount() -> Int {
+    guard let topology = nodeTopology else { return 1 }
+    return topology.nodeCount + 1
+  }
+
+  /// Free-list class of the block headed by `frame`. Class `nodeCount` is
+  /// memory unowned by every firmware range; valid nodes keep their firmware
+  /// number so distance-ranked fallback needs no second numbering.
+  private func memoryClass(ofFrame frame: Int) -> Int {
+    guard let topology = nodeTopology else { return 0 }
+    let node = pages[frame].memoryNode
+    guard node != memoryNodeUnowned, Int(node) < topology.nodeCount else {
+      return topology.nodeCount
+    }
+    return Int(node)
+  }
+
+  private func ordinaryFreeHeadIndex(order: Int, memoryClass: Int) -> Int {
+    memoryClass * ordinaryMemoryOrderCount + order
+  }
+
   private func linkFreeBlock(_ head: Int, order: Int) {
-    let old = index.pointee.ordinaryFreeHeads[order]
+    let memoryClass = memoryClass(ofFrame: head)
+    let headIndex = ordinaryFreeHeadIndex(order: order, memoryClass: memoryClass)
+    let old = index.pointee.ordinaryFreeHeads[headIndex]
     index.pointee.lastFrameListSteps += 1
     pages[head].freeOrder = UInt8(order)
     pages[head].ordinaryFreePrevious = -1
     pages[head].ordinaryFreeNext = old
     if old >= 0 { pages[old].ordinaryFreePrevious = head }
-    index.pointee.ordinaryFreeHeads[order] = head
-    index.pointee.ordinaryFreeOrders |= UInt32(1) << UInt32(order)
+    index.pointee.ordinaryFreeHeads[headIndex] = head
+    let bit = UInt32(1) << UInt32(order)
+    if old < 0 {
+      index.pointee.ordinaryFreeNodeOrders[memoryClass] |= bit
+      index.pointee.ordinaryFreeOrderClassCounts[order] += 1
+    }
+    index.pointee.ordinaryFreeOrders |= bit
   }
 
   private func unlinkFreeBlock(_ head: Int) -> Int {
     let order = Int(pages[head].freeOrder)
+    let memoryClass = memoryClass(ofFrame: head)
+    let headIndex = ordinaryFreeHeadIndex(order: order, memoryClass: memoryClass)
     index.pointee.lastFrameListSteps += 1
     let previous = pages[head].ordinaryFreePrevious
     let next = pages[head].ordinaryFreeNext
     if previous >= 0 {
       pages[previous].ordinaryFreeNext = next
     } else {
-      index.pointee.ordinaryFreeHeads[order] = next
-      if next < 0 { index.pointee.ordinaryFreeOrders &= ~(UInt32(1) << UInt32(order)) }
+      index.pointee.ordinaryFreeHeads[headIndex] = next
+      if next < 0 {
+        let bit = UInt32(1) << UInt32(order)
+        index.pointee.ordinaryFreeNodeOrders[memoryClass] &= ~bit
+        if index.pointee.ordinaryFreeOrderClassCounts[order] != 0 {
+          index.pointee.ordinaryFreeOrderClassCounts[order] -= 1
+        }
+        if index.pointee.ordinaryFreeOrderClassCounts[order] == 0 {
+          index.pointee.ordinaryFreeOrders &= ~bit
+        }
+      }
     }
     if next >= 0 { pages[next].ordinaryFreePrevious = previous }
     pages[head].freeOrder = noOrder
@@ -1644,13 +1832,17 @@ public struct MemoryObjectSpace: ~Copyable {
   /// Return an aligned block to the buddy lists, merging it with its buddy
   /// for as long as that buddy is itself a whole free block. A free block
   /// holds ordinary frames only, so a merge never crosses into the
-  /// contiguous reserve or device memory.
+  /// contiguous reserve or device memory. With topology installed it also
+  /// never crosses a node boundary: a node-local allocation must not inherit
+  /// frames whose memory is farther away than the block head suggests.
   private func freeBlock(_ frame: Int, order: Int) {
     var head = frame
     var order = order
     while order < ordinaryFrameMaximumOrder {
       let buddy = head ^ (1 << order)
-      guard buddy < pages.count, pages[buddy].freeOrder == UInt8(order) else { break }
+      guard buddy < pages.count, pages[buddy].freeOrder == UInt8(order),
+        memoryClass(ofFrame: buddy) == memoryClass(ofFrame: head)
+      else { break }
       _ = unlinkFreeBlock(buddy)
       head = min(head, buddy)
       order += 1
@@ -1658,13 +1850,19 @@ public struct MemoryObjectSpace: ~Copyable {
     linkFreeBlock(head, order: order)
   }
 
-  /// Lowest block of exactly `order` from the smallest free block that
-  /// holds one, so large blocks are split only when nothing smaller serves.
-  private func takeBlock(order: Int) -> Int? {
-    let candidates = index.pointee.ordinaryFreeOrders & ~((UInt32(1) << UInt32(order)) - 1)
+  /// Lowest block of exactly `order` from the smallest free block of one
+  /// memory class that holds one, so large blocks are split only when
+  /// nothing smaller serves.
+  private func takeBlock(order: Int, memoryClass: Int) -> Int? {
+    guard order >= 0, order <= ordinaryFrameMaximumOrder,
+      memoryClass >= 0, memoryClass < memoryClassCount()
+    else { return nil }
+    let candidates = index.pointee.ordinaryFreeNodeOrders[memoryClass]
+      & ~((UInt32(1) << UInt32(order)) - 1)
     guard candidates != 0 else { return nil }
     var from = candidates.trailingZeroBitCount
-    let head = index.pointee.ordinaryFreeHeads[from]
+    let head = index.pointee.ordinaryFreeHeads[
+      ordinaryFreeHeadIndex(order: from, memoryClass: memoryClass)]
     guard pages.indices.contains(head), pages[head].freeOrder == UInt8(from) else { return nil }
     _ = unlinkFreeBlock(head)
     while from > order {
@@ -1672,6 +1870,27 @@ public struct MemoryObjectSpace: ~Copyable {
       linkFreeBlock(head + (1 << from), order: from)
     }
     return head
+  }
+
+  /// Lowest block of exactly `order`, preferring `preferredNode` and then
+  /// falling back through firmware's distance ordering. Nodes are examined
+  /// by rank, never by scanning memory or free-list contents; unowned memory
+  /// is the final fallback because no node can claim it as local. Without a
+  /// stated node the deterministic machine-wide order is node number order,
+  /// which preserves bounded cost while making no false locality claim.
+  private func takeBlock(order: Int, preferredNode: Int? = nil) -> Int? {
+    guard let topology = nodeTopology else { return takeBlock(order: order, memoryClass: 0) }
+    if let preferredNode, preferredNode >= 0, preferredNode < topology.nodeCount {
+      for position in 0..<topology.nodeCount {
+        let node = topology.rankedNode(preferredNode, position: position)
+        if let head = takeBlock(order: order, memoryClass: node) { return head }
+      }
+      return takeBlock(order: order, memoryClass: topology.nodeCount)
+    }
+    for memoryClass in 0..<memoryClassCount() {
+      if let head = takeBlock(order: order, memoryClass: memoryClass) { return head }
+    }
+    return nil
   }
 
   /// Take one named frame out of the free block that holds it. At most one
@@ -1817,7 +2036,9 @@ public struct MemoryObjectSpace: ~Copyable {
   /// of the extent is resident, the free frame beside that neighbour's;
   /// else its slot in a new reservation, when an aligned block is free.
   /// Nil means place it anywhere.
-  private func placedFrame(_ placing: (key: Int, offset: Int, order: Int)) -> Int? {
+  private func placedFrame(
+    _ placing: (key: Int, offset: Int, order: Int), preferredNode: Int?
+  ) -> Int? {
     let size = 1 << placing.order
     if let head = findReservation(key: placing.key, order: placing.order) {
       let frame = head + placing.offset
@@ -1839,7 +2060,7 @@ public struct MemoryObjectSpace: ~Copyable {
       populateReservation(head)
       return frame
     }
-    guard let head = takeBlock(order: placing.order) else { return nil }
+    guard let head = takeBlock(order: placing.order, preferredNode: preferredNode) else { return nil }
     recordReservation(head, key: placing.key, order: placing.order)
     populateReservation(head)
     return head + placing.offset
@@ -1855,19 +2076,31 @@ public struct MemoryObjectSpace: ~Copyable {
     }
   }
 
-  /// Allocate one ordinary frame. Cost is the number of buddy orders, never
-  /// the amount of memory; when only reservations hold free frames the
-  /// oldest is broken first, which costs that one reservation's size.
-  private func allocatePage(placing: (key: Int, offset: Int, order: Int)? = nil) -> Int? {
+  /// Allocate one ordinary frame. Cost is the number of buddy orders and
+  /// firmware nodes, both fixed by architecture and section 32, never the
+  /// amount of memory; when only reservations hold free frames the oldest
+  /// is broken first, which costs that one reservation's size. With memory
+  /// topology installed the first choice is `preferredNode`, then the
+  /// firmware distance ranking, then memory no node owns. Migration of
+  /// already-resident ownership passes `useScopedNode` false: a caller's
+  /// first-touch evidence must not pull old backing away from the locality
+  /// it already had.
+  private func allocatePage(
+    placing: (key: Int, offset: Int, order: Int)? = nil, preferredNode: Int? = nil,
+    useScopedNode: Bool = true
+  ) -> Int? {
     index.pointee.lastReservationsBroken = 0
     index.pointee.lastReservationLookupVisits = 0
     index.pointee.lastFrameListSteps = 0
     guard index.pointee.ordinaryFreeCount != 0 else { return nil }
+    let scopedNode = useScopedNode && index.pointee.allocationNode >= 0
+      ? index.pointee.allocationNode : nil
+    let effectiveNode = preferredNode ?? scopedNode
     var page = -1
-    if let placing, let placed = placedFrame(placing) { page = placed }
+    if let placing, let placed = placedFrame(placing, preferredNode: effectiveNode) { page = placed }
     if page < 0 {
       while index.pointee.ordinaryFreeOrders == 0, breakOldestReservation() {}
-      guard let taken = takeBlock(order: 0) else { return nil }
+      guard let taken = takeBlock(order: 0, preferredNode: effectiveNode) else { return nil }
       page = taken
     }
     guard pages.indices.contains(page), pages[page].references == 0, pageOrdinary(page),
@@ -2836,7 +3069,8 @@ public struct MemoryObjectSpace: ~Copyable {
   // life. Every position and byte count used comes from those counts or from
   // the structure's page geometry, so no access leaves them.
   private func materialize(
-    _ object: Int, page: Int, placement: LargePagePlacement? = nil
+    _ object: Int, page: Int, placement: LargePagePlacement? = nil,
+    preferredNode: Int? = nil
   ) -> Int? {
     guard let location = backingLocation(object, page: page) else { return nil }
     let backingObject = location.object
@@ -2870,7 +3104,8 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       guard
         let allocated = allocatePage(
-          placing: framePlacement(placement, object: backingObject, page: location.page))
+          placing: framePlacement(placement, object: backingObject, page: location.page),
+          preferredNode: preferredNode)
       else { return nil }
       setEntryFrame(entry, allocated)
       linkVolatileObject(backingObject)
@@ -2904,7 +3139,8 @@ public struct MemoryObjectSpace: ~Copyable {
       index.pointee.lastContiguousCowShareVisits = shareEntries
       guard !malformedShareList, ownerSeen, shareEntries > 1,
         pages[old].references == shareEntries,
-        let copy = allocatePage()
+        let copy = allocatePage(
+          preferredNode: frameMemoryNode(old), useScopedNode: false)
       else { return nil }
       unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
       pages[copy].tags = pages[old].tags
@@ -2925,7 +3161,8 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     guard
       let copy = allocatePage(
-        placing: framePlacement(placement, object: backingObject, page: location.page))
+        placing: framePlacement(placement, object: backingObject, page: location.page),
+        preferredNode: preferredNode)
     else { return nil }
     unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
     pages[copy].tags = pages[old].tags
@@ -3062,7 +3299,7 @@ public struct MemoryObjectSpace: ~Copyable {
   private func privatizeFilePage(
     _ object: Int, page: Int,
     pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?,
-    upgradeFilePage: FilePageUpgrade?
+    upgradeFilePage: FilePageUpgrade?, preferredNode: Int? = nil
   ) -> Bool {
     let index = entryIndex(object, page: page)
     guard entries[index].page < 0, entries[index].compressed == nil,
@@ -3075,7 +3312,8 @@ public struct MemoryObjectSpace: ~Copyable {
       else { return false }
     }
     guard let unpinFilePage,
-      let copy = allocatePage(placing: framePlacement(nil, object: object, page: page))
+      let copy = allocatePage(
+        placing: framePlacement(nil, object: object, page: page), preferredNode: preferredNode)
     else { return false }
     unsafe pagePointer(copy).copyMemory(
       from: UnsafeRawPointer(leasePointer(entries[index].leasePhysical)), byteCount: pageSize)
@@ -3174,13 +3412,13 @@ public struct MemoryObjectSpace: ~Copyable {
   private func prepareFileAccess(
     _ object: Int, page: Int, write: Bool,
     pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?,
-    upgradeFilePage: FilePageUpgrade?
+    upgradeFilePage: FilePageUpgrade?, preferredNode: Int? = nil
   ) -> Bool {
     guard fileBacked(object) else { return false }
     if objects[object].kind == .clone, write {
       return privatizeFilePage(
         object, page: page, pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-        upgradeFilePage: upgradeFilePage)
+        upgradeFilePage: upgradeFilePage, preferredNode: preferredNode)
     }
     return installFileLease(
       object, page: page, write: write, pinFilePage: pinFilePage,
@@ -3366,7 +3604,7 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func decompressPage(
     _ handle: MemoryObjectHandle, page: Int,
     scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment,
-    placement: LargePagePlacement? = nil
+    placement: LargePagePlacement? = nil, preferredNode: Int? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
       return false
@@ -3376,7 +3614,8 @@ public struct MemoryObjectSpace: ~Copyable {
     let tagged = entries[entry].compressedTagged
     guard scratch.count == Int(frameBytes(UInt64(pageSize), tagged: tagged)),
       let resident = allocatePage(
-        placing: framePlacement(placement, object: object, page: page))
+        placing: framePlacement(placement, object: object, page: page),
+        preferredNode: preferredNode)
     else { return false }
     var frame = unsafe ScratchFrameBuffer(bytes: scratch)
     guard pool.restore(compressed, into: &frame, tagged: tagged) else {
@@ -3625,7 +3864,7 @@ public struct MemoryObjectSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
-    placement: LargePagePlacement? = nil
+    placement: LargePagePlacement? = nil, preferredNode: Int? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
       return false
@@ -3652,7 +3891,8 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     guard
       let resident = allocatePage(
-        placing: framePlacement(placement, object: object, page: page))
+        placing: framePlacement(placement, object: object, page: page),
+        preferredNode: preferredNode)
     else { return false }
     let source = unsafe ScratchFrameBuffer(bytes: cipherOut)
     let logical = UInt64(metadata.logicalBytes)
@@ -4079,7 +4319,7 @@ public struct MemoryObjectSpace: ~Copyable {
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
     fileReadAhead: FileReadAheadContext? = nil,
-    placement: LargePagePlacement? = nil,
+    placement: LargePagePlacement? = nil, preferredNode: Int? = nil,
     writableTranslationsTrackDirty: Bool = false
   ) -> ObjectFaultResolution {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
@@ -4109,7 +4349,8 @@ public struct MemoryObjectSpace: ~Copyable {
       // before a writable translation may be published.
       guard prepareFileAccess(
         backingObject, page: backingPage, write: writable, pinFilePage: pinFilePage,
-        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage,
+        preferredNode: preferredNode)
       else { return .exception }
       noteFileFaultAndReadAhead(
         backingObject, page: backingPage, context: fileReadAhead, pinFilePage: pinFilePage,
@@ -4131,7 +4372,8 @@ public struct MemoryObjectSpace: ~Copyable {
       // Publication matches the fault: a read fault never publishes a
       // writable translation, or a later write would bypass the write fault
       // and its dirty accounting even though the frame is privately owned.
-      guard materialize(backingObject, page: backingPage, placement: placement) != nil
+      guard materialize(
+        backingObject, page: backingPage, placement: placement, preferredNode: preferredNode) != nil
       else { return .exception }
       return faultTranslation(object, writable: writable)
     case .mapResident:
@@ -4144,7 +4386,8 @@ public struct MemoryObjectSpace: ~Copyable {
         // file mappings copy the cache page first.
         guard prepareFileAccess(
           backingObject, page: backingPage, write: writable, pinFilePage: pinFilePage,
-          unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+          unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage,
+          preferredNode: preferredNode)
         else { return .exception }
         noteFileFaultAndReadAhead(
           backingObject, page: backingPage, context: fileReadAhead, pinFilePage: pinFilePage,
@@ -4174,7 +4417,8 @@ public struct MemoryObjectSpace: ~Copyable {
       let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
       guard
         unsafe decompressPage(
-          backingHandle, page: backingPage, scratch: frame, pool: &pool, placement: placement)
+          backingHandle, page: backingPage, scratch: frame, pool: &pool, placement: placement,
+          preferredNode: preferredNode)
       else { return .exception }
       return faultTranslation(object, writable: writable)
     case .swapIn:
@@ -4183,7 +4427,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard unsafe swapInPage(
         backingHandle, page: backingPage, ledger: &ledger, key: key, swapInput: backing,
         frameScratch: frameScratch, compressedScratch: compressedScratch,
-        nonceScratch: nonceScratch, placement: placement)
+        nonceScratch: nonceScratch, placement: placement, preferredNode: preferredNode)
       else { return .exception }
       return faultTranslation(object, writable: writable)
     }
@@ -5736,7 +5980,9 @@ public struct MemoryObjectSpace: ~Copyable {
         let old = entries[index].page
         guard old >= 0, pages[old].references > 1 else { continue }
         guard !entries[index].backingFailed else { return false }
-        guard let copy = allocatePage(placing: framePlacement(nil, object: owner, page: page))
+        guard let copy = allocatePage(
+          placing: framePlacement(nil, object: owner, page: page),
+          preferredNode: frameMemoryNode(old), useScopedNode: false)
         else { return false }
         unsafe pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
         pages[copy].tags = pages[old].tags
@@ -6398,7 +6644,11 @@ public struct MemoryObjectSpace: ~Copyable {
       share = entries[share].frameShareNext
     }
 
-    guard let replacement = allocatePage() else { return .noMemory }
+    // Evacuation is migration of existing ownership, not first touch, so
+    // preserve the source frame's locality before falling back outward.
+    guard let replacement = allocatePage(
+      preferredNode: frameMemoryNode(frame), useScopedNode: false)
+    else { return .noMemory }
     unsafe pagePointer(replacement).copyMemory(from: pagePointer(frame), byteCount: pageSize)
     pages[replacement].tags = pages[frame].tags
     pages[replacement].pins = 0

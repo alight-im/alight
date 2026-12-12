@@ -237,6 +237,8 @@ extension UserAddressSpace {
   ///   exception; a guard hit names the guarded mapping.
   /// - A fault that failed only because no frame was free is retried after
   ///   reclamation.
+  /// - `preferredNode` is the first-touch memory node of the faulting
+  ///   thread; backing restoration tries it before firmware-ranked fallback.
   // Invariant: the pointer names a record its supplier keeps allocated and
   // initialized for as long as this value is used (the supplier's contract);
   // it is reached only for the duration of this call.
@@ -252,7 +254,7 @@ extension UserAddressSpace {
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
-    fileReadAhead: FileReadAheadContext? = nil,
+    fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
     probes: UnsafeMutablePointer<PageFaultProbeCount>? = nil,
     writableTranslationsTrackDirty: Bool = false
   ) -> PageFaultOutcome {
@@ -300,7 +302,7 @@ extension UserAddressSpace {
       compressedScratch: compressedScratch, nonceScratch: nonceScratch,
       pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
       upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead,
-      placement: largePagePlacement(info: info, address: address),
+      placement: largePagePlacement(info: info, address: address), preferredNode: preferredNode,
       writableTranslationsTrackDirty: writableTranslationsTrackDirty)
     guard resolution.permission != .exception else {
       if needsFrame && space.freeOrdinaryPages() == 0 { return .waitForMemory }

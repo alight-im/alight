@@ -380,8 +380,19 @@ public struct KernelMemoryCalls<M: MemoryCallMachine>: CallProvider {
       guard let context = unsafe KernelMemoryContext(calls: calls, space: space) else {
         return CallResult(status: syscallStatus(90, 1))
       }
-      var provider = MemorySyncCalls(context)
-      return unsafe provider.invoke(number: number, words: words)
+      var allocationNode: Int? = nil
+      if let cpu = machine.currentCPU() {
+        allocationNode = context.memory.objects.allocationNode(forCPU: cpu)
+      }
+      // Every ordinary backing allocation made by the synchronous call —
+      // eager population, commit, object I/O restoration and private copy
+      // materialization — is first touch by this caller. Keep the hint
+      // scoped to the serialized call so backing helpers need no placement
+      // parameter in their own public contracts.
+      return context.memory.objects.withAllocationNode(allocationNode) {
+        var provider = MemorySyncCalls(context)
+        return unsafe provider.invoke(number: number, words: words)
+      }
     }
     // A call that dropped the last reference to an object queued it.
     unsafe KernelMemorySpace.settle(space, machine: machine)

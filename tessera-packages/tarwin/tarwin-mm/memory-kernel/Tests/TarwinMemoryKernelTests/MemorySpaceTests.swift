@@ -7,6 +7,60 @@ import TarwinSyscall
 import XCTest
 
 final class MemorySpaceTests: XCTestCase {
+  private let base: UInt64 = 0x800_0040_0000
+
+  private func objectHandle(
+    _ host: Host, _ client: inout Client, _ handle: UInt64
+  ) -> MemoryObjectHandle? {
+    var koid: UInt64 = 0
+    _ = client.calls.withObject(named: handle, need: 0) { header in
+      koid = header.pointee.koid
+    }
+    guard koid != 0 else { return nil }
+    return host.composition.pointee.object(forKoid: koid)
+  }
+
+  func testMemoryObjectWriteUsesTheCallingProcessorsMemoryNode() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    var local = Client(host, cpu: 0)
+    var remote = Client(host, cpu: 7)
+    let localHandle = local.create(pages: 1).first
+    let remoteHandle = remote.create(pages: 1).first
+    XCTAssertNotEqual(localHandle, 0)
+    XCTAssertNotEqual(remoteHandle, 0)
+    XCTAssertEqual(local.write(localHandle, [1]), 0)
+    XCTAssertEqual(remote.write(remoteHandle, [2]), 0)
+
+    guard let localObject = objectHandle(host, &local, localHandle),
+      let remoteObject = objectHandle(host, &remote, remoteHandle),
+      case .frame(let localFrame)? = host.composition.pointee.objects.translationFrame(
+        localObject, page: 0)?.location,
+      case .frame(let remoteFrame)? = host.composition.pointee.objects.translationFrame(
+        remoteObject, page: 0)?.location
+    else {
+      XCTFail("written memory objects did not have resident backing")
+      return
+    }
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(localFrame), 0)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(remoteFrame), 1)
+  }
+
+  func testLegacyPageFaultAllocatesInTheFaultingMemoryNode() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    XCTAssertEqual(
+      host.fault(client.process, base, .write, preferredNode: 1), .resume)
+
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the legacy fault did not publish the faulting page")
+    }
+    let frame = Int((leaf.physical - Host.frameBase) / Host.pageSize)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
+  }
+
   func testAnObjectKeepsWhatWasWrittenThroughItsHandle() {
     let host = Host()
     var client = Client(host)

@@ -52,9 +52,17 @@ struct SCMIPlatform: Sendable {
     static let stateGet: UInt8 = 0x5
     static let nameGet: UInt8 = 0x8
     static let extendedName: UInt32 = 1 << 27
+    /// The attributes word's transition evidence: bit 29 is a domain the
+    /// platform changes before it answers, bit 30 one it may only finish
+    /// after answering through a delayed response. They are attributes of
+    /// the domain, never of one transition, so both may be set.
+    static let synchronousTransitions: UInt32 = 1 << 29
+    static let asynchronousTransitions: UInt32 = 1 << 30
     static let off: UInt32 = 1 << 30
     static let lost: UInt32 = 1 << 30
     static let identifier: UInt32 = 0x0fff_ffff
+    /// The state-set flags: bit zero asks for the asynchronous form.
+    static let asynchronousSet: UInt32 = 1 << 0
   }
   enum Clock {
     static let attributes: UInt8 = 0x3
@@ -190,6 +198,21 @@ struct SCMIPlatform: Sendable {
     var permissions: ClockPermissions?
   }
 
+  /// The immutable wire evidence of one power domain. The transition
+  /// forms are the attributes' own evidence; the name is resolved only
+  /// when the family asks for it, because turning a domain must never
+  /// depend on a long-name answer the channel may be too small to carry.
+  /// A domain with neither form bit is one the platform never changes;
+  /// turning it is `unsupported` before the platform is asked rather
+  /// than a guess at either form.
+  struct PowerDomainWireDescription: Equatable, Sendable {
+    var shortName: [UInt32]
+    var extendedName: Bool
+    var synchronous: Bool
+    var asynchronous: Bool
+    var name: String?
+  }
+
   struct PerformanceDomainWireDescription: Equatable, Sendable {
     var indexing: Bool
     var canSetLevel: Bool
@@ -238,7 +261,7 @@ struct SCMIPlatform: Sendable {
   private var clockControlEvidence: [Int: ClockControlEvidence] = [:]
   private var regulatorDescriptions: [Int: RegulatorDescription] = [:]
   private var resetDescriptions: [Int: ResetDescription] = [:]
-  private var domainDescriptions: [Int: PowerDomainDescription] = [:]
+  private var domainDescriptions: [Int: PowerDomainWireDescription] = [:]
   private var pinDescriptions: [Int: PinDescription] = [:]
   private var pinGroupDescriptions: [Int: PinGroupDescription] = [:]
   private var pinFunctionDescriptions: [Int: PinFunctionDescription] = [:]
@@ -864,17 +887,36 @@ struct SCMIPlatform: Sendable {
 
   // MARK: Power domains
 
-  mutating func describe(domain: Int) throws(DriverError) -> PowerDomainDescription {
+  /// The domain's immutable attributes evidence, asked for once: the
+  /// transition forms the platform implements for it, with the short
+  /// name and extended-name bit kept for the family's description.
+  private mutating func powerDomainWireDescription(
+    domain: Int
+  ) throws(DriverError) -> PowerDomainWireDescription {
     let id = try resource(domains, domain, "power domain")
     if let known = domainDescriptions[domain] { return known }
-    let protocolID = SCMIProtocolID.powerDomain
-    let answer = try channel.call(protocolID, Power.attributes, [id], atLeast: 5, "a power domain")
-    let name = try name(
-      protocolID, id, short: answer[1..<5],
-      extended: answer[0] & Power.extendedName != 0 && domains!.major >= 3, command: Power.nameGet)
-    let description = PowerDomainDescription(name: name)
+    let answer = try channel.call(
+      SCMIProtocolID.powerDomain, Power.attributes, [id], atLeast: 5, "a power domain")
+    let description = PowerDomainWireDescription(
+      shortName: Array(answer[1..<5]),
+      extendedName: answer[0] & Power.extendedName != 0 && domains!.major >= 3,
+      synchronous: answer[0] & Power.synchronousTransitions != 0,
+      asynchronous: answer[0] & Power.asynchronousTransitions != 0,
+      name: nil)
     domainDescriptions[domain] = description
     return description
+  }
+
+  mutating func describe(domain: Int) throws(DriverError) -> PowerDomainDescription {
+    let id = try resource(domains, domain, "power domain")
+    var wire = try powerDomainWireDescription(domain: domain)
+    if let name = wire.name { return PowerDomainDescription(name: name) }
+    let name = try name(
+      SCMIProtocolID.powerDomain, id, short: wire.shortName[...],
+      extended: wire.extendedName, command: Power.nameGet)
+    wire.name = name
+    domainDescriptions[domain] = wire
+    return PowerDomainDescription(name: name)
   }
 
   mutating func state(domain: Int) throws(DriverError) -> PowerDomainState {
@@ -889,12 +931,55 @@ struct SCMIPlatform: Sendable {
     }
   }
 
+  /// Turns the domain on or off; it is in that state when this returns.
+  /// A domain the platform changes before it answers uses the synchronous
+  /// form, as before. One the platform only finishes after answering is
+  /// the protocol's asynchronous form: the state-set command's flag bit,
+  /// bare acceptance as the immediate answer, and the delayed response of
+  /// the same token as the completion evidence. Without the agent-directed
+  /// lane that completion cannot exist, so the domain stays `unsupported`
+  /// rather than being promised early. Notifications interleaved with the
+  /// wait are sensor evidence in their own right and are routed before the
+  /// command's outcome surfaces, exactly as in a delayed sensor read.
   mutating func setOn(domain: Int, _ on: Bool) throws(DriverError) {
     let id = try resource(domains, domain, "power domain")
-    // Flags zero: the platform answers when the domain is in the state.
-    _ = try channel.call(
-      SCMIProtocolID.powerDomain, Power.stateSet, [0, id, on ? 0 : Power.off],
-      on ? "turning a power domain on" : "turning a power domain off")
+    let wire = try powerDomainWireDescription(domain: domain)
+    let state = on ? UInt32(0) : Power.off
+    let what = on ? "turning a power domain on" : "turning a power domain off"
+    if wire.synchronous {
+      // Flags zero: the platform answers when the domain is in the state.
+      _ = try channel.call(
+        SCMIProtocolID.powerDomain, Power.stateSet, [0, id, state], what)
+      return
+    }
+    guard wire.asynchronous else {
+      throw .unsupported("the platform never changes the power domain")
+    }
+    guard var eventChannel = events else {
+      throw .unsupported("the platform only changes the power domain after answering")
+    }
+    var notifications: [SCMIEventMessage] = []
+    var commandError: DriverError?
+    do throws(DriverError) {
+      _ = try channel.callWithDelayedResponse(
+        SCMIProtocolID.powerDomain, Power.stateSet, [Power.asynchronousSet, id, state],
+        events: &eventChannel,
+        notification: { notifications.append($0) },
+        what)
+    } catch {
+      commandError = error
+    }
+    events = eventChannel
+    var notificationError: DriverError?
+    for event in notifications {
+      do throws(DriverError) {
+        if try !acceptSensorNotification(event) { channel.noteUnexpectedEvent() }
+      } catch {
+        if notificationError == nil { notificationError = error }
+      }
+    }
+    if let notificationError { throw notificationError }
+    if let commandError { throw commandError }
   }
 
   // MARK: Performance domains

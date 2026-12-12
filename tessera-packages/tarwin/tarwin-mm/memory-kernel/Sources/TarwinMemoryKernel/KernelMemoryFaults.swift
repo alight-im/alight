@@ -13,12 +13,14 @@ extension KernelMemorySpace {
   /// `pressure` is the kernel's pinned pressure state and `host` the machine
   /// the wait uses. When reclamation is exhausted, or the thread is being
   /// terminated, the fault is unresolved and becomes the section 13.5
-  /// backing-failure exception (or a copy routine's fixup).
+  /// backing-failure exception (or a copy routine's fixup). `preferredNode`
+  /// is carried unchanged through every retry: it is evidence about the
+  /// faulting thread, not about one failed allocation attempt.
   @_semantics("tarwin.context.sleepable")
   public func pageFaultWaitingForMemory<T: KernelAddressTranslations, Host: MemoryPressureHost>(
     _ fault: PageFault, in map: UInt64, translations: T,
     pressure: UnsafePointer<KernelMemoryPressure<Lock>>, host: Host,
-    fileReadAhead: FileReadAheadContext? = nil,
+    fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition where Host.MemoryLock == Lock {
     var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)  // Invariant: the pressure and host storage is composition-pinned for the kernel lifetime, so the wait machine borrows live state.
@@ -26,7 +28,7 @@ extension KernelMemorySpace {
       let mark = waiting.reclamationMark()
       let result = pageFault(
         fault, in: map, translations: translations, fileReadAhead: fileReadAhead,
-        invalidateDevice: invalidateDevice)
+        preferredNode: preferredNode, invalidateDevice: invalidateDevice)
       guard result == .waitForMemory else { return result }
       let ticket = waiting.requestReclamation(since: mark)
       switch waiting.waitForReclamation(ticket) {
@@ -86,7 +88,9 @@ extension KernelMemorySpace {
   /// backing-failure exception as the legacy waiting fault entry. Fixed
   /// director-capacity exhaustion remains `.tablesRefused`: it is composition
   /// configuration evidence, not memory pressure, and sleeping cannot create
-  /// another transaction slot.
+  /// another transaction slot. `preferredNode` is the same first-touch
+  /// evidence on every retry, while backing identity and mapping state are
+  /// proven again after reclamation.
   @_semantics("tarwin.context.sleepable")
   public func directedPageFaultWaitingForMemory<
     Translations: KernelAddressTranslations, Host: MemoryPressureHost
@@ -94,7 +98,7 @@ extension KernelMemorySpace {
     _ fault: PageFault, in map: UInt64, translations: Translations,
     director: borrowing VirtFaultDirector,
     pressure: UnsafePointer<KernelMemoryPressure<Lock>>, host: Host,
-    fileReadAhead: FileReadAheadContext? = nil,
+    fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition where Host.MemoryLock == Lock {
     var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)  // Invariant: the pressure and host storage is composition-pinned for the kernel lifetime, so the wait machine borrows live state.
@@ -102,7 +106,8 @@ extension KernelMemorySpace {
       let mark = waiting.reclamationMark()
       let result = directedPageFault(
         fault, in: map, translations: translations, director: director,
-        fileReadAhead: fileReadAhead, invalidateDevice: invalidateDevice)
+        fileReadAhead: fileReadAhead, preferredNode: preferredNode,
+        invalidateDevice: invalidateDevice)
       guard result == .waitForMemory else { return result }
       let ticket = waiting.requestReclamation(since: mark)
       switch waiting.waitForReclamation(ticket) {

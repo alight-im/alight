@@ -91,9 +91,14 @@ public struct SimulatedSCMIPowerDomain: Equatable, Sendable {
   public var name: String
   /// The state as the protocol encodes it.
   public var state: UInt32
-  /// Whether the platform changes the state before it answers. One that
-  /// does not refuses a command that asks for that.
+  /// Whether the platform changes the state before it answers. A domain
+  /// without this bit refuses the synchronous form of a state set.
   public var synchronous = true
+  /// Whether the platform finishes the transition after answering, the
+  /// completion being the delayed response of the command's token. The
+  /// state itself changes when that response is published, not when the
+  /// command is accepted.
+  public var asynchronous = false
   public var history: [String] = []
   public init(name: String, state: UInt32 = 1 << 30) {
     self.name = name
@@ -453,6 +458,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     let payload: [UInt32]
     let due: UInt64
     let fault: SimulatedSCMIFault?
+    /// The power-domain transition this delayed response completes. The
+    /// state changes when the response is published, and only when the
+    /// response reports success: a failed asynchronous transition never
+    /// happens.
+    var transition: (domain: Int, state: UInt32)?
   }
 
   struct State: Sendable {
@@ -715,8 +725,10 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           || (message == 0x5 && id == SCMIProtocolID.pinControl)
           || ((message == 0x3 || message == 0x7 || message == 0x8) && id == SCMIProtocolID.sensor)
         let isAsynchronousRead =
-          id == SCMIProtocolID.sensor && message == 0x6 && parameters?.count == 2
-          && (parameters?[1] ?? 0) & 1 != 0
+          (id == SCMIProtocolID.sensor && message == 0x6 && parameters?.count == 2
+            && (parameters?[1] ?? 0) & 1 != 0)
+          || (id == SCMIProtocolID.powerDomain && message == 0x4 && parameters?.count == 3
+            && (parameters?[0] ?? 0) & 1 != 0)
         let first = state.faults[0]
         let delayedFault: Bool
         switch first {
@@ -793,6 +805,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if header >> 8 & 3 == 2 {
       state.delayedResponseInFlight = false
       state.delayedResponses += 1
+      if let transition = event.transition, payload[0] == 0 {
+        state.configuration.domains[transition.domain].state = transition.state
+        state.configuration.domains[transition.domain].history.append(
+          transition.state == 0 ? "on" : "off")
+      }
     } else {
       state.sensorNotifications += 1
     }
@@ -813,6 +830,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     state.commands.append((id, message))
     var answer: [UInt32]
     var delayedPayload: [UInt32]?
+    var delayedTransition: (domain: Int, state: UInt32)?
     if let parameters = command.parameters {
       let wantsAsynchronousSensorRead =
         id == SCMIProtocolID.sensor && message == 0x6 && parameters.count == 2
@@ -830,12 +848,14 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         } else {
           answer = run(
             &state.configuration, room: state.area.count - 7, findings: &state.findings, id,
-            message, parameters, endless: command.fault == .endlessList, delayed: &delayedPayload)
+            message, parameters, endless: command.fault == .endlessList, delayed: &delayedPayload,
+            delayedTransition: &delayedTransition)
         }
       }
     } else {
       answer = [status(-10)]
     }
+    if delayedPayload == nil { delayedTransition = nil }
     let room = state.area.count - 7
     if answer.count > room {
       state.findings.append("the model's answer does not fit the area")
@@ -870,7 +890,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       let event = EventCommand(
         header: (command.header & ~(UInt32(3) << 8)) | (UInt32(2) << 8), payload: delayedPayload,
         due: state.nanoseconds &+ eventDelay,
-        fault: command.fault)
+        fault: command.fault, transition: delayedTransition)
       state.delayedResponseInFlight = true
       if state.pendingEvent == nil {
         state.pendingEvent = event
@@ -1086,7 +1106,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   private static func run(
     _ configuration: inout SimulatedSCMIConfiguration, room: Int, findings: inout [String],
     _ id: UInt8, _ message: UInt8, _ parameters: [UInt32], endless: Bool,
-    delayed: inout [UInt32]?
+    delayed: inout [UInt32]?, delayedTransition: inout (domain: Int, state: UInt32)?
   ) -> [UInt32] {
     let perAnswer = configuration.entriesPerAnswer
     func expects(_ count: Int) -> Bool {
@@ -1920,8 +1940,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       switch message {
       case 0x3:
         let long = domain.name.utf8.count > 15 && major >= 3
-        return [0, (domain.synchronous ? 1 << 29 : 1 << 30) | (long ? 1 << 27 : 0)]
-          + shortName(domain.name)
+        return [
+          0,
+          (domain.synchronous ? 1 << 29 : 0) | (domain.asynchronous ? 1 << 30 : 0)
+            | (long ? 1 << 27 : 0),
+        ] + shortName(domain.name)
       case 0x5: return [0, domain.state]
       default:
         guard major >= 3 else { return [status(-1)] }
@@ -1931,9 +1954,21 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       guard expects(3) else { return [status(-10)] }
       guard parameters[1] < configuration.domains.count else { return [status(-4)] }
       let index = Int(parameters[1])
-      let wantsDelayed = parameters[0] & 1 != 0
-      guard configuration.domains[index].synchronous, !wantsDelayed else { return [status(-1)] }
+      // Bit zero is the asynchronous request; every other flag is
+      // reserved rather than a platform extension the model can invent.
+      guard parameters[0] & ~UInt32(1) == 0 else { return [status(-2)] }
       guard parameters[2] == 0 || parameters[2] == 1 << 30 else { return [status(-2)] }
+      let domain = configuration.domains[index]
+      if parameters[0] & 1 != 0 {
+        guard domain.asynchronous, configuration.hasEventChannel else { return [status(-1)] }
+        // The immediate answer is bare acceptance. The transition itself
+        // completes when the delayed response is published; one the
+        // platform reports as failed never happens.
+        delayed = [0]
+        delayedTransition = (domain: index, state: parameters[2])
+        return [0]
+      }
+      guard domain.synchronous else { return [status(-1)] }
       configuration.domains[index].state = parameters[2]
       configuration.domains[index].history.append(parameters[2] == 0 ? "on" : "off")
       return [0]

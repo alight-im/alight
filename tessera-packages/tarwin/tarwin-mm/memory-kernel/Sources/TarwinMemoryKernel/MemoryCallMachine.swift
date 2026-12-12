@@ -21,6 +21,15 @@ public protocol MemoryCallMachine: CallMachine {
   @_semantics("tarwin.context.any")
   func placementEntropy() -> UInt64?
 
+  /// Logical processor the calling thread is executing on, or nil when the
+  /// machine cannot answer without waiting. Memory uses it only as first-
+  /// touch placement evidence through firmware topology; nil keeps the
+  /// deterministic unhinted fallback. The answer is a point-in-
+  /// time fact: migration after backing allocation is ordinary NUMA motion,
+  /// not a correctness condition.
+  @_semantics("tarwin.context.any")
+  func currentCPU() -> Int?
+
   /// The stable backing of the pinned File object `header`, retained until
   /// `releaseFileBacking` (the file system's `acquireFileMemory`); nil when
   /// the file is unmounted or has no stable pager snapshot.
@@ -103,6 +112,11 @@ public protocol MemoryCallMachine: CallMachine {
 }
 
 extension MemoryCallMachine {
+  /// Machines that do not expose processor-local execution keep topology-
+  /// independent memory placement rather than guessing a node.
+  @_semantics("tarwin.context.any")
+  public func currentCPU() -> Int? { nil }
+
   /// Legacy undirected memory compositions carry no fault director. Directed
   /// integrations override this with their pinned coordinator.
   @_semantics("tarwin.context.any")

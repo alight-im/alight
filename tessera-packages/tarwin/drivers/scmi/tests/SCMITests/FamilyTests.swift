@@ -554,6 +554,7 @@ final class FamilyTests: XCTestCase {
     configuration.domains.append(SimulatedSCMIPowerDomain(name: "deep", state: 0x4000_0009))
     var later = SimulatedSCMIPowerDomain(name: "later")
     later.synchronous = false
+    later.asynchronous = true
     configuration.domains.append(later)
     let bench = try await Bench.started(configuration)
     let domains = try bench.domains

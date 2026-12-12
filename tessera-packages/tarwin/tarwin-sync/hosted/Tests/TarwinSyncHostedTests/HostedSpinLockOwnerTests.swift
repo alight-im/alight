@@ -38,6 +38,40 @@ private final class HostedMcsCriticalProbe: @unchecked Sendable {
   }
 }
 
+private final class HostedMcsResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    stored = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return stored
+  }
+}
+
+/// Run one short-lived host thread. Pthread teardown is adjacent to, rather
+/// than identical with, the body completion edge, so destructor-sensitive
+/// tests poll for the recycled state after this helper returns.
+private func runHostedMcsThread<Value: Sendable>(
+  _ body: @escaping @Sendable () -> Value
+) -> Value? {
+  let box = HostedMcsResultBox<Value>()
+  let done = DispatchSemaphore(value: 0)
+  let thread = Thread {
+    box.store(body())
+    done.signal()
+  }
+  thread.start()
+  guard done.wait(timeout: .now() + 10) == .success else { return nil }
+  return box.load()
+}
+
 final class HostedSpinLockOwnerTests: XCTestCase {
   /// Zero node storage cannot represent even one execution context. Positive
   /// storage is adopted exactly and invalid node evidence remains the
@@ -91,6 +125,214 @@ final class HostedSpinLockOwnerTests: XCTestCase {
         probe.exit()
         XCTAssertEqual(owner.lock.unlock(ticket), .released)
       }
+    }
+
+    XCTAssertEqual(probe.protectedCount, workerCount * iterations)
+    XCTAssertEqual(probe.maximumObservedDepth, 1)
+  }
+
+  /// Explicit binding validates node shape and preserves one-owner-per-node
+  /// and one-node-per-host-thread exclusion. Automatic binding returns an
+  /// existing binding unchanged and otherwise allocates the lowest free node;
+  /// fixed capacity exhaustion is nil rather than silently sharing a context.
+  func testHostedMcsBindingRejectsInvalidDuplicateAndExhaustion() throws {
+    struct ProbeResult: Sendable {
+      var duplicate: Bool
+      var automatic: Int?
+    }
+
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 2))
+    XCTAssertFalse(owner.bindCurrentThread(node: -1))
+    XCTAssertFalse(owner.bindCurrentThread(node: 2))
+    XCTAssertTrue(owner.bindCurrentThread(node: 1))
+    XCTAssertTrue(owner.bindCurrentThread(node: 1))
+    XCTAssertFalse(owner.bindCurrentThread(node: 0))
+    XCTAssertEqual(owner.bindCurrentThread(), 1)
+    XCTAssertEqual(owner.currentBoundNode(), 1)
+
+    let workerBound = DispatchSemaphore(value: 0)
+    let releaseWorker = DispatchSemaphore(value: 0)
+    let workerDone = DispatchSemaphore(value: 0)
+    let probeResult = HostedMcsResultBox<ProbeResult>()
+    let worker = Thread {
+      let duplicate = owner.bindCurrentThread(node: 1)
+      let automatic = owner.bindCurrentThread()
+      probeResult.store(ProbeResult(duplicate: duplicate, automatic: automatic))
+      workerBound.signal()
+      _ = releaseWorker.wait(timeout: .now() + 2)
+      XCTAssertTrue(owner.unbindCurrentThread())
+      workerDone.signal()
+    }
+    worker.start()
+    XCTAssertEqual(workerBound.wait(timeout: .now() + 2), .success)
+    XCTAssertEqual(probeResult.load()?.duplicate, false)
+    XCTAssertEqual(probeResult.load()?.automatic, 0)
+
+    guard case .some(let exhaustedBinding) = runHostedMcsThread({ owner.bindCurrentThread() })
+    else {
+      return XCTFail("automatic-capacity probe thread did not finish")
+    }
+    XCTAssertNil(exhaustedBinding)
+    releaseWorker.signal()
+    XCTAssertEqual(workerDone.wait(timeout: .now() + 2), .success)
+    XCTAssertTrue(owner.unbindCurrentThread())
+  }
+
+  /// Current-thread acquisition uses exactly the bound node. The binding is
+  /// execution-context lifetime ownership, so it cannot end while the ticket
+  /// issued through it is live; release retires that evidence and makes the
+  /// node recyclable rather than transferring its queue serial to a successor.
+  func testHostedMcsCurrentThreadAcquisitionTracksLiveTicket() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 1))
+    XCTAssertEqual(owner.lockCurrentThread(), .unbound)
+    XCTAssertEqual(owner.tryLockCurrentThread(), .unbound)
+
+    var maskCalls = 0
+    var restores: [UInt64] = []
+    XCTAssertEqual(
+      owner.lockCurrentThreadInterrupts(
+        mask: {
+          maskCalls += 1
+          return 7
+        },
+        restore: { restores.append($0) }),
+      .unbound)
+    XCTAssertEqual(maskCalls, 0)
+    XCTAssertEqual(restores, [])
+
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    guard case .acquired(let ticket) = owner.lockCurrentThread() else {
+      return XCTFail("bound MCS acquisition failed")
+    }
+    XCTAssertEqual(ticket.node, 0)
+    XCTAssertFalse(owner.unbindCurrentThread())
+    XCTAssertEqual(owner.lockCurrentThread(), .contextBusy)
+    XCTAssertEqual(owner.unlock(ticket), .released)
+    XCTAssertTrue(owner.unbindCurrentThread())
+
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    XCTAssertTrue(owner.unbindCurrentThread())
+  }
+
+  /// Interrupt-safe convenience acquisition forwards the architecture mask
+  /// and relaxation hint through the primitive, carries exact ticket/token
+  /// ownership and restores the token only after the release edge. Live
+  /// interrupt-carrying ownership prevents unbinding exactly as a plain
+  /// convenience ticket does.
+  func testHostedMcsCurrentInterruptAcquisitionRestoresExactToken() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 1))
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+
+    var maskCalls = 0
+    var restoreTokens: [UInt64] = []
+    let result = owner.lockCurrentThreadInterrupts(
+      mask: {
+        maskCalls += 1
+        return 77
+      },
+      restore: { restoreTokens.append($0) })
+    guard case .acquired(let interruptTicket) = result else {
+      return XCTFail("interrupt MCS acquisition failed")
+    }
+    XCTAssertEqual(maskCalls, 1)
+    XCTAssertEqual(interruptTicket.token, 77)
+    XCTAssertEqual(interruptTicket.ticket.node, 0)
+    XCTAssertFalse(owner.unbindCurrentThread())
+    XCTAssertEqual(restoreTokens, [])
+
+    XCTAssertEqual(
+      owner.unlockInterrupts(interruptTicket, restore: { restoreTokens.append($0) }),
+      .released)
+    XCTAssertEqual(restoreTokens, [77])
+    XCTAssertTrue(owner.unbindCurrentThread())
+  }
+
+  /// A contended interrupt-safe try neither consumes the bound node nor
+  /// leaves binding-lifetime evidence behind: the primitive restores the
+  /// exact mask token before returning `.contended`, and the still-idle
+  /// binding can end normally.
+  func testHostedMcsInterruptTryContentionRestoresAndDoesNotBindTicket() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 2))
+    guard case .acquired(let manual) = owner.lock.lock(node: 1) else {
+      return XCTFail("manual contender acquisition failed")
+    }
+    XCTAssertTrue(owner.bindCurrentThread(node: 0))
+
+    var restoreTokens: [UInt64] = []
+    XCTAssertEqual(
+      owner.tryLockCurrentThreadInterrupts(
+        mask: { 9 },
+        restore: { restoreTokens.append($0) }),
+      .contended)
+    XCTAssertEqual(restoreTokens, [9])
+    XCTAssertTrue(owner.unbindCurrentThread())
+    XCTAssertEqual(owner.lock.unlock(manual), .released)
+  }
+
+  /// Binding ownership ends with the host thread even without an explicit
+  /// unbind. The test polls because pthread body completion and TLS teardown
+  /// are adjacent rather than one edge; recycling before teardown would be
+  /// exactly the numeric-thread-identifier reuse hazard being closed.
+  func testHostedMcsThreadExitReleasesUnunboundNode() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 1))
+    guard case .some(let boundNode) = runHostedMcsThread({ owner.bindCurrentThread() })
+    else {
+      return XCTFail("binding thread did not finish")
+    }
+    XCTAssertEqual(boundNode, 0)
+
+    var recycled = false
+    for _ in 0..<500 {
+      if owner.bindCurrentThread(node: 0) {
+        recycled = true
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    XCTAssertTrue(recycled)
+    XCTAssertTrue(owner.unbindCurrentThread())
+  }
+
+  /// A live binding owns the hosted object as execution-context state. The
+  /// creator can drop its reference without destroying pinned node storage
+  /// beneath the binding; explicit unbind ends that ownership.
+  func testHostedMcsLiveBindingRetainsOwnerUntilUnbind() throws {
+    var owner: HostedMcsSpinLock? = try XCTUnwrap(HostedMcsSpinLock(capacity: 1))
+    weak var weakOwner = owner
+    XCTAssertEqual(try XCTUnwrap(owner).bindCurrentThread(), 0)
+    owner = nil
+
+    let retained = try XCTUnwrap(weakOwner)
+    XCTAssertEqual(retained.currentBoundNode(), 0)
+    XCTAssertTrue(retained.unbindCurrentThread())
+  }
+
+  /// Concurrent host workers using automatic bindings exercise the complete
+  /// composition rather than manually selected nodes. Every critical section
+  /// remains exclusive and every worker unbinds only after its final ticket
+  /// has been released.
+  func testHostedMcsAutomaticBindingConcurrentMutualExclusion() throws {
+    let workerCount = 4
+    let iterations = 250
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: workerCount))
+    let probe = HostedMcsCriticalProbe()
+
+    DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+      guard owner.bindCurrentThread() != nil else {
+        XCTFail("automatic MCS node allocation failed")
+        return
+      }
+      for _ in 0..<iterations {
+        guard case .acquired(let ticket) = owner.lockCurrentThread() else {
+          XCTFail("bound worker MCS acquisition failed")
+          continue
+        }
+        probe.enter()
+        probe.mutate()
+        probe.exit()
+        XCTAssertEqual(owner.unlock(ticket), .released)
+      }
+      XCTAssertTrue(owner.unbindCurrentThread())
     }
 
     XCTAssertEqual(probe.protectedCount, workerCount * iterations)

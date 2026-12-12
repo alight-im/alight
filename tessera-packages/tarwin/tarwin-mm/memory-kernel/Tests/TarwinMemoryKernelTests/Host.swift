@@ -506,7 +506,7 @@ final class Host: @unchecked Sendable {
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
     compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
     compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil,
-    dirtyTracking: Bool = false
+    dirtyTracking: Bool = false, twoMemoryNodes: Bool = false
   ) {
     self.filePager = filePager
     tableFrames = TableFrames(frames: tableFrameCount)
@@ -563,11 +563,43 @@ final class Host: @unchecked Sendable {
     let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
     memoryIndex.initialize(to: MemoryObjectSpaceIndex())
     storage.append(UnsafeMutableRawPointer(memoryIndex))
+    var nodeTopology: MemoryNodeTopology? = nil
+    if twoMemoryNodes {
+      precondition(pages >= 2, "two-node memory tests need frames in both nodes")
+      let cpuCount = 8
+      let cpuNode = slab(UInt8.self, cpuCount)
+      cpuNode.initialize(repeating: 0)
+      for cpu in 0..<cpuCount { cpuNode[cpu] = UInt8(cpu < cpuCount / 2 ? 0 : 1) }
+      let distances = slab(UInt8.self, 4)
+      distances.initialize(repeating: 20)
+      distances[0] = MemoryNodeTopology.localDistance
+      distances[3] = MemoryNodeTopology.localDistance
+      let framesInZero = pages / 2
+      let ranges = slab(MemoryNodeRange.self, 2)
+      ranges.initialize(
+        repeating: MemoryNodeRange(base: Host.frameBase, length: 0, node: 0))
+      ranges[0] = MemoryNodeRange(
+        base: Host.frameBase, length: UInt64(framesInZero) * Host.pageSize, node: 0)
+      ranges[1] = MemoryNodeRange(
+        base: Host.frameBase + UInt64(framesInZero) * Host.pageSize,
+        length: UInt64(pages - framesInZero) * Host.pageSize, node: 1)
+      let rankings = slab(UInt8.self, 4)
+      rankings.initialize(repeating: 0)
+      let nodeCPUs = slab(UInt16.self, cpuCount)
+      nodeCPUs.initialize(repeating: 0)
+      let nodeCPUStart = slab(UInt16.self, 3)
+      nodeCPUStart.initialize(repeating: 0)
+      nodeTopology = MemoryNodeTopology(
+        nodeCount: 2, cpuCount: cpuCount, cpuNode: cpuNode, distances: distances,
+        ranges: ranges, rankings: rankings, nodeCPUs: nodeCPUs, nodeCPUStart: nodeCPUStart)
+      precondition(nodeTopology != nil, "fixture topology must satisfy topology validation")
+    }
     let objects = MemoryObjectSpace(
       objects: slab(MemoryObjectRecord.self, objectCount),
       entries: slab(MemoryObjectPage.self, objectCount * pagesPerObject),
       pages: slab(MemoryPageSlot.self, pages), bytes: bytes, index: memoryIndex,
-      pageCapacity: pagesPerObject, pageSize: Int(Host.pageSize))!
+      pageCapacity: pagesPerObject, pageSize: Int(Host.pageSize),
+      nodeTopology: nodeTopology, frameBase: Host.frameBase)!
     composition.initialize(
       to: MemoryComposition(
         objects: objects, bindings: slab(MemoryComposition.Binding.self, objectCount * 2),
@@ -689,12 +721,13 @@ final class Host: @unchecked Sendable {
   func fault(
     _ process: UnsafeMutablePointer<ProcessCallState>, _ address: UInt64,
     _ access: PageFaultAccess = .read, origin: PageFaultOrigin = .user,
-    cause: PageFaultCause = .translation, fileReadAhead: FileReadAheadContext? = nil
+    cause: PageFaultCause = .translation, fileReadAhead: FileReadAheadContext? = nil,
+    preferredNode: Int? = nil
   ) -> PageFaultDisposition {
     memory.pointee.pageFault(
       PageFault(address: address, access: access, origin: origin, cause: cause),
       in: process.pointee.initialMap ?? 0, translations: translations,
-      fileReadAhead: fileReadAhead
+      fileReadAhead: fileReadAhead, preferredNode: preferredNode
     ) { device, pasid, base, size in
       machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
     }
@@ -928,6 +961,7 @@ final class Host: @unchecked Sendable {
       host.memoryTaggingActive
     }
     func placementEntropy() -> UInt64? { host.entropy() }
+    func currentCPU() -> Int? { cpuSlot }
     func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
     func releaseFileBacking(_ backing: MemoryFileBacking) {}
     var translations: HostTranslations { host.translations }

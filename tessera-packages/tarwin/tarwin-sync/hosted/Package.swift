@@ -17,7 +17,8 @@ import PackageDescription
 // handback, and fixed-storage hosted owners that adopt and pin the waiter,
 // state, payload, wait-table, queued-spinlock-node and lock-free-ring value
 // or cell storage of the synchronization primitive compositions for the
-// lifetime of one reference-held object.
+// lifetime of one reference-held object, including host-thread-lifetime MCS
+// execution-context node binding with exact live-ticket recycling rules.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

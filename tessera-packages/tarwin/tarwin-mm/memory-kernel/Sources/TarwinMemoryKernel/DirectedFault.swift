@@ -125,12 +125,14 @@ extension KernelMemorySpace {
   ///
   /// Device PRI/ATS requests use `directedDeviceFault`, whose IOMMU-owned
   /// joint publication operation carries the device-specific proof. This
-  /// entry remains the CPU consumer path named by `map`.
+  /// entry remains the CPU consumer path named by `map`. `preferredNode` is
+  /// first-touch placement evidence for backing allocated while the fault is
+  /// restored; the hint is scoped only around that backing operation.
   @_semantics("tarwin.context.sleepable")
   public func directedPageFault<Translations: KernelAddressTranslations>(
     _ fault: PageFault, in map: UInt64, translations: Translations,
     director: borrowing VirtFaultDirector,
-    fileReadAhead: FileReadAheadContext? = nil,
+    fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition {
     if fault.origin == .kernel {
@@ -273,8 +275,34 @@ extension KernelMemorySpace {
           } else {
             placement = nil
           }
+          // The backing operation is supplied by the virt subsystem and its
+          // signature is fixed independently of memory placement. Explicit
+          // first-touch evidence is scoped around whichever restoration
+          // mechanism it selects. With no explicit evidence, leave any
+          // enclosing serialized Memory-call hint intact: a user copy fault
+          // inside such a call is still first touch by that call's thread.
           let advance: VirtBackingAdvance?
-          if operation == .decompress || operation == .swapIn {
+          if let preferredNode {
+            let previousAllocationNode = unsafe composition.pointee.objects.exchangeAllocationNode(  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state under memory serialization.
+              preferredNode)
+            if operation == .decompress || operation == .swapIn {
+              advance = unsafe performVirtBackingRestoration(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
+                director: director, transaction: transaction,
+                composition: composition.pointee, object: object, page: identity.page,
+                expectedIdentity: identity, operation: operation,
+                mappingEpoch: mappingEpoch, placement: placement)
+            } else {
+              advance = unsafe performVirtBackingOperation(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
+                director: director, transaction: transaction,
+                composition: composition.pointee, object: object, page: identity.page,
+                expectedIdentity: identity, operation: operation,
+                writable: fault.access == .write,
+                tagged: tagged,
+                mappingEpoch: mappingEpoch, placement: placement,
+                fileReadAhead: fileReadAhead)
+            }
+            unsafe composition.pointee.objects.exchangeAllocationNode(previousAllocationNode)  // Invariant: same pinned composition state and serialization as the exchange above.
+          } else if operation == .decompress || operation == .swapIn {
             advance = unsafe performVirtBackingRestoration(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
               director: director, transaction: transaction,
               composition: composition.pointee, object: object, page: identity.page,

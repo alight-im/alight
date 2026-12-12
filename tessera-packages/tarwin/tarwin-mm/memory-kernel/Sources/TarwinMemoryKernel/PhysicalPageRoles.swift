@@ -26,8 +26,12 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
   /// `objects` is pinned for the life of the kernel and read only under the
   /// memory lock or another serialization that excludes backing mutation.
   /// `frameBase` is the physical address of object frame zero (the same base
-  /// translations publish). The protected table region is one contiguous
-  /// physical extent. Nil when either extent overflows or they overlap.
+  /// translations publish). When the object space has memory-node topology,
+  /// it must be exactly the base topology classified; a mismatch would make
+  /// first-touch placement and translation publication describe different
+  /// physical memory. The protected table region is one contiguous physical
+  /// extent. Nil when either extent overflows, they overlap, or the object
+  /// space's installed base contradicts `frameBase`.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
   public init?(
@@ -43,6 +47,9 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
       alignedTo(frameBase, alignment: pageSize), alignedTo(tableRegionBase, alignment: pageSize),
       tableRegionBytes % pageSize == 0
     else { return nil }
+    if let installedBase = unsafe objects.pointee.framePhysicalBase(), installedBase != frameBase {
+      return nil
+    }
     let frameEnd = frameBase + bytes
     let tableEnd = tableRegionBase + tableRegionBytes
     guard frameEnd <= tableRegionBase || tableEnd <= frameBase else { return nil }

@@ -1100,14 +1100,16 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// over address space `map`, and publish the translation it needs. The
   /// trap handler acts on the disposition alone. It takes the memory lock,
   /// which the faulting thread may already hold (a user copy made inside a
-  /// Memory call), and may wait for a pager or for swap.
+  /// Memory call), and may wait for a pager or for swap. `preferredNode` is
+  /// the faulting thread's first-touch memory node when the trap handler can
+  /// prove it; backing restoration falls back outward by firmware distance.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised and its providers' storage is pinned with it; the memory lock
   // makes the accesses exclusive.
   @_semantics("tarwin.context.sleepable")
   public func pageFault<T: KernelAddressTranslations>(
     _ fault: PageFault, in map: UInt64, translations: T,
-    fileReadAhead: FileReadAheadContext? = nil,
+    fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition {
     // Kernel memory is wired and kernel code reaches user memory through
@@ -1166,7 +1168,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
-        fileReadAhead: fileReadAhead,
+        fileReadAhead: fileReadAhead, preferredNode: preferredNode,
         writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty)
       // The fault path resolves through the address-space layer directly, so
       // republish the pool's constant-time absolute accounting here rather
