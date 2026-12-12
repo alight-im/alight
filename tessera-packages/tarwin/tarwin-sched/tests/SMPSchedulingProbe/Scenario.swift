@@ -91,7 +91,9 @@
 // device, so the 20 microsecond bound is reported against and not enforced.
 //
 // The argument of `probe_fail` is a failure number, printed by Boot.S as two
-// letters ('a' is 0): the high and low four bits of the number.
+// letters ('a' is 0): the high and low four bits of the number. Distinct
+// checks in this shared scenario use distinct numbers, so the exit word
+// identifies the failed evidence before the log is consulted.
 //
 // What a Platform.swift provides:
 //
@@ -496,11 +498,11 @@ func reserve<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutablePointer
 // Invariant: as `reserve`; this form is for a composition whose cache-line
 // layout is stricter than the alignment of its element type.
 func reserveAlignedBytes(_ bytes: Int, alignment: UInt64) -> UnsafeMutableRawPointer {
-  guard bytes > 0, alignment != 0, alignment & (alignment - 1) == 0 else { fail(0x10) }
+  guard bytes > 0, alignment != 0, alignment & (alignment - 1) == 0 else { fail(0x11) }
   let mask = alignment - 1
   let start = (arenaAddress() + arenaUsed + mask) & ~mask
   let end = start + UInt64(bytes)
-  guard end <= arenaAddress() + arenaBytes() else { fail(0x10) }
+  guard end <= arenaAddress() + arenaBytes() else { fail(0x12) }
   arenaUsed = end - arenaAddress()
   return unsafe UnsafeMutableRawPointer(bitPattern: UInt(start))!
 }
@@ -1180,7 +1182,7 @@ func controller() -> Never {
     let pairSwitches = preemptionPairSwitches &- switchesBefore
     guard let countsAfter = scheduler.processorCounts(target) else { fail(0xa5) }
     let timerInterrupts = countsAfter.timerInterrupts &- countsBefore.timerInterrupts
-    guard pairSwitches >= 4, timerInterrupts >= 2 else { fail(0xa5) }
+    guard pairSwitches >= 4, timerInterrupts >= 2 else { fail(0xe4) }
     let leastShare = min(firstShare, secondShare)
     note("preemption.same-cpu.switches", pairSwitches)
     note("preemption.same-cpu.timer-interrupts", timerInterrupts)
@@ -1919,7 +1921,7 @@ func controller() -> Never {
     let intervalStart = monotonic()
     guard let frequencyEpoch = unsafe interval.pointee.begin(
       by: 1, start: intervalStart, deadline: intervalStart &+ 6 * millisecond)
-    else { fail(0x78) }
+    else { fail(0xe0) }
     scheduler.leave(intervalMask)
 
     frequencyDomainEnabled = 1
@@ -1934,7 +1936,7 @@ func controller() -> Never {
     let completeFrequencyMask = scheduler.enter()
     guard unsafe interval.pointee.complete(
       by: 1, epoch: frequencyEpoch, now: monotonic())
-    else { fail(0x79) }
+    else { fail(0xe1) }
     scheduler.leave(completeFrequencyMask)
 
     frequencyCeilingHz = frequencyMidHz
@@ -2122,8 +2124,8 @@ func controller() -> Never {
   }
   let measuredTargets = aggregateTargets.report()
   scheduler.leave(mask)
-  guard consistent else { fail(0x58) }
-  guard coreOverlapViolations == 0 else { fail(0x79) }
+  guard consistent else { fail(0xe2) }
+  guard coreOverlapViolations == 0 else { fail(0xe3) }
   note("isolated.cross-job.overlaps", coreOverlapViolations)
   // Every reschedule interrupt sent was taken, bar those still on their way.
   guard reschedules != 0, reschedules <= sent, sent &- reschedules <= UInt64(cpuCount) else {

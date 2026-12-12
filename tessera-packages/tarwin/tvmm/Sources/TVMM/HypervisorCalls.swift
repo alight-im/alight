@@ -214,6 +214,41 @@ public final class TvmmNativeHypervisor<Gate: TvmmCallGate>: TvmmHypervisorPort,
     return false
   }
 
+  /// Discover the exact count of the machine-sized selector-7 surface by
+  /// bounded read probes. The kernel validates that the surface is offered
+  /// before it validates the count: `.unsupported` is therefore definite,
+  /// while `.invalidArgument` only rules out that candidate. A stopped-vCPU
+  /// read changes no architectural state, and only the one exact candidate
+  /// copies bytes. Exhausting every architectural count is evidence of a
+  /// newer machine shape this tvmm does not know, not of an absent surface.
+  public func vectorRegisterSetWordCount(
+    cpu: UInt64, architecture: MachineCpuArchitecture
+  ) -> TvmmVectorRegisterSetProbe {
+    guard let counts = TvmmNativeContextLayout.architecture(architecture)?.vectorWordCounts,
+      let maximum = counts.last
+    else { return .unsupported }
+    var storage = [UInt64](repeating: 0, count: maximum)
+    return storage.withUnsafeMutableBufferPointer { words in
+      guard let base = words.baseAddress else { return .unavailable }
+      for count in counts {
+        let result = call(
+          TarwinCall.virtualCpuGetRegisters, cpu, TvmmRegisterSet.vectorUnit,
+          UInt64(UInt(bitPattern: base)), UInt64(count))
+        switch result {
+        case .success(_):
+          return .count(count)
+        case .failure(.invalidArgument):
+          continue
+        case .failure(.unsupported):
+          return .unsupported
+        case .failure(_):
+          return .unavailable
+        }
+      }
+      return .unavailable
+    }
+  }
+
   public func run(cpu: UInt64, exit words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     guard words.count == TvmmExitWire.wordCount, let base = words.baseAddress else {
       return false

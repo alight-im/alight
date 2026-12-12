@@ -1424,6 +1424,184 @@ import TarwinPower
       gpeStatusBytesCleared: gpeStatusBytesCleared,
       gpeEnableBytesWritten: gpeEnableBytesWritten)
   }
+
+  /// The exact evidence of one wake-cause readback after resume. The PM1
+  /// half is the decoded logical status word; the GPE scan results are
+  /// delivered to composition's consumer during the readback rather than
+  /// stored here, because which events matter is dispatch policy.
+  public struct X64ACPIWakeReadback: Equatable, Sendable {
+    /// The decoded fixed-PM1 wake cause, or nil when the logical status
+    /// word could not be read — an unreadable described partition is no
+    /// evidence, exactly as in the runtime reads.
+    public let pm1Cause: X64ACPIPM1WakeCause?
+    /// Fixed GPE byte positions whose status or enable half could not be
+    /// read during the scan. Zero means the scan was complete.
+    public let gpeScanGaps: UInt16
+
+    @_semantics("tarwin.context.any")
+    public init(pm1Cause: X64ACPIPM1WakeCause?, gpeScanGaps: UInt16) {
+      self.pm1Cause = pm1Cause
+      self.gpeScanGaps = gpeScanGaps
+    }
+  }
+
+  /// Perform one wake-cause readback after resume: read the logical PM1
+  /// status word through both partitions and decode its exact bit-level
+  /// cause, then scan the fixed GPE blocks for events both enabled and
+  /// pending in ascending number order, delivering each to `gpeCause`.
+  ///
+  /// The readback is pure evidence: it clears nothing, because which bits
+  /// are cleared and when is the dispatch path's ownership — a sticky bit
+  /// cleared before its cause is consumed is a lost wake. The enables are
+  /// still exactly what the sleep entry programmed, so the scan's
+  /// conjunction answers which armed events actually signaled rather than
+  /// every latched bit; a masked event's latched status remains observable
+  /// in the raw bytes for composition's own audit but is never reported as
+  /// a cause. Composition owns disarming the wake set afterwards — the
+  /// same total arming primitive with an all-false policy — and the
+  /// ordered clearing of the causes it consumed.
+  @_semantics("tarwin.context.any")
+  public func x64ReadACPIWakeCauses(
+    pm1 events: X64ACPIPM1EventBlocks,
+    gpes: X64ACPICPEBlocks?,
+    readPM1: (X64ACPILegacyControlAccess, UInt8) -> UInt16?,
+    readGPE: (X64ACPILegacyControlAccess, UInt8) -> UInt8?,
+    gpeCause: (UInt16) -> Void
+  ) -> X64ACPIWakeReadback {
+    var pm1Cause: X64ACPIPM1WakeCause? = nil
+    if let status = x64ReadACPIPM1EventStatus(events, read: readPM1) {
+      pm1Cause = x64ACPIPM1WakeCauseDecode(status: status)
+    }
+    var gaps = UInt16(0)
+    if let gpes {
+      gaps = x64ScanACPICPEPendingEvents(gpes, read: readGPE, body: gpeCause)
+    }
+    return X64ACPIWakeReadback(pm1Cause: pm1Cause, gpeScanGaps: gaps)
+  }
+
+  /// Legacy PM1 sleeping-state entry evidence. ACPI's partitioned PM1
+  /// control write is one mechanism shared by every sleeping state and by
+  /// the S5 soft-off: the SLP_TYPa/SLP_TYPb pair of the entered state's
+  /// `_Sx` object occupies exactly the fields `X64ACPILegacyPowerOff` was
+  /// validated against, and the block shape, partitioning and selection
+  /// rules do not depend on which state the machine enters. The alias
+  /// names the evidence for its sleeping-state use rather than
+  /// duplicating one exact validation in two types.
+  public typealias X64ACPILegacySleepEntry = X64ACPILegacyPowerOff
+
+  /// Perform the legacy PM1 sleeping-state entry write through
+  /// caller-supplied accesses. The hardware sequence is exactly ACPI's
+  /// ordered SLP_TYP+SLP_EN write the S5 primitive performs — PM1a first,
+  /// then PM1b when present, preserving unrelated implemented control
+  /// bits — because it is one mechanism; this entry point exists so the
+  /// sleeping-state contract is named where it is used rather than
+  /// reimplemented. False is a pre-effect refusal: the pre-write control
+  /// read of a described partition failed and no write was issued.
+  ///
+  /// True means the terminal write was issued, which is the sleep entry's
+  /// point of no return in one direction only: the wake arming must be
+  /// complete before it, but unlike power-off the machine may resume
+  /// execution. For a state whose resume returns to the next instruction
+  /// the write is immediately followed by the wake-cause readback; for a
+  /// state whose resume passes through firmware the readback runs wherever
+  /// composition resumes. Whether the machine actually slept is never
+  /// knowable at the write itself — a platform can refuse the state or
+  /// wake instantly on a pending armed event — so the write's true answer
+  /// is evidence only that the request was issued, and the readback's
+  /// wake-status evidence decides what happened.
+  @_semantics("tarwin.context.any")
+  public func x64WriteACPILegacySleepEntry(
+    _ entry: X64ACPILegacySleepEntry,
+    read: (X64ACPILegacyControlAccess) -> UInt16?,
+    write: (X64ACPILegacyControlAccess, UInt16) -> Void
+  ) -> Bool {
+    x64WriteACPILegacyPowerOff(entry, read: read, write: write)
+  }
+
+  /// Validated hardware-reduced sleeping-state entry evidence: the
+  /// register pair and one three-bit sleep type. The evidence is the pair
+  /// rather than the control register alone — unlike power-off, whose
+  /// machine never comes back — because a sleeping state entered without
+  /// its WAK_STS readback is a transition whose outcome can never be
+  /// known: the pair's presence together is exactly what the firmware
+  /// decoder proved, and composition proves distinctness in the pair
+  /// itself.
+  public struct X64ACPIHardwareReducedSleepEntry: Equatable, Sendable {
+    public let registers: X64ACPIHardwareReducedSleepRegisters
+    public let sleepType: UInt8
+
+    @_semantics("tarwin.context.any")
+    public init?(registers: X64ACPIHardwareReducedSleepRegisters, sleepType: UInt8) {
+      guard sleepType <= 7 else { return nil }
+      self.registers = registers
+      self.sleepType = sleepType
+    }
+  }
+
+  /// Perform the hardware-reduced sleeping-state entry write: the exact
+  /// one-byte sleep-control value — sleep type at bit two, sleep enable at
+  /// bit five, every other bit zero as the extended contract defines —
+  /// through caller-supplied access naming the control register's space
+  /// and address. The exact byte written is returned. The write cannot be
+  /// refused once the evidence is validated, because the only malformed
+  /// input — a sleep type above the three-bit field — is refused at
+  /// construction rather than at the point of no return. As with the
+  /// legacy write, an issued byte is evidence of the request alone; the
+  /// status half of the pair answers what the machine did.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64WriteACPIHardwareReducedSleepEntry(
+    _ entry: X64ACPIHardwareReducedSleepEntry,
+    write: (X64ACPISleepControlAddressSpace, UInt64, UInt8) -> Void
+  ) -> UInt8 {
+    // Construction validated the three-bit type, so the control byte
+    // arithmetic cannot fail here.
+    let value = x64ACPIHardwareReducedSleepControl(entry.sleepType) ?? 0
+    write(entry.registers.control.space, entry.registers.control.address, value)
+    return value
+  }
+
+  /// What the wake-status evidence of one resumed execution says the
+  /// machine did after a sleeping-state entry write.
+  public enum X64ACPISleepOutcome: UInt8, Equatable, Sendable {
+    /// The wake-status bit was set: the machine entered the sleeping
+    /// state and a wake event ended it. Hardware raises WAK_STS exactly
+    /// on that transition, so the set bit is positive evidence of the
+    /// whole sleep-wake cycle rather than of the entry alone.
+    case slept = 1
+    /// The wake-status bit was clear: the platform refused the state,
+    /// the write never reached a sleeping state, or firmware does not
+    /// implement the bit. Composition cannot tell these apart from this
+    /// evidence and must treat the machine as having never slept.
+    case notSlept = 2
+    /// The status evidence itself could not be read — an unreadable
+    /// described PM1 partition or a missing hardware-reduced answer —
+    /// so neither outcome has evidence.
+    case noEvidence = 3
+  }
+
+  /// Classify one resumed legacy execution from the logical PM1 status
+  /// word read after it. The classification is pure arithmetic over
+  /// evidence already read: it performs no access and clears nothing, so
+  /// the same readback serves the outcome question and the wake-cause
+  /// decode exactly once. Only the wake bit answers this question — the
+  /// RTC, button and PCI Express bits say which event woke a machine that
+  /// slept, never whether it slept.
+  @_semantics("tarwin.context.any")
+  public func x64ACPILegacySleepOutcome(status: UInt16?) -> X64ACPISleepOutcome {
+    guard let status else { return .noEvidence }
+    return status & x64acpiPM1WakeStatusBit != 0 ? .slept : .notSlept
+  }
+
+  /// Classify one resumed hardware-reduced execution from the sleep-status
+  /// byte read after it. WAK_STS is bit seven of that byte and the whole
+  /// fixed wake-cause vocabulary of a hardware-reduced machine; every
+  /// other bit is reserved and never evidence either way.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIHardwareReducedSleepOutcome(status: UInt8?) -> X64ACPISleepOutcome {
+    guard let status else { return .noEvidence }
+    return x64ACPIHardwareReducedWakeSignaled(status: status) ? .slept : .notSlept
+  }
 #endif
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)

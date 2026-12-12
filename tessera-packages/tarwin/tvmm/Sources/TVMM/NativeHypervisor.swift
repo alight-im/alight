@@ -18,21 +18,160 @@ public enum TvmmRegisterSet {
   /// x64 only, 24 words: control registers, EFER, descriptor tables and
   /// segments (`TvmmX64SystemState`).
   public static let system: UInt64 = 3
-  /// x64 complete-context sets of a settled vCPU (HV-028): extended
-  /// processor state, the in-kernel local APIC, and the XSAVE image.
+  /// Architecture extended processor state: x64's HV-028 extended state,
+  /// aarch64's EL1 system/timer/activity state, or rv64's virtual-supervisor
+  /// timer/activity state.
   public static let extended: UInt64 = 4
+  /// The in-kernel interrupt controller's per-vCPU state: x64's local APIC,
+  /// aarch64's vGIC CPU interface/redistributor, or rv64's AIA interrupt file.
   public static let interruptController: UInt64 = 5
+  /// The fixed-size vector or floating-point file: x64's XSAVE image,
+  /// aarch64's q0...q31/FPCR/FPSR image, or rv64's f0...f31/FCSR image.
   public static let vector: UInt64 = 6
+  /// The architecture-specific machine-sized vector context: rv64's vector
+  /// unit, or aarch64's SVE/SME surface. Its exact word count is fixed by
+  /// the machine's vector-length evidence rather than by the architecture.
+  public static let vectorUnit: UInt64 = 7
 }
 
-/// The §23.3 `VirtualCpu` calls for one process. Every method is one system
-/// call; false or nil is the call's error return, with nothing changed.
+/// What the hypervisor reports for the machine-sized vector register set.
+public enum TvmmVectorRegisterSetProbe: Equatable, Sendable {
+  /// The machine has no such architectural surface. A stopped-state record
+  /// then canonically carries no vector-unit section.
+  case unsupported
+  /// The surface exists and has exactly this many words on this machine.
+  case count(Int)
+  /// The surface's presence or size could not be established. A capture or
+  /// restore must fail closed rather than guess whether state was dropped.
+  case unavailable
+}
+
+/// The §23.3 `VirtualCpu` calls for one process. Register transfer, entry and
+/// exit-request methods are one system call each; the vector probe is a
+/// bounded sequence of read calls because machine vector lengths are exact
+/// evidence rather than guest input. False, nil or `.unavailable` is a
+/// refusal with nothing intentionally changed.
 public protocol TvmmHypervisorPort: AnyObject {
   func registers(cpu: UInt64, set: UInt64, into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
   func setRegisters(cpu: UInt64, set: UInt64, from words: UnsafeBufferPointer<UInt64>) -> Bool
   /// Enter the guest on the calling thread; fills the twelve-word exit record.
   func run(cpu: UInt64, exit words: UnsafeMutableBufferPointer<UInt64>) -> Bool
   func requestExit(cpu: UInt64) -> Bool
+  /// Probe the machine-sized selector-7 vector surface of one vCPU of
+  /// `architecture`. Fixed-size sets remain architecture constants of the
+  /// caller; this probe exists only because vector lengths are machine evidence.
+  func vectorRegisterSetWordCount(
+    cpu: UInt64, architecture: MachineCpuArchitecture
+  ) -> TvmmVectorRegisterSetProbe
+}
+
+extension TvmmHypervisorPort {
+  public func vectorRegisterSetWordCount(
+    cpu: UInt64, architecture: MachineCpuArchitecture
+  ) -> TvmmVectorRegisterSetProbe {
+    .unsupported
+  }
+}
+
+/// The architecture constants and machine-sized candidates of the §23.3
+/// complete-context register sets. The layouts are part of the hypervisor
+/// call contract; duplicating their counts here links no kernel code.
+enum TvmmNativeContextLayout {
+  struct Architecture: Sendable {
+    let form: UInt64
+    /// The fixed-size sets in canonical wire/restore order. Selector seven
+    /// follows them whenever the machine has that surface, so on aarch64 the
+    /// complete scalable-vector image has the final architectural write to
+    /// the low lanes it shares with the base vector registers.
+    let fixedSets: [(set: UInt64, words: Int)]
+    let vectorWordCounts: [Int]
+    /// rv64.base includes RVV, so its vector unit is part of every complete
+    /// rv64 context. aarch64's scalable-vector surface exists only when the
+    /// machine's admitted features include SVE2.
+    let vectorRequired: Bool
+  }
+
+  static let aarch64 = Architecture(
+    form: 2,
+    fixedSets: [
+      (TvmmRegisterSet.integer, 32), (TvmmRegisterSet.program, 2),
+      (TvmmRegisterSet.extended, 32), (TvmmRegisterSet.interruptController, 12),
+      (TvmmRegisterSet.vector, 66),
+    ],
+    vectorWordCounts: armScalableVectorWordCounts(), vectorRequired: false)
+
+  static let rv64 = Architecture(
+    form: 3,
+    fixedSets: [
+      (TvmmRegisterSet.integer, 32), (TvmmRegisterSet.program, 2),
+      (TvmmRegisterSet.extended, 16), (TvmmRegisterSet.interruptController, 67),
+      (TvmmRegisterSet.vector, 34),
+    ],
+    vectorWordCounts: rvVectorUnitWordCounts(), vectorRequired: true)
+
+  static func architecture(_ architecture: MachineCpuArchitecture) -> Architecture? {
+    switch architecture {
+    case .aarch64: return aarch64
+    case .rv64: return rv64
+    case .x64: return nil
+    }
+  }
+
+  static func validVectorLengthBytes(_ bytes: Int) -> Bool {
+    bytes >= 16 && bytes <= 256 && bytes % 16 == 0
+  }
+
+  /// rv64 set seven: thirty-two vector registers of `vlenb` bytes packed
+  /// into words, then vtype, vl, vstart and vcsr. rv64.base's V extension
+  /// bounds VLEN to a power of two from 128 through 65,536 bits.
+  static func rvVectorUnitWordCounts() -> [Int] {
+    var counts: [Int] = []
+    var vlenb = 16
+    while vlenb <= 8192 {
+      counts.append(vlenb * 4 + 4)
+      vlenb *= 2
+    }
+    return counts
+  }
+
+  private static func paddedToWord(_ bytes: Int) -> Int { (bytes + 7) & ~7 }
+
+  /// aarch64 set seven's fixed-shape word count for one pair of machine
+  /// maxima. The first 32 bytes are SVCR/ZCR/SMCR control state. The vector
+  /// area is sized for the larger canonical non-streaming or streaming z/p
+  /// image; SME2 then appends the fixed-size ZA/ZT0 area.
+  static func armScalableVectorWordCount(
+    vectorLengthBytes: Int, streamingVectorLengthBytes: Int
+  ) -> Int? {
+    guard validVectorLengthBytes(vectorLengthBytes),
+      streamingVectorLengthBytes == 0 || validVectorLengthBytes(streamingVectorLengthBytes)
+    else { return nil }
+    let vl = vectorLengthBytes
+    let nonStreaming = paddedToWord(64 + 32 * vl + 17 * (vl / 8))
+    var vectorArea = nonStreaming
+    var zaArea = 0
+    if streamingVectorLengthBytes != 0 {
+      let svl = streamingVectorLengthBytes
+      vectorArea = max(nonStreaming, paddedToWord(64 + 34 * svl))
+      zaArea = paddedToWord(128 + svl * svl)
+    }
+    return (32 + vectorArea + zaArea) / 8
+  }
+
+  static func armScalableVectorWordCounts() -> [Int] {
+    var counts: [Int] = []
+    for vl in stride(from: 16, through: 256, by: 16) {
+      if let count = armScalableVectorWordCount(
+        vectorLengthBytes: vl, streamingVectorLengthBytes: 0), !counts.contains(count)
+      { counts.append(count) }
+      for svl in stride(from: 16, through: 256, by: 16) {
+        if let count = armScalableVectorWordCount(
+          vectorLengthBytes: vl, streamingVectorLengthBytes: svl), !counts.contains(count)
+        { counts.append(count) }
+      }
+    }
+    return counts.sorted()
+  }
 }
 
 public enum TvmmExitWire {
@@ -308,58 +447,171 @@ public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
 
   /// The x64 register sets of a stopped vCPU's complete context, in the
   /// order a restore writes them: the mode before the registers it gives
-  /// meaning to, and the pending event and activity last.
+  /// meaning to, and the pending event and activity last. This is the
+  /// revision-1 x64 record's fixed order and is not reused by the other
+  /// architectures.
   private static let contextSets: [(set: UInt64, words: Int)] = [
     (TvmmRegisterSet.system, 24), (TvmmRegisterSet.integer, 16), (TvmmRegisterSet.program, 2),
     (TvmmRegisterSet.interruptController, 36), (TvmmRegisterSet.vector, 512),
     (TvmmRegisterSet.extended, 24),
   ]
 
-  /// The vCPU's complete context, on the thread that owns it, once it is
-  /// settled: its last `run` returned canceled, or it has never run. Nil
-  /// when the kernel refuses a set (the vCPU still owes an exit its
-  /// completion) and on architectures without the context sets.
-  public func stoppedState() -> [UInt8]? {
-    guard architecture == .x64, flushBank() else { return nil }
-    var out = StateWriter()
-    out.put(1, 1)
-    out.put(started)
-    for (set, count) in Self.contextSets {
-      var words = [UInt64](repeating: 0, count: count)
-      let ok = words.withUnsafeMutableBufferPointer {
-        port.registers(cpu: handle, set: set, into: $0)
-      }
-      guard ok else { return nil }
-      for word in words { out.put(word, 8) }
+  private func readRegisterSet(_ set: UInt64, count: Int) -> [UInt64]? {
+    var words = [UInt64](repeating: 0, count: count)
+    let ok = words.withUnsafeMutableBufferPointer {
+      port.registers(cpu: handle, set: set, into: $0)
     }
+    return ok ? words : nil
+  }
+
+  private func writeRegisterSet(_ set: UInt64, words: [UInt64]) -> Bool {
+    words.withUnsafeBufferPointer {
+      port.setRegisters(cpu: handle, set: set, from: $0)
+    }
+  }
+
+  private func append(_ words: [UInt64], to out: inout StateWriter) {
+    for word in words { out.put(word, 8) }
+  }
+
+  private func readWords(_ count: Int, from input: inout StateReader) -> [UInt64] {
+    (0..<count).map { _ in input.take(8) }
+  }
+
+  /// The aarch64/rv64 complete context. After the one-byte architecture
+  /// form and the started bit, two reserved zero bytes and the little-endian
+  /// selector-7 word count make the record's shape explicit before the
+  /// fixed sets in their canonical order. Count zero means the machine has
+  /// no such architectural surface; any other count must be one exact count
+  /// the architecture can have. Selector seven, when present, is the final
+  /// byte range and the final restore write.
+  private func architectureStoppedState(
+    _ layout: TvmmNativeContextLayout.Architecture
+  ) -> [UInt8]? {
+    guard flushBank() else { return nil }
+
+    var vectorWords: [UInt64] = []
+    switch port.vectorRegisterSetWordCount(cpu: handle, architecture: architecture) {
+    case .unsupported:
+      // rv64's vector unit is not optional state that may be dropped.
+      guard !layout.vectorRequired else { return nil }
+    case .unavailable:
+      return nil
+    case .count(let count):
+      guard layout.vectorWordCounts.contains(count),
+        let words = readRegisterSet(TvmmRegisterSet.vectorUnit, count: count)
+      else { return nil }
+      vectorWords = words
+    }
+
+    var fixed: [[UInt64]] = []
+    for (set, count) in layout.fixedSets {
+      guard let words = readRegisterSet(set, count: count) else { return nil }
+      fixed.append(words)
+    }
+
+    var out = StateWriter()
+    out.put(layout.form, 1)
+    out.put(started)
+    out.put(0, 2)
+    out.put(UInt64(vectorWords.count), 4)
+    for words in fixed { append(words, to: &out) }
+    append(vectorWords, to: &out)
     return out.bytes
   }
 
-  /// Install a context `stoppedState` produced into this vCPU, which has
-  /// not run, on the thread that owns it. False when the record is not
-  /// whole or the kernel refuses part of it; the vCPU then does not run
-  /// (`run` returns nil) until a record is installed.
-  public func restoreStoppedState(_ bytes: [UInt8]) -> Bool {
-    guard architecture == .x64 else { return false }
+  private func restoreArchitectureStoppedState(
+    _ bytes: [UInt8], layout: TvmmNativeContextLayout.Architecture
+  ) -> Bool {
+    var input = StateReader(bytes)
+    guard input.take(1) == layout.form else { return false }
+    let wasStarted = input.flag()
+    guard input.take(2) == 0 else { return false }
+    let vectorCountWord = input.take(4)
+    guard vectorCountWord <= UInt64(Int.max) else { return false }
+    let vectorCount = Int(vectorCountWord)
+    guard vectorCount == 0 || layout.vectorWordCounts.contains(vectorCount) else { return false }
+
+    var fixed: [[UInt64]] = []
+    for (_, count) in layout.fixedSets { fixed.append(readWords(count, from: &input)) }
+    let vectorWords = vectorCount == 0 ? [] : readWords(vectorCount, from: &input)
+    guard input.finished else { return false }
+
+    // A record without a vector section is not a partial image to be
+    // completed with whatever state this machine happens to have. Restore
+    // only when the machine's fixed evidence is exactly the record's shape;
+    // when that evidence cannot be established, fail closed.
+    switch port.vectorRegisterSetWordCount(cpu: handle, architecture: architecture) {
+    case .unsupported:
+      guard vectorCount == 0, !layout.vectorRequired else { return false }
+    case .unavailable:
+      return false
+    case .count(let count):
+      guard count == vectorCount, layout.vectorWordCounts.contains(count) else { return false }
+    }
+
     // Until a whole record is installed the vCPU is powered off here:
     // `run` enters nothing.
     bank = nil
     bankDirty = false
     started = false
-    var input = StateReader(bytes)
-    guard input.take(1) == 1 else { return false }
-    let wasStarted = input.flag()
-    var sets: [[UInt64]] = []
-    for (_, count) in Self.contextSets { sets.append((0..<count).map { _ in input.take(8) }) }
-    guard input.finished else { return false }
-    for (index, (set, _)) in Self.contextSets.enumerated() {
-      let ok = sets[index].withUnsafeBufferPointer {
-        port.setRegisters(cpu: handle, set: set, from: $0)
-      }
-      guard ok else { return false }
+    for (index, (set, _)) in layout.fixedSets.enumerated() {
+      guard writeRegisterSet(set, words: fixed[index]) else { return false }
+    }
+    if vectorCount != 0 {
+      guard writeRegisterSet(TvmmRegisterSet.vectorUnit, words: vectorWords) else { return false }
     }
     started = wasStarted
     return true
+  }
+
+  /// The vCPU's complete context, on the thread that owns it, once it is
+  /// settled: its last `run` returned canceled, or it has never run. Nil
+  /// when the kernel refuses a set (the vCPU still owes an exit its
+  /// completion) or when a machine-sized vector surface cannot be
+  /// established exactly.
+  public func stoppedState() -> [UInt8]? {
+    if architecture == .x64 {
+      guard flushBank() else { return nil }
+      var out = StateWriter()
+      out.put(1, 1)
+      out.put(started)
+      for (set, count) in Self.contextSets {
+        guard let words = readRegisterSet(set, count: count) else { return nil }
+        append(words, to: &out)
+      }
+      return out.bytes
+    }
+    guard let layout = TvmmNativeContextLayout.architecture(architecture) else { return nil }
+    return architectureStoppedState(layout)
+  }
+
+  /// Install a context `stoppedState` produced into this vCPU, which has
+  /// not run, on the thread that owns it. False when the record is not
+  /// whole, names another architecture or machine vector shape, or the
+  /// kernel refuses part of it; the vCPU then does not run (`run` returns
+  /// nil) until a record is installed.
+  public func restoreStoppedState(_ bytes: [UInt8]) -> Bool {
+    if architecture == .x64 {
+      // Until a whole record is installed the vCPU is powered off here:
+      // `run` enters nothing.
+      bank = nil
+      bankDirty = false
+      started = false
+      var input = StateReader(bytes)
+      guard input.take(1) == 1 else { return false }
+      let wasStarted = input.flag()
+      var sets: [[UInt64]] = []
+      for (_, count) in Self.contextSets { sets.append(readWords(count, from: &input)) }
+      guard input.finished else { return false }
+      for (index, (set, _)) in Self.contextSets.enumerated() {
+        guard writeRegisterSet(set, words: sets[index]) else { return false }
+      }
+      started = wasStarted
+      return true
+    }
+    guard let layout = TvmmNativeContextLayout.architecture(architecture) else { return false }
+    return restoreArchitectureStoppedState(bytes, layout: layout)
   }
 }
 

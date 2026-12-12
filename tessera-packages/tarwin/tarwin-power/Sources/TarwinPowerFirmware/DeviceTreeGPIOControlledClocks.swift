@@ -402,6 +402,14 @@ private func scanGPIOControlledClockNodes<Tree: ByteSource>(
 
       switch mode {
       case .gpioProviders:
+        // A node whose compatible makes it a GPIO-controlled clock is
+        // never a GPIO-provider candidate here: the simple clock bindings
+        // are a closed vocabulary in which `gpio-controller` and
+        // `#gpio-cells` are additional properties, so the clock pass is
+        // where such a node fails as a malformed clock. Treating it as a
+        // provider candidate instead would report one malformed clock as
+        // malformed provider evidence it never was.
+        guard !frame.gate, !frame.mux else { continue }
         guard frame.sawGPIOController || frame.sawGPIOCells else { continue }
         guard frame.gpioController, let cells = frame.gpioCells,
           !frame.malformedGPIOController, !frame.malformedGPIOCells

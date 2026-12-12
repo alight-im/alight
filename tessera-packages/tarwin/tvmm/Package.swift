@@ -64,7 +64,9 @@ let package = Package(
         .product(name: "VirtioGuest", package: "virtio"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarbootSet", package: "tarboot"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ],
       path: "tests/TVMMTests"),
   ]

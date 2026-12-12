@@ -413,9 +413,14 @@ private func zipUsesUnixExternalAttributes(_ versionMadeBy: UInt16) -> Bool {
 /// The mount validates the end and central directory records, ZIP64 shape,
 /// entry paths, local-header placement, flag meanings, compression method
 /// and non-overlapping structural/data extents before admitting the
-/// namespace. Regular files use method 0 (stored) or 8 (raw DEFLATE) with no
-/// data descriptor; encrypted, multi-disk, sparse, patched, strong-encrypted,
-/// reserved-flag and otherwise transformed entries are damage rather than
+/// namespace. Regular files use method 0 (stored) or 8 (raw DEFLATE). A
+/// streaming data descriptor is validated exactly against the central
+/// record's CRC and sizes. Both signed and unsigned descriptors are
+/// accepted; classic streaming members carry zero local sizes and ZIP64
+/// streaming members prove their wide descriptor through the local size
+/// sentinels and zeroed ZIP64 size placeholders. Encrypted, multi-disk,
+/// sparse, patched, strong-encrypted, reserved-flag and otherwise
+/// transformed entries are damage rather than
 /// flattened into ordinary files. CRC-32 authentication is whole-file and
 /// happens before bytes or link targets of that file are served. Stored
 /// files then read directly from immutable media. Deflated files retain one
@@ -544,17 +549,18 @@ public struct ZipVolume<M: VolumeMedia>: ReadOnlyVolume {
       let commentBytes = Int(zip16(header, 32))
       let external = zip32(header, 38)
       var localOffset = UInt64(zip32(header, 42))
-      // Only deflate strength bits 1/2 and UTF-8 marker bit 11 are
-      // representation-independent metadata. Encryption, data descriptors,
+      // Only deflate strength bits 1/2, streaming-descriptor bit 3 and UTF-8
+      // marker bit 11 are representation-independent metadata. Encryption,
       // enhanced/patched compression, strong encryption, masked local values
       // and undefined/reserved flag bits change or obscure the byte contract
       // this immutable view validates, so they are damage rather than a
       // partial interpretation.
       guard zip16(header, 34) == 0, nameBytes != 0,
         versionNeeded <= 45,
-        flags & ~UInt16(0x0806) == 0,
+        flags & ~UInt16(0x080e) == 0,
         method == 0 || method == 8
       else { throw VolumeError.invalidMedia }
+      let usesDataDescriptor = flags & 0x0008 != 0
       let variableBytes = nameBytes + extraBytes + commentBytes
       guard UInt64(variableBytes) <= centralEnd - at - 46 else { throw VolumeError.invalidMedia }
       let variable = try read(at + 46, variableBytes)
@@ -630,17 +636,31 @@ public struct ZipVolume<M: VolumeMedia>: ReadOnlyVolume {
       }
 
       // Every central entry has a corresponding local header. The central
-      // record is authoritative for sizes and CRC, while the local header
-      // must agree with those facts and prove where the compressed
-      // representation starts. Because data-descriptor flag 3 is rejected,
-      // these fields are commitments rather than optional advisory copies.
+      // record is authoritative for sizes and CRC. Without descriptor flag 3
+      // the local fields are commitments of the same facts. A classic
+      // streaming member carries zero local sizes; the ZIP64 streaming form
+      // instead carries its self-describing size sentinels. The descriptor
+      // immediately after compressed data carries the commitment either way.
       guard localOffset <= length, UInt64(30) <= length - localOffset else {
         throw VolumeError.invalidMedia
       }
       let local = try read(localOffset, 30)
       guard zip32(local, 0) == 0x0403_4b50, zip16(local, 4) == versionNeeded,
-        zip16(local, 6) == flags, zip16(local, 8) == method, zip32(local, 14) == crc
+        zip16(local, 6) == flags, zip16(local, 8) == method
       else { throw VolumeError.invalidMedia }
+      let localCRC = zip32(local, 14)
+      let localCompressedField = zip32(local, 18)
+      let localUncompressedField = zip32(local, 22)
+      if usesDataDescriptor {
+        let classicZeroes = localCompressedField == 0 && localUncompressedField == 0
+        let zip64Sentinels = localCompressedField == 0xffff_ffff
+          && localUncompressedField == 0xffff_ffff
+        guard localCRC == 0, classicZeroes || zip64Sentinels else {
+          throw VolumeError.invalidMedia
+        }
+      } else {
+        guard localCRC == crc else { throw VolumeError.invalidMedia }
+      }
       let localNameBytes = Int(zip16(local, 26))
       let localExtraBytes = Int(zip16(local, 28))
       let localVariable = UInt64(localNameBytes + localExtraBytes)
@@ -649,18 +669,39 @@ public struct ZipVolume<M: VolumeMedia>: ReadOnlyVolume {
       guard localNameBytes == nameBytes,
         Array(localVariableBytes[..<localNameBytes]) == rawName
       else { throw VolumeError.invalidMedia }
+      // Local extra fields are structural bytes either way. Walk their
+      // bounds once, validate the streaming ZIP64 width evidence or, for a
+      // non-descriptor member, resolve any size sentinels in their fixed
+      // order.
+      let localExtra = Array(localVariableBytes[localNameBytes...])
       var localCompressed = UInt64(zip32(local, 18))
       var localUncompressed = UInt64(zip32(local, 22))
-      if localCompressed == 0xffff_ffff || localUncompressed == 0xffff_ffff {
-        let localExtra = Array(localVariableBytes[localNameBytes...])
-        var localExtraAt = 0
-        while localExtraAt < localExtra.count {
-          guard localExtraAt + 4 <= localExtra.count else { throw VolumeError.invalidMedia }
-          let tag = zip16(localExtra, localExtraAt)
-          let size = Int(zip16(localExtra, localExtraAt + 2))
-          localExtraAt += 4
-          guard size <= localExtra.count - localExtraAt else { throw VolumeError.invalidMedia }
-          if tag == 0x0001 {
+      var localExtraAt = 0
+      var zip64StreamingDescriptor = false
+      while localExtraAt < localExtra.count {
+        guard localExtraAt + 4 <= localExtra.count else { throw VolumeError.invalidMedia }
+        let tag = zip16(localExtra, localExtraAt)
+        let size = Int(zip16(localExtra, localExtraAt + 2))
+        localExtraAt += 4
+        guard size <= localExtra.count - localExtraAt else { throw VolumeError.invalidMedia }
+        if tag == 0x0001 {
+          if usesDataDescriptor {
+            // A streaming writer cannot rewrite the local header once the
+            // compressed length is known. The self-describing ZIP64 spelling
+            // therefore uses the two size sentinels and carries zero size
+            // placeholders in exactly the two mandatory local ZIP64 fields;
+            // their real values arrive only in the wide descriptor. Without
+            // that evidence a reader cannot know the descriptor's width while
+            // streaming, so it is not a valid ZIP64 bit-3 member here.
+            guard localCompressedField == 0xffff_ffff,
+              localUncompressedField == 0xffff_ffff,
+              size == 16,
+              zip64(localExtra, localExtraAt) == 0,
+              zip64(localExtra, localExtraAt + 8) == 0,
+              !zip64StreamingDescriptor
+            else { throw VolumeError.invalidMedia }
+            zip64StreamingDescriptor = true
+          } else if localCompressed == 0xffff_ffff || localUncompressed == 0xffff_ffff {
             var zip64At = localExtraAt
             let zip64End = localExtraAt + size
             func zip64Field() throws -> UInt64? {
@@ -678,15 +719,61 @@ public struct ZipVolume<M: VolumeMedia>: ReadOnlyVolume {
               localCompressed = value
             }
           }
-          localExtraAt += size
         }
+        localExtraAt += size
       }
-      guard localCompressed == compressed, localUncompressed == uncompressed else {
-        throw VolumeError.invalidMedia
+      if usesDataDescriptor {
+        let zip64Sentinels = localCompressedField == 0xffff_ffff
+          && localUncompressedField == 0xffff_ffff
+        guard zip64StreamingDescriptor == zip64Sentinels else { throw VolumeError.invalidMedia }
+      } else {
+        guard localCompressed == compressed, localUncompressed == uncompressed else {
+          throw VolumeError.invalidMedia
+        }
       }
       let dataOffset = localOffset + 30 + localVariable
       guard compressed <= length - dataOffset else { throw VolumeError.invalidMedia }
-      extents.append((start: localOffset, end: dataOffset + compressed))
+      let dataEnd = dataOffset + compressed
+      var memberEnd = dataEnd
+      if usesDataDescriptor {
+        // APPNOTE 4.3.9: the descriptor is byte-aligned and immediate. Its
+        // sizes are classic width unless the local record proved the
+        // self-describing ZIP64 streaming form, in which case they are eight
+        // bytes each. The signature is optional. Because an unsigned CRC can
+        // accidentally equal the signature value, prefer the explicitly
+        // signed interpretation when it validates and otherwise try the
+        // unsigned one; either way the values must be exactly the central
+        // commitments, never advisory copies or trailing guesses.
+        let probeCount = Int(min(UInt64(24), length - dataEnd))
+        let probe = try read(dataEnd, probeCount)
+        func descriptorLength(from start: Int) -> Int? {
+          let sizeWidth = zip64StreamingDescriptor ? 16 : 8
+          let needed = start + 4 + sizeWidth
+          guard needed <= probe.count, zip32(probe, start) == crc else { return nil }
+          if zip64StreamingDescriptor {
+            guard zip64(probe, start + 4) == compressed,
+              zip64(probe, start + 12) == uncompressed
+            else { return nil }
+          } else {
+            guard UInt64(zip32(probe, start + 4)) == compressed,
+              UInt64(zip32(probe, start + 8)) == uncompressed
+            else { return nil }
+          }
+          return needed
+        }
+        let descriptorBytes: Int
+        if probe.count >= 4, zip32(probe, 0) == 0x0807_4b50,
+          let signed = descriptorLength(from: 4)
+        {
+          descriptorBytes = signed
+        } else if let unsigned = descriptorLength(from: 0) {
+          descriptorBytes = unsigned
+        } else {
+          throw VolumeError.invalidMedia
+        }
+        memberEnd += UInt64(descriptorBytes)
+      }
+      extents.append((start: localOffset, end: memberEnd))
 
       var parent: UInt64 = 1
       for (partIndex, part) in parts.enumerated() {

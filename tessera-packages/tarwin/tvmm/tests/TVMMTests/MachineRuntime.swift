@@ -558,13 +558,32 @@ private final class ModelHypervisor: TvmmHypervisorPort {
   var exitRequested = false
   var calls: [String] = []
   var failSet: UInt64?
+  var integerCount = 32
+  /// Architecture context sets 4...7 when a stopped-state test models them.
+  var context: [UInt64: [UInt64]] = [:]
+  /// Nil means selector seven is not offered. A non-nil value is the exact
+  /// machine-fixed count the model reports through the probe.
+  var vectorCount: Int?
+  var vectorProbe: TvmmVectorRegisterSetProbe?
+  var failVectorRead = false
 
   func registers(cpu: UInt64, set: UInt64, into words: UnsafeMutableBufferPointer<UInt64>)
     -> Bool
   {
     calls.append("get\(set)")
-    guard set == 0, words.count == integers.count else { return false }
-    for i in words.indices { words[i] = integers[i] }
+    if set == 0 {
+      guard words.count == integerCount else { return false }
+      for i in words.indices { words[i] = integers[i] }
+      return true
+    }
+    if set == 1 {
+      guard words.count == program.count else { return false }
+      for i in words.indices { words[i] = program[i] }
+      return true
+    }
+    guard set != 7 || !failVectorRead, let state = context[set], words.count == state.count
+    else { return false }
+    for i in words.indices { words[i] = state[i] }
     return true
   }
 
@@ -573,7 +592,7 @@ private final class ModelHypervisor: TvmmHypervisorPort {
     if failSet == set { return false }
     switch set {
     case 0:
-      guard words.count == integers.count else { return false }
+      guard words.count == integerCount else { return false }
       integers = Array(words)
     case 1:
       guard words.count == 2 else { return false }
@@ -583,9 +602,19 @@ private final class ModelHypervisor: TvmmHypervisorPort {
     case 2:
       guard words.count == 1, pendingLoad else { return false }
       suppliedLoad = words[0]
-    default: return false
+    default:
+      guard let state = context[set], words.count == state.count else { return false }
+      context[set] = Array(words)
     }
     return true
+  }
+
+  func vectorRegisterSetWordCount(
+    cpu: UInt64, architecture: MachineCpuArchitecture
+  ) -> TvmmVectorRegisterSetProbe {
+    if let vectorProbe { return vectorProbe }
+    if let vectorCount { return .count(vectorCount) }
+    return .unsupported
   }
 
   func run(cpu: UInt64, exit words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
@@ -745,6 +774,205 @@ private func wire(
   // CPU_ON after CPU_OFF abandons the access the CPU was stopped on.
   #expect(cpu.start(entry: 0x8030_0000, context: 0))
   #expect(cpu.run()?.reason == .wait && hv.loadsDelivered.isEmpty)
+}
+
+private func nativeContextLayout(
+  _ architecture: MachineCpuArchitecture
+) -> TvmmNativeContextLayout.Architecture {
+  guard let layout = TvmmNativeContextLayout.architecture(architecture) else {
+    fatalError("test requires an architecture context layout")
+  }
+  return layout
+}
+
+private func installNativeContext(
+  _ hv: ModelHypervisor, _ architecture: MachineCpuArchitecture,
+  vectorWords: Int? = nil
+) -> TvmmNativeContextLayout.Architecture {
+  let layout = nativeContextLayout(architecture)
+  hv.integerCount = 32
+  hv.integers = (0..<32).map { 0x1000 + UInt64($0) }
+  hv.program = [0x4000_0000, 0x3c5]
+  hv.context.removeAll()
+  for (set, count) in layout.fixedSets where set >= 4 {
+    hv.context[set] = (0..<count).map { set << 56 | UInt64($0) }
+  }
+  if let vectorWords {
+    hv.vectorCount = vectorWords
+    hv.context[TvmmRegisterSet.vectorUnit] = (0..<vectorWords).map {
+      0x7700_0000_0000_0000 | UInt64($0)
+    }
+  }
+  return layout
+}
+
+private func nativeRecordVectorCount(_ record: [UInt8]) -> UInt64 {
+  guard record.count >= 8 else { return .max }
+  return UInt64(record[4]) | UInt64(record[5]) << 8 | UInt64(record[6]) << 16
+    | UInt64(record[7]) << 24
+}
+
+private func zeroNativeContext(_ hv: ModelHypervisor) {
+  for index in hv.integers.indices { hv.integers[index] = 0 }
+  hv.program = [0, 0]
+  for set in Array(hv.context.keys) {
+    guard let count = hv.context[set]?.count else { continue }
+    hv.context[set] = [UInt64](repeating: 0, count: count)
+  }
+}
+
+@Test func aarch64NativeStoppedStateRoundTripsFixedContextWithoutScalableVector() throws {
+  let hv = ModelHypervisor()
+  let layout = installNativeContext(hv, .aarch64)
+  let cpu = TvmmNativeCpu(architecture: .aarch64, handle: 40, index: 0, port: hv)
+  #expect(cpu.prepareInitialBoot(entry: 0x4008_0000, state: .aarch64(x0: 0x4800_0000), system: nil))
+
+  let record = try #require(cpu.stoppedState())
+  let fixedWords = layout.fixedSets.reduce(0) { $0 + $1.words }
+  #expect(record.count == 8 + fixedWords * 8)
+  #expect(record[0] == 2 && record[1] == 1 && record[2] == 0 && record[3] == 0)
+  #expect(nativeRecordVectorCount(record) == 0)
+
+  zeroNativeContext(hv)
+  #expect(cpu.restoreStoppedState(record))
+  #expect(cpu.stoppedState() == record)
+  #expect(cpu.integerRegister(0) == 0x4800_0000)
+}
+
+@Test func rv64NativeStoppedStateRoundTripsMachineSizedVectorUnit() throws {
+  let hv = ModelHypervisor()
+  let probeLayout = nativeContextLayout(.rv64)
+  let vectorWords = try #require(probeLayout.vectorWordCounts.first)
+  let layout = installNativeContext(hv, .rv64, vectorWords: vectorWords)
+  let cpu = TvmmNativeCpu(architecture: .rv64, handle: 41, index: 0, port: hv)
+  #expect(cpu.prepareInitialBoot(entry: 0x8020_0000, state: .rv64(a0: 0, a1: 0x8700_0000), system: nil))
+
+  let record = try #require(cpu.stoppedState())
+  let fixedWords = layout.fixedSets.reduce(0) { $0 + $1.words }
+  #expect(record.count == 8 + (fixedWords + vectorWords) * 8)
+  #expect(record[0] == 3 && record[1] == 1)
+  #expect(nativeRecordVectorCount(record) == UInt64(vectorWords))
+
+  zeroNativeContext(hv)
+  #expect(cpu.restoreStoppedState(record))
+  #expect(cpu.stoppedState() == record)
+  #expect(cpu.integerRegister(11) == 0x8700_0000)
+  #expect(hv.context[TvmmRegisterSet.vectorUnit]?.last == 0x7700_0000_0000_0000 | UInt64(vectorWords - 1))
+}
+
+@Test func aarch64NativeStoppedStateRoundTripsOnlyScalableVectorCounts() throws {
+  let hv = ModelHypervisor()
+  let probeLayout = nativeContextLayout(.aarch64)
+  let vectorWords = try #require(probeLayout.vectorWordCounts.first)
+  let layout = installNativeContext(hv, .aarch64, vectorWords: vectorWords)
+  let cpu = TvmmNativeCpu(architecture: .aarch64, handle: 46, index: 0, port: hv)
+
+  let record = try #require(cpu.stoppedState())
+  let fixedWords = layout.fixedSets.reduce(0) { $0 + $1.words }
+  #expect(record.count == 8 + (fixedWords + vectorWords) * 8)
+  #expect(record[0] == 2 && nativeRecordVectorCount(record) == UInt64(vectorWords))
+  zeroNativeContext(hv)
+  #expect(cpu.restoreStoppedState(record))
+  #expect(cpu.stoppedState() == record)
+
+  // Selector seven is architecture-specific: an rv64 VLEN-derived count is
+  // not an aarch64 scalable-vector surface even when both are small.
+  let rvOnlyCount = try #require(nativeContextLayout(.rv64).vectorWordCounts.first)
+  #expect(!layout.vectorWordCounts.contains(rvOnlyCount))
+  hv.vectorProbe = .count(rvOnlyCount)
+  #expect(cpu.stoppedState() == nil)
+  #expect(!cpu.restoreStoppedState(record))
+}
+
+@Test func nativeStoppedStateRefusesWrongArchitectureAndVectorShape() throws {
+  let rvHv = ModelHypervisor()
+  let rvLayout = nativeContextLayout(.rv64)
+  let vectorWords = try #require(rvLayout.vectorWordCounts.first)
+  _ = installNativeContext(rvHv, .rv64, vectorWords: vectorWords)
+  let rv = TvmmNativeCpu(architecture: .rv64, handle: 42, index: 0, port: rvHv)
+  let rvRecord = try #require(rv.stoppedState())
+
+  let armHv = ModelHypervisor()
+  _ = installNativeContext(armHv, .aarch64)
+  let arm = TvmmNativeCpu(architecture: .aarch64, handle: 43, index: 0, port: armHv)
+  let armRecord = try #require(arm.stoppedState())
+  #expect(!arm.restoreStoppedState(rvRecord))
+  #expect(!rv.restoreStoppedState(armRecord))
+
+  // Reserved header bytes, impossible vector counts, trailing bytes and a
+  // machine whose vector evidence differs are all foreign shapes.
+  var reserved = rvRecord
+  reserved[2] = 1
+  #expect(!rv.restoreStoppedState(reserved))
+  var flag = rvRecord
+  flag[1] = 2
+  #expect(!rv.restoreStoppedState(flag))
+  var count = rvRecord
+  count[4] = 1
+  #expect(!rv.restoreStoppedState(count))
+  #expect(!rv.restoreStoppedState(rvRecord + [0]))
+  #expect(!rv.restoreStoppedState(Array(rvRecord.dropLast())))
+
+  let wider = try #require(rvLayout.vectorWordCounts.dropFirst().first)
+  rvHv.vectorCount = wider
+  rvHv.context[TvmmRegisterSet.vectorUnit] = [UInt64](repeating: 0, count: wider)
+  #expect(!rv.restoreStoppedState(rvRecord))
+  rvHv.vectorCount = nil
+  rvHv.context[TvmmRegisterSet.vectorUnit] = [UInt64](repeating: 0, count: vectorWords)
+  #expect(!rv.restoreStoppedState(rvRecord))
+}
+
+@Test func nativeStoppedStateFailsClosedWhenVectorEvidenceOrDataIsUnavailable() {
+  let hv = ModelHypervisor()
+  let layout = installNativeContext(hv, .rv64, vectorWords: 68)
+  let cpu = TvmmNativeCpu(architecture: .rv64, handle: 44, index: 0, port: hv)
+  #expect(layout.vectorWordCounts.contains(68))
+
+  hv.vectorProbe = .unavailable
+  #expect(cpu.stoppedState() == nil)
+
+  hv.vectorProbe = nil
+  hv.failVectorRead = true
+  #expect(cpu.stoppedState() == nil)
+  hv.failVectorRead = false
+  #expect(cpu.stoppedState() != nil)
+
+  hv.vectorProbe = .count(4)
+  #expect(cpu.stoppedState() == nil)
+
+  // rv64.base includes RVV: a backing without selector seven cannot produce
+  // a complete rv64 stopped state at all.
+  hv.vectorProbe = .unsupported
+  #expect(cpu.stoppedState() == nil)
+
+  // Restore proves the machine shape before moving any register state: even
+  // a well-formed record is refused while the evidence cannot be established.
+  hv.vectorProbe = nil
+  guard let record = cpu.stoppedState() else { fatalError("test capture must exist") }
+  hv.vectorProbe = .unavailable
+  #expect(!cpu.restoreStoppedState(record))
+}
+
+@Test func x64NativeStoppedStateKeepsRevisionOneWireFormat() throws {
+  let hv = ModelHypervisor()
+  hv.integerCount = 16
+  hv.integers = (0..<16).map { 0x2000 + UInt64($0) }
+  hv.program = [0xffff_8000, 2]
+  hv.context = [
+    TvmmRegisterSet.system: (0..<24).map { 0x3000 + UInt64($0) },
+    TvmmRegisterSet.interruptController: (0..<36).map { 0x5000 + UInt64($0) },
+    TvmmRegisterSet.vector: (0..<512).map { 0x6000 + UInt64($0) },
+    TvmmRegisterSet.extended: (0..<24).map { 0x4000 + UInt64($0) },
+  ]
+  let cpu = TvmmNativeCpu(architecture: .x64, handle: 45, index: 0, port: hv)
+  let record = try #require(cpu.stoppedState())
+  #expect(record.count == 2 + (24 + 16 + 2 + 36 + 512 + 24) * 8)
+  #expect(record[0] == 1 && record[1] == 0)
+  #expect(record[2] == 0)
+
+  zeroNativeContext(hv)
+  #expect(cpu.restoreStoppedState(record))
+  #expect(cpu.stoppedState() == record)
 }
 
 @Test func cpuLoopRunsARealMachineOverTheNativeBackend() throws {

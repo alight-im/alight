@@ -39,6 +39,8 @@ private struct ZipTestEntry {
   var madeBy: UInt16 = (3 << 8) | 20
   var versionNeeded: UInt16 = 20
   var rawName: [UInt8]? = nil
+  var dataDescriptor = false
+  var signedDataDescriptor = true
 }
 
 private func makeZip(entries: [ZipTestEntry]) -> [UInt8] {
@@ -55,13 +57,19 @@ private func makeZip(entries: [ZipTestEntry]) -> [UInt8] {
     append16(UInt32(entry.method), to: &archive)
     append16(0, to: &archive)
     append16(0, to: &archive)
-    append32(crc, to: &archive)
-    append32(UInt32(compressed.count), to: &archive)
-    append32(UInt32(entry.data.count), to: &archive)
+    append32(entry.dataDescriptor ? 0 : crc, to: &archive)
+    append32(entry.dataDescriptor ? 0 : UInt32(compressed.count), to: &archive)
+    append32(entry.dataDescriptor ? 0 : UInt32(entry.data.count), to: &archive)
     append16(UInt32(name.count), to: &archive)
     append16(0, to: &archive)
     archive += name
     archive += compressed
+    if entry.dataDescriptor {
+      if entry.signedDataDescriptor { append32(0x0807_4b50, to: &archive) }
+      append32(crc, to: &archive)
+      append32(UInt32(compressed.count), to: &archive)
+      append32(UInt32(entry.data.count), to: &archive)
+    }
 
     append32(0x0201_4b50, to: &central)
     append16(UInt32(entry.madeBy), to: &central)
@@ -163,6 +171,101 @@ private func makeCanonicalZip64(entries: [(name: String, data: [UInt8])]) -> [UI
   append32(0, to: &archive)
   append64(UInt64(entries.count), to: &archive)
   append64(UInt64(entries.count), to: &archive)
+  append64(centralBytes, to: &archive)
+  append64(centralOffset, to: &archive)
+  append32(0x0706_4b50, to: &archive)
+  append32(0, to: &archive)
+  append64(zip64Offset, to: &archive)
+  append32(1, to: &archive)
+  append32(0x0605_4b50, to: &archive)
+  append16(0, to: &archive)
+  append16(0, to: &archive)
+  append16(0xffff, to: &archive)
+  append16(0xffff, to: &archive)
+  append32(0xffff_ffff, to: &archive)
+  append32(0xffff_ffff, to: &archive)
+  append16(0, to: &archive)
+  return archive
+}
+
+/// One ZIP64 streaming member. The local CRC is zero and the two classic
+/// size fields carry their ZIP64 sentinels; the local ZIP64 extra field
+/// carries the two zero width placeholders common streaming writers emit,
+/// while the signed or unsigned descriptor after the data carries the central
+/// record's exact 64-bit sizes.
+private func makeDescriptorZip64(
+  name: String, data: [UInt8], compressed: [UInt8]? = nil, method: UInt16 = 0,
+  signedDescriptor: Bool = true
+) -> [UInt8] {
+  var archive: [UInt8] = []
+  var central: [UInt8] = []
+  let nameBytes = Array(name.utf8)
+  let compressedBytes = compressed ?? data
+  let size = UInt64(data.count)
+  let compressedSize = UInt64(compressedBytes.count)
+  let crc = zipTestCRC32(data)
+  let offset = UInt64(archive.count)
+  let flags: UInt16 = 0x0808
+
+  append32(0x0403_4b50, to: &archive)
+  append16(45, to: &archive)
+  append16(UInt32(flags), to: &archive)
+  append16(UInt32(method), to: &archive)
+  append16(0, to: &archive)
+  append16(33, to: &archive)
+  append32(0, to: &archive)
+  append32(0xffff_ffff, to: &archive)
+  append32(0xffff_ffff, to: &archive)
+  append16(UInt32(nameBytes.count), to: &archive)
+  append16(20, to: &archive)
+  archive += nameBytes
+  append16(1, to: &archive)
+  append16(16, to: &archive)
+  append64(0, to: &archive)
+  append64(0, to: &archive)
+  archive += compressedBytes
+  if signedDescriptor { append32(0x0807_4b50, to: &archive) }
+  append32(crc, to: &archive)
+  append64(compressedSize, to: &archive)
+  append64(size, to: &archive)
+
+  append32(0x0201_4b50, to: &central)
+  append16(45, to: &central)
+  append16(45, to: &central)
+  append16(UInt32(flags), to: &central)
+  append16(UInt32(method), to: &central)
+  append16(0, to: &central)
+  append16(33, to: &central)
+  append32(crc, to: &central)
+  append32(0xffff_ffff, to: &central)
+  append32(0xffff_ffff, to: &central)
+  append16(UInt32(nameBytes.count), to: &central)
+  append16(28, to: &central)
+  append16(0, to: &central)
+  append16(0, to: &central)
+  append16(0, to: &central)
+  append16(0, to: &central)
+  append32(0, to: &central)
+  append32(0xffff_ffff, to: &central)
+  central += nameBytes
+  append16(1, to: &central)
+  append16(24, to: &central)
+  append64(size, to: &central)
+  append64(compressedSize, to: &central)
+  append64(offset, to: &central)
+
+  let centralOffset = UInt64(archive.count)
+  let centralBytes = UInt64(central.count)
+  archive += central
+  let zip64Offset = UInt64(archive.count)
+  append32(0x0606_4b50, to: &archive)
+  append64(44, to: &archive)
+  append16(45, to: &archive)
+  append16(45, to: &archive)
+  append32(0, to: &archive)
+  append32(0, to: &archive)
+  append64(1, to: &archive)
+  append64(1, to: &archive)
   append64(centralBytes, to: &archive)
   append64(centralOffset, to: &archive)
   append32(0x0706_4b50, to: &archive)
@@ -500,6 +603,163 @@ final class ZipTests: XCTestCase {
     XCTAssertEqual(try volume.bytes(node: file, offset: 0, count: 100), payload)
   }
 
+  /// Streaming writers use bit 3 when the local header cannot be rewritten.
+  /// The descriptor is not an obscure transformation: its signed and unsigned
+  /// classic-width spellings both authenticate exactly against the central
+  /// record and the member reads through the production volume.
+  func testSignedAndUnsignedClassicDataDescriptors() throws {
+    let payload = (0..<2197).map { UInt8(truncatingIfNeeded: $0 * 29 + 11) }
+    for signed in [true, false] {
+      let image = makeZip(entries: [
+        ZipTestEntry(
+          name: "streamed", data: payload, flags: 0x0808,
+          dataDescriptor: true, signedDataDescriptor: signed)
+      ])
+      let volume = try ZipVolume(Media(data: image))
+      let file = try volume.lookup(parent: volume.root, name: Array("streamed".utf8))
+      XCTAssertEqual(try volume.bytes(node: file, offset: 997, count: 600), Array(payload[997..<1597]))
+      XCTAssertEqual(try volume.bytes(node: file, offset: UInt64(payload.count - 7), count: 20), Array(payload.suffix(7)))
+    }
+  }
+
+  /// Python's zipfile chooses the signed descriptor spelling when its output
+  /// object is honestly unseekable. This is independent implementation
+  /// evidence for deflated, stored and small forced-ZIP64 members — the last
+  /// carries ZIP64 information only in its local record — not a hand-made
+  /// positive fixture sharing the production parser's assumptions.
+  func testIndependentPythonUnseekableZipDataDescriptors() throws {
+    guard let python = executableOnSearchPath("python3") else {
+      throw XCTSkip("python3 required for independent zip fixture")
+    }
+    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let script = temporary.appendingPathComponent("make-streamed-zip.py")
+    let archivePath = temporary.appendingPathComponent("streamed.zip")
+    try """
+      import sys
+      import zipfile
+
+      class Stream:
+          def __init__(self, path):
+              self.file = open(path, 'wb')
+          def write(self, data):
+              return self.file.write(data)
+          def tell(self):
+              return self.file.tell()
+          def flush(self):
+              self.file.flush()
+          def seekable(self):
+              return False
+          def close(self):
+              self.file.close()
+
+      compressed = (bytes(range(256)) * 9) + (b'streaming' * 211)
+      stored = bytes((i * 23 + 5) % 256 for i in range(1431))
+      zip64_payload = (bytes(range(251)) * 8) + b'zip64-descriptor'
+      stream = Stream(sys.argv[1])
+      with zipfile.ZipFile(stream, 'w') as archive:
+          archive.writestr('compressed', compressed, compress_type=zipfile.ZIP_DEFLATED)
+          archive.writestr('stored', stored, compress_type=zipfile.ZIP_STORED)
+          info = zipfile.ZipInfo('pythonzip64')
+          with archive.open(info, 'w', force_zip64=True) as member:
+              member.write(zip64_payload)
+      """.write(to: script, atomically: true, encoding: .utf8)
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: python)
+    process.arguments = [script.path, archivePath.path]
+    try process.run()
+    process.waitUntilExit()
+    XCTAssertEqual(process.terminationStatus, 0)
+    let image = Array(try Data(contentsOf: archivePath))
+    XCTAssertNotEqual(image[6] & 0x08, 0)
+    let volume = try ZipVolume(Media(data: image))
+    let compressedData = repeated((0...255).map { UInt8($0) }, times: 9)
+      + repeated(Array("streaming".utf8), times: 211)
+    let storedData = (0..<1431).map { UInt8(($0 * 23 + 5) % 256) }
+    let zip64Data = repeated((0...251).map { UInt8($0) }, times: 8)
+      + Array("zip64-descriptor".utf8)
+    let compressed = try volume.lookup(parent: volume.root, name: Array("compressed".utf8))
+    let stored = try volume.lookup(parent: volume.root, name: Array("stored".utf8))
+    let pythonZip64 = try volume.lookup(parent: volume.root, name: Array("pythonzip64".utf8))
+    XCTAssertEqual(try volume.bytes(node: compressed, offset: 511, count: 1000), Array(compressedData[511..<1511]))
+    XCTAssertEqual(try volume.bytes(node: stored, offset: 431, count: 1000), Array(storedData[431...]))
+    XCTAssertEqual(try volume.bytes(node: pythonZip64, offset: 501, count: 1000), Array(zip64Data[501..<1501]))
+  }
+
+  /// ZIP64 streaming members use eight-byte descriptor sizes even for a small
+  /// file. The width is self-describing through the local size sentinels and
+  /// zeroed ZIP64 size placeholders because the writer cannot rewrite them.
+  /// Both signature spellings mount, while the local CRC remains the required
+  /// zero commitment rather than a second copy of the checksum.
+  func testZip64DataDescriptorWidths() throws {
+    let payload = (0..<1801).map { UInt8(truncatingIfNeeded: $0 * 13 + 7) }
+    for signed in [true, false] {
+      let image = makeDescriptorZip64(
+        name: "zip64-stream", data: payload, signedDescriptor: signed)
+      let volume = try ZipVolume(Media(data: image))
+      let file = try volume.lookup(parent: volume.root, name: Array("zip64-stream".utf8))
+      XCTAssertEqual(try volume.bytes(node: file, offset: 1001, count: 700), Array(payload[1001..<1701]))
+    }
+  }
+
+  /// A descriptor is part of the member's structural extent. A wrong CRC or
+  /// size, a truncated record, or nonzero local bit-3 fields all reject the
+  /// mount; the parser never falls back to central values as though the
+  /// descriptor were decorative padding.
+  func testMalformedDataDescriptorsRejectMount() throws {
+    let payload = Array("descriptor commitment".utf8)
+    let image = makeZip(entries: [
+      ZipTestEntry(
+        name: "file", data: payload, flags: 0x0808,
+        dataDescriptor: true, signedDataDescriptor: true)
+    ])
+    let descriptor = 30 + 4 + payload.count
+    XCTAssertEqual(Array(image[descriptor..<(descriptor + 4)]), [0x50, 0x4b, 0x07, 0x08])
+
+    var badCRC = image
+    badCRC[descriptor + 4] ^= 1
+    XCTAssertThrowsError(try ZipVolume(Media(data: badCRC))) {
+      XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+
+    var badSize = image
+    badSize[descriptor + 8] ^= 1
+    XCTAssertThrowsError(try ZipVolume(Media(data: badSize))) {
+      XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+
+    var truncated = image
+    truncated.removeSubrange((descriptor + 8)..<(descriptor + 16))
+    let endRecord = truncated.count - 22
+    let shiftedCentral = UInt32(descriptor + 8)
+    for byte in 0..<4 {
+      truncated[endRecord + 16 + byte] = UInt8(truncatingIfNeeded: shiftedCentral >> (byte * 8))
+    }
+    XCTAssertThrowsError(try ZipVolume(Media(data: truncated))) {
+      XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+
+    var nonzeroLocal = image
+    nonzeroLocal[14] = 1
+    XCTAssertThrowsError(try ZipVolume(Media(data: nonzeroLocal))) {
+      XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+
+    let zip64 = makeDescriptorZip64(name: "zip64-stream", data: payload)
+    var classicWithZip64Extra = zip64
+    for index in 18..<26 { classicWithZip64Extra[index] = 0 }
+    XCTAssertThrowsError(try ZipVolume(Media(data: classicWithZip64Extra))) {
+      XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+
+    var nonzeroZip64Placeholder = zip64
+    nonzeroZip64Placeholder[30 + Array("zip64-stream".utf8).count + 4] = 1
+    XCTAssertThrowsError(try ZipVolume(Media(data: nonzeroZip64Placeholder))) {
+      XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+  }
+
   /// Unsupported ZIP transformations are damage to this immutable view, not
   /// ordinary files with approximate bytes. Structural commitments must also
   /// agree: no missing ZIP64 replacement fields, local/central version skew,
@@ -507,7 +767,6 @@ final class ZipTests: XCTestCase {
   func testUnsupportedTransformAndStructuralDamageRejectMount() throws {
     for entry in [
       ZipTestEntry(name: "encrypted", data: [1], flags: 0x0801),
-      ZipTestEntry(name: "descriptor", data: [1], flags: 0x0808),
       ZipTestEntry(name: "reserved", data: [1], flags: 0x0810),
       ZipTestEntry(name: "method", data: [1], method: 9),
       ZipTestEntry(name: "future", data: [1], versionNeeded: 46),

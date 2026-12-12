@@ -108,7 +108,39 @@ all, so the port carries their whole fixed wake-cause vocabulary in the
 sleep-status register's exact layout (PW-255): WAK_STS is bit seven of the
 byte, sticky write-one-to-clear with every other bit reserved, and which
 event caused the wake is read back through the interrupt controller's own
-evidence rather than fixed event bits.
+evidence rather than fixed event bits. The resume side mirrors the
+preparation as `x64ReadACPIWakeCauses` (PW-256): the logical PM1 status
+word is read through both partitions with the same
+unreadable-partition-is-no-evidence rule as the runtime reads and decoded
+into the exact bit-level cause, then the fixed GPE blocks are scanned for
+armed-and-pending events in ascending order. The readback clears nothing —
+which sticky bits are cleared and when belongs to the dispatch path that
+consumes them, because a bit cleared before its cause is consumed is a
+lost wake — and disarming the wake set afterwards is the same total
+arming primitive with an all-false policy rather than a separate
+mechanism. Between preparation and readback stands the entry write
+itself (PW-257). The legacy half is exactly the power-off primitive's
+ordered PM1a-before-PM1b sequence, because ACPI's SLP_TYP+SLP_EN write
+is one mechanism serving S1 through S5: the sleeping-state use reuses
+the validated evidence under the `X64ACPILegacySleepEntry` name rather
+than duplicating one exact validation, and
+`x64WriteACPILegacySleepEntry` names the contract where composition
+uses it. The hardware-reduced half is new evidence and arithmetic:
+`X64ACPIHardwareReducedSleepEntry` pairs the control write with the
+status register because a sleeping state entered without its WAK_STS
+readback is a transition whose outcome can never be known, the sleep
+type is validated at construction rather than at the point of no
+return, and `x64WriteACPIHardwareReducedSleepEntry` issues the exact
+one-byte control value. Either write's issued answer is evidence of
+the request alone — a platform can refuse the state or wake instantly
+on a pending armed event — so `X64ACPISleepOutcome` classifies one
+resumed execution from the same status readback the wake-cause decode
+consumes: a set WAK_STS is positive evidence of the whole sleep-wake
+cycle, a clear one is the conservative not-slept reading under which
+platform refusal and unimplemented firmware bits are indistinguishable,
+and an unreadable register is no evidence either way. Which sleeping
+state a suspend enters, `_PTS`/`_TTS`/`_WAK` invocation and the resume
+path itself remain the machine's.
 
 `fixedAcpiPCCSubspaces` decodes the Platform Communications Channel Table that a performance register in ACPI's platform-communications-channel space indexes (PW-235, PW-236). It validates the table signature, length, checksum, reserved bytes and global reserved flag bits before any entry is read, validates all six subspace types completely before the first row is published into caller-pinned storage, and preserves every immutable fact exactly: shared-memory base and length, doorbell register with its preserve/write masks, nominal latency, maximum periodic access rate in commands per minute, minimum turnaround, the type 1-4 platform interrupt and its polarity/mode flags, and the acknowledgement, command-complete, command-update and error-status registers of the extended and hardware-register forms, including the type 5 layout whose completion and error registers precede its timing fields. Validation follows each type's exact contract: type 0-2 memory must continue beyond its eight-byte header, type 3/4 memory must be at least its sixteen-byte header, type 5 memory may be absent (with its base ignored) or must at least hold its signature, types 1-4 may use functional fixed hardware while types 0 and 5 may not, type 1 does not support level-triggered interrupts, extended acknowledgement is mandatory exactly when a live level-triggered interrupt needs it, extended completion masks must name evidence, type 5 must be version one, and a responder's doorbell alone may be an all-zero GAS. At most 256 rows are valid. Entries longer than their type's canonical form keep their exact stated length, and the validated row count bounds the subspace index a PCC-space register may name.
 
