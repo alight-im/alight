@@ -897,7 +897,11 @@ public func decodePageTableEntry(
 /// authority for the backing-page role even though ordinary stores cannot use
 /// the mapping. Such control-flow memory also has an exact owner: user control
 /// stacks only ordinary anonymous backing and kernel control stacks only
-/// kernel-data backing.
+/// kernel-data backing. AArch64 tagged normal memory likewise has exact
+/// backing ownership: user translations carry the tagged-memory contract of
+/// ordinary anonymous backing, while kernel translations carry it for kernel
+/// data only. Supervisor device memory on x64 and rv64 is also bound to the
+/// constructors' non-global hot-plug lifetime.
 public func pageTableEntryWriteAllowed(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace,
@@ -1055,6 +1059,29 @@ public func pageTableEntryWriteAllowed(
       case .rv64: deviceAttribute = 2
       }
       guard leaf.memoryAttribute == deviceAttribute else { return false }
+      // x64 and rv64 publish supervisor device mappings explicitly without
+      // the global bit: hot-plug and remapping must not leave a device frame
+      // reachable through a stale translation after the root that authorized
+      // it is gone. The bit is therefore ownership evidence here, not a
+      // generic kernel-global composition choice. aarch64 has the opposite
+      // exact split already enforced above: every user leaf is ASID-tagged
+      // and every shared kernel-half leaf is global.
+      if !user && (architecture == .x64 || architecture == .rv64) {
+        guard !leaf.global else { return false }
+      }
+    }
+    // AArch64 tagged normal memory is not merely another cache-policy
+    // spelling. It carries allocation-tag ownership: user translations use it
+    // only for the anonymous/clone frames a process class publishes as tagged
+    // memory, and kernel translations use it for kernel data such as the
+    // tagged heap's direct-map backing. Guest RAM, device memory, immutable
+    // code and protected control memory have no such tag-owner pairing in
+    // Tarwin's translation constructors. The immutable roles are already
+    // confined to write-back memory below; this rule gives the ordinary-data
+    // side the same exact backing boundary rather than letting a foreign word
+    // attach tag side effects to memory whose owner never published them.
+    if architecture == .aarch64 && leaf.memoryAttribute == 4 {
+      guard role == (user ? PageRole.anonymous : PageRole.kernelData) else { return false }
     }
     // Immutable code, protected control data and translation tables are
     // ordinary write-back memory on every architecture. The hardware access

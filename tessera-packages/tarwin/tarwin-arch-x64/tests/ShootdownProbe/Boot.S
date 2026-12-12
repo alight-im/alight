@@ -267,6 +267,14 @@ probe_note_pcids:
     lea pcid_message(%rip), %rdi
     jmp probe_write
 
+/* void probe_note_invlpgb(void): say on COM1 that broadcast invalidation ran. */
+.balign 16
+.globl probe_note_invlpgb
+probe_note_invlpgb:
+    endbr64
+    lea invlpgb_message(%rip), %rdi
+    jmp probe_write
+
 /* Accesses that may fault.  Each returns 1 when the access completed and 0
  * when it raised an exception.  `slot` is the calling CPU's recovery word:
  * the access leaves its recovery address there, and the page-fault path in
@@ -338,6 +346,7 @@ probe_stack_pointer:
 .section .rodata,"a",@progbits
 pass_message: .asciz "X64-SHOOTDOWN\n"
 pcid_message: .asciz "X64-SHOOTDOWN-PCIDS\n"
+invlpgb_message: .asciz "X64-SHOOTDOWN-INVLPGB\n"
 no_avx_message: .asciz "X64-SHOOTDOWN-NO-AVX\n"
 hex_digits: .ascii "0123456789abcdef"
 .balign 8

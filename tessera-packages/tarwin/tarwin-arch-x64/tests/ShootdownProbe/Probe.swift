@@ -1,12 +1,14 @@
 // A small two-CPU kernel that proves Tarwin's x64 cross-CPU translation
 // invalidation (Tarwin section 18.3) on QEMU.
 //
-// x64 has no instruction that reaches another CPU's cached translations
-// (INVLPGB aside, which no processor this runs on has), so an edit of live
-// tables is complete only when every CPU that may hold the translation has
-// run the invalidation itself: the editing CPU posts a kcore remote call
-// (KC-024), sends the remote-call IPI and waits for the call to finish
-// (`x64SendShootdown`, `x64ServeShootdown`).
+// Most x64 processors have no instruction that reaches another CPU's cached
+// translations, so an edit of live tables is complete only when every CPU
+// that may hold the translation has run the invalidation itself: the editing
+// CPU posts a kcore remote call (KC-024), sends the remote-call IPI and waits
+// for the call to finish (`x64SendShootdown`, `x64ServeShootdown`). Where
+// CPUID reports INVLPGB and TLBSYNC, the probe also edits behind CPU 1's
+// back and completes the same invalidation through `x64BroadcastShootdown`
+// without posting that remote call.
 //
 // The kernel root, a direct map and two user roots are built with the
 // package's table writers; both CPUs run the first user root, under one
@@ -22,15 +24,19 @@
 // 3. two pages changed behind CPU 1's back are both current after one
 //    shootdown that names the two, and after one for the whole address
 //    space;
-// 4. a permission downgrade makes CPU 1's next store fault on protection;
-// 5. an unmap makes CPU 1's next access fault on a missing translation;
-// 6. a map from not-present is one store and no IPI;
+// 4. on a CPU with INVLPGB and TLBSYNC, the page-list, whole-address-space
+//    and everything forms of `x64BroadcastShootdown` reach CPU 1 with no
+//    remote-call IPI, both with an architectural stride and split into one
+//    INVLPGB per address where the stride has no architectural form;
+// 5. a permission downgrade makes CPU 1's next store fault on protection;
+// 6. an unmap makes CPU 1's next access fault on a missing translation;
+// 7. a map from not-present is one store and no IPI;
 // With PCIDs:
 //
-// 7. an edit made while CPU 1 runs another address space reaches the
+// 8. an edit made while CPU 1 runs another address space reaches the
 //    translations it keeps under the first one's PCID with INVPCID, so its
 //    switch back keeps the PCID and reads the new frame;
-// 8. the same on a CPU treated as having no INVPCID is left to the switch:
+// 9. the same on a CPU treated as having no INVPCID is left to the switch:
 //    the CPU does not acknowledge the edit, and switching back drops the
 //    PCID.
 //
@@ -65,6 +71,7 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_image_end_address") func imageEnd() -> UInt64
 @_extern(c, "probe_stack_pointer") func stackPointer() -> UInt64
 @_extern(c, "probe_note_pcids") func notePCIDs()
+@_extern(c, "probe_note_invlpgb") func noteInvlpgb()
 @_extern(c, "probe_try_read") func tryRead(
   _ address: UInt64, _ out: UnsafeMutablePointer<UInt64>, _ slot: UInt64
 ) -> UInt64
@@ -103,6 +110,7 @@ func mark(_ index: UInt64) -> UInt64 { (0x41 + index) &* 0x0101_0101_0101_0101 }
 let userVA: UInt64 = 0x1_0000_0000
 let page0 = userVA
 let page1 = userVA + 4096
+let page2 = userVA + 8192
 
 /// The remote-call routine word of a shootdown.
 let shootdownRoutine: UInt64 = 1
@@ -235,6 +243,13 @@ func hasPCIDs(_ cpu: UInt64) -> Bool {
 }
 func hasInvpcid(_ cpu: UInt64) -> Bool {
   x64InvpcidSupported(cpuid7EBX: cpuid(cpu, leaf: 7, register: 1))
+}
+func hasInvlpgb(_ cpu: UInt64) -> Bool {
+  guard cpuid(cpu, leaf: 0x8000_0000, register: 0) >= 0x8000_0008 else { return false }
+  return x64InvlpgbSupported(cpuid80000008EBX: cpuid(cpu, leaf: 0x8000_0008, register: 1))
+}
+func invlpgbMaximumPages(_ cpu: UInt64) -> UInt32 {
+  x64InvlpgbMaximumPages(cpuid80000008EDX: cpuid(cpu, leaf: 0x8000_0008, register: 3))
 }
 
 /// What every CPU does for itself: its control block, descriptor tables and
@@ -538,6 +553,25 @@ func shootDown(_ invalidation: X64LiveEditInvalidation, space: Int) -> Bool {
   return spinUntil(patience, { unsafe call().pointee.isIdle() })
 }
 
+/// Complete `invalidation` of address space `space` through INVLPGB and
+/// TLBSYNC rather than the remote-call IPI. The epoch still advances: even
+/// though the architectural broadcast reaches every CPU, software records
+/// must never treat the edit as belonging to the old table generation.
+func broadcastShootDown(_ invalidation: X64LiveEditInvalidation, space: Int) -> Bool {
+  var addressSpace: X64ShootdownAddressSpace? = nil
+  if x64PCIDsEnabled() {
+    let started = unsafe epoch(space).pointee.advance()
+    guard let id = unsafe context(space).pointee.assigned(),
+      let named = X64ShootdownAddressSpace(
+        pcid: id.identifier, generation: id.generation, epoch: started)
+    else { return false }
+    addressSpace = named
+  }
+  guard let shootdown = X64Shootdown(invalidation, addressSpace: addressSpace, la57: false)
+  else { return false }
+  return x64BroadcastShootdown(shootdown, maximumPages: invlpgbMaximumPages(0))
+}
+
 /// Run one live edit of leaf `index` of address space `space` in the order
 /// `X64LiveEditSequence` gives, every invalidation as a shootdown. Returns
 /// the number of steps, or nil.
@@ -607,8 +641,8 @@ func buildTables() -> UInt64 {
       byteCount: directMapEnd - directMapStart, gigabytePages: false),
     kernel.freezeTemplate()
   else { return 4 }
-  // The first address space maps two pages, to frames 0 and 2; the second
-  // maps the first of those addresses to frame 4.
+  // The first address space maps three pages, to frames 0, 2 and 5; the
+  // second maps the first of those addresses to frame 4.
   var space = 0
   while space < 2 {
     guard
@@ -619,6 +653,7 @@ func buildTables() -> UInt64 {
       user.insert(
         virtual: page0, physical: frame(space == 0 ? 0 : 4), write: true, execute: false),
       space == 1 || user.insert(virtual: page1, physical: frame(2), write: true, execute: false),
+      space == 1 || user.insert(virtual: page2, physical: frame(5), write: true, execute: false),
       user.usedPages == 4, user.importKernelHalf(kernel), user.finish() != nil
     else { return 5 }
     space += 1
@@ -691,8 +726,10 @@ func main() -> UInt64 {
     guard access(0, directMapOffset + frame(index), storing: mark(index)) == .value(mark(index))
     else { return 0x34 }
   }
-  guard access(0, leaf(0, 0)) == .value(userPage(0)), access(0, leaf(0, 1)) == .value(userPage(2)),
+  guard access(0, leaf(0, 0)) == .value(userPage(0)),
+    access(0, leaf(0, 1)) == .value(userPage(2)), access(0, leaf(0, 2)) == .value(userPage(5)),
     access(0, page0) == .value(mark(0)), access(0, page1) == .value(mark(2)),
+    access(0, page2) == .value(mark(5)),
     ask(.read, page0) == .value(mark(0)), ask(.read, page1) == .value(mark(2))
   else { return 0x35 }
 
@@ -764,7 +801,58 @@ func main() -> UInt64 {
     ask(.read, page0) == .value(mark(0)), ask(.read, page1) == .value(mark(2))
   else { return 0x59 }
 
-  // 4. Permission downgrade: CPU 1 stores through the page, so it has the
+  // On a processor with broadcast invalidation, the same two-page edit must
+  // reach CPU 1 without the remote call at all. CPU 1 first reads both old
+  // frames so they are the translations it can hold; the local edits below
+  // invalidate only CPU 0. INVLPGB/TLBSYNC is the sole mechanism that can
+  // make CPU 1 read the new frames, and the served count proves no IPI form
+  // accidentally supplied the evidence. Repetition in the opposite direction
+  // proves that TLBSYNC completes one generation before the next is issued.
+  // The first broadcast shape is exact page-list invalidation, first with a
+  // stride INVLPGB has no form for so the plan must issue one instruction for
+  // each of two non-adjacent addresses, then with adjacent pages the count
+  // field can name them together where the CPU allows two. The whole-PCID
+  // and all-translation forms follow; the last leaves the fixture on its
+  // original frames.
+  if hasInvlpgb(0) {
+    let broadcastServed = read(.served)
+    guard ask(.read, page0) == .value(mark(0)), ask(.read, page2) == .value(mark(5)),
+      editLocally(index: 0, new: userPage(1)), editLocally(index: 2, new: userPage(4)),
+      broadcastShootDown(
+        .pages(start: page0, end: page0 + 2 * 8192, stride: 8192, leafOnly: true), space: 0),
+      read(.served) == broadcastServed,
+      ask(.read, page0) == .value(mark(1)), ask(.read, page2) == .value(mark(4)),
+      editLocally(index: 0, new: userPage(0)), editLocally(index: 2, new: userPage(5)),
+      broadcastShootDown(
+        .pages(start: page0, end: page0 + 2 * 8192, stride: 8192, leafOnly: true), space: 0),
+      read(.served) == broadcastServed,
+      ask(.read, page0) == .value(mark(0)), ask(.read, page2) == .value(mark(5))
+    else { return 0x5d }
+    guard ask(.read, page0) == .value(mark(0)), ask(.read, page1) == .value(mark(2)),
+      editLocally(index: 0, new: userPage(1)), editLocally(index: 1, new: userPage(3)),
+      broadcastShootDown(
+        .pages(start: page0, end: page1 + 4096, stride: 4096, leafOnly: true), space: 0),
+      read(.served) == broadcastServed,
+      ask(.read, page0) == .value(mark(1)), ask(.read, page1) == .value(mark(3))
+    else { return 0x5a }
+    guard editLocally(index: 0, new: userPage(0)), editLocally(index: 1, new: userPage(2)),
+      broadcastShootDown(.addressSpace, space: 0),
+      read(.served) == broadcastServed,
+      ask(.read, page0) == .value(mark(0)), ask(.read, page1) == .value(mark(2))
+    else { return 0x5b }
+    guard editLocally(index: 0, new: userPage(1)), editLocally(index: 1, new: userPage(3)),
+      broadcastShootDown(.everything, space: 0),
+      read(.served) == broadcastServed,
+      ask(.read, page0) == .value(mark(1)), ask(.read, page1) == .value(mark(3)),
+      editLocally(index: 0, new: userPage(0)), editLocally(index: 1, new: userPage(2)),
+      broadcastShootDown(.everything, space: 0),
+      read(.served) == broadcastServed,
+      ask(.read, page0) == .value(mark(0)), ask(.read, page1) == .value(mark(2))
+    else { return 0x5c }
+    noteInvlpgb()
+  }
+
+  // 5. Permission downgrade: CPU 1 stores through the page, so it has the
   // writable translation cached; after the edit its store faults on
   // protection and the frame is unchanged.
   guard ask(.write, page0, storing: mark(0)) == .value(mark(0)),
@@ -776,14 +864,14 @@ func main() -> UInt64 {
     access(0, directMapOffset + frame(0)) == .value(mark(0))
   else { return 0x60 }
 
-  // 5. Unmap: CPU 1's next access finds no translation.
+  // 6. Unmap: CPU 1's next access finds no translation.
   guard
     liveEdit(
       space: 0, index: 0, new: 0, expecting: .storeThenInvalidate(leafOnly: true)) == 2,
     ask(.read, page0) == .missing, access(0, page0) == .missing
   else { return 0x68 }
 
-  // 6. Map from not-present: one store and no IPI. No CPU caches a missing
+  // 7. Map from not-present: one store and no IPI. No CPU caches a missing
   // translation, so CPU 1 reads the page at once.
   let servedAtMap = read(.served)
   guard liveEdit(space: 0, index: 0, new: userPage(0), expecting: .store) == 1,
@@ -794,7 +882,7 @@ func main() -> UInt64 {
   guard pcids else { return 0 }
   notePCIDs()
 
-  // 7. CPU 1 leaves for the second address space with the first one's
+  // 8. CPU 1 leaves for the second address space with the first one's
   // translations cached under its PCID. An edit of the first then reaches
   // them with INVPCID, CPU 1 acknowledges the epoch, and its switch back
   // keeps the PCID and reads the new frame.
@@ -818,7 +906,7 @@ func main() -> UInt64 {
     else { return 0x79 }
   }
 
-  // 8. The same with CPU 1 serving as a CPU without INVPCID: nothing it can
+  // 9. The same with CPU 1 serving as a CPU without INVPCID: nothing it can
   // execute reaches the other PCID, so it does not acknowledge the edit and
   // its switch back drops the PCID.
   write(.serveInvpcid, 0)

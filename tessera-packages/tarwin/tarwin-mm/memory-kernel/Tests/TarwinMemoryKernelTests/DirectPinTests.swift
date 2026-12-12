@@ -110,6 +110,37 @@ final class DirectPinTests: XCTestCase {
     return (written, output)
   }
 
+  private func pinForDevice(
+    _ host: Host, _ object: MemoryObjectHandle, _ pages: Range<Int>, sentinel: TranslationFrame,
+    outputCount: Int? = nil
+  ) -> (admission: KernelMemoryDevicePinResult, frames: [TranslationFrame]) {
+    var output = [TranslationFrame](repeating: sentinel, count: outputCount ?? pages.count)
+    let admission = output.withUnsafeMutableBufferPointer { buffer in
+      host.memory.pointee.pinObjectForDevice(
+        object, pageRange: pages, into: buffer, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        })
+    }
+    return (admission, output)
+  }
+
+  /// Map a composition-owned object into one process so a copy-on-write
+  /// separation has a real processor translation and device binding to
+  /// revoke.
+  private func mapObjectForDevicePin(
+    _ host: Host, _ client: inout Client, _ object: MemoryObjectHandle, at address: UInt64
+  ) -> UInt64? {
+    guard let map = client.process.pointee.initialMap else { return nil }
+    _ = host.memory.pointee.reserveRange(base: address, size: Host.pageSize, in: map)
+    let placed: UInt64?? = KernelMemorySpace<HostLock>.mapObject(
+      UnsafePointer(host.memory), object: object, offset: 0, size: Host.pageSize,
+      protection: Client.readWrite, rights: TarwinRights.read | TarwinRights.write,
+      at: address, in: map, machine: host.machine())
+    return placed ?? nil
+  }
+
   /// A demand-zero hole has no publishable frame. Materialization supplies
   /// one serialized frame answer, pinning keeps that exact answer stable, and
   /// destroying the object makes the handle stale rather than recycling it
@@ -290,6 +321,255 @@ final class DirectPinTests: XCTestCase {
     XCTAssertEqual(stale.frames, [sentinel, sentinel])
   }
 
+  /// Device admission is not a separate evidence query followed by a pin:
+  /// ordinary writable RAM is validated, materialized, pinned and published
+  /// in one memory-owner instant, and the exact answers remain stable until
+  /// their one balancing release.
+  func testDevicePinAdmissionPublishesOrdinaryRamInOneOperation() {
+    let host = Host()
+    guard let object = create(host, pages: 2) else { return XCTFail("object creation refused") }
+    XCTAssertEqual(write(host, object, bytes: [0x9a], offset: 0), true)
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0x90], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+
+    let pinned = pinForDevice(host, object, 0..<2, sentinel: sentinel)
+    XCTAssertEqual(pinned.admission, .pinned)
+    XCTAssertEqual(pinned.frames.count, 2)
+    XCTAssertEqual(pinned.frames[0], host.memory.pointee.objectTranslationFrame(object, page: 0))
+    XCTAssertEqual(pinned.frames[1], host.memory.pointee.objectTranslationFrame(object, page: 1))
+    XCTAssertNotEqual(pinned.frames[0], sentinel)
+    XCTAssertNotEqual(pinned.frames[1], sentinel)
+
+    XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 0..<2))
+    XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 0..<2))
+    XCTAssertEqual(destroy(host, object), true)
+    XCTAssertEqual(destroy(host, sentinelObject), true)
+  }
+
+  /// Every pre-pin refusal carries its exact admission class, writes no
+  /// frame answer and retains no pin. Geometry outside the object is
+  /// distinguished from a malformed request, a stale handle from an object
+  /// whose write authority has been sealed away.
+  func testDevicePinAdmissionRefusalsAreExactAndInert() {
+    let host = Host()
+    guard let object = create(host, pages: 2) else { return XCTFail("object creation refused") }
+    XCTAssertEqual(write(host, object, bytes: [0x9b], offset: 0), true)
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0x91], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+
+    let negative = pinForDevice(host, object, -1..<1, sentinel: sentinel)
+    XCTAssertEqual(negative.admission, .invalidRequest)
+    XCTAssertEqual(negative.frames, [sentinel, sentinel])
+    let short = pinForDevice(host, object, 0..<2, sentinel: sentinel, outputCount: 1)
+    XCTAssertEqual(short.admission, .invalidRequest)
+    XCTAssertEqual(short.frames, [sentinel])
+    let empty = pinForDevice(host, object, 1..<1, sentinel: sentinel)
+    XCTAssertEqual(empty.admission, .invalidRequest)
+    XCTAssertTrue(empty.frames.isEmpty)
+
+    let outside = pinForDevice(host, object, 1..<3, sentinel: sentinel)
+    XCTAssertEqual(outside.admission, .rangeOutsideObject)
+    XCTAssertEqual(outside.frames, [sentinel, sentinel])
+    XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 1..<3))
+
+    guard let sealedObject = create(host, pages: 2) else { return XCTFail("sealed object creation refused") }
+    XCTAssertEqual(write(host, sealedObject, bytes: [0x9c], offset: 0), true)
+    XCTAssertEqual(
+      KernelMemorySpace<HostLock>.sealObject(
+        UnsafePointer(host.memory), object: sealedObject, machine: host.machine()), true)
+    let readonly = pinForDevice(host, sealedObject, 0..<2, sentinel: sentinel)
+    XCTAssertEqual(readonly.admission, .unwritable)
+    XCTAssertEqual(readonly.frames, [sentinel, sentinel])
+    XCTAssertFalse(host.memory.pointee.unpinObject(sealedObject, pageRange: 0..<2))
+    XCTAssertEqual(destroy(host, sealedObject), true)
+
+    guard let parent = create(host, pages: 1) else { return XCTFail("shared parent creation refused") }
+    XCTAssertEqual(write(host, parent, bytes: [0xa6], offset: 0), true)
+    guard
+      let window = KernelMemorySpace<HostLock>.sliceObjectShared(
+        UnsafePointer(host.memory), object: parent, offset: 0, length: Host.pageSize) ?? nil
+    else { return XCTFail("shared window creation refused") }
+    XCTAssertEqual(
+      KernelMemorySpace<HostLock>.sealObject(
+        UnsafePointer(host.memory), object: parent, machine: host.machine()), true)
+    let sealedBacking = pinForDevice(host, window, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(sealedBacking.admission, .unwritable)
+    XCTAssertEqual(sealedBacking.frames, [sentinel])
+    XCTAssertFalse(host.memory.pointee.unpinObject(window, pageRange: 0..<1))
+    XCTAssertEqual(destroy(host, window), true)
+    XCTAssertEqual(destroy(host, parent), true)
+
+    XCTAssertEqual(destroy(host, object), true)
+    let stale = pinForDevice(host, object, 0..<2, sentinel: sentinel)
+    XCTAssertEqual(stale.admission, .staleObject)
+    XCTAssertEqual(stale.frames, [sentinel, sentinel])
+    XCTAssertEqual(destroy(host, sentinelObject), true)
+  }
+
+  /// Physical descriptors are evidence of another owner, not DMA backing.
+  /// Admission refuses direct MMIO and firmware memory and, crucially, the
+  /// shared windows that alias them: a window has no physical-use word of
+  /// its own, so only the ultimate backing classification in the same
+  /// serialized operation can close that hole.
+  func testDevicePinAdmissionRefusesPhysicalBackingThroughSharedWindows() {
+    let host = Host(deviceFrames: 1)
+    guard let ordinary = create(host, pages: 1), write(host, ordinary, bytes: [0x9d]) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(ordinary, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+
+    guard
+      let physical = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .physical, pages: 1,
+        physicalBase: 31 * Host.pageSize, physicalUse: .mmioRange) ?? nil
+    else { return XCTFail("physical object creation refused") }
+    let direct = pinForDevice(host, physical, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(direct.admission, .deviceMemory)
+    XCTAssertEqual(direct.frames, [sentinel])
+    guard
+      let window = KernelMemorySpace<HostLock>.sliceObjectShared(
+        UnsafePointer(host.memory), object: physical, offset: 0, length: Host.pageSize) ?? nil
+    else { return XCTFail("shared physical window creation refused") }
+    let aliased = pinForDevice(host, window, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(aliased.admission, .deviceMemory)
+    XCTAssertEqual(aliased.frames, [sentinel])
+    XCTAssertEqual(destroy(host, window), true)
+    XCTAssertEqual(destroy(host, physical), true)
+
+    guard
+      let firmware = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .physical, pages: 1,
+        physicalBase: 31 * Host.pageSize, physicalUse: .firmwareTable) ?? nil
+    else { return XCTFail("firmware object creation refused") }
+    let firmwareDirect = pinForDevice(host, firmware, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(firmwareDirect.admission, .firmwareMemory)
+    guard
+      let firmwareWindow = KernelMemorySpace<HostLock>.sliceObjectShared(
+        UnsafePointer(host.memory), object: firmware, offset: 0, length: Host.pageSize) ?? nil
+    else { return XCTFail("shared firmware window creation refused") }
+    let firmwareAliased = pinForDevice(host, firmwareWindow, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(firmwareAliased.admission, .firmwareMemory)
+    XCTAssertEqual(firmwareAliased.frames, [sentinel])
+    XCTAssertEqual(destroy(host, firmwareWindow), true)
+    XCTAssertEqual(destroy(host, firmware), true)
+    XCTAssertEqual(destroy(host, ordinary), true)
+  }
+
+  /// A write-through window of ordinary RAM is DMA backing even though the
+  /// physical-use classification lives on its backing object. Admission
+  /// follows that backing exactly: the same resident frame is pinned through
+  /// the window and published to the device owner.
+  func testDevicePinAdmissionPublishesSharedOrdinaryRamWindow() {
+    let host = Host()
+    guard let parent = create(host, pages: 1) else { return XCTFail("parent creation refused") }
+    XCTAssertEqual(write(host, parent, bytes: [0xa4], offset: 0), true)
+    guard let parentFrame = host.memory.pointee.objectTranslationFrame(parent, page: 0)
+    else { return XCTFail("parent has no resident frame") }
+    guard
+      let window = KernelMemorySpace<HostLock>.sliceObjectShared(
+        UnsafePointer(host.memory), object: parent, offset: 0, length: Host.pageSize) ?? nil
+    else { return XCTFail("shared window creation refused") }
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0xa5], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+
+    let pinned = pinForDevice(host, window, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(pinned.admission, .pinned)
+    XCTAssertEqual(pinned.frames, [parentFrame])
+    XCTAssertTrue(host.memory.pointee.unpinObject(window, pageRange: 0..<1))
+    XCTAssertFalse(host.memory.pointee.unpinObject(window, pageRange: 0..<1))
+    XCTAssertEqual(destroy(host, window), true)
+    XCTAssertEqual(destroy(host, parent), true)
+    XCTAssertEqual(destroy(host, sentinelObject), true)
+  }
+
+  /// Restoration is inside the admission operation: a compressed page is
+  /// decompressed through the composition's backing ownership before the pin
+  /// exists, and only the resident replacement frame reaches the caller.
+  func testDevicePinAdmissionRestoresCompressedBackingBeforePinning() {
+    let host = Host(compressedSlots: 2)
+    guard let object = create(host, pages: 1) else { return XCTFail("object creation refused") }
+    XCTAssertEqual(write(host, object, bytes: [UInt8](repeating: 0x9e, count: 128)), true)
+    XCTAssertTrue(compressResidentObject(host, object))
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0x9f], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+
+    let pinned = pinForDevice(host, object, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(pinned.admission, .pinned)
+    XCTAssertEqual(pinned.frames.count, 1)
+    XCTAssertNotEqual(pinned.frames[0], sentinel)
+    XCTAssertEqual(backing(host, object), .resident)
+    XCTAssertEqual(host.memory.pointee.objectTranslationFrame(object, page: 0), pinned.frames[0])
+    XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 0..<1))
+    XCTAssertEqual(destroy(host, object), true)
+    XCTAssertEqual(destroy(host, sentinelObject), true)
+  }
+
+  /// A refused device invalidation is an admission refusal before
+  /// copy-on-write separation. No frame answer is written and no pin is
+  /// retained; when the device accepts the same revocation the retry
+  /// publishes the child's new private frame while the parent keeps its
+  /// original frame exactly.
+  func testDevicePinAdmissionCopyOnWriteRevocationIsAtomic() {
+    let host = Host()
+    var client = Client(host)
+    let base: UInt64 = 0x800_00a0_0000
+    guard let parent = create(host, pages: 1) else { return XCTFail("parent creation refused") }
+    XCTAssertEqual(write(host, parent, bytes: [0xa1], offset: 0), true)
+    guard let parentFrame = host.memory.pointee.objectTranslationFrame(parent, page: 0)
+    else { return XCTFail("parent has no resident frame") }
+    guard let child = copySlice(host, parent, offset: 0, length: Host.pageSize)
+    else { return XCTFail("copy-on-write child creation refused") }
+    XCTAssertEqual(mapObjectForDevicePin(host, &client, child, at: base), base)
+    XCTAssertEqual(host.fault(client.process, base, .read), .resume)
+    guard let name = client.process.pointee.initialMap else { return XCTFail("client has no space") }
+    XCTAssertNotNil(host.memory.pointee.bindDeviceMemory(device: 7, pasid: 3, ofAddressSpace: name))
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0xa7], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+
+    host.deviceInvalidationFails = true
+    let refused = pinForDevice(host, child, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(refused.admission, .revocationRefused)
+    XCTAssertEqual(refused.frames, [sentinel])
+    XCTAssertFalse(host.memory.pointee.unpinObject(child, pageRange: 0..<1))
+    XCTAssertEqual(host.memory.pointee.objectTranslationFrame(child, page: 0), parentFrame)
+
+    host.deviceInvalidationFails = false
+    let pinned = pinForDevice(host, child, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(pinned.admission, .pinned)
+    XCTAssertNotEqual(pinned.frames[0], parentFrame)
+    XCTAssertEqual(host.memory.pointee.objectTranslationFrame(child, page: 0), pinned.frames[0])
+    XCTAssertEqual(host.memory.pointee.objectTranslationFrame(parent, page: 0), parentFrame)
+    XCTAssertTrue(host.memory.pointee.unpinObject(child, pageRange: 0..<1))
+  }
+
+  /// Backing-resource exhaustion is inert admission evidence: the operation
+  /// does not mistake an unmaterialized hole for publishable DMA memory,
+  /// writes no frame and retains no partial pin.
+  func testDevicePinAdmissionBackingExhaustionIsInert() {
+    let host = Host(pages: 1)
+    guard let donor = create(host, pages: 1), let target = create(host, pages: 1)
+    else { return XCTFail("object creation refused") }
+    XCTAssertEqual(write(host, donor, bytes: [0xa2], offset: 0), true)
+    guard let sentinel = host.memory.pointee.objectTranslationFrame(donor, page: 0)
+    else { return XCTFail("donor has no resident frame") }
+
+    let refused = pinForDevice(host, target, 0..<1, sentinel: sentinel)
+    XCTAssertEqual(refused.admission, .backingUnavailable)
+    XCTAssertEqual(refused.frames, [sentinel])
+    XCTAssertFalse(host.memory.pointee.unpinObject(target, pageRange: 0..<1))
+    XCTAssertEqual(destroy(host, target), true)
+    XCTAssertEqual(destroy(host, donor), true)
+  }
+
   /// Device-pin admission is one exact object snapshot. Ordinary anonymous
   /// memory is writable non-device backing, malformed geometry is reported
   /// without hiding the object's real page count, physical MMIO is directly
@@ -449,6 +729,52 @@ final class DirectPinTests: XCTestCase {
     XCTAssertEqual(afterPurge, true)
     XCTAssertEqual(reread, zeroes)
     XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// File-cache backing is RAM ownership, not the physical-descriptor
+  /// backing DMA admission refuses. A shared file page is admitted by
+  /// upgrading its lease to writable in the same operation that pins it, and
+  /// the published frame is exactly that lease's physical address.
+  func testDevicePinAdmissionPublishesWritableFileLease() {
+    let base: UInt64 = 0x800_00d0_0000
+    let bytes = [UInt8](repeating: 0x52, count: Int(Host.pageSize))
+    let pager = TestFilePager(object: 92, bytes: bytes)
+    let host = Host(filePager: pager)
+    let client = Client(host)
+    guard let map = client.process.pointee.initialMap,
+      let backing = pager.backing(object: 92)
+    else { return XCTFail("file mapping fixture") }
+    XCTAssertTrue(host.memory.pointee.reserveRange(base: base, size: Host.pageSize, in: map) == true)
+    let readWrite = MemoryCallConstants.protectionRead | MemoryCallConstants.protectionWrite
+    let placed: UInt64?? = KernelMemorySpace<HostLock>.mapFile(
+      UnsafePointer(host.memory), backing: backing, offset: 0, size: Host.pageSize,
+      protection: readWrite, rights: TarwinRights.read | TarwinRights.write,
+      at: base, in: map, machine: host.machine())
+    XCTAssertEqual(placed ?? nil, base)
+    XCTAssertEqual(host.fault(client.process, base, .read), .resume)
+    guard let mapped = host.memory.pointee.mappedPage(at: base, in: map),
+      let leaf = host.translation(client.process, base)
+    else { return XCTFail("file backing was not published") }
+
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0xa3], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+    let pinned = pinForDevice(host, mapped.object, mapped.page..<mapped.page + 1, sentinel: sentinel)
+    XCTAssertEqual(pinned.admission, .pinned)
+    XCTAssertEqual(pager.upgrades, 1)
+    guard let leaseFrame = pinned.frames.first,
+      case .lease(let physical) = leaseFrame.location
+    else { return XCTFail("admitted file backing has no lease frame") }
+    XCTAssertEqual(physical, leaf.physical)
+    XCTAssertEqual(host.memory.pointee.objectTranslationFrame(mapped.object, page: mapped.page), leaseFrame)
+
+    XCTAssertTrue(host.memory.pointee.unpinObject(mapped.object, pageRange: mapped.page..<mapped.page + 1))
+    XCTAssertTrue(
+      KernelMemorySpace<HostLock>.unmapRange(
+        UnsafePointer(host.memory), base: base, size: Host.pageSize,
+        in: map, machine: host.machine()) == true)
+    XCTAssertEqual(destroy(host, sentinelObject), true)
   }
 
   /// File-backed DMA pinning upgrades the shared cache lease because the

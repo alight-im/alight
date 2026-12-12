@@ -1644,6 +1644,116 @@ final class PageTableEntryValidationTests: XCTestCase {
     }
   }
 
+  func testSupervisorDeviceMemoryIsNeverGlobalOnX64AndRv64() {
+    let page: UInt64 = 0x4000_0000
+
+    // Both constructors state the same lifetime rule: device mappings are
+    // non-global because hot-plug and remapping must not outlive their root.
+    // A global bit over device backing is therefore foreign lifetime
+    // ownership evidence, not an ordinary kernel-global choice.
+    let x64Device = x64(address: page, writable: true) | (1 << 4) | (1 << 3)
+    XCTAssertTrue(allowed(x64Device, .x64, space: .kernel, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(x64Device | (UInt64(1) << 8), .x64, space: .kernel, role: .deviceMemory))
+
+    let rvDevice = rv(address: page, r: true, w: true) | (UInt64(2) << 61)
+    XCTAssertTrue(allowed(rvDevice, .rv64, space: .kernel, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(rvDevice | (UInt64(1) << 5), .rv64, space: .kernel, role: .deviceMemory))
+
+    // The refusal is specific to device backing. Global supervisor RAM
+    // remains a valid explicit kernel-half composition choice on both ISAs,
+    // so these words prove the new check is not just rejecting globalness.
+    XCTAssertTrue(
+      allowed(
+        x64(address: page, writable: true) | (UInt64(1) << 8),
+        .x64, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        rv(address: page, r: true, w: true) | (UInt64(1) << 5),
+        .rv64, space: .kernel, role: .kernelData))
+
+    // Large translations have the same device lifetime. The x64 large-page
+    // PAT index-3 encoding keeps the high PAT bit clear, so only the leaf's
+    // low memory-type bits change from write-back.
+    let x64LargeDevice = x64(address: page, writable: true, large: true)
+      | (UInt64(1) << 4) | (UInt64(1) << 3)
+    XCTAssertTrue(
+      allowed(x64LargeDevice, .x64, depth: 1, space: .kernel, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(
+        x64LargeDevice | (UInt64(1) << 8), .x64, depth: 1,
+        space: .kernel, role: .deviceMemory))
+  }
+
+  func testAarch64TaggedMemoryBackingIsExactTagOwnership() {
+    let page: UInt64 = 0x4000_0000
+    func tagged(_ leaf: UInt64) -> UInt64 {
+      (leaf & ~(UInt64(7) << 2)) | (UInt64(4) << 2)
+    }
+
+    // A process-class user translation uses tagged memory only for its
+    // anonymous/clone backing. Guest RAM is ordinary backing even when a
+    // virtual machine exposes memory tagging internally: the host user
+    // translation has no allocation-tag ownership over it.
+    let userTagged = tagged(arm(address: page, userAccess: true))
+    XCTAssertTrue(
+      allowed(userTagged, .aarch64, space: .user, role: .anonymous, format: taggedArm))
+    for role in [PageRole.guestRam, .kernelData, .deviceMemory, .signedImageCode] {
+      XCTAssertFalse(
+        allowed(userTagged, .aarch64, space: .user, role: role, format: taggedArm),
+        "user tagged memory must not be backed by \(role)")
+    }
+
+    // The kernel-half tagged encoding is the tagged heap/direct-map memory
+    // type. It is not a way to give anonymous or guest frames kernel tag
+    // side effects through a second translation.
+    let kernelTagged = tagged(arm(address: page))
+    XCTAssertTrue(
+      allowed(kernelTagged, .aarch64, space: .kernel, role: .kernelData, format: taggedArm))
+    for role in [PageRole.anonymous, .guestRam] {
+      XCTAssertFalse(
+        allowed(kernelTagged, .aarch64, space: .kernel, role: role, format: taggedArm),
+        "kernel tagged memory must not be backed by \(role)")
+    }
+
+    // The same ownership boundary applies at block granularity: both the
+    // user large-page constructor and the kernel direct-map block constructor
+    // have tagged forms, but neither form widens the backing role.
+    let userBlock = tagged(arm(address: page, block: true, userAccess: true))
+    XCTAssertTrue(
+      allowed(
+        userBlock, .aarch64, depth: 1, space: .user, role: .anonymous,
+        format: taggedArm))
+    XCTAssertFalse(
+      allowed(
+        userBlock, .aarch64, depth: 1, space: .user, role: .guestRam,
+        format: taggedArm))
+    let kernelBlock = tagged(arm(address: page, block: true))
+    XCTAssertTrue(
+      allowed(
+        kernelBlock, .aarch64, depth: 1, space: .kernel, role: .kernelData,
+        format: taggedArm))
+    XCTAssertFalse(
+      allowed(
+        kernelBlock, .aarch64, depth: 1, space: .kernel, role: .anonymous,
+        format: taggedArm))
+
+    // Permission indirection changes the permission encoding, not tag
+    // ownership. Index 13/12 writable user/kernel leaves have the same exact
+    // backing split in the guarded layout.
+    let guardedTagged = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true, taggedMemory: true)
+    XCTAssertTrue(
+      allowed(userTagged, .aarch64, space: .user, role: .anonymous, format: guardedTagged))
+    XCTAssertFalse(
+      allowed(userTagged, .aarch64, space: .user, role: .guestRam, format: guardedTagged))
+    XCTAssertTrue(
+      allowed(kernelTagged, .aarch64, space: .kernel, role: .kernelData, format: guardedTagged))
+    XCTAssertFalse(
+      allowed(kernelTagged, .aarch64, space: .kernel, role: .anonymous, format: guardedTagged))
+  }
+
   func testImmutableAndProtectedBackingIsExactlyWriteBackMemory() {
     let page: UInt64 = 0x4000_0000
     let immutableRoles: [PageRole] = [
