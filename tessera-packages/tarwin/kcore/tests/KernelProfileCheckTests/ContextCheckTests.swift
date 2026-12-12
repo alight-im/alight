@@ -1534,6 +1534,261 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     """)
   #expect(diagnostics(of: exactHighLevelComparison).isEmpty)
 
+  // A literal `true` has the same exact edge when it reaches the branch
+  // through the core `Bool.init(_builtinBooleanLiteral:)` spelling silgen
+  // emits. The all-ones `Builtin.Int1` value is the true literal.
+  let exactTrueBooleanLiteral = program(body: """
+    bb0:
+      %40 = integer_literal $Builtin.Int1, -1, loc "ex.swift":2:6, scope 2
+      %41 = metatype $@thin Bool.Type, loc "ex.swift":2:6, scope 2
+      %42 = function_ref @$sSb22_builtinBooleanLiteralSbBi1__tcfC : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %43 = apply %42(%40, %41) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %44 = struct_extract %43, #Bool._value, loc "ex.swift":2:6, scope 2
+      cond_br %44, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactTrueBooleanLiteral).isEmpty)
+
+  // Zero is the exact false Boolean literal, so the branch's second edge is
+  // the only control-flow successor. The unbracketed use on the first edge
+  // is unreachable evidence rather than a violation.
+  let exactFalseBooleanLiteral = program(body: """
+    bb0:
+      %40 = integer_literal $Builtin.Int1, 0, loc "ex.swift":2:7, scope 2
+      %41 = metatype $@thin Bool.Type, loc "ex.swift":2:7, scope 2
+      %42 = function_ref @$sSb22_builtinBooleanLiteralSbBi1__tcfC : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:7, scope 2
+      %43 = apply %42(%40, %41) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:7, scope 2
+      %44 = struct_extract %43, #Bool._value, loc "ex.swift":2:7, scope 2
+      cond_br %44, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactFalseBooleanLiteral).isEmpty)
+
+  // Concrete `Bool` equality is also a core operation. Two exact true
+  // literals compare equal, so only the correctly bracketed edge exists.
+  let exactBooleanEquality = program(body: """
+    bb0:
+      %40 = integer_literal $Builtin.Int1, -1, loc "ex.swift":2:6, scope 2
+      %41 = metatype $@thin Bool.Type, loc "ex.swift":2:6, scope 2
+      %42 = function_ref @$sSb22_builtinBooleanLiteralSbBi1__tcfC : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %43 = apply %42(%40, %41) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %44 = function_ref @$sSb2eeoiyS2b_SbtFZ : $@convention(method) (Bool, Bool, @thin Bool.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %45 = apply %44(%43, %43, %41) : $@convention(method) (Bool, Bool, @thin Bool.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %46 = struct_extract %45, #Bool._value, loc "ex.swift":2:11, scope 2
+      cond_br %46, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactBooleanEquality).isEmpty)
+
+  // Prefix `!` is the direct concrete Bool operator silgen emits. Negating
+  // exact true is exact false, so only the branch's second edge exists.
+  let exactBooleanNegation = program(body: """
+    bb0:
+      %40 = integer_literal $Builtin.Int1, -1, loc "ex.swift":2:6, scope 2
+      %41 = metatype $@thin Bool.Type, loc "ex.swift":2:6, scope 2
+      %42 = function_ref @$sSb22_builtinBooleanLiteralSbBi1__tcfC : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %43 = apply %42(%40, %41) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %44 = function_ref @$sSb1nopyS2bFZ : $@convention(method) (Bool, @thin Bool.Type) -> Bool, loc "ex.swift":2:8, scope 2
+      %45 = apply %44(%43, %41) : $@convention(method) (Bool, @thin Bool.Type) -> Bool, loc "ex.swift":2:8, scope 2
+      %46 = struct_extract %45, #Bool._value, loc "ex.swift":2:8, scope 2
+      cond_br %46, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactBooleanNegation).isEmpty)
+
+  // The generic `Equatable.!=` default implementation uses indirect
+  // guaranteed operand memory but returns `Bool` directly. For exact Boolean
+  // operands it proves inequality exactly, and because the operation is pure
+  // the input slot can still be read exactly after the call. Both facts are
+  // needed for the following equality to select only the bracketed edge.
+  let exactIndirectBooleanInequality = program(body: """
+    bb0:
+      %40 = metatype $@thin Bool.Type, loc "ex.swift":2:9, scope 2
+      %41 = integer_literal $Builtin.Int1, -1, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$sSb22_builtinBooleanLiteralSbBi1__tcfC : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.Int1, 0, loc "ex.swift":2:13, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:13, scope 2
+      %46 = alloc_stack $Bool, loc "ex.swift":2:9, scope 2
+      store %43 to [trivial] %46, loc "ex.swift":2:9, scope 2
+      %47 = alloc_stack $Bool, loc "ex.swift":2:13, scope 2
+      store %45 to [trivial] %47, loc "ex.swift":2:13, scope 2
+      %48 = metatype $@thick Bool.Type, loc "ex.swift":2:11, scope 2
+      %49 = function_ref @$sSQsE2neoiySbx_xtFZ : $@convention(method) <τ_0_0 where τ_0_0 : Equatable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %50 = apply %49<Bool>(%46, %47, %48) : $@convention(method) <τ_0_0 where τ_0_0 : Equatable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %51 = load [trivial] %46 : $*Bool, loc "ex.swift":2:15, scope 2
+      %52 = function_ref @$sSb2eeoiyS2b_SbtFZ : $@convention(method) (Bool, Bool, @thin Bool.Type) -> Bool, loc "ex.swift":2:15, scope 2
+      %53 = apply %52(%50, %51, %40) : $@convention(method) (Bool, Bool, @thin Bool.Type) -> Bool, loc "ex.swift":2:15, scope 2
+      %54 = struct_extract %53, #Bool._value, loc "ex.swift":2:15, scope 2
+      cond_br %54, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactIndirectBooleanInequality).isEmpty)
+
+  // The same generic inequality shape applies to fixed-width integers:
+  // `4 != 5` in `Int` is exact even though both operands arrive indirectly.
+  let exactIndirectIntegerInequality = program(body: """
+    bb0:
+      %40 = metatype $@thin Int.Type, loc "ex.swift":2:9, scope 2
+      %41 = integer_literal $Builtin.IntLiteral, 4, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.IntLiteral, 5, loc "ex.swift":2:13, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:13, scope 2
+      %46 = alloc_stack $Int, loc "ex.swift":2:9, scope 2
+      store %43 to [trivial] %46, loc "ex.swift":2:9, scope 2
+      %47 = alloc_stack $Int, loc "ex.swift":2:13, scope 2
+      store %45 to [trivial] %47, loc "ex.swift":2:13, scope 2
+      %48 = metatype $@thick Int.Type, loc "ex.swift":2:11, scope 2
+      %49 = function_ref @$sSQsE2neoiySbx_xtFZ : $@convention(method) <τ_0_0 where τ_0_0 : Equatable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %50 = apply %49<Int>(%46, %47, %48) : $@convention(method) <τ_0_0 where τ_0_0 : Equatable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %51 = struct_extract %50, #Bool._value, loc "ex.swift":2:11, scope 2
+      cond_br %51, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactIndirectIntegerInequality).isEmpty)
+
+  // Equality reached as a concrete `Equatable` witness uses the same
+  // indirect-input/direct-Boolean-result calling convention. Two exact equal
+  // `Int` operands prove only the branch's true edge.
+  let exactWitnessIntegerEquality = program(body: """
+    bb0:
+      %40 = metatype $@thin Int.Type, loc "ex.swift":2:9, scope 2
+      %41 = integer_literal $Builtin.IntLiteral, 4, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %46 = alloc_stack $Int, loc "ex.swift":2:9, scope 2
+      store %43 to [trivial] %46, loc "ex.swift":2:9, scope 2
+      %47 = alloc_stack $Int, loc "ex.swift":2:13, scope 2
+      store %43 to [trivial] %47, loc "ex.swift":2:13, scope 2
+      %48 = metatype $@thick Int.Type, loc "ex.swift":2:11, scope 2
+      %49 = witness_method $Int, #Equatable.\"==\" : <Self where Self : Equatable, Self : ~Copyable, Self : ~Escapable> (Self.Type) -> (borrowing Self, borrowing Self) -> Bool : $@convention(witness_method: Equatable) <τ_0_0 where τ_0_0 : Equatable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %50 = apply %49(%46, %47, %48) : $@convention(witness_method: Equatable) <τ_0_0 where τ_0_0 : Equatable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %51 = struct_extract %50, #Bool._value, loc "ex.swift":2:11, scope 2
+      cond_br %51, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactWitnessIntegerEquality).isEmpty)
+
+  // Comparable witnesses share the calling convention of the equality
+  // witness. Each case uses operands for which the mathematical comparison
+  // is true, so exactness selects only the bracketed edge.
+  func exactWitnessIntegerComparison(operation: String, left: Int, right: Int) -> String {
+    program(body: """
+      bb0:
+        %40 = metatype $@thin Int.Type, loc "ex.swift":2:9, scope 2
+        %41 = integer_literal $Builtin.IntLiteral, \(left), loc "ex.swift":2:9, scope 2
+        %42 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+        %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+        %44 = integer_literal $Builtin.IntLiteral, \(right), loc "ex.swift":2:13, scope 2
+        %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:13, scope 2
+        %46 = alloc_stack $Int, loc "ex.swift":2:9, scope 2
+        store %43 to [trivial] %46, loc "ex.swift":2:9, scope 2
+        %47 = alloc_stack $Int, loc "ex.swift":2:13, scope 2
+        store %45 to [trivial] %47, loc "ex.swift":2:13, scope 2
+        %48 = metatype $@thick Int.Type, loc "ex.swift":2:11, scope 2
+        %49 = witness_method $Int, #Comparable.\"\(operation)\" : <Self where Self : Comparable, Self : ~Copyable, Self : ~Escapable> (Self.Type) -> (borrowing Self, borrowing Self) -> Bool : $@convention(witness_method: Comparable) <τ_0_0 where τ_0_0 : Comparable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+        %50 = apply %49(%46, %47, %48) : $@convention(witness_method: Comparable) <τ_0_0 where τ_0_0 : Comparable, τ_0_0 : ~Copyable, τ_0_0 : ~Escapable> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> Bool, loc "ex.swift":2:11, scope 2
+        %51 = struct_extract %50, #Bool._value, loc "ex.swift":2:11, scope 2
+        cond_br %51, bb1, bb2, loc "ex.swift":2:5, scope 2
+      bb1:
+        \(indented(save))
+        \(indented(use))
+        \(indented(restore))
+        br bb3, loc "ex.swift":6:3, scope 2
+      bb2:
+        \(indented(use))
+        br bb3, loc "ex.swift":7:3, scope 2
+      \(epilogue)
+      """)
+  }
+  #expect(diagnostics(of: exactWitnessIntegerComparison(operation: "<", left: 4, right: 5)).isEmpty)
+  #expect(diagnostics(of: exactWitnessIntegerComparison(operation: "<=", left: 4, right: 4)).isEmpty)
+  #expect(diagnostics(of: exactWitnessIntegerComparison(operation: ">", left: 5, right: 4)).isEmpty)
+  #expect(diagnostics(of: exactWitnessIntegerComparison(operation: ">=", left: 4, right: 4)).isEmpty)
+
+  // One is not the canonical all-ones true spelling of a one-bit Boolean
+  // literal. Treating it as true would invent an edge for malformed input;
+  // the conservative result retains the unbracketed alternative.
+  let noncanonicalBooleanLiteral = program(body: """
+    bb0:
+      %40 = integer_literal $Builtin.Int1, 1, loc "ex.swift":2:6, scope 2
+      %41 = metatype $@thin Bool.Type, loc "ex.swift":2:6, scope 2
+      %42 = function_ref @$sSb22_builtinBooleanLiteralSbBi1__tcfC : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %43 = apply %42(%40, %41) : $@convention(method) (Builtin.Int1, @thin Bool.Type) -> Bool, loc "ex.swift":2:6, scope 2
+      %44 = struct_extract %43, #Bool._value, loc "ex.swift":2:6, scope 2
+      cond_br %44, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: noncanonicalBooleanLiteral) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
   // Concrete high-level arithmetic is exact in the same proof: `4 + 5 == 9`
   // selects only the correctly bracketed edge even though every operation is
   // a core-library application rather than a raw builtin instruction.

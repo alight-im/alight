@@ -2051,6 +2051,18 @@ struct SILParser {
       return exactMachineInteger(elements[0])
     }
 
+    /// The exact truth value of a typed core `Bool`. `typedBoolValue` uses
+    /// zero and one as the checker's mathematical boolean facts; noncanonical
+    /// representation integers remain opaque instead of being coerced.
+    func exactBooleanTruth(_ value: SILValue) -> Bool? {
+      guard let integer = exactMachineInteger(value) else { return nil }
+      switch integer {
+      case 0: return false
+      case 1: return true
+      default: return nil
+      }
+    }
+
     /// Whether `integer` is a mathematical value of the fixed-width core
     /// type. Unlike the signless builtin facts above, a typed operator knows
     /// whether negative values are part of its input domain.
@@ -2241,16 +2253,46 @@ struct SILParser {
 
     /// Interpret the direct, non-generic applications the compiler emits for
     /// literals, arithmetic and comparisons of the concrete fixed-width core
-    /// integer types. The mangled spellings are part of the core library ABI
-    /// represented in textual SIL. Only results whose operands and result are
-    /// representable mathematical integers become facts: a trapping overflow,
-    /// division by zero, an out-of-domain unsigned subtraction, or a positive
-    /// unsigned result beyond this checker's host representation remains
-    /// opaque rather than silently choosing the wrong machine value.
+    /// integer types and for `Bool`. The mangled spellings are part of the
+    /// core library ABI represented in textual SIL. Only results whose
+    /// operands and result are representable mathematical integers become
+    /// facts: a trapping overflow, division by zero, an out-of-domain
+    /// unsigned subtraction, or a positive unsigned result beyond this
+    /// checker's host representation remains opaque rather than silently
+    /// choosing the wrong machine value.
     func exactCoreLibraryApplicationValue(calleeID: Int, arguments: [SILValue]) -> SILValue? {
       guard let directCallee = values[calleeID], case .function(let symbol) = directCallee.origin,
-        symbol.contains("_builtinIntegerLiteral") || symbol.contains("oiy")
+        symbol.contains("_builtinIntegerLiteral") || symbol.contains("_builtinBooleanLiteral")
+          || symbol == "$sSb1nopyS2bFZ" || symbol.contains("oiy")
       else { return nil }
+
+      // The Boolean literal initializer's one-bit input uses the all-ones
+      // representation of true in compiler output. Other integers are not
+      // canonical Boolean literal evidence and remain opaque malformed input.
+      if symbol == "$sSb22_builtinBooleanLiteralSbBi1__tcfC" {
+        guard arguments.count >= 1, let literal = exactMachineInteger(arguments[0])
+        else { return nil }
+        switch literal {
+        case 0: return typedBoolValue(false)
+        case -1: return typedBoolValue(true)
+        default: return nil
+        }
+      }
+
+      // Prefix Boolean negation and equality are concrete core operations.
+      // Their operands are the checker's mathematical Boolean facts, not the
+      // all-ones representation accepted by the literal initializer above.
+      if symbol == "$sSb1nopyS2bFZ" {
+        guard arguments.count >= 1, let input = exactBooleanTruth(arguments[0])
+        else { return nil }
+        return typedBoolValue(!input)
+      }
+      if symbol == "$sSb2eeoiyS2b_SbtFZ" {
+        guard arguments.count >= 2, let left = exactBooleanTruth(arguments[0]),
+          let right = exactBooleanTruth(arguments[1])
+        else { return nil }
+        return typedBoolValue(left == right)
+      }
 
       for type in coreIntegerTypes {
         if symbol == type.initializer {
@@ -2866,19 +2908,109 @@ struct SILParser {
       return (output, typedIntegerValue(result))
     }
 
-    let exactIntegerMemoryApplication = exactCoreIntegerMemoryApplication()
-    let preservesExactIntegerMemoryApplication: Bool
-    if exactIntegerMemoryApplication != nil {
-      preservesExactIntegerMemoryApplication = true
-    } else {
-      preservesExactIntegerMemoryApplication = false
+    /// Interpret `Equatable` and `Comparable` operations for the core scalar
+    /// types. Silgen passes the two operands by indirect guaranteed memory
+    /// even though the Boolean result is returned directly. The concrete
+    /// equality witness spelling is equality itself; the generic default `!=`
+    /// extension is exactly its negation. Ordering witnesses are the ordinary
+    /// strict or inclusive mathematical order of the fixed-width integer.
+    /// These pure operations cannot write through or capture either input
+    /// address. Recognition therefore has two parts: the recognized shape
+    /// always preserves operand memory, while exact operands additionally
+    /// produce an exact Boolean result.
+    func exactCoreComparisonApplication() -> (recognized: Bool, value: SILValue?) {
+      guard opcode == "apply" || opcode == "try_apply" || opcode == "begin_apply" else {
+        return (false, nil)
+      }
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      guard let calleeID = ids.first, let callee = values[calleeID] else { return (false, nil) }
+
+      // The argument list is the last parenthesized group before the type,
+      // exactly as in the ordinary `apply` interpretation below.
+      var open = typeStart
+      while open > opcodeEnd, text.bytes[open - 1] != 0x28 { open -= 1 }
+      let argumentIDs = SILParser.valueIDs(in: text, from: open, to: typeStart)
+      guard argumentIDs.count == 3 else { return (false, nil) }
+
+      let typeName: String
+      let operation: String
+      let negated: Bool
+      switch callee.origin {
+      case .function(let symbol):
+        guard symbol == "$sSQsE2neoiySbx_xtFZ" else { return (false, nil) }
+        operation = "equal"
+        negated = true
+        guard let less = text.find("<", from: opcodeEnd), less < open else { return (false, nil) }
+        let substitutionStart = less + 1
+        var substitutionEnd = substitutionStart
+        while substitutionEnd < open,
+          isIdentifierByte(text.bytes[substitutionEnd]) || text.bytes[substitutionEnd] == 0x2E
+        { substitutionEnd += 1 }
+        guard substitutionEnd > substitutionStart, substitutionEnd < open,
+          text.bytes[substitutionEnd] == 0x2C || text.bytes[substitutionEnd] == 0x3E
+        else { return (false, nil) }
+        typeName = text.string(substitutionStart..<substitutionEnd)
+      case .witness(let key, let witnessType):
+        negated = false
+        switch key {
+        case "Equatable.\"==\"": operation = "equal"
+        case "Comparable.\"<\"": operation = "less"
+        case "Comparable.\"<=\"": operation = "lessEqual"
+        case "Comparable.\">\"": operation = "greater"
+        case "Comparable.\">=\"": operation = "greaterEqual"
+        default: return (false, nil)
+        }
+        typeName = witnessType
+      default:
+        return (false, nil)
+      }
+      let isBoolean = typeName == "Bool"
+      guard (isBoolean && operation == "equal") || coreIntegerType(named: typeName) != nil
+      else { return (false, nil) }
+
+      func exactInput(_ position: Int) -> Int? {
+        guard argumentIDs.count > position else { return nil }
+        if let direct = values[argumentIDs[position]], let integer = exactMachineInteger(direct) {
+          return integer
+        }
+        guard let base = memoryBase(of: argumentIDs[position]), let stored = storedValue(at: base)
+        else { return nil }
+        return exactMachineInteger(stored)
+      }
+
+      guard let leftInteger = exactInput(0), let rightInteger = exactInput(1)
+      else { return (true, nil) }
+      let answer: Bool
+      if isBoolean {
+        guard leftInteger == 0 || leftInteger == 1, rightInteger == 0 || rightInteger == 1
+        else { return (true, nil) }
+        answer = leftInteger == rightInteger
+      } else {
+        guard let type = coreIntegerType(named: typeName),
+          integerIsRepresentable(leftInteger, width: type.width, signed: type.signed),
+          integerIsRepresentable(rightInteger, width: type.width, signed: type.signed)
+        else { return (true, nil) }
+        switch operation {
+        case "equal": answer = leftInteger == rightInteger
+        case "less": answer = leftInteger < rightInteger
+        case "lessEqual": answer = leftInteger <= rightInteger
+        case "greater": answer = leftInteger > rightInteger
+        default: answer = leftInteger >= rightInteger
+        }
+      }
+      return (true, typedBoolValue(negated ? !answer : answer))
     }
+
+    let exactIntegerMemoryApplication = exactCoreIntegerMemoryApplication()
+    let exactComparisonApplication = exactCoreComparisonApplication()
+    let preservesExactScalarMemoryApplication =
+      exactIntegerMemoryApplication != nil || exactComparisonApplication.recognized
 
     // A local address passed anywhere the dataflow does not understand may be
     // stored elsewhere and written later. Conservatively forget every slot in
     // that allocation before interpreting this instruction. Reads and
     // projections in the whitelist cannot perform such a write by themselves.
-    if !SILParser.isLocalMemoryAccessOpcode(opcode), !preservesExactIntegerMemoryApplication {
+    if !SILParser.isLocalMemoryAccessOpcode(opcode), !preservesExactScalarMemoryApplication {
       for id in SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart) {
         if let base = memoryBase(of: id) { invalidateMemory(root: base.root) }
       }
@@ -3627,6 +3759,7 @@ struct SILParser {
       }
       define(
         exactCoreLibraryApplicationValue(calleeID: calleeID, arguments: arguments)
+          ?? exactComparisonApplication.value
           ?? SILValue(origin: .unknown, noEscape: false))
     case "init_existential_addr":
       // The concrete value of an opaque existential is one exact child cell
