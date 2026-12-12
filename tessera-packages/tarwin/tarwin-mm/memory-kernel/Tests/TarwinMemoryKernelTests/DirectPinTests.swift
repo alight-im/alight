@@ -49,6 +49,16 @@ final class DirectPinTests: XCTestCase {
       })
   }
 
+  private func translationFrames(
+    _ host: Host, _ object: MemoryObjectHandle, _ pages: Range<Int>
+  ) -> [TranslationFrame?]? {
+    var output = [TranslationFrame?](repeating: nil, count: pages.count)
+    let written = output.withUnsafeMutableBufferPointer { buffer in
+      host.memory.pointee.objectTranslationFrames(object, pageRange: pages, into: buffer)
+    }
+    return written ? output : nil
+  }
+
   /// A demand-zero hole has no publishable frame. Materialization supplies
   /// one serialized frame answer, pinning keeps that exact answer stable, and
   /// destroying the object makes the handle stale rather than recycling it
@@ -77,6 +87,44 @@ final class DirectPinTests: XCTestCase {
     XCTAssertNil(host.memory.pointee.objectTranslationFrame(object, page: 0))
   }
 
+  /// A range lookup is one exact serialized snapshot: resident holes stay
+  /// nil and are not materialized by the query, while malformed geometry,
+  /// a wrong output count, an out-of-object range and a stale handle write
+  /// nothing and fail before one output element changes.
+  func testTranslationFrameRangeSnapshotIsExactAndDoesNotMaterialize() {
+    let host = Host()
+    guard let object = create(host, pages: 3) else { return XCTFail("object creation refused") }
+    XCTAssertEqual(write(host, object, bytes: [0x31], offset: 0), true)
+    XCTAssertEqual(write(host, object, bytes: [0x33], offset: Int(Host.pageSize) * 2), true)
+
+    guard let snapshot = translationFrames(host, object, 0..<3) else {
+      return XCTFail("resident range snapshot refused")
+    }
+    XCTAssertNotNil(snapshot[0])
+    XCTAssertNil(snapshot[1])
+    XCTAssertNotNil(snapshot[2])
+    XCTAssertNil(host.memory.pointee.objectTranslationFrame(object, page: 1))
+    guard let before = snapshot[0] else { return XCTFail("first frame missing") }
+
+    var short = [TranslationFrame?](repeating: before, count: 2)
+    let shortWrite = short.withUnsafeMutableBufferPointer { buffer in
+      host.memory.pointee.objectTranslationFrames(object, pageRange: 0..<3, into: buffer)
+    }
+    XCTAssertFalse(shortWrite)
+    XCTAssertEqual(short, [before, before])
+
+    var one = [TranslationFrame?](repeating: before, count: 1)
+    let malformedWrite = one.withUnsafeMutableBufferPointer { buffer in
+      host.memory.pointee.objectTranslationFrames(object, pageRange: 1..<1, into: buffer)
+    }
+    XCTAssertFalse(malformedWrite)
+    XCTAssertEqual(one, [before])
+    XCTAssertNil(translationFrames(host, object, 2..<4))
+
+    XCTAssertEqual(destroy(host, object), true)
+    XCTAssertNil(translationFrames(host, object, 0..<3))
+  }
+
   /// Release is per page and exactly once: an already released page fails
   /// without disturbing its still-pinned neighbor, and malformed ranges fail
   /// without touching either page.
@@ -87,14 +135,31 @@ final class DirectPinTests: XCTestCase {
       write(host, object, bytes: [UInt8](repeating: 0x63, count: Int(Host.pageSize) * 2)), true)
     XCTAssertTrue(pin(host, object, 0..<2))
 
-    XCTAssertFalse(
-      host.memory.pointee.unpinObject(
-        object, pageRange: Range(uncheckedBounds: (lower: 1, upper: 0))))
+    XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 1..<1))
     XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 1..<3))
     XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 0..<1))
     XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 0..<1))
     XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 1..<2))
     XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 1..<2))
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// Pins nest by count. Releasing one of two pins leaves the volatile page
+  /// wired against purge, and only the balancing second release returns its
+  /// backing to volatile reclamation.
+  func testUnpinBalancesRepeatedPinsExactly() {
+    let host = Host()
+    guard let object = create(host, pages: 1, discardable: true)
+    else { return XCTFail("discardable object creation refused") }
+    XCTAssertEqual(write(host, object, bytes: [0x84]), true)
+    XCTAssertTrue(pin(host, object, 0..<1))
+    XCTAssertTrue(pin(host, object, 0..<1))
+
+    XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 0..<1))
+    XCTAssertNotEqual(reclaimOnce(host), .purgeVolatile)
+    XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 0..<1))
+    XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 0..<1))
+    XCTAssertEqual(reclaimOnce(host), .purgeVolatile)
     XCTAssertEqual(destroy(host, object), true)
   }
 
@@ -167,6 +232,9 @@ final class DirectPinTests: XCTestCase {
     else { return XCTFail("pinned file backing has no lease frame") }
     XCTAssertFalse(leaseFrame.taggable)
     XCTAssertEqual(physical, leaf.physical)
+    guard let batch = translationFrames(host, mapped.object, mapped.page..<mapped.page + 1),
+      batch.count == 1, batch[0] == leaseFrame
+    else { return XCTFail("range lookup did not reproduce the pinned lease") }
 
     XCTAssertTrue(host.memory.pointee.unpinObject(mapped.object, pageRange: mapped.page..<mapped.page + 1))
     XCTAssertFalse(host.memory.pointee.unpinObject(mapped.object, pageRange: mapped.page..<mapped.page + 1))

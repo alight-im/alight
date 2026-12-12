@@ -1441,8 +1441,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// the memory composition's platform owner; a `.lease` location is already
   /// the cache frame's physical byte address. The answer does not pin
   /// anything: without a pin through `pinObject`, a later fault or reclaim
-  /// operation can retire it. Nil when the object or page is
-  /// stale, backing is not resident, the caller is not a thread that may
+  /// operation can retire it. Nil when the object or page is stale,
+  /// backing is not resident, the caller is not a thread that may
   /// sleep, or the frame was retired after an uncorrectable memory error.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised, under the memory lock.
@@ -1454,6 +1454,40 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       unsafe composition.pointee.objects.translationFrame(object, page: page)  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
     }
     return frame ?? nil
+  }
+
+  /// The frames that translations of every page of `pageRange` of `object`
+  /// would publish in one serialized memory-owner snapshot (section 13.5).
+  /// `output` must have exactly one element for each page; true writes every element
+  /// exactly once, with nil where that page had no resident publishable frame
+  /// in the same snapshot. The lookup neither pins nor materializes backing,
+  /// so entries are stable across later fault or reclaim operations only for
+  /// pages the caller has already pinned through `pinObject`. False writes no
+  /// element: the object or range is stale or malformed, the output count is
+  /// not the exact page count, or the caller is not a thread that may sleep.
+  /// Frame locations have the same meaning as `objectTranslationFrame`'s.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock. `output` is caller-pinned storage valid
+  // for its whole count and not aliased with the object bytes being examined.
+  @_semantics("tarwin.context.sleepable")
+  public func objectTranslationFrames(
+    _ object: MemoryObjectHandle, pageRange: Range<Int>,
+    into output: UnsafeMutableBufferPointer<TranslationFrame?>
+  ) -> Bool {
+    guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
+      output.count == pageRange.upperBound - pageRange.lowerBound
+    else { return false }
+    let written: Bool? = serialized {
+      guard let info = unsafe composition.pointee.objects.info(object),  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
+        pageRange.upperBound <= info.pages
+      else { return false }
+      for page in pageRange {
+        unsafe output[page - pageRange.lowerBound] = composition.pointee.objects.translationFrame(  // Invariant: as above; the index is inside the exact-count output validated by the caller contract.
+          object, page: page)
+      }
+      return true
+    }
+    return written ?? false
   }
 
   /// Release the device-access pins of exactly `pageRange` of `object`
