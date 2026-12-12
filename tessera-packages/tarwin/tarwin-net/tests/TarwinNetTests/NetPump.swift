@@ -827,13 +827,14 @@ final class NetPumpUdpTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     let sink = BoxSink()
     // 3000 bytes over segmentSize 1000 → three segments, each its own
-    // checksummed wire packet.
+    // checksummed wire packet. The result carries the final segment as
+    // encoding evidence; the train itself is what publication received.
     guard
-      case .packets(let packets) = pump.sendDatagramTrain(
+      case .packet(let finalSegment) = pump.sendDatagramTrain(
         route(), [UInt8](repeating: 5, count: 3000), segmentSize: 1000, at: 50,
         publish: { e in sink.publish(e) })
     else { return XCTFail() }
-    XCTAssertEqual(packets.count, 3)
+    XCTAssertEqual(finalSegment, sink.packets.last?.bytes)
     XCTAssertEqual(sink.packets.count, 3)
     for (i, egress) in sink.packets.enumerated() {
       XCTAssertNotEqual(egress.flow, 0)

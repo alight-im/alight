@@ -5,9 +5,10 @@
 // flow control with zero-window persistence, bounded backoff retransmission
 // plus exact fast-retransmit loss evidence, exactly attributed ICMP error
 // evidence, RFC 1191 path-MTU resegmentation of the connection's output,
-// RFC 5961 challenge-acknowledgement hardening and canonical refusal of wire
-// forms the endpoint did not negotiate. The network stack of the stopped
-// kernel is never touched.
+// RFC 5961 challenge-acknowledgement hardening, RFC 6298 round-trip
+// measurement with Karn's retransmission exclusion and canonical refusal of
+// wire forms the endpoint did not negotiate. The network stack of the
+// stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -25,6 +26,19 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// one unacknowledged frame doubles the following interval under RFC 6298
   /// binary backoff; a newly tracked frame starts again at this value.
   public let retransmitNanoseconds: UInt64
+  /// Lower bound applied to the measured retransmission timeout of RFC 6298
+  /// rule 2.4. The composition knows the link's worst acceptable latency
+  /// scale before any measurement exists, so zero — the default — uses the
+  /// initial interval itself as that floor: round-trip evidence can raise
+  /// the timeout above the composition's conservative starting point but
+  /// never drop it into spurious-retransmission territory the composition
+  /// did not accept. A nonzero value is an explicit floor instead.
+  public let retransmitMinimumNanoseconds: UInt64
+  /// Clock granularity G of RFC 6298 rule 2.4 in the `now` clock's units.
+  /// The endpoint cannot know how finely its composition's monotonic clock
+  /// advances, so the composition supplies it; zero means the measured
+  /// variance term alone guards against underestimation.
+  public let retransmitGranularityNanoseconds: UInt64
   /// Minimum interval between emitted ICMP destination-unreachable errors.
   /// The first validated error is emitted immediately; zero deliberately
   /// disables rate limiting. Echo replies are mandatory host service, not
@@ -46,6 +60,8 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   public init(
     localMAC: DebugMacAddress, localIPv4: UInt32, port: UInt16,
     initialSequence: UInt32, retransmitNanoseconds: UInt64 = 200_000_000,
+    retransmitMinimumNanoseconds: UInt64 = 0,
+    retransmitGranularityNanoseconds: UInt64 = 0,
     icmpErrorNanoseconds: UInt64 = 1_000_000_000,
     fragmentReassemblyNanoseconds: UInt64 = 15_000_000_000,
     challengeAckNanoseconds: UInt64 = 5_000_000_000,
@@ -56,6 +72,8 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
     self.port = port
     self.initialSequence = initialSequence
     self.retransmitNanoseconds = retransmitNanoseconds
+    self.retransmitMinimumNanoseconds = retransmitMinimumNanoseconds
+    self.retransmitGranularityNanoseconds = retransmitGranularityNanoseconds
     self.icmpErrorNanoseconds = icmpErrorNanoseconds
     self.fragmentReassemblyNanoseconds = fragmentReassemblyNanoseconds
     self.challengeAckNanoseconds = challengeAckNanoseconds
@@ -247,11 +265,29 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// peer responsive without proving that the retransmitted frame arrived.
   private var inFlightBackoff: UInt64 = 0
   private var inFlightZeroWindowProbe = false
+  /// Karn's retransmission exclusion for the current in-flight frame: once
+  /// any emission after the first has carried these bytes — timer-driven,
+  /// fast-retransmit, repeated-synchronizer or path-MTU loss evidence alike
+  /// — an acknowledgement can no longer be attributed to one emission, so
+  /// completing the frame contributes no round-trip sample.
+  private var inFlightRetransmitted = false
   /// Count of consecutive exact pure duplicate acknowledgements for the
   /// current in-flight frame. RFC 5681 fast retransmission uses the third;
   /// zero-window refusals and window-carrying progress evidence never count.
   private var inFlightDuplicateAcknowledgements: UInt8 = 0
   private var hasInFlight = false
+
+  /// RFC 6298 round-trip estimators in fixed point: the smoothed round-trip
+  /// time scaled by eight and its mean variation scaled by four, so the
+  /// 7/8–1/8 and 3/4–1/4 integrators are exact integer arithmetic.
+  /// Measurement is per-connection state and resets with it; the endpoint
+  /// serves whichever peer connects and cannot assume a later peer shares
+  /// the earlier one's path. No measurement exists until the first frame
+  /// completes without retransmission, and the initial interval governs
+  /// until one does.
+  private var rttMeasured = false
+  private var rttSmoothedX8: UInt64 = 0
+  private var rttVariationX4: UInt64 = 0
 
   private static let maximumFrameBytes: UInt64 = 1514
   private static let tcpHeaderAndIPv4AndEthernetBytes: UInt64 = 14 + 20 + 20
@@ -413,7 +449,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = false
+    inFlightRetransmitted = false
     inFlightDuplicateAcknowledgements = 0
+    rttMeasured = false
+    rttSmoothedX8 = 0
+    rttVariationX4 = 0
   }
 
   /// Clear all undelivered input evidence. Consumed bytes have already had
@@ -1365,6 +1405,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
     else { return }
 
     updatePeerWindow(tcp)
+    // The completing handshake acknowledgement is the connection's first
+    // round-trip evidence: the synchronizer was tracked exactly like data,
+    // and measuring it lets the first data frame already time out on the
+    // measured path rather than on the composition's pre-evidence guess.
+    measureRoundTrip(now: now)
     clearInFlight()
     phase = .established
     guard connect() else {
@@ -1502,7 +1547,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
     // input or FIN in simultaneous close. Sequence input must therefore be
     // consumed and acknowledged before returning the endpoint to listen.
     let completedClose = acknowledgementState == .complete && phase == .lastAck
-    if acknowledgementState == .complete { clearInFlight() }
+    if acknowledgementState == .complete {
+      measureRoundTrip(now: now)
+      clearInFlight()
+    }
     updatePeerWindow(tcp)
 
     // Copy the sequence-consuming part into fixed window-indexed reassembly
@@ -1693,6 +1741,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = false
+    inFlightRetransmitted = false
     inFlightDuplicateAcknowledgements = 0
   }
 
@@ -1835,6 +1884,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = zeroWindowProbe
+    inFlightRetransmitted = false
     inFlightDuplicateAcknowledgements = 0
     // Emit Ethernet's 60-byte minimum before the FCS; bytes past the IPv4
     // total length are zero padding because the frame storage started zeroed.
@@ -1861,6 +1911,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = zeroWindowProbe
+    inFlightRetransmitted = false
     inFlightDuplicateAcknowledgements = 0
     emitFrame(max(total, 60)) { frame[Int($0)] }
   }
@@ -1893,14 +1944,67 @@ public struct DebugNetworkEndpoint: ~Copyable {
     ) { frame[Int($0) + 14] = $1 }
   }
 
+  /// RFC 6298 round-trip measurement for the completing in-flight frame.
+  /// Karn's exclusion is exact here because output is stop-and-wait: any
+  /// re-emission of the frame — timer, fast retransmit, repeated
+  /// synchronizer or path-MTU evidence — makes the completing
+  /// acknowledgement unattributable to one emission, and the frame is then
+  /// the only sequence-consuming output outstanding, so no older ambiguity
+  /// survives its completion either. The first sample seeds the smoothed
+  /// estimate and half of it seeds the variation (rule 2.2); later samples
+  /// use the rule 2.3 integrators in fixed point. Saturating arithmetic
+  /// keeps even a composition clock that wrapped between emission and
+  /// completion total rather than trapping.
+  private mutating func measureRoundTrip(now: UInt64) {
+    guard hasInFlight, !inFlightRetransmitted else { return }
+    let sample = now &- inFlightAt
+    if !rttMeasured {
+      rttMeasured = true
+      rttSmoothedX8 = sample > UInt64.max / 8 ? UInt64.max : sample * 8
+      rttVariationX4 = sample > UInt64.max / 2 ? UInt64.max : sample * 2
+      return
+    }
+    let smoothed = rttSmoothedX8 / 8
+    let delta = smoothed > sample ? smoothed - sample : sample - smoothed
+    // RTTVAR <- (3/4) RTTVAR + (1/4) |SRTT - R'|; in units scaled by four
+    // the integrator is V <- V - V/4 + delta.
+    let variation = rttVariationX4 - rttVariationX4 / 4
+    rttVariationX4 = variation > UInt64.max - delta ? UInt64.max : variation + delta
+    // SRTT <- (7/8) SRTT + (1/8) R'; in units scaled by eight the
+    // integrator is S <- S - S/8 + R'.
+    let decayed = rttSmoothedX8 - rttSmoothedX8 / 8
+    rttSmoothedX8 = decayed > UInt64.max - sample ? UInt64.max : decayed + sample
+  }
+
+  /// The measured retransmission timeout of RFC 6298 rule 2.4 before
+  /// backoff: SRTT + max(G, 4·RTTVAR), bounded below by the composition's
+  /// floor. The floor defaults to the initial interval itself, so
+  /// measurement can raise the timeout above the latency scale the
+  /// composition already accepted as safe but never drop below it into
+  /// spurious retransmission.
+  private func measuredRetransmissionTimeout() -> UInt64 {
+    let floor = configuration.retransmitMinimumNanoseconds == 0
+      ? configuration.retransmitNanoseconds
+      : configuration.retransmitMinimumNanoseconds
+    let smoothed = rttSmoothedX8 / 8
+    let variation = rttVariationX4 / 4
+    let quadrupled = variation > UInt64.max / 4 ? UInt64.max : variation * 4
+    let margin = max(configuration.retransmitGranularityNanoseconds, quadrupled)
+    let timeout = smoothed > UInt64.max - margin ? UInt64.max : smoothed + margin
+    return max(floor, timeout)
+  }
+
   /// RFC 6298 binary backoff for the current retransmission generation. The
-  /// composition value is the initial interval. Each timer-driven emission
+  /// base interval is the measured timeout once any unretransmitted frame
+  /// has completed on this connection and the composition's initial
+  /// interval before that first measurement. Each timer-driven emission
   /// doubles the next interval, while the eight-generation cap keeps the
   /// exponent itself bounded. Saturating doubling makes even an
   /// extreme composition value total rather than wrapping into immediate
   /// retransmission.
   private func retransmissionInterval() -> UInt64 {
-    var interval = configuration.retransmitNanoseconds
+    var interval = rttMeasured
+      ? measuredRetransmissionTimeout() : configuration.retransmitNanoseconds
     var doublings = inFlightBackoff
     while doublings != 0 {
       if interval > UInt64.max / 2 { return UInt64.max }
@@ -1917,8 +2021,13 @@ public struct DebugNetworkEndpoint: ~Copyable {
     guard hasInFlight, inFlightFrameBytes != 0 else { return }
     let frame = inFlightFrame
     // Every emission, whether timer-driven or loss-evidence-driven, starts
-    // the interval the next retransmission deadline measures.
+    // the interval the next retransmission deadline measures. Because this
+    // storage only ever emits again after the first transmission tracked
+    // it, every emission through here is a retransmission in Karn's sense:
+    // the completing acknowledgement can no longer be attributed to one
+    // emission and contributes no round-trip sample.
     inFlightAt = now
+    inFlightRetransmitted = true
     emitFrame(inFlightFrameBytes) { frame[Int($0)] }
   }
 }

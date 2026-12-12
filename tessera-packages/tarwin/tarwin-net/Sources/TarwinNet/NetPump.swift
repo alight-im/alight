@@ -214,6 +214,11 @@ public final class NetPump {
   /// fragment at a time through this memory rather than materializing a
   /// vector whose size peer-visible payload length chooses.
   private let udpFragmentationStore: UdpFragmentationScratchStore
+  /// Fixed current-segment scratch of software UDP segmentation (decision
+  /// NET-181). Segmentation output streams one re-headed segment at a time
+  /// through this memory rather than materializing a vector whose size
+  /// peer-visible payload length chooses.
+  private let udpSegmentationStore: UdpSegmentationScratchStore
   /// IGMP/MLD host state per interface in fixed owner memory (decision
   /// NET-160). Tables are created lazily inside premeasured interface slots;
   /// reports and leaves emit paced like all egress, and an idle interface
@@ -543,6 +548,12 @@ public final class NetPump {
   /// most `UdpFragmentation.packetByteLimit`. The default admits every
   /// non-jumbogram UDP/IPv6 datagram; a smaller explicit composition bound
   /// honestly refuses what its scratch cannot encode.
+  ///
+  /// `udpSegmentationBytes` is the capacity of the fixed packet extent used
+  /// for software UDP segmentation (decision NET-181), at most
+  /// `UdpSegmentation.packetByteLimit`. The default admits every segment
+  /// train the non-jumbogram profile can encode; a smaller explicit
+  /// composition bound honestly refuses what its scratch cannot encode.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
@@ -553,7 +564,8 @@ public final class NetPump {
     multipathTokenCapacity requestedMultipathTokenCapacity: Int? = nil,
     membershipInterfaceCapacity: Int = 8, membershipGroupCapacity: Int = 1024,
     membershipSourceCapacity: Int = 1024,
-    udpFragmentationBytes: Int = UdpFragmentation.packetByteLimit
+    udpFragmentationBytes: Int = UdpFragmentation.packetByteLimit,
+    udpSegmentationBytes: Int = UdpSegmentation.packetByteLimit
   ) {
     self.sessionCapacity = sessionCapacity
     let multipathTokenCapacity: Int
@@ -595,6 +607,9 @@ public final class NetPump {
     guard let udpFragmentationStore = UdpFragmentationScratchStore(bytes: udpFragmentationBytes)
     else { preconditionFailure("pump UDP fragmentation memory does not format") }
     self.udpFragmentationStore = udpFragmentationStore
+    guard let udpSegmentationStore = UdpSegmentationScratchStore(bytes: udpSegmentationBytes)
+    else { preconditionFailure("pump UDP segmentation memory does not format") }
+    self.udpSegmentationStore = udpSegmentationStore
     let foldedEntropy = demuxKey.0 ^ (demuxKey.1 &* 0x9e37_79b9_7f4a_7c15)
     ipv6FragmentIdentification = UInt32(
       truncatingIfNeeded: foldedEntropy ^ (foldedEntropy >> 32))
@@ -2502,27 +2517,54 @@ public final class NetPump {
   /// fallback for interfaces without udpSegmentation offload (composition
   /// checks the capability bit and calls this only then — with the offload
   /// the driver takes one jumbo frame instead, which this layer does not
-  /// encode). Each segment is an independently valid wire packet, paced
-  /// through the same flow state as singletons.
+  /// encode). Each segment is an independently valid wire packet, re-headed
+  /// in the pump's fixed segmentation scratch and published one at a time
+  /// (decision NET-181), paced through the same flow state as singletons.
+  /// The result carries the final segment as proof of encoding: the
+  /// caller's contract uses the packet case only as a validity signal.
   @discardableResult
   public func sendDatagramTrain(
     _ route: UdpRoute, _ payload: [UInt8], segmentSize: Int, at now: UInt64,
     background: Bool = false, publish: (NetEgress) -> Bool
-  ) -> SegmentationResult {
-    guard case .packets(let packets) = udpSegmentedOutput(route, payload, segmentSize: segmentSize)
+  ) -> OutputResult {
+    guard let source = NetAddress(route.source), let destination = NetAddress(route.destination),
+      source.family == route.family, destination.family == route.family
     else { return .invalid }
+    let path = IpPath(
+      source: source, destination: destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp)
     let flow = flowKey(
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
-    for bytes in packets {
-      let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
-      // Same drop semantics as singletons: publication refusal loses the
-      // segment, the train is not atomic — UDP reliability is the client's.
-      _ = publish(
-        NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
+    var finalSegment: [UInt8]?
+    let outcome = payload.withPacketBytes { payloadView in
+      UdpSegmentation.write(
+        path: path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+        payload: payloadView, segmentSize: segmentSize,
+        storage: udpSegmentationStore.segment
+      ) { segment in
+        let bytes = packetCopy(segment)
+        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
+        // Same drop semantics as singletons: publication refusal loses the
+        // segment, the train is not atomic — UDP reliability is the
+        // client's.
+        _ = publish(
+          NetEgress(
+            connection: 0, bytes: bytes, notBefore: notBefore, flow: flow,
+            background: background))
+        finalSegment = bytes
+      }
     }
-    return .packets(packets)
+    switch outcome {
+    case .written:
+      guard let finalSegment else { return .invalid }
+      return .packet(finalSegment)
+    case .noRoom:
+      return .tooLarge
+    case .invalid:
+      return .invalid
+    }
   }
 
   /// What a coalesced receive train became.

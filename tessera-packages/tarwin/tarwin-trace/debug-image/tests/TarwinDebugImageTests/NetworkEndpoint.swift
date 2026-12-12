@@ -205,6 +205,8 @@ private final class EndpointHarness {
 
   init(
     initialSequence: UInt32 = 5000,
+    retransmitMinimumNanoseconds: UInt64 = 0,
+    retransmitGranularityNanoseconds: UInt64 = 0,
     challengeAckNanoseconds: UInt64 = 5_000_000_000,
     challengeAcknowledgementsPerInterval: UInt64 = 10
   ) {
@@ -213,8 +215,18 @@ private final class EndpointHarness {
       configuration: DebugNetworkConfiguration(
         localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
         initialSequence: initialSequence, retransmitNanoseconds: 200,
+        retransmitMinimumNanoseconds: retransmitMinimumNanoseconds,
+        retransmitGranularityNanoseconds: retransmitGranularityNanoseconds,
         challengeAckNanoseconds: challengeAckNanoseconds,
         challengeAcknowledgementsPerInterval: challengeAcknowledgementsPerInterval))
+  }
+
+  func handshake(synAt: UInt64 = 0, establishedAt: UInt64 = 0) {
+    receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: synAt)
+    receive(
+      peerTCPFrame(
+        sequence: 1001, acknowledgement: initialSequence &+ 1, flags: DebugTCPFlag.ack),
+      now: establishedAt)
   }
 
   func emit(_ length: UInt64, _ byte: (UInt64) -> UInt8) {
@@ -246,13 +258,6 @@ private final class EndpointHarness {
 
   func close(now: UInt64 = 0) {
     endpoint.close(now: now, stream: &stream, emitFrame: emit)
-  }
-
-  func handshake() {
-    receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
-    receive(
-      peerTCPFrame(
-        sequence: 1001, acknowledgement: initialSequence &+ 1, flags: DebugTCPFlag.ack))
   }
 }
 
@@ -3938,4 +3943,178 @@ func networkEndpointFragmentationNeededEvidenceAnchorsTheDeadlineWithoutBackoffR
   harness.poll(now: 650)
   #expect(harness.emitted.count == emissionsBeforeError + 2)
   #expect(harness.emitted.last == harness.emitted[emissionsBeforeError])
+}
+
+@Test
+func networkEndpointRoundTripMeasurementRaisesTheTimeoutAboveTheInitialFloor() {
+  let harness = EndpointHarness()
+  // The completing handshake acknowledgement is the first round-trip
+  // sample: 100 ns. RFC 6298 rule 2.2 seeds SRTT = 100 and RTTVAR = 50,
+  // so the measured timeout is 100 + 4·50 = 300 ns, above the 200 ns
+  // initial interval the zero minimum selects as floor.
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 200)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // The pre-measurement initial interval would expire at 400; the measured
+  // timeout is exact loss evidence only at emission + 300 = 500.
+  harness.poll(now: 450)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 499)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 500)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+
+  // Backoff doubles the measured base, not the initial interval: the next
+  // deadline is 500 + 600.
+  harness.poll(now: 1_099)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 1_100)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointKarnExcludesRetransmittedFramesFromRoundTripMeasurement() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 0)
+  #expect(harness.emitted.count == 1)
+
+  // One timer-driven retransmission makes the frame unattributable in
+  // Karn's sense: the completing acknowledgement can no longer name the
+  // emission it answers, so it contributes no round-trip sample even
+  // though 800 ns passed since the retransmission.
+  harness.poll(now: 200)
+  #expect(harness.emitted.count == 2)
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.ack),
+    now: 1_000)
+  #expect(!harness.outputInFlight())
+
+  // The next frame therefore still times out on the 200 ns interval rather
+  // than on a measured timeout the ambiguous acknowledgement would have
+  // produced.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66]), now: 1_010)
+  #expect(harness.emitted.count == 3)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 1_209)
+  #expect(harness.emitted.count == 3)
+  harness.poll(now: 1_210)
+  #expect(harness.emitted.count == 4)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointRoundTripSmoothingUsesTheRFC6298Integrators() {
+  // An explicit negligible floor keeps the composition's initial interval
+  // out of the arithmetic so the integrator output is observable exactly.
+  let harness = EndpointHarness(retransmitMinimumNanoseconds: 1)
+  // First sample 100: SRTT = 100, RTTVAR = 50, timeout = 100 + 200 = 300.
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 200)
+  #expect(harness.emitted.count == 1)
+
+  // The frame completes unretransmitted at 360 for a sample of 160.
+  // RTTVAR <- (3/4)·50 + (1/4)·|100 - 160| = 52 with the scaled integrator,
+  // SRTT <- (7/8)·100 + (1/8)·160 = 107, so the next timeout is
+  // 107 + 4·52 = 315 exactly.
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.ack),
+    now: 360)
+  #expect(!harness.outputInFlight())
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66]), now: 400)
+  #expect(harness.emitted.count == 2)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 714)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 715)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointRetransmissionGranularityRaisesTheMeasuredMargin() {
+  // G is the composition clock's granularity: with G = 500 the rule 2.4
+  // margin is max(500, 4·RTTVAR) even when the variance term is smaller.
+  let harness = EndpointHarness(
+    retransmitMinimumNanoseconds: 1, retransmitGranularityNanoseconds: 500)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 200)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // SRTT = 100 and the margin is 500 rather than 4·50 = 200, so the
+  // timeout is exactly 600 measured from the emission at 200.
+  harness.poll(now: 799)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 800)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointRoundTripMeasurementIsPerConnectionState() {
+  let harness = EndpointHarness()
+  // A slow first connection measures a timeout well above the initial
+  // interval; a peer reset then ends it before any data acknowledgement.
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 200)
+  #expect(harness.emitted.count == 1)
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 0, flags: DebugTCPFlag.rst),
+    now: 300)
+  #expect(harness.endpoint.phase == .listen)
+
+  // A later connection cannot inherit the earlier peer's path evidence:
+  // the endpoint serves whichever peer connects, so measurement is
+  // per-connection state. The fast second handshake samples zero and the
+  // initial interval floor governs exactly again.
+  harness.handshake(synAt: 400, establishedAt: 400)
+  harness.emitted.removeAll()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [67]), now: 500)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 699)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 700)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
 }

@@ -956,6 +956,22 @@ final class UdpFragmentationScratchStore {
   }
 }
 
+/// Hosted memory owner of the pump's UDP segmentation scratch (decision
+/// NET-181). Kernel composition measures the fixed segment extent beside
+/// the pump; this owner retains it while hosted composition uses the same
+/// bounded streaming mechanism. `bytes` is the capacity of the one extent
+/// the expanding writer re-heads each segment into.
+final class UdpSegmentationScratchStore {
+  let segment: UnsafeMutableRawBufferPointer
+
+  init?(bytes: Int) {
+    guard bytes > 0, bytes <= UdpSegmentation.packetByteLimit else { return nil }
+    segment = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+  }
+
+  deinit { segment.deallocate() }
+}
+
 extension LoopbackFrame {
   /// Array rendering of one frame for the hosted input surface. The kernel
   /// mechanism lends `first` and `second` directly and never materializes
