@@ -764,17 +764,20 @@ is the same successful no-op as the event's monotonic rule, and a fence
 refusal is terminal for the binding. One combined signal publishes the fence
 after the event value itself and before the first listener notification of
 that value, so no listener can observe the driver timeline advanced while
-its exported fence still necessarily shows the preceding value. Queue and
-device-completion paths may present the opaque timeline identity directly;
-it is still resolved as the same generation-tagged ticket, never trusted as
-index evidence. Device-slot revocation is positive terminal loss evidence:
-after the kernel fence composition has disconnected that owner and woken
-the fence's waiters with device loss, the export binding records the loss
-without inventing a final event value or attempting another signal.
+its exported fence still necessarily shows the preceding value. Queue,
+device-completion and drain paths may present the opaque timeline identity
+directly; it is still resolved as the same generation-tagged ticket, never
+trusted as index evidence, for inspection, fence access, publication,
+signaling, terminal loss and unbinding alike. Device-slot revocation is
+positive terminal loss evidence: after the kernel fence composition has
+disconnected that owner and woken the fence's waiters with device loss, the
+export binding records the loss without inventing a final event value or
+attempting another signal.
 Unbinding is positive drain evidence, not client teardown convenience: the
 object must be closed, every use except the export pin must be gone, and
 the fence must hold the final value or be lost. Only then may the driver's
-signaling handle close and the event pin end. Tests:
+signaling handle close and the event pin end, whether teardown names the
+event value or the opaque identity already carried by drain evidence. Tests:
 `KMetalDriverEventTableTests` and
 `KMetalDriverEventFenceTableTests`, the event-backed execution test in
 `KMetalExecutionTests` and the event-backed presentation tests in

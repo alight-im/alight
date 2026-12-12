@@ -167,6 +167,55 @@ extension IommuDma where T: SvaTranslation {
     }
   }
 
+  /// Bind one consenting process's pinned page tables behind the
+  /// shared-virtual enablement gate (Tarwin §13.12; DeviceKit.md §10.1).
+  /// This is the only bind admission a root-complex composition may use:
+  /// `bindSharedContext` without the gate exists for translation-unit
+  /// compositions whose device model is not PCIe-mediated. The gate's
+  /// evidence is consulted twice under the same serialization: once
+  /// before the domain's authority order runs, so a function without
+  /// completed enablement is refused as `.deviceSvaNotEnabled` rather
+  /// than consuming authority evidence, and again inside the attach step
+  /// against the kernel-chosen PASID, so the exact width the device was
+  /// enabled with bounds the installation itself. The lease inside the
+  /// evidence must equal the consent's lease exactly — a restarted driver
+  /// re-enables under its new epoch and never inherits the dead
+  /// instance's enablement, just as it never inherits its consents.
+  ///
+  /// The gate records nothing here: enablement is made by the feature
+  /// programmer's completion and erased only when no binding of the node
+  /// remains, both outside the bind path.
+  @_semantics("tarwin.context.any")
+  public mutating func bindSharedContext(
+    domain: inout SvaDomain, keys: IommuSvaKeys, gate: borrowing SvaEnablementGate,
+    consent: SvaConsentProof, tables: T.ProcessTables,
+    validateLease: (GroupLease) -> Bool,
+    validateConsent: (SvaConsentProof) -> Bool
+  ) -> Result<SvaBinding, SvaBindRejection> {
+    let lease = consent.lease
+    // The evidence must belong to the exact lease the consent names: a
+    // record of the same node under another epoch is the dead or the
+    // replacement instance's enablement, never this lease's, so the bind
+    // is refused before authority rather than reaching the install.
+    guard gate.evidence(forNode: lease.node)?.lease == lease else {
+      return .failure(.deviceSvaNotEnabled)
+    }
+    return domain.bind(
+      consent: consent, validateLease: validateLease, validateConsent: validateConsent
+    ) { pasid in
+      // The width proof runs against the kernel-chosen PASID at the exact
+      // install step: authority has already passed, so a refusal here is
+      // an attach failure of hardware state that was never made, and the
+      // PASID was never occupied.
+      guard gate.admits(lease: lease, pasid: pasid),
+        keys.canStore(pasid: pasid),
+        let key = installSharedContext(lease: lease, pasid: pasid, tables: tables),
+        keys.store(pasid: pasid, key: key)
+      else { return false }
+      return true
+    }
+  }
+
   /// Drive one binding through the mandatory retirement order of
   /// `SvaDomain.retire` with the IOMMU steps wired to this unit (Tarwin
   /// §19.4 rule 5, §13.12): stop page requests, detach the context,

@@ -104,6 +104,13 @@ public enum SvaBindRejection: Equatable, Error {
   case duplicateProcess
   /// The platform refused the attach.
   case attachFailed
+  /// The function's shared-virtual features are not enabled for the exact
+  /// lease the consent names: without ATS there is no device translation
+  /// cache to invalidate and without PRI no page-request channel, so a
+  /// binding would be unreachable hardware state. Enablement is proved
+  /// from composition-owned evidence, never from driver-restated
+  /// capability.
+  case deviceSvaNotEnabled
 }
 
 public enum SvaCompletion: Equatable {

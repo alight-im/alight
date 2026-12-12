@@ -218,7 +218,10 @@ public final class HostMachineControl: Sendable {
     var announceNetwork: (() -> Bool)?
     var dirtySample: DirtySample?
     var migrationCapture: MigrationCapture?
+    var migrationStorage: HostMigrationStorageSet?
     var migrationPrecopyActive = false
+    var migrationStorageActive = false
+    var migrationTerminalCapture = false
     var migrationDirtyTracking = false
     var migrationDirtyLogConsumed = false
     var snapshotActive = false
@@ -246,13 +249,13 @@ public final class HostMachineControl: Sendable {
     machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
     addCpu: @escaping () -> Bool, announceNetwork: (() -> Bool)?,
     dirtySample: @escaping DirtySample, migrationCapture: @escaping MigrationCapture,
-    snapshot: @escaping Snapshot
+    migrationStorage: HostMigrationStorageSet, snapshot: @escaping Snapshot
   ) {
     attached.withLock {
       $0 = Attached(
         machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon,
         addCpu: addCpu, announceNetwork: announceNetwork, dirtySample: dirtySample,
-        migrationCapture: migrationCapture)
+        migrationCapture: migrationCapture, migrationStorage: migrationStorage)
     }
   }
 
@@ -321,7 +324,9 @@ public final class HostMachineControl: Sendable {
     cancellation: @escaping () -> Bool = { false }
   ) -> Result<MigrationPrecopyOutcome, MigrationPrecopyFailure>? {
     let held = attached.withLock { state -> (GuestRam?, DirtySample?, Bool) in
-      guard !state.migrationPrecopyActive, !state.snapshotActive else { return (nil, nil, false) }
+      guard !state.migrationPrecopyActive, !state.migrationStorageActive,
+        !state.migrationTerminalCapture, !state.snapshotActive
+      else { return (nil, nil, false) }
       state.migrationPrecopyActive = true
       return (state.ram, state.dirtySample, true)
     }
@@ -368,10 +373,12 @@ public final class HostMachineControl: Sendable {
   /// A failed or cancelled capture resumes the guest with migration positions
   /// still exact, so the attempt
   /// may be retried or aborted by the control plane. False means no machine
-  /// is running, another memory/dirty-log operation is active, the bitmap is
-  /// foreign to the machine shape, machine stop or backend evidence failed,
-  /// or the transfer did not finish. Storage transfer, commit, abort and
-  /// durability policy remain control-plane operations around this method.
+  /// is running, another memory/dirty-log/storage operation is active, a
+  /// terminal capture already completed, the bitmap is foreign to the
+  /// machine shape, machine stop or backend evidence failed,
+  /// or the transfer did not finish. After true, `emitMigrationStorage` is
+  /// the machine adapter for the explicit backing-object stream; commit,
+  /// abort and durability policy remain control-plane operations around both.
   @discardableResult public func stopAndCaptureMigration(
     over connection: MigrationNetworkSourceConnection,
     controller: inout MigrationPrecopyController,
@@ -379,7 +386,9 @@ public final class HostMachineControl: Sendable {
     cancellation: @escaping () -> Bool = { false }
   ) -> Bool {
     let held = attached.withLock { state -> (MigrationCapture?, Bool) in
-      guard !state.migrationPrecopyActive, !state.snapshotActive else { return (nil, false) }
+      guard !state.migrationPrecopyActive, !state.migrationStorageActive,
+        !state.migrationTerminalCapture, !state.snapshotActive
+      else { return (nil, false) }
       state.migrationPrecopyActive = true
       return (state.migrationCapture, true)
     }
@@ -395,7 +404,99 @@ public final class HostMachineControl: Sendable {
       $0.migrationDirtyTracking = true
       $0.migrationDirtyLogConsumed = true
     }
-    return capture(connection, &controller, destinationMemoryDurable, cancellation)
+    let result = capture(connection, &controller, destinationMemoryDurable, cancellation)
+    if result {
+      attached.withLock { $0.migrationTerminalCapture = true }
+    }
+    return result
+  }
+
+  /// The exact non-RAM backing objects of this running machine in canonical
+  /// migration-plan order. Writable disk images and virtio-pmem backing are
+  /// machine storage; read-only disks are machine-creation inputs and are
+  /// intentionally absent. Nil means no machine is running. The returned plan
+  /// is evidence for admission and endpoint construction, not proof that any
+  /// byte has moved.
+  public func migrationStoragePlan() -> MigrationStoragePlan? {
+    attached.withLock { $0.migrationStorage?.plan }
+  }
+
+  /// Emit the machine's explicit storage stream after a successful terminal
+  /// stop-and-capture and before commit. The endpoint itself enforces the
+  /// captured checkpoint and its exact admitted plan; this adapter supplies
+  /// only the Linux backing object's sparse extents and bounded reads.
+  /// Emission uses connection-owned output backpressure, so true means every
+  /// data, zero, object-finish and stream-finish frame was accepted by the
+  /// connection. False is definite non-completion with migration positions
+  /// unchanged except for frames already accepted exactly once; retry or
+  /// reconnection resumes from those positions. Cancellation is terminal to
+  /// the endpoint's storage source, matching the memory transfer's rule.
+  @discardableResult public func emitMigrationStorage(
+    over connection: MigrationNetworkSourceConnection,
+    cancellation: @escaping () -> Bool = { false }
+  ) -> Bool {
+    let held = attached.withLock { state -> (HostMigrationStorageSet?, Bool) in
+      guard state.migrationTerminalCapture,
+        !state.migrationPrecopyActive, !state.migrationStorageActive
+      else {
+        return (nil, false)
+      }
+      state.migrationStorageActive = true
+      return (state.migrationStorage, true)
+    }
+    guard held.1, let storage = held.0 else { return false }
+    defer {
+      attached.withLock { $0.migrationStorageActive = false }
+    }
+    return connection.emitStorageBlocking(
+      extents: { object in storage.extents(for: object) },
+      read: { object, offset, count in storage.read(object: object, offset: offset, count: count) },
+      cancellation: cancellation)
+  }
+
+  /// Compose a destination network connection with this machine's exact
+  /// backing-object set. Memory and stopped-state installation remain inputs
+  /// because they belong to the not-yet-run destination machine access being
+  /// composed by the caller; storage dispatch, exact object identity and the
+  /// wire's bounded write/zero operations are supplied here rather than
+  /// exposing the backing descriptors for embedders to reimplement.
+  public func makeMigrationDestinationConnection(
+    endpoint: MigrationConfidentialDestinationEndpoint,
+    stream: MigrationNetworkStream,
+    writeMemory: @escaping @Sendable (UInt64, [UInt8]) -> Bool,
+    applyState: @escaping @Sendable (MigrationStateFrameContent) -> Bool,
+    outputCapacity: Int = migrationNetworkDefaultOutputCapacity
+  ) -> MigrationNetworkDestinationConnection? {
+    guard let storage = attached.withLock({ $0.migrationStorage }) else { return nil }
+    return MigrationNetworkDestinationConnection(
+      endpoint: endpoint,
+      stream: stream,
+      writeMemory: writeMemory,
+      applyState: applyState,
+      storage: storage,
+      outputCapacity: outputCapacity)
+  }
+
+  /// Synchronize every non-RAM backing object in canonical plan order on a
+  /// migration destination. True is whole-plan durability evidence for all
+  /// storage writes already accepted before this call; false means another
+  /// local backing operation is active, no machine is running, or some object's
+  /// host durability operation failed. The control plane still decides when
+  /// that evidence participates in commit; this method does not inspect or
+  /// advance migration stream positions.
+  @discardableResult public func synchronizeMigrationStorage() -> Bool {
+    let held = attached.withLock { state -> (HostMigrationStorageSet?, Bool) in
+      guard !state.migrationStorageActive, !state.migrationPrecopyActive else {
+        return (nil, false)
+      }
+      state.migrationStorageActive = true
+      return (state.migrationStorage, true)
+    }
+    guard held.1, let storage = held.0 else { return false }
+    defer {
+      attached.withLock { $0.migrationStorageActive = false }
+    }
+    return storage.synchronize()
   }
 
   /// End dirty-log ownership for a migration attempt the control plane has
@@ -1511,10 +1612,28 @@ enum HostMachine {
         }
         return result ?? false
       }
+      // The mutable backing objects whose bytes are part of this stopped
+      // machine. Duplicated descriptors let migration I/O outlive the device
+      // objects' teardown ordering without changing their ownership.
+      var migrationStorageObjects: [any MigrationStorageBacking] = []
+      for (index, disk) in disks.enumerated() where !disk.features.readOnly {
+        guard let object = disk.migrationStorageObject(index: index) else {
+          return .failure(.host)
+        }
+        migrationStorageObjects.append(object)
+      }
+      if let persistent {
+        guard let object = persistent.migrationStorageObject() else {
+          return .failure(.persistentMemory)
+        }
+        migrationStorageObjects.append(object)
+      }
+      guard let migrationStorage = HostMigrationStorageSet(objects: migrationStorageObjects)
+      else { return .failure(.host) }
       control.attach(
         machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
         announceNetwork: announceNetwork, dirtySample: dirtySample,
-        migrationCapture: migrationCapture
+        migrationCapture: migrationCapture, migrationStorage: migrationStorage
       ) { identifier, parent, stopping, volume, cancellation in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
         var states = [[UInt8]?](repeating: nil, count: limit)

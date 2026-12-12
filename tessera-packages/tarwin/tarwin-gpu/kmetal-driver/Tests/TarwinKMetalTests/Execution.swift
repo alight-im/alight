@@ -19,6 +19,39 @@ private func executionCommandSlice(
     start: slots.baseAddress!.advanced(by: index * count), count: count)
 }
 
+private final class ExecutionEventFenceLog {
+  var accepted: [UInt64] = []
+}
+
+private struct ExecutionEventFence: KMetalEventFence {
+  var log: ExecutionEventFenceLog
+
+  mutating func signal(_ value: UInt64) -> Bool {
+    log.accepted.append(value)
+    return true
+  }
+}
+
+private func withExecutionDriverEvents(
+  _ body: (inout KMetalDriverEventTable, inout KMetalDriverEventFenceTable<ExecutionEventFence>) -> Void
+) {
+  var eventSlots = [KMetalDriverEventSlot](repeating: KMetalDriverEventSlot(), count: 2)
+  var listenerSlots = [KMetalEventListenerSlot](repeating: KMetalEventListenerSlot(), count: 2)
+  var fenceSlots = [KMetalDriverEventFenceSlot<ExecutionEventFence>](
+    repeating: KMetalDriverEventFenceSlot<ExecutionEventFence>(), count: 2)
+  eventSlots.withUnsafeMutableBufferPointer { eventSlots in
+    listenerSlots.withUnsafeMutableBufferPointer { listenerSlots in
+      fenceSlots.withUnsafeMutableBufferPointer { fenceSlots in
+        guard
+          var events = KMetalDriverEventTable(slots: eventSlots, listeners: listenerSlots),
+          var exports = KMetalDriverEventFenceTable(slots: fenceSlots, events: events)
+        else { return XCTFail("driver event export setup refused") }
+        body(&events, &exports)
+      }
+    }
+  }
+}
+
 private func withExecutionEngine(
   submissionCapacity: Int = 8,
   commandsPerSubmission: Int = 4,
@@ -613,6 +646,106 @@ final class KMetalExecutionTests: XCTestCase {
       XCTAssertFalse(queues.inUse(queue))
       XCTAssertFalse(engine.releaseTimeline(71), "rollback left monotonic state behind")
       XCTAssertFalse(engine.releaseTimeline(72), "an unpinned timeline gained state")
+    }
+  }
+
+  func testExecutionCompletionSignalsAnExportedDriverEventThroughItsOpaqueIdentity() {
+    withExecutionEngine { engine, queues, buffers, space, context, queue, commandSlots in
+      withExecutionDriverEvents { events, exports in
+        guard
+          let event = events.create(),
+          let writer = buffers.create(
+            context: context, space: &space, binding: 22, bytes: 0x1000,
+            access: executionWrite)
+        else { return XCTFail() }
+
+        let publicationLog = ExecutionEventFenceLog()
+        XCTAssertEqual(
+          exports.bind(event, events: &events, makeFence: { _ in
+            ExecutionEventFence(log: publicationLog)
+          }), .bound)
+        XCTAssertEqual(events.state(of: event)?.uses, 1, "the export pin was not taken")
+
+        guard
+          var batch = KMetalCommandBuffer(
+            context: context, slots: executionCommandSlice(commandSlots, index: 0, count: 4))
+        else { return XCTFail() }
+        XCTAssertNil(batch.fill(
+          writer, offset: 0, bytes: 8, value: 1, context: context, buffers: buffers))
+        XCTAssertTrue(batch.commit(context: context, buffers: &buffers))
+
+        var ticket: UInt64?
+        executionOperations([
+          .signal(KMetalTimelinePoint(timeline: event.timelineIdentity, value: 9))
+        ]) { operations in
+          ticket = engine.submit(
+            queue: queue, serial: 1, buffer: &batch, timelineOperations: operations,
+            schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+            admitTimeline: { point, use, _ in
+              use == .signal && events.event(forTimelineIdentity: point.timeline) != nil
+            },
+            validateCommand: { _, _ in true },
+            beginTimelineUse: { events.beginUse(timelineIdentity: $0) },
+            endTimelineUse: { _ = events.endUse(timelineIdentity: $0) })
+        }
+        guard let ticket else { return XCTFail("event-signal execution refused") }
+        XCTAssertEqual(events.state(of: event)?.uses, 2, "operation and export pins differ")
+        XCTAssertEqual(
+          engine.service(reached: { _ in false }, publish: { _ in }), .started(ticket))
+
+        guard case .registered(let listener) = events.notify(event, target: 9)
+        else { return XCTFail("listener registration failed") }
+        var fired: [KMetalEventNotification] = []
+        var fenceValuesWhenFired: [[UInt64]] = []
+        var delivery: KMetalDriverEventFenceSignal?
+        XCTAssertEqual(
+          engine.complete(
+            ticket: ticket,
+            evidence: KMetalExecutionCommandEvidence(
+              queueSerial: 1, commandIndex: 0, terminal: .finished),
+            queues: &queues,
+            deliverSignal: { point, outcome in
+              XCTAssertEqual(outcome, .finished)
+              delivery = exports.signal(
+                timelineIdentity: point.timeline, value: point.value,
+                events: &events,
+                fire: { notification in
+                  fired.append(notification)
+                  fenceValuesWhenFired.append(publicationLog.accepted)
+                })
+            },
+            publishEvent: { _ in }),
+          .finished)
+        XCTAssertEqual(delivery?.event, .advanced)
+        XCTAssertEqual(delivery?.fence, .advanced)
+        XCTAssertEqual(fired.map(\.listener), [listener])
+        XCTAssertEqual(
+          fenceValuesWhenFired, [[9]],
+          "the first listener observed the exported fence already advanced")
+        XCTAssertEqual(publicationLog.accepted, [9])
+        XCTAssertEqual(events.signaledValue(of: event), 9)
+        XCTAssertEqual(
+          exports.state(timelineIdentity: event.timelineIdentity, events: events)?.signaledValue,
+          9)
+
+        XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
+        XCTAssertTrue(batch.finish(buffers: &buffers))
+        XCTAssertTrue(
+          engine.retire(
+            ticket, referencesDrained: { true },
+            endTimelineUse: { _ = events.endUse(timelineIdentity: $0) }))
+        XCTAssertEqual(events.state(of: event)?.uses, 1, "retirement ended the operation pin")
+        XCTAssertTrue(events.close(event))
+        XCTAssertTrue(
+          exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: { _ in true }),
+          "the opaque drain identity did not close the exact export")
+        XCTAssertEqual(events.state(of: event)?.uses, 0)
+        XCTAssertTrue(
+          events.retire(
+            event,
+            drained: { engine.releaseTimeline(event.timelineIdentity) }))
+        XCTAssertNil(events.state(of: event))
+      }
     }
   }
 

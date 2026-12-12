@@ -89,12 +89,77 @@ final class KMetalDriverEventFenceTableTests: XCTestCase {
       XCTAssertEqual(staleSignal.event, .unknownEvent)
       XCTAssertNil(staleSignal.fence)
       XCTAssertFalse(exports.unbind(event, events: &events, close: { _ in true }))
+      XCTAssertFalse(
+        exports.unbind(
+          timelineIdentity: event.timelineIdentity, events: &events, close: { _ in true }))
+      XCTAssertFalse(exports.exported(timelineIdentity: event.timelineIdentity, events: events))
+      XCTAssertNil(exports.state(timelineIdentity: event.timelineIdentity, events: events))
+      XCTAssertNil(
+        exports.withFence(timelineIdentity: event.timelineIdentity, events: events, { $0.accepted }))
       XCTAssertTrue(exports.exported(replacement, events: events))
 
       XCTAssertTrue(events.close(replacement))
       XCTAssertTrue(exports.unbind(replacement, events: &events, close: { _ in true }))
       XCTAssertTrue(events.retire(replacement, drained: { true }))
       XCTAssertEqual(exports.count, 0)
+    }
+  }
+
+  func testTimelineIdentityDrainOperationsResolveTheExactExportGeneration() {
+    withDriverEventExports(eventCapacity: 1, listenerCapacity: 1) { events, exports in
+      guard let event = events.create() else { return XCTFail() }
+      XCTAssertEqual(
+        exports.bind(event, events: &events, makeFence: { _ in DriverEventTestFence() }), .bound)
+
+      XCTAssertTrue(exports.exported(timelineIdentity: event.timelineIdentity, events: events))
+      XCTAssertFalse(exports.exported(timelineIdentity: 0, events: events))
+      XCTAssertEqual(
+        exports.state(timelineIdentity: event.timelineIdentity, events: events)?.signaledValue, 0)
+      XCTAssertNil(exports.state(timelineIdentity: 0, events: events))
+      XCTAssertEqual(
+        exports.withFence(timelineIdentity: event.timelineIdentity, events: events, { $0.accepted }),
+        [])
+      XCTAssertNil(exports.withFence(timelineIdentity: 0, events: events, { $0.accepted }))
+
+      // Drain preconditions are unchanged when the evidence arrives as the
+      // opaque queue identity: the close operation does not run for an open
+      // event, an unreached fence value or a malformed identity.
+      var closeAttempts = 0
+      XCTAssertFalse(
+        exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: { _ in
+          closeAttempts += 1
+          return true
+        }))
+      XCTAssertFalse(
+        exports.unbind(timelineIdentity: 0, events: &events, close: { _ in
+          closeAttempts += 1
+          return true
+        }))
+      XCTAssertEqual(closeAttempts, 0)
+
+      XCTAssertEqual(events.signal(event, value: 5, fire: { _ in }), .advanced)
+      XCTAssertTrue(events.close(event))
+      XCTAssertFalse(
+        exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: { _ in
+          closeAttempts += 1
+          return true
+        }), "the exported fence had not positively reached the event's final value")
+      XCTAssertEqual(closeAttempts, 0)
+      XCTAssertEqual(
+        exports.publish(timelineIdentity: event.timelineIdentity, value: 5, events: events),
+        .advanced)
+
+      XCTAssertTrue(
+        exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: { _ in
+          closeAttempts += 1
+          return true
+        }))
+      XCTAssertEqual(closeAttempts, 1)
+      XCTAssertEqual(events.state(of: event)?.uses, 0)
+      XCTAssertFalse(
+        exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: { _ in true }),
+        "positive close consumed the live binding exactly once")
+      XCTAssertTrue(events.retire(event, drained: { true }))
     }
   }
 

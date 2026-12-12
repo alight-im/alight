@@ -661,6 +661,17 @@ final class PersistentMemory: DeviceHost, PersistentMemoryHost, @unchecked Senda
 
   func stopFlushes() { flushes.stop() }
 
+  /// An independently descriptor-owning view of this backing for the
+  /// explicit live-migration storage stream. Persistent memory is machine
+  /// storage, unlike a read-only disk whose bytes are external identity.
+  func migrationStorageObject() -> HostMigrationStorageObject? {
+    guard
+      let object = MigrationStorageObject(
+        kind: .persistentMemory, index: 0, byteCount: persistentMemory.length)
+    else { return nil }
+    return HostMigrationStorageObject.borrowing(object: object, descriptor: descriptor)
+  }
+
   func pin(layout: SplitQueueLayout) -> Bool { true }
 
   func reset() -> Bool {
@@ -1353,6 +1364,18 @@ final class DiskImage: DeviceHost, BlockHost {
     super.init(memory: memory, lane: lane, deliver: deliver)
   }
   deinit { close(descriptor) }
+
+  /// An independently descriptor-owning migration view of one writable
+  /// disk backing. Read-only disks are machine-creation inputs rather than
+  /// machine-owned mutable storage and are deliberately absent from the
+  /// migration storage plan, exactly as they are absent from snapshots.
+  func migrationStorageObject(index: Int) -> HostMigrationStorageObject? {
+    guard !features.readOnly, index >= 0, index < 64,
+      let object = MigrationStorageObject(
+        kind: .disk, index: UInt32(index), byteCount: length)
+    else { return nil }
+    return HostMigrationStorageObject.borrowing(object: object, descriptor: descriptor)
+  }
 
   func reset() -> Bool { true }
 

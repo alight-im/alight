@@ -192,6 +192,16 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence & Copyable>: ~
     index(of: event, events: events) != nil
   }
 
+  /// Whether the opaque timeline identity carried by queue drain evidence
+  /// currently names an exported generation. The identity is resolved through
+  /// the same generation-tagged ticket check as the event form; the bits are
+  /// never trusted as an index.
+  public func exported(
+    timelineIdentity identity: UInt64, events: borrowing KMetalDriverEventTable
+  ) -> Bool {
+    exported(KMetalDriverEvent(raw: identity), events: events)
+  }
+
   /// The exact publication state of this exact event generation.
   public func state(
     of event: KMetalDriverEvent, events: borrowing KMetalDriverEventTable
@@ -199,6 +209,15 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence & Copyable>: ~
     guard let index = index(of: event, events: events) else { return nil }
     return KMetalDriverEventFenceState(
       signaledValue: slots[index].signaled, lost: slots[index].lost)
+  }
+
+  /// The exact publication state reached through an opaque timeline
+  /// identity. Resolution remains generation-exact, so a stale identity can
+  /// never inspect the export of a replacement event in the same slot.
+  public func state(
+    timelineIdentity identity: UInt64, events: borrowing KMetalDriverEventTable
+  ) -> KMetalDriverEventFenceState? {
+    state(of: KMetalDriverEvent(raw: identity), events: events)
   }
 
   /// Access the driver-owned fence for composition operations such as
@@ -216,6 +235,18 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence & Copyable>: ~
     guard let index = index(of: event, events: events), slots[index].fence != nil
     else { return nil }
     return body(&slots[index].fence!)
+  }
+
+  /// Access the same driver-owned fence from an opaque timeline identity.
+  /// This is the duplication path available to queue teardown code that
+  /// carries only wire timeline identities; resolution still requires the
+  /// exact live generation and live export binding.
+  public mutating func withFence<Result>(
+    timelineIdentity identity: UInt64,
+    events: borrowing KMetalDriverEventTable,
+    _ body: (inout Fence) -> Result
+  ) -> Result? {
+    withFence(of: KMetalDriverEvent(raw: identity), events: events, body)
   }
 
   private static func publishReached(
@@ -377,5 +408,18 @@ public struct KMetalDriverEventFenceTable<Fence: KMetalEventFence & Copyable>: ~
       return true
     }
     return false
+  }
+
+  /// End the exact export binding named by an opaque timeline identity.
+  /// Queue-loss and device-drain evidence often carries only that identity;
+  /// resolving it here applies the same generation check, drain preconditions
+  /// and positive-close rule as the event form rather than letting a numeric
+  /// index become teardown authority.
+  public mutating func unbind(
+    timelineIdentity identity: UInt64,
+    events: inout KMetalDriverEventTable,
+    close: (inout Fence) -> Bool
+  ) -> Bool {
+    unbind(KMetalDriverEvent(raw: identity), events: &events, close: close)
   }
 }

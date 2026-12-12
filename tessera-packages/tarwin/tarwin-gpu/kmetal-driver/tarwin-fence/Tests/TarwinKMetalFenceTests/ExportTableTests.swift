@@ -158,7 +158,7 @@ final class KMetalDriverEventExportTableTests: XCTestCase {
         // object the binding owns.
         var client = Handle.invalid
         var exportFailed = false
-        _ = exports.withFence(of: event, events: events) { fence in
+        _ = exports.withFence(timelineIdentity: event.timelineIdentity, events: events) { fence in
           do {
             client = try fence.export(rights: .wait)
           } catch {
@@ -212,9 +212,10 @@ final class KMetalDriverEventExportTableTests: XCTestCase {
         // The wait-only duplicate keeps the kernel timeline alive, so a
         // client wait on the final value is still served after unbinding.
         timelines[0].refuseClose = false
-        XCTAssertTrue(exports.unbind(event, events: &events, close: {
-          (try? $0.close()) != nil
-        }))
+        XCTAssertTrue(
+          exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: {
+            (try? $0.close()) != nil
+          }))
         XCTAssertNil(timelines[0].rights[0x40], "the driver reference remained open")
         XCTAssertNotNil(timelines[0].rights[client.raw])
         XCTAssertEqual(events.state(of: event)?.uses, 0)
@@ -261,9 +262,10 @@ final class KMetalDriverEventExportTableTests: XCTestCase {
           exports.disconnect(timelineIdentity: event.timelineIdentity, events: events))
         XCTAssertEqual(events.signaledValue(of: event), 3)
         XCTAssertEqual(timelines[0].value, 0, "loss fabricated a positive fence signal")
-        XCTAssertTrue(exports.unbind(event, events: &events, close: {
-          (try? $0.close()) != nil
-        }))
+        XCTAssertTrue(
+          exports.unbind(timelineIdentity: event.timelineIdentity, events: &events, close: {
+            (try? $0.close()) != nil
+          }))
         XCTAssertEqual(events.state(of: event)?.uses, 0)
         XCTAssertTrue(events.retire(event, drained: { true }))
       }
