@@ -21,13 +21,30 @@ public enum IntrusiveHashInsertResult: Equatable, Sendable {
   case alreadyLinked
 }
 
+/// One node/key pair detached by `IntrusiveHashTable.drain(into:)`. The
+/// index is meaningful only in the node pool that owned the table; the key is
+/// the exact copied key under which that node was linked.
+public struct IntrusiveHashDrainEntry: Equatable, Sendable {
+  public let index: Int
+  public let key: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(index: Int, key: UInt64) {
+    self.index = index
+    self.key = key
+  }
+}
+
 /// A fixed-capacity separate-chaining hash table from UInt64 keys or facts to
 /// indices in a caller-owned node pool. Storage is pinned and supplied by the
 /// caller; no operation allocates, rehashes or sleeps. Insert, lookup and
-/// single-node removal scan only one bucket chain; explicit `removeAll` is the
-/// linear teardown operation. Keys are unique. The node key must be stable for
-/// the entire linked lifetime, which the copied link key enforces even if the
-/// surrounding payload later changes.
+/// single-node removal scan only one bucket chain. Explicit teardown walks the
+/// bucket chains once; `drain(into:)` additionally transfers the exact index
+/// and key of every detached node into caller-owned output so composition
+/// teardown can destroy or reuse exactly the nodes that had been linked. Keys
+/// are unique. The node key must be stable for the entire linked lifetime,
+/// which the copied link key enforces even if the surrounding payload later
+/// changes.
 ///
 /// Bucket count is a power of two so lookup uses one mask rather than a
 /// division. The caller chooses enough buckets for its fixed node capacity;
@@ -187,28 +204,102 @@ public struct IntrusiveHashTable<Node: IntrusiveHashNode>: ~Copyable {
     return false
   }
 
-  /// Remove and return the unique node for `key` in one lookup/removal pair.
+  /// Remove and return the unique node for `key` in one pass over its bucket
+  /// chain. The chain is not walked once to find the node and again to unlink
+  /// it: an absent key costs exactly one chain walk, and a present key is
+  /// unlinked at the position that walk reaches it.
+  // Invariant: `bucketIndex(for:)` masks with `buckets.count - 1`, a power of
+  // two checked at initialization, so it indexes `buckets`. Every chain index
+  // was range-checked when inserted; the negative end sentinel is tested
+  // before use, and the removed node's link is reset before ownership returns.
   @_semantics("tarwin.context.any")
   public mutating func removeFirst(_ key: UInt64) -> Int? {
-    guard let index = find(key), remove(index) else { return nil }
-    return index
+    let bucket = bucketIndex(for: key)
+    var previous = -1
+    var current = unsafe buckets[bucket]
+    while current != -1 {
+      let next = unsafe nodes[current].hashLink.next
+      if unsafe nodes[current].hashLink.key == key {
+        if previous == -1 {
+          unsafe buckets[bucket] = next
+        } else {
+          unsafe nodes[previous].hashLink.next = next
+        }
+        unsafe nodes[current].hashLink = IntrusiveHashLink()
+        count -= 1
+        return current
+      }
+      previous = current
+      current = next
+    }
+    return nil
+  }
+
+  /// Detach every node into caller-owned output. `nil` means the output
+  /// cannot hold the exact live population; in that case the table is left
+  /// completely unchanged. Otherwise every returned entry names a node whose
+  /// link was reset before the entry became visible, so controlled teardown
+  /// can consume or reuse the node without a second membership scan. Entries
+  /// are emitted by ascending bucket and then chain order; the hash table has
+  /// no key ordering, so this is only the exact order of the mechanical scan.
+  ///
+  /// The output buffer is borrowed for the duration of the call and nothing
+  /// retains it. Elements past the returned count are not written. This is
+  /// linear in the fixed bucket count plus the live population, which is the
+  /// honest cost of visiting every chain without scanning detached node-pool
+  /// slots. It is intended for controlled teardown or re-keying, not for
+  /// ordinary removal-heavy operation.
+  // Invariant: The caller of this `@unsafe` method vouches that `output`
+  // names initialized, exclusive storage for the duration of the call. The
+  // capacity check happens before any mutation and `written` never exceeds
+  // the live population, so every output write is inside the buffer. Chain
+  // indices were range-checked when inserted; `next` is copied before its
+  // node's link is reset, and buckets or links are written only inside the
+  // pinned storage the initializer admitted.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    into output: UnsafeMutableBufferPointer<IntrusiveHashDrainEntry>
+  ) -> Int? {
+    guard output.count >= count else { return nil }
+    var written = 0
+    for bucket in unsafe buckets.indices {
+      var current = unsafe buckets[bucket]
+      unsafe buckets[bucket] = -1
+      while current != -1 {
+        let next = unsafe nodes[current].hashLink.next
+        let key = unsafe nodes[current].hashLink.key
+        unsafe nodes[current].hashLink = IntrusiveHashLink()
+        unsafe output[written] = IntrusiveHashDrainEntry(index: current, key: key)
+        written += 1
+        count -= 1
+        current = next
+      }
+    }
+    return written
   }
 
   /// Detach every node and reset every bucket head. This is linear in the
-  /// fixed capacity and is intended for controlled teardown or re-keying, not
-  /// for ordinary removal-heavy operation.
+  /// fixed bucket count plus the live population and is intended for
+  /// controlled teardown or re-keying, not for ordinary removal-heavy
+  /// operation. Unlike `drain(into:)`, it transfers no membership evidence:
+  /// callers that must destroy exactly the previously attached objects use
+  /// the draining form.
   // Invariant: `nodes` (with its side arrays) is the pool the initializer's
   // caller pinned for this collection's lifetime and gave it exclusive use of,
-  // links included. An index argument is range-checked before the pool is read;
-  // an index read from a link, head, bucket or position slot was range-checked
-  // when its node was attached, and the negative detached and end sentinels are
-  // tested before any use as an index.
+  // links included. Every chain index was range-checked when inserted; the
+  // negative end sentinel is tested before use, and buckets or links are
+  // written only inside the pinned storage the initializer admitted.
   @_semantics("tarwin.context.any")
   public mutating func removeAll() {
-    for index in unsafe nodes.indices where unsafe nodes[index].hashLink.next != -2 {
-      unsafe nodes[index].hashLink = IntrusiveHashLink()
+    for bucket in unsafe buckets.indices {
+      var current = unsafe buckets[bucket]
+      unsafe buckets[bucket] = -1
+      while current != -1 {
+        let next = unsafe nodes[current].hashLink.next
+        unsafe nodes[current].hashLink = IntrusiveHashLink()
+        count -= 1
+        current = next
+      }
     }
-    for index in unsafe buckets.indices { unsafe buckets[index] = -1 }
-    count = 0
   }
 }

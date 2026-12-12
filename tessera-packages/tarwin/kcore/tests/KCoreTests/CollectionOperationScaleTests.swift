@@ -15,6 +15,10 @@ private struct ScaleTreeRecord: IntrusiveTreeNode {
   var treeKey: UInt64
 }
 
+private struct ScaleHashRecord: IntrusiveHashNode {
+  var hashLink = IntrusiveHashLink()
+}
+
 private struct ScaleVectorAllocator: KernelAllocator {
   var liveAllocations = 0
 
@@ -436,6 +440,135 @@ private struct ScaleHeapRecord: IntrusiveHeapNode {
   let large = cost(capacity: 8_192, rounds: 1_000)
   print("tree insertion/removal: \(small) ns at 256 live nodes, \(large) ns at 4096 live nodes")
   #expect(large < small * 8 + 150)
+}
+
+/// Hash lookup, keyed removal and insertion each walk only the selected
+/// bucket chain. With bucket width proportional to node capacity and a
+/// constant load factor, sixteen times the population must not make a mixed
+/// operation scan sixteen times as many nodes. The churn removes and readmits
+/// the same slot so the population and key set remain exact while lookup,
+/// removal and insertion all execute on every measured round.
+@Test func intrusiveHashTableOperationCostFollowsBucketChainNotPopulation() {
+  let clock = ContinuousClock()
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleHashRecord>.allocate(capacity: capacity)
+    let buckets = UnsafeMutableBufferPointer<Int>.allocate(capacity: capacity * 2)
+    defer {
+      storage.deallocate()
+      buckets.deallocate()
+    }
+    for index in storage.indices { storage[index] = ScaleHashRecord() }
+    guard var table = IntrusiveHashTable(nodes: storage, buckets: buckets, seed: 0x5a17)
+    else {
+      Issue.record("scale hash table refused")
+      return .infinity
+    }
+
+    // Each slot owns a distinct high-word key. The table's multiplication and
+    // avalanche finalizer spread those keys across the proportional bucket
+    // array without the benchmark depending on a caller-visible ordering.
+    var keys = [UInt64](repeating: 0, count: capacity)
+    for index in keys.indices {
+      keys[index] = UInt64(index + 1) << 32
+      if table.insert(index, key: keys[index]) != .inserted {
+        Issue.record("scale hash insertion failed")
+        return .infinity
+      }
+    }
+
+    var state = UInt64(capacity) &* 0x9e37_79b9
+    var best = Double.infinity
+    for _ in 0..<7 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          let slot = Int(scaleMixed(&state) % UInt64(capacity))
+          let key = keys[slot]
+          sink ^= table.find(key) ?? -1
+          if table.removeFirst(key) != slot {
+            Issue.record("scale hash keyed removal failed")
+            return
+          }
+          if table.insert(slot, key: key) != .inserted {
+            Issue.record("scale hash reinsertion failed")
+            return
+          }
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 3))
+    }
+    if table.count != capacity { Issue.record("scale hash population drifted") }
+    return best
+  }
+
+  let small = cost(capacity: 512, rounds: 20_000)
+  let large = cost(capacity: 8_192, rounds: 2_000)
+  print("hash lookup/removal/insertion: \(small) ns at 512 nodes, \(large) ns at 8192 nodes")
+  #expect(large < small * 12 + 100)
+}
+
+/// Whole-table teardown follows the bucket array plus the live chains, not
+/// every detached slot in the node pool. Both measurements pin the same live
+/// population in the same number of buckets and only grow the detached spare
+/// node pool sixteen-fold. Reinsertion is included so every round tears down
+/// the same exact population; a scan of detached pool slots would scale with
+/// the large pool even though its live chains do not.
+@Test func intrusiveHashTableTeardownCostDoesNotFollowDetachedPoolCapacity() {
+  let clock = ContinuousClock()
+  let live = 64
+  let bucketCount = 128
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleHashRecord>.allocate(capacity: capacity)
+    let buckets = UnsafeMutableBufferPointer<Int>.allocate(capacity: bucketCount)
+    defer {
+      storage.deallocate()
+      buckets.deallocate()
+    }
+    for index in storage.indices { storage[index] = ScaleHashRecord() }
+    guard var table = IntrusiveHashTable(nodes: storage, buckets: buckets, seed: 0x5a17)
+    else {
+      Issue.record("scale hash teardown table refused")
+      return .infinity
+    }
+    var keys = [UInt64](repeating: 0, count: live)
+    for index in 0..<live {
+      keys[index] = UInt64(index + 1) << 32
+      if table.insert(index, key: keys[index]) != .inserted {
+        Issue.record("scale hash teardown insertion failed")
+        return .infinity
+      }
+    }
+
+    var best = Double.infinity
+    for _ in 0..<7 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          table.removeAll()
+          if table.count != 0 {
+            Issue.record("scale hash teardown count failed")
+            return
+          }
+          for index in 0..<live {
+            if table.insert(index, key: keys[index]) != .inserted {
+              Issue.record("scale hash teardown reinsertion failed")
+              return
+            }
+          }
+          sink ^= table.count
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * live * 2))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 512, rounds: 10_000)
+  let large = cost(capacity: 8_192, rounds: 1_000)
+  print("hash teardown/reinsertion: \(small) ns/node at 512 pool slots, \(large) ns/node at 8192 pool slots")
+  #expect(large < small * 12 + 100)
 }
 
 /// A fixed-size SPSC batch copies the elements it moves and publishes one

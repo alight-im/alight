@@ -125,6 +125,124 @@ private func makeRecords(_ storage: UnsafeMutableBufferPointer<HashRecord>) {
   if table.remove(1) != true || !table.isEmpty { Issue.record("collision final removal") }
 }
 
+@Test func intrusiveHashTableKeyedRemovalUnlinksCollisionChainInOnePass() {
+  let nodeStorage = UnsafeMutableBufferPointer<HashRecord>.allocate(capacity: 5)
+  let bucketStorage = UnsafeMutableBufferPointer<Int>.allocate(capacity: 1)
+  defer {
+    nodeStorage.deallocate()
+    bucketStorage.deallocate()
+  }
+  makeRecords(nodeStorage)
+  guard var table = IntrusiveHashTable(nodes: nodeStorage, buckets: bucketStorage, seed: 7)
+  else {
+    Issue.record("keyed removal table init")
+    return
+  }
+
+  // One bucket forces every key into the chain. Removing first the middle
+  // and then the newest head exercises both predecessor splice forms of the
+  // keyed single-pass removal rather than only the bucket-head fast path.
+  _ = table.insert(0, key: 10)
+  _ = table.insert(1, key: 20)
+  _ = table.insert(2, key: 30)
+  _ = table.insert(3, key: 40)
+
+  #expect(table.removeFirst(30) == 2)
+  #expect(table.count == 3)
+  #expect(table.find(30) == nil)
+  #expect(table.find(10) == 0 && table.find(20) == 1 && table.find(40) == 3)
+  #expect(table.key(at: 2) == nil)
+
+  #expect(table.removeFirst(40) == 3)
+  #expect(table.count == 2)
+  #expect(table.find(40) == nil)
+  #expect(table.find(10) == 0 && table.find(20) == 1)
+
+  #expect(table.removeFirst(99) == nil)
+  #expect(table.count == 2)
+}
+
+@Test func intrusiveHashTableDrainTransfersExactDetachedPopulation() {
+  let nodeStorage = UnsafeMutableBufferPointer<HashRecord>.allocate(capacity: 8)
+  let bucketStorage = UnsafeMutableBufferPointer<Int>.allocate(capacity: 4)
+  defer {
+    nodeStorage.deallocate()
+    bucketStorage.deallocate()
+  }
+  makeRecords(nodeStorage)
+  guard var table = IntrusiveHashTable(nodes: nodeStorage, buckets: bucketStorage, seed: 0x31)
+  else {
+    Issue.record("drain table init")
+    return
+  }
+
+  let keys: [UInt64] = [0x100, 0x201, 0x302, 0x403, 0x504, 0x605, 0x706, 0x807]
+  let attached = [0, 2, 4, 6, 7]
+  for index in attached {
+    if table.insert(index, key: keys[index]) != .inserted {
+      Issue.record("drain insert \(index)")
+    }
+  }
+
+  // A short output is refused before mutation: every key remains live and
+  // every count and bucket exactly as it was.
+  var shortOutput = [IntrusiveHashDrainEntry](
+    repeating: IntrusiveHashDrainEntry(index: -1, key: .max), count: attached.count - 1)
+  let shortResult = shortOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe table.drain(into: buffer)
+  }
+  #expect(shortResult == nil)
+  #expect(table.count == attached.count)
+  for index in attached where table.find(keys[index]) != index {
+    Issue.record("short drain mutated the table")
+  }
+
+  let sentinel = IntrusiveHashDrainEntry(index: -1, key: .max)
+  var output = [IntrusiveHashDrainEntry](repeating: sentinel, count: nodeStorage.count)
+  let drained = output.withUnsafeMutableBufferPointer { buffer in
+    unsafe table.drain(into: buffer)
+  }
+  #expect(drained == attached.count)
+  #expect(table.isEmpty && table.count == 0)
+
+  var seen = [Bool](repeating: false, count: nodeStorage.count)
+  for position in 0..<(drained ?? 0) {
+    let entry = output[position]
+    guard nodeStorage.indices.contains(entry.index), attached.contains(entry.index),
+      !seen[entry.index], entry.key == keys[entry.index]
+    else {
+      Issue.record("drain entry \(position) is not an exact detached node")
+      continue
+    }
+    seen[entry.index] = true
+  }
+  for index in attached where !seen[index] {
+    Issue.record("drain lost node \(index)")
+  }
+  for position in attached.count..<output.count where output[position] != sentinel {
+    Issue.record("drain wrote beyond its returned population")
+  }
+  for index in attached where table.key(at: index) != nil || table.find(keys[index]) != nil {
+    Issue.record("drained node \(index) remains linked")
+  }
+
+  // Detached ownership is reusable immediately, with no hidden membership
+  // left behind by the drain.
+  for index in attached {
+    if table.insert(index, key: keys[index]) != .inserted {
+      Issue.record("post-drain reinsert \(index)")
+    }
+  }
+  #expect(table.count == attached.count)
+
+  var emptyOutput: [IntrusiveHashDrainEntry] = []
+  table.removeAll()
+  let emptyDrain = emptyOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe table.drain(into: buffer)
+  }
+  #expect(emptyDrain == 0)
+}
+
 @Test func intrusiveHashTableLookupsStayBucketedAtScale() {
   let capacity = 4096
   let nodeStorage = UnsafeMutableBufferPointer<HashRecord>.allocate(capacity: capacity)
