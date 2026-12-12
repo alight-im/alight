@@ -37,6 +37,7 @@ public enum ProtectedRevocationInstallation: Equatable, Sendable {
   case updateTooLarge
   case protectedRunUnprovable
   case inputOverlapsProtectedRun
+  case inputOverlapsControlMemory
   case currentCorrupt
   case rollbackOrNotMonotone
   case storeFailed(GatedWriteOutcome)
@@ -355,15 +356,24 @@ extension KernelProtectedData {
   public func installRevocations(
     _ bytes: UnsafeRawBufferPointer
   ) -> ProtectedRevocationInstallation {
-    store { writer, _ in
-      guard layout.revocationWordCount > 0 else { return .noStorage }
-      guard let update = RevocationWireList(bytes) else { return .malformedUpdate }
-      guard bytes.count <= revocationByteCapacity else { return .updateTooLarge }
-      guard let protectedRun = port.protectedRunBytes else { return .protectedRunUnprovable }
-      guard memoryRegionsDisjoint(
-        protectedRun.baseAddress, protectedRun.count, bytes.baseAddress, bytes.count)
-      else { return .inputOverlapsProtectedRun }
+    guard layout.revocationWordCount > 0 else { return .noStorage }
+    guard let protectedRun = port.protectedRunBytes else { return .protectedRunUnprovable }
+    guard memoryRegionsDisjoint(
+      protectedRun.baseAddress, protectedRun.count, bytes.baseAddress, bytes.count)
+    else { return .inputOverlapsProtectedRun }
+    // Taking the store lock writes the protected-data state and this CPU's
+    // writer before the canonical bytes can be validated or copied. Input
+    // overlapping either control region would therefore not be the evidence
+    // the caller presented, exactly like input overlapping protected memory.
+    // This memory-shape proof precedes parsing because bytes it condemns are
+    // not stable evidence to interpret.
+    guard !inputOverlapsProtectedControlMemory(bytes) else {
+      return .inputOverlapsControlMemory
+    }
+    guard let update = RevocationWireList(bytes) else { return .malformedUpdate }
+    guard bytes.count <= revocationByteCapacity else { return .updateTooLarge }
 
+    return store { writer, _ in
       switch revocationState() {
       case .empty:
         break

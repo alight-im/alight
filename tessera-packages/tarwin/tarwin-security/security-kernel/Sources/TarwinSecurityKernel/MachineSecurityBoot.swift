@@ -146,6 +146,43 @@ private func machineBootPinnedMemoryDisjoint(
       processLinks: processLinks, writers: writers)
 }
 
+@inline(__always)
+private func machineBootInputMemoryDisjoint(
+  inputBase: UnsafeRawPointer?, inputCount: Int,
+  protectedRun: UnsafeRawBufferPointer,
+  keyringStorage: UnsafeMutableBufferPointer<KeyringSlot>,
+  keyObjectReferenceStorage: UnsafeMutableBufferPointer<SpeculationSafeReferenceSlot>,
+  keyObjectStorage: UnsafeMutableBufferPointer<KernelKeyObjectSlot>,
+  keyObjectBackendOwnerStorage: UnsafeMutableBufferPointer<KernelKeyObjectBackendOwner>,
+  protectedState: UnsafeMutablePointer<ProtectedDataState>,
+  imageLinks: UnsafeMutableBufferPointer<UInt32>,
+  processLinks: UnsafeMutableBufferPointer<UInt32>,
+  writers: UnsafeMutableBufferPointer<GatedWriter>,
+  activationBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>?,
+  activationControl: UnsafeMutablePointer<KernelAtomicUInt64>?
+) -> Bool {
+  let input = UnsafeRawBufferPointer(start: inputBase, count: inputCount)
+  var disjoint = memoryRegionsDisjoint(
+    protectedRun.baseAddress, protectedRun.count, input.baseAddress, input.count)
+    && machineBootInputDisjoint(keyringStorage, from: input)
+    && machineBootInputDisjoint(keyObjectReferenceStorage, from: input)
+    && machineBootInputDisjoint(keyObjectStorage, from: input)
+    && machineBootInputDisjoint(keyObjectBackendOwnerStorage, from: input)
+    && machineBootInputDisjoint(imageLinks, from: input)
+    && machineBootInputDisjoint(processLinks, from: input)
+    && machineBootInputDisjoint(writers, from: input)
+    && memoryRegionsDisjoint(
+      input.baseAddress, input.count,
+      UnsafeRawPointer(protectedState), MemoryLayout<ProtectedDataState>.stride)
+  if let bitmap = activationBitmap, let control = activationControl {
+    disjoint = disjoint && machineBootInputDisjoint(bitmap, from: input)
+      && memoryRegionsDisjoint(
+        input.baseAddress, input.count,
+        UnsafeRawPointer(control), MemoryLayout<KernelAtomicUInt64>.stride)
+  }
+  return disjoint
+}
+
 /// The admitted security state of one machine whose protected data is part
 /// of the same boot boundary as its CPU evidence and key custody.
 ///
@@ -182,14 +219,18 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// The number of boot resources recorded and sealed into the resource
   /// directory by this boot boundary, or nil when the boot carried none.
   public let bootResourceCount: Int?
+  /// The number of boot-carried image trust roots enrolled into protected
+  /// storage by this boot boundary, or nil when the boot carried none.
+  public let bootTrustRootCount: Int?
 
   /// Admit the machine and construct its protected data as one boundary.
   /// Every refusal returns nil with none of the supplied pinned backing
   /// initialized; the single exception is a protected-gate failure while
-  /// copying boot-carried revocations after construction, which is fatal
-  /// machine evidence rather than a refusal — custody memory is already
-  /// initialized, the revocation validity word is already cleared, and nil
-  /// there means the boot must halt rather than retry or degrade.
+  /// copying boot-carried trust, revocation or resource state after
+  /// construction, which is fatal machine evidence rather than a refusal —
+  /// custody memory is already initialized, protected mutation may already
+  /// have begun, and nil there means the boot must halt rather than retry or
+  /// degrade.
   ///
   /// Evidence evaluation itself remains `KernelSecurityBoot`'s exact order:
   /// security byte, randomization, hardening and speculation. The pure
@@ -198,13 +239,28 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// leave key custody initialized. `protectionKeyBitmap` and
   /// `protectionKeyControl` must either both be present, for a machine using
   /// a protection-key port, or both be absent, for an alias-port machine.
-  /// `revocationPageCount` reserves whole protected pages for the machine's
-  /// canonical train revocation member before translation-table pages.
+  /// `trustRootCapacity` reserves fixed-size protected image trust-root
+  /// records after the resource directory. `revocationPageCount` reserves
+  /// whole protected pages for the machine's canonical train revocation
+  /// member after those roots and before translation-table pages.
   /// After every proof has passed, the failable subsystem constructors
   /// repeat their own admissions and then initialize their own memory. Boot
   /// execution is the single-threaded owner of this pinned memory, so no
   /// other writer can invalidate those proofs between validation and
   /// construction.
+  ///
+  /// `bootTrustRoots` is the machine's boot-carried image trust population
+  /// when the boot carries one. Each root certificate is copied into
+  /// protected storage, so enrollment is not vulnerable to later reuse of
+  /// the handoff bytes. Because constructors initialize the pinned backing
+  /// before those copies, the input array and every certificate interval
+  /// are proved disjoint from the protected run and every pinned mutable
+  /// backing array before the first initialization write. Count within
+  /// capacity, nonempty length within the fixed root bound and absence of
+  /// exact duplicate certificates are pure input proofs in the same pass.
+  /// Violation is one boot refusal with all backing still the caller's.
+  /// After construction each root is enrolled exactly once; a failure then
+  /// can only be a protected-gate failure and is fatal machine evidence.
   ///
   /// `bootRevocations` is the running train's complete authenticated
   /// canonical TRV1 member when the boot carries one. Section 25.3 rule 4
@@ -267,10 +323,12 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     writers: UnsafeMutableBufferPointer<GatedWriter>,
     pageTablePageCount: Int = 0,
     revocationPageCount: Int = 0,
+    trustRootCapacity: Int = 0,
     protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
     protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
     bootRevocations: UnsafeRawBufferPointer? = nil,
-    bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil
+    bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil,
+    bootTrustRoots: UnsafeBufferPointer<ProtectedBootTrustRoot>? = nil
   ) {
     // The evidence arrays, protected writer array and activation proof must
     // all describe the same processor population. Admitting hardening or
@@ -315,7 +373,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
       KernelProtectedData<Port>.storageShapeValid(
         port: port, resources: directoryLayout, state: protectedState,
         imageLinks: imageLinks, processLinks: processLinks, writers: writers,
-        pageTablePageCount: pageTablePageCount, revocationPageCount: revocationPageCount),
+        pageTablePageCount: pageTablePageCount, revocationPageCount: revocationPageCount,
+        trustRootCapacity: trustRootCapacity),
       machineBootPinnedMemoryDisjoint(
         keyringStorage: keyringStorage,
         keyObjectReferenceStorage: keyObjectReferenceStorage,
@@ -326,6 +385,55 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
         processLinks: processLinks,
         writers: writers)
     else { return nil }
+
+    // Boot-carried trust roots are likewise pure input evidence. The input
+    // array and every certificate byte interval must survive construction
+    // unchanged: the constructors initialize the pinned mutable backing below
+    // and enrollment rereads every certificate afterward. Exact duplicate
+    // detection is part of the pure proof because the first of two duplicate
+    // inputs would otherwise be live before the second was refused.
+    if let trustRoots = bootTrustRoots {
+      guard trustRoots.count <= trustRootCapacity,
+        protectedBootTrustRootInputValid(trustRoots),
+        let protectedRun = port.protectedRunBytes
+      else { return nil }
+      let inputBytes = trustRoots.count.multipliedReportingOverflow(
+        by: MemoryLayout<ProtectedBootTrustRoot>.stride)
+      guard !inputBytes.overflow,
+        machineBootInputMemoryDisjoint(
+          inputBase: UnsafeRawPointer(trustRoots.baseAddress), inputCount: inputBytes.partialValue,
+          protectedRun: protectedRun,
+          keyringStorage: keyringStorage,
+          keyObjectReferenceStorage: keyObjectReferenceStorage,
+          keyObjectStorage: keyObjectStorage,
+          keyObjectBackendOwnerStorage: keyObjectBackendOwnerStorage,
+          protectedState: protectedState,
+          imageLinks: imageLinks,
+          processLinks: processLinks,
+          writers: writers,
+          activationBitmap: activationBitmap,
+          activationControl: activationControl)
+      else { return nil }
+      var rootIndex = 0
+      while rootIndex < trustRoots.count {
+        let certificate = trustRoots[rootIndex].certificate
+        guard machineBootInputMemoryDisjoint(
+          inputBase: certificate.baseAddress, inputCount: certificate.count,
+          protectedRun: protectedRun,
+          keyringStorage: keyringStorage,
+          keyObjectReferenceStorage: keyObjectReferenceStorage,
+          keyObjectStorage: keyObjectStorage,
+          keyObjectBackendOwnerStorage: keyObjectBackendOwnerStorage,
+          protectedState: protectedState,
+          imageLinks: imageLinks,
+          processLinks: processLinks,
+          writers: writers,
+          activationBitmap: activationBitmap,
+          activationControl: activationControl)
+        else { return nil }
+        rootIndex += 1
+      }
+    }
 
     // Boot-carried revocation evidence is proved completely before the
     // first initialization write, exactly like the storage shapes above.
@@ -437,7 +545,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
         processLinks: processLinks,
         writers: writers,
         pageTablePageCount: pageTablePageCount,
-        revocationPageCount: revocationPageCount)
+        revocationPageCount: revocationPageCount,
+        trustRootCapacity: trustRootCapacity)
     else { return nil }
 
     var keyAdmission: ProtectionKeyAdmission? = nil
@@ -447,6 +556,24 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
           cpuCount: port.cpuCount, bitmap: bitmap, control: control)
       else { return nil }
       keyAdmission = activation
+    }
+
+    var enrolledTrustRoots: Int? = nil
+    if let trustRoots = bootTrustRoots {
+      // The fresh store is empty and the pre-construction proof excluded
+      // malformed, duplicate, oversized, over-capacity and overlapping input.
+      // A failure here is therefore a gate failure after mutation may have
+      // begun: fatal machine evidence, not a boot that proceeds with part of
+      // its trust population.
+      var rootIndex = 0
+      while rootIndex < trustRoots.count {
+        let root = trustRoots[rootIndex]
+        guard case .enrolled = protectedData.enrollTrustRoot(
+          root.certificate, as: root.role)
+        else { return nil }
+        rootIndex += 1
+      }
+      enrolledTrustRoots = trustRoots.count
     }
 
     var installedTrain: TarwinTrainVersion? = nil
@@ -480,5 +607,6 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     protectionKeyAdmission = keyAdmission
     bootRevocationTrain = installedTrain
     bootResourceCount = admittedResources
+    bootTrustRootCount = enrolledTrustRoots
   }
 }

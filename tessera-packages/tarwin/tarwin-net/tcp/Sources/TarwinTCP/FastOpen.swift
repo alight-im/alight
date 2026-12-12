@@ -5,8 +5,8 @@
 /// borrowing packet memory past the input call.
 public struct TcpFastOpenCookieValue: Equatable, Sendable {
   public private(set) var count: Int
-  private var first: UInt64 = 0
-  private var second: UInt64 = 0
+  fileprivate var first: UInt64 = 0
+  fileprivate var second: UInt64 = 0
 
   /// Copy a wire cookie. Nil for a length RFC 7413 cannot carry.
   public init?(_ bytes: UnsafeBufferPointer<UInt8>) {
@@ -23,38 +23,13 @@ public struct TcpFastOpenCookieValue: Equatable, Sendable {
     }
   }
 
-  /// Copy a wire cookie held in a Swift array.
-  public init?(_ bytes: [UInt8]) {
-    var result: TcpFastOpenCookieValue?
-    bytes.withUnsafeBufferPointer { raw in
-      result = TcpFastOpenCookieValue(raw)
-    }
-    guard let result else { return nil }
-    self = result
-  }
-
-  /// The cookie as bytes. This rendering is for hosted composition and
-  /// tests; packet paths use `write` to avoid a second packet copy.
-  public var bytes: [UInt8] {
-    var output = [UInt8](repeating: 0, count: count)
-    var at = 0
-    write(into: &output, at: &at)
-    return output
-  }
-
-  /// Append the exact cookie bytes to `output`. The caller reserves count
-  /// bytes; this method is the wire writer's zero-copy rendering primitive.
-  public func write(into output: inout [UInt8], at: inout Int) {
-    for index in 0..<count {
-      let byte: UInt8
-      if index < 8 {
-        byte = UInt8((first >> UInt64((7 - index) * 8)) & 0xff)
-      } else {
-        byte = UInt8((second >> UInt64((15 - index) * 8)) & 0xff)
-      }
-      output[at] = byte
-      at += 1
-    }
+  /// Copy already packed big-endian cookie words. This is the fixed-memory
+  /// form used by the server authority; low bits beyond `count` are zero.
+  init?(first: UInt64, second: UInt64, count: Int) {
+    guard count >= 4, count <= 16, count % 2 == 0 else { return nil }
+    self.count = count
+    self.first = first
+    self.second = second
   }
 
   /// Write into one packet buffer at `at`, advancing it. False, writing
@@ -129,83 +104,74 @@ public struct TcpFastOpenSynEvidence: Equatable, Sendable {
   public var mayAdmitPayload: Bool { validCookie && payloadBytes > 0 }
 }
 
+private let tcpFastOpenDomain: InlineArray<11, UInt8> = [
+  84, 97, 114, 119, 105, 110, 84, 70, 79, 118, 49,
+]
+
 /// Server-side RFC 7413 cookie authority. The implementation's cookie is
 /// sixteen bytes: eight bytes of strict monotonic expiry followed by eight
 /// bytes of HMAC-SHA256 over a private domain, the exact client address and
-/// that expiry. Keys are composition-owned rotation state; current and
-/// previous keys are both accepted so rotation does not strand in-flight
-/// cookies before their expiry.
+/// that expiry. Keys are normalized when they are installed, so current and
+/// previous rotation state is fixed inline memory and rotating or validating
+/// a cookie never allocates. Current and previous keys are both accepted so
+/// rotation does not strand in-flight cookies before their expiry.
 public struct TcpFastOpenCookieAuthority: Sendable {
-  public private(set) var currentKey: [UInt8]
-  public private(set) var previousKey: [UInt8]
+  private var currentKey: TcpHmacSha256Key?
+  private var previousKey: TcpHmacSha256Key?
   public var lifetime: UInt64
 
-  public init(currentKey: [UInt8], previousKey: [UInt8] = [], lifetime: UInt64) {
-    self.currentKey = currentKey
-    self.previousKey = previousKey
+  init(
+    normalizedCurrentKey: TcpHmacSha256Key?, normalizedPreviousKey: TcpHmacSha256Key?,
+    lifetime: UInt64
+  ) {
+    currentKey = normalizedCurrentKey
+    previousKey = normalizedPreviousKey
     self.lifetime = lifetime
+  }
+
+  /// Install key material, copying it into HMAC-normalized fixed state. An
+  /// empty current key disables issuance exactly as it did in the hosted
+  /// array form; an empty previous key means no rotation history.
+  public init(
+    currentKey: UnsafeBufferPointer<UInt8>, previousKey: UnsafeBufferPointer<UInt8>? = nil,
+    lifetime: UInt64
+  ) {
+    self.init(
+      normalizedCurrentKey: currentKey.count == 0 ? nil : TcpHmacSha256Key(currentKey),
+      normalizedPreviousKey: previousKey.flatMap { $0.count == 0 ? nil : TcpHmacSha256Key($0) },
+      lifetime: lifetime)
   }
 
   /// Replace the current key and demote it to the validation-only previous
   /// key. There is deliberately no unbounded key history: cookie expiry is
   /// the rotation bound.
-  public mutating func rotate(to key: [UInt8]) {
-    previousKey = currentKey
-    currentKey = key
+  public mutating func rotate(to key: UnsafeBufferPointer<UInt8>) {
+    rotate(normalizedKey: key.count == 0 ? nil : TcpHmacSha256Key(key))
   }
 
-  private static let domain: [UInt8] = [
-    84, 97, 114, 119, 105, 110, 84, 70, 79, 118, 49,
-  ]
-
-  private static func expiryBytes(_ expiry: UInt64) -> [UInt8] {
-    var output = [UInt8](repeating: 0, count: 8)
-    for index in 0..<8 {
-      output[index] = UInt8((expiry >> UInt64((7 - index) * 8)) & 0xff)
-    }
-    return output
+  mutating func rotate(normalizedKey: TcpHmacSha256Key?) {
+    previousKey = currentKey
+    currentKey = normalizedKey
   }
 
   private static func tag(
-    key: [UInt8], client: UnsafeBufferPointer<UInt8>, expiry: UInt64
+    key: TcpHmacSha256Key, client: UnsafeBufferPointer<UInt8>, expiry: UInt64
   ) -> UInt64 {
     var mac = TcpHmacSha256(key: key)
-    Self.domain.withUnsafeBufferPointer { mac.append($0) }
-    var lengthByte = UInt8(client.count)
-    withUnsafeBytes(of: &lengthByte) { bytes in
-      if let base = bytes.baseAddress {
-        mac.append(UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: 1))
-      }
-    }
+    for index in 0..<tcpFastOpenDomain.count { mac.append(tcpFastOpenDomain[index]) }
+    mac.append(UInt8(client.count))
     mac.append(client)
-    let expiryBytes = Self.expiryBytes(expiry)
-    expiryBytes.withUnsafeBufferPointer { mac.append($0) }
-    let digest = mac.digest()
-    var value: UInt64 = 0
-    for index in 0..<8 {
-      value |= UInt64(digest[index]) << UInt64((7 - index) * 8)
-    }
-    return value
+    mac.append(quad: expiry)
+    return mac.digest().quad(at: 0)
   }
 
   private static func pack(expiry: UInt64, tag: UInt64) -> TcpFastOpenCookieValue? {
-    var bytes = Self.expiryBytes(expiry)
-    for index in 0..<8 {
-      bytes.append(UInt8((tag >> UInt64((7 - index) * 8)) & 0xff))
-    }
-    return TcpFastOpenCookieValue(bytes)
+    TcpFastOpenCookieValue(first: expiry, second: tag, count: 16)
   }
 
   private static func unpack(_ cookie: TcpFastOpenCookieValue) -> (expiry: UInt64, tag: UInt64)? {
     guard cookie.count == 16 else { return nil }
-    let bytes = cookie.bytes
-    var expiry: UInt64 = 0
-    var tag: UInt64 = 0
-    for index in 0..<8 {
-      expiry |= UInt64(bytes[index]) << UInt64((7 - index) * 8)
-      tag |= UInt64(bytes[8 + index]) << UInt64((7 - index) * 8)
-    }
-    return (expiry, tag)
+    return (cookie.first, cookie.second)
   }
 
   /// Issue a fresh sixteen-byte cookie for one exact client address. The
@@ -214,7 +180,7 @@ public struct TcpFastOpenCookieAuthority: Sendable {
   /// disabled, the lifetime does not fit the monotonic clock, or the client
   /// address is neither IP family.
   public func issue(client: UnsafeBufferPointer<UInt8>, at now: UInt64) -> TcpFastOpenCookieValue? {
-    guard !currentKey.isEmpty, lifetime > 0, now <= UInt64.max - lifetime,
+    guard let currentKey, lifetime > 0, now <= UInt64.max - lifetime,
       client.count == 4 || client.count == 16
     else { return nil }
     let expiry = now + lifetime
@@ -232,10 +198,10 @@ public struct TcpFastOpenCookieAuthority: Sendable {
       client.count == 4 || client.count == 16
     else { return false }
     var matches = false
-    if !currentKey.isEmpty {
+    if let currentKey {
       matches = (Self.tag(key: currentKey, client: client, expiry: unpacked.expiry) ^ unpacked.tag) == 0
     }
-    if !previousKey.isEmpty {
+    if let previousKey {
       let old = (Self.tag(key: previousKey, client: client, expiry: unpacked.expiry) ^ unpacked.tag) == 0
       matches = old || matches
     }

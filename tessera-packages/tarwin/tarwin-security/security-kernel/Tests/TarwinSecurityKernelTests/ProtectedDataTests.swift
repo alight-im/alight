@@ -233,6 +233,26 @@ final class KernelProtectedDataTests: XCTestCase {
     XCTAssertEqual(fixture.port.refusedStores, 0)
   }
 
+  /// Boot-resource input overlapping protected-data control memory is also
+  /// a write-nothing refusal: taking the store lock would overwrite the
+  /// input before validation.
+  func testBootResourceInputOverlappingControlMemoryIsRefused() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let data = fixture.data
+    try fixture.port.run(cpu: 0) {
+      let input = UnsafeBufferPointer<ProtectedBootResource>(
+        start: fixture.inputOverlappingControlMemory.baseAddress!
+          .assumingMemoryBound(to: ProtectedBootResource.self),
+        count: 1)
+      XCTAssertEqual(data.admitBootResources(input), .inputOverlapsControlMemory)
+      XCTAssertFalse(data.resourcesSealed)
+      XCTAssertEqual(data.resourceObject(kind: 1), 0)
+      XCTAssertFalse(fixture.port.interruptsMasked)
+      XCTAssertFalse(fixture.port.aliasOpen)
+    }
+    XCTAssertEqual(fixture.port.refusedStores, 0)
+  }
+
   /// A thread that runs on no CPU has no alias: it reads, and stores
   /// nothing.
   func testAThreadOnNoCPUStoresNothing() throws {

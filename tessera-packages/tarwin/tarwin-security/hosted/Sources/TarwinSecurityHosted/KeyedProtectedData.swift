@@ -122,14 +122,15 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
   private let admissionControl: UnsafeMutablePointer<KernelAtomicUInt64>
 
   /// Protected data under `key` for the capacities and resource directory
-  /// given, with `revocationPageCount` train-revocation pages and
-  /// `pageTablePageCount` translation-table pages after the fixed records.
-  /// Nil when the machine does not have the key, a capacity is zero, the
-  /// directory does not fit one page, or the host cannot provide the pages.
+  /// given, with `trustRootCapacity` image trust roots,
+  /// `revocationPageCount` train-revocation pages and `pageTablePageCount`
+  /// translation-table pages after the fixed records. Nil when the machine
+  /// does not have the key, a capacity is zero, the directory does not fit
+  /// one page, or the host cannot provide the pages.
   public init?(
     machine: HostedMachine, key keyIndex: Int = 1, imageCapacity: Int, processCapacity: Int,
     resources layout: ResourceRightsDirectoryLayout, pageTablePageCount: Int = 0,
-    revocationPageCount: Int = 0
+    revocationPageCount: Int = 0, trustRootCapacity: Int = 0
   ) {
     let word = MemoryLayout<UInt64>.size
     guard let key = HostedProtectionKey(machine: machine, key: keyIndex),
@@ -137,7 +138,7 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
       let layoutWords = ProtectedDataLayout(
         imageCapacity: imageCapacity, processCapacity: processCapacity,
         pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount,
-        revocationPageCount: revocationPageCount),
+        revocationPageCount: revocationPageCount, trustRootCapacity: trustRootCapacity),
       let memory = HostedKeyedMemory(
         machine: machine, pageCount: layoutWords.wordCount / layoutWords.pageWordCount,
         key: keyIndex),
@@ -159,7 +160,7 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
       let kernel = KernelProtectedData(
         port: port, resources: layout, state: state, imageLinks: imageLinks,
         processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePageCount,
-        revocationPageCount: revocationPageCount)
+        revocationPageCount: revocationPageCount, trustRootCapacity: trustRootCapacity)
     else {
       admissionControl.deallocate()
       admissionBitmap.deallocate()
@@ -224,12 +225,30 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
 
   public var imageCapacity: Int { kernel.imageCapacity }
   public var processCapacity: Int { kernel.processCapacity }
+  public var trustRootCapacity: Int { kernel.trustRootCapacity }
   public var aliasLeftOpen: Bool { kernel.aliasLeftOpen }
   public var codeSigningPages: HostedKeyedProtectedRecordPages { kernel.codeSigningPages }
   public var entitlementPages: HostedKeyedProtectedRecordPages { kernel.entitlementPages }
   public var resourcePages: HostedKeyedProtectedRecordPages { kernel.resourcePages }
+  public var trustRootPages: HostedKeyedProtectedRecordPages { kernel.trustRootPages }
   public var revocationPages: HostedKeyedProtectedRecordPages { kernel.revocationPages }
   public var pageTablePages: HostedKeyedProtectedRecordPages { kernel.pageTablePages }
+
+  public func trustRootClass(ofRoot certificate: UnsafeRawBufferPointer) -> SigningRole? {
+    kernel.trustRootClass(ofRoot: certificate)
+  }
+
+  public func enrollTrustRoot(
+    _ certificate: UnsafeRawBufferPointer, as role: SigningRole
+  ) -> ProtectedTrustRootEnrollment {
+    kernel.enrollTrustRoot(certificate, as: role)
+  }
+
+  public func withdrawTrustRoot(
+    _ certificate: UnsafeRawBufferPointer
+  ) -> ProtectedTrustRootWithdrawal {
+    kernel.withdrawTrustRoot(certificate)
+  }
 
   public var revocationByteCapacity: Int { kernel.revocationByteCapacity }
   public var installedRevocationTrain: TarwinTrainVersion? { kernel.installedRevocationTrain }

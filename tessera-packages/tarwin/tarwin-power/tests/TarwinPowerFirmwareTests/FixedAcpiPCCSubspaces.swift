@@ -385,4 +385,163 @@ final class FixedAcpiPCCSubspaceTests: XCTestCase {
     XCTAssertEqual(rows[0].entryLength, 64)
     XCTAssertEqual(rows[0].baseAddress, 0x2000_0000)
   }
+
+  func testSharedMemoryMinimumLengthsAreEnforced() {
+    let shortGeneric = pccTable {
+      pccAppendType0(&$0, length: 8)
+    }
+    XCTAssertEqual(pccFailure(shortGeneric), .malformedEntry)
+    let shortestGeneric = pccTable {
+      pccAppendType0(&$0, length: 9)
+    }
+    XCTAssertEqual(try? pccDecode(shortestGeneric).get().0.count, 1)
+
+    let shortExtended = pccTable {
+      pccAppendExtended(&$0, type: 3)
+      for byte in 0..<4 { $0[48 + 16 + byte] = 0 }
+      $0[48 + 16] = 15
+    }
+    XCTAssertEqual(pccFailure(shortExtended), .malformedEntry)
+  }
+
+  func testTypeFiveMemorylessAndVersionForms() {
+    let memoryless = pccTable {
+      pccAppendType5(&$0)
+      for byte in 0..<8 { $0[48 + 12 + byte] = 0 }
+    }
+    XCTAssertEqual(try? pccDecode(memoryless).get().0.count, 1)
+
+    let shortMemory = pccTable {
+      pccAppendType5(&$0)
+      for byte in 0..<8 { $0[48 + 12 + byte] = 0 }
+      $0[48 + 12] = 3
+    }
+    XCTAssertEqual(pccFailure(shortMemory), .malformedEntry)
+
+    let wrongVersion = pccTable {
+      pccAppendType5(&$0, version: 0)
+    }
+    XCTAssertEqual(pccFailure(wrongVersion), .malformedEntry)
+  }
+
+  func testHardwareReducedDoorbellMayUseFunctionalFixedHardware() throws {
+    let table = pccTable {
+      pccAppendType0(&$0)
+      $0[48] = 1
+      pccPut32(&$0, at: 48 + 2, 44)
+      $0[48 + 6] = 0x2
+      $0[48 + 24] = 0x7f
+    }
+    let rows = try pccDecode(table).get().1
+    XCTAssertEqual(rows[0].doorbellRegister.space, 0x7f)
+
+    let generic = pccTable {
+      pccAppendType0(&$0)
+      $0[48 + 24] = 0x7f
+    }
+    XCTAssertEqual(pccFailure(generic), .malformedEntry)
+  }
+
+  func testTypeOneLevelInterruptIsMalformed() {
+    let level = pccTable {
+      pccAppendType0(&$0)
+      $0[48] = 1
+      pccPut32(&$0, at: 48 + 2, 44)
+      $0[48 + 6] = 0
+    }
+    XCTAssertEqual(pccFailure(level), .malformedEntry)
+    let edge = pccTable {
+      pccAppendType0(&$0)
+      $0[48] = 1
+      pccPut32(&$0, at: 48 + 2, 44)
+      $0[48 + 6] = 2
+    }
+    XCTAssertEqual(try? pccDecode(edge).get().0.count, 1)
+  }
+
+  func testExtendedAcknowledgementPresenceFollowsInterruptMode() throws {
+    let edge = pccTable {
+      pccAppendExtended(&$0, type: 3)
+      for byte in 0..<12 { $0[48 + 60 + byte] = 0 }
+    }
+    let row = try pccDecode(edge).get().1[0]
+    XCTAssertNil(row.platformAckRegister)
+
+    let level = pccTable {
+      pccAppendExtended(&$0, type: 3)
+      $0[48 + 6] = 0
+      for byte in 0..<12 { $0[48 + 60 + byte] = 0 }
+    }
+    XCTAssertEqual(pccFailure(level), .malformedEntry)
+  }
+
+  func testResponderMayOmitDoorbellButNotErrorRegister() throws {
+    let doorbellOnly = pccTable {
+      pccAppendExtended(&$0, type: 4)
+      for byte in 0..<12 { $0[48 + 20 + byte] = 0 }
+    }
+    let row = try pccDecode(doorbellOnly).get().1[0]
+    XCTAssertEqual(row.doorbellRegister.address, 0)
+    XCTAssertNotNil(row.errorStatusRegister)
+
+    let table = pccTable {
+      pccAppendExtended(&$0, type: 4)
+      for byte in 0..<12 { $0[48 + 20 + byte] = 0 }
+      for byte in 0..<12 { $0[48 + 144 + byte] = 0 }
+    }
+    XCTAssertEqual(pccFailure(table), .malformedEntry)
+  }
+
+  func testGlobalFlagReservedBitsAreRefused() {
+    let table = pccTable { pccAppendType0(&$0) }
+    var bytes: [UInt8] = []
+    for index in 0..<table.byteCount() { bytes.append(table.byteAt(index)) }
+    bytes[36] = 3
+    XCTAssertEqual(pccFailure(pccRepair(bytes)), .malformed)
+  }
+
+  func testInterruptCapabilityControlsOnlyExtendedAcknowledgementNeed() throws {
+    var typeOneAt = 0
+    let typeOneIncapable = pccTable(interruptCapable: false) { bytes in
+      typeOneAt = bytes.count
+      pccAppendType0(&bytes)
+      bytes[typeOneAt] = 1
+      pccPut32(&bytes, at: typeOneAt + 2, 77)
+      bytes[typeOneAt + 6] = 0  // level trigger, but no interrupt capability is global
+    }
+    XCTAssertEqual(pccFailure(typeOneIncapable), .malformedEntry)
+
+    let typeOneCapable = pccTable(interruptCapable: true) { bytes in
+      let at = bytes.count
+      pccAppendType0(&bytes)
+      bytes[at] = 1
+      pccPut32(&bytes, at: at + 2, 77)
+      bytes[at + 6] = 0
+    }
+    XCTAssertEqual(pccFailure(typeOneCapable), .malformedEntry)
+
+    let typeThreeIncapable = pccTable(interruptCapable: false) { bytes in
+      let at = bytes.count
+      pccAppendExtended(&bytes, type: 3)
+      bytes[at + 6] = 0
+      for index in at + 60..<at + 72 { bytes[index] = 0 }
+    }
+    XCTAssertNotNil(try? pccDecode(typeThreeIncapable).get())
+  }
+
+  func testExtendedCommandCompleteMaskMustNameCompletionEvidence() {
+    let table = pccTable {
+      pccAppendExtended(&$0, type: 3)
+      pccPut64(&$0, at: 48 + 108, 0)
+    }
+    XCTAssertEqual(pccFailure(table), .malformedEntry)
+  }
+
+  func testMoreThan256SubspacesAreMalformed() {
+    let table = pccTable { bytes in
+      for _ in 0..<257 { pccAppendType0(&bytes) }
+    }
+    XCTAssertEqual(pccFailure(table, capacity: 300), .malformed)
+  }
+
 }

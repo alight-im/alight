@@ -28,6 +28,9 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   var closeFails = false
   /// Set by a test: called while an alias is open, in place of nothing.
   var whileAliasOpens: (() -> Void)?
+  /// Set by a test: called before each protected-word read, in place of
+  /// nothing. Lookups use this to compose exact read/write interleavings.
+  var whileLoading: ((Int) -> Void)?
   private(set) var refusedStores = 0
   private let counterLock = NSLock()
 
@@ -86,6 +89,7 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   func spinPause() { sched_yield() }
 
   func load(_ word: Int) -> UInt64 {
+    whileLoading?(word)
     guard word >= 0, word < wordCount else { return 0 }
     return UnsafeAtomicWord.load(words + word)
   }
@@ -117,6 +121,12 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
     cpus[cpu].aliasPage = nil
     return true
   }
+
+  /// Test-only corruption of the protected words, outside the security gate.
+  func forceStore(_ word: Int, _ value: UInt64) {
+    guard word >= 0, word < wordCount else { return }
+    UnsafeAtomicWord.store(words + word, value)
+  }
 }
 
 /// Word access that another thread may race with, as the read-only mapping
@@ -144,12 +154,13 @@ final class Fixture: @unchecked Sendable {
 
   init?(
     cpus: Int = 1, images: Int = 4, processes: Int = 4, pageWordCount: Int = 512,
-    pageTablePages: Int = 0, revocationPages: Int = 0
+    pageTablePages: Int = 0, revocationPages: Int = 0, trustRoots: Int = 0
   ) {
     guard
       let layout = ProtectedDataLayout(
         imageCapacity: images, processCapacity: processes, pageWordCount: pageWordCount,
-        pageTablePageCount: pageTablePages, revocationPageCount: revocationPages)
+        pageTablePageCount: pageTablePages, revocationPageCount: revocationPages,
+        trustRootCapacity: trustRoots)
     else { return nil }
     port = ModelPort(
       cpuCount: cpus, pageWordCount: pageWordCount, pageCount: layout.wordCount / pageWordCount)
@@ -161,7 +172,7 @@ final class Fixture: @unchecked Sendable {
       let data = KernelProtectedData(
         port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
         processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePages,
-        revocationPageCount: revocationPages)
+        revocationPageCount: revocationPages, trustRootCapacity: trustRoots)
     else {
       state.deallocate()
       imageLinks.deallocate()
@@ -171,6 +182,11 @@ final class Fixture: @unchecked Sendable {
     }
     self.data = data
     owns = true
+  }
+
+  /// Test-only input bytes overlapping the protected-data lock state.
+  var inputOverlappingControlMemory: UnsafeRawBufferPointer {
+    UnsafeRawBufferPointer(start: UnsafeRawPointer(state), count: 8)
   }
 
   private var owns = false

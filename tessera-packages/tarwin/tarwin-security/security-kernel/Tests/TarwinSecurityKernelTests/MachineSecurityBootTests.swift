@@ -163,8 +163,10 @@ private func admitMachineSecurityBoot(
   protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
   protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
   revocationPages: Int = 0,
+  trustRoots: Int = 0,
   bootRevocations: UnsafeRawBufferPointer? = nil,
-  bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil
+  bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil,
+  bootTrustRoots: UnsafeBufferPointer<ProtectedBootTrustRoot>? = nil
 ) -> KernelSecurityMachineBoot<ModelPort>? {
   let keyring = keyringStorage ?? backing.keyringStorage
   let references = referenceStorage ?? backing.referenceStorage
@@ -199,10 +201,12 @@ private func admitMachineSecurityBoot(
         processLinks: processes,
         writers: writerStorage,
         revocationPageCount: revocationPages,
+        trustRootCapacity: trustRoots,
         protectionKeyBitmap: activationBitmap,
         protectionKeyControl: activationControl,
         bootRevocations: bootRevocations,
-        bootResources: bootResources)
+        bootResources: bootResources,
+        bootTrustRoots: bootTrustRoots)
     }
   }
   return result
@@ -221,11 +225,12 @@ private func machineBootWasRefused(
 
 private func machineBootPort(
   images: Int = 4, processes: Int = 4, cpus: Int = 1, keyed: Bool = false,
-  revocationPages: Int = 0
+  revocationPages: Int = 0, trustRoots: Int = 0
 ) -> ModelPort {
   let layout = ProtectedDataLayout(
     imageCapacity: images, processCapacity: processes, pageWordCount: 512,
-    pageTablePageCount: 0, revocationPageCount: revocationPages)!
+    pageTablePageCount: 0, revocationPageCount: revocationPages,
+    trustRootCapacity: trustRoots)!
   return ModelPort(
     cpuCount: cpus, pageWordCount: 512, pageCount: layout.wordCount / 512,
     requiresProtectionKeyAdmission: keyed)
@@ -781,6 +786,163 @@ final class MachineSecurityBootTests: XCTestCase {
       // No constructor ran, so the only bytes in the keyring backing are
       // the test's own copy; clearing them restores the untouched proof.
       for index in keyringBytes.indices { keyringBytes[index] = 0 }
+      XCTAssertTrue(backing.untouched)
+    }
+  }
+
+  /// Boot-carried trust roots are enrolled inside the machine boundary and
+  /// authenticate only their exact protected certificate bytes immediately
+  /// after construction.
+  func testBootTrustRootsEnrollInsideTheMachineBoundary() throws {
+    let backing = MachineSecurityBootBacking()
+    let port = machineBootPort(trustRoots: 2)
+    var releaseRoot = [UInt8](repeating: 0, count: 96)
+    var platformRoot = [UInt8](repeating: 0, count: 128)
+    for index in releaseRoot.indices { releaseRoot[index] = UInt8(truncatingIfNeeded: index * 17 + 3) }
+    for index in platformRoot.indices { platformRoot[index] = UInt8(truncatingIfNeeded: index * 29 + 5) }
+
+    var boot: KernelSecurityMachineBoot<ModelPort>? = nil
+    releaseRoot.withUnsafeBytes { releaseBytes in
+      platformRoot.withUnsafeBytes { platformBytes in
+        let roots = [
+          ProtectedBootTrustRoot(certificate: releaseBytes, role: .release),
+          ProtectedBootTrustRoot(certificate: platformBytes, role: .enrolledPlatform),
+        ]
+        roots.withUnsafeBufferPointer { rootBuffer in
+          port.run(cpu: 0) {
+            boot = admitMachineSecurityBoot(
+              backing: backing, port: port, trustRoots: 2, bootTrustRoots: rootBuffer)
+          }
+        }
+      }
+    }
+    guard let boot else { return XCTFail("machine carrying trust roots was refused") }
+
+    XCTAssertEqual(boot.bootTrustRootCount, 2)
+    releaseRoot.withUnsafeBytes { bytes in
+      XCTAssertEqual(boot.protectedData.trustRootClass(ofRoot: bytes), .release)
+    }
+    platformRoot.withUnsafeBytes { bytes in
+      XCTAssertEqual(boot.protectedData.trustRootClass(ofRoot: bytes), .enrolledPlatform)
+    }
+    var changed = releaseRoot
+    changed[95] ^= 1
+    changed.withUnsafeBytes { bytes in
+      XCTAssertNil(boot.protectedData.trustRootClass(ofRoot: bytes))
+    }
+    XCTAssertEqual(port.refusedStores, 0)
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
+    backing.deinitializeControlMemory()
+  }
+
+  /// An explicitly empty boot trust population is exact input too: no root
+  /// needs storage, and the boundary records that it carried zero roots.
+  func testEmptyBootTrustPopulationNeedsNoStorage() throws {
+    let backing = MachineSecurityBootBacking()
+    let port = machineBootPort()
+    let roots = [ProtectedBootTrustRoot]()
+    var boot: KernelSecurityMachineBoot<ModelPort>? = nil
+    roots.withUnsafeBufferPointer { buffer in
+      boot = admitMachineSecurityBoot(backing: backing, port: port, bootTrustRoots: buffer)
+    }
+    guard let boot else { return XCTFail("empty boot trust population was refused") }
+
+    XCTAssertEqual(boot.bootTrustRootCount, 0)
+    XCTAssertEqual(boot.protectedData.trustRootCapacity, 0)
+    let bootRefused = machineBootWasRefused(consume boot)
+    XCTAssertFalse(bootRefused)
+    backing.deinitializeControlMemory()
+  }
+
+  /// Malformed, duplicate or over-capacity boot trust input is refused
+  /// before custody or protected-data control memory is initialized.
+  func testInvalidBootTrustRootsRefuseBeforeWriting() throws {
+    func refuseBeforeWriting(
+      capacity: Int, certificates: [[UInt8]], file: StaticString = #filePath, line: UInt = #line
+    ) {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(trustRoots: capacity)
+      let byteCount = max(1, certificates.reduce(0) { $0 + $1.count })
+      let certificateStorage = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: byteCount, alignment: 8)
+      defer { certificateStorage.deallocate() }
+      var offset = 0
+      var roots: [ProtectedBootTrustRoot] = []
+      for certificate in certificates {
+        if !certificate.isEmpty {
+          certificate.withUnsafeBytes { source in
+            UnsafeMutableRawBufferPointer(
+              start: certificateStorage.baseAddress?.advanced(by: offset),
+              count: certificate.count
+            ).copyMemory(from: source)
+          }
+        }
+        roots.append(
+          ProtectedBootTrustRoot(
+            certificate: UnsafeRawBufferPointer(
+              start: certificateStorage.baseAddress?.advanced(by: offset),
+              count: certificate.count),
+            role: .release))
+        offset += certificate.count
+      }
+      let refused = roots.withUnsafeBufferPointer { buffer in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, trustRoots: capacity, bootTrustRoots: buffer))
+      }
+      XCTAssertTrue(refused, file: file, line: line)
+      XCTAssertTrue(backing.untouched, file: file, line: line)
+    }
+
+    // Capacity zero cannot carry a root, and capacity one cannot carry two.
+    refuseBeforeWriting(capacity: 0, certificates: [[1, 2, 3]])
+    refuseBeforeWriting(capacity: 1, certificates: [[1, 2, 3], [4, 5, 6]])
+    // Empty, oversized and duplicate exact bytes are input-shape failures.
+    refuseBeforeWriting(capacity: 1, certificates: [[]])
+    refuseBeforeWriting(
+      capacity: 1,
+      certificates: [[UInt8](
+        repeating: 1, count: ProtectedTrustRootLayout.maximumCertificateByteCount + 1)])
+    refuseBeforeWriting(capacity: 2, certificates: [[9, 8, 7], [9, 8, 7]])
+  }
+
+  /// A boot root certificate overlapping memory construction rewrites is
+  /// refused before writing, so enrollment cannot copy bytes the pure proof
+  /// never saw.
+  func testOverlappingBootTrustRootsRefuseBeforeWriting() throws {
+    // Certificate bytes inside the protected run itself.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(trustRoots: 1)
+      let protectedRun = try XCTUnwrap(port.protectedRunBytes)
+      let certificate = UnsafeRawBufferPointer(start: protectedRun.baseAddress, count: 16)
+      let roots = [ProtectedBootTrustRoot(certificate: certificate, role: .release)]
+      let refused = roots.withUnsafeBufferPointer { buffer in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, trustRoots: 1, bootTrustRoots: buffer))
+      }
+      XCTAssertTrue(refused)
+      XCTAssertTrue(backing.untouched)
+    }
+
+    // Certificate bytes inside key-custody backing, which construction
+    // initializes before the enrollment pass would read them.
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort(trustRoots: 1)
+      let keyringBytes = UnsafeMutableRawBufferPointer(backing.keyringStorage)
+      keyringBytes[0] = 1
+      let certificate = UnsafeRawBufferPointer(start: keyringBytes.baseAddress, count: 16)
+      let roots = [ProtectedBootTrustRoot(certificate: certificate, role: .release)]
+      let refused = roots.withUnsafeBufferPointer { buffer in
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port, trustRoots: 1, bootTrustRoots: buffer))
+      }
+      XCTAssertTrue(refused)
+      keyringBytes[0] = 0
       XCTAssertTrue(backing.untouched)
     }
   }

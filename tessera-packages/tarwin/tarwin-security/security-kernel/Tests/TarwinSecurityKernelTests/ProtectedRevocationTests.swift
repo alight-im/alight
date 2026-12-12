@@ -199,4 +199,19 @@ final class ProtectedRevocationTests: XCTestCase {
         fixture.data.installedRevocationTrain, TarwinTrainVersion(year: 26, month: 1, week: 1))
     }
   }
+
+  /// Input overlapping the lock state is condemned before it is parsed:
+  /// entering the store would overwrite those bytes before validation.
+  func testUpdateInputOverlappingControlMemoryIsRefused() throws {
+    let fixture = try XCTUnwrap(Fixture(revocationPages: 1))
+    try fixture.port.run(cpu: 0) {
+      XCTAssertEqual(
+        fixture.data.installRevocations(fixture.inputOverlappingControlMemory),
+        .inputOverlapsControlMemory)
+      XCTAssertNil(fixture.data.installedRevocationTrain)
+      XCTAssertFalse(fixture.port.interruptsMasked)
+      XCTAssertFalse(fixture.port.aliasOpen)
+    }
+    XCTAssertEqual(fixture.port.refusedStores, 0)
+  }
 }

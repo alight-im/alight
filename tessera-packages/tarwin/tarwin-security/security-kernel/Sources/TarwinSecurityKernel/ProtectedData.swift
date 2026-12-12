@@ -3,8 +3,9 @@ import TarwinSecurity
 
 // The protected data of one kernel (Tarwin.md sections 25.2 and 25.3): the
 // code-signing state of every loaded image instance, the entitlement record
-// of every process, the rights of resources and the train revocation member,
-// in pages the kernel can only read. Every change is a store through
+// of every process, the rights of resources, the image trust roots and the
+// train revocation member, in pages the kernel can only read. Every change is
+// a store through
 // `GatedWriter` with the port's
 // interrupt mask and per-CPU writable alias (section 25.2.1), judged from
 // the words the pages hold.
@@ -22,7 +23,9 @@ import TarwinSecurity
 // Code-signing, entitlement and resource operations touch one record. None
 // of them costs more as the tables fill or grow, or with the number of CPUs.
 // Revocation replacement is a bounded whole-member operation whose cost is
-// proportional to the canonical member and current-entry proofs.
+// proportional to the canonical member and current-entry proofs. Trust-root
+// enrollment scans the fixed slots once for exact duplicates, then costs no
+// more as unrelated kernel state grows.
 
 /// A store that the gate refuses is reported in the operation's own result.
 protocol GateRefusable {
@@ -83,6 +86,7 @@ public enum ProtectedBootResourceAdmission: Equatable, Sendable {
   case tooManyResources
   case protectedRunUnprovable
   case inputOverlapsProtectedRun
+  case inputOverlapsControlMemory
   case invalidInput(index: Int)
   case duplicateInput(index: Int)
   case creationFailed(index: Int, ProtectedResourceCreation)
@@ -164,16 +168,22 @@ private func protectedControlStateDisjoint<Element>(
 
 /// Where the protected data lies in a port's run: code-signing records from
 /// word 0, entitlement records from the next page boundary, the resource
-/// directory in the page after them, optional revocation pages and then the
-/// pages the memory manager uses for translation tables. Those mechanism
-/// regions are whole pages so a word's index is enough for the port to open
-/// the right per-CPU alias; they never overlap the record tables.
+/// directory in the page after them, optional trust-root pages, optional
+/// revocation pages and then the pages the memory manager uses for
+/// translation tables. Those mechanism regions are whole pages so a word's
+/// index is enough for the port to open the right per-CPU alias; they never
+/// overlap the record tables.
 public struct ProtectedDataLayout: Equatable, Sendable {
   public let imageCapacity: Int
   public let processCapacity: Int
   public let pageWordCount: Int
   public let entitlementFirstWord: Int
   public let resourceFirstWord: Int
+  public let trustRootCapacity: Int
+  /// Nil exactly when `trustRootCapacity` is zero.
+  public let trustRootLayout: ProtectedTrustRootLayout?
+  public let trustFirstWord: Int
+  public let trustWordCount: Int
   public let revocationFirstWord: Int
   public let revocationWordCount: Int
   public let pageTableFirstWord: Int
@@ -190,23 +200,29 @@ public struct ProtectedDataLayout: Equatable, Sendable {
 
   /// Nil when a capacity is zero or does not fit a slot number, a page holds
   /// no whole record, a page count is negative, or the region arithmetic
-  /// overflows. `revocationPageCount` reserves whole pages after the resource
-  /// directory and before translation tables for the canonical train
-  /// revocation member; zero leaves the historical layout unchanged.
+  /// overflows. `trustRootCapacity` reserves fixed-size root records in whole
+  /// pages after the resource directory. `revocationPageCount` reserves whole
+  /// pages after those roots and before translation tables for the canonical
+  /// train revocation member. Zero values leave the historical layout
+  /// unchanged.
   public init?(
     imageCapacity: Int, processCapacity: Int, pageWordCount: Int, pageTablePageCount: Int,
-    revocationPageCount: Int = 0
+    revocationPageCount: Int = 0, trustRootCapacity: Int = 0
   ) {
     let limit = Int(UInt32.max) - 1
     guard imageCapacity > 0, imageCapacity <= limit, processCapacity > 0,
       processCapacity <= limit, pageWordCount > 0, pageTablePageCount >= 0,
-      revocationPageCount >= 0,
+      revocationPageCount >= 0, trustRootCapacity >= 0,
       pageWordCount % CodeSigningRecord.wordCount == 0,
       pageWordCount % EntitlementRecord.wordCount == 0
     else { return nil }
     func pages(_ words: Int) -> Int {
       words / pageWordCount + (words % pageWordCount == 0 ? 0 : 1)
     }
+    let trustLayout = trustRootCapacity == 0
+      ? nil
+      : ProtectedTrustRootLayout(rootCapacity: trustRootCapacity)
+    guard trustRootCapacity == 0 || trustLayout != nil else { return nil }
     // Capacities count usable records. Backing record zero of each chained
     // table is the sacrificial speculation target and still occupies space.
     let imageRecordWords = (imageCapacity + 1).multipliedReportingOverflow(
@@ -218,23 +234,33 @@ public struct ProtectedDataLayout: Equatable, Sendable {
     let processPages = pages(processRecordWords.partialValue)
     let fixedPageSum = imagePages.addingReportingOverflow(processPages)
     let fixedPages = fixedPageSum.partialValue.addingReportingOverflow(1)
-    let mechanismPages = fixedPages.partialValue.addingReportingOverflow(revocationPageCount)
+    let trustPages = pages(trustLayout?.wordCount ?? 0)
+    let trustPageSum = fixedPages.partialValue.addingReportingOverflow(trustPages)
+    let mechanismPages = trustPageSum.partialValue.addingReportingOverflow(revocationPageCount)
     let tableWords = pageTablePageCount.multipliedReportingOverflow(by: pageWordCount)
     let recordWords = mechanismPages.partialValue.multipliedReportingOverflow(by: pageWordCount)
     let totalWords = recordWords.partialValue.addingReportingOverflow(tableWords.partialValue)
+    let trustWords = trustPages.multipliedReportingOverflow(by: pageWordCount)
     let revocationWords = revocationPageCount.multipliedReportingOverflow(by: pageWordCount)
-    let revocationFirst = fixedPages.partialValue.multipliedReportingOverflow(by: pageWordCount)
+    let trustFirst = fixedPages.partialValue.multipliedReportingOverflow(by: pageWordCount)
+    let revocationFirst = trustPageSum.partialValue.multipliedReportingOverflow(by: pageWordCount)
     let entitlementFirst = imagePages.multipliedReportingOverflow(by: pageWordCount)
     let resourceFirst = fixedPageSum.partialValue.multipliedReportingOverflow(by: pageWordCount)
-    guard !fixedPageSum.overflow, !fixedPages.overflow, !mechanismPages.overflow, !tableWords.overflow,
-      !recordWords.overflow, !totalWords.overflow, !revocationWords.overflow,
-      !revocationFirst.overflow, !entitlementFirst.overflow, !resourceFirst.overflow
+    guard !fixedPageSum.overflow, !fixedPages.overflow, !trustPageSum.overflow,
+      !mechanismPages.overflow, !tableWords.overflow, !recordWords.overflow,
+      !totalWords.overflow, !trustWords.overflow, !revocationWords.overflow,
+      !trustFirst.overflow, !revocationFirst.overflow, !entitlementFirst.overflow,
+      !resourceFirst.overflow
     else { return nil }
     self.imageCapacity = imageCapacity
     self.processCapacity = processCapacity
     self.pageWordCount = pageWordCount
     entitlementFirstWord = entitlementFirst.partialValue
     resourceFirstWord = resourceFirst.partialValue
+    self.trustRootCapacity = trustRootCapacity
+    trustRootLayout = trustLayout
+    trustFirstWord = trustFirst.partialValue
+    trustWordCount = trustWords.partialValue
     revocationFirstWord = revocationFirst.partialValue
     revocationWordCount = revocationWords.partialValue
     pageTableFirstWord = recordWords.partialValue
@@ -250,15 +276,17 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// One writer per CPU, used only by that CPU with interrupts masked.
   let writers: UnsafeMutableBufferPointer<GatedWriter>
 
-  /// The five runs of protected words, for reading. `pageTablePages` is not
+  /// The six runs of protected words, for reading. `pageTablePages` is not
   /// itself a translation table: it is the memory manager's region of pages
   /// that hold translation tables, indexed in 64-bit words from its first
-  /// page. `revocationPages` is word-addressed protected storage for the
-  /// train revocation member; byte zero of the member is packed in the low
-  /// byte of its first data word, after the region's validity word.
+  /// page. `trustRootPages` holds the image trust-root index and fixed-size
+  /// root records. `revocationPages` is word-addressed protected storage for
+  /// the train revocation member; byte zero of the member is packed in the
+  /// low byte of its first data word, after the region's validity word.
   public let codeSigningPages: KernelProtectedRecordPages<Port>
   public let entitlementPages: KernelProtectedRecordPages<Port>
   public let resourcePages: KernelProtectedRecordPages<Port>
+  public let trustRootPages: KernelProtectedRecordPages<Port>
   public let revocationPages: KernelProtectedRecordPages<Port>
   public let pageTablePages: KernelProtectedRecordPages<Port>
 
@@ -277,7 +305,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     imageLinks: UnsafeMutableBufferPointer<UInt32>,
     processLinks: UnsafeMutableBufferPointer<UInt32>,
     writers: UnsafeMutableBufferPointer<GatedWriter>, pageTablePageCount: Int,
-    revocationPageCount: Int = 0
+    revocationPageCount: Int = 0, trustRootCapacity: Int = 0
   ) -> Bool {
     // The layout's capacity rule alone would admit `UInt32.max` backing
     // entries, while the chain's reference-number rule does not. Validate
@@ -288,7 +316,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       let layout = ProtectedDataLayout(
         imageCapacity: imageLinks.count - 1, processCapacity: processLinks.count - 1,
         pageWordCount: port.pageWordCount, pageTablePageCount: pageTablePageCount,
-        revocationPageCount: revocationPageCount),
+        revocationPageCount: revocationPageCount, trustRootCapacity: trustRootCapacity),
       port.wordCount >= layout.wordCount, port.cpuCount > 0, writers.count == port.cpuCount,
       protectedControlStateDisjoint(state, imageLinks),
       protectedControlStateDisjoint(state, processLinks),
@@ -320,8 +348,8 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
 
   /// Protected data whose backing link storage has `imageLinks.count` and
   /// `processLinks.count` entries (usable capacity is one less), the
-  /// resource directory `resources` and `pageTablePageCount` pages of
-  /// translation tables, over the port's run,
+  /// resource directory `resources`, `trustRootCapacity` image trust roots
+  /// and `pageTablePageCount` pages of translation tables, over the port's run,
   /// which must hold zeroes. `state` (uninitialized), the links and `writers`
   /// (uninitialized, one per CPU of the port) are kernel memory the caller
   /// keeps pinned for the life of the kernel; every copy of the value shares
@@ -339,17 +367,18 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     imageLinks: UnsafeMutableBufferPointer<UInt32>,
     processLinks: UnsafeMutableBufferPointer<UInt32>,
     writers: UnsafeMutableBufferPointer<GatedWriter>, pageTablePageCount: Int,
-    revocationPageCount: Int = 0
+    revocationPageCount: Int = 0, trustRootCapacity: Int = 0
   ) {
     guard
       Self.storageShapeValid(
         port: port, resources: directoryLayout, state: state, imageLinks: imageLinks,
         processLinks: processLinks, writers: writers,
-        pageTablePageCount: pageTablePageCount, revocationPageCount: revocationPageCount),
+        pageTablePageCount: pageTablePageCount, revocationPageCount: revocationPageCount,
+        trustRootCapacity: trustRootCapacity),
       let layout = ProtectedDataLayout(
         imageCapacity: imageLinks.count - 1, processCapacity: processLinks.count - 1,
         pageWordCount: port.pageWordCount, pageTablePageCount: pageTablePageCount,
-        revocationPageCount: revocationPageCount),
+        revocationPageCount: revocationPageCount, trustRootCapacity: trustRootCapacity),
       let directory = ProtectedResourceDirectory(
         layout: directoryLayout, pageWordCount: layout.pageWordCount),
       let images = ProtectedCodeSigningTable(links: imageLinks),
@@ -371,6 +400,9 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     resourcePages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: layout.resourceFirstWord,
       wordCount: directory.wordCount)
+    trustRootPages = KernelProtectedRecordPages(
+      port: port, state: state, firstWord: layout.trustFirstWord,
+      wordCount: layout.trustWordCount)
     revocationPages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: layout.revocationFirstWord,
       wordCount: layout.revocationWordCount)
@@ -430,6 +462,20 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     // After a failed close the writer left this CPU masked; it stays so.
     if !aliasLeftOpen { port.restoreInterrupts(entry.state) }
     return exactResult
+  }
+
+  /// Whether input bytes overlap the protected-data lock state or per-CPU
+  /// writer objects. Those bytes are written by entering a store before the
+  /// input can be validated or copied, so overlapping input cannot be the
+  /// same evidence the caller presented.
+  func inputOverlapsProtectedControlMemory(_ input: UnsafeRawBufferPointer) -> Bool {
+    let writerBytes = UnsafeMutableRawBufferPointer(writers)
+    return !memoryRegionsDisjoint(
+      UnsafeRawPointer(state), MemoryLayout<ProtectedDataState>.stride,
+      input.baseAddress, input.count)
+      || !memoryRegionsDisjoint(
+        UnsafeRawPointer(writerBytes.baseAddress), writerBytes.count,
+        input.baseAddress, input.count)
   }
 
   /// A count read under the store lock. A caller on no CPU cannot be inside
@@ -677,25 +723,30 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   public func admitBootResources(
     _ bootResources: UnsafeBufferPointer<ProtectedBootResource>
   ) -> ProtectedBootResourceAdmission {
-    store { writer, _ in
-      guard bootResources.count <= Int(resources.layout.kindCount) else {
-        return .tooManyResources
-      }
-      // The input is read again inside the creation loop after writes have
-      // begun, so it must be memory the gate cannot mutate: input
-      // overlapping the protected run would be overwritten by the records
-      // already created, and the copies would no longer be the validated
-      // triples. This is a write-nothing refusal exactly like the policy
-      // failures below, proved while no protected byte has been written.
-      // The count proof above bounds the multiplication before it runs.
-      guard let protectedRun = port.protectedRunBytes else {
-        return .protectedRunUnprovable
-      }
-      guard memoryRegionsDisjoint(
-        protectedRun.baseAddress, protectedRun.count,
-        UnsafeRawPointer(bootResources.baseAddress),
-        bootResources.count * MemoryLayout<ProtectedBootResource>.stride)
-      else { return .inputOverlapsProtectedRun }
+    guard bootResources.count <= Int(resources.layout.kindCount) else {
+      return .tooManyResources
+    }
+    // The input is read again inside the creation loop after writes have
+    // begun, so it must be memory the gate cannot mutate: input overlapping
+    // the protected run would be overwritten by the records already created,
+    // and input overlapping protected-data control memory is overwritten by
+    // entering the store before validation can read it. These are
+    // write-nothing refusals exactly like the policy failures below. The
+    // count proof above bounds the multiplication before it runs.
+    let inputByteCount = bootResources.count * MemoryLayout<ProtectedBootResource>.stride
+    let input = UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(bootResources.baseAddress), count: inputByteCount)
+    guard let protectedRun = port.protectedRunBytes else {
+      return .protectedRunUnprovable
+    }
+    guard memoryRegionsDisjoint(
+      protectedRun.baseAddress, protectedRun.count, input.baseAddress, input.count)
+    else { return .inputOverlapsProtectedRun }
+    guard !inputOverlapsProtectedControlMemory(input) else {
+      return .inputOverlapsControlMemory
+    }
+
+    return store { writer, _ in
       if let refusal = protectedBootResourceContentRefusal(
         bootResources, layout: resources.layout
       ) { return refusal }

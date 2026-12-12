@@ -2,7 +2,7 @@ import KCore
 import TarwinBoot
 
 // Fixed ACPI Platform Communications Channel Table evidence (ACPI 6.5
-// §14.5). A `_CPC` or `_PCT` register in the platform-communications-channel
+// §14.1). A `_CPC` or `_PCT` register in the platform-communications-channel
 // address space names one of these subspaces by index, so a machine whose
 // performance control reaches firmware through shared memory cannot build an
 // honest performance port without this table. This decoder reads only the
@@ -62,8 +62,9 @@ public struct FixedAcpiPCCSubspace: Equatable, Sendable {
   public let doorbellWrite: UInt64
   /// The nominal latency in microseconds the platform needs for a command.
   public let nominalLatency: UInt32
-  /// The maximum periodic access rate of types 0 to 4, in microseconds
-  /// between commands; zero for type 5, which does not carry the field.
+  /// The maximum periodic access rate of types 0 to 4, in commands per
+  /// minute; zero means no limitation. Zero for type 5, which does not carry
+  /// the field.
   public let maximumAccessRate: UInt32
   /// The minimum request turnaround time in microseconds. Types 0 to 2
   /// state a 16-bit field and later types a 32-bit one; the widened value
@@ -76,12 +77,14 @@ public struct FixedAcpiPCCSubspace: Equatable, Sendable {
   public let ackPreserve: UInt64
   public let ackWrite: UInt64
   /// The command-complete check register of types 3, 4 and 5; nil
-  /// elsewhere. A command is complete when the register's bits under
-  /// `commandCompleteMask` are clear.
+  /// elsewhere. Types 3 and 4 report completion when the register's bits
+  /// under `commandCompleteMask` are nonzero; type 5 reports completion when
+  /// they are zero, with a zero mask meaning no completion hardware.
   public let commandCompleteRegister: FixedAcpiGenericAddress?
   public let commandCompleteMask: UInt64
-  /// The command-update register of types 3 and 4, written before the
-  /// doorbell when the command itself changes; nil elsewhere.
+  /// The command-complete update register of types 3 and 4. An initiator
+  /// uses it to clear completion ownership before the doorbell; a responder
+  /// uses it to restore completion after notification processing.
   public let commandUpdateRegister: FixedAcpiGenericAddress?
   public let commandUpdatePreserve: UInt64
   public let commandUpdateSet: UInt64
@@ -160,15 +163,28 @@ private func pccCanonicalLength(_ type: UInt8) -> Int? {
   }
 }
 
-private func pccGASValid(_ gas: FixedAcpiGenericAddress) -> Bool {
-  // A communications-channel register lives in system memory or system I/O
-  // and is accessed in whole bytes inside one 64-bit word. PCI
-  // configuration and platform-channel spaces do not name a register the
-  // kernel can access for this purpose.
+private func pccGASValid(
+  _ gas: FixedAcpiGenericAddress, functionalFixedHardware: Bool
+) -> Bool {
+  // A communications-channel register is accessed in whole bytes inside one
+  // 64-bit word. Types 1 to 4 may use functional fixed hardware as well as
+  // system memory and system I/O; types 0 and 5 may not. PCI configuration
+  // and platform-channel spaces do not name a register the kernel can access
+  // for this purpose.
   guard gas.address != 0, gas.bitWidth != 0, gas.bitWidth % 8 == 0,
     UInt16(gas.bitWidth) + UInt16(gas.bitOffset) <= 64, gas.accessSize <= 4
   else { return false }
   return gas.space == 0 || gas.space == 1
+    || (functionalFixedHardware && gas.space == 0x7f)
+}
+
+private func pccGASZero<Table: ByteSource>(_ table: Table, at offset: UInt64) -> Bool {
+  var index: UInt64 = 0
+  while index < 12 {
+    if table.byteAt(offset + index) != 0 { return false }
+    index += 1
+  }
+  return true
 }
 
 private func pccGAS<Table: ByteSource>(
@@ -185,7 +201,7 @@ private func pccGAS<Table: ByteSource>(
 /// Validate one subspace entry and write its immutable row. Shared by the
 /// validation pass, which discards the row, and the publication pass.
 private func pccEntry<Table: ByteSource>(
-  _ table: Table, at offset: UInt64
+  _ table: Table, at offset: UInt64, interruptCapable: Bool
 ) -> Result<FixedAcpiPCCSubspace, FixedAcpiPCCFailure> {
   let type = table.byteAt(offset)
   let entryLength = table.byteAt(offset + 1)
@@ -225,7 +241,19 @@ private func pccEntry<Table: ByteSource>(
     byteLength = little(table, at: at, bytes: 8)
     at += 8
   }
-  guard baseAddress != 0, byteLength != 0 else { return .failure(.malformedEntry) }
+  if type == 5 {
+    // Type 5 may omit shared memory entirely; its base is ignored then.
+    // Present reduced shared memory must at least hold its signature.
+    guard byteLength == 0 || (byteLength >= 4 && baseAddress != 0) else {
+      return .failure(.malformedEntry)
+    }
+  } else {
+    // Types 0 to 2 have an eight-byte header and must carry communication
+    // space after it; extended memory is exactly sixteen bytes of header at
+    // its minimum.
+    let minimum: UInt64 = type == 3 || type == 4 ? 16 : 9
+    guard baseAddress != 0, byteLength >= minimum else { return .failure(.malformedEntry) }
+  }
 
   let doorbell = pccGAS(table, at: at)
   at += 12
@@ -233,7 +261,11 @@ private func pccEntry<Table: ByteSource>(
   at += 8
   let doorbellWrite = little(table, at: at, bytes: 8)
   at += 8
-  guard pccGASValid(doorbell) else { return .failure(.malformedEntry) }
+  let registerMayBeFFH = type != 0 && type != 5
+  let absentDoorbell = type == 4 && pccGASZero(table, at: at - 28)
+  guard absentDoorbell || pccGASValid(doorbell, functionalFixedHardware: registerMayBeFFH) else {
+    return .failure(.malformedEntry)
+  }
 
   var latency: UInt32 = 0
   var accessRate: UInt32 = 0
@@ -254,13 +286,17 @@ private func pccEntry<Table: ByteSource>(
     // registers ahead of its timing fields, unlike the other layouts.
     let complete = pccGAS(table, at: at)
     at += 12
-    guard pccGASValid(complete) else { return .failure(.malformedEntry) }
+    guard pccGASValid(complete, functionalFixedHardware: registerMayBeFFH) else {
+      return .failure(.malformedEntry)
+    }
     completeRegister = complete
     completeMask = little(table, at: at, bytes: 8)
     at += 8
     let error = pccGAS(table, at: at)
     at += 12
-    guard pccGASValid(error) else { return .failure(.malformedEntry) }
+    guard pccGASValid(error, functionalFixedHardware: registerMayBeFFH) else {
+      return .failure(.malformedEntry)
+    }
     errorRegister = error
     errorMask = little(table, at: at, bytes: 8)
     at += 8
@@ -281,10 +317,24 @@ private func pccEntry<Table: ByteSource>(
       at += 4
     }
     if type == 2 || type == 3 || type == 4 {
-      let ack = pccGAS(table, at: at)
+      let ackOffset = at
+      let ack = pccGAS(table, at: ackOffset)
       at += 12
-      guard pccGASValid(ack) else { return .failure(.malformedEntry) }
-      ackRegister = ack
+      let ackAbsent = type != 2 && pccGASZero(table, at: ackOffset)
+      if ackAbsent {
+        // Extended subspaces may omit acknowledgement for edge-triggered or
+        // unused interrupts; a live level-triggered interrupt cannot be
+        // cleared without it and is malformed.
+        let interruptInUse = type == 4 || (type == 3 && interruptCapable)
+        guard !interruptInUse || interruptFlags & 0x2 != 0 else {
+          return .failure(.malformedEntry)
+        }
+      } else {
+        guard pccGASValid(ack, functionalFixedHardware: registerMayBeFFH) else {
+          return .failure(.malformedEntry)
+        }
+        ackRegister = ack
+      }
       ackPreserve = little(table, at: at, bytes: 8)
       at += 8
       ackWrite = little(table, at: at, bytes: 8)
@@ -298,21 +348,32 @@ private func pccEntry<Table: ByteSource>(
     if type == 3 || type == 4 {
       let complete = pccGAS(table, at: at)
       at += 12
-      guard pccGASValid(complete) else { return .failure(.malformedEntry) }
+      guard pccGASValid(complete, functionalFixedHardware: registerMayBeFFH) else {
+        return .failure(.malformedEntry)
+      }
       completeRegister = complete
       completeMask = little(table, at: at, bytes: 8)
+      guard completeMask != 0 else { return .failure(.malformedEntry) }
       at += 8
       let update = pccGAS(table, at: at)
       at += 12
-      guard pccGASValid(update) else { return .failure(.malformedEntry) }
+      guard pccGASValid(update, functionalFixedHardware: registerMayBeFFH) else {
+        return .failure(.malformedEntry)
+      }
       updateRegister = update
       updatePreserve = little(table, at: at, bytes: 8)
       at += 8
       updateSet = little(table, at: at, bytes: 8)
       at += 8
-      let error = pccGAS(table, at: at)
+      let errorOffset = at
+      let error = pccGAS(table, at: errorOffset)
       at += 12
-      guard pccGASValid(error) else { return .failure(.malformedEntry) }
+      // Even though a responder's error-status field is ignored by the
+      // operating system, ACPI does not make the GAS optional as it does
+      // for the responder doorbell; its register shape remains validated.
+      guard pccGASValid(error, functionalFixedHardware: registerMayBeFFH) else {
+        return .failure(.malformedEntry)
+      }
       errorRegister = error
       errorMask = little(table, at: at, bytes: 8)
       at += 8
@@ -320,6 +381,12 @@ private func pccEntry<Table: ByteSource>(
   }
 
   let version: UInt16? = type == 5 ? UInt16(little(table, at: offset + 2, bytes: 2)) : nil
+  if type == 5, version != 1 { return .failure(.malformedEntry) }
+  if type == 1, interruptFlags & 0x2 == 0 {
+    // Type 1 has no acknowledgement mechanism and therefore does not
+    // support a level-triggered platform interrupt.
+    return .failure(.malformedEntry)
+  }
   return .success(
     FixedAcpiPCCSubspace(
       type: type, entryLength: entryLength, platformInterrupt: interrupt,
@@ -337,17 +404,23 @@ private func pccEntry<Table: ByteSource>(
 /// Decode the Platform Communications Channel Table into caller-pinned
 /// fixed storage.
 ///
-/// The table's signature, stated length, checksum and reserved field are
-/// validated before any entry is read. Every entry is validated before the
-/// first row is published: a truncated or overrunning entry, a reserved
-/// type, an entry shorter than its type's canonical form, a zero shared
-/// memory base or length, reserved interrupt-flag bits, or a doorbell,
-/// acknowledgement, command-complete, command-update or error register
-/// outside system memory and system I/O, with no width, a non-byte width or
-/// a field crossing 64 bits, refuses the whole table and `entries` is left
-/// untouched. Types 3 and 4 carry a reserved field ACPI requires to be
-/// zero; a type 4 slave subspace on a table without the platform-interrupt
-/// flag is malformed because completion could never be observed.
+/// The table's signature, stated length, checksum, global reserved flag
+/// bits and reserved field are validated before any entry is read. Every
+/// entry is validated before the first row is published: a truncated or
+/// overrunning entry, a reserved type, an entry shorter than its type's
+/// canonical form, shared memory too small for its type's header, reserved
+/// interrupt-flag bits, or a doorbell, acknowledgement, command-complete,
+/// command-update or error register outside its type's permitted spaces,
+/// with no width, a non-byte width or a field crossing 64 bits, refuses the
+/// whole table and `entries` is left untouched. Types 1 to 4 permit
+/// functional fixed hardware; types 0 and 5 do not. Type 5 memory may be
+/// absent, type 3/4 acknowledgement may be absent where no level-triggered
+/// interrupt needs it, and type 4 alone may omit its doorbell with an
+/// all-zero GAS. Type 1 does not support a level-triggered interrupt because
+/// type 1 has no acknowledgement mechanism. Types 3
+/// and 4 carry a reserved field ACPI requires to be zero; a type 4 slave
+/// subspace on a table without the platform-interrupt flag is malformed
+/// because completion could never be observed.
 ///
 /// Entries longer than their type's canonical form are accepted with their
 /// exact stated length preserved: ACPI revises the table within a type only
@@ -374,6 +447,7 @@ public func fixedAcpiPCCSubspaces<Table: ByteSource>(
   guard sum == 0 else { return .failure(.malformed) }
 
   let flags = little(table, at: 36, bytes: 4)
+  guard flags & ~UInt64(1) == 0 else { return .failure(.malformed) }
   let interruptCapable = flags & 1 != 0
 
   // Validation pass: no output is written until every entry is proven.
@@ -386,7 +460,7 @@ public func fixedAcpiPCCSubspaces<Table: ByteSource>(
     guard entryLength != 0, at + entryLength <= length else {
       return .failure(.malformedEntry)
     }
-    switch pccEntry(table, at: at) {
+    switch pccEntry(table, at: at, interruptCapable: interruptCapable) {
     case .success(let row):
       if row.type == 4 { sawSlave = true }
     case .failure(let failure):
@@ -395,7 +469,7 @@ public func fixedAcpiPCCSubspaces<Table: ByteSource>(
     count += 1
     at += entryLength
   }
-  guard count > 0 else { return .failure(.malformed) }
+  guard count > 0, count <= 256 else { return .failure(.malformed) }
   guard !sawSlave || interruptCapable else { return .failure(.malformedEntry) }
   guard count <= entries.count else { return .failure(.capacity) }
 
@@ -404,7 +478,7 @@ public func fixedAcpiPCCSubspaces<Table: ByteSource>(
   while index < count {
     // The validation pass proved every entry decodes, so a failure here is
     // impossible on immutable input; the loop bound comes from that pass.
-    if case .success(let row) = pccEntry(table, at: at) {
+    if case .success(let row) = pccEntry(table, at: at, interruptCapable: interruptCapable) {
       entries[index] = row
     }
     at += UInt64(table.byteAt(at + 1))

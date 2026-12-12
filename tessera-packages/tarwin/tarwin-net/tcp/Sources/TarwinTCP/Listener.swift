@@ -6,10 +6,12 @@
 /// identify flows with a `TcpListenerKey` derived from the tuple.
 ///
 /// The listener never allocates connection state on the composition's
-/// behalf. It emits directives; the composition owns `TcpConnectionCore`
-/// instances and their storage. A half-open flow that completes its
-/// handshake produces `.handshakeCompleted`, which is exactly the point
-/// where the composition instantiates the core and feeds the segment in.
+/// behalf. Half-open records and pending accepts live in fixed caller-owned
+/// buffers; packet input reports directives through a synchronous closure,
+/// so neither packet processing nor timer scans allocate. A half-open flow
+/// that completes its handshake produces `.feedConnection`, which is
+/// exactly the point where the composition instantiates the core and feeds
+/// the segment in.
 public struct TcpListenerKey: Hashable, Sendable {
   public var low: UInt64
   public var high: UInt64
@@ -77,6 +79,41 @@ public enum TcpListenerDirective: Equatable, Sendable {
   case discard
 }
 
+/// The bounded MSS table a SYN cookie can encode. Cookies carry a three-bit
+/// index rather than the peer's MSS value, so every representable value is
+/// explicit and fixed.
+public struct TcpListenerMssTable: Equatable, Sendable {
+  private var values: InlineArray<8, UInt16>
+  public private(set) var count: Int
+
+  /// RFC cookie encoding's conventional table. Index 0 is the listener's
+  /// own MSS; the remaining entries round peer offers down without
+  /// inflating them.
+  public init() {
+    values = [1460, 1440, 1400, 1380, 1320, 1280, 1220, 536]
+    count = 8
+  }
+
+  /// Copy one to eight entries. Nil for an empty or unencodable table.
+  public init?(copying source: UnsafeBufferPointer<UInt16>) {
+    guard source.count >= 1, source.count <= 8, let base = source.baseAddress else { return nil }
+    values = InlineArray<8, UInt16>(repeating: 0)
+    count = source.count
+    for index in 0..<source.count { values[index] = base[index] }
+  }
+
+  public subscript(index: Int) -> UInt16 {
+    precondition(index >= 0 && index < count)
+    return values[index]
+  }
+
+  public static func == (left: TcpListenerMssTable, right: TcpListenerMssTable) -> Bool {
+    guard left.count == right.count else { return false }
+    for index in 0..<left.count where left[index] != right[index] { return false }
+    return true
+  }
+}
+
 public struct TcpListenerConfiguration: Equatable, Sendable {
   /// Maximum simultaneous stateful half-open flows. Beyond this the
   /// listener either drops new SYNs or answers them with SYN cookies.
@@ -102,7 +139,7 @@ public struct TcpListenerConfiguration: Equatable, Sendable {
   /// MSS option value directly, only an index into a small table of the
   /// values the listener is willing to speak; the reconstruction is exact
   /// because the index round-trips. Index 0 must be the listener's own MSS.
-  public var cookieMssTable: [UInt16] = [1460, 1440, 1400, 1380, 1320, 1280, 1220, 536]
+  public var cookieMssTable = TcpListenerMssTable()
 
   public init() {}
 }
@@ -168,44 +205,108 @@ public struct TcpListenerEvents: Equatable, Sendable {
   public init() {}
 }
 
+/// Fixed-memory passive-open machinery. `halfOpenStorage` and
+/// `acceptStorage` are dense caller-owned tables whose capacities bound the
+/// configured stateful backlog and accept queue. The core keeps only counts
+/// and normalized key state inline; copying the core is a composition
+/// ownership error because copies would share the same tables while
+/// diverging in those counts.
 public struct TcpListenerCore {
   public private(set) var configuration: TcpListenerConfiguration
-  private var halfOpen: [TcpHalfOpen] = []
-  private var acceptQueue: [TcpListenerKey] = []
-  /// Cookie integrity key. Rotation policy is the composition's; rotating
-  /// invalidates in-flight cookies, exactly the standard cost.
-  private var cookieSecret: [UInt8]
+  private var halfOpenStorage: UnsafeMutableBufferPointer<TcpHalfOpen>
+  private var acceptStorage: UnsafeMutableBufferPointer<TcpListenerKey>
+  private var halfOpenEntries = 0
+  private var acceptEntries = 0
+  /// Cookie integrity key in HMAC-normalized fixed form. Rotation policy is
+  /// the composition's; rotating invalidates in-flight cookies, exactly the
+  /// standard cost.
+  private var cookieSecret: TcpHmacSha256Key
 
-  public init(configuration: TcpListenerConfiguration = TcpListenerConfiguration(), secret: [UInt8]) {
+  /// Format a listener over caller-owned table storage. Both buffers must
+  /// contain initialized elements across their full capacity; the core uses
+  /// only dense prefixes but assigns through typed memory. Nil when either
+  /// configured capacity is negative or exceeds the storage supplied for
+  /// it. Empty storage is valid for a zero configured capacity.
+  public init?(
+    configuration: TcpListenerConfiguration = TcpListenerConfiguration(),
+    secret: UnsafeBufferPointer<UInt8>,
+    halfOpenStorage: UnsafeMutableBufferPointer<TcpHalfOpen>,
+    acceptStorage: UnsafeMutableBufferPointer<TcpListenerKey>
+  ) {
+    guard configuration.backlogCapacity >= 0,
+      configuration.backlogCapacity <= halfOpenStorage.count,
+      configuration.acceptCapacity >= 0,
+      configuration.acceptCapacity <= acceptStorage.count
+    else { return nil }
     self.configuration = configuration
-    cookieSecret = secret
+    cookieSecret = TcpHmacSha256Key(secret)
+    self.halfOpenStorage = halfOpenStorage
+    self.acceptStorage = acceptStorage
   }
 
-  public mutating func rotateSecret(_ secret: [UInt8]) {
-    cookieSecret = secret
+  public mutating func rotateSecret(_ secret: UnsafeBufferPointer<UInt8>) {
+    cookieSecret = TcpHmacSha256Key(secret)
   }
 
-  public var halfOpenCount: Int { halfOpen.count }
-  public var pendingAcceptCount: Int { acceptQueue.count }
+  public var halfOpenCount: Int { halfOpenEntries }
+  public var pendingAcceptCount: Int { acceptEntries }
 
   /// Pop the next flow awaiting accept, FIFO.
   public mutating func accept() -> TcpListenerKey? {
-    acceptQueue.isEmpty ? nil : acceptQueue.removeFirst()
+    guard acceptEntries > 0 else { return nil }
+    let key = acceptStorage[0]
+    for index in 1..<acceptEntries { acceptStorage[index - 1] = acceptStorage[index] }
+    acceptEntries -= 1
+    return key
   }
 
   public func halfOpenEntry(_ key: TcpListenerKey) -> TcpHalfOpen? {
-    halfOpen.first { $0.key == key }
+    guard let index = halfOpenIndex(key) else { return nil }
+    return halfOpenStorage[index]
+  }
+
+  private func halfOpenIndex(_ key: TcpListenerKey) -> Int? {
+    for index in 0..<halfOpenEntries where halfOpenStorage[index].key == key { return index }
+    return nil
+  }
+
+  private mutating func removeHalfOpen(at index: Int) {
+    precondition(index >= 0 && index < halfOpenEntries)
+    for moving in (index + 1)..<halfOpenEntries {
+      halfOpenStorage[moving - 1] = halfOpenStorage[moving]
+    }
+    halfOpenEntries -= 1
+  }
+
+  private mutating func appendAccept(_ key: TcpListenerKey) {
+    precondition(acceptEntries < configuration.acceptCapacity)
+    acceptStorage[acceptEntries] = key
+    acceptEntries += 1
+  }
+
+  private mutating func removeAccept(_ key: TcpListenerKey) {
+    var index = 0
+    while index < acceptEntries {
+      if acceptStorage[index] == key {
+        for moving in (index + 1)..<acceptEntries {
+          acceptStorage[moving - 1] = acceptStorage[moving]
+        }
+        acceptEntries -= 1
+      } else {
+        index += 1
+      }
+    }
   }
 
   // MARK: - SYN cookies
 
   private func cookieMac(key: TcpListenerKey, quantum: UInt64, mssIndex: Int) -> UInt32 {
-    var message = [UInt8](repeating: 0, count: 26)
-    withUnsafeBytes(of: key.low.bigEndian) { for i in 0..<8 { message[i] = $0[i] } }
-    withUnsafeBytes(of: key.high.bigEndian) { for i in 0..<8 { message[8 + i] = $0[i] } }
-    withUnsafeBytes(of: quantum.bigEndian) { for i in 0..<8 { message[16 + i] = $0[i] } }
-    withUnsafeBytes(of: UInt16(mssIndex).bigEndian) { message[24] = $0[0]; message[25] = $0[1] }
-    let digest = TcpHmacSha256.authenticate(key: cookieSecret, message: message)
+    var mac = TcpHmacSha256(key: cookieSecret)
+    mac.append(quad: key.low)
+    mac.append(quad: key.high)
+    mac.append(quad: quantum)
+    mac.append(word: UInt16(mssIndex))
+    let digest = mac.digest()
     return UInt32(digest[0]) << 16 | UInt32(digest[1]) << 8 | UInt32(digest[2])
   }
 
@@ -273,80 +374,81 @@ public struct TcpListenerCore {
   // MARK: - Input
 
   /// Process one segment arriving at a listened port for which the
-  /// composition found no existing connection. Returns directives and
-  /// events; after a stateful SYN the composition reads `halfOpenEntry(key)`
-  /// for the parameters of the SYN/ACK it is directed to emit.
+  /// composition found no existing connection. Directives are reported in
+  /// order through `emit`; after a stateful SYN the composition reads
+  /// `halfOpenEntry(key)` for the parameters of the SYN/ACK it is directed
+  /// to emit.
   @discardableResult
   public mutating func input(
     _ segment: TcpSegmentView, key: TcpListenerKey, now: UInt64,
     fastOpenAuthority: TcpFastOpenCookieAuthority? = nil,
-    fastOpenClient: UnsafeBufferPointer<UInt8>? = nil
-  ) -> (directives: [TcpListenerDirective], events: TcpListenerEvents) {
-    var directives: [TcpListenerDirective] = []
+    fastOpenClient: UnsafeBufferPointer<UInt8>? = nil,
+    emit: (TcpListenerDirective) -> Void
+  ) -> TcpListenerEvents {
     var events = TcpListenerEvents()
 
     if segment.flags.contains(.rst) {
       // A reset matching a half-open flow kills it; unmatched resets are
       // never answered.
-      if let index = halfOpen.firstIndex(where: { $0.key == key }) {
-        let entry = halfOpen[index]
+      if let index = halfOpenIndex(key) {
+        let entry = halfOpenStorage[index]
         // A half-open receiver has consumed exactly the peer SYN. The ACK
         // flag does not widen reset evidence: a random or stale ACK/RST is
         // noise, while the exact next sequence is the peer aborting the
         // handshake it started.
         if segment.sequence == entry.initialReceiveSequence + 1 {
-          halfOpen.remove(at: index)
+          removeHalfOpen(at: index)
           events.halfOpenAbandoned = true
         }
       }
-      return (directives, events)
+      return events
     }
 
     if segment.flags.contains(.syn) {
       return inputSyn(
         segment, key: key, now: now, fastOpenAuthority: fastOpenAuthority,
-        fastOpenClient: fastOpenClient)
+        fastOpenClient: fastOpenClient, emit: emit)
     }
 
     // No SYN: this is potentially the completing ACK of a stateful or
     // stateless handshake, or noise.
     guard segment.flags.contains(.ack) else {
-      directives.append(.discard)
-      return (directives, events)
+      emit(.discard)
+      return events
     }
 
-    if let index = halfOpen.firstIndex(where: { $0.key == key }) {
-      let entry = halfOpen[index]
+    if let index = halfOpenIndex(key) {
+      let entry = halfOpenStorage[index]
       if segment.acknowledgment == entry.initialSendSequence + 1,
         segment.sequence == entry.initialReceiveSequence + 1
       {
-        guard acceptQueue.count < configuration.acceptCapacity else {
+        guard acceptEntries < configuration.acceptCapacity else {
           // A completed connection the application cannot yet accept is not
           // promoted and forgotten. Keep the half-open entry so its SYN/ACK
           // retransmission policy continues; when accept capacity appears a
           // later completing ACK can promote the flow honestly.
-          directives.append(.discard)
-          return (directives, events)
+          emit(.discard)
+          return events
         }
-        halfOpen.remove(at: index)
+        removeHalfOpen(at: index)
         events.handshakeCompleted = true
-        acceptQueue.append(key)
-        if acceptQueue.count == 1 { events.acceptAvailable = true }
-        directives.append(.feedConnection(key: key))
-        return (directives, events)
+        appendAccept(key)
+        if acceptEntries == 1 { events.acceptAvailable = true }
+        emit(.feedConnection(key: key))
+        return events
       }
       // Wrong acknowledgment: either noise or a reset candidate. RFC 9293
       // resets unacceptable ACKs in non-synchronized states.
-      directives.append(.reset)
-      return (directives, events)
+      emit(.reset)
+      return events
     }
 
     if configuration.cookiesUnderPressure {
       let cookie = segment.acknowledgment - UInt32(1)
       if let mssIndex = validateCookie(cookie, key: key, now: now) {
-        guard acceptQueue.count < configuration.acceptCapacity else {
-          directives.append(.discard)
-          return (directives, events)
+        guard acceptEntries < configuration.acceptCapacity else {
+          emit(.discard)
+          return events
         }
         // The peer answers a SYN/ACK we never statefully sent. Stateless
         // cookies cannot prove the peer's initial sequence number; the
@@ -354,35 +456,35 @@ public struct TcpListenerCore {
         // for synchronized-state sequence validation. The cookie does prove
         // that this exact flow received and answered our SYN/ACK.
         events.handshakeCompleted = true
-        acceptQueue.append(key)
-        if acceptQueue.count == 1 { events.acceptAvailable = true }
-        directives.append(.cookieHandshakeCompleted(key: key, maximumSegmentSizeIndex: mssIndex))
-        return (directives, events)
+        appendAccept(key)
+        if acceptEntries == 1 { events.acceptAvailable = true }
+        emit(.cookieHandshakeCompleted(key: key, maximumSegmentSizeIndex: mssIndex))
+        return events
       }
     }
 
-    directives.append(.reset)
-    return (directives, events)
+    emit(.reset)
+    return events
   }
 
   private mutating func inputSyn(
     _ segment: TcpSegmentView, key: TcpListenerKey, now: UInt64,
     fastOpenAuthority: TcpFastOpenCookieAuthority?,
-    fastOpenClient: UnsafeBufferPointer<UInt8>?
-  ) -> (directives: [TcpListenerDirective], events: TcpListenerEvents) {
-    var directives: [TcpListenerDirective] = []
+    fastOpenClient: UnsafeBufferPointer<UInt8>?,
+    emit: (TcpListenerDirective) -> Void
+  ) -> TcpListenerEvents {
     var events = TcpListenerEvents()
 
     // A retransmitted SYN of a known half-open flow: touch it, the
     // retransmission timer answers through `poll`.
-    if let index = halfOpen.firstIndex(where: { $0.key == key }) {
-      if segment.sequence == halfOpen[index].initialReceiveSequence {
-        halfOpen[index].lastTouched = now
-        directives.append(.sendSynAck(key: key))
+    if let index = halfOpenIndex(key) {
+      if segment.sequence == halfOpenStorage[index].initialReceiveSequence {
+        halfOpenStorage[index].lastTouched = now
+        emit(.sendSynAck(key: key))
       } else {
-        directives.append(.discard)
+        emit(.discard)
       }
-      return (directives, events)
+      return events
     }
 
     var peerMss: UInt16 = 1460
@@ -413,7 +515,7 @@ public struct TcpListenerCore {
     }
 
     if fastOpenEvidence?.mayAdmitPayload == true,
-      acceptQueue.count < configuration.acceptCapacity
+      acceptEntries < configuration.acceptCapacity
     {
       // Valid-cookie Fast Open is authenticated enough to allocate the real
       // connection immediately. It must not also occupy half-open state:
@@ -422,11 +524,11 @@ public struct TcpListenerCore {
       // established handshakes; capacity is the admission bound because the
       // connection may complete before the application catches up.
       events.fastOpenPromoted = true
-      directives.append(.fastOpenConnection(key: key, answerCookie: fastOpenAnswer))
-      return (directives, events)
+      emit(.fastOpenConnection(key: key, answerCookie: fastOpenAnswer))
+      return events
     }
 
-    if halfOpen.count < configuration.backlogCapacity {
+    if halfOpenEntries < configuration.backlogCapacity {
       let iss = mintInitialSequence(key: key, now: now)
       let entry = TcpHalfOpen(
         key: key, iss: iss, irs: segment.sequence,
@@ -434,24 +536,25 @@ public struct TcpListenerCore {
         timestamps: timestamps, selectiveAcknowledgments: sack, now: now,
         retransmissionInterval: configuration.synAckInitialInterval,
         fastOpenAnswer: fastOpenAnswer)
-      halfOpen.append(entry)
+      halfOpenStorage[halfOpenEntries] = entry
+      halfOpenEntries += 1
       events.halfOpenCreated = true
-      directives.append(.sendSynAck(key: key))
-      return (directives, events)
+      emit(.sendSynAck(key: key))
+      return events
     }
 
     if configuration.cookiesUnderPressure {
       let index = cookieMssIndex(for: peerMss)
       let iss = cookieSequence(key: key, mssIndex: index, now: now)
-      directives.append(
+      emit(
         .statelessSynAck(
           key: key, initialSendSequence: iss,
           initialReceiveSequence: segment.sequence,
           maximumSegmentSizeIndex: index))
     } else {
-      directives.append(.discard)
+      emit(.discard)
     }
-    return (directives, events)
+    return events
   }
 
   /// Initial sequence numbers for stateful opens mix a time counter with a
@@ -459,41 +562,44 @@ public struct TcpListenerCore {
   /// monotone-ish in time so that old incarnations die in TIME-WAIT.
   private func mintInitialSequence(key: TcpListenerKey, now: UInt64) -> TcpSequenceNumber {
     let quantum = now / 4_000_000 // 4 ms ticks, RFC 6528's granularity
-    var message = [UInt8](repeating: 0, count: 24)
-    withUnsafeBytes(of: key.low.bigEndian) { for i in 0..<8 { message[i] = $0[i] } }
-    withUnsafeBytes(of: key.high.bigEndian) { for i in 0..<8 { message[8 + i] = $0[i] } }
-    withUnsafeBytes(of: quantum.bigEndian) { for i in 0..<8 { message[16 + i] = $0[i] } }
-    let digest = TcpHmacSha256.authenticate(key: cookieSecret, message: message)
-    let mac = UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16 | UInt32(digest[2]) << 8 | UInt32(digest[3])
+    var mac = TcpHmacSha256(key: cookieSecret)
+    mac.append(quad: key.low)
+    mac.append(quad: key.high)
+    mac.append(quad: quantum)
+    let digest = mac.digest()
+    let mac32 = UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16 | UInt32(digest[2]) << 8
+      | UInt32(digest[3])
     // Time component advances at roughly 250k units/second as RFC 6528
     // prescribes, added to the per-flow MAC so reuse across flows diverges.
     let clock = UInt32(truncatingIfNeeded: quantum)
-    return TcpSequenceNumber(mac &+ clock)
+    return TcpSequenceNumber(mac32 &+ clock)
   }
 
   // MARK: - Timers
 
-  /// Scan half-open state for retransmissions due and abandonments. Returns
-  /// the keys that need a SYN/ACK retransmission and separately the keys
-  /// whose entries died. Scanning is O(backlog) but runs on the transport's
-  /// coarse timer wheel, never per packet.
-  public mutating func poll(now: UInt64) -> (retransmit: [TcpListenerKey], abandoned: [TcpListenerKey]) {
-    var retransmit: [TcpListenerKey] = []
-    var abandoned: [TcpListenerKey] = []
-    var kept: [TcpHalfOpen] = []
-    for index in 0..<halfOpen.count {
-      var entry = halfOpen[index]
+  /// Scan half-open state for retransmissions due and abandonments. The
+  /// closures receive keys in table order: retransmissions that need a
+  /// SYN/ACK and separately entries that died. Scanning is O(backlog) but
+  /// runs on the transport's coarse timer wheel, never per packet.
+  public mutating func poll(
+    now: UInt64,
+    retransmit: (TcpListenerKey) -> Void,
+    abandoned: (TcpListenerKey) -> Void
+  ) {
+    var kept = 0
+    for index in 0..<halfOpenEntries {
+      var entry = halfOpenStorage[index]
       let age = now &- entry.created
       if age >= configuration.halfOpenLifetime {
-        abandoned.append(entry.key)
+        abandoned(entry.key)
         continue
       }
       if now >= entry.nextRetransmission {
         if entry.retransmissions >= configuration.synAckRetries {
-          abandoned.append(entry.key)
+          abandoned(entry.key)
           continue
         }
-        retransmit.append(entry.key)
+        retransmit(entry.key)
         entry.retransmissions += 1
         var backoff = configuration.synAckInitialInterval
         var shifts = min(entry.retransmissions, 8)
@@ -503,18 +609,18 @@ public struct TcpListenerCore {
         }
         entry.nextRetransmission = now > UInt64.max - backoff ? UInt64.max : now + backoff
       }
-      kept.append(entry)
+      halfOpenStorage[kept] = entry
+      kept += 1
     }
-    halfOpen = kept
-    return (retransmit, abandoned)
+    halfOpenEntries = kept
   }
 
   /// The next deadline at which `poll` has work, for timer-wheel
   /// integration. Nil when no half-open state exists.
   public func nextDeadline() -> UInt64? {
     var earliest: UInt64?
-    for entry in halfOpen {
-      let candidate = entry.nextRetransmission
+    for index in 0..<halfOpenEntries {
+      let candidate = halfOpenStorage[index].nextRetransmission
       if earliest == nil || candidate < earliest! { earliest = candidate }
     }
     return earliest
@@ -524,7 +630,7 @@ public struct TcpListenerCore {
   /// the accept queue explicitly; also used when an accepted connection
   /// dies before accept so the queue cannot leak entries.
   public mutating func forget(_ key: TcpListenerKey) {
-    halfOpen.removeAll { $0.key == key }
-    acceptQueue.removeAll { $0 == key }
+    while let index = halfOpenIndex(key) { removeHalfOpen(at: index) }
+    removeAccept(key)
   }
 }
