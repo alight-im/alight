@@ -1,5 +1,8 @@
 import TarwinCallKernel
+import TarwinIPC
+import TarwinIoCompletion
 import TarwinKernelCalls
+import TarwinLaunchKernel
 import TarwinMemoryKernel
 import TarwinMM
 import TarwinMMVirt
@@ -41,6 +44,12 @@ private final class ForwardingProbe {
   var processPreparations: [(executable: UInt64, appId: UInt64, team: UInt64, stackBytes: UInt64)] = []
   var processPreparationOutcome: ProcessPreparation = .notFound
   var discardedProcessMaps: [UInt64] = []
+  var portsQueries = 0
+  var retainedPorts: [UInt64] = []
+  var retainPortOutcome = true
+  var launchPermissionQueries: [UInt64] = []
+  var launchPermitted = true
+  var launchRequestAnnouncements = 0
   var yields = 0
   var threadPointerValue: UInt64 = 0x7100
   var threadPointerWrites: [UInt64] = []
@@ -58,9 +67,25 @@ private final class ForwardingProbe {
   var accessCollectionOutcome = true
 }
 
-private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, ThreadControlMachine,
-  TaskUsageMachine, ThreadSpawnMachine, ExceptionMachine, DebugBreakMachine, CrashReporterMachine,
-  MemoryErrorMachine, SystemInfoMachine, PresenceCallMachine, MemoryPressureHost
+/// A copyable port-owner witness whose methods record through the shared
+/// probe. The launch machine contract only requires the owner by value; the
+/// exact completion-port behavior remains tarwin-device's and tarwin-ipc's.
+private struct ForwardingPorts: IoPorts {
+  let probe: ForwardingProbe
+
+  mutating func retainPort(_ port: UInt64) -> Bool {
+    probe.retainedPorts.append(port)
+    return probe.retainPortOutcome
+  }
+
+  mutating func withLockedPort(_ port: UInt64, _ visit: (inout CompletionPort) -> Void) {}
+  mutating func wakePort(_ port: UInt64, count: Int) {}
+  mutating func releasePort(_ port: UInt64) {}
+}
+
+private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, LaunchCallMachine,
+  ThreadControlMachine, TaskUsageMachine, ThreadSpawnMachine, ExceptionMachine, DebugBreakMachine,
+  CrashReporterMachine, MemoryErrorMachine, SystemInfoMachine, PresenceCallMachine, MemoryPressureHost
 {
   typealias MemoryLock = AdmissionLock
 
@@ -224,6 +249,20 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, T
     probe.discardedProcessMaps.append(image.map)
   }
 
+  func ports() -> ForwardingPorts {
+    probe.portsQueries += 1
+    return ForwardingPorts(probe: probe)
+  }
+
+  func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    probe.launchPermissionQueries.append(unsafe process.pointee.koid)
+    return probe.launchPermitted
+  }
+
+  func launchRequested() {
+    probe.launchRequestAnnouncements += 1
+  }
+
   func yield() { probe.yields += 1 }
   var threadPointer: UInt64 { probe.threadPointerValue }
   func setThreadPointer(_ value: UInt64) {
@@ -296,15 +335,57 @@ private func makePublishedSystemInfo(
 }
 
 private typealias ForwardingLifecycleMachine = LifecycleMachine<ForwardingBaseMachine, AdmissionLock>
+private typealias ForwardingLifecycleLaunchMachine = LifecycleLaunchTerminationMachine<
+  ForwardingBaseMachine, AdmissionLock
+>
+
+/// Pinned empty launch queue storage for composition tests. Cancellation and
+/// record behavior itself is covered by the launch package; here the queue
+/// only proves which machine termination edge ran.
+final class EmptyLaunchSpaceFixture {
+  let launches: UnsafeMutablePointer<KernelLaunchSpace>
+  private var allocations: [UnsafeMutableRawPointer] = []
+
+  init() {
+    let pointer = UnsafeMutablePointer<KernelLaunchSpace>.allocate(capacity: 1)
+    launches = pointer
+    allocations.append(UnsafeMutableRawPointer(pointer))
+    let records = UnsafeMutableBufferPointer<LaunchRecord>.allocate(capacity: 1)
+    allocations.append(UnsafeMutableRawPointer(records.baseAddress!))
+    records.initializeElement(at: 0, to: LaunchRecord())
+    let cells = KernelLaunchSpace.handlesPerRequest
+    let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: cells)
+    allocations.append(UnsafeMutableRawPointer(grants.baseAddress!))
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: cells * 2)
+    allocations.append(UnsafeMutableRawPointer(words.baseAddress!))
+    pointer.initialize(
+      to: KernelLaunchSpace(records: records, grants: grants, words: words, perProcess: 1)!)
+  }
+
+  deinit {
+    for allocation in allocations { allocation.deallocate() }
+  }
+}
 
 /// Compile-time proof that composition over a complete machine still satisfies
 /// the conditional refinements the kernel task context and exception
 /// projection consume. The runtime tests below then prove each edge forwards
 /// the base implementation rather than a default or transformed copy.
 private func requireComposedMachineRefinements<
-  M: ProcessLaunchMachine & ThreadControlMachine & TaskUsageMachine & ThreadSpawnMachine
-    & DebugBreakMachine & CrashReporterMachine & MemoryErrorMachine & SystemInfoMachine
-    & PresenceCallMachine & MemoryPressureHost
+  M: ProcessLaunchMachine & LaunchCallMachine & ThreadControlMachine & TaskUsageMachine
+    & ThreadSpawnMachine & ExceptionMachine & DebugBreakMachine & CrashReporterMachine
+    & MemoryErrorMachine & SystemInfoMachine & PresenceCallMachine & MemoryPressureHost
+>(_: M.Type) {}
+
+/// The production termination order is launch settlement outside lifecycle
+/// teardown, with recursive footprint and jetsam termination retaining that
+/// outer machine identity. Naming the complete composed type here keeps every
+/// conditional refinement necessary to express it under compile-time proof.
+private func requireCompleteLaunchLifecycleComposition<
+  M: MemoryCallMachine & LaunchCallMachine & ProcessLaunchMachine & ThreadControlMachine
+    & TaskUsageMachine & ThreadSpawnMachine & ExceptionMachine & DebugBreakMachine
+    & CrashReporterMachine & MemoryErrorMachine & SystemInfoMachine & PresenceCallMachine
+    & MemoryPressureHost
 >(_: M.Type) {}
 
 private func withForwardingMachine<Result>(
@@ -358,6 +439,8 @@ private func copySystemInfoThroughWitness<M: SystemInfoMachine>(
 final class LifecycleMachineForwardingTests: XCTestCase {
   func testMemoryTagDirectionAndThreadSpawnEdgesSurviveLifecycleComposition() {
     requireComposedMachineRefinements(ForwardingLifecycleMachine.self)
+    requireCompleteLaunchLifecycleComposition(ForwardingLifecycleLaunchMachine.self)
+    _ = LifecycleWorker<AdmissionLock, ForwardingLifecycleLaunchMachine>.self
 
     let probe = ForwardingProbe()
     let pageBytes = PublishedSystemInfo.byteCount
@@ -447,8 +530,8 @@ final class LifecycleMachineForwardingTests: XCTestCase {
       XCTAssertTrue(machine.permitsCrashReporter(of: process))
       XCTAssertEqual(probe.crashReporterQueries, [process.pointee.koid])
 
-      var errorRegisters: [UInt64] = [9, 8]
-      var errorBacktrace: [UInt64] = []
+      let errorRegisters: [UInt64] = [9, 8]
+      let errorBacktrace: [UInt64] = []
       errorRegisters.withUnsafeBufferPointer { registers in
         errorBacktrace.withUnsafeBufferPointer { backtrace in
           guard let evidence = MemoryErrorCrashEvidence(
@@ -505,6 +588,15 @@ final class LifecycleMachineForwardingTests: XCTestCase {
       XCTAssertEqual(probe.processPreparations[0].team, 82)
       XCTAssertEqual(probe.processPreparations[0].stackBytes, 65_536)
 
+      var ports = machine.ports()
+      XCTAssertTrue(ports.retainPort(61))
+      XCTAssertEqual(probe.portsQueries, 1)
+      XCTAssertEqual(probe.retainedPorts, [61])
+      XCTAssertTrue(machine.permitsLaunch(of: process))
+      XCTAssertEqual(probe.launchPermissionQueries, [process.pointee.koid])
+      machine.launchRequested()
+      XCTAssertEqual(probe.launchRequestAnnouncements, 1)
+
       XCTAssertEqual(machine.usage(ofProcess: process), probe.usageValue)
       XCTAssertEqual(probe.usageQueries, [process.pointee.koid])
       XCTAssertEqual(machine.cpuTime(ofThread: header, of: process), 95)
@@ -559,6 +651,78 @@ final class LifecycleMachineForwardingTests: XCTestCase {
         XCTAssertTrue(copySystemInfoThroughWitness(machine, topic: 0, into: actualRaw))
       }
       XCTAssertEqual(actual, expected)
+    }
+  }
+
+  func testOuterLaunchTerminationMachineKeepsRegistryFootprintAccounting() {
+    let probe = ForwardingProbe()
+    let pageBytes = PublishedSystemInfo.byteCount
+    let rawPage = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: 16)
+    defer { rawPage.deallocate() }
+    let published = makePublishedSystemInfo(
+      page: UnsafeMutableRawBufferPointer(start: rawPage, count: pageBytes))
+    guard let director = UnsafePointer<VirtFaultDirector>(bitPattern: 0x2_0000) else {
+      XCTFail("director fixture pointer was zero")
+      return
+    }
+
+    withForwardingMachine(probe: probe, published: published, director: director) { machine, fixture in
+      let launchFixture = EmptyLaunchSpaceFixture()
+      let outer = LifecycleLaunchTerminationMachine(
+        lifecycle: machine, launches: launchFixture.launches)
+      let process = fixture.makeProcess()
+      guard let standing = fixture.tasks.pointee.standing(of: process) else {
+        XCTFail("the created process has no standing")
+        return
+      }
+      let map: UInt64 = 0x5a000
+      switch machine.registry.pointee.admit(
+        koid: process.pointee.koid, process: process, map: map, standing: standing,
+        memoryFootprint: 0, backingFootprint: process.pointee.member.fixedFootprint)
+      {
+      case .success:
+        let application = outer.memoryFootprintChanged(
+          slot: 7, addressSpace: map, bytes: 128)
+        XCTAssertEqual(application?.memoryBytes, 128)
+        XCTAssertEqual(application?.memorySlotMatched, true)
+        XCTAssertEqual(application?.jobAccountingApplied, true)
+      case .failure(let failure):
+        XCTFail("admission failed: \(failure)")
+      }
+      withExtendedLifetime(launchFixture) {}
+    }
+  }
+
+  func testOuterLaunchTerminationMachinePublishesLaunchCancellation() {
+    let probe = ForwardingProbe()
+    let pageBytes = PublishedSystemInfo.byteCount
+    let rawPage = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: 16)
+    defer { rawPage.deallocate() }
+    let published = makePublishedSystemInfo(
+      page: UnsafeMutableRawBufferPointer(start: rawPage, count: pageBytes))
+    guard let director = UnsafePointer<VirtFaultDirector>(bitPattern: 0x2_0000) else {
+      XCTFail("director fixture pointer was zero")
+      return
+    }
+
+    withForwardingMachine(probe: probe, published: published, director: director) { machine, fixture in
+      let launchFixture = EmptyLaunchSpaceFixture()
+      let outer = LifecycleLaunchTerminationMachine(
+        lifecycle: machine, launches: launchFixture.launches)
+      let process = fixture.makeProcess()
+      var ports = outer.ports()
+      XCTAssertTrue(ports.retainPort(62))
+      XCTAssertEqual(probe.retainedPorts, [62])
+      XCTAssertTrue(outer.permitsLaunch(of: process))
+      XCTAssertEqual(probe.launchPermissionQueries, [process.pointee.koid])
+      outer.launchRequested()
+      XCTAssertEqual(probe.launchRequestAnnouncements, 1)
+
+      XCTAssertEqual(process.pointee.launchTermination.load(ordering: .acquiring), 0)
+      _ = fixture.tasks.pointee.terminate(
+        process, cause: TaskExit(.killed, code: 0), machine: outer)
+      XCTAssertEqual(process.pointee.launchTermination.load(ordering: .acquiring), 1)
+      withExtendedLifetime(launchFixture) {}
     }
   }
 }

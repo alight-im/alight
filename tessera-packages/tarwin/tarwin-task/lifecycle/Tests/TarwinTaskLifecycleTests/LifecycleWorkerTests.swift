@@ -1,5 +1,8 @@
 import KCore
 import TarwinCallKernel
+import TarwinIPC
+import TarwinIoCompletion
+import TarwinLaunchKernel
 import TarwinMemoryKernel
 import TarwinMM
 import TarwinObject
@@ -9,6 +12,13 @@ import TarwinSyscall
 import XCTest
 
 @testable import TarwinTaskLifecycle
+
+private struct WorkerPorts: IoPorts {
+  mutating func retainPort(_ port: UInt64) -> Bool { false }
+  mutating func withLockedPort(_ port: UInt64, _ visit: (inout CompletionPort) -> Void) {}
+  mutating func wakePort(_ port: UInt64, count: Int) {}
+  mutating func releasePort(_ port: UInt64) {}
+}
 
 /// The machine beneath the lifecycle wrapper in worker tests. Every edge is
 /// an empty proof obligation except the ones the composition never reaches:
@@ -63,6 +73,12 @@ private struct WorkerBaseMachine: MemoryCallMachine {
   }
 }
 
+extension WorkerBaseMachine: LaunchCallMachine {
+  func ports() -> WorkerPorts { WorkerPorts() }
+  func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool { true }
+  func launchRequested() {}
+}
+
 private struct WorkerRemovalProbe: LifecyclePolicyConsumer {
   var removed: [UInt64] = []
   mutating func apply(_ policy: LifecycleProcessPolicy, process: UInt64) {}
@@ -90,35 +106,36 @@ final class LifecycleWorkerTests: XCTestCase {
 
         let machine = LifecycleMachine(
           base: WorkerBaseMachine(), registry: registryPointer, tasks: fixture.tasks)
+        let launchFixture = EmptyLaunchSpaceFixture()
+        let outer = LifecycleLaunchTerminationMachine(
+          lifecycle: machine, launches: launchFixture.launches)
 
-        // No process in this composition ever owns an address space, so a
-        // real memory manager could never have pending teardown here. Zeroed
-        // storage is exactly that state: `settle` reads the two pending
-        // counters, finds both zero and returns without touching anything
-        // else. The worker's queue composition under test never reaches the
-        // memory manager at all.
-        memset(
-          UnsafeMutableRawPointer(fixture.memory), 0,
-          MemoryLayout<KernelMemorySpace<AdmissionLock>>.size)
+        // No process in this composition owns an address space, so the real
+        // memory fixture has no pending teardown. The worker's queue
+        // composition under test never reaches the memory manager at all.
 
         // Publish an external footprint the job ceiling cannot admit. The
         // refusal queues the violation through the real accounting edge.
         let publication = registryPointer.pointee.setExternalFootprint(
-          of: token, to: 1 << 30, tasks: fixture.tasks, machine: machine)
+          of: token, to: 1 << 30, tasks: fixture.tasks, machine: outer)
         XCTAssertEqual(publication?.jobAccountingApplied, false)
 
         var worker = LifecycleWorker(
           registry: registryPointer, tasks: fixture.tasks,
-          memory: UnsafePointer(fixture.memory), machine: machine)
+          memory: UnsafePointer(fixture.memory), machine: outer)
         var probe = WorkerRemovalProbe()
         let report = worker.runUntilIdle(maximum: 8, maximumRounds: 8, consumer: &probe)
 
         // The footprint drain terminates the process after the round's
         // termination drain has already run; the death publication it links
         // is exact remaining work and a later round must drain it rather
-        // than leaving the dead process's policy published.
+        // than leaving the dead process's policy published. Building the
+        // worker over the complete outer machine also makes this over-limit
+        // termination settle launches before lifecycle teardown.
         XCTAssertEqual(probe.removed, [process.pointee.koid])
+        XCTAssertEqual(process.pointee.launchTermination.load(ordering: .acquiring), 1)
         XCTAssertFalse(report.hasRemainingWork)
+        withExtendedLifetime(launchFixture) {}
       }
     }
   }
@@ -194,10 +211,6 @@ final class LifecycleWorkerTests: XCTestCase {
         case .failure(let failure): XCTFail("admission failed: \(failure)")
         }
         guard let token = admitted else { return }
-
-        memset(
-          UnsafeMutableRawPointer(fixture.memory), 0,
-          MemoryLayout<KernelMemorySpace<AdmissionLock>>.size)
 
         // Give the exact generation a queued teardown completion key, then
         // retire it. The memory manager itself is outside this worker test;

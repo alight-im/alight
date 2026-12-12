@@ -270,7 +270,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// kernel memory held on the process's behalf (Tarwin §13.13). The separate
   /// job-member registry slot is already charged by `JobTree.attach`; the
   /// caller-pinned thread and handle backing arrays are sized per image and
-  /// are not part of this fixed task-space term.
+  /// are not part of this fixed task-space term. Process creation carries this
+  /// term in `ProcessKey.fixedFootprint`, so lifecycle admission accounts it
+  /// exactly once through that backing value rather than charging it again.
   public static var occupiedTaskProcessMemory: UInt64 {
     @_semantics("tarwin.context.any")
     get {
@@ -283,10 +285,11 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// Kernel memory held by one occupied lifecycle process registration: its
   /// fixed record, the footprint-report and teardown-completion index nodes
   /// reserved for the same process, the memory-pressure record and victim
-  /// membership capacity admission reserves for it, the policy-projection
-  /// capacity reserved for its scheduler/I/O publication, and the fixed
-  /// task-space object registration lifecycle is admitting. The slabs are
-  /// caller-pinned, but an occupied registration is still kernel memory held
+  /// membership capacity admission reserves for it, and the policy-projection
+  /// capacity reserved for its scheduler/I/O publication. The fixed task-space
+  /// object registration is deliberately outside this term: process creation
+  /// already carries it in the backing footprint lifecycle receives. The slabs
+  /// are caller-pinned, but an occupied registration is still kernel memory held
   /// on that process's behalf and therefore consumes its job memory ceiling
   /// (Tarwin §13.13). Victim capacity belongs to the registration even before
   /// the process is jetsam-eligible: its band can narrow later, and the index
@@ -304,14 +307,13 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
           + MemoryLayout<PressureProcessRecord>.stride
           + MemoryLayout<PressureVictimSlot>.stride
           + MemoryLayout<LifecyclePolicyProjectionRecord>.stride)
-        + occupiedTaskProcessMemory
     }
   }
 
-  /// Fixed process registration memory plus the exact backing arrays one
-  /// image supplied at creation. Saturation mirrors the footprint total:
-  /// memory at the representable ceiling remains there rather than wrapping
-  /// small again.
+  /// Occupied lifecycle registration memory plus the exact backing footprint
+  /// process creation supplied for one image. Saturation mirrors the footprint
+  /// total: memory at the representable ceiling remains there rather than
+  /// wrapping small again.
   @_semantics("tarwin.context.any")
   private static func kernelMemory(backingFootprint: UInt64) -> UInt64 {
     let total = occupiedProcessMemory.addingReportingOverflow(backingFootprint)
@@ -458,6 +460,11 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// partial reservation back without changing any caller-visible state. A
   /// process created into a frozen job has its existing image pages marked
   /// first in line for reclamation before admission completes.
+  /// `backingFootprint` is the immutable process-key fixed footprint admitted
+  /// at creation: the fixed task-space registration plus the image's exact
+  /// thread/handle backing arrays. Lifecycle adds only its own occupied
+  /// registration storage to that value, so the task-owned term is charged
+  /// exactly once.
   // Invariant: `process` is the task space's pinned state for `koid` until
   // `retire` has run.
   @_semantics("tarwin.context.sleepable")
@@ -766,10 +773,11 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     if alreadyAdmitted { return .failure(.duplicate) }
 
     // The image's memory, the fixed lifecycle registration that will track
-    // it and the process's preallocated thread/handle backing all have a cost
-    // before admission. The backing term is immutable object membership state
-    // carried by the process key, so this edge needs no side table or scan of
-    // task-space storage to recover the image's exact widths.
+    // it and the process-key backing admitted at creation all have a cost
+    // before admission. That backing term is immutable object membership
+    // state carried by the process key: the fixed task-space registration
+    // plus the image's exact thread/handle arrays. This edge therefore needs
+    // no side table or scan of task-space storage to recover either width.
     let backingFootprint = unsafe process.pointee.member.fixedFootprint
     let initialTotal = Self.footprintTotal(
       memory: memoryFootprint, external: 0,
@@ -783,12 +791,12 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       standing: standing, memoryFootprint: memoryFootprint,
       backingFootprint: backingFootprint)
     if case .failure(let failure) = admission, failure != .duplicate, initialTotal != 0 {
-      // Admission failure rolls back only the image and registration terms.
-      // The backing arrays still exist while the never-published process
-      // awaits its required teardown, so the member cannot shrink below the
-      // immutable charge the tree admitted; teardown's detach reverses that
-      // term exactly once. A duplicate race owns the whole idempotent charge
-      // and must keep it.
+      // Admission failure rolls back only the image and lifecycle-registration
+      // terms. The backing registration and arrays still exist while the
+      // never-published process awaits its required teardown, so the member
+      // cannot shrink below the immutable charge the tree admitted; teardown's
+      // detach reverses that term exactly once. A duplicate race owns the
+      // whole idempotent charge and must keep it.
       _ = unsafe tasks.pointee.setFootprint(of: process, to: backingFootprint)
     }
     return admission

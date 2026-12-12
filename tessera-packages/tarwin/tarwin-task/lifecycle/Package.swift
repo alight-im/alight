@@ -23,6 +23,8 @@ let package = Package(
     .package(name: "TarwinMemoryKernel", path: "../../tarwin-mm/memory-kernel"),
     .package(name: "TarwinMMVirt", path: "../../tarwin-mm/virt"),
     .package(name: "TarwinLaunchKernel", path: "../../tarwin-syscall/launch"),
+    .package(name: "TarwinIPC", path: "../../tarwin-ipc"),
+    .package(name: "TarwinDevice", path: "../../tarwin-device"),
   ],
   targets: [
     .target(
@@ -51,5 +53,7 @@ let package = Package(
       dependencies: [
         "TarwinTaskLifecycle",
         .product(name: "TarwinLoader", package: "tarwin-loader"),
+        .product(name: "TarwinIPC", package: "TarwinIPC"),
+        .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
       ]),
   ])

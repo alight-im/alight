@@ -1,6 +1,11 @@
+import TarwinCallKernel
+import TarwinIPC
+import TarwinIoCompletion
 import TarwinKernelCalls
+import TarwinLaunchKernel
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSync
 import TarwinSyscall
 import XCTest
 
@@ -145,6 +150,87 @@ extension LifecycleLaunchContext: ProcessLaunchContext {
   ) -> ProcessLaunchOutcome {
     launches += 1
     return .submitted
+  }
+}
+
+private struct LaunchRoutingPorts: IoPorts {
+  mutating func retainPort(_ port: UInt64) -> Bool { false }
+  mutating func withLockedPort(_ port: UInt64, _ visit: (inout CompletionPort) -> Void) {}
+  mutating func wakePort(_ port: UInt64, count: Int) {}
+  mutating func releasePort(_ port: UInt64) {}
+}
+
+/// A minimal launch machine for routing tests. The invalid-resource cases
+/// end before scheduling, memory or completion-port behavior is reached; the
+/// real object and task spaces remain production storage rather than mocks.
+private struct LaunchRoutingMachine: LaunchCallMachine {
+  var copy: AdmissionCopy { AdmissionCopy() }
+  var userRange: Range<UInt64> { 0x1000..<0x1_0000_0000 }
+  var cpuSlot: Int { 0 }
+  var threadSlot: Int { 0 }
+
+  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (AdmissionWaitWord) -> R) -> R? {
+    nil
+  }
+  func critical<R>(_ body: () -> R) -> R { body() }
+  func monotonic() -> UInt64 { 0 }
+  func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
+  func schedule(_ event: AddressChange, deadline: UInt64) {}
+  func park(_ ticket: SleepTicket) -> WaitEnd { .cancelled }
+  func destroy(_ header: UnsafePointer<ObjectHeader>) {}
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome { .unsupported }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
+  func invalidated(process: UInt64, name: UInt64) {}
+  func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
+  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func exitCurrentThread(code: Int64) {}
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+  func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation { .invalidArgument }
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult { .unsupported }
+
+  func ports() -> LaunchRoutingPorts { LaunchRoutingPorts() }
+  func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool { true }
+  func launchRequested() {}
+}
+
+private final class LaunchServiceRoutingFixture {
+  let admission = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 1)
+  let launches: UnsafeMutablePointer<KernelLaunchSpace>
+  private var allocations: [UnsafeMutableRawPointer] = []
+
+  private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
+    let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
+    allocations.append(UnsafeMutableRawPointer(buffer.baseAddress!))
+    return buffer
+  }
+
+  init() {
+    let launchPointer = UnsafeMutablePointer<KernelLaunchSpace>.allocate(capacity: 1)
+    launches = launchPointer
+    allocations.append(UnsafeMutableRawPointer(launchPointer))
+    let records = slab(LaunchRecord.self, 1)
+    records.initializeElement(at: 0, to: LaunchRecord())
+    let cells = KernelLaunchSpace.handlesPerRequest
+    launches.initialize(
+      to: KernelLaunchSpace(
+        records: records, grants: slab(ObjectGrant.self, cells),
+        words: slab(UInt64.self, cells * 2), perProcess: 1)!)
+  }
+
+  deinit {
+    for allocation in allocations { allocation.deallocate() }
   }
 }
 
@@ -303,5 +389,75 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertTrue(task.exceptionUnbinds.isEmpty)
     XCTAssertTrue(task.exceptionAnswers.isEmpty)
     XCTAssertEqual(task.debuggerBreaks, 0)
+  }
+
+  private func makeLaunchServiceCalls() -> (
+    LifecycleLaunchCalls<LifecycleTaskContext, LifecycleThreadObjects, LaunchRoutingMachine>,
+    LaunchServiceRoutingFixture
+  ) {
+    let fixture = LaunchServiceRoutingFixture()
+    let process = fixture.admission.makeProcess(handleCapacity: 4)
+    let machine = LaunchRoutingMachine()
+    let calls = KernelCallContext(
+      space: UnsafePointer(fixture.admission.objectSpace), process: process, machine: machine)
+    let launch = KernelLaunchContext(
+      calls: calls, tasks: fixture.admission.tasks, launches: fixture.launches)
+    return (
+      LifecycleLaunchCalls(
+        task: LifecycleTaskContext(), object: LifecycleThreadObjects(), launch: launch,
+        processDefaultStackSize: 1024 * 1024, threadSpawnISA: .aarch64), fixture)
+  }
+
+  func testLauncherServiceNumbersArePartOfTheCompleteLifecycleSurface() {
+    var (calls, fixture) = makeLaunchServiceCalls()
+
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.processLaunch), 4)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.launchNext), 3)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.launchComplete), 5)
+    let (plain, _, _) = makeCalls()
+    XCTAssertNil(plain.argumentCount(for: TarwinCall.launchNext))
+    XCTAssertNil(plain.argumentCount(for: TarwinCall.launchComplete))
+    withExtendedLifetime(fixture) {}
+  }
+
+  func testLaunchNextRejectsAnInvalidResourceHandle() {
+    var (calls, fixture) = makeLaunchServiceCalls()
+    let invalidResource: UInt64 = 99
+    let nextWords: [UInt64] = [
+      invalidResource, 0x1000, UInt64(KernelLaunchSpace.maximumRequestBytes),
+    ]
+    let next = nextWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.launchNext, words: buffer)
+    }
+    XCTAssertEqual(next.status, syscallStatus(2, 1))
+    withExtendedLifetime(fixture) {}
+  }
+
+  func testLaunchCompleteRejectsAnInvalidResourceHandle() {
+    var (calls, fixture) = makeLaunchServiceCalls()
+    let invalidResource: UInt64 = 99
+    let completeWords: [UInt64] = [invalidResource, 1, 1, 0, 0]
+    let complete = completeWords.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.launchComplete, words: buffer)
+    }
+    XCTAssertEqual(complete.status, syscallStatus(2, 1))
+    withExtendedLifetime(fixture) {}
+  }
+
+  func testMalformedLaunchCompletionIsRefusedBeforeLaunchAuthority() {
+    var (calls, fixture) = makeLaunchServiceCalls()
+    let invalidResource: UInt64 = 99
+    let failureWithProcess: [UInt64] = [invalidResource, 1, 1, 7, 0]
+    let failureResult = failureWithProcess.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.launchComplete, words: buffer)
+    }
+    XCTAssertEqual(failureResult.status, syscallStatus(1, 1))
+
+    let successWithoutChannel: [UInt64] = [invalidResource, 1, 0, 7, 0]
+    let successResult = successWithoutChannel.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.launchComplete, words: buffer)
+    }
+    XCTAssertEqual(successResult.status, syscallStatus(1, 1))
+    withExtendedLifetime(fixture) {}
   }
 }

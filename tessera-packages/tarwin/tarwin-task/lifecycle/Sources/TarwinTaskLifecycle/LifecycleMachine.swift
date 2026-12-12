@@ -1,6 +1,7 @@
 import KCore
 import TarwinCallKernel
 import TarwinKernelCalls
+import TarwinLaunchKernel
 import TarwinMemoryKernel
 import TarwinMM
 import TarwinMMVirt
@@ -300,6 +301,33 @@ extension LifecycleMachine: ProcessLaunchMachine where Base: ProcessLaunchMachin
 
   public func discardProcess(_ image: ProcessImage) {
     base.discardProcess(image)
+  }
+}
+
+/// The launch queue's machine edge belongs to the object, security and
+/// Launcher-service owners beneath lifecycle. Forward it unchanged when the
+/// base machine provides it. Without this conformance a lifecycle-composed
+/// machine cannot instantiate `KernelLaunchContext`, even though the public
+/// process-launch half and the service half are both part of section 11.
+/// Preserving the refinement also keeps the required termination order
+/// available: `LifecycleLaunchTerminationMachine` can make its cancellation
+/// context over a complete outer machine that contains this value, settle
+/// unanswered launches first and only then enter lifecycle's exactly-once
+/// teardown.
+extension LifecycleMachine: LaunchCallMachine where Base: LaunchCallMachine {
+  public typealias Ports = Base.Ports
+
+  @_semantics("tarwin.context.any")
+  public func ports() -> Ports {
+    base.ports()
+  }
+
+  public func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    unsafe base.permitsLaunch(of: process)
+  }
+
+  public func launchRequested() {
+    base.launchRequested()
   }
 }
 

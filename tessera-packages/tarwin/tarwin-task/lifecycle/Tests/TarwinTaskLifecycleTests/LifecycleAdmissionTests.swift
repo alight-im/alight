@@ -97,10 +97,11 @@ private struct AdmissionMachine: CallMachine {
 }
 
 /// Minimal pinned kernel task/object storage over which a real task space
-/// creates real process objects. The memory-space pointer is never dereferenced:
-/// these processes have no initial address space and pressure admission does
-/// not reclaim. Keeping the fixture narrow is what lets the test measure the
-/// lifecycle/job accounting edge rather than unrelated memory-manager work.
+/// creates real process objects. The memory worker is real but deliberately
+/// small: one object, one frame and one address-space slot are enough for
+/// lifecycle accounting because these processes have no initial mappings.
+/// Keeping the fixture narrow is what lets the test measure the lifecycle/job
+/// accounting edge rather than unrelated memory-manager work.
 final class AdmissionFixture {
   let koids: UnsafeMutablePointer<KoidSource>
   let objectSpace: UnsafeMutablePointer<KernelObjectSpace>
@@ -178,6 +179,49 @@ final class AdmissionFixture {
         processStates: slab(ProcessCallState.self, processCapacity),
         processOfMember: slab(Int.self, processCapacity))!)
     objectSpace.pointee.bind(tasks: tasks)
+
+    let objectRecords = slab(MemoryObjectRecord.self, 1)
+    objectRecords.initialize(repeating: MemoryObjectRecord())
+    let entryRecords = slab(MemoryObjectPage.self, 1)
+    entryRecords.initialize(repeating: MemoryObjectPage())
+    let pageRecords = slab(MemoryPageSlot.self, 1)
+    pageRecords.initialize(repeating: MemoryPageSlot())
+    let memoryBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    allocations.append(memoryBytes.baseAddress!)
+    memoryBytes.initializeMemory(as: UInt8.self, repeating: 0)
+    let memoryIndex = pin(MemoryObjectSpaceIndex.self)
+    memoryIndex.initialize(to: MemoryObjectSpaceIndex())
+    guard let memoryObjects = MemoryObjectSpace(
+      objects: objectRecords, entries: entryRecords, pages: pageRecords,
+      bytes: memoryBytes, index: memoryIndex,
+      pageCapacity: 1, pageSize: 4096)
+    else { preconditionFailure("minimal memory object space must be valid") }
+    let bindings = slab(MemoryComposition.Binding.self, 1)
+    bindings.initialize(repeating: MemoryComposition.Binding())
+    let internalObjects = slab(MemoryComposition.InternalObject.self, 1)
+    internalObjects.initialize(repeating: MemoryComposition.InternalObject())
+    let composition = pin(MemoryComposition.self)
+    composition.initialize(
+      to: MemoryComposition(
+        objects: consume memoryObjects, bindings: bindings,
+        internalObjects: internalObjects))
+    let deviceBindings = slab(SharedVirtualBinding.self, 1)
+    deviceBindings.initialize(repeating: SharedVirtualBinding())
+    let deviceBindingIndex = pin(SharedVirtualAddressingIndex.self)
+    deviceBindingIndex.initialize(to: SharedVirtualAddressingIndex())
+    memory.initialize(
+      to: KernelMemorySpace(
+        objects: UnsafePointer(objectSpace), koids: UnsafePointer(koids),
+        composition: composition, architecture: .aarch64, userBits: 47,
+        backend: AdmissionLock(),
+        records: slab(MemoryHeaderRecord.self, 1),
+        headers: slab(ObjectHeader.self, 1),
+        spaceRecords: slab(AddressSpaceRecord.self, 1),
+        spaces: slab(UserAddressSpace.self, 1),
+        shares: slab(ObjectMappingRecord.self, 1),
+        pairHeads: slab(Int.self, 1), objectHeads: slab(Int.self, 1),
+        deviceBindings: deviceBindings,
+        deviceBindingIndex: deviceBindingIndex)!)
 
     let victimSlots = slab(PressureVictimSlot.self, pressureCapacity)
     victimSlots.initialize(repeating: PressureVictimSlot())
@@ -273,9 +317,11 @@ final class LifecycleAdmissionTests: XCTestCase {
     let lifecycle = lifecycleCharge(image: 4_000)
     let member = memberRegistryCharge
     // Two admitted processes exactly fill the ceiling; the third may occupy
-    // its job-member slot but cannot then admit image plus lifecycle memory.
+    // its member slot and fixed creation backing but cannot then admit image
+    // plus lifecycle memory.
     let fixture = AdmissionFixture(
-      footprintLimit: 2 * (member + lifecycle) + member + unitBackingStorageCharge,
+      footprintLimit: 2 * (member + lifecycle) + member + taskProcessCharge
+        + unitBackingStorageCharge,
       pressureCapacity: 4)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
@@ -302,9 +348,11 @@ final class LifecycleAdmissionTests: XCTestCase {
     let lifecycle = lifecycleCharge(image: 6_000)
     let member = memberRegistryCharge
     // After the first admission there is room for a second process's member
-    // slot, but not for its image and lifecycle registration as well.
+    // slot and fixed creation backing, but not for its image and lifecycle
+    // registration as well.
     let fixture = AdmissionFixture(
-      footprintLimit: member + lifecycle + member + unitBackingStorageCharge,
+      footprintLimit: member + lifecycle + member + taskProcessCharge
+        + unitBackingStorageCharge,
       pressureCapacity: 3)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
@@ -336,12 +384,14 @@ final class LifecycleAdmissionTests: XCTestCase {
   func testRefusedLifecycleAdmissionRollsBackTheInitialJobCharge() {
     let lifecycle = lifecycleCharge(image: 4_000)
     let member = memberRegistryCharge
-    // Correct rollback leaves the first process's image/lifecycle charge and
-    // two member slots committed, so the third image/lifecycle charge exactly
-    // fits before pressure refuses. Without rollback the third charge cannot
-    // fit and the failure is jobMemoryLimit instead.
+    // Correct rollback leaves the first process's image/lifecycle charge,
+    // two member slots and the second process's fixed creation backing
+    // committed, so the third image/lifecycle charge exactly fits before
+    // pressure refuses. Without rollback the third charge cannot fit and the
+    // failure is jobMemoryLimit instead.
     let fixture = AdmissionFixture(
-      footprintLimit: 3 * member + 2 * lifecycle + unitBackingStorageCharge,
+      footprintLimit: 3 * member + 2 * lifecycle + taskProcessCharge
+        + unitBackingStorageCharge,
       pressureCapacity: 1)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
@@ -377,7 +427,7 @@ final class LifecycleAdmissionTests: XCTestCase {
     fixture.withRegistry { registry in
       let process = fixture.makeProcess(threadCapacity: 3, handleCapacity: 5)
       let backing = backingStorageCharge(threadCapacity: 3, handleCapacity: 5)
-      XCTAssertEqual(process.pointee.member.fixedFootprint, backing)
+      XCTAssertEqual(process.pointee.member.fixedFootprint, backing + taskProcessCharge)
       switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
       case .success(let token):
         let application = registry.setExternalFootprint(
