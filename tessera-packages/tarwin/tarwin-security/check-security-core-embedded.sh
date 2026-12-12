@@ -16,6 +16,7 @@ compiler=${SWIFTC:-swiftc}
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+        -enable-builtin-module \
         -module-name TarwinSecurityCoreEmbedded \
         -c \
         "$root/Sources/TarwinSecurity"/*.swift \

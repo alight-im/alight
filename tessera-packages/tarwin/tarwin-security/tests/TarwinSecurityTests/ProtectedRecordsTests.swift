@@ -89,6 +89,90 @@ final class ProtectedRecordsTests: XCTestCase {
     XCTAssertEqual(CodeSigningRecord(load: page.load)?.state, .invalid)
   }
 
+  func testPublicationAndWithdrawalWriteTheDefiningWordAtTheEdges() throws {
+    let page = Page(CodeSigningRecord.wordCount)
+    var writer = GatedWriter()
+    let loading = try XCTUnwrap(CodeSigningRecord.unused.naming(
+      source: .verifiedImage, identity: imageA, canonicalByteCount: 0x9000, train: 26))
+
+    page.events = []
+    XCTAssertEqual(code(page, &writer, loading), .written)
+    XCTAssertEqual(
+      page.events.filter { $0.hasPrefix("store") },
+      ["store7", "store6", "store5", "store4", "store3", "store2", "store1", "store0"])
+
+    page.events = []
+    XCTAssertEqual(code(page, &writer, loading.emptied), .written)
+    XCTAssertEqual(
+      page.events.filter { $0.hasPrefix("store") },
+      ["store0", "store1", "store2", "store3", "store4", "store5", "store6", "store7"])
+  }
+
+  func testExecutionReadRejectsAReferenceTornAcrossReinstallation() throws {
+    let page = Page(CodeSigningRecord.wordCount)
+    var writer = GatedWriter()
+    let loading = try XCTUnwrap(CodeSigningRecord.unused.naming(
+      source: .verifiedImage, identity: imageA, canonicalByteCount: 0x9000, train: 26))
+    XCTAssertEqual(code(page, &writer, loading), .written)
+    XCTAssertEqual(code(page, &writer, loading.inState(.executable)), .written)
+    let before = page.words
+
+    XCTAssertEqual(code(page, &writer, loading.emptied), .written)
+    let withdrawn = page.words
+    let reloaded = try XCTUnwrap(CodeSigningRecord(load: page.load)?.naming(
+      source: .verifiedImage, identity: imageA, canonicalByteCount: 0x9000, train: 26))
+    XCTAssertEqual(reloaded.generation, loading.generation + 1)
+    XCTAssertEqual(code(page, &writer, reloaded), .written)
+    XCTAssertEqual(code(page, &writer, reloaded.inState(.executable)), .written)
+    let reinstalled = page.words
+
+    // Script the dangerous interleaving without relying on thread timing:
+    // the first pass accepts the old executable defining word and the old
+    // generation preserved by withdrawal, then the reinstalled generation
+    // becomes visible before validation. The reference must not authorize
+    // merely because both incarnations name the same image bytes.
+    var pass = 0
+    let tornLoad: (Int) -> UInt64 = { index in
+      if index == 0 { pass += 1 }
+      if pass == 1 {
+        return index == 6 ? withdrawn[index] : before[index]
+      }
+      return reinstalled[index]
+    }
+    XCTAssertFalse(codeSigningRecordPermitsExecution(
+      identity: imageA, generation: loading.generation, load: tornLoad))
+    XCTAssertGreaterThanOrEqual(pass, 3)
+  }
+
+  func testExecutionReadFailsClosedWhenTheIncarnationNeverStabilizes() throws {
+    let page = Page(CodeSigningRecord.wordCount)
+    var writer = GatedWriter()
+    let first = try XCTUnwrap(CodeSigningRecord.unused.naming(
+      source: .verifiedImage, identity: imageA, canonicalByteCount: 0x9000, train: 26))
+    XCTAssertEqual(code(page, &writer, first), .written)
+    XCTAssertEqual(code(page, &writer, first.inState(.executable)), .written)
+    let firstWords = page.words
+
+    XCTAssertEqual(code(page, &writer, first.emptied), .written)
+    let second = try XCTUnwrap(CodeSigningRecord(load: page.load)?.naming(
+      source: .verifiedImage, identity: imageA, canonicalByteCount: 0x9000, train: 26))
+    XCTAssertEqual(code(page, &writer, second), .written)
+    XCTAssertEqual(code(page, &writer, second.inState(.executable)), .written)
+    let secondWords = page.words
+
+    // Every validation pass sees the other live generation. The reader must
+    // stop at its bounded attempt count rather than spinning or answering
+    // from either side of a mutation it cannot order.
+    var decodes = 0
+    let alternatingLoad: (Int) -> UInt64 = { index in
+      if index == 0 { decodes += 1 }
+      return decodes & 1 == 1 ? firstWords[index] : secondWords[index]
+    }
+    XCTAssertFalse(codeSigningRecordPermitsExecution(
+      identity: imageA, generation: first.generation, load: alternatingLoad))
+    XCTAssertEqual(decodes, 8, "four first decodes and four validation decodes")
+  }
+
   func testInvalidImageNeverBecomesExecutableAgain() throws {
     let page = Page(CodeSigningRecord.wordCount)
     var writer = GatedWriter()

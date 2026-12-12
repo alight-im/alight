@@ -43,7 +43,9 @@ private func runBytes(
   threadCount: UInt64 = 1,
   threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
   setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
-  threadProgramCounter: ((UInt64) -> UInt64?)? = nil
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
+  hardwareWatchpointCount: UInt64? = nil,
+  sendObserver: ((UInt8) -> Void)? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   var session = session
@@ -89,6 +91,7 @@ private func runBytes(
       machine.breakpointKinds.append(kind)
       return machine.breakpointResult
     },
+    hardwareWatchpointCount: hardwareWatchpointCount,
     targetXmlBytes: UInt64(xml.count),
     targetXmlByte: { index in
       if let xmlByte { return xmlByte(index) }
@@ -102,7 +105,10 @@ private func runBytes(
     textOffset: textOffset,
     dataOffset: dataOffset,
     reliableTransport: reliableTransport,
-    send: { output.append($0) })
+    send: { byte in
+      output.append(byte)
+      sendObserver?(byte)
+    })
   return (result, output)
 }
 
@@ -111,13 +117,15 @@ private func run(
   threadCount: UInt64 = 1,
   threadRegisterByte: ((UInt64, UInt64) -> UInt8?)? = nil,
   setThreadRegisterByte: ((UInt64, UInt64, UInt8) -> Bool)? = nil,
-  threadProgramCounter: ((UInt64) -> UInt64?)? = nil
+  threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
+  hardwareWatchpointCount: UInt64? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   runBytes(
     packetBytes(text), &machine, xml: xml, session: session,
     threadCount: threadCount, threadRegisterByte: threadRegisterByte,
     setThreadRegisterByte: setThreadRegisterByte,
-    threadProgramCounter: threadProgramCounter)
+    threadProgramCounter: threadProgramCounter,
+    hardwareWatchpointCount: hardwareWatchpointCount)
 }
 
 private func stoppedSession() -> RemoteStop {
@@ -132,9 +140,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -420,7 +428,7 @@ func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
     packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
   #expect(
     result.0 == .replied
-      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+")
+      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
 
   result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
@@ -439,7 +447,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+")
+  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -464,7 +472,7 @@ func remoteProtocolAdvertisesAndTransfersTheCanonicalThreadListXml() {
   #expect(
     result.0 == .replied
       && unpack(result.1)
-        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
 
   result = run("qfThreadInfo", &machine, session: session, threadCount: 3)
   #expect(unpack(result.1) == "m1,2,3")
@@ -785,6 +793,140 @@ func memoryReadUsesOneCompleteSnapshotBeforeFraming() {
 }
 
 @Test
+func multiMemoryReadBatchesExactRangesIntoOneBinarySnapshot() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  machine.memory[0x80] = 97   // a
+  machine.memory[0x81] = 98   // b
+  machine.memory[0x82] = 99   // c
+  machine.memory[0x83] = 100  // d
+  machine.memory[0x90] = 101  // e
+  machine.memory[0x91] = 102  // f
+  machine.memory[0xa0] = 125  // }, which the binary reply must escape
+  let session = stoppedSession()
+
+  var result = run("MultiMemRead:ranges:80,4,90,2,a0,1;", &machine, session: session)
+  #expect(result.0 == .replied)
+  #expect(unpack(result.1) == "4,2,1;abcdef}]")
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "4,2,1;abcdef}")
+
+  result = run("MultiMemRead:ranges:80,0;", &machine, session: session)
+  #expect(unpack(result.1) == "0;")
+  result = run("MultiMemRead:ranges:ffffffffffffffff,0;", &machine, session: session)
+  #expect(unpack(result.1) == "0;")
+  result = run("qSupported", &machine, session: session)
+  #expect(unpack(result.1)?.contains("MultiMemRead+") == true)
+}
+
+@Test
+func multiMemoryReadUsesPrefixesAndNeverRereadsAfterFraming() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var reads: [UInt64] = []
+  var bytes: [UInt64: UInt8] = [0x90: 65, 0x91: 66, 0xa0: 67, 0xa1: 68]
+  var framed = false
+  var readsAfterFraming = 0
+  let result = runBytes(
+    packetBytes("MultiMemRead:ranges:90,4,a0,2;"), &machine,
+    session: stoppedSession(),
+    readMemoryOverride: { address in
+      if framed { readsAfterFraming += 1 }
+      reads.append(address)
+      return bytes[address]
+    },
+    sendObserver: { byte in
+      if byte == 36 && !framed {  // $
+        framed = true
+        bytes[0x90] = 88   // X
+        bytes[0x91] = 89   // Y
+        bytes[0xa0] = 90   // Z
+      }
+    })
+  // The first range stops at its first inaccessible byte and therefore
+  // contributes only its proved prefix. The later range is independent, and
+  // the six accesses are the whole implementation: output is not reread or
+  // reconstructed after framing begins.
+  #expect(result.0 == .replied)
+  #expect(unpack(result.1) == "2,2;ABCD")
+  #expect(reads == [0x90, 0x91, 0x92, 0xa0, 0xa1])
+  #expect(readsAfterFraming == 0)
+}
+
+@Test
+func multiMemoryReadValidatesTheWholeListBeforeAnyMemoryAccess() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let malformed = [
+    "MultiMemRead:ranges:;",
+    "MultiMemRead:ranges:80,1",
+    "MultiMemRead:ranges:80,1;x",
+    "MultiMemRead:ranges:80;",
+    "MultiMemRead:ranges:80,x;",
+    "MultiMemRead:ranges:ffffffffffffffff,2;",
+    "MultiMemRead:ranges:10000000000000000,0;",
+    "MultiMemRead:ranges:0,10000000000000000;",
+  ]
+  for packet in malformed {
+    var reads = 0
+    let result = runBytes(
+      packetBytes(packet), &machine, session: stoppedSession(),
+      readMemoryOverride: { _ in
+        reads += 1
+        return 0
+      })
+    #expect(result.0 == .replied && unpack(result.1) == "E01" && reads == 0)
+  }
+
+  let sixtyFive = (0..<65).map { _ in "0,0" }.joined(separator: ",")
+  var result = run("MultiMemRead:ranges:\(sixtyFive);", &machine, session: stoppedSession())
+  var zeroLengths = (0..<65).map { _ in "0" }.joined(separator: ",")
+  #expect(unpack(result.1) == zeroLengths + ";")
+
+  // The shortest spelling of 1,019 ranges exactly fills the stub's 4,096-byte
+  // input packet. Fixed reply storage covers that entire wire-visible bound,
+  // so there is no smaller artificial range-count refusal.
+  let maximum = 1019
+  let maximumRanges = (0..<maximum).map { _ in "0,0" }.joined(separator: ",")
+  let maximumPacket = "MultiMemRead:ranges:\(maximumRanges);"
+  #expect(packetBytes(maximumPacket).count == 4096)
+  result = run(maximumPacket, &machine, session: stoppedSession())
+  zeroLengths = (0..<maximum).map { _ in "0" }.joined(separator: ",")
+  #expect(unpack(result.1) == zeroLengths + ";")
+}
+
+@Test
+func multiMemoryReadCapsTheFixedBinarySnapshotAsAPartialPrefix() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var reads = 0
+  let result = runBytes(
+    packetBytes("MultiMemRead:ranges:0,401;"), &machine,
+    session: stoppedSession(),
+    readMemoryOverride: { _ in
+      reads += 1
+      return 120  // x
+    })
+  #expect(result.0 == .replied)
+  let payload = unpack(result.1) ?? ""
+  #expect(payload.hasPrefix("400;"))
+  #expect(payload.count == 4 + 1024)
+  #expect(reads == 1024)
+
+  // Once the fixed snapshot is exactly full a later range is not probed at
+  // all: its zero length is evidence about the reply budget, not a claim that
+  // its memory was inaccessible.
+  reads = 0
+  let full = runBytes(
+    packetBytes("MultiMemRead:ranges:0,400,0,1;"), &machine,
+    session: stoppedSession(),
+    readMemoryOverride: { _ in
+      reads += 1
+      return 120  // x
+    })
+  let fullPayload = unpack(full.1) ?? ""
+  #expect(full.0 == .replied)
+  #expect(fullPayload.hasPrefix("400,0;"))
+  #expect(fullPayload.count == 6 + 1024)
+  #expect(reads == 1024)
+}
+
+@Test
 func remoteProtocolInstallsAndRemovesOnlyWellFormedBreakpointsWhileStopped() {
   var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
@@ -851,6 +993,15 @@ private struct ThreadedMachine {
       getRegisterByte: { registers[Int(selected - 1)][Int($0)] },
       setRegisterByte: { index, byte in
         registers[Int(selected - 1)][Int(index)] = byte
+        return true
+      },
+      threadRegisterByte: { thread, offset in
+        guard thread >= 1, thread <= count, offset < 12 else { return nil }
+        return registers[Int(thread - 1)][Int(offset)]
+      },
+      setThreadRegisterByte: { thread, offset, byte in
+        guard thread >= 1, thread <= count, offset < 12 else { return false }
+        registers[Int(thread - 1)][Int(offset)] = byte
         return true
       },
       readMemory: { _ in nil }, writeMemory: { _, _ in false },
@@ -1484,4 +1635,303 @@ func stopRepliesEnumerateThreadsAndParallelProgramCounters() {
     thread: 0, listThreads: true, threadProgramCounter: { thread in thread == 1 ? 0x40 : nil }
   ) { directOutput.append($0) }
   #expect(unpack(directOutput) == "T05threads:1;thread-pcs:40;thread:1;")
+}
+
+
+@Test
+func registerSaveRestoreRoundTripsTheSelectedFrameAndConsumesTheIdentifier() {
+  var machine = ThreadedMachine(cpus: 2)
+  #expect(machine.send("Hg2") == "OK")
+  let original = machine.registers[1]
+  #expect(machine.send("QSaveRegisterState") == "1")
+
+  machine.registers[1] = .init(repeating: 0xff, count: 12)
+  #expect(machine.send("QRestoreRegisterState:1") == "OK")
+  #expect(machine.registers[1] == original)
+  #expect(machine.registers[0] == (0..<12).map { UInt8($0) })
+  #expect(machine.send("QRestoreRegisterState:1") == "E01")
+}
+
+@Test
+func registerSaveIdentifiersRemainMonotonicAcrossTheFixedSlotCapacity() {
+  var machine = ThreadedMachine(cpus: 1)
+  #expect(machine.send("QSaveRegisterState") == "1")
+  #expect(machine.send("QSaveRegisterState") == "2")
+  #expect(machine.send("QSaveRegisterState") == "3")
+  #expect(machine.send("QSaveRegisterState") == "4")
+  #expect(machine.send("QSaveRegisterState") == "E01")
+
+  #expect(machine.send("QRestoreRegisterState:2") == "OK")
+  #expect(machine.send("QSaveRegisterState") == "5")
+  #expect(machine.send("QRestoreRegisterState:2") == "E01")
+  #expect(machine.send("QRestoreRegisterState:5") == "OK")
+}
+
+@Test
+func registerSaveRestoreUsesTheExactSuffixedProcessorFrame() {
+  var machine = ThreadedMachine(cpus: 2)
+  #expect(machine.send("QThreadSuffixSupported") == "OK")
+  #expect(machine.send("QSaveRegisterState") == "E01")
+  #expect(machine.send("QSaveRegisterState;thread:2;") == "1")
+  let first = machine.registers[0]
+  let second = machine.registers[1]
+
+  machine.registers[0] = .init(repeating: 0xaa, count: 12)
+  machine.registers[1] = .init(repeating: 0xbb, count: 12)
+  #expect(machine.send("QRestoreRegisterState:1;thread:1;") == "E01")
+  #expect(machine.registers[0] == .init(repeating: 0xaa, count: 12))
+  #expect(machine.send("QRestoreRegisterState:1;thread:2;") == "OK")
+  #expect(machine.registers[0] == .init(repeating: 0xaa, count: 12))
+  #expect(machine.registers[1] == second)
+  #expect(first != second)
+
+  // The save captures the frame as it is at the save, so thread 1's
+  // original bytes are restored into the machine before it is taken.
+  machine.registers[0] = first
+  #expect(machine.send("QSaveRegisterState;thread:1;") == "2")
+  machine.registers[0] = .init(repeating: 0xcc, count: 12)
+  #expect(machine.send("QRestoreRegisterState:2;thread:2;") == "E01")
+  #expect(machine.send("QRestoreRegisterState:2;thread:1;") == "OK")
+  #expect(machine.registers[0] == first)
+}
+
+@Test
+func malformedRegisterSavePacketsAreErrorsWithoutCreatingOrConsumingState() {
+  var machine = ThreadedMachine(cpus: 1)
+  #expect(machine.send("QSaveRegisterStatex") == "E01")
+  #expect(machine.send("QRestoreRegisterState:") == "E01")
+  #expect(machine.send("QRestoreRegisterState:0") == "E01")
+  #expect(machine.send("QRestoreRegisterState:x") == "E01")
+  #expect(machine.send("QRestoreRegisterState:4294967296") == "E01")
+  #expect(machine.send("QRestoreRegisterState:1x") == "E01")
+
+  #expect(machine.send("QSaveRegisterState") == "1")
+  #expect(machine.send("QRestoreRegisterState:01") == "OK")
+  #expect(machine.send("QRestoreRegisterState:01") == "E01")
+}
+
+@Test
+func registerSavesResetAtTheDebuggerConnectionBoundary() {
+  var machine = ThreadedMachine(cpus: 1)
+  #expect(machine.send("QSaveRegisterState") == "1")
+  machine.session.disconnect {}
+  #expect(machine.session.connect(true, true) { true })
+  #expect(machine.send("QRestoreRegisterState:1") == "E01")
+  #expect(machine.send("QSaveRegisterState") == "1")
+}
+
+@Test
+func aFailedRegisterRestoreKeepsItsSaveForRepair() {
+  var session = RemoteStop()
+  let frame: [UInt8] = [0xaa, 0xbb, 0xcc]
+  let id = session.saveRegisters(thread: 1, byteCount: 3) { frame[Int($0)] }
+  #expect(id == 1)
+
+  var accepted: [UInt8] = []
+  let failed = session.restoreRegisters(id: 1, thread: 1) { offset, byte in
+    guard offset != 1 else { return false }
+    accepted.append(byte)
+    return true
+  }
+  #expect(!failed)
+  #expect(accepted == [0xaa])
+
+  accepted.removeAll()
+  let restored = session.restoreRegisters(id: 1, thread: 1) { _, byte in
+    accepted.append(byte)
+    return true
+  }
+  #expect(restored)
+  #expect(accepted == frame)
+  #expect(!session.restoreRegisters(id: 1, thread: 1) { _, _ in true })
+}
+
+
+@Test
+func watchpointSupportInfoReportsOnlyExplicitMachineCapability() {
+  var machine = Machine(registers: [0, 0], memory: .init(repeating: 0, count: 8))
+  let session = stoppedSession()
+
+  // The colonless form is LLDB's packet-recognition probe, not a capability
+  // value; it is answered even before an architecture exposes a count.
+  var result = run("qWatchpointSupportInfo", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+
+  result = run("qWatchpointSupportInfo:", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+
+  result = run(
+    "qWatchpointSupportInfo:", &machine, session: session, hardwareWatchpointCount: 2)
+  #expect(result.0 == .replied && unpack(result.1) == "num:2;")
+
+  result = run(
+    "qWatchpointSupportInfo:", &machine, session: session, hardwareWatchpointCount: 0)
+  #expect(result.0 == .replied && unpack(result.1) == "num:0;")
+
+  result = run(
+    "qWatchpointSupportInfo:trailing", &machine, session: session,
+    hardwareWatchpointCount: 2)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+}
+
+
+@Test
+func errorStringsAreConnectionStateAndDecorateExactMachineFailures() {
+  var machine = ThreadedMachine(cpus: 1)
+  #expect(machine.send("m0,1") == "E01")
+  #expect(machine.send("QEnableErrorStringsx") == "")
+  #expect(machine.send("QEnableErrorStrings") == "OK")
+
+  #expect(machine.send("m0,1") == "E01;" + hexEncodedASCII("memory read failed"))
+  #expect(machine.send("M0,1:00") == "E01;" + hexEncodedASCII("memory write failed"))
+  #expect(machine.send("Z1,0,1") == "E01;" + hexEncodedASCII("breakpoint operation failed"))
+  #expect(machine.send("qCRC:x") == "E01")
+
+  machine.session.disconnect {}
+  #expect(machine.session.connect(true, true) { true })
+  #expect(machine.send("m0,1") == "E01")
+}
+
+
+private func unescapeRSP(_ payload: String) -> String {
+  var out: [UInt8] = []
+  let bytes = Array(payload.utf8)
+  var index = 0
+  while index < bytes.count {
+    if bytes[index] == 125, index + 1 < bytes.count {  // }
+      out.append(bytes[index + 1] ^ 0x20)
+      index += 2
+    } else {
+      out.append(bytes[index])
+      index += 1
+    }
+  }
+  return String(decoding: out, as: UTF8.self)
+}
+
+@Test
+func processInfoAnswersTheExactMachineEvidenceOnlyWithArchitectureEvidence() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  // Without positive target-architecture evidence there are no process facts
+  // to report; the probe remains the protocol's unsupported empty reply.
+  var result = run("qProcessInfo", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+
+  result = runBytes(
+    packetBytes("qProcessInfo"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(
+    result.0 == .replied
+      && unpack(result.1)
+        == "triple:616172636836342d756e6b6e6f776e2d6e6f6e65;endian:little;ptrsize:8;")
+  result = runBytes(
+    packetBytes("qProcessInfo"), &machine, session: session, targetArchitecture: .x64)
+  #expect(
+    unpack(result.1)
+      == "triple:7838365f36342d756e6b6e6f776e2d6e6f6e65;endian:little;ptrsize:8;")
+  result = runBytes(
+    packetBytes("qProcessInfo"), &machine, session: session, targetArchitecture: .rv64)
+  #expect(
+    unpack(result.1)
+      == "triple:726973637636342d756e6b6e6f776e2d6e6f6e65;endian:little;ptrsize:8;")
+  // The machine is not a hosted process: no pid, user or name keys exist.
+  result = runBytes(
+    packetBytes("qProcessInfo"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(unpack(result.1)?.contains("pid") == false)
+  // Trailing bytes are not the exact LLDB discovery packet.
+  result = runBytes(
+    packetBytes("qProcessInfoX"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func threadsInfoAnswersTheCanonicalJsonInventoryOnlyWhenItFitsOnePacket() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+
+  var result = run("jThreadsInfo", &machine, session: session, threadCount: 1)
+  #expect(result.0 == .replied && unescapeRSP(unpack(result.1) ?? "") == "[{\"tid\":1}]")
+  result = run("jThreadsInfo", &machine, session: session, threadCount: 3)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "[{\"tid\":1},{\"tid\":2},{\"tid\":3}]")
+
+  // Every entry's closing brace is one protocol escape pair on the wire.
+  result = run("jThreadsInfo", &machine, session: session, threadCount: 1)
+  #expect(unpack(result.1) == "[{\"tid\":1}]]")
+
+  // Decimal JSON numbers: processor ten is never the hex spelling of sixteen.
+  result = run("jThreadsInfo", &machine, session: session, threadCount: 16)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "").contains("{\"tid\":10},")
+      && !unescapeRSP(unpack(result.1) ?? "").contains("{\"tid\":a}"))
+
+  // Invalid processor counts and a count whose document cannot cross as one
+  // untorn packet make the packet unsupported rather than torn or partial.
+  result = run("jThreadsInfo", &machine, session: session, threadCount: 0)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("jThreadsInfo", &machine, session: session, threadCount: 4_096)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qSupported", &machine, session: session, threadCount: 4_096)
+  #expect(unpack(result.1)?.contains("jThreadsInfo+") == false)
+  result = run("qSupported", &machine, session: session, threadCount: 0)
+  #expect(unpack(result.1)?.contains("jThreadsInfo+") == false)
+
+  // Trailing bytes are not the exact inventory packet.
+  result = run("jThreadsInfoX", &machine, session: session, threadCount: 1)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func threadsInfoWireCountMatchesTheEscapedEmissionExactly() {
+  for count in [UInt64(1), 2, 9, 10, 99, 100] {
+    guard let wire = debugThreadsInfoWireBytes(threadCount: count) else {
+      #expect(Bool(false))
+      continue
+    }
+    var bytes: [UInt8] = []
+    walkDebugThreadsInfo(threadCount: count) { byte in
+      if byte == 36 || byte == 35 || byte == 125 || byte == 42 {
+        bytes.append(125)
+        bytes.append(byte ^ 0x20)
+      } else {
+        bytes.append(byte)
+      }
+    }
+    #expect(UInt64(bytes.count) == wire)
+  }
+  #expect(debugThreadsInfoWireBytes(threadCount: 0) == nil)
+  #expect(debugThreadsInfoWireBytes(threadCount: 4_097) == nil)
+  #expect(debugThreadsInfoWireBytes(threadCount: 4_096) == nil)
+  #expect(debugThreadsInfoWireBytes(threadCount: 64) != nil)
+}
+
+@Test
+func mustReplyEmptyProbeIsAnsweredWithoutMachineMutation() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  var result = run("vMustReplyEmpty", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  #expect(!machine.continued && !machine.stepped)
+  result = run("vMustReplyEmptyX", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+
+@Test
+func registerSaveRestoreFailuresCarryNegotiatedErrorDetail() {
+  var machine = ThreadedMachine(cpus: 1)
+  // Without negotiation a failed save or restore is the plain numeric error.
+  #expect(machine.send("QRestoreRegisterState:9") == "E01")
+  #expect(machine.send("QEnableErrorStrings") == "OK")
+  #expect(machine.send("QRestoreRegisterState:9") == "E01;" + hexEncodedASCII("register restore failed"))
+
+  // Exhausting the four fixed slots is the same stable save failure.
+  #expect(machine.send("QSaveRegisterState") == "1")
+  #expect(machine.send("QSaveRegisterState") == "2")
+  #expect(machine.send("QSaveRegisterState") == "3")
+  #expect(machine.send("QSaveRegisterState") == "4")
+  #expect(machine.send("QSaveRegisterState") == "E01;" + hexEncodedASCII("register save failed"))
+
+  // A successful restore consumes its slot, so saving succeeds again.
+  #expect(machine.send("QRestoreRegisterState:1") == "OK")
+  #expect(machine.send("QSaveRegisterState") == "5")
 }

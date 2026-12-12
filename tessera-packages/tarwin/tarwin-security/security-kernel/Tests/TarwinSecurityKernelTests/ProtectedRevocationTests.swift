@@ -153,8 +153,9 @@ final class ProtectedRevocationTests: XCTestCase {
     XCTAssertEqual(small.port.refusedStores, 0)
   }
 
-  /// Once replacement has cleared validity, a gate failure is fatal update
-  /// evidence: neither the old nor new member may be presented as intact.
+  /// Once replacement has opened the validity word, a gate failure is fatal
+  /// update evidence: neither the old nor new member may be presented as
+  /// intact, and lookups close rather than forget.
   func testGateFailureAfterValidityClearsFailsClosed() throws {
     let fixture = try XCTUnwrap(Fixture(revocationPages: 1))
     let initial = try XCTUnwrap(revocationTestWire(week: 1, buildCount: 1, serialValues: []))
@@ -175,9 +176,95 @@ final class ProtectedRevocationTests: XCTestCase {
       }
       XCTAssertNil(fixture.data.installedRevocationTrain)
       buildIdentifier(1).withUnsafeBytes { identifier in
-        XCTAssertFalse(fixture.data.revocationBuildIdentifierRevoked(identifier))
+        XCTAssertTrue(fixture.data.revocationBuildIdentifierRevoked(identifier))
       }
     }
+  }
+
+  /// Compose the dangerous interleaving exactly: the lookup has already read
+  /// the validity word when a complete monotone replacement lands underneath
+  /// its search. The epoch revalidation is what keeps mixed old-and-new body
+  /// bytes from answering for either member, and the retry then answers from
+  /// one complete member.
+  func testLookupRevalidatesEpochWhenReplacementInterleavesSearch() throws {
+    let fixture = try XCTUnwrap(Fixture(revocationPages: 1))
+    let initial = try XCTUnwrap(revocationTestWire(week: 1, buildCount: 2, serialValues: [3]))
+    let update = try XCTUnwrap(revocationTestWire(week: 2, buildCount: 3, serialValues: [3, 9]))
+    try fixture.port.run(cpu: 0) {
+      initial.withUnsafeBytes { bytes in
+        XCTAssertEqual(
+          fixture.data.installRevocations(bytes),
+          .installed(train: TarwinTrainVersion(year: 26, month: 1, week: 1)!))
+      }
+    }
+    var replaced = false
+    fixture.port.whileLoading = { _ in
+      fixture.port.whileLoading = nil
+      fixture.port.run(cpu: 0) {
+        update.withUnsafeBytes { bytes in
+          XCTAssertEqual(
+            fixture.data.installRevocations(bytes),
+            .installed(train: TarwinTrainVersion(year: 26, month: 1, week: 2)!))
+        }
+      }
+      replaced = true
+    }
+    // The entry is revoked in both members, so every correct answer is true;
+    // a reader that trusted mixed bytes could answer either way.
+    buildIdentifier(1).withUnsafeBytes { identifier in
+      XCTAssertTrue(fixture.data.revocationBuildIdentifierRevoked(identifier))
+    }
+    XCTAssertTrue(replaced)
+    [UInt8]([9, 0, 0, 0]).withUnsafeBytes { serial in
+      XCTAssertTrue(fixture.data.revocationSerialRevoked(role: .release, serial: serial))
+    }
+    XCTAssertEqual(
+      fixture.data.installedRevocationTrain, TarwinTrainVersion(year: 26, month: 1, week: 2))
+  }
+
+  /// The validity word is exactly zero only before the first installation.
+  /// Once a member completes, the count and even epoch publication make a
+  /// mutation in flight distinguishable from the never-installed empty
+  /// state, which alone may answer not-revoked.
+  func testNeverInstalledEmptyAnswersNotRevoked() throws {
+    let fixture = try XCTUnwrap(Fixture(revocationPages: 1))
+    buildIdentifier(1).withUnsafeBytes { identifier in
+      XCTAssertFalse(fixture.data.revocationBuildIdentifierRevoked(identifier))
+    }
+    [UInt8]([3, 0, 0, 0]).withUnsafeBytes { serial in
+      XCTAssertFalse(fixture.data.revocationSerialRevoked(role: .release, serial: serial))
+    }
+    XCTAssertNil(fixture.data.installedRevocationTrain)
+  }
+
+  /// The epoch field is publication namespace, not an operational estimate.
+  /// At its terminal even value a replacement is refused before mutation:
+  /// wrapping the field could make mixed old-and-new evidence validate, so
+  /// the complete member remains exactly as it was.
+  func testEpochExhaustionRefusesReplacementBeforeMutation() throws {
+    let fixture = try XCTUnwrap(Fixture(revocationPages: 1))
+    let initial = try XCTUnwrap(revocationTestWire(week: 1, buildCount: 1, serialValues: []))
+    let update = try XCTUnwrap(revocationTestWire(week: 2, buildCount: 1, serialValues: []))
+    try fixture.port.run(cpu: 0) {
+      initial.withUnsafeBytes { bytes in
+        XCTAssertEqual(
+          fixture.data.installRevocations(bytes),
+          .installed(train: TarwinTrainVersion(year: 26, month: 1, week: 1)!))
+      }
+      let terminalValidity = UInt64(initial.count) | (UInt64(0xFFFF_FFFE) << 32)
+      fixture.port.forceStore(fixture.data.layout.revocationFirstWord, terminalValidity)
+      update.withUnsafeBytes { bytes in
+        XCTAssertEqual(fixture.data.installRevocations(bytes), .epochExhausted)
+      }
+      XCTAssertEqual(
+        fixture.port.load(fixture.data.layout.revocationFirstWord), terminalValidity)
+      XCTAssertEqual(
+        fixture.data.installedRevocationTrain, TarwinTrainVersion(year: 26, month: 1, week: 1))
+      buildIdentifier(1).withUnsafeBytes { identifier in
+        XCTAssertTrue(fixture.data.revocationBuildIdentifierRevoked(identifier))
+      }
+    }
+    XCTAssertEqual(fixture.port.refusedStores, 0)
   }
 
   func testUpdateInputOverlappingTheProtectedRunIsRefused() throws {

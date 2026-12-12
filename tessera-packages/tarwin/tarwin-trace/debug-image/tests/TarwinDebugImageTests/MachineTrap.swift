@@ -46,6 +46,8 @@ private final class MachineTrapMachine: @unchecked Sendable {
   var table: DebugBreakpointTable
   let signalZero = Atomic<Bool>(false)
   let signalOne = Atomic<Bool>(false)
+  let signalZeroPC = Atomic<UInt64>(0)
+  let signalOnePC = Atomic<UInt64>(0)
   let quit = Atomic<Bool>(false)
   let finished = Atomic<Bool>(false)
   let counter = Atomic<UInt64>(0)
@@ -71,9 +73,13 @@ private final class MachineTrapMachine: @unchecked Sendable {
   private func holdModel(cpu: UInt32) {
     var flags: UInt8 = 0
     while true {
+      let interruptedPC = cpu == 0
+        ? signalZeroPC.load(ordering: .acquiring)
+        : signalOnePC.load(ordering: .acquiring)
+      let interrupted = machineTrapRegisters(pc: interruptedPC, flags: flags)
       let outcome = board.hold(
         cpu: cpu,
-        registers: { $0 == 137 ? flags : 0 },
+        registers: interrupted,
         restore: { offset, byte in if offset == 137 { flags = byte } },
         relax: { sched_yield() })
       guard outcome == .step else { return }
@@ -104,8 +110,14 @@ private final class MachineTrapMachine: @unchecked Sendable {
     board.stopAll(
       from: owner, registers: machineTrapRegisters(pc: pc),
       signal: { cpu in
-        if cpu == 0 { signalZero.store(true, ordering: .releasing) }
-        if cpu == 1 { signalOne.store(true, ordering: .releasing) }
+        if cpu == 0 {
+          signalZeroPC.store(pc, ordering: .releasing)
+          signalZero.store(true, ordering: .releasing)
+        }
+        if cpu == 1 {
+          signalOnePC.store(pc, ordering: .releasing)
+          signalOne.store(true, ordering: .releasing)
+        }
       }, wait: machineTrapWait())
   }
 

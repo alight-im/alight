@@ -145,12 +145,14 @@ final class KernelProtectedDataBenchmarks: XCTestCase {
           case .installed = data.installProcessSecurityState(
             owner: n, signed: KernelEntitlements(mask: 0xff), jobCeiling: ~0,
             handleTable: ProtectedHandleTableRootShape(
-              storageBase: 0x1000_0000 + n * 4096, capacity: 8, salt: 1, initialLimit: 8))
+              storageBase: 0x1000_0000 + n * 4096, storageByteCount: 64, capacity: 8, salt: 1,
+              initialLimit: 8))
         else { return XCTFail("fill stopped at \(n)") }
       }
       let owner = UInt64(live) + 1
       let shape = ProtectedHandleTableRootShape(
-        storageBase: 0x1000_0000 + owner * 4096, capacity: 8, salt: 1, initialLimit: 8)
+        storageBase: 0x1000_0000 + owner * 4096, storageByteCount: 64, capacity: 8, salt: 1,
+        initialLimit: 8)
       let occupied = ProtectedHandleTableRootMutation(
         firstFree: 1, liveHead: 0, unused: 7, count: 1, limit: 8)
       let drained = ProtectedHandleTableRootMutation(

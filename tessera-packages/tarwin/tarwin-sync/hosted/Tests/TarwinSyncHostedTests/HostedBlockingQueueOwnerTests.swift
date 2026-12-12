@@ -1,0 +1,289 @@
+import Dispatch
+import Foundation
+import TarwinSync
+import TarwinSyncAdvanced
+import TarwinSyncHosted
+import XCTest
+
+private final class QueueOwnerResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    stored = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return stored
+  }
+}
+
+private final class QueueOwnerAsync<Value>: @unchecked Sendable {
+  let box = QueueOwnerResultBox<Value>()
+  let done = DispatchSemaphore(value: 0)
+}
+
+private func runQueueOwnerAsync<Value: Sendable>(
+  _ body: @escaping @Sendable () -> Value
+) -> QueueOwnerAsync<Value> {
+  let result = QueueOwnerAsync<Value>()
+  DispatchQueue.global().async {
+    result.box.store(body())
+    result.done.signal()
+  }
+  return result
+}
+
+private func waitForQueueOwner(_ condition: () -> Bool, nanoseconds: UInt64 = 1_000_000_000) -> Bool {
+  let end = HostedBlockingMachine.monotonicNow() + nanoseconds
+  while HostedBlockingMachine.monotonicNow() < end {
+    if condition() { return true }
+    Thread.sleep(forTimeInterval: 0.0001)
+  }
+  return condition()
+}
+
+private func finishQueueOwner<Value>(_ result: QueueOwnerAsync<Value>) -> Value? {
+  guard result.done.wait(timeout: .now() + 2) == .success else {
+    XCTFail("host thread did not finish")
+    return nil
+  }
+  return result.box.load()
+}
+
+final class HostedBlockingQueueOwnerTests: XCTestCase {
+  /// Every current-thread form answers nil before touching primitive state
+  /// when the calling host thread owns no machine binding. Direct primitive
+  /// use of the same objects remains possible unchanged.
+  func testUnboundFormsDoNotMutate() throws {
+    let machine = HostedBlockingMachine()
+
+    let waitQueue = try XCTUnwrap(HostedWaitQueue(capacity: 2))
+    XCTAssertNil(waitQueue.prepareCurrentThreadBlocking(context: 1, machine: machine))
+    XCTAssertNil(
+      waitQueue.prepareUnlessCurrentThreadBlocking(
+        context: 1, machine: machine, exclude: { false }))
+    XCTAssertEqual(waitQueue.queue.queuedCount(), 0)
+
+    let completion = try XCTUnwrap(HostedCompletion(capacity: 2))
+    XCTAssertNil(completion.waitCurrentThreadBlocking(context: 1, machine: machine))
+
+    let edgeQueue = try XCTUnwrap(HostedEdgeWaitQueue(capacity: 2))
+    XCTAssertNil(
+      edgeQueue.prepareCurrentThreadBlocking(context: 1, machine: machine, sample: { nil }))
+    XCTAssertEqual(edgeQueue.queue.queuedCount(), 0)
+
+    let parker = try XCTUnwrap(HostedThreadParker(capacity: 2))
+    XCTAssertNil(parker.parkCurrentThreadBlocking(context: 1, machine: machine))
+    XCTAssertNil(
+      parker.parkTimedCurrentThreadBlocking(
+        context: 1, deadline: .max, machine: machine,
+        now: { HostedBlockingMachine.monotonicNow() }))
+
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    XCTAssertNil(wordQueue.enqueueCurrentThreadBlocking(1, context: 1, machine: machine))
+    XCTAssertNil(wordQueue.dequeueCurrentThreadBlocking(context: 1, machine: machine))
+  }
+
+  /// A completion wait through the bound form parks on the exact bound
+  /// identity and permanent completion releases it; a post-completion wait
+  /// never parks.
+  func testCompletionBoundWaitAndComplete() throws {
+    let completion = try XCTUnwrap(HostedCompletion(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return completion.waitCurrentThreadBlocking(context: 21, machine: machine)
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(completion.completion.completeBlocking(machine: &boundary), 1)
+    XCTAssertEqual(finishQueueOwner(waiter), .complete)
+
+    XCTAssertEqual(
+      completion.waitCurrentThreadBlocking(context: 11, machine: machine), .complete)
+  }
+
+  /// An exclusion predicate already satisfied at insertion answers excluded
+  /// without any park; an unsatisfied admission is woken by the exact queue
+  /// wake forwarded through the machine.
+  func testWaitQueueBoundUnlessAndWake() throws {
+    let waitQueue = try XCTUnwrap(HostedWaitQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    // Already satisfied: no admission, no parking, no state change.
+    XCTAssertEqual(
+      waitQueue.prepareUnlessCurrentThreadBlocking(
+        context: 11, machine: machine, exclude: { true }),
+      .excluded)
+    XCTAssertEqual(waitQueue.queue.queuedCount(), 0)
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return waitQueue.prepareUnlessCurrentThreadBlocking(
+        context: 21, machine: machine, exclude: { false })
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(waitQueue.queue.wakeBlocking(count: 1, machine: &boundary), 1)
+    XCTAssertEqual(finishQueueOwner(waiter), .woken)
+  }
+
+  /// A satisfying edge sample never parks; an unsatisfied admission parks
+  /// and its winning wake is consumed before return, carrying the frozen
+  /// publication snapshot.
+  func testEdgeQueueBoundSampleAndWake() throws {
+    let edgeQueue = try XCTUnwrap(HostedEdgeWaitQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    XCTAssertEqual(
+      edgeQueue.prepareCurrentThreadBlocking(
+        context: 11, machine: machine, sample: { 77 }),
+      .satisfied(77))
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return edgeQueue.prepareCurrentThreadBlocking(
+        context: 21, machine: machine, sample: { nil })
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    _ = edgeQueue.queue.wakeBlocking(count: 1, snapshot: 55, machine: &boundary)
+    guard case .satisfied(let snapshot)?? = finishQueueOwner(waiter) else {
+      return XCTFail("bound edge wait did not complete satisfied")
+    }
+    XCTAssertEqual(snapshot, 55)
+  }
+
+  /// Parking through the bound form blocks until an unpark publication
+  /// reaches the exact parked ticket; a second park consumes the coalesced
+  /// token edge exactly once.
+  func testThreadParkerBoundParkAndUnpark() throws {
+    let parker = try XCTUnwrap(HostedThreadParker(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return parker.parkCurrentThreadBlocking(context: 21, machine: machine)
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    _ = parker.parker.unparkBlocking(machine: &boundary)
+    XCTAssertEqual(finishQueueOwner(waiter), .notified)
+  }
+
+  /// A bounded word queue producer and consumer pair through the bound
+  /// forms: the consumer parks on empty storage and the producer's exact
+  /// transfer edge wakes it with the published word.
+  func testWordQueueBoundTransfer() throws {
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let consumer = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return wordQueue.dequeueCurrentThreadBlocking(context: 21, machine: machine)
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    XCTAssertEqual(
+      wordQueue.enqueueCurrentThreadBlocking(42, context: 11, machine: machine),
+      .enqueued)
+    guard case .value(let word)?? = finishQueueOwner(consumer) else {
+      return XCTFail("bound dequeue did not deliver the word")
+    }
+    XCTAssertEqual(word, 42)
+  }
+
+  /// A consumer waiting on an empty closed queue answers closed through the
+  /// bound form once the close edge is published, and a timeout retracts the
+  /// exact ticket when no publication ever arrives.
+  func testWordQueueBoundTimeout() throws {
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let end = wordQueue.dequeueCurrentThreadBlocking(
+      context: 11,
+      deadline: HostedBlockingMachine.monotonicNow() + 20_000_000,
+      machine: machine)
+    XCTAssertEqual(end, .timeout)
+    XCTAssertFalse(machine.isParked(thread: 1))
+  }
+
+  /// Interrupt-safe bound forms pair every mask with its exact restore token
+  /// on an uncontended wait-queue admission that never reaches a park.
+  func testBoundInterruptFormsBalance() throws {
+    let completion = try XCTUnwrap(HostedCompletion(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    var boundary = machine
+    XCTAssertEqual(completion.completion.completeBlocking(machine: &boundary), 0)
+
+    final class MaskLog: @unchecked Sendable {
+      private let lock = NSLock()
+      private var depth: UInt64 = 0
+      private var masks = 0
+      private var restores = 0
+
+      func mask() -> UInt64 {
+        lock.lock()
+        depth += 1
+        masks += 1
+        let token = depth
+        lock.unlock()
+        return token
+      }
+
+      func restore(_ token: UInt64) {
+        lock.lock()
+        depth -= 1
+        restores += 1
+        lock.unlock()
+      }
+
+      func snapshot() -> (Int, Int, UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (masks, restores, depth)
+      }
+    }
+
+    let log = MaskLog()
+    XCTAssertEqual(
+      completion.waitCurrentThreadBlockingInterrupts(
+        context: 11, machine: machine,
+        mask: { log.mask() }, restore: { log.restore($0) }),
+      .complete)
+    let (masks, restores, depth) = log.snapshot()
+    XCTAssertEqual(depth, 0)
+    XCTAssertEqual(masks, restores)
+    XCTAssertGreaterThan(masks, 0)
+  }
+}

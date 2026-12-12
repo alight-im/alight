@@ -4,11 +4,38 @@ import TarwinSecurity
 // Train revocation state in protected pages (Tarwin.md sections 25.2 and
 // 25.3 rule 4). The canonical signed TRV1 member is copied into the
 // protected region byte-for-byte, packed little-endian into its 64-bit
-// words after one validity word. That word is zero whenever no complete
-// member is installed. Installation clears it before the body and writes
-// the exact byte count last, so a partial or failed mutation reads as no
-// revocation evidence rather than as a truncated list that could widen or
-// forget authority.
+// words after one validity word. The validity word packs the member byte
+// count in its low 32 bits and a mutation epoch in its high 32 bits. The
+// word is exactly zero only when no member has ever been installed and no
+// mutation is in flight. Every mutation first writes the word with its
+// count bits clear and an odd epoch, copies the body, and completes by
+// writing the exact byte count with the next even epoch. A lock-free
+// reader that observes an odd epoch or a word that changes across its
+// search has seen mutation evidence, never authority: it retries a bounded
+// number of times and then answers as if the candidate were revoked,
+// because revocation never forgets. A partial or failed mutation therefore
+// reads as unreadable evidence that closes lookups rather than as an empty
+// or truncated list that could widen or forget authority. Publication and
+// validation use explicit release, acquire and sequential-consistency
+// fences: on a weakly ordered architecture the odd opening edge is visible
+// before any replacement byte, replacement bytes are visible before the
+// completing even epoch, and the closing validity reread cannot move ahead
+// of the search it authenticates. The epoch counts replacements and its
+// terminal even value is enforced rather than assumed away: a member whose
+// epoch cannot advance accepts no further mutation, because reuse could
+// authenticate mixed evidence.
+
+/// Bounded retry count for lock-free revocation queries. One attempt is a
+/// complete validity-word-bracketed search; retries only observe mutation
+/// evidence because a writer copies a bounded small member, so a handful
+/// of attempts spans any legitimate replacement by a wide margin.
+private let revocationLookupMaximumAttempts = 8
+
+/// The last complete epoch the high 32 bits of the validity word can
+/// represent. Replacement needs both the following odd opening value and
+/// the even completing value, so a member already at this epoch is terminal
+/// rather than wrapping the publication namespace.
+private let revocationMaximumCompleteEpoch = UInt64(0xFFFF_FFFE)
 
 private enum ProtectedRevocationState {
   case empty
@@ -40,6 +67,11 @@ public enum ProtectedRevocationInstallation: Equatable, Sendable {
   case inputOverlapsControlMemory
   case currentCorrupt
   case rollbackOrNotMonotone
+  /// The current member's publication epoch cannot advance to another odd
+  /// opening edge and even completion inside its 32-bit field. The member
+  /// remains readable exactly as it was; accepting another replacement
+  /// would wrap the epoch and make mixed evidence indistinguishable.
+  case epochExhausted
   case storeFailed(GatedWriteOutcome)
 }
 
@@ -107,10 +139,19 @@ extension KernelProtectedData {
   /// the other protected writers; readers do not rescan the whole list.
   private func revocationState() -> ProtectedRevocationState {
     guard layout.revocationWordCount > 0 else { return .empty }
-    let countWord = revocationPages.load(0)
+    return revocationState(protectedWordZero: revocationPages.load(0))
+  }
+
+  /// Decode the state implied by one already-read validity word. Zero is
+  /// the never-installed empty state. A complete member has a nonzero byte
+  /// count and a nonzero even epoch; anything else in a nonzero word is a
+  /// mutation in flight or corruption, both of which are invalid authority.
+  private func revocationState(protectedWordZero countWord: UInt64) -> ProtectedRevocationState {
     if countWord == 0 { return .empty }
-    guard countWord <= UInt64(Int.max) else { return .corrupt }
-    let byteCount = Int(countWord)
+    let byteCount64 = countWord & 0xFFFF_FFFF
+    let epoch = countWord >> 32
+    guard byteCount64 != 0, epoch != 0, epoch & 1 == 0 else { return .corrupt }
+    let byteCount = Int(byteCount64)
     guard byteCount >= RevocationWireList.headerBytes,
       byteCount <= revocationByteCapacity
     else { return .corrupt }
@@ -144,8 +185,26 @@ extension KernelProtectedData {
   /// The train of the complete installed revocation member, or nil when
   /// none is installed or the protected header is not one valid member.
   public var installedRevocationTrain: TarwinTrainVersion? {
-    guard case .installed(let shape) = revocationState() else { return nil }
-    return shape.train
+    guard layout.revocationWordCount > 0 else { return nil }
+    var attempt = 0
+    while attempt < revocationLookupMaximumAttempts {
+      let word = revocationPages.load(0)
+      if word == 0 { return nil }
+      // An accepted complete validity word is the read side of the
+      // replacement's release publication. The header and body reads inside
+      // the state decode must not move before it.
+      kernelMemoryFenceAcquire()
+      guard case .installed(let shape) = revocationState(protectedWordZero: word) else {
+        attempt += 1
+        continue
+      }
+      // The closing reread authenticates every byte read above. It must not
+      // be reordered ahead of those reads on a weakly ordered architecture.
+      kernelMemoryFenceSeqCst()
+      if revocationPages.load(0) == word { return shape.train }
+      attempt += 1
+    }
+    return nil
   }
 
   @inline(__always)
@@ -160,27 +219,46 @@ extension KernelProtectedData {
   }
 
   /// Binary-search the protected canonical build identifiers. Malformed
-  /// candidate length or absent/corrupt protected state is a negative
-  /// answer, never a partial comparison.
+  /// candidate length or absent protected state is a negative answer,
+  /// never a partial comparison. The search is bracketed by the validity
+  /// word: mutation evidence — an open odd epoch, a zero count in a nonzero
+  /// word, or a word that changes across the search — is retried a bounded
+  /// number of times and then answers revoked, because a lookup that
+  /// cannot prove its evidence was complete must never forget a revocation.
   public func revocationBuildIdentifierRevoked(_ identifier: UnsafeRawBufferPointer) -> Bool {
     guard identifier.count == RevocationWireList.buildIdentifierBytes,
-      case .installed(let shape) = revocationState()
+      layout.revocationWordCount > 0
     else { return false }
-    var low = 0
-    var high = shape.buildIdentifierCount
-    while low < high {
-      let mid = low + (high - low) / 2
-      let at = RevocationWireList.headerBytes + mid * RevocationWireList.buildIdentifierBytes
-      let comparison = compareProtectedBuild(at: at, raw: identifier)
-      if comparison < 0 {
-        low = mid + 1
-      } else if comparison > 0 {
-        high = mid
-      } else {
-        return true
+    var attempt = 0
+    while attempt < revocationLookupMaximumAttempts {
+      let word = revocationPages.load(0)
+      if word == 0 { return false }
+      kernelMemoryFenceAcquire()
+      guard case .installed(let shape) = revocationState(protectedWordZero: word) else {
+        attempt += 1
+        continue
       }
+      var result = false
+      var low = 0
+      var high = shape.buildIdentifierCount
+      while low < high {
+        let mid = low + (high - low) / 2
+        let at = RevocationWireList.headerBytes + mid * RevocationWireList.buildIdentifierBytes
+        let comparison = compareProtectedBuild(at: at, raw: identifier)
+        if comparison < 0 {
+          low = mid + 1
+        } else if comparison > 0 {
+          high = mid
+        } else {
+          result = true
+          break
+        }
+      }
+      kernelMemoryFenceSeqCst()
+      if revocationPages.load(0) == word { return result }
+      attempt += 1
     }
-    return false
+    return true
   }
 
   @inline(__always)
@@ -204,23 +282,38 @@ extension KernelProtectedData {
   /// revocation member. The candidate remains image-owned immutable input;
   /// no fixed or heap copy is made.
   public func revocationSerialRevoked(role: SigningRole, serial: UnsafeRawBufferPointer) -> Bool {
-    guard (1...20).contains(serial.count), case .installed(let shape) = revocationState()
+    guard (1...20).contains(serial.count), layout.revocationWordCount > 0
     else { return false }
-    var low = 0
-    var high = shape.serialCount
-    while low < high {
-      let mid = low + (high - low) / 2
-      let at = shape.serialsStart + mid * RevocationWireList.serialRecordBytes
-      let comparison = compareProtectedSerial(at: at, role: role, serial: serial)
-      if comparison < 0 {
-        low = mid + 1
-      } else if comparison > 0 {
-        high = mid
-      } else {
-        return true
+    var attempt = 0
+    while attempt < revocationLookupMaximumAttempts {
+      let word = revocationPages.load(0)
+      if word == 0 { return false }
+      kernelMemoryFenceAcquire()
+      guard case .installed(let shape) = revocationState(protectedWordZero: word) else {
+        attempt += 1
+        continue
       }
+      var result = false
+      var low = 0
+      var high = shape.serialCount
+      while low < high {
+        let mid = low + (high - low) / 2
+        let at = shape.serialsStart + mid * RevocationWireList.serialRecordBytes
+        let comparison = compareProtectedSerial(at: at, role: role, serial: serial)
+        if comparison < 0 {
+          low = mid + 1
+        } else if comparison > 0 {
+          high = mid
+        } else {
+          result = true
+          break
+        }
+      }
+      kernelMemoryFenceSeqCst()
+      if revocationPages.load(0) == word { return result }
+      attempt += 1
     }
-    return false
+    return true
   }
 
   private func updateContainsProtectedBuild(
@@ -348,11 +441,12 @@ extension KernelProtectedData {
   /// protected-data store lock as the mutation, so no other protected
   /// revocation installation can interleave with the proof.
   ///
-  /// The validity word is cleared before the body and written with the exact
-  /// byte count only after every body word lands. Lock-free readers therefore
-  /// see either the previously complete member or no member during the copy,
-  /// never a shortened or mixed list presented as valid. A gate failure after
-  /// mutation begins is fatal update evidence rather than rollback.
+  /// The validity word is opened with an odd epoch and a clear count before
+  /// the body and completed with the exact byte count and the next even
+  /// epoch only after every body word lands. Lock-free readers therefore
+  /// never act on a shortened, mixed or transiently empty list presented as
+  /// valid: mutation evidence retries and then fails closed. A gate failure
+  /// after mutation begins is fatal update evidence rather than rollback.
   public func installRevocations(
     _ bytes: UnsafeRawBufferPointer
   ) -> ProtectedRevocationInstallation {
@@ -384,11 +478,23 @@ extension KernelProtectedData {
         return .currentCorrupt
       }
 
-      var outcome = writeProtectedRevocationWord(writer: &writer, word: 0, value: 0)
+      let epoch = revocationPages.load(0) >> 32
+      guard epoch < revocationMaximumCompleteEpoch else { return .epochExhausted }
+      var outcome = writeProtectedRevocationWord(
+        writer: &writer, word: 0, value: (epoch + 1) << 32)
       guard outcome == .written else { return .storeFailed(outcome) }
+      // The mutation edge must reach observers before any replacement byte
+      // can. Without this fence a weakly ordered observer could still use
+      // the old complete epoch while reading bytes of the replacement.
+      kernelMemoryFenceSeqCst()
       outcome = writeProtectedRevocationBody(writer: &writer, bytes: bytes)
       guard outcome == .written else { return .storeFailed(outcome) }
-      outcome = writeProtectedRevocationWord(writer: &writer, word: 0, value: UInt64(bytes.count))
+      // Every byte of the canonical member precedes the completing epoch in
+      // publication order; a reader pairing an acquire with that epoch can
+      // then search bytes it cannot have observed half-written.
+      kernelMemoryFenceRelease()
+      outcome = writeProtectedRevocationWord(
+        writer: &writer, word: 0, value: UInt64(bytes.count) | ((epoch + 2) << 32))
       guard outcome == .written else { return .storeFailed(outcome) }
       return .installed(train: update.train)
     }

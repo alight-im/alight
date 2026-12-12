@@ -23,6 +23,15 @@ import TarwinSecurity
 // the table cells and serializes table mutation; this record does not
 // replace that lock. It makes the root evidence the lock consumes immune
 // to ordinary kernel writes and fail-closed when torn or malformed.
+//
+// Installation judges the memory the root names as well as the root's own
+// shape. Cells are ordinary pinned kernel memory, so storage overlapping
+// the protected run would make bytes the gated writer owns readable as
+// capability evidence, and storage overlapping the protected-data control
+// memory — the lock state, the per-CPU writers and the slot-chain backing
+// arrays — would let ordinary cell writes corrupt the very evidence that
+// judges protected records. Either shape is a write-nothing refusal proved
+// before the first store, never a delegated caller convention.
 
 /// Fixed layout facts of one protected handle-table root. The maximum slot
 /// count is the handle-name index width fixed by section 9.3: twenty low
@@ -36,26 +45,42 @@ public enum ProtectedHandleTableRootLayout {
 /// table. `storageBase` is the kernel virtual address of the first handle
 /// cell as a naturally word-aligned word so this module neither depends on
 /// the object layer's cell type nor forms a pointer it does not own.
-/// Capacity and salt are fixed for
+/// `storageByteCount` is the byte extent of the pinned allocation the root
+/// names: at least one word per entry, because even the chain links no
+/// conforming table can do without need that much, and exactly the extent
+/// the installation-time memory-shape proof covers. Capacity and salt are
+/// fixed for
 /// the table's life; `initialLimit` may already be narrower than capacity
 /// but can never thereafter widen.
 public struct ProtectedHandleTableRootShape: Equatable, Sendable {
   public let storageBase: UInt64
+  public let storageByteCount: Int
   public let capacity: Int
   public let salt: UInt8
   public let initialLimit: Int
 
-  public init(storageBase: UInt64, capacity: Int, salt: UInt8, initialLimit: Int) {
+  public init(
+    storageBase: UInt64, storageByteCount: Int, capacity: Int, salt: UInt8,
+    initialLimit: Int
+  ) {
     self.storageBase = storageBase
+    self.storageByteCount = storageByteCount
     self.capacity = capacity
     self.salt = salt
     self.initialLimit = initialLimit
   }
 
   public var valid: Bool {
-    storageBase != 0 && (storageBase & 7) == 0 && capacity > 0
-      && capacity <= ProtectedHandleTableRootLayout.maximumSlots
-      && initialLimit >= 0 && initialLimit <= capacity
+    // Capacity is bounded before the multiplication, so `capacity * 8`
+    // cannot overflow; a byte count passing that comparison is positive,
+    // which makes the widening conversion and the end-of-interval check
+    // below exact rather than wrapping.
+    guard storageBase != 0, (storageBase & 7) == 0, capacity > 0,
+      capacity <= ProtectedHandleTableRootLayout.maximumSlots,
+      initialLimit >= 0, initialLimit <= capacity,
+      storageByteCount >= capacity * 8, storageByteCount % 8 == 0
+    else { return false }
+    return storageBase <= UInt64.max - UInt64(storageByteCount)
   }
 }
 
@@ -113,6 +138,28 @@ public struct ProtectedHandleTableRoot: Equatable, Sendable {
   }
 }
 
+/// The exact memory-shape admission of the storage one root would name.
+/// The described interval is pure input evidence: the protected run is
+/// fixed for the machine's life and the control memory is pinned for the
+/// kernel's life, so the proof is invariant once made and the mutation and
+/// removal paths never repeat it.
+enum ProtectedHandleTableStorageAdmission {
+  /// The interval is provably disjoint ordinary memory.
+  case admitted
+  /// The shape itself is malformed.
+  case invalid
+  /// The port cannot prove its protected run's byte interval, so
+  /// disjointness is unprovable and admission fails closed.
+  case protectedRunUnprovable
+  /// The interval intersects the protected run: bytes the gated writer
+  /// owns can never be ordinary handle cells.
+  case storageOverlapsProtectedRun
+  /// The interval intersects protected-data control memory: ordinary cell
+  /// writes there would corrupt the lock state, the per-CPU writers or the
+  /// slot-chain backing that judge protected evidence.
+  case storageOverlapsControlMemory
+}
+
 /// The exact result of one root installation, update or removal. Shape
 /// refusals happen before the first protected write. `.storeFailed` after
 /// mutation begins is fatal gate evidence; a record left with an open or
@@ -121,6 +168,14 @@ public enum ProtectedHandleTableRootWrite: Equatable, Sendable {
   case written
   case invalid
   case corruptStore
+  /// The port cannot prove its protected run's byte interval, so the
+  /// storage disjointness proof cannot be made and installation fails
+  /// closed before any write.
+  case protectedRunUnprovable
+  /// The described table storage intersects the protected run.
+  case storageOverlapsProtectedRun
+  /// The described table storage intersects protected-data control memory.
+  case storageOverlapsControlMemory
   case storeFailed(GatedWriteOutcome)
 }
 
@@ -142,6 +197,15 @@ public enum ProtectedProcessSecurityInstallation: Equatable, Sendable {
   case invalidOwner
   case invalidHandleTable
   case corruptStore
+  /// The port cannot prove its protected run's byte interval. Proved
+  /// before allocation, so no entitlement slot is consumed.
+  case protectedRunUnprovable
+  /// The described table storage intersects the protected run. Proved
+  /// before allocation, so no entitlement slot is consumed.
+  case storageOverlapsProtectedRun
+  /// The described table storage intersects protected-data control memory.
+  /// Proved before allocation, so no entitlement slot is consumed.
+  case storageOverlapsControlMemory
   case handleRootFailed(ProtectedHandleTableRootWrite)
   case refused(GatedWriteOutcome)
 }
@@ -374,6 +438,41 @@ extension KernelProtectedData {
     handleRootPages.store(word, value)
   }
 
+  /// Judge the memory one root would name before any write. The interval
+  /// `[storageBase, storageBase + storageByteCount)` must be provably
+  /// disjoint ordinary pinned memory: intersecting the protected run would
+  /// make bytes the gated writer owns readable as capability cells, and
+  /// intersecting protected-data control memory would let ordinary cell
+  /// writes corrupt the evidence that judges protected records. Both the
+  /// run and the control memory are fixed for the kernel's life and the
+  /// storage is pinned for the table's life, so the admission is invariant
+  /// once made and mutation or removal never repeats it. The comparison is
+  /// integer arithmetic because the described base may be an address no
+  /// pointer of this module may be formed to.
+  func handleTableStorageAdmission(
+    _ storage: ProtectedHandleTableRootShape
+  ) -> ProtectedHandleTableStorageAdmission {
+    guard storage.valid else { return .invalid }
+    let storageBytes = UInt64(storage.storageByteCount)
+    guard let run = port.protectedRunBytes, let runBase = run.baseAddress, run.count > 0
+    else { return .protectedRunUnprovable }
+    // A valid shape cannot wrap the address space, so the interval's end
+    // arithmetic is exact.
+    let storageEnd = storage.storageBase + storageBytes
+    let runStart = UInt64(UInt(bitPattern: runBase))
+    guard runStart <= UInt64.max - UInt64(run.count) else {
+      return .protectedRunUnprovable
+    }
+    let runEnd = runStart + UInt64(run.count)
+    if storageEnd > runStart, runEnd > storage.storageBase {
+      return .storageOverlapsProtectedRun
+    }
+    if storageOverlapsProtectedControlMemory(base: storage.storageBase, count: storageBytes) {
+      return .storageOverlapsControlMemory
+    }
+    return .admitted
+  }
+
   /// Install one empty-table root in a slot already chosen by the process
   /// entitlement table. The complete static shape and the empty slot shape
   /// are validated before the first store; the live sequence is the final
@@ -441,6 +540,18 @@ extension KernelProtectedData {
     slot: UInt32, owner: UInt64, storage: ProtectedHandleTableRootShape
   ) -> ProtectedHandleTableRootWrite {
     guard owner != 0, storage.valid else { return .invalid }
+    switch handleTableStorageAdmission(storage) {
+    case .admitted:
+      break
+    case .invalid:
+      return .invalid
+    case .protectedRunUnprovable:
+      return .protectedRunUnprovable
+    case .storageOverlapsProtectedRun:
+      return .storageOverlapsProtectedRun
+    case .storageOverlapsControlMemory:
+      return .storageOverlapsControlMemory
+    }
     return store { writer, state in
       guard state.entitlements.contains(slot: slot, owner: owner, pages: entitlementPages)
       else { return .invalid }
@@ -602,6 +713,21 @@ extension KernelProtectedData {
       ProtectedHandleTableRootMutation.initial(
         capacity: storage.capacity, limit: storage.initialLimit) != nil
     else { return .invalidHandleTable }
+    // The storage memory-shape proof is static input evidence, judged
+    // before the entitlement allocator runs exactly like the shape proof
+    // above: malformed or condemned storage consumes no process slot.
+    switch handleTableStorageAdmission(storage) {
+    case .admitted:
+      break
+    case .invalid:
+      return .invalidHandleTable
+    case .protectedRunUnprovable:
+      return .protectedRunUnprovable
+    case .storageOverlapsProtectedRun:
+      return .storageOverlapsProtectedRun
+    case .storageOverlapsControlMemory:
+      return .storageOverlapsControlMemory
+    }
     return store { writer, state in
       switch state.entitlements.install(
         owner: owner, signed: signed, jobCeiling: jobCeiling,
@@ -646,6 +772,12 @@ extension KernelProtectedData {
         case .corruptStore:
           return .corruptStore
         case .written:
+          return .invalid
+        case .protectedRunUnprovable, .storageOverlapsProtectedRun,
+          .storageOverlapsControlMemory:
+          // Removal admits no storage, so its locked operation cannot
+          // produce a memory-shape refusal; treat the unreachable case as
+          // invalid input rather than fatal evidence.
           return .invalid
         case .storeFailed:
           return .handleRootFailed(root)

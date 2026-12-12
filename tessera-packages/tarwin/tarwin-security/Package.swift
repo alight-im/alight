@@ -13,7 +13,9 @@ let package = Package(
     .package(path: "../tarwin-object")
   ],
   targets: [
-    .target(name: "TarwinSecurity"),
+    .target(
+      name: "TarwinSecurity",
+      swiftSettings: [.unsafeFlags(["-enable-builtin-module"])]),
     .target(name: "TarwinSecurityService", dependencies: ["TarwinSecurity"]),
     .testTarget(
       name: "TarwinSecurityTests", dependencies: ["TarwinSecurity", "TarwinSecurityService"],

@@ -36,6 +36,78 @@ final class RecordTablePages: ProtectedRecordPages {
   func unmaskInterrupts(_ state: Int) { masked -= 1 }
 }
 
+/// Protected table pages whose reads follow a scripted withdrawal and
+/// replacement. The gate methods are unused by read-only lookups.
+private final class ScriptedRecordTablePages: ProtectedRecordPages {
+  var ownerReads = 0
+  let firstOwner: UInt64
+  let replacementOwner: UInt64
+  let replacementMasks: [UInt64]
+  let slot: Int
+
+  init(
+    slot: Int, firstOwner: UInt64, replacementOwner: UInt64, replacementMasks: [UInt64]
+  ) {
+    self.slot = slot
+    self.firstOwner = firstOwner
+    self.replacementOwner = replacementOwner
+    self.replacementMasks = replacementMasks
+  }
+
+  func load(_ index: Int) -> UInt64 {
+    let first = slot * EntitlementRecord.wordCount
+    let word = index - first
+    if index == first { ownerReads += 1 }
+    guard word >= 0, word < EntitlementRecord.wordCount else { return 0 }
+    if ownerReads == 1 {
+      return word == 0 ? firstOwner : replacementMasks[word - 1]
+    }
+    return word == 0 ? replacementOwner : replacementMasks[word - 1]
+  }
+
+  func maskInterrupts() -> Int { 0 }
+  func openAlias(forWord index: Int) -> Bool { false }
+  func store(_ index: Int, _ value: UInt64) -> Bool { false }
+  func closeAlias() -> Bool { false }
+  func unmaskInterrupts(_ state: Int) {}
+}
+
+/// Protected resource-directory reads scripted across a withdrawal and a
+/// different object's record. Read-only lookups never use the gate methods.
+private final class ScriptedResourceDirectoryPages: ProtectedRecordPages {
+  var objectReads = 0
+  let firstWord: Int
+  let firstObject: UInt64
+  let replacementObject: UInt64
+  let kind: UInt64
+  let rights: UInt64
+
+  init(firstWord: Int, firstObject: UInt64, replacementObject: UInt64, kind: UInt64, rights: UInt64) {
+    self.firstWord = firstWord
+    self.firstObject = firstObject
+    self.replacementObject = replacementObject
+    self.kind = kind
+    self.rights = rights
+  }
+
+  func load(_ index: Int) -> UInt64 {
+    if index == firstWord { objectReads += 1 }
+    switch index - firstWord {
+    case 0: return objectReads == 1 ? firstObject : replacementObject
+    case 1: return kind
+    case 2: return rights
+    case 3: return 0
+    default: return 0
+    }
+  }
+
+  func maskInterrupts() -> Int { 0 }
+  func openAlias(forWord index: Int) -> Bool { false }
+  func store(_ index: Int, _ value: UInt64) -> Bool { false }
+  func closeAlias() -> Bool { false }
+  func unmaskInterrupts(_ state: Int) {}
+}
+
 /// Section 25.2 "Protected data": code-signing state and entitlement records
 /// are kept in tables whose every change goes through the gated writer.
 final class ProtectedRecordTablesTests: XCTestCase {
@@ -326,6 +398,20 @@ final class ProtectedRecordTablesTests: XCTestCase {
     XCTAssertFalse(table.granted(.networkClient, slot: slot, owner: 5, pages: pages))
   }
 
+  func testEntitlementReadRejectsOwnerMixedWithReplacementMasks() throws {
+    guard let table = ProtectedEntitlementTable(links: links(3)) else {
+      return XCTFail("no table")
+    }
+    // The first pass accepts owner 7 before withdrawal but copies the masks
+    // owner 8 publishes after replacement. That hybrid is valid record
+    // format yet never existed as one incarnation; validation rereads the
+    // slot and the stable replacement means the dead owner has no mask.
+    let pages = ScriptedRecordTablePages(
+      slot: 1, firstOwner: 7, replacementOwner: 8, replacementMasks: [7, 7, 7])
+    XCTAssertEqual(table.effective(slot: 1, owner: 7, pages: pages).mask, 0)
+    XCTAssertGreaterThanOrEqual(pages.ownerReads, 3)
+  }
+
   // MARK: Resource directory
 
   /// One protected page: any word of it may be stored while its alias is
@@ -371,6 +457,22 @@ final class ProtectedRecordTablesTests: XCTestCase {
 
   /// Section 9.4: resources are created by the kernel at boot, one per kind,
   /// and none afterwards.
+  func testResourceReadRejectsObjectMixedWithReplacementRecord() throws {
+    let layout = try XCTUnwrap(ResourceRightsDirectoryLayout(
+      slotCount: 2, kindCount: 1, maximumRights: 7))
+    let directory = try XCTUnwrap(ProtectedResourceDirectory(
+      layout: layout, pageWordCount: 512))
+    let first = try XCTUnwrap(layout.firstWord(ofSlot: 0))
+    // Object 11 is read before its withdrawal, while kind and rights come
+    // from object 22's later record. Because both records use the same kind
+    // and ceiling, that hybrid spells exactly the old record unless the
+    // validation reread proves one incarnation.
+    let pages = ScriptedResourceDirectoryPages(
+      firstWord: first, firstObject: 11, replacementObject: 22, kind: 0, rights: 7)
+    XCTAssertEqual(directory.rights(kind: 0, object: 11, pages: pages), 0)
+    XCTAssertGreaterThanOrEqual(pages.objectReads, 3)
+  }
+
   func testResourcesAreMadeOnlyAtBootAndOnePerKind() throws {
     let (directory, page) = try directory()
     var writer = GatedWriter()

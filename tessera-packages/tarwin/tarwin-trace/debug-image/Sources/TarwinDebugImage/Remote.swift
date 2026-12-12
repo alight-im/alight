@@ -96,6 +96,18 @@ public enum RemoteMachineState: UInt8, Sendable {
   case running = 2
 }
 
+/// One saved register frame of a debugger session. The four slots are fixed
+/// session memory because expression evaluation can need nested saves while
+/// the kernel debugger cannot allocate. A frame is readable only after every
+/// byte was captured; a partially read slot remains inactive evidence.
+struct DebugRegisterSave {
+  var active = false
+  var id: UInt32 = 0
+  var thread: UInt64 = 0
+  var bytes: UInt64 = 0
+  var frame: InlineArray<1024, UInt8> = InlineArray(repeating: 0)
+}
+
 public struct RemoteStop {
   public internal(set) var state: RemoteMachineState = .disconnected
   /// Why the machine is stopped. The initial synchronous debugger halt is a
@@ -112,6 +124,18 @@ public struct RemoteStop {
   var threadSuffixEnabled = false
   /// Whether LLDB asked stop replies to carry every live processor thread.
   var listThreadsInStopReply = false
+  /// Whether this connection negotiated LLDB's optional hex-encoded error
+  /// detail suffix. Plain numeric errors remain valid after negotiation;
+  /// details are emitted only where the stub has a stable exact cause.
+  var errorStringsEnabled = false
+  /// Bounded outstanding `QSaveRegisterState` frames. Save identifiers are
+  /// decimal, nonzero and monotonically issued for the connection; restoring
+  /// one consumes it only after every byte of the target frame accepted the
+  /// write, so a failed machine write never destroys the evidence needed to
+  /// retry or diagnose the partial restore.
+  var registerSaves: InlineArray<4, DebugRegisterSave> = InlineArray(
+    repeating: DebugRegisterSave())
+  var nextRegisterSaveID: UInt32 = 0
   public var stopped: Bool { state == .stopped }
   public var running: Bool { state == .running }
 
@@ -128,6 +152,8 @@ public struct RemoteStop {
       stopThread = 0
       threadSuffixEnabled = false
       listThreadsInStopReply = false
+      errorStringsEnabled = false
+      clearRegisterSaves()
       return true
     }
     return false
@@ -166,6 +192,96 @@ public struct RemoteStop {
     }
   }
 
+  /// Invalidate every saved frame at a connection boundary. The bytes need
+  /// not be erased: inactive slots are unreachable through the protocol and
+  /// a later save writes the whole frame before marking its slot active.
+  mutating func clearRegisterSaves() {
+    var index = 0
+    while index < 4 {
+      registerSaves[index].active = false
+      index += 1
+    }
+    nextRegisterSaveID = 0
+  }
+
+  /// Capture one complete register frame and return its nonzero decimal
+  /// save identifier. Nil means the frame is outside the protocol's bounded
+  /// size, all fixed slots are occupied or a byte of machine evidence was
+  /// inaccessible. In every refusal the session gains no active save.
+  mutating func saveRegisters(
+    thread: UInt64, byteCount: UInt64, readByte: (UInt64) -> UInt8?
+  ) -> UInt32? {
+    guard byteCount != 0, byteCount <= 1024 else { return nil }
+    var freeIndex = 0
+    var foundFree = false
+    while freeIndex < 4 {
+      if !registerSaves[freeIndex].active {
+        foundFree = true
+        break
+      }
+      freeIndex += 1
+    }
+    guard foundFree else { return nil }
+
+    var id: UInt32 = 0
+    var attempts = 0
+    while attempts < 5 {
+      let candidate = nextRegisterSaveID == UInt32.max ? 1 : nextRegisterSaveID + 1
+      var collision = false
+      var existing = 0
+      while existing < 4 {
+        if registerSaves[existing].active && registerSaves[existing].id == candidate {
+          collision = true
+        }
+        existing += 1
+      }
+      nextRegisterSaveID = candidate
+      if !collision {
+        id = candidate
+        break
+      }
+      attempts += 1
+    }
+    guard id != 0 else { return nil }
+
+    var offset: UInt64 = 0
+    while offset < byteCount {
+      guard let byte = readByte(offset) else { return nil }
+      registerSaves[freeIndex].frame[Int(offset)] = byte
+      offset += 1
+    }
+    registerSaves[freeIndex].id = id
+    registerSaves[freeIndex].thread = thread
+    registerSaves[freeIndex].bytes = byteCount
+    registerSaves[freeIndex].active = true
+    return id
+  }
+
+  /// Restore and consume one saved frame owned by `thread`. A mismatched
+  /// processor or unknown identifier changes nothing. A machine write
+  /// failure also leaves the save active: bytes already written cannot be
+  /// undone, but discarding the remaining evidence would make a partial
+  /// machine mutation impossible to repair or even prove.
+  mutating func restoreRegisters(
+    id: UInt32, thread: UInt64, writeByte: (UInt64, UInt8) -> Bool
+  ) -> Bool {
+    var index = 0
+    while index < 4 {
+      if registerSaves[index].active && registerSaves[index].id == id {
+        guard registerSaves[index].thread == thread else { return false }
+        var offset: UInt64 = 0
+        while offset < registerSaves[index].bytes {
+          if !writeByte(offset, registerSaves[index].frame[Int(offset)]) { return false }
+          offset += 1
+        }
+        registerSaves[index].active = false
+        return true
+      }
+      index += 1
+    }
+    return false
+  }
+
   /// The cause that may be reported for one processor. Breakpoint and
   /// watchpoint causes are processor-local evidence: processors merely frozen
   /// by the all-CPU stop are generic debug halts, while a protocol interrupt
@@ -194,6 +310,8 @@ public struct RemoteStop {
     stopThread = 0
     threadSuffixEnabled = false
     listThreadsInStopReply = false
+    errorStringsEnabled = false
+    clearRegisterSaves()
   }
 }
 public struct Reply {

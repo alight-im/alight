@@ -204,7 +204,7 @@ private final class SerialTransportRig {
   let rig = try #require(SerialTransportRig())
   _ = rig.feed(serialRSPPacket("qSupported"))
   rig.pollIdle(64)
-  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
 
   let beforeNegotiation = rig.model.sent.count
   _ = rig.feed(serialRSPPacket("QStartNoAckMode"))
@@ -218,6 +218,17 @@ private final class SerialTransportRig {
   rig.pollIdle(32)
   #expect(rig.model.sent[beforeRead] == 43)
   #expect(unpackSerialReply(Array(rig.model.sent[beforeRead...])) == "abcd")
+}
+
+@Test func serialTransportCarriesMultiMemoryReadAsOneEscapedReply() throws {
+  let rig = try #require(SerialTransportRig())
+  rig.machine.memory[4] = 65   // A
+  rig.machine.memory[5] = 66   // B
+  rig.machine.memory[8] = 125  // }, escaped in binary output
+  _ = rig.feed(serialRSPPacket("MultiMemRead:ranges:4,2,8,1;"))
+  rig.pollIdle(64)
+  #expect(rig.connected())
+  #expect(unpackSerialReply(rig.model.sent) == "2,1;AB}]")
 }
 
 @Test func serialTransportDropsTheFirstByteWhenTheImageOrStopCannotConnect() throws {

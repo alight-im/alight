@@ -17,9 +17,11 @@ import TarwinSecurity
 // lock taken with interrupts masked: a store's decision (which slot is free,
 // what a record held before it is narrowed) is then made from words no
 // other CPU is changing. A store begun on a CPU that is already inside one
-// is refused as `busy` instead of waiting for itself. Reads take no lock: a
-// record's defining word is stored last when it becomes live and first when
-// it is cleared, so a reader sees the record before or after a store.
+// is refused as `busy` instead of waiting for itself. Reads take no lock:
+// a record's defining word is stored last when it becomes live and first
+// when it is cleared, and the security record layer validates a bounded
+// coherent reread so withdrawal and same-slot reuse cannot be answered as
+// one mixed incarnation.
 //
 // Code-signing, entitlement and resource operations touch one record. None
 // of them costs more as the tables fill or grow, or with the number of CPUs.
@@ -293,6 +295,11 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   let state: UnsafeMutablePointer<ProtectedDataState>
   /// One writer per CPU, used only by that CPU with interrupts masked.
   let writers: UnsafeMutableBufferPointer<GatedWriter>
+  /// The pinned free-chain backing of the two record tables. Retained so
+  /// memory-shape proofs can name every byte of protected-data control
+  /// memory rather than only the lock state and writers.
+  let imageLinks: UnsafeMutableBufferPointer<UInt32>
+  let processLinks: UnsafeMutableBufferPointer<UInt32>
 
   /// The seven runs of protected words, for reading. `pageTablePages` is not
   /// itself a translation table: it is the memory manager's region of pages
@@ -412,6 +419,8 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     self.layout = layout
     self.state = state
     self.writers = writers
+    self.imageLinks = imageLinks
+    self.processLinks = processLinks
     resources = directory
     codeSigningPages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: 0, wordCount: imageWords)
@@ -499,6 +508,35 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       || !memoryRegionsDisjoint(
         UnsafeRawPointer(writerBytes.baseAddress), writerBytes.count,
         input.baseAddress, input.count)
+  }
+
+  /// Whether the byte interval `[base, base + count)` — already proved not
+  /// to wrap the address space — intersects the protected-data control
+  /// memory: the lock state, the per-CPU writer objects and the free-chain
+  /// backing of both record tables. Unlike input validation, which cares
+  /// only about the bytes entering a store writes, long-lived named storage
+  /// must stay clear of the chain arrays as well: they are pinned mutable
+  /// security evidence ordinary writes must never reach. The comparison is
+  /// pure address arithmetic because the interval may name memory no
+  /// pointer may be formed to.
+  func storageOverlapsProtectedControlMemory(base: UInt64, count: UInt64) -> Bool {
+    let end = base + count
+    func overlaps(_ memoryBase: UInt64, _ memoryBytes: UInt64) -> Bool {
+      if memoryBytes == 0 { return false }
+      guard memoryBase <= UInt64.max - memoryBytes else { return true }
+      return end > memoryBase && memoryBase + memoryBytes > base
+    }
+    func overlapsMemory(_ pointer: UnsafeRawPointer?, _ bytes: Int) -> Bool {
+      guard let pointer, bytes > 0 else { return false }
+      return overlaps(UInt64(UInt(bitPattern: pointer)), UInt64(bytes))
+    }
+    let writerBytes = UnsafeMutableRawBufferPointer(writers)
+    let imageBytes = UnsafeMutableRawBufferPointer(imageLinks)
+    let processBytes = UnsafeMutableRawBufferPointer(processLinks)
+    return overlapsMemory(UnsafeRawPointer(state), MemoryLayout<ProtectedDataState>.stride)
+      || overlapsMemory(UnsafeRawPointer(writerBytes.baseAddress), writerBytes.count)
+      || overlapsMemory(UnsafeRawPointer(imageBytes.baseAddress), imageBytes.count)
+      || overlapsMemory(UnsafeRawPointer(processBytes.baseAddress), processBytes.count)
   }
 
   /// A count read under the store lock. A caller on no CPU cannot be inside

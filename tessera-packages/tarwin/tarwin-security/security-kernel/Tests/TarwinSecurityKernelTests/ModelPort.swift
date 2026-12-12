@@ -133,6 +133,26 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   }
 }
 
+/// A port forwarding every operation but the protected-run proof, for
+/// fail-closed admission tests: without the run's byte interval the
+/// storage memory-shape proof cannot be made.
+struct RunlessPort: ProtectedMemoryPort {
+  let base: ModelPort
+  var cpuCount: Int { base.cpuCount }
+  var pageWordCount: Int { base.pageWordCount }
+  var wordCount: Int { base.wordCount }
+  var requiresProtectionKeyAdmission: Bool { base.requiresProtectionKeyAdmission }
+  var protectedRunBytes: UnsafeRawBufferPointer? { nil }
+  func currentCPU() -> Int? { base.currentCPU() }
+  func maskInterrupts() -> Int { base.maskInterrupts() }
+  func restoreInterrupts(_ state: Int) { base.restoreInterrupts(state) }
+  func spinPause() { base.spinPause() }
+  func load(_ word: Int) -> UInt64 { base.load(word) }
+  func openAlias(forWord word: Int) -> Bool { base.openAlias(forWord: word) }
+  func store(_ word: Int, _ value: UInt64) -> Bool { base.store(word, value) }
+  func closeAlias() -> Bool { base.closeAlias() }
+}
+
 /// Word access that another thread may race with, as the read-only mapping
 /// is read while another CPU stores through its alias.
 enum UnsafeAtomicWord {
@@ -191,6 +211,23 @@ final class Fixture: @unchecked Sendable {
   /// Test-only input bytes overlapping the protected-data lock state.
   var inputOverlappingControlMemory: UnsafeRawBufferPointer {
     UnsafeRawBufferPointer(start: UnsafeRawPointer(state), count: 8)
+  }
+
+  /// Test-only naturally aligned base addresses of every protected-data
+  /// control memory region: the lock state, the per-CPU writers and the
+  /// free-chain backing of both record tables.
+  var controlMemoryBases: [UInt64] {
+    var bases = [UInt64(UInt(bitPattern: UnsafeRawPointer(state)))]
+    if let writersBase = writers.baseAddress {
+      bases.append(UInt64(UInt(bitPattern: UnsafeRawPointer(writersBase))))
+    }
+    if let imageBase = imageLinks.baseAddress {
+      bases.append(UInt64(UInt(bitPattern: UnsafeRawPointer(imageBase))))
+    }
+    if let processBase = processLinks.baseAddress {
+      bases.append(UInt64(UInt(bitPattern: UnsafeRawPointer(processBase))))
+    }
+    return bases
   }
 
   private var owns = false

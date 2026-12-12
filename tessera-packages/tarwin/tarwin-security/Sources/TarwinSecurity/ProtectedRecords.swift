@@ -17,7 +17,12 @@
 // Stores are ordered so that a record interrupted between two words (a
 // failing alias, a machine check) never grants more than either the old or
 // the new record: the word that makes a record live is stored last when a
-// record is made, and first when it is cleared.
+// record is made, and first when it is cleared. Those are memory-ordering
+// edges, not merely program order: data words are release-ordered before a
+// live defining word, erasure is ordered after a clearing defining word, and
+// a reader acquire-orders every dependent word after the defining word it
+// accepts. Public decoding is a bounded coherent reread, so authority never
+// comes from words torn across withdrawal and same-slot reuse.
 
 // MARK: Code-signing state
 
@@ -96,9 +101,24 @@ public struct CodeSigningRecord: Equatable, Sendable {
       canonicalByteCount: 0, generation: 0)
   }
 
-  /// Decode the words a slot holds. Nil when they satisfy no layout rule.
+  /// Decode the words a slot holds as one coherent incarnation. Nil when
+  /// they satisfy no layout rule or cannot be validated as one incarnation.
+  /// The bounded reread excludes a copy torn across withdrawal and same-slot
+  /// reuse, so this initializer is safe for authority decisions as well as
+  /// validating writers.
   public init?(load: (Int) -> UInt64) {
+    guard let record = coherentProtectedRecord({ CodeSigningRecord(rawLoad: load) })
+    else { return nil }
+    self = record
+  }
+
+  /// One ordered copy of the slot, before incarnation validation.
+  fileprivate init?(rawLoad load: (Int) -> UInt64) {
     let head = load(0)
+    // The state/source/train word is the defining word of the record. Every
+    // dependent byte copied after this edge belongs, on a correctly ordered
+    // machine, to the incarnation whose defining word was just read.
+    protectedMemoryFenceAcquire()
     guard let state = CodeSigningRecordState(rawValue: UInt8(truncatingIfNeeded: head)),
       head >> 16 & 0xFFFF == 0, load(7) == 0
     else { return nil }
@@ -208,6 +228,41 @@ public func codeSigningRecordWriteAllowed(
   }
 }
 
+/// Maximum first decodes of one record before persistent mutation evidence is
+/// answered as no record. Four is a fixed latency bound far beyond the one
+/// mutation a serialized writer can normally race with a reader.
+private let protectedRecordReadAttempts = 4
+
+/// Read one protected record as one coherent incarnation. A first decode
+/// can otherwise be a mixture of a withdrawal and the installation that
+/// follows it: the defining word may have been read before withdrawal while
+/// later data words come from the next owner or generation. Equality of a
+/// validation decode is meaningful because every mutation is irreversible —
+/// generations only advance, code-signing states only move toward empty,
+/// entitlement owners are never reused, narrowing never restores rights and
+/// resource object identifiers are never reused. If a mutation intervenes, the
+/// second decode therefore cannot equal the mixed first decode. A malformed
+/// or persistently changing record is no answer rather than a mixture.
+///
+/// The sequentially consistent fence keeps the validation decode after the
+/// first decode; each decode acquire-orders its dependent words behind its
+/// defining word. Four attempts bound the work when an adversarial or
+/// corrupt writer pattern keeps the slot changing; writers themselves are
+/// serialized, so a normally idle record is validated in two passes.
+@_semantics("tarwin.context.any")
+@inline(__always)
+func coherentProtectedRecord<Record: Equatable>(_ decode: () -> Record?) -> Record? {
+  var attempts = 0
+  while attempts < protectedRecordReadAttempts {
+    guard let first = decode() else { return nil }
+    protectedMemoryFenceSeqCst()
+    guard let second = decode() else { return nil }
+    if first == second { return first }
+    attempts += 1
+  }
+  return nil
+}
+
 /// Whether the slot `load` reads lets pages of exactly this image instance be
 /// verified and published executable. The pager asks on every page-in; a slot
 /// that was emptied and reused carries another generation and answers no.
@@ -253,8 +308,20 @@ public struct EntitlementRecord: Equatable, Sendable {
       uncheckedOwner: owner, signedMask: signedMask, jobCeiling: jobCeiling, effective: effective)
   }
 
+  /// Decode one coherent incarnation of the record. Nil for malformed words
+  /// or a copy that cannot be validated across withdrawal and replacement.
   public init?(load: (Int) -> UInt64) {
+    guard let record = coherentProtectedRecord({ EntitlementRecord(rawLoad: load) })
+    else { return nil }
+    self = record
+  }
+
+  /// One ordered copy of the record, before incarnation validation.
+  fileprivate init?(rawLoad load: (Int) -> UInt64) {
     let owner = load(0)
+    // A nonzero owner publishes the mask words; zero is the absence edge.
+    // Neither may be reordered after the dependent loads below.
+    protectedMemoryFenceAcquire()
     if owner == 0 {
       guard load(1) | load(2) | load(3) == 0 else { return nil }
       self = .unused
@@ -350,9 +417,22 @@ public struct ResourceRightsRecord: Equatable, Sendable {
   }
 
   /// Decode the record whose first word is `first` of the directory `load`
-  /// reads.
+  /// reads as one coherent incarnation.
   public init?(first: Int, load: (Int) -> UInt64) {
+    guard let record = coherentProtectedRecord({
+      ResourceRightsRecord(rawFirst: first, load: load)
+    })
+    else { return nil }
+    self = record
+  }
+
+  /// One ordered copy of the record, before incarnation validation.
+  fileprivate init?(rawFirst first: Int, load: (Int) -> UInt64) {
     let object = load(first)
+    // The object word is the record's defining word. Kind and rights are
+    // authority only when they are ordered after the object value that
+    // publishes them.
+    protectedMemoryFenceAcquire()
     let kindWord = load(first + 1)
     let rights = load(first + 2)
     guard load(first + 3) == 0, kindWord >> 32 == 0 else { return nil }
@@ -442,6 +522,12 @@ extension GatedWriter {
         if live {
           var index = count - 1
           while index >= 0 {
+            // Word zero is the defining word of these records: the
+            // code-signing state/source/train head, the entitlement owner or
+            // the resource object. A reader that accepts it must also accept
+            // the data words already stored, so publication is an explicit
+            // release edge rather than vulnerable program order.
+            if index == 0 { protectedMemoryFenceRelease() }
             if !store(index, word(index)) { return false }
             index -= 1
           }
@@ -449,6 +535,11 @@ extension GatedWriter {
           var index = 0
           while index < count {
             if !store(index, word(index)) { return false }
+            // Withdrawal is the reverse edge. The clearing defining word
+            // must be visible before any later erasure store; without this
+            // fence a weakly ordered observer could see the record still
+            // live beside authority words that have already been erased.
+            if index == 0 { protectedMemoryFenceSeqCst() }
             index += 1
           }
         }
@@ -535,7 +626,13 @@ extension GatedWriter {
       validate: { resourceDirectorySealAllowed(load: load) },
       maskInterrupts: maskInterrupts,
       openAlias: openAlias,
-      writeBytes: { store(0, 1) },
+      writeBytes: {
+        // The seal publishes every resource record already admitted. A
+        // weakly ordered machine must not let boot-complete evidence pass
+        // the writes whose authority it closes.
+        protectedMemoryFenceRelease()
+        return store(0, 1)
+      },
       closeAlias: closeAlias,
       unmaskInterrupts: unmaskInterrupts)
   }

@@ -71,7 +71,32 @@ func hexByte(_ high: UInt8, _ low: UInt8) -> UInt8? {
   return UInt8(h * 16 + l)
 }
 
-func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
+/// Scan the decimal unsigned 32-bit spelling LLDB uses for register-save
+/// identifiers. Unlike most RSP numeric fields these identifiers are not
+/// hexadecimal; trailing suffix punctuation is left to the caller's exact
+/// packet-shape check.
+func scanDecimal32(_ n: UInt64, _ get: (UInt64) -> UInt8, _ start: UInt64) -> HexField {
+  var value: UInt64 = 0
+  var index = start
+  var digits: UInt64 = 0
+  var valid = true
+  while index < n {
+    let byte = get(index)
+    if byte < 48 || byte > 57 { break }
+    let digit = UInt64(byte - 48)
+    if value > (UInt64(UInt32.max) - digit) / 10 { valid = false }
+    if valid { value = value * 10 + digit }
+    digits += 1
+    index += 1
+  }
+  if digits == 0 { valid = false }
+  return HexField(value: value, next: index, valid: valid)
+}
+
+func finishSimpleReply(
+  _ kind: UInt8, _ send: (UInt8) -> Void,
+  errorDetail: StaticString? = nil, errorStrings: Bool = false
+) {
   var out = Reply()
   send(36)
   switch kind {
@@ -80,10 +105,14 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
   case 1:  // OK
     out.byte(79, send)
     out.byte(75, send)
-  case 2:  // E01
+  case 2:  // E01, optionally followed by hex-encoded ASCII detail
     out.byte(69, send)
     out.byte(48, send)
     out.byte(49, send)
+    if errorStrings, let errorDetail, errorDetail.utf8CodeUnitCount != 0 {
+      out.byte(59, send)  // ;
+      replyAsciiAsHex(&out, errorDetail, send)
+    }
   case 3:  // S05
     out.byte(83, send)
     out.byte(48, send)
@@ -107,7 +136,8 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
 
 func replyPacketSize(
   _ send: (UInt8) -> Void, targetXml: Bool, reliableTransport: Bool, memoryMap: Bool,
-  memoryTagging: Bool, threadSuffix: Bool, listThreads: Bool, threads: Bool
+  memoryTagging: Bool, threadSuffix: Bool, listThreads: Bool, threads: Bool,
+  threadsInfo: Bool
 ) {
   // "PacketSize=1000" in hexadecimal, with target-description transfer only
   // when the verified composition actually supplied XML. The input reader
@@ -136,11 +166,11 @@ func replyPacketSize(
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
-  // These three standard capabilities are unconditional rather than
-  // composition probes: exact breakpoint causes are part of the stop-reply
-  // vocabulary, and the binary `x` memory-read command is implemented with
-  // the same validation and snapshot rules as hexadecimal `m`.
-  replyAscii(&out, ";swbreak+;hwbreak+;binary-upload+", send)
+  // These capabilities are unconditional rather than composition probes:
+  // exact breakpoint causes are part of the stop-reply vocabulary, while
+  // binary and multi-range memory reads are implemented by the generic stub
+  // with the same validation and snapshot rules as hexadecimal `m`.
+  replyAscii(&out, ";swbreak+;hwbreak+;binary-upload+;MultiMemRead+", send)
   if memoryTagging { replyAscii(&out, ";memory-tagging+", send) }
   if threadSuffix { replyAscii(&out, ";QThreadSuffixSupported+", send) }
   if listThreads { replyAscii(&out, ";QListThreadsInStopReply+", send) }
@@ -149,7 +179,98 @@ func replyPacketSize(
   if reliableTransport { for i in 0..<17 { out.byte(noAcknowledge[i], send) } }
   if memoryMap { for i in 0..<23 { out.byte(memoryMapXfer[i], send) } }
   if threads { for i in 0..<20 { out.byte(threadListXfer[i], send) } }
+  if threadsInfo { replyAscii(&out, ";jThreadsInfo+", send) }
   out.finish(send)
+}
+
+/// LLDB's process-discovery reply for the bare machine. The stopped machine
+/// is the one debuggee rather than a hosted process, so the reply carries
+/// exactly the architecture facts a debugger needs to select its plugins —
+/// the same bare-machine triple spelling as `qHostInfo`, plus the invariant
+/// little-endian 64-bit machine facts — and deliberately no `pid`, user or
+/// name keys: those are hosted process evidence this machine does not have,
+/// and inventing them would contradict the machine boundary.
+func replyProcessInfo(_ architecture: DebugTargetArchitecture, _ send: (UInt8) -> Void) {
+  var out = Reply()
+  send(36)
+  replyAscii(&out, "triple:", send)
+  replyAsciiAsHex(&out, architecture.hostTriple, send)
+  replyAscii(&out, ";endian:little;ptrsize:8;", send)
+  out.finish(send)
+}
+
+/// Emit one decimal integer with no leading zeroes to a byte walker, for the
+/// JSON inventory. Thread identifiers in `jThreadsInfo` are JSON decimal
+/// numbers, not the hexadecimal spellings of the rest of the protocol.
+func emitDebugJsonDecimal(_ value: UInt64, _ byte: (UInt8) -> Void) {
+  var divisor: UInt64 = 10_000_000_000_000_000_000
+  var started = false
+  while true {
+    let decimalDigit = value / divisor % 10
+    if decimalDigit != 0 || started || divisor == 1 {
+      byte(48 + UInt8(decimalDigit))
+      started = true
+    }
+    if divisor == 1 { break }
+    divisor /= 10
+  }
+}
+
+/// Walk the canonical `jThreadsInfo` document for a validated processor
+/// count. Every entry is exactly `{"tid":<decimal>}`: the stopped machine's
+/// processors have no hosted thread names, no per-thread signal evidence
+/// beyond the stop reply already negotiated, and no register bytes whose
+/// exact per-processor form is not already carried by the expedited stop
+/// fields and the thread-suffix register packets. Identity is the one fact
+/// this inventory can state without contradicting those transfers. The
+/// canonical document omits insignificant whitespace, so every byte is one
+/// exact function of the machine-valid processor count.
+func walkDebugThreadsInfo(threadCount: UInt64, _ byte: (UInt8) -> Void) {
+  guard validDebugThreadList(threadCount: threadCount) else { return }
+  let entryOpen: InlineArray<7, UInt8> = [123, 34, 116, 105, 100, 34, 58]  // {"tid":
+  byte(91)  // [
+  var thread: UInt64 = 1
+  while thread <= threadCount {
+    if thread != 1 { byte(44) }  // ,
+    for i in 0..<7 { byte(entryOpen[i]) }
+    emitDebugJsonDecimal(thread, byte)
+    byte(125)  // }
+    thread += 1
+  }
+  byte(93)  // ]
+}
+
+/// Escaped wire bytes of the canonical inventory document, or nil when the
+/// document cannot cross as one untorn packet. The `}` of every entry is a
+/// protocol escape pair on the wire, and the whole reply — frame, checksum
+/// and all — must fit the fixed output storage: the packet has no paging
+/// form, so a machine whose inventory cannot fit must never advertise or
+/// answer it. The slack covers framing exactly as the stop-reply fit does.
+func debugThreadsInfoWireBytes(threadCount: UInt64) -> UInt64? {
+  guard validDebugThreadList(threadCount: threadCount) else { return nil }
+  var bytes: UInt64 = 0
+  walkDebugThreadsInfo(threadCount: threadCount) { byte in
+    if byte == 36 || byte == 35 || byte == 125 || byte == 42 {  // $ # } *
+      bytes &+= 2
+    } else {
+      bytes &+= 1
+    }
+  }
+  return bytes + 128 <= DebugOutputBuffer.capacity ? bytes : nil
+}
+
+/// Reply to `jThreadsInfo` with the whole canonical inventory in one frame.
+/// The document is regenerated deterministically inside the frame; processors
+/// are stopped while it is emitted, so the count cannot change halfway.
+func replyThreadsInfo(threadCount: UInt64, _ send: (UInt8) -> Void) -> Bool {
+  guard debugThreadsInfoWireBytes(threadCount: threadCount) != nil else { return false }
+  var out = Reply()
+  send(36)
+  walkDebugThreadsInfo(threadCount: threadCount) { byte in
+    replyEscapedByte(&out, byte, send)
+  }
+  out.finish(send)
+  return true
 }
 
 /// Reply to qOffsets with the load offsets the verified composition
@@ -436,6 +557,64 @@ func debugMemorySearch(
   return .notFound
 }
 
+/// One parsed `MultiMemRead` range. `next` is the index after the length
+/// field, where either the range-list comma or its terminating semicolon
+/// stands. Numeric overflow has already been rejected by `scanHex`.
+struct DebugMultiMemReadRange {
+  let address: UInt64
+  let length: UInt64
+  let next: UInt64
+  let valid: Bool
+}
+
+/// Parse one `address,length` pair beginning at `start`. The list terminator
+/// and separator are the caller's because either one may legally follow the
+/// length field.
+func scanMultiMemReadRange(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, start: UInt64
+) -> DebugMultiMemReadRange {
+  let address = scanHex(n, get, start)
+  guard address.valid, address.next < n, get(address.next) == 44 else {  // ,
+    return DebugMultiMemReadRange(address: 0, length: 0, next: start, valid: false)
+  }
+  let length = scanHex(n, get, address.next + 1)
+  guard length.valid else {
+    return DebugMultiMemReadRange(address: 0, length: 0, next: start, valid: false)
+  }
+  return DebugMultiMemReadRange(
+    address: address.value, length: length.value, next: length.next, valid: true)
+}
+
+/// Validate the complete range list before any memory access. At minimum
+/// width 1,019 pairs exactly fill the 4,096-byte input packet, so the fixed
+/// 1,024-range vector covers every wire-visible list rather than imposing an
+/// artificial refusal. The bound is nevertheless explicit so reply construction
+/// remains fixed-cost even if that input bound changes. Wrapping nonzero
+/// ranges are malformed even if memory would fail before the wrap; zero-length
+/// ranges touch no memory and impose no address constraint beyond being
+/// well-formed hexadecimal.
+func scanMultiMemReadRangeCount(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, start: UInt64
+) -> UInt64? {
+  var index = start
+  var count: UInt64 = 0
+  while true {
+    let range = scanMultiMemReadRange(n, get, start: index)
+    guard range.valid else { return nil }
+    count += 1
+    guard count <= 1024 else { return nil }
+    if range.length != 0 && range.length - 1 > UInt64.max - range.address { return nil }
+    guard range.next < n else { return nil }
+    let delimiter = get(range.next)
+    if delimiter == 59 {  // ;
+      guard range.next + 1 == n else { return nil }
+      return count
+    }
+    guard delimiter == 44 else { return nil }  // ,
+    index = range.next + 1
+  }
+}
+
 struct DebugThreadSuffix {
   let present: Bool
   let valid: Bool
@@ -677,6 +856,7 @@ public func handleDebugPacket(
   stepAll: () -> Bool,
   setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
   clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  hardwareWatchpointCount: UInt64? = nil,
   targetXmlBytes: UInt64 = 0,
   targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
   targetArchitecture: DebugTargetArchitecture? = nil,
@@ -747,7 +927,8 @@ public func handleDebugPacket(
       threadSuffix: threadRegisterByte != nil && setThreadRegisterByte != nil
         && threadCount >= 1 && threadCount <= 4096,
       listThreads: debugStopThreadListFits(threadCount),
-      threads: debugThreadListXmlBytes(threadCount: threadCount) != nil)
+      threads: debugThreadListXmlBytes(threadCount: threadCount) != nil,
+      threadsInfo: debugThreadsInfoWireBytes(threadCount: threadCount) != nil)
     return .replied
   }
   if n == 22 && packetStartsWith(n, get, "QThreadSuffixSupported") {
@@ -796,6 +977,36 @@ public func handleDebugPacket(
   }
   if n == 17 && packetStartsWith(n, get, "qGDBServerVersion") {
     replyGDBServerVersion(send)
+    return .replied
+  }
+  if n == 12 && packetStartsWith(n, get, "qProcessInfo") {
+    // LLDB asks for the debuggee's process facts on every attach. The
+    // machine is the debuggee, so the answer is the same exact architecture
+    // evidence as qHostInfo; a composition that cannot name its target has
+    // no process facts either, and the probe remains unsupported.
+    if let targetArchitecture {
+      replyProcessInfo(targetArchitecture, send)
+    } else {
+      finishSimpleReply(0, send)
+    }
+    return .replied
+  }
+  if n == 12 && packetStartsWith(n, get, "jThreadsInfo") {
+    // LLDB's one-packet thread inventory. The reply is emitted only when
+    // the exact escaped document for this machine's processor count fits
+    // the fixed output storage; otherwise the packet is unsupported and the
+    // debugger's qfThreadInfo walk remains the exact inventory path.
+    if replyThreadsInfo(threadCount: threadCount, send) {
+      return .replied
+    }
+    finishSimpleReply(0, send)
+    return .replied
+  }
+  if n == 15 && packetStartsWith(n, get, "vMustReplyEmpty") {
+    // LLDB's empty-reply probe. The correct answer is exactly the empty
+    // reply, which confirms that unsupported packets are answered rather
+    // than left to time out the connection. The probe mutates nothing.
+    finishSimpleReply(0, send)
     return .replied
   }
   if n >= 17 && packetStartsWith(n, get, "qIsAddressTagged:") {
@@ -880,6 +1091,100 @@ public func handleDebugPacket(
     out.finish(send)
     return .replied
   }
+  if n >= 18 && packetStartsWith(n, get, "QSaveRegisterState") {
+    // LLDB's register-save extension. The reply is the nonzero save id in
+    // decimal, not an OK acknowledgement. In thread-suffix mode the suffix
+    // is mandatory exactly as it is for g/G/p/P; without negotiation the
+    // already selected frame is the target. Saving is atomic at session
+    // granularity: either every frame byte was captured into one of the
+    // four fixed slots and the id is born, or no active save appears.
+    var explicitThread: UInt64? = nil
+    if session.threadSuffixEnabled {
+      let suffix = scanThreadSuffix(n, get, start: 18, threadCount: threadCount)
+      guard suffix.present, suffix.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      explicitThread = suffix.thread
+    } else if n != 18 {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    guard registerBytes != 0, registerBytes <= 1024,
+      explicitThread == nil || (threadRegisterByte != nil && setThreadRegisterByte != nil),
+      explicitThread != nil || (currentThread >= 1 && currentThread <= threadCount)
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let thread = explicitThread ?? currentThread
+    let readSaveByte: (UInt64) -> UInt8? = { offset in
+      if explicitThread != nil, let threadRegisterByte {
+        return threadRegisterByte(thread, offset)
+      }
+      return getRegisterByte(offset)
+    }
+    guard let id = session.saveRegisters(
+      thread: thread, byteCount: registerBytes, readByte: readSaveByte)
+    else {
+      finishSimpleReply(
+        2, send, errorDetail: "register save failed",
+        errorStrings: session.errorStringsEnabled)
+      return .replied
+    }
+    var out = Reply()
+    send(36)
+    replyDecimalNumber(&out, UInt64(id), send)
+    out.finish(send)
+    return .replied
+  }
+  if n >= 22 && packetStartsWith(n, get, "QRestoreRegisterState:") {
+    // QRestoreRegisterState:<decimal-id>. A save is processor-owned because
+    // its bytes are exact evidence of one captured frame. Restoring through
+    // another processor is refused without consuming the save; consuming
+    // happens only after the target accepts every byte, so an integration
+    // failure cannot both partially mutate the machine and destroy the
+    // evidence that would complete the restore.
+    let saveID = scanDecimal32(n, get, 22)
+    var explicitThread: UInt64? = nil
+    if session.threadSuffixEnabled {
+      guard saveID.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let suffix = scanThreadSuffix(n, get, start: saveID.next, threadCount: threadCount)
+      guard suffix.present, suffix.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      explicitThread = suffix.thread
+    } else {
+      guard saveID.valid, saveID.next == n else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+    }
+    guard saveID.value != 0, saveID.value <= UInt64(UInt32.max),
+      explicitThread == nil || (threadRegisterByte != nil && setThreadRegisterByte != nil),
+      explicitThread != nil || (currentThread >= 1 && currentThread <= threadCount)
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let thread = explicitThread ?? currentThread
+    let writeSaveByte: (UInt64, UInt8) -> Bool = { offset, byte in
+      if explicitThread != nil, let setThreadRegisterByte {
+        return setThreadRegisterByte(thread, offset, byte)
+      }
+      return setRegisterByte(offset, byte)
+    }
+    let restored = session.restoreRegisters(
+      id: UInt32(saveID.value), thread: thread, writeByte: writeSaveByte)
+    finishSimpleReply(
+      restored ? 1 : 2, send, errorDetail: "register restore failed",
+      errorStrings: session.errorStringsEnabled)
+    return .replied
+  }
   if n >= 17 && packetStartsWith(n, get, "qThreadExtraInfo,") {
     // qThreadExtraInfo,<thread-id>. The information is inherently about one
     // processor, so the protocol's any-thread zero and all-thread negative
@@ -919,6 +1224,36 @@ public func handleDebugPacket(
       cause: session.stopCause,
       thread: session.stopReportThread(currentThread: currentThread, threadCount: threadCount),
       command: command, threadCount: threadCount, selectedThread: currentThread, send)
+    return .replied
+  }
+  if n >= 22 && packetStartsWith(n, get, "qWatchpointSupportInfo") {
+    // LLDB first probes the packet without its colon and then asks the exact
+    // capability as `qWatchpointSupportInfo:`. The number is decimal and is
+    // composition evidence: the breakpoint closures can report only whether
+    // one insertion succeeded, never how many simultaneous watchpoint
+    // registrations the machine owns. Without positive count evidence the
+    // capability query is unsupported rather than zero being invented.
+    if n == 22 {
+      finishSimpleReply(1, send)
+      return .replied
+    }
+    guard n == 23, get(22) == 58 else {  // exactly the trailing ':'
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    guard let hardwareWatchpointCount else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    var out = Reply()
+    send(36)
+    out.byte(110, send)  // n
+    out.byte(117, send)  // u
+    out.byte(109, send)  // m
+    out.byte(58, send)   // :
+    replyDecimalNumber(&out, hardwareWatchpointCount, send)
+    out.byte(59, send)   // ;
+    out.finish(send)
     return .replied
   }
   if n > 13 && packetStartsWith(n, get, "qRegisterInfo") {
@@ -1216,6 +1551,14 @@ public func handleDebugPacket(
       threadProgramCounter: threadProgramCounter, send)
     return .replied
   }
+  if n == 19 && packetStartsWith(n, get, "QEnableErrorStrings") {
+    // LLDB explicitly permits later errors to remain plain numeric replies.
+    // The flag therefore only licenses detail where a handler knows an exact
+    // stable cause; it never makes a different operation succeed.
+    session.errorStringsEnabled = true
+    finishSimpleReply(1, send)
+    return .replied
+  }
   if n == 9 && command == 113 && get(1) == 65 && get(2) == 116 && get(3) == 116
     && get(4) == 97 && get(5) == 99 && get(6) == 104 && get(7) == 101
     && get(8) == 100
@@ -1471,7 +1814,9 @@ public func handleDebugPacket(
     // themselves rather than as hexadecimal text or wire punctuation.
     let address = scanHex(n, get, 15)
     guard address.valid, address.next < n, get(address.next) == 59 else {  // ;
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "malformed memory search packet",
+        errorStrings: session.errorStringsEnabled)
       return .replied
     }
     let length = scanHex(n, get, address.next + 1)
@@ -1480,7 +1825,9 @@ public func handleDebugPacket(
       length.value == 0
         || length.value - 1 <= 0xffff_ffff_ffff_ffff - address.value
     else {
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "malformed memory search packet",
+        errorStrings: session.errorStringsEnabled)
       return .replied
     }
     let patternStart = length.next + 1
@@ -1501,7 +1848,9 @@ public func handleDebugPacket(
       replyHexNumber(&out, found, send)
       out.finish(send)
     case .inaccessible:
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "memory read failed",
+        errorStrings: session.errorStringsEnabled)
     }
     return .replied
   }
@@ -1519,7 +1868,9 @@ public func handleDebugPacket(
     guard let crc = debugMemoryCRC32(
       address: address.value, length: length.value, readMemory: readMemory)
     else {
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "memory read failed",
+        errorStrings: session.errorStringsEnabled)
       return .replied
     }
     var out = Reply()
@@ -1541,7 +1892,9 @@ public func handleDebugPacket(
       || length.next >= n || get(length.next) != 58  // :
       || n != length.next + 1 + length.value
     {
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "malformed memory write packet",
+        errorStrings: session.errorStringsEnabled)
       return .replied
     }
     let data = length.next + 1
@@ -1553,7 +1906,9 @@ public func handleDebugPacket(
       // of this range cannot be patched; refusing here changes no byte of
       // the machine, where writing until the first failure would leave a
       // mutated prefix behind an error reply.
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "memory is not writable",
+        errorStrings: session.errorStringsEnabled)
       return .replied
     }
     var offset: UInt64 = 0
@@ -1562,7 +1917,70 @@ public func handleDebugPacket(
       if !writeMemory(address.value + offset, get(data + offset)) { wrote = false }
       offset += 1
     }
-    finishSimpleReply(wrote ? 1 : 2, send)
+    finishSimpleReply(
+      wrote ? 1 : 2, send, errorDetail: "memory write failed",
+      errorStrings: session.errorStringsEnabled)
+    return .replied
+  }
+  if n >= 20 && packetStartsWith(n, get, "MultiMemRead:ranges:") {
+    // MultiMemRead:ranges:address,length,...; — LLDB's batched memory-read
+    // form. Unlike `m`, an inaccessible byte truncates only its own range at
+    // a prefix and later ranges remain independent evidence. The complete
+    // wire list is validated before the first access, then every byte is
+    // snapshotted before `$`: the emitted length vector and binary payload
+    // describe one stopped-machine state, never memory reread after framing.
+    // The 1,024-byte total is the same fixed response snapshot discipline as
+    // `m` and `x`; a longer request is the partial prefix the extension
+    // explicitly permits, while ranges after the exhausted byte budget receive
+    // length zero without speculative memory access.
+    guard let rangeCount = scanMultiMemReadRangeCount(n, get, start: 20) else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    var lengths = InlineArray<1024, UInt16>(repeating: 0)
+    var snapshot = InlineArray<1024, UInt8>(repeating: 0)
+    var index: UInt64 = 20
+    var rangeIndex: UInt64 = 0
+    var snapshotBytes: UInt64 = 0
+    while rangeIndex < rangeCount {
+      let range = scanMultiMemReadRange(n, get, start: index)
+      // Validation above has already proved the whole list's shape. A range
+      // that no longer parses is unreachable while packet storage is exact;
+      // failing closed here keeps that invariant explicit without emitting a
+      // partial response.
+      guard range.valid else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let remaining = 1024 - snapshotBytes
+      let offered = range.length < remaining ? range.length : remaining
+      var read: UInt64 = 0
+      while read < offered {
+        guard let byte = readMemory(range.address + read) else { break }
+        snapshot[Int(snapshotBytes + read)] = byte
+        read += 1
+      }
+      lengths[Int(rangeIndex)] = UInt16(read)
+      snapshotBytes += read
+      index = range.next + 1
+      rangeIndex += 1
+    }
+
+    var out = Reply()
+    send(36)
+    rangeIndex = 0
+    while rangeIndex < rangeCount {
+      if rangeIndex != 0 { out.byte(44, send) }  // ,
+      replyHexNumber(&out, UInt64(lengths[Int(rangeIndex)]), send)
+      rangeIndex += 1
+    }
+    out.byte(59, send)  // ;
+    index = 0
+    while index < snapshotBytes {
+      replyEscapedByte(&out, snapshot[Int(index)], send)
+      index += 1
+    }
+    out.finish(send)
     return .replied
   }
   if command == 109 || command == 77 || command == 120 {  // m, M or x
@@ -1590,7 +2008,9 @@ public func handleDebugPacket(
       var offset: UInt64 = 0
       while offset < length.value {
         guard let byte = readMemory(address.value + offset) else {
-          finishSimpleReply(2, send)
+          finishSimpleReply(
+            2, send, errorDetail: "memory read failed",
+            errorStrings: session.errorStringsEnabled)
           return .replied
         }
         chunk[Int(offset)] = byte
@@ -1625,7 +2045,9 @@ public func handleDebugPacket(
       regionCount: memoryMapRegionCount, region: memoryMapRegion,
       address: address.value, length: length.value)
     {
-      finishSimpleReply(2, send)
+      finishSimpleReply(
+        2, send, errorDetail: "memory is not writable",
+        errorStrings: session.errorStringsEnabled)
       return .replied
     }
     var offset: UInt64 = 0
@@ -1647,7 +2069,9 @@ public func handleDebugPacket(
       if !writeMemory(address.value + offset, byte) { wrote = false }
       offset += 1
     }
-    finishSimpleReply(wrote ? 1 : 2, send)
+    finishSimpleReply(
+      wrote ? 1 : 2, send, errorDetail: "memory write failed",
+      errorStrings: session.errorStringsEnabled)
     return .replied
   }
   if command == 90 || command == 122 {  // Z or z
@@ -1656,7 +2080,7 @@ public func handleDebugPacket(
     // architecture composition owns the meaning and support of kind (the
     // software-breakpoint encoding or watchpoint length) and applies one
     // operation atomically while every CPU is stopped.
-    if n < 7 || get(1) < 48 || get(1) > 52 || get(2) != 44 {  // 0...4, comma
+    if n < 6 || get(1) < 48 || get(1) > 52 || get(2) != 44 {  // 0...4, comma
       finishSimpleReply(0, send)
       return .replied
     }
@@ -1694,7 +2118,9 @@ public func handleDebugPacket(
       command == 90
       ? setBreakpoint(type, address.value, kind.value)
       : clearBreakpoint(type, address.value, kind.value)
-    finishSimpleReply(changed ? 1 : 2, send)
+    finishSimpleReply(
+      changed ? 1 : 2, send, errorDetail: "breakpoint operation failed",
+      errorStrings: session.errorStringsEnabled)
     return .replied
   }
   if command == 118 && n >= 5 && get(1) == 67 && get(2) == 111 && get(3) == 110

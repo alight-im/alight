@@ -834,7 +834,7 @@ func protectedLifetime<Port: ProtectedMemoryPort>(
   _ report: inout Report, _ suite: StaticString, port: Port, run: UInt64,
   pinned: inout Pinned, refused: (UInt64) -> Bool,
   direct: StaticString, recorded: StaticString, executable: StaticString,
-  entitled: StaticString, after: StaticString, removed: StaticString
+  entitled: StaticString, overlap: StaticString, after: StaticString, removed: StaticString
 ) {
   let pages = Int(Machine.pageBytes) / 8
   resetObservations()
@@ -879,7 +879,7 @@ func protectedLifetime<Port: ProtectedMemoryPort>(
   if case .installed(let installed) = data.installProcessSecurityState(
     owner: 9, signed: KernelEntitlements(mask: 0xff), jobCeiling: 0x0f,
     handleTable: ProtectedHandleTableRootShape(
-      storageBase: Place.spare, capacity: 8, salt: 0x5a, initialLimit: 6))
+      storageBase: Place.spare, storageByteCount: 64, capacity: 8, salt: 0x5a, initialLimit: 6))
   {
     slot = installed
   }
@@ -897,6 +897,23 @@ func protectedLifetime<Port: ProtectedMemoryPort>(
       && slot.map { data.handleTableRoot(slot: $0, owner: 9)?.capacity == 8 } == true
       && data.createResource(kind: 1, object: 77, rights: 0x3) == .written
       && data.resourceRights(kind: 1, object: 77) == 0x3)
+  // A root may never name the protected run or the protected-data control
+  // memory as ordinary table storage. Both refusals are exact and happen
+  // before any write, so the live root of the slot is undisturbed.
+  let stateBase = UInt64(UInt(bitPattern: UnsafeRawPointer(state)))
+  let overlapsRun = ProtectedHandleTableRootShape(
+    storageBase: run, storageByteCount: 64, capacity: 8, salt: 0x5a, initialLimit: 6)
+  let overlapsControl = ProtectedHandleTableRootShape(
+    storageBase: stateBase, storageByteCount: 64, capacity: 8, salt: 0x5a, initialLimit: 6)
+  report.check(
+    suite, overlap, "refused",
+    slot.map {
+      data.installHandleTableRoot(slot: $0, owner: 9, storage: overlapsRun)
+        == .storageOverlapsProtectedRun
+        && data.installHandleTableRoot(slot: $0, owner: 9, storage: overlapsControl)
+          == .storageOverlapsControlMemory
+        && data.handleTableRoot(slot: $0, owner: 9)?.capacity == 8
+    } == true)
   // Nothing the stores opened is left: the kernel's own store is refused
   // in each page, the records are unchanged and interrupts are as before.
   resetObservations()
@@ -958,7 +975,8 @@ func protectedData(_ report: inout Report) {
     &report, suite, port: port, run: Place.protected, pinned: &pinned,
     refused: { Machine.accessRefused(write: true, at: $0) },
     direct: "direct-store", recorded: "alias-image-record", executable: "alias-execution-mark",
-    entitled: "alias-other-pages", after: "direct-store-after-alias",
+    entitled: "alias-other-pages", overlap: "alias-overlap-refused",
+    after: "direct-store-after-alias",
     removed: "alias-removal")
   // The alias is gone with the last store.
   resetObservations()
@@ -1008,6 +1026,7 @@ func protectedData(_ report: inout Report) {
     refused: { Machine.keyRefused(at: $0) },
     direct: "keyed-direct-store", recorded: "key-image-record",
     executable: "key-execution-mark", entitled: "key-other-pages",
+    overlap: "key-overlap-refused",
     after: "direct-store-after-key", removed: "key-removal")
   // The key is closed again on this CPU, and no translation was edited.
   report.check(
@@ -1038,6 +1057,7 @@ func protectedData(_ report: inout Report) {
     refused: { Machine.accessRefused(write: true, at: $0) },
     direct: "overlay-direct-store", recorded: "overlay-image-record",
     executable: "overlay-execution-mark", entitled: "overlay-other-pages",
+    overlap: "overlay-overlap-refused",
     after: "direct-store-after-overlay", removed: "overlay-removal")
   #endif
 }

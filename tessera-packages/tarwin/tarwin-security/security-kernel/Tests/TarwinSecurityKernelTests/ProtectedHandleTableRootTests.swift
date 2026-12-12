@@ -15,7 +15,8 @@ final class ProtectedHandleTableRootTests: XCTestCase {
     capacity: Int = 8, salt: UInt8 = 0x5A, limit: Int = 6
   ) -> ProtectedHandleTableRootShape {
     ProtectedHandleTableRootShape(
-      storageBase: base, capacity: capacity, salt: salt, initialLimit: limit)
+      storageBase: base, storageByteCount: capacity * 8, capacity: capacity, salt: salt,
+      initialLimit: limit)
   }
 
   private func occupiedMutation(
@@ -174,22 +175,48 @@ final class ProtectedHandleTableRootTests: XCTestCase {
         data.installHandleTableRoot(
           slot: 1, owner: owner,
           storage: ProtectedHandleTableRootShape(
-            storageBase: 0, capacity: 8, salt: 0, initialLimit: 8)), .invalid)
+            storageBase: 0, storageByteCount: 64, capacity: 8, salt: 0, initialLimit: 8)),
+        .invalid)
       XCTAssertEqual(
         data.installHandleTableRoot(
           slot: 1, owner: owner,
           storage: ProtectedHandleTableRootShape(
-            storageBase: base + 1, capacity: 8, salt: 0, initialLimit: 8)), .invalid)
+            storageBase: base + 1, storageByteCount: 64, capacity: 8, salt: 0, initialLimit: 8)),
+        .invalid)
       XCTAssertEqual(
         data.installHandleTableRoot(
           slot: 1, owner: owner,
           storage: ProtectedHandleTableRootShape(
-            storageBase: base, capacity: 0, salt: 0, initialLimit: 0)), .invalid)
+            storageBase: base, storageByteCount: 0, capacity: 0, salt: 0, initialLimit: 0)),
+        .invalid)
       XCTAssertEqual(
         data.installHandleTableRoot(
           slot: 1, owner: owner,
           storage: ProtectedHandleTableRootShape(
-            storageBase: base, capacity: 8, salt: 0, initialLimit: 9)), .invalid)
+            storageBase: base, storageByteCount: 64, capacity: 8, salt: 0, initialLimit: 9)),
+        .invalid)
+      // A byte extent below one word per entry, an unaligned extent or an
+      // interval that leaves the address space is malformed input, proved
+      // before any write exactly like the static shape refusals above.
+      XCTAssertEqual(
+        data.installHandleTableRoot(
+          slot: 1, owner: owner,
+          storage: ProtectedHandleTableRootShape(
+            storageBase: base, storageByteCount: 56, capacity: 8, salt: 0, initialLimit: 8)),
+        .invalid)
+      XCTAssertEqual(
+        data.installHandleTableRoot(
+          slot: 1, owner: owner,
+          storage: ProtectedHandleTableRootShape(
+            storageBase: base, storageByteCount: 68, capacity: 8, salt: 0, initialLimit: 8)),
+        .invalid)
+      XCTAssertEqual(
+        data.installHandleTableRoot(
+          slot: 1, owner: owner,
+          storage: ProtectedHandleTableRootShape(
+            storageBase: UInt64.max - 32, storageByteCount: 64, capacity: 8, salt: 0,
+            initialLimit: 8)),
+        .invalid)
       XCTAssertNil(data.handleTableRoot(slot: 1, owner: owner))
 
       XCTAssertEqual(
@@ -276,7 +303,7 @@ final class ProtectedHandleTableRootTests: XCTestCase {
         data.installProcessSecurityState(
           owner: owner + 1, signed: KernelEntitlements(mask: 1), jobCeiling: 1,
           handleTable: ProtectedHandleTableRootShape(
-            storageBase: 0, capacity: 8, salt: 0, initialLimit: 8)),
+            storageBase: 0, storageByteCount: 64, capacity: 8, salt: 0, initialLimit: 8)),
         .invalidHandleTable)
       XCTAssertEqual(data.liveProcessCount, 1)
 
@@ -312,5 +339,113 @@ final class ProtectedHandleTableRootTests: XCTestCase {
       XCTAssertEqual(data.liveProcessCount, 1)
     }
     XCTAssertEqual(fixture.port.refusedStores, 0)
+  }
+
+  /// Section 25.2 memory shape: the storage a root names is ordinary
+  /// pinned memory, proved disjoint from the protected run and every byte
+  /// of protected-data control memory before the first write. Either
+  /// overlap is a write-nothing refusal, and in the composed installation
+  /// it consumes no entitlement slot.
+  func testStorageOverlappingProtectedMemoryIsRefusedBeforeAnyWrite() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let (port, data) = (fixture.port, fixture.data)
+    try fixture.port.run(cpu: 0) {
+      XCTAssertEqual(installEntitlement(in: data, owner: owner), 1)
+      let run = try XCTUnwrap(port.protectedRunBytes)
+      let runBase = UInt64(UInt(bitPattern: run.baseAddress))
+      let runEnd = runBase + UInt64(run.count)
+
+      // Storage anywhere inside the protected run, or straddling either
+      // edge of it, names bytes the gated writer owns.
+      for base2 in [runBase, runBase + 4096, runEnd - 64, runEnd - 8] {
+        let overlapping = ProtectedHandleTableRootShape(
+          storageBase: base2, storageByteCount: 64, capacity: 8, salt: 0x5A, initialLimit: 6)
+        XCTAssertEqual(
+          data.installHandleTableRoot(slot: 1, owner: owner, storage: overlapping),
+          .storageOverlapsProtectedRun)
+        XCTAssertEqual(
+          data.installProcessSecurityState(
+            owner: owner + 1, signed: KernelEntitlements(mask: 0), jobCeiling: 0,
+            handleTable: overlapping),
+          .storageOverlapsProtectedRun)
+      }
+      XCTAssertNil(data.handleTableRoot(slot: 1, owner: owner))
+      XCTAssertEqual(data.liveProcessCount, 1)
+
+      // Protected-data control memory is equally condemned: the lock state,
+      // the per-CPU writers and the slot-chain backing are pinned mutable
+      // evidence ordinary cell writes must never reach.
+      for condemned in fixture.controlMemoryBases {
+        let overlapping = ProtectedHandleTableRootShape(
+          storageBase: condemned, storageByteCount: 64, capacity: 8, salt: 0x5A,
+          initialLimit: 6)
+        XCTAssertEqual(
+          data.installHandleTableRoot(slot: 1, owner: owner, storage: overlapping),
+          .storageOverlapsControlMemory)
+        XCTAssertEqual(
+          data.installProcessSecurityState(
+            owner: owner + 1, signed: KernelEntitlements(mask: 0), jobCeiling: 0,
+            handleTable: overlapping),
+          .storageOverlapsControlMemory)
+      }
+      XCTAssertNil(data.handleTableRoot(slot: 1, owner: owner))
+      XCTAssertEqual(data.liveProcessCount, 1)
+
+      // Ordinary storage adjacent to either side of the protected run is
+      // exactly the admitted shape: the proof is an interval comparison,
+      // not a conservative exclusion zone.
+      for adjacentBase in [runBase - 64, runEnd] {
+        let adjacent = ProtectedHandleTableRootShape(
+          storageBase: adjacentBase, storageByteCount: 64, capacity: 8, salt: 0x5A,
+          initialLimit: 6)
+        XCTAssertEqual(
+          data.installHandleTableRoot(slot: 1, owner: owner, storage: adjacent), .written)
+        XCTAssertEqual(
+          try XCTUnwrap(data.handleTableRoot(slot: 1, owner: owner)).storageBase, adjacentBase)
+        XCTAssertEqual(data.removeHandleTableRoot(slot: 1, owner: owner), .written)
+      }
+      XCTAssertEqual(fixture.port.refusedStores, 0)
+    }
+  }
+
+  /// A port that cannot prove its protected run's byte interval makes the
+  /// storage memory-shape proof impossible: installation fails closed with
+  /// the exact unprovable case and writes nothing, rather than guessing
+  /// whether the named storage aliases protected memory.
+  func testUnprovableProtectedRunFailsInstallationClosed() throws {
+    let model = ModelPort(cpuCount: 1, pageWordCount: 512, pageCount: 8)
+    let port = RunlessPort(base: model)
+    let state: UnsafeMutablePointer<ProtectedDataState> = .allocate(capacity: 1)
+    let imageLinks: UnsafeMutableBufferPointer<UInt32> = .allocate(capacity: 5)
+    let processLinks: UnsafeMutableBufferPointer<UInt32> = .allocate(capacity: 5)
+    let writers: UnsafeMutableBufferPointer<GatedWriter> = .allocate(capacity: 1)
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      imageLinks.deallocate()
+      processLinks.deallocate()
+      writers.deallocate()
+    }
+    let data = try XCTUnwrap(
+      KernelProtectedData(
+        port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
+        processLinks: processLinks, writers: writers))
+    model.run(cpu: 0) {
+      guard
+        case .installed(let slot) = data.installEntitlements(
+          owner: owner, signed: KernelEntitlements(mask: 0), jobCeiling: 0)
+      else { return XCTFail("entitlement record was not installed") }
+      XCTAssertEqual(
+        data.installHandleTableRoot(slot: slot, owner: owner, storage: shape()),
+        .protectedRunUnprovable)
+      XCTAssertEqual(
+        data.installProcessSecurityState(
+          owner: owner + 1, signed: KernelEntitlements(mask: 0), jobCeiling: 0,
+          handleTable: shape()),
+        .protectedRunUnprovable)
+      XCTAssertNil(data.handleTableRoot(slot: slot, owner: owner))
+      XCTAssertEqual(data.liveProcessCount, 1)
+      XCTAssertEqual(model.refusedStores, 0)
+    }
   }
 }

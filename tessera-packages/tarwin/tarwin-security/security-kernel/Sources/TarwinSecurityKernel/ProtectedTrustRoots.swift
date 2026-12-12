@@ -13,10 +13,15 @@ import TarwinSecurity
 // bytes. Enrollment writes a complete record in descending word order, so
 // the header that makes it live is last, then links it at the head of its
 // bucket. Withdrawal unlinks it first and clears the header before the rest
-// of the record, preserving only the slot generation. A positive reader then
-// revalidates that exact generation and metadata after the byte comparison,
-// so it sees the root before or after one of those transitions, never a
-// partial certificate or a later same-slot root mistaken for the first.
+// of the record, preserving only the slot generation. Those visibility
+// edges are explicit memory-ordering edges: release fences publish complete
+// records and bucket links, acquire fences order dependent record reads,
+// and sequential-consistency fences keep withdrawal and validation rereads
+// on opposite sides of the operations they authenticate. A positive reader
+// then revalidates that exact generation and metadata after the byte
+// comparison, so it sees the root before or after one of those transitions,
+// never a partial certificate or a later same-slot root mistaken for the
+// first.
 
 /// One boot-carried image trust root: immutable DER bytes and the signer
 /// class they enroll. The buffer is evidence read by the boot boundary; it
@@ -225,6 +230,10 @@ extension KernelProtectedData {
     else { return .corrupt }
     let head = trustRootPages.load(first)
     if head == 0 { return .empty }
+    // A live header publishes every metadata and certificate word written
+    // before it. Do not let those reads move ahead of the header load on a
+    // weakly ordered architecture.
+    kernelMemoryFenceAcquire()
     guard UInt8(truncatingIfNeeded: head) == 1,
       let role = trustRole(forByte: UInt8(truncatingIfNeeded: head >> 8)),
       head >> 16 & 0xFFFF == 0
@@ -283,6 +292,9 @@ extension KernelProtectedData {
     else { return nil }
     let hash = trustRootHash(certificate)
     var encoded = trustRootPages.load(trustLayout.bucketWord(forHash: hash))
+    // The bucket head is the publication edge of a complete enrollment. Its
+    // acquire half must precede the record reads the link leads to.
+    kernelMemoryFenceAcquire()
     var steps = 0
     while encoded != 0, steps < trustLayout.rootCapacity {
       guard encoded <= UInt64(trustLayout.rootCapacity) else { return nil }
@@ -298,7 +310,10 @@ extension KernelProtectedData {
         // comparison did not span withdrawal or a withdrawal/re-enrollment
         // ABA in the same slot; if it did, this answer is no evidence and
         // lookup fails closed rather than returning bytes cleared or replaced
-        // underneath it.
+        // underneath it. The validation reread itself must remain after the
+        // comparison it authenticates; otherwise a weakly ordered processor
+        // could prove the old generation before reading replacement bytes.
+        kernelMemoryFenceSeqCst()
         guard case .enrolled(let still) = trustSlotState(slot), still == record
         else { return nil }
         return record.role
@@ -373,6 +388,12 @@ extension KernelProtectedData {
             let value = trustRecordWord(
               word - first, certificate: certificate, hash: hash, role: role,
               generation: generation, chain: chain)
+            if word == first {
+              // The header is the live edge. Every certificate, hash,
+              // generation and chain word written above must be visible
+              // before it can be observed.
+              kernelMemoryFenceRelease()
+            }
             if !trustRootPages.store(word, value) { return false }
             if word == start { break }
             word -= 1
@@ -410,6 +431,11 @@ extension KernelProtectedData {
           while word <= batchEnd {
             let value = word == first + 2 ? generation : UInt64(0)
             if !trustRootPages.store(word, value) { return false }
+            if word == first {
+              // Clearing the header is withdrawal of authority. Erasure of
+              // the certificate and chain words must not move ahead of it.
+              kernelMemoryFenceSeqCst()
+            }
             word += 1
           }
           return true
@@ -494,6 +520,9 @@ extension KernelProtectedData {
         writer: &writer, first: first, certificate: certificate,
         hash: hash, role: role, generation: generation + 1, chain: head)
       guard outcome == .written else { return .storeFailed(outcome) }
+      // Linking the bucket publishes the complete record. Keep every record
+      // store before this visibility edge on weakly ordered memory.
+      kernelMemoryFenceRelease()
       outcome = writeProtectedTrustWord(
         writer: &writer, word: bucket, value: UInt64(target + 1))
       guard outcome == .written else { return .storeFailed(outcome) }
@@ -573,6 +602,9 @@ extension KernelProtectedData {
           var outcome = writeProtectedTrustWord(
             writer: &writer, word: unlinkWord, value: next)
           guard outcome == .written else { return .storeFailed(outcome) }
+          // The unlink is withdrawal's visibility edge. Record erasure may
+          // not become visible ahead of it on a weakly ordered machine.
+          kernelMemoryFenceSeqCst()
           guard let targetFirst = trustLayout.firstWord(ofSlot: target)
           else { return .corruptStore }
           outcome = clearProtectedTrustRecord(

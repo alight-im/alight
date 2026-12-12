@@ -1,0 +1,356 @@
+import TarwinSync
+import TarwinSyncAdvanced
+
+/// Current-thread blocking forms of the hosted exactly-once cell, condition
+/// variable, phase barrier and work group.
+///
+/// Every operation resolves the kernel-thread identity from the machine's
+/// own host-thread-lifetime binding at entry, exactly as the sleeping-lock
+/// forms do, so the exact identity a park, a wake match or a cancellation
+/// carries can never disagree with the binding the calling execution context
+/// actually owns. Nil means the calling host thread has no live machine
+/// binding; in that case the form answers before touching primitive state.
+///
+/// The identity is a snapshot taken once per operation: a concurrent unbind
+/// cannot redirect an admission already in flight, and the machine's own
+/// table-presence rule already refuses unbinding while the thread it names
+/// is present in a parking table. Direct primitive use with explicit thread
+/// identifiers remains possible beside these forms, exactly as direct
+/// primitive use remains beside every other hosted binding convenience.
+extension HostedOnce {
+  /// Begin initialization through the calling thread's machine binding,
+  /// sleeping behind the current executor when needed. Completion and
+  /// execution handoff remain the primitive's grant edges; only the thread
+  /// identity is supplied by the binding.
+  public func beginCurrentThreadBlocking(
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingOnceEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return once.beginBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `beginCurrentThreadBlocking`. Masking and
+  /// restoration wrap exactly the once state-gate critical sections of
+  /// admission and post-park cancellation resolution; the scheduler park
+  /// itself remains outside the mask.
+  public func beginCurrentThreadBlockingInterrupts(
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingOnceEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return once.beginBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Publish completion through the calling thread's machine binding,
+  /// routing every frozen wake to the machine. The executor identity check
+  /// remains the primitive's; the binding supplies the exact identity the
+  /// executor was admitted under.
+  public func finishCurrentThreadBlocking(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine
+  ) -> OnceFinishResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return once.finishBlocking(thread: thread, pause: pause, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `finishCurrentThreadBlocking`.
+  public func finishCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> OnceFinishResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return once.finishBlockingInterrupts(
+      thread: thread, pause: pause, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Abandon a retryable attempt through the calling thread's machine
+  /// binding. If this hands execution to a waiter, the machine publishes the
+  /// returned wake evidence for that exact thread, unchanged from the
+  /// primitive composition.
+  public func abandonCurrentThreadBlocking(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine
+  ) -> OnceAbandonResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return once.abandonBlocking(thread: thread, pause: pause, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `abandonCurrentThreadBlocking`.
+  public func abandonCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> OnceAbandonResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return once.abandonBlockingInterrupts(
+      thread: thread, pause: pause, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+}
+
+extension HostedCondition {
+  /// Queue-before-release condition wait through the calling thread's
+  /// machine binding. Mutex custody transfer, exact-ticket parking,
+  /// timeout/cancellation resolution and reacquisition are the primitive
+  /// composition's unchanged; only the thread identity is supplied by the
+  /// binding. The caller must enter with `mutex` owned by the calling
+  /// thread, exactly as in the primitive contract.
+  public func waitCurrentThreadBlocking(
+    mutex: HostedMutex,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> ConditionWaitEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.waitBlocking(
+      mutex: mutex.mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `waitCurrentThreadBlocking`. Queue admission,
+  /// cancellation and mutex gate operations are individually masked; the
+  /// scheduler park and every adaptive spin remain outside the architecture
+  /// mask, exactly as in the primitive composition.
+  public func waitCurrentThreadBlockingInterrupts(
+    mutex: HostedMutex,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> ConditionWaitEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.waitBlockingInterrupts(
+      mutex: mutex.mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &boundary, mask: mask, restore: restore)
+  }
+
+  /// Blocking predicate wait through the calling thread's machine binding.
+  /// The predicate is evaluated only while the caller owns the mutex, and a
+  /// signalled wakeup that does not establish it waits again, exactly as in
+  /// the primitive composition.
+  public func waitCurrentThreadBlockingUntil(
+    mutex: HostedMutex,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    until predicate: () -> Bool
+  ) -> ConditionWaitEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.waitBlockingUntil(
+      mutex: mutex.mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &boundary, until: predicate)
+  }
+
+  /// Interrupt-safe form of `waitCurrentThreadBlockingUntil`. Predicate
+  /// evaluation stays outside every architecture mask because it is user
+  /// condition code, not primitive gate surgery.
+  public func waitCurrentThreadBlockingUntilInterrupts(
+    mutex: HostedMutex,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    until predicate: () -> Bool
+  ) -> ConditionWaitEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.waitBlockingUntilInterrupts(
+      mutex: mutex.mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &boundary, mask: mask, restore: restore, until: predicate)
+  }
+
+  /// Mutex-validated signal through the calling thread's machine binding.
+  /// The ownership validation and exact FIFO wake are the primitive's; the
+  /// binding supplies the identity the validation is checked against.
+  public func signalCurrentThreadBlocking(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine
+  ) -> ConditionSignalResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.signalBlocking(
+      pause: pause, mutex: mutex.mutex, thread: thread, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `signalCurrentThreadBlocking`.
+  public func signalCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> ConditionSignalResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.signalBlockingInterrupts(
+      pause: pause, mutex: mutex.mutex, thread: thread, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+
+  /// Mutex-validated broadcast through the calling thread's machine
+  /// binding, waking every currently queued waiter in FIFO order.
+  public func broadcastCurrentThreadBlocking(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine
+  ) -> ConditionSignalResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.broadcastBlocking(
+      pause: pause, mutex: mutex.mutex, thread: thread, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `broadcastCurrentThreadBlocking`.
+  public func broadcastCurrentThreadBlockingInterrupts(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> ConditionSignalResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return condition.broadcastBlockingInterrupts(
+      pause: pause, mutex: mutex.mutex, thread: thread, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+}
+
+extension HostedPhaser {
+  /// Arrive-and-block through the calling thread's machine binding. Phase
+  /// completion, exact FIFO release publication and timeout/cancellation
+  /// resolution are the primitive composition's unchanged; only the thread
+  /// identity is supplied by the binding.
+  public func arriveCurrentThreadBlocking(
+    _ registration: PhaserRegistration,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingPhaserEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return phaser.arriveBlocking(
+      registration, thread: thread, context: context,
+      pause: pause, deadline: deadline, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `arriveCurrentThreadBlocking`. Masking and
+  /// restoration wrap only generation-gate critical sections; the scheduler
+  /// park itself remains unmasked thread-context work.
+  public func arriveCurrentThreadBlockingInterrupts(
+    _ registration: PhaserRegistration,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingPhaserEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return phaser.arriveBlockingInterrupts(
+      registration, thread: thread, context: context,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+}
+
+extension HostedWorkGroup {
+  /// Wait for the drain edge through the calling thread's machine binding.
+  /// The zero transition's exact ticket removal, FIFO release publication
+  /// and timeout/cancellation resolution are the primitive composition's
+  /// unchanged; only the thread identity is supplied by the binding.
+  public func waitCurrentThreadBlocking(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine
+  ) -> BlockingWorkGroupEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return group.waitBlocking(
+      thread: thread, context: context,
+      pause: pause, deadline: deadline, machine: &boundary)
+  }
+
+  /// Interrupt-safe form of `waitCurrentThreadBlocking`. The scheduler park
+  /// itself remains unmasked thread-context work.
+  public func waitCurrentThreadBlockingInterrupts(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> BlockingWorkGroupEnd? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return group.waitBlockingInterrupts(
+      thread: thread, context: context,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore)
+  }
+}

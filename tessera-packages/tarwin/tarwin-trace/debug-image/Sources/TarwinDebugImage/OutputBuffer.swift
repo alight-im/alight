@@ -1,8 +1,10 @@
 // §28.5 fixed debugger-output storage. A serial or network transport consumes
 // the bytes strictly in order; the storage is a ring only so consumed bytes
 // can be erased before their slots are reused. The capacity covers the largest
-// memory-read reply the stub can make (about twice its 1,024-byte packet
-// snapshot) plus protocol framing and a second small reply.
+// memory-read reply the stub can make: a conservative MultiMemRead upper bound
+// is 1,019 wire-visible ranges times three hexadecimal length digits, their
+// separators and at most 2,048 escaped snapshot bytes, plus protocol framing
+// and a second small reply.
 public struct DebugOutputBuffer: ~Copyable {
   public static let capacity: UInt64 = 8192
 

@@ -280,7 +280,8 @@ public struct ProtectedEntitlementTable: ~Copyable {
     slot: UInt32, owner: UInt64, pages: Pages
   ) -> (first: Int, record: EntitlementRecord)? {
     guard owner != 0, let first = firstWord(slot),
-      let record = EntitlementRecord(load: { pages.load(first + $0) }), record.owner == owner
+      let record = EntitlementRecord(load: { pages.load(first + $0) }),
+      record.owner == owner
     else { return nil }
     return (first, record)
   }
@@ -452,9 +453,13 @@ public struct ProtectedResourceDirectory: Sendable {
     return record
   }
 
-  /// Whether the kernel finished making resources.
+  /// Whether the kernel finished making resources. The seal is a
+  /// publication edge: a reader that uses it as boot-complete evidence must
+  /// not have the resource records it authenticates reordered ahead of it.
   public func isSealed<Pages: ProtectedRecordPages>(pages: Pages) -> Bool {
-    pages.load(0) != 0
+    let sealed = pages.load(0) != 0
+    if sealed { protectedMemoryFenceAcquire() }
+    return sealed
   }
 
   /// The object recorded as the resource of `kind`, or zero when there is

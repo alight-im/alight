@@ -915,6 +915,7 @@ private final class NetworkTransportRig {
   var scratch = DebugPacketScratch()
   var emitted: [[UInt8]] = []
   var registers: [UInt8] = [0xab, 0xcd]
+  var memory: [UInt8] = .init(repeating: 0, count: 32)
   var stops = 0
   var resumes = 0
 
@@ -941,8 +942,14 @@ private final class NetworkTransportRig {
         self.registers[Int(index)] = value
         return true
       },
-      readMemory: { _ in nil },
-      writeMemory: { _, _ in false },
+      readMemory: { address in
+        address < self.memory.count ? self.memory[Int(address)] : nil
+      },
+      writeMemory: { address, value in
+        guard address < self.memory.count else { return false }
+        self.memory[Int(address)] = value
+        return true
+      },
       continueAll: { true },
       stepAll: { true },
       emitFrame: emit)
@@ -1007,7 +1014,35 @@ func networkTransportOffersNoAcknowledgeModeOverReliableTcp() {
     return
   }
   let reply = String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self)
-  #expect(reply == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+")
+  #expect(reply == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
+}
+
+@Test
+func networkTransportCarriesMultiMemoryReadAsOneEscapedReply() {
+  let rig = NetworkTransportRig()
+  rig.memory[4] = 65   // A
+  rig.memory[5] = 66   // B
+  rig.memory[8] = 125  // }, escaped in binary output
+  rig.handshake()
+  rig.emitted.removeAll()
+
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("MultiMemRead:ranges:4,2,8,1;")))
+  #expect(rig.emitted.count == 1)
+  guard let parsed = parseEndpointFrame(rig.emitted[0]) else {
+    Issue.record("MultiMemRead reply did not parse")
+    return
+  }
+  let payload = endpointPayload(rig.emitted[0], parsed)
+  guard payload.count > 4, payload[0] == 43, payload[1] == 36,
+    payload[payload.count - 3] == 35
+  else {
+    Issue.record("MultiMemRead reply was not an acknowledged RSP packet")
+    return
+  }
+  #expect(String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self) == "2,1;AB}]")
 }
 
 @Test

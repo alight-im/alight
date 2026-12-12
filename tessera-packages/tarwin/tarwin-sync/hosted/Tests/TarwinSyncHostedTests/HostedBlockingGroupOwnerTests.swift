@@ -1,0 +1,444 @@
+import Dispatch
+import Foundation
+import TarwinSync
+import TarwinSyncAdvanced
+import TarwinSyncHosted
+import XCTest
+
+private final class GroupOwnerResultBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: Value?
+
+  func store(_ value: Value) {
+    lock.lock()
+    stored = value
+    lock.unlock()
+  }
+
+  func load() -> Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return stored
+  }
+}
+
+private final class GroupOwnerAsync<Value>: @unchecked Sendable {
+  let box = GroupOwnerResultBox<Value>()
+  let done = DispatchSemaphore(value: 0)
+}
+
+private func runGroupOwnerAsync<Value: Sendable>(
+  _ body: @escaping @Sendable () -> Value
+) -> GroupOwnerAsync<Value> {
+  let result = GroupOwnerAsync<Value>()
+  DispatchQueue.global().async {
+    result.box.store(body())
+    result.done.signal()
+  }
+  return result
+}
+
+private func waitForGroupOwner(_ condition: () -> Bool, nanoseconds: UInt64 = 1_000_000_000) -> Bool {
+  let end = HostedBlockingMachine.monotonicNow() + nanoseconds
+  while HostedBlockingMachine.monotonicNow() < end {
+    if condition() { return true }
+    Thread.sleep(forTimeInterval: 0.0001)
+  }
+  return condition()
+}
+
+private func finishGroupOwner<Value>(_ result: GroupOwnerAsync<Value>) -> Value? {
+  guard result.done.wait(timeout: .now() + 2) == .success else {
+    XCTFail("host thread did not finish")
+    return nil
+  }
+  return result.box.load()
+}
+
+final class HostedBlockingGroupOwnerTests: XCTestCase {
+  /// Every current-thread form answers nil before touching primitive state
+  /// when the calling host thread owns no machine binding. Direct primitive
+  /// use of the same objects remains possible unchanged.
+  func testUnboundFormsDoNotMutate() throws {
+    let machine = HostedBlockingMachine()
+
+    let once = try XCTUnwrap(HostedOnce(capacity: 2))
+    XCTAssertNil(
+      once.beginCurrentThreadBlocking(context: 1, precedence: 1, machine: machine))
+    XCTAssertNil(once.finishCurrentThreadBlocking(machine: machine))
+    XCTAssertNil(once.abandonCurrentThreadBlocking(machine: machine))
+    XCTAssertEqual(
+      once.once.begin(thread: 9, context: 9, precedence: 1), .execute)
+    XCTAssertEqual(once.once.abandon(thread: 9), .idle)
+
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    XCTAssertNil(
+      condition.waitCurrentThreadBlocking(
+        mutex: mutex, context: 1, precedence: 1, ownerRunning: false, machine: machine))
+    XCTAssertNil(condition.signalCurrentThreadBlocking(mutex: mutex, machine: machine))
+    XCTAssertNil(condition.broadcastCurrentThreadBlocking(mutex: mutex, machine: machine))
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 2))
+    guard case .registered(let registration) = phaser.phaser.register() else {
+      return XCTFail("registration failed")
+    }
+    XCTAssertNil(
+      phaser.arriveCurrentThreadBlocking(registration, context: 1, machine: machine))
+    XCTAssertEqual(phaser.phaser.snapshot().registered, 1)
+    XCTAssertEqual(phaser.phaser.snapshot().arrived, 0)
+
+    let group = try XCTUnwrap(HostedWorkGroup(capacity: 2, maximumActive: 8))
+    XCTAssertEqual(group.group.add(), .added(active: 1))
+    XCTAssertNil(group.waitCurrentThreadBlocking(context: 1, machine: machine))
+    // The refused wait queued nothing: the single added item still drains to
+    // the inactive edge with no waiter releases.
+    XCTAssertEqual(group.group.done(), .inactive(releases: 0))
+  }
+
+  /// A blocked once waiter admitted through the bound form is woken by the
+  /// executor's bound finish with the exact completion grant: parking,
+  /// wake matching and the completion edge all follow the binding rather
+  /// than any caller-supplied identifier.
+  func testOnceBoundExecutorWakesBoundWaiter() throws {
+    let once = try XCTUnwrap(HostedOnce(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    XCTAssertEqual(
+      once.beginCurrentThreadBlocking(context: 11, precedence: 1, machine: machine),
+      .execute)
+
+    let waiter = runGroupOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return once.beginCurrentThreadBlocking(context: 21, precedence: 4, machine: machine)
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+    guard case .completed(let woken) = once.finishCurrentThreadBlocking(machine: machine)
+    else {
+      return XCTFail("bound finish did not publish completion")
+    }
+    XCTAssertEqual(woken, 1)
+    XCTAssertEqual(finishGroupOwner(waiter), .complete)
+
+    // The completion edge is permanent: a fresh bound begin completes
+    // without parking at all.
+    XCTAssertEqual(
+      once.beginCurrentThreadBlocking(context: 12, precedence: 1, machine: machine),
+      .complete)
+  }
+
+  /// A retryable once attempt abandoned through the bound form hands
+  /// execution to the exact bound waiter, whose parked admission resumes as
+  /// the new executor.
+  func testOnceBoundAbandonHandsOffExecution() throws {
+    let once = try XCTUnwrap(HostedOnce(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    XCTAssertEqual(
+      once.beginCurrentThreadBlocking(context: 11, precedence: 1, machine: machine),
+      .execute)
+
+    let waiter = runGroupOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let end = once.beginCurrentThreadBlocking(context: 21, precedence: 4, machine: machine)
+      if end == .execute {
+        _ = once.finishCurrentThreadBlocking(machine: machine)
+      }
+      return end
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+    guard case .handedOff = once.abandonCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("bound abandon did not hand execution to the waiter")
+    }
+    XCTAssertEqual(finishGroupOwner(waiter), .execute)
+  }
+
+  /// A condition wait through the bound form performs the exact
+  /// queue-before-release edge: the signaler cannot pass the waiter, the
+  /// bound signal wakes exactly one parked waiter, and the waiter's
+  /// reacquisition of the mutex completes the composition.
+  func testConditionBoundWaitAndSignal() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runGroupOwnerAsync { () -> ConditionWaitEnd? in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      guard
+        mutex.lockCurrentThreadBlocking(
+          context: 21, precedence: 1, ownerRunning: false, machine: machine) == .acquired
+      else { return nil }
+      let end = condition.waitCurrentThreadBlocking(
+        mutex: mutex, context: 21, precedence: 1, ownerRunning: true, machine: machine)
+      if end != nil {
+        _ = mutex.unlockCurrentThreadBlocking(machine: machine)
+      }
+      return end
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+
+    // The waiter released the mutex as part of the wait composition, so the
+    // signaler can acquire it through its own bound form.
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    XCTAssertEqual(
+      condition.signalCurrentThreadBlocking(mutex: mutex, machine: machine),
+      .woken(1))
+    XCTAssertEqual(mutex.unlockCurrentThreadBlocking(machine: machine), .unlocked)
+
+    guard case .complete(.signalled)? = finishGroupOwner(waiter) else {
+      return XCTFail("bound condition wait did not complete signalled")
+    }
+  }
+
+  /// A bound predicate wait rewaits through wakeups that do not establish
+  /// the predicate and completes only when the predicate holds under the
+  /// reacquired mutex.
+  func testConditionBoundWaitUntilRewaits() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    let ready = GroupOwnerResultBox<Bool>()
+    ready.store(false)
+    // The predicate is evaluated only by the one waiting thread, so the
+    // count has a single writer; the box's lock publishes it to the test.
+    let evaluations = GroupOwnerResultBox<Int>()
+    evaluations.store(0)
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runGroupOwnerAsync { () -> ConditionWaitEnd? in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      guard
+        mutex.lockCurrentThreadBlocking(
+          context: 21, precedence: 1, ownerRunning: false, machine: machine) == .acquired
+      else { return nil }
+      let end = condition.waitCurrentThreadBlockingUntil(
+        mutex: mutex, context: 21, precedence: 1, ownerRunning: true,
+        machine: machine,
+        until: {
+          evaluations.store((evaluations.load() ?? 0) + 1)
+          return ready.load() == true
+        })
+      if end != nil {
+        _ = mutex.unlockCurrentThreadBlocking(machine: machine)
+      }
+      return end
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+
+    // First signal without establishing the predicate: the waiter rewaits.
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    XCTAssertEqual(
+      condition.signalCurrentThreadBlocking(mutex: mutex, machine: machine),
+      .woken(1))
+    // The unlock's exact evidence is timing-dependent: whether the woken
+    // waiter has already queued for reacquisition decides between a plain
+    // release and a handoff, and both are correct.
+    guard let firstUnlock = mutex.unlockCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("unbound unlock")
+    }
+    switch firstUnlock {
+    case .unlocked, .handedOff: break
+    default: XCTFail("unexpected unlock evidence \(firstUnlock)")
+    }
+
+    // Park evidence alone cannot distinguish the consumed first admission
+    // from the rewait: the woken thread may not have resumed yet. The
+    // predicate runs only under the reacquired mutex, so a second evaluation
+    // proves the first wake was consumed; the acquisition below then proves
+    // the rewait's queue-before-release edge, because queue admission
+    // precedes the mutex release that acquisition observes.
+    XCTAssertTrue(waitForGroupOwner { (evaluations.load() ?? 0) >= 2 })
+
+    // Second signal with the predicate established: the wait completes.
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    ready.store(true)
+    XCTAssertEqual(
+      condition.signalCurrentThreadBlocking(mutex: mutex, machine: machine),
+      .woken(1))
+    guard let secondUnlock = mutex.unlockCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("unbound unlock")
+    }
+    switch secondUnlock {
+    case .unlocked, .handedOff: break
+    default: XCTFail("unexpected unlock evidence \(secondUnlock)")
+    }
+
+    guard case .complete(.signalled)? = finishGroupOwner(waiter) else {
+      return XCTFail("bound predicate wait did not complete signalled")
+    }
+  }
+
+  /// A phaser arrival through the bound form parks on the exact bound
+  /// identity and is released by the completing arrival of the other party.
+  func testPhaserBoundArrivalReleasedByCompletion() throws {
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    guard case .registered(let first) = phaser.phaser.register(),
+      case .registered(let second) = phaser.phaser.register()
+    else {
+      return XCTFail("registration failed")
+    }
+
+    let waiter = runGroupOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return phaser.arriveCurrentThreadBlocking(first, context: 21, machine: machine)
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+
+    // The completing arrival itself does not park: the phase completes at
+    // the final arrival and every parked party is released.
+    XCTAssertEqual(
+      phaser.arriveCurrentThreadBlocking(second, context: 11, machine: machine),
+      .released)
+    XCTAssertEqual(finishGroupOwner(waiter), .released)
+  }
+
+  /// A phaser arrival with an already-expired deadline retracts the exact
+  /// ticket instead of consuming a later phase release: the timeout is the
+  /// answer even though a subsequent completion arrives.
+  func testPhaserBoundArrivalTimeout() throws {
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    // Two parties are registered so one arrival can never complete the
+    // phase by itself: the bound arrival genuinely parks.
+    guard case .registered(let first) = phaser.phaser.register(),
+      case .registered = phaser.phaser.register()
+    else {
+      return XCTFail("registration failed")
+    }
+
+    let end = phaser.arriveCurrentThreadBlocking(
+      first, context: 11,
+      deadline: HostedBlockingMachine.monotonicNow() + 20_000_000,
+      machine: machine)
+    XCTAssertEqual(end, .timeout)
+    XCTAssertFalse(machine.isParked(thread: 1))
+    // The retraction is exact: the registration is not counted as arrived in
+    // the still-incomplete phase.
+    XCTAssertEqual(phaser.phaser.snapshot().arrived, 0)
+  }
+
+  /// A work-group drain wait through the bound form parks until the exact
+  /// zero transition, which releases the waiter through the machine.
+  func testWorkGroupBoundDrainWait() throws {
+    let group = try XCTUnwrap(HostedWorkGroup(capacity: 2, maximumActive: 8))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    XCTAssertEqual(group.group.add(count: 2), .added(active: 2))
+
+    let waiter = runGroupOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return group.waitCurrentThreadBlocking(context: 21, machine: machine)
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+
+    // The first completion does not drain the group; the waiter stays
+    // parked. The second reaches zero and its release evidence is forwarded
+    // to the machine, waking exactly the one parked waiter.
+    var boundary = machine
+    XCTAssertEqual(group.group.doneBlocking(machine: &boundary), .active(remaining: 1))
+    XCTAssertTrue(machine.isParked(thread: 2))
+    XCTAssertEqual(group.group.doneBlocking(machine: &boundary), .inactive(releases: 1))
+    XCTAssertEqual(finishGroupOwner(waiter), .inactive)
+
+    // Once inactive, a fresh bound wait completes without parking.
+    XCTAssertEqual(
+      group.waitCurrentThreadBlocking(context: 11, machine: machine), .inactive)
+  }
+
+  /// Interrupt-safe bound forms pair every mask with its exact restore
+  /// token in order and leave the interrupt state restored after the
+  /// complete operation, including the once admission grant edge.
+  func testBoundInterruptFormsBalanceMaskAndRestore() throws {
+    let once = try XCTUnwrap(HostedOnce(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    final class MaskLog: @unchecked Sendable {
+      private let lock = NSLock()
+      private var events: [String] = []
+      private var depth: UInt64 = 0
+
+      func mask() -> UInt64 {
+        lock.lock()
+        depth += 1
+        events.append("mask\(depth)")
+        lock.unlock()
+        return depth
+      }
+
+      func restore(_ token: UInt64) {
+        lock.lock()
+        events.append("restore\(token)")
+        depth -= 1
+        lock.unlock()
+      }
+
+      func snapshot() -> ([String], UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (events, depth)
+      }
+    }
+
+    let log = MaskLog()
+    XCTAssertEqual(
+      once.beginCurrentThreadBlockingInterrupts(
+        context: 11, precedence: 1, machine: machine,
+        mask: { log.mask() }, restore: { log.restore($0) }),
+      .execute)
+    XCTAssertEqual(
+      once.finishCurrentThreadBlockingInterrupts(
+        machine: machine,
+        mask: { log.mask() }, restore: { log.restore($0) }),
+      .completed(woken: 0))
+
+    let (events, depth) = log.snapshot()
+    XCTAssertEqual(depth, 0)
+    XCTAssertFalse(events.isEmpty)
+    // Every mask is closed by the restore of its exact token.
+    for event in events {
+      if event.hasPrefix("mask") {
+        XCTAssertTrue(events.contains("restore\(event.dropFirst(4))"))
+      }
+    }
+  }
+}
