@@ -112,9 +112,42 @@ import Foundation
     }
   }
 
+  /// The operations a mount has dispatched but not answered yet. The
+  /// session must outlive every one of them: a reply made after
+  /// `fuse_session_destroy` writes through the freed session, so teardown
+  /// waits for this to empty before destroying. Every operation is
+  /// bounded (see `Backing`'s mount network timeouts), so the wait ends;
+  /// one wedged beyond even that costs the detached teardown thread it
+  /// already ran on, never the daemon.
+  final class FuseInFlight: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var count = 0
+
+    func enter() {
+      condition.lock()
+      count += 1
+      condition.unlock()
+    }
+
+    func leave() {
+      condition.lock()
+      count -= 1
+      if count == 0 { condition.broadcast() }
+      condition.unlock()
+    }
+
+    func waitUntilEmpty() {
+      condition.lock()
+      while count > 0 { condition.wait() }
+      condition.unlock()
+    }
+  }
+
   /// `fuse.rs`'s `Fs` — the filesystem, a `Backing` over one workspace.
   final class FuseDriver: Sendable {
     let backing: Backing
+    /// Dispatched operations not answered yet; teardown joins it.
+    let inFlight = FuseInFlight()
 
     init(backing: Backing) {
       self.backing = backing
@@ -358,6 +391,19 @@ import Foundation
     return Unmanaged<FuseDriver>.fromOpaque(context).takeUnretainedValue()
   }
 
+  /// Dispatches one operation off the worker thread, counted in the
+  /// driver's in-flight operations from before the task exists until its
+  /// reply is made: the session teardown can then outlive every reply.
+  private func dispatchFuseOperation(
+    _ driver: FuseDriver, _ body: @escaping @Sendable () async -> Void
+  ) {
+    driver.inFlight.enter()
+    Task {
+      defer { driver.inFlight.leave() }
+      await body()
+    }
+  }
+
   private func fuseRequestInvalid(_ request: OpaquePointer?) {
     if let request { cairn_fuse_reply_err(request, EINVAL) }
   }
@@ -372,7 +418,7 @@ import Foundation
     }
     let filename = String(cString: name)
     let fuseRequest = FuseRequest(request)
-    Task { await driver.lookup(fuseRequest, parent: parent, name: filename) }
+    dispatchFuseOperation(driver) { await driver.lookup(fuseRequest, parent: parent, name: filename) }
   }
 
   private func cairnFuseGetattr(
@@ -383,7 +429,7 @@ import Foundation
       return
     }
     let fuseRequest = FuseRequest(request)
-    Task { await driver.getattr(fuseRequest, inode: inode) }
+    dispatchFuseOperation(driver) { await driver.getattr(fuseRequest, inode: inode) }
   }
 
   private func cairnFuseSetattr(
@@ -396,7 +442,7 @@ import Foundation
     }
     let attributes = attr.pointee
     let fuseRequest = FuseRequest(request)
-    Task { await driver.setattr(fuseRequest, inode: inode, attr: attributes) }
+    dispatchFuseOperation(driver) { await driver.setattr(fuseRequest, inode: inode, attr: attributes) }
   }
 
   private func cairnFuseReadlink(
@@ -407,7 +453,7 @@ import Foundation
       return
     }
     let fuseRequest = FuseRequest(request)
-    Task { await driver.readlink(fuseRequest, inode: inode) }
+    dispatchFuseOperation(driver) { await driver.readlink(fuseRequest, inode: inode) }
   }
 
   private func cairnFuseMkdir(
@@ -420,7 +466,9 @@ import Foundation
     }
     let filename = String(cString: name)
     let fuseRequest = FuseRequest(request)
-    Task { await driver.mkdir(fuseRequest, parent: parent, name: filename, mode: mode, umask: umask) }
+    dispatchFuseOperation(driver) {
+      await driver.mkdir(fuseRequest, parent: parent, name: filename, mode: mode, umask: umask)
+    }
   }
 
   private func cairnFuseUnlink(
@@ -433,7 +481,7 @@ import Foundation
     }
     let filename = String(cString: name)
     let fuseRequest = FuseRequest(request)
-    Task { await driver.unlink(fuseRequest, parent: parent, name: filename) }
+    dispatchFuseOperation(driver) { await driver.unlink(fuseRequest, parent: parent, name: filename) }
   }
 
   private func cairnFuseRmdir(
@@ -446,7 +494,7 @@ import Foundation
     }
     let filename = String(cString: name)
     let fuseRequest = FuseRequest(request)
-    Task { await driver.rmdir(fuseRequest, parent: parent, name: filename) }
+    dispatchFuseOperation(driver) { await driver.rmdir(fuseRequest, parent: parent, name: filename) }
   }
 
   private func cairnFuseSymlink(
@@ -460,7 +508,7 @@ import Foundation
     let linkTarget = String(cString: target)
     let linkName = String(cString: name)
     let fuseRequest = FuseRequest(request)
-    Task {
+    dispatchFuseOperation(driver) {
       await driver.symlink(fuseRequest, parent: parent, name: linkName, target: linkTarget)
     }
   }
@@ -477,7 +525,7 @@ import Foundation
     let oldName = String(cString: name)
     let destination = String(cString: newName)
     let fuseRequest = FuseRequest(request)
-    Task {
+    dispatchFuseOperation(driver) {
       await driver.rename(
         fuseRequest, parent: parent, name: oldName, newParent: newParent, newName: destination)
     }
@@ -492,7 +540,7 @@ import Foundation
       return
     }
     let fuseRequest = FuseRequest(request)
-    Task { await driver.open(fuseRequest, inode: inode, flags: flags) }
+    dispatchFuseOperation(driver) { await driver.open(fuseRequest, inode: inode, flags: flags) }
   }
 
   private func cairnFuseRead(
@@ -504,7 +552,9 @@ import Foundation
       return
     }
     let fuseRequest = FuseRequest(request)
-    Task { await driver.read(fuseRequest, inode: inode, size: size, offset: offset) }
+    dispatchFuseOperation(driver) {
+      await driver.read(fuseRequest, inode: inode, size: size, offset: offset)
+    }
   }
 
   private func cairnFuseWrite(
@@ -517,7 +567,9 @@ import Foundation
     }
     let bytes = Data(bytes: data, count: length)
     let fuseRequest = FuseRequest(request)
-    Task { await driver.write(fuseRequest, inode: inode, data: bytes, offset: offset) }
+    dispatchFuseOperation(driver) {
+      await driver.write(fuseRequest, inode: inode, data: bytes, offset: offset)
+    }
   }
 
   private func cairnFuseRelease(
@@ -528,7 +580,7 @@ import Foundation
       return
     }
     let fuseRequest = FuseRequest(request)
-    Task { await driver.release(fuseRequest, inode: inode) }
+    dispatchFuseOperation(driver) { await driver.release(fuseRequest, inode: inode) }
   }
 
   private func cairnFuseFlush(
@@ -561,7 +613,9 @@ import Foundation
       return
     }
     let fuseRequest = FuseRequest(request)
-    Task { await driver.readdir(fuseRequest, inode: inode, size: size, offset: offset) }
+    dispatchFuseOperation(driver) {
+      await driver.readdir(fuseRequest, inode: inode, size: size, offset: offset)
+    }
   }
 
   private func cairnFuseCreate(
@@ -575,7 +629,7 @@ import Foundation
     }
     let filename = String(cString: name)
     let fuseRequest = FuseRequest(request)
-    Task {
+    dispatchFuseOperation(driver) {
       await driver.create(
         fuseRequest, parent: parent, name: filename, mode: mode, umask: umask, flags: flags)
     }
@@ -738,8 +792,15 @@ import Foundation
           let session = OpaquePointer(bitPattern: sessionAddress),
           let context = UnsafeMutableRawPointer(bitPattern: contextAddress)
         else { return }
-        cairn_fuse_unmount(session)
-        Unmanaged<FuseDriver>.fromOpaque(context).release()
+        let driver = Unmanaged<FuseDriver>.fromOpaque(context)
+        // Shutdown stops new requests first; the ones dispatched already
+        // answer within their bounds, and the session must outlive every
+        // one of their replies — a reply through a destroyed session
+        // writes through freed memory.
+        cairn_fuse_shutdown(session)
+        driver.takeUnretainedValue().inFlight.waitUntilEmpty()
+        cairn_fuse_destroy(session)
+        driver.release()
       }
     }
   }

@@ -29,6 +29,27 @@ struct PS2MouseDecoder {
   /// Drops a half-read packet; the next byte starts one.
   mutating func resynchronize() { packet.removeAll(keepingCapacity: true) }
 
+  /// A report with every button up, used when the device may have
+  /// forgotten what was held over sleep. Nil when nothing was down.
+  mutating func releaseAll() -> PS2DecoderEvent? {
+    resynchronize()
+    guard buttons != 0 else { return nil }
+    buttons = 0
+    return .report(report(buttons: 0, dx: 0, dy: 0, turned: 0))
+  }
+
+  private func report(buttons now: UInt8, dx: Int16, dy: Int16, turned: Int8) -> [UInt8] {
+    // PS/2 counts up and towards the user as positive; HID counts down
+    // the screen and away from the user as positive.
+    let x = UInt16(bitPattern: dx)
+    let y = UInt16(bitPattern: -dy)
+    let rolled = UInt8(bitPattern: turned == -128 ? 127 : -turned)
+    return [
+      now, UInt8(truncatingIfNeeded: x), UInt8(x >> 8), UInt8(truncatingIfNeeded: y), UInt8(y >> 8),
+      rolled,
+    ]
+  }
+
   mutating func accept(_ byte: UInt8) -> PS2DecoderEvent? {
     // Every packet's first byte has bit 3 set; one without is the middle
     // of a packet whose start was lost.
@@ -56,14 +77,6 @@ struct PS2MouseDecoder {
     if packet[0] & 0x80 != 0 { dy = 0 }
     guard now != buttons || dx != 0 || dy != 0 || turned != 0 else { return nil }
     buttons = now
-    // PS/2 counts up and towards the user as positive; HID counts down
-    // the screen and away from the user as positive.
-    let x = UInt16(bitPattern: dx)
-    let y = UInt16(bitPattern: -dy)
-    let rolled = UInt8(bitPattern: turned == -128 ? 127 : -turned)
-    return .report([
-      now, UInt8(truncatingIfNeeded: x), UInt8(x >> 8), UInt8(truncatingIfNeeded: y), UInt8(y >> 8),
-      rolled,
-    ])
+    return .report(report(buttons: now, dx: dx, dy: dy, turned: turned))
   }
 }

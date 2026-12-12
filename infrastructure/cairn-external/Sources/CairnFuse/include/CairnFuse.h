@@ -5,9 +5,9 @@
  *
  * Everything replies through `cairn_fuse_reply_*` with the request the
  * callback received; replies may be made on any thread, after the
- * callback returns — `cairn_fuse_unmount` joins the workers before it
- * returns, so once it has returned no callback is in flight and `context`
- * may be released.
+ * callback returns — teardown is `cairn_fuse_shutdown` (no callback is in
+ * flight after it), then `cairn_fuse_destroy` once every dispatched
+ * request has been answered.
  */
 #ifndef CAIRN_FUSE_H
 #define CAIRN_FUSE_H
@@ -121,9 +121,17 @@ void cairn_fuse_dirents_free(cairn_fuse_dirents_t stream);
 cairn_fuse_session_t cairn_fuse_mount(const cairn_fuse_ops *ops, void *context,
                                       const char *mountpoint, int32_t threads);
 
-/* Unmounts, joins the workers and frees the session — no callback is in
- * flight after this returns. */
-void cairn_fuse_unmount(cairn_fuse_session_t session);
+/* Unmounts and joins the workers: no callback runs after this returns,
+ * and the kernel sends no new requests. Replies for requests dispatched
+ * before it may still be in flight on other threads, so the session must
+ * not be destroyed until they have answered — `cairn_fuse_destroy` is the
+ * caller's once they have. */
+void cairn_fuse_shutdown(cairn_fuse_session_t session);
+
+/* Destroys and frees a shut-down session. Every request it was given
+ * must have been answered by now: a reply through a destroyed session
+ * writes through freed memory. */
+void cairn_fuse_destroy(cairn_fuse_session_t session);
 
 /* Reserves disk space without extending the visible file size. */
 int cairn_linux_reserve_space(int descriptor, off_t offset, off_t length);

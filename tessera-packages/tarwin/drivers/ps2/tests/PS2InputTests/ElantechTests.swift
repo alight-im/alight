@@ -32,6 +32,7 @@ private final class ElantechChip: PS2PortBackend, PS2Delay, @unchecked Sendable 
   private(set) var registerWrite: [UInt8]?
   private(set) var registerWriteCount = 0
   private(set) var scanning = false
+  var trackpoint = false
 
   private let slicedAnswers: [UInt8: [UInt8]] = [
     1: [0x06, 0x00, 0x01],  // integrated-circuit generation 6
@@ -132,7 +133,11 @@ private final class ElantechChip: PS2PortBackend, PS2Delay, @unchecked Sendable 
         answer([0x00, 0x00, 0x00])
         zeroResolutions = 0
       } else if customSequence.count == 1, let query = customSequence.first {
-        answer(fastAnswers[query] ?? [0, 0, 0])
+        if query == 2 {
+          answer([trackpoint ? 0x80 : 0, 20, 12])
+        } else {
+          answer(fastAnswers[query] ?? [0, 0, 0])
+        }
         customSequence = []
       } else {
         answer(slicedAnswers[lastSliced] ?? [0, 0, 0])
@@ -172,7 +177,9 @@ private final class ElantechChip: PS2PortBackend, PS2Delay, @unchecked Sendable 
 /// the real format, so validation, contact slots, weighted deltas and
 /// release semantics are exercised rather than constants being restated.
 final class ElantechTests: XCTestCase {
-  private func info(clickpad: Bool = false) -> PS2ElantechTouchpadInfo {
+  private func info(
+    clickpad: Bool = false, trackpoint: Bool = false, hardwareVersion: Int = 4
+  ) -> PS2ElantechTouchpadInfo {
     PS2ElantechTouchpadInfo(
       firmwareVersion: clickpad ? 0x061001 : 0x060001,
       icVersion: 6,
@@ -190,7 +197,8 @@ final class ElantechTests: XCTestCase {
       bus: 0,
       clickpad: clickpad,
       hasMiddleButton: false,
-      hasTrackpoint: false)
+      hasTrackpoint: trackpoint,
+      hardwareVersion: hardwareVersion)
   }
 
   private func head(
@@ -225,6 +233,24 @@ final class ElantechTests: XCTestCase {
 
   private func status(_ fingers: UInt8, buttons: UInt8 = 0) -> [UInt8] {
     [buttons, fingers, 0, 0x10, 0, 0]
+  }
+
+  /// One embedded trackpoint packet. `serviceY` is positive in the input
+  /// service's screen-down direction; the sensor's own Y sign is opposite.
+  /// Byte 0 carries X's sign in bit 4 and Y's in bit 5, the order the
+  /// packet signatures enforce.
+  private func trackpoint(dx: Int, serviceY: Int, buttons: UInt8 = 0) -> [UInt8] {
+    let sensorY = -serviceY
+    let xNegative = dx < 0
+    let yNegative = sensorY < 0
+    return [
+      (xNegative ? 0x10 : 0) | (yNegative ? 0x20 : 0) | buttons,
+      xNegative ? 0 : 0x80,
+      yNegative ? 0 : 0x80,
+      (yNegative ? 0 : 0x20) | (xNegative ? 0 : 0x10) | 0x06,
+      UInt8(bitPattern: Int8(truncatingIfNeeded: dx)),
+      UInt8(bitPattern: Int8(truncatingIfNeeded: sensorY)),
+    ]
   }
 
   private func feed(_ decoder: inout PS2ElantechDecoder, _ bytes: [UInt8]) -> PS2DecoderEvent? {
@@ -348,5 +374,193 @@ final class ElantechTests: XCTestCase {
     XCTAssertEqual(lifted[41], 0)
     XCTAssertEqual(lifted[42], 0)
     XCTAssertNil(decoder.releaseAll())
+  }
+
+  func testATrackpointPacketBecomesOnePlainMousePacketAndNoTouchReport() throws {
+    var decoder = PS2ElantechDecoder(info: info(trackpoint: true, hardwareVersion: 3))
+    XCTAssertNil(feed(&decoder, trackpoint(dx: 5, serviceY: -3, buttons: 1)))
+    var mouseBytes: [UInt8] = []
+    while let byte = decoder.drainStick() { mouseBytes.append(byte) }
+    // X positive five, Y positive three in the PS/2 wire direction, which
+    // is negative three in the input service's screen-down direction.
+    XCTAssertEqual(mouseBytes, [0x09, 5, 3])
+
+    var mouse = PS2MouseDecoder(wheel: false, extraButtons: false)
+    var event: PS2DecoderEvent?
+    for byte in mouseBytes { event = mouse.accept(byte) ?? event }
+    guard case .report(let report)? = event else { return XCTFail("no mouse report") }
+    XCTAssertEqual(report, [1, 5, 0, 0xfd, 0xff, 0])
+  }
+
+  func testEveryTrackpointMovementQuadrantPassesThePacketSignatureCheck() throws {
+    var decoder = PS2ElantechDecoder(info: info(trackpoint: true))
+    for (dx, serviceY) in [(5, 3), (5, -3), (-5, 3), (-5, -3)] {
+      XCTAssertNil(feed(&decoder, trackpoint(dx: dx, serviceY: serviceY)))
+      var mouseBytes: [UInt8] = []
+      while let byte = decoder.drainStick() { mouseBytes.append(byte) }
+      let wireY = -serviceY
+      var first: UInt8 = 0x08
+      if dx < 0 { first |= 0x10 }
+      if wireY < 0 { first |= 0x20 }
+      XCTAssertEqual(mouseBytes, [
+        first,
+        UInt8(bitPattern: Int8(dx)),
+        UInt8(bitPattern: Int8(wireY)),
+      ])
+    }
+  }
+
+  func testAContradictoryOrOutOfRangeTrackpointMovementIsDiscarded() throws {
+    var decoder = PS2ElantechDecoder(info: info(trackpoint: true))
+    var contradictory = trackpoint(dx: 5, serviceY: -3)
+    contradictory[4] |= 0x80
+    XCTAssertNil(feed(&decoder, contradictory))
+    var negativeEdge = trackpoint(dx: 5, serviceY: -3)
+    negativeEdge[4] = 0x80
+    negativeEdge[1] = 0
+    negativeEdge[0] |= 0x10
+    negativeEdge[3] = 0x26
+    XCTAssertNil(feed(&decoder, negativeEdge))
+    var contradictoryY = trackpoint(dx: 5, serviceY: -3)
+    contradictoryY[5] |= 0x80
+    XCTAssertNil(feed(&decoder, contradictoryY))
+    var negativeYEdge = trackpoint(dx: 5, serviceY: -3)
+    negativeYEdge[5] = 0x80
+    negativeYEdge[2] = 0
+    negativeYEdge[0] |= 0x20
+    negativeYEdge[3] = 0x16
+    XCTAssertNil(feed(&decoder, negativeYEdge))
+    var foreign = trackpoint(dx: 5, serviceY: -3)
+    foreign[3] = 0x16
+    XCTAssertNil(feed(&decoder, foreign))
+    XCTAssertNil(decoder.drainStick())
+  }
+
+  func testTheControllerPublishesAnIntegratedTrackpointWhenFirmwareSaysSo() throws {
+    let chip = ElantechChip()
+    chip.trackpoint = true
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .elantechTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no Elantech touchpad: \(controller.devices)")
+    }
+    XCTAssertTrue(information.hasTrackpoint)
+    XCTAssertEqual(
+      controller.sticks[.second],
+      PS2PassThroughStick(wheel: false, extraButtons: false, identity: 0))
+  }
+
+  func testTrackpointMovementReachesItsOwnRingAsMouseReports() throws {
+    let chip = ElantechChip()
+    chip.trackpoint = true
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    var padListener = Listener()
+    var stickListener = Listener()
+    var driver = try PS2HIDDriver(
+      controller: controller, port: .second, writer: padListener.memory.writer(device: 1))
+    _ = try driver.attachStick(writer: stickListener.memory.writer(device: 2))
+
+    for byte in trackpoint(dx: -20, serviceY: 7, buttons: 2) {
+      _ = try driver.received(byte, timestampNanoseconds: 1).get()
+    }
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var mouseReports: [[UInt32: Int64]] = []
+    for event in stickListener.events() {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      var values: [UInt32: Int64] = [:]
+      parsed.forEachControl(in: shape) { usage, value, _ in values[usage.rawValue] = Int64(value) }
+      mouseReports.append(values)
+    }
+    XCTAssertEqual(mouseReports.count, 1)
+    XCTAssertEqual(mouseReports.first?[HIDUsage(page: 1, id: 0x30).rawValue], -20)
+    XCTAssertEqual(mouseReports.first?[HIDUsage(page: 1, id: 0x31).rawValue], 7)
+    XCTAssertEqual(mouseReports.first?[HIDUsage(page: 9, id: 2).rawValue], 1)
+    XCTAssertTrue(padListener.events().isEmpty)
+  }
+
+  func testSleepLiftsAHeldTrackpointButtonOnTheStickRing() throws {
+    let chip = ElantechChip()
+    chip.trackpoint = true
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    var padListener = Listener()
+    var stickListener = Listener()
+    var driver = try PS2HIDDriver(
+      controller: controller, port: .second, writer: padListener.memory.writer(device: 1))
+    _ = try driver.attachStick(writer: stickListener.memory.writer(device: 2))
+
+    for byte in trackpoint(dx: 0, serviceY: 0, buttons: 1) {
+      _ = try driver.received(byte, timestampNanoseconds: 1).get()
+    }
+    _ = driver.resumed(timestampNanoseconds: 2)
+
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var leftButtons: [Int64] = []
+    for event in stickListener.events() {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      parsed.forEachControl(in: shape) { usage, value, _ in
+        if usage == HIDUsage(page: 9, id: 1) { leftButtons.append(Int64(value)) }
+      }
+    }
+    XCTAssertEqual(leftButtons, [1, 0])
+    XCTAssertTrue(padListener.events().isEmpty)
+  }
+
+  /// The whole controller driver, as DeviceKit runs it: the integrated
+  /// trackpoint is published as a second Input device whose ring carries
+  /// its movement while the touchpad's ring stays clean of it.
+  func testTheDriverPublishesTheTrackpointAsAnInputDeviceOfItsOwn() async throws {
+    let chip = ElantechChip()
+    chip.trackpoint = true
+    let environment = DriverTests.Environment(backend: chip, waiter: chip)
+    let manager = DriverTests.Manager()
+    let driver = PS2ControllerDriver(environment: environment, port: 70, firstKey: 71, secondKey: 72)
+    try await driver.start(context: DriverContext(backend: manager), restart: nil).get()
+
+    let padNode = try XCTUnwrap(manager.child("touchpad"))
+    let stickNode = try XCTUnwrap(manager.child("mouse"))
+    XCTAssertEqual(manager.families[padNode], "Input")
+    XCTAssertEqual(manager.families[stickNode], "Input")
+    XCTAssertEqual(manager.children[padNode]?.busLocalAddress, [1])
+    XCTAssertEqual(manager.children[stickNode]?.busLocalAddress, [1, 1])
+    XCTAssertEqual(environment.streams[.second]?.count, 2)
+    _ = try manager.endpoint("mouse")
+    // Reading the empty stick ring first leaves its consumer idle, so the
+    // report below proves the driver wakes the input service rather than
+    // only leaving bytes for a poll.
+    XCTAssertTrue(environment.streams[.second]![1].events().isEmpty)
+
+    for byte in trackpoint(dx: 5, serviceY: -3, buttons: 1) {
+      chip.queue.append(ElantechChip.Queued(byte: byte, auxiliary: true))
+    }
+    var quiet = 0
+    while quiet < 3 {
+      let status = try chip.load8(port: 0x64).get()
+      guard status & 1 != 0 else {
+        quiet += 1
+        continue
+      }
+      driver.interruptDelivered(port: status & 0x20 != 0 ? .second : .first)
+      quiet = 0
+    }
+
+    let padEvents = environment.streams[.second]![0].events()
+    let stickEvents = environment.streams[.second]![1].events()
+    XCTAssertTrue(padEvents.isEmpty)
+    XCTAssertFalse(stickEvents.isEmpty)
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var positions: [Int64] = []
+    var vertical: [Int64] = []
+    var downs: [Int64] = []
+    for event in stickEvents {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      parsed.forEachControl(in: shape) { usage, value, _ in
+        if usage == HIDUsage(page: 1, id: 0x30) { positions.append(Int64(value)) }
+        if usage == HIDUsage(page: 1, id: 0x31) { vertical.append(Int64(value)) }
+        if usage == HIDUsage(page: 9, id: 1) { downs.append(Int64(value)) }
+      }
+    }
+    XCTAssertEqual(positions.first, 5)
+    XCTAssertEqual(vertical.first, -3)
+    XCTAssertEqual(downs.first, 1)
+    XCTAssertGreaterThan(environment.signals[.second] ?? 0, 0)
   }
 }

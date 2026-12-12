@@ -196,7 +196,7 @@ private func startFreezeTestThread(
   try withFreezeComposition(
     threadCapacity: 2, freezeCapacity: 2, maximumThreads: 2
   ) { lifecycle, jobs, freeze in
-    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs))
+    #expect(lifecycle.registerMainThreadWithFreeze(freeze: &freeze, jobs: &jobs) == true)
     #expect(lifecycle.admitThreadWithFreezeAndMemoryOwnership(
       id: 2, contract: freezeTestThread(id: 2), runtime: freezeTestRuntime(id: 2),
       jobs: &jobs, freeze: &freeze,

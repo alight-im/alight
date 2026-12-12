@@ -832,21 +832,35 @@ public final class LoopbackHTTP: Sendable {
     close(listenDescriptor)
   }
 
+  /// Whether `descriptor` is readable inside `timeout`. Any ready state is
+  /// left to the following `accept`/`recv`, so a hangup reports its real
+  /// error rather than looking like a timeout.
+  private static func waitForReadable(_ descriptor: Int32, timeout: Duration) throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while true {
+      let remaining = deadline - .now
+      guard remaining > .zero else { return false }
+      var watched = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+      let attosecondsPerMillisecond: Int64 = 1_000_000_000_000_000
+      let components = remaining.components
+      let milliseconds = Int32(clamping:
+        components.seconds * 1_000
+          + (components.attoseconds + attosecondsPerMillisecond - 1) / attosecondsPerMillisecond)
+      let ready = poll(&watched, 1, milliseconds)
+      if ready == 0 { return false }
+      if ready < 0, errno == EINTR { continue }
+      guard ready > 0 else {
+        throw ClientError("poll: \(String(cString: strerror(errno)))")
+      }
+      return true
+    }
+  }
+
   /// The next connection, or nil when `timeout` passes first (the Rust
   /// `recv_timeout` used by the browser login).
   public func accept(timeout: Duration? = nil) throws -> LoopbackConnection? {
     if let timeout {
-      var watched = pollfd(fd: listenDescriptor, events: Int16(POLLIN), revents: 0)
-      var milliseconds = Int32(
-        timeout.components.seconds * 1000
-          + Int64(timeout.components.attoseconds / 1_000_000_000_000_000))
-      if milliseconds < 0 { milliseconds = 0 }
-      let ready = poll(&watched, 1, milliseconds)
-      if ready == 0 { return nil }
-      guard ready > 0, (watched.revents & Int16(POLLIN)) != 0 else {
-        if ready < 0, errno == EINTR { return try accept(timeout: timeout) }
-        throw ClientError("listen: \(String(cString: strerror(errno)))")
-      }
+      guard try Self.waitForReadable(listenDescriptor, timeout: timeout) else { return nil }
     }
     while true {
       var peer = sockaddr_in()
@@ -876,10 +890,15 @@ public final class LoopbackHTTP: Sendable {
   }
 
   /// Reads one whole request (the server speaks one request per connection).
-  /// Caps the head at 64 KiB and the declared body at `maxBody` bytes.
+  /// Caps the head at 64 KiB and the declared body at `maxBody` bytes. With
+  /// `timeout`, that is a whole-request deadline rather than a per-read idle
+  /// limit, so a peer trickling one byte at a time cannot hold the connection
+  /// forever either.
   public static func readRequest(
-    _ connection: LoopbackConnection, maxBody: Int = 1 << 20
+    _ connection: LoopbackConnection, maxBody: Int = 1 << 20,
+    timeout: Duration? = nil
   ) throws -> LoopbackRequest {
+    let deadline = timeout.map { ContinuousClock.now + $0 }
     var buffer = Data()
     var chunk = [UInt8](repeating: 0, count: 65_536)
     var headerEnd: Range<Data.Index>?
@@ -901,6 +920,14 @@ public final class LoopbackHTTP: Sendable {
         }
       } else if buffer.count > 65_536 {
         throw ClientError("request head too large")
+      }
+      if let deadline {
+        let remaining = deadline - .now
+        guard remaining > .zero,
+          try waitForReadable(connection.descriptor, timeout: remaining)
+        else {
+          throw ClientError("request read timed out")
+        }
       }
       let received = chunk.withUnsafeMutableBytes { pointer in
         recv(connection.descriptor, pointer.baseAddress, pointer.count, 0)

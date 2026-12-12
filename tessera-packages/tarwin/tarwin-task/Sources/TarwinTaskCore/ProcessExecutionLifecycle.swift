@@ -64,6 +64,24 @@ public enum ProcessQoSControlOutcome: Equatable, Sendable {
   case badState
 }
 
+/// Outcome of replacing relative priority and requested slice as one
+/// execution/scheduler transaction. Validation refusals mean the scheduler
+/// mutation was never entered. `mutationRefused` carries the scheduler's own
+/// evidence after execution state was staged and then restored bit-for-bit;
+/// `committed` is the only outcome in which either owner's new state remains
+/// visible. `inconsistentExecutionState` is machine-integrity evidence rather
+/// than user input: the serialized generation validation and compensation
+/// edges cannot fail in a correct composition.
+public enum ProcessSchedulingTransactionOutcome<Result> {
+  case committed(result: Result, contract: ThreadSchedulingContract)
+  case mutationRefused(Result)
+  case invalidScheduling(ThreadSchedulingIssue)
+  case processTerminated
+  case invalidToken
+  case badState
+  case inconsistentExecutionState
+}
+
 /// First-start outcome for a thread owned by a process execution lifecycle.
 /// A terminated process can never gain a newly runnable thread, even if the
 /// execution slot itself is still suspended while teardown is pending.
@@ -1044,6 +1062,61 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     guard snapshot.realtime == nil else { return .realtimeOwned }
     guard jobs.allowsQoS(in: job, qos: qos) else { return .qosCeilingExceeded }
     return threads.setRequestedQoS(qos, of: token) ? .updated : .badState
+  }
+
+  /// Replace one exact generation's relative priority and requested slice as
+  /// a transaction with the scheduler owner. Section 12.2 makes the mutation
+  /// a live scheduling edge, not a passive information update: service already
+  /// consumed must close under the old weight, fractional service must survive
+  /// exactly, and the next virtual deadline must use the new weight and slice.
+  /// This lifecycle cannot perform that queue mutation itself, so it stages
+  /// generationed execution truth only after every input and state validation
+  /// succeeds, then invokes `mutation` exactly once. A declined mutation
+  /// restores the old contract bit-for-bit; a committed mutation leaves the
+  /// same replacement visible to execution snapshots, scheduler placement and
+  /// any later deadline withdrawal.
+  ///
+  /// The mutation receives the prior contract first and replacement second so
+  /// the scheduler can prove its slot still agrees with execution truth before
+  /// closing service. It runs beneath the caller's cross-owner serialization,
+  /// must perform only the scheduler state change and must not re-enter this
+  /// lifecycle. A false commit is meaningful only when the scheduler has left
+  /// its own state exactly at the old contract or restored it before returning;
+  /// this lifecycle mirrors that atomicity by restoring execution truth.
+  /// Unlike QoS replacement, deadline ownership is not a refusal:
+  /// relative priority and slice are orthogonal section 12.2 parameters and
+  /// remain the exact QoS-domain state the thread carries if a later thermal
+  /// or realtime-release edge removes deadline admission.
+  public mutating func transactThreadScheduling<Result>(
+    of token: ThreadExecutionToken,
+    relativePriority: Int,
+    requestedSlice: UInt64,
+    mutation: (ThreadSchedulingContract, ThreadSchedulingContract) -> (result: Result, commit: Bool)
+  ) -> ProcessSchedulingTransactionOutcome<Result> {
+    let contract: ThreadSchedulingContract
+    switch ThreadSchedulingContract.assess(
+      relativePriority: relativePriority, requestedSlice: requestedSlice)
+    {
+    case .valid(let assessed):
+      contract = assessed
+    case .refused(let issue):
+      return .invalidScheduling(issue)
+    }
+    guard !termination.isTerminated else { return .processTerminated }
+    guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
+    guard threads.canInstallScheduling(contract, of: token) else { return .badState }
+    let old = snapshot.scheduling
+    guard threads.installScheduling(contract, of: token) else {
+      return .inconsistentExecutionState
+    }
+    let output = mutation(old, contract)
+    if output.commit {
+      return .committed(result: output.result, contract: contract)
+    }
+    guard threads.rollbackSchedulingInstall(contract, restoring: old, of: token) else {
+      return .inconsistentExecutionState
+    }
+    return .mutationRefused(output.result)
   }
 
   /// Scheduler-facing job admission terms for one exact execution generation.

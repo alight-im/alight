@@ -216,15 +216,29 @@ struct PS2ElantechDecoder {
   private var pendingV3: (x: Int, y: Int, pressure: Int, width: Int)?
   private var singleFingerReports = 0
   private var reportedContactCount = 0
+  /// Standard PS/2 mouse bytes made from embedded trackpoint packets and
+  /// not yet taken by the stick's decoder. One six-byte trackpoint packet
+  /// makes one whole three-byte mouse packet.
+  private var stickBytes: [UInt8] = []
 
   init(info: PS2ElantechTouchpadInfo) {
     self.info = info
     packet.reserveCapacity(info.packetBytes)
+    stickBytes.reserveCapacity(3)
   }
 
   mutating func resynchronize() {
     packet.removeAll(keepingCapacity: true)
+    stickBytes.removeAll(keepingCapacity: true)
     pendingV3 = nil
+  }
+
+  /// The oldest byte made from an embedded trackpoint packet, or nil. The
+  /// driver feeds these to the stick's mouse decoder; they are never touch
+  /// contacts or touchpad buttons.
+  mutating func drainStick() -> UInt8? {
+    guard !stickBytes.isEmpty else { return nil }
+    return stickBytes.removeFirst()
   }
 
   /// A report with every contact and button up, used when the device may
@@ -491,6 +505,51 @@ struct PS2ElantechDecoder {
     return true
   }
 
+  // MARK: Embedded trackpoint
+
+  /// Turns one embedded trackpoint packet into the whole standard PS/2
+  /// mouse packet its movement and buttons are presented through. In the
+  /// embedded packet byte 0 carries the sign bits and the three buttons,
+  /// bytes 1 and 2 carry the inverted sign bits in their top bits, byte 3
+  /// carries the form signature, and bytes 4 and 5 carry the low eight
+  /// bits of the two's-complement nine-bit X and sensor-direction Y
+  /// movements. The sign of Y is opposite the direction the input service
+  /// expects, so it is inverted while the movement is decoded; the standard
+  /// mouse wire form then inverts it again because PS/2's wire direction is
+  /// opposite the HID report's. Firmware occasionally reports a movement
+  /// whose low byte contradicts the sign byte or reaches the out-of-range
+  /// negative edge of this encoding: those packets are discarded rather
+  /// than becoming jumps of 128 units.
+  private mutating func enqueueTrackpoint(_ bytes: [UInt8]) {
+    let tag = UInt32(bytes[0])
+      | UInt32(bytes[1]) << 8
+      | UInt32(bytes[2]) << 16
+      | UInt32(bytes[3]) << 24
+    switch tag & 0xffff_fff8 {
+    case 0x0600_0030, 0x1600_8020, 0x2680_0010, 0x3680_8000:
+      break
+    default:
+      return
+    }
+    guard bytes[4] != 0x80, bytes[5] != 0x80,
+      bytes[1] >> 7 != bytes[4] >> 7,
+      bytes[2] >> 7 != bytes[5] >> 7
+    else { return }
+
+    let x = Int(bytes[4]) - (Int(bytes[1] ^ 0x80) << 1)
+    let serviceY = (Int(bytes[2] ^ 0x80) << 1) - Int(bytes[5])
+    let wireY = -serviceY
+    guard x >= -127, x <= 127, wireY >= -127, wireY <= 127 else { return }
+    var first: UInt8 = 0x08 | (bytes[0] & 0x07)
+    if x < 0 { first |= 0x10 }
+    if wireY < 0 { first |= 0x20 }
+    stickBytes.append(contentsOf: [
+      first,
+      UInt8(bitPattern: Int8(x)),
+      UInt8(bitPattern: Int8(wireY)),
+    ])
+  }
+
   // MARK: HID reports
 
   private func buttons(for bytes: [UInt8]) -> UInt8 {
@@ -545,9 +604,10 @@ struct PS2ElantechDecoder {
       switch kindV3(of: whole) {
       case .unknown:
         return nil
-      case .debounce, .trackpoint:
-        // Trackpoint packets are embedded in the same stream. Until the
-        // stick is published as its own device they are not contacts.
+      case .debounce:
+        return nil
+      case .trackpoint:
+        enqueueTrackpoint(whole)
         return nil
       case .head, .tail:
         return processV3(whole, kind: kindV3(of: whole))
@@ -556,9 +616,10 @@ struct PS2ElantechDecoder {
       }
     default:
       switch kindV4(of: whole) {
-      case .unknown, .trackpoint:
-        // Trackpoint packets are embedded in the same stream. Until the
-        // stick is published as its own device they are not contacts.
+      case .unknown:
+        return nil
+      case .trackpoint:
+        enqueueTrackpoint(whole)
         return nil
       case .status:
         processStatus(whole)

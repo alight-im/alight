@@ -10,6 +10,10 @@ public enum BrowserLogin {
 
   /// Ten minutes for a person to approve on the website.
   static let loginRequestTTL: Duration = .seconds(10 * 60)
+  /// A form post from a browser on the same machine arrives at once. Ten
+  /// seconds is deliberately generous for a loaded machine, and bounds what
+  /// a stray or hostile loopback connection can withhold from the real one.
+  static let callbackReadTimeout: Duration = .seconds(10)
 
   /// `scheme://host[:port]` — the url crate's `Origin::ascii_serialization`
   /// for a tuple origin: the port appears only when it is not the scheme's
@@ -107,6 +111,25 @@ public enum BrowserLogin {
     }
   }
 
+  /// Saves an issued credential before validating it, then makes validation
+  /// best-effort. The callback itself is the authoritative delivery of a
+  /// credential the server has just minted: validation can personalize the
+  /// answer, but a network failure, a restarting server or a contradictory
+  /// answer to `/me` must never throw the credential away and send the
+  /// person through login again.
+  static func saveIssuedCredential(
+    _ config: ClientConfig,
+    homeDirectory: URL = ClientConfig.home(),
+    validate: () async throws -> String?
+  ) async throws -> (username: String?, validationError: (any Error)?) {
+    try config.save(homeDirectory: homeDirectory)
+    do {
+      return (try await validate(), nil)
+    } catch {
+      return (nil, error)
+    }
+  }
+
   /// Signs in from the website. With `alight`, the website signs the
   /// person in with Alight Account before approving
   /// (alight-cloud-services/docs/CAIRN.md, CLI).
@@ -155,7 +178,19 @@ public enum BrowserLogin {
       guard let connection = try listener.accept(timeout: remaining) else {
         break
       }
-      let request = try LoopbackHTTP.readRequest(connection)
+      let request: LoopbackRequest
+      do {
+        request = try LoopbackHTTP.readRequest(
+          connection, timeout: callbackReadTimeout)
+      } catch {
+        // A port scan, a browser pre-connection or a hostile local process
+        // must not end the ten-minute login window or starve the real form
+        // post that is already waiting behind it.
+        FileHandle.standardError.write(Data(
+          "cairn login: dropped an incomplete callback connection: \(error)\n".utf8))
+        connection.close()
+        continue
+      }
       let pathOk = request.method == "POST" && request.target == "/complete"
       let hostOk = request.header("host") == "127.0.0.1:\(port)"
       let originValue = request.header("origin")
@@ -205,20 +240,28 @@ public enum BrowserLogin {
         config.tokenExpiresAt = credential.expiresAt
           ?? Date().timeIntervalSince1970 + ClientApi.cliTokenLifetime
         do {
-          let api = try ClientApi(config: config)
-          let user = try await api.getApi("/me")
-          if let username = user["username"]?.string {
-            try config.save()
-            print(
-              "Signed in to \(config.server) as \(username).")
-            result = true
-          } else {
-            failure = "Cairn returned no account for the CLI credential"
+          let validation = try await saveIssuedCredential(config) {
+            let api = try ClientApi(config: config)
+            let user = try await api.getApi("/me")
+            return user["username"]?.string
           }
+          if let username = validation.username {
+            print("Signed in to \(config.server) as \(username).")
+          } else {
+            if let validationError = validation.validationError {
+              FileHandle.standardError.write(Data(
+                "cairn login: credential validation is unavailable: \(validationError)\n".utf8))
+            }
+            print(
+              "Signed in to \(config.server). The credential is saved; "
+                + "account validation could not be completed."
+            )
+          }
+          result = true
         } catch {
           FileHandle.standardError.write(Data(
-            "cairn login: CLI credential validation failed: \(error)\n".utf8))
-          failure = "Cairn did not accept the issued CLI credential"
+            "cairn login: could not save the CLI credential: \(error)\n".utf8))
+          failure = "the issued CLI credential could not be saved"
         }
       }
       if let failure, !result {

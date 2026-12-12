@@ -38,6 +38,21 @@ final class MouseTests: XCTestCase {
     for byte in [0x08, 0, 0] as [UInt8] { XCTAssertNil(mouse.accept(byte)) }
   }
 
+  func testReleaseAllReportsHeldButtonsUpOnce() throws {
+    var mouse = PS2MouseDecoder(wheel: false, extraButtons: false)
+    XCTAssertNil(mouse.accept(0x09))
+    XCTAssertNil(mouse.accept(0))
+    XCTAssertEqual(try values(mouse.accept(0))[HIDUsage(page: 9, id: 1).rawValue], 1)
+    let release = try values(mouse.releaseAll())
+    XCTAssertEqual(release[HIDUsage(page: 9, id: 1).rawValue], 0)
+    XCTAssertEqual(release[x], 0)
+    XCTAssertEqual(release[y], 0)
+    XCTAssertNil(mouse.releaseAll())
+
+    var fresh = PS2MouseDecoder(wheel: false, extraButtons: false)
+    XCTAssertNil(fresh.releaseAll())
+  }
+
   func testALostByteCostsOnePacketAndAnOverflowIsNoMovement() throws {
     var mouse = PS2MouseDecoder(wheel: false, extraButtons: false)
     // The tail of a packet whose head was lost, then a whole one.

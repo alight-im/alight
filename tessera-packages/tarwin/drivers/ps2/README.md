@@ -46,7 +46,10 @@ hardware that is not HID is translated to HID).
   four-byte client at position 2. Those bytes are the stick's own mouse
   stream, never touchpad contacts: they feed a plain mouse decoder whose
   reports reach the input service on the stick's own ring, and the stick
-  is published as a second input device behind the port. Elantech touchpads are
+  is published as a second input device behind the port. Sleep or a reset
+  of a mouse-form device first reports every held mouse button up, so a
+  stick button is not left down after the touchpad's contacts lift.
+  Elantech touchpads are
   detected by their magic knock and firmware signature. Hardware version
   1 uses its fixed application-note range, registers 16 and 17 and its
   parity-checked four-byte packets; version 2 uses its firmware range
@@ -60,7 +63,14 @@ hardware that is not HID is translated to HID).
   Firmware with jumpy one-finger starts has its first two noisy reports
   dropped, debounce packets are ignored, and the broken version-3 module
   whose sample query marks absolute mode unusable remains a plain mouse.
-  Embedded trackpoint packets are not contacts. Cypress touchpads are
+  When firmware says the pad has an integrated trackpoint, the embedded
+  trackpoint packets of hardware versions 3 and 4 are decoded as the
+  nine-bit two's-complement relative movements they are: contradictory
+  sign evidence and the encoding's out-of-range negative edge are dropped
+  as firmware noise, while each sound packet becomes one standard
+  three-button relative-mouse packet. That stream reaches the input
+  service on the stick's own ring and node rather than being merged into
+  or mistaken for touchpad input. Cypress touchpads are
   detected by the signature of their four-nibble extension-command
   identity query. Their firmware version decides whether the metrics
   answer can be trusted, geometry and pressure limits come from that
@@ -152,13 +162,13 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 9 and later, and the Cypress,
-Elantech or ALPS pass-through pointing stick as a second device. On a
-DualPoint the stick's movement is unserved while its buttons reach the
-pad as the combined state the hardware means them to be; the Synaptics
-pass-through stick is served as its own device, but a stick that appears
-or vanishes while its touchpad keeps its identity is not noticed until
-the pad is next brought up.
+Not implemented: ALPS protocol versions 9 and later, and the Cypress or
+ALPS pass-through pointing stick as a second device. On a DualPoint the
+stick's movement is unserved while its buttons reach the pad as the
+combined state the hardware means them to be; the Synaptics pass-through
+stick and the Elantech integrated trackpoint are served as their own
+devices, but a stick that appears or vanishes while its touchpad keeps its
+identity is not noticed until the pad is next brought up.
 
 ## Tests
 

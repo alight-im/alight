@@ -101,7 +101,7 @@ private func openSerial(
 
 @Test func exchangeRoutePublishesExactCanonicalSerialLaneAndDecision() throws {
   try withExchangeRoutingFixture { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var attempts: [(channel: UInt64, lane: ExceptionOfferLane, exchange: UInt64, bytes: Int)] = []
     var wireEvidenceValid = true
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
@@ -145,7 +145,7 @@ private func openSerial(
 
 @Test func exchangeRouteUsesTableEndStatesForEscalationAndTermination() throws {
   try withExchangeRoutingFixture(firstSerial: 101) { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var channels: [UInt64] = []
     var serials: [UInt64] = []
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
@@ -180,7 +180,7 @@ private func openSerial(
 
 @Test func exchangeRouteWaitStopEndsRoutingWithoutLaterLanes() throws {
   try withExchangeRoutingFixture { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var channels: [UInt64] = []
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
       table: &table,
@@ -207,7 +207,7 @@ private func openSerial(
 
 @Test func exchangeRouteTransportRefusalClosesEveryPendingOfferBeforeEscalating() throws {
   try withExchangeRoutingFixture(firstSerial: 41) { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var channels: [UInt64] = []
     var serials: [UInt64] = []
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
@@ -237,7 +237,7 @@ private func openSerial(
 
 @Test func exchangeRoutePublicationFailureConsumesSerialsWithoutSendingOrLeakingSlots() throws {
   try withExchangeRoutingFixture(firstSerial: 7, outputBytes: 16) { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var sends = 0
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
       table: &table,
@@ -267,7 +267,7 @@ private func openSerial(
 
 @Test func exchangeRouteSerialExhaustionStopsLaterOffersWithoutWrapping() throws {
   try withExchangeRoutingFixture(firstSerial: UInt64.max) { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var channels: [UInt64] = []
     var serials: [UInt64] = []
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
@@ -291,7 +291,7 @@ private func openSerial(
     #expect(resolution == .processTerminated(recordCrashReport: true))
     #expect(channels == [10])
     #expect(serials == [UInt64.max])
-    #expect(table.serialExhausted)
+    #expect(table.serialExhausted == true)
     #expect(table.occupiedCount == 0)
     #expect(table.open(thread: 900, handler: 901) == .refused(.serialExhausted))
   }
@@ -386,7 +386,7 @@ private func openSerial(
 
 @Test func exchangeRouteZeroCapacityIsLaneUnavailableWithoutInvokingTransport() throws {
   try withExchangeRoutingFixture(capacity: 0) { table, jobs, message, output in
-    #expect(jobs.setExceptionChannel(of: 2, to: 30))
+    #expect(jobs.setExceptionChannel(of: 2, to: 30) == true)
     var sends = 0
     let resolution = ExceptionExchangeRoutePublication.routeProjectingDiagnostic(
       table: &table,

@@ -446,7 +446,7 @@ cairn_fuse_session_t cairn_fuse_mount(const cairn_fuse_ops *ops, void *context,
   return session;
 }
 
-void cairn_fuse_unmount(cairn_fuse_session_t session) {
+void cairn_fuse_shutdown(cairn_fuse_session_t session) {
   if (!session) {
     return;
   }
@@ -455,6 +455,12 @@ void cairn_fuse_unmount(cairn_fuse_session_t session) {
     pthread_join(session->workers[index], NULL);
   }
   fuse_remove_signal_handlers(session->session);
+}
+
+void cairn_fuse_destroy(cairn_fuse_session_t session) {
+  if (!session) {
+    return;
+  }
   fuse_session_destroy(session->session);
   fuse_opt_free_args(&session->args);
   free(session);

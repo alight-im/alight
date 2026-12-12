@@ -136,10 +136,14 @@ final class PS2Core: Sendable {
         throw error
       }
       var device = Device(driver: driver, node: node, epoch: state.epochs)
-      // A pass-through stick is a pointing device of its own behind the
-      // pad's port: its own node and ring. One that cannot be presented is
+      // A pointing stick behind or beside the pad is a pointing device of
+      // its own: its own node and ring. One that cannot be presented is
       // logged and left out; it does not take the pad down.
-      if state.controller.sticks[port] != nil, case .synapticsTouchpad = kind {
+      let stickServed = switch kind {
+      case .synapticsTouchpad, .elantechTouchpad: true
+      case .keyboard, .mouse, .cypressTouchpad, .alpsTouchpad: false
+      }
+      if state.controller.sticks[port] != nil, stickServed {
         do throws(DriverError) {
           let publication = try device.driver.attachStick(
             writer: environment.inputStream(port: port))

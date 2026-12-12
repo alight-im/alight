@@ -74,15 +74,17 @@ public enum PS2DeviceKind: Equatable, Sendable {
   case alpsTouchpad(PS2ALPSTouchpadInfo)
 }
 
-/// A pointing stick behind a touchpad's pass-through port: a standard
-/// PS/2 mouse in its relative mode, probed through the pad's command
-/// tunnel and served as a pointing device of its own.
+/// A pointing stick behind or beside a touchpad, served as a pointing
+/// device of its own. A pass-through stick is a standard PS/2 mouse in
+/// its relative mode, probed through the pad's command tunnel; an
+/// integrated trackpoint is translated into that same mouse form.
 public struct PS2PassThroughStick: Equatable, Sendable {
   /// The stick's packet form: three bytes plain, or four with a wheel,
   /// or four with a wheel and two more buttons.
   public let wheel: Bool
   public let extraButtons: Bool
-  /// The identity byte the stick answered with after its form sequences.
+  /// The identity byte a pass-through stick answered with after its form
+  /// sequences, or zero for an integrated trackpoint with no such byte.
   public let identity: UInt8
 
   public init(wheel: Bool, extraButtons: Bool, identity: UInt8) {
@@ -1802,6 +1804,9 @@ public final class I8042Controller {
       try elantechReset(port)
       let info = try elantechHardware(port)
       try elantechStart(port, info)
+      sticks[port] = info.hasTrackpoint
+        ? PS2PassThroughStick(wheel: false, extraButtons: false, identity: 0)
+        : nil
       return info
     } catch {
       _ = try? elantechReset(port)

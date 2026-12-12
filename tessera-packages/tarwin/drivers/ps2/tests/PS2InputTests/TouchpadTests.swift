@@ -647,6 +647,10 @@ final class TouchpadTests: XCTestCase {
     XCTAssertEqual(manager.children[stickNode]?.busLocalAddress, [1, 1])
     XCTAssertEqual(environment.streams[.second]?.count, 2)
     _ = try manager.endpoint("mouse")
+    // Reading the empty stick ring first leaves its consumer idle, so the
+    // report below proves the driver wakes the input service rather than
+    // only leaving bytes for a poll.
+    XCTAssertTrue(environment.streams[.second]![1].events().isEmpty)
 
     chip.moveStick(dx: 5, dy: -3, buttons: 1)
     var quiet = 0

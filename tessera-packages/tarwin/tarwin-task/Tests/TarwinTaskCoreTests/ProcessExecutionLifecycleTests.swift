@@ -2006,3 +2006,205 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
     }
   }
 }
+
+@Test func schedulingTransactionCommitsAndRestoresExactGenerationState() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      let initial = ThreadSchedulingContract.default
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == initial)
+      var mutations = 0
+
+      let refused = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: 7, requestedSlice: 11_000_000
+      ) { old, replacement in
+        mutations += 1
+        #expect(old == initial)
+        #expect(replacement.relativePriority == 7)
+        #expect(replacement.requestedSlice == 11_000_000)
+        return (result: 61, commit: false)
+      }
+      guard case .mutationRefused(let refusalEvidence) = refused else {
+        Issue.record("scheduler-refused scheduling transaction did not preserve evidence")
+        return
+      }
+      #expect(refusalEvidence == 61)
+      #expect(mutations == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == initial)
+
+      let committed = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: 7, requestedSlice: 11_000_000
+      ) { _, _ in
+        mutations += 1
+        return (result: 62, commit: true)
+      }
+      guard case .committed(let commitEvidence, let installed) = committed else {
+        Issue.record("valid scheduling transaction was refused")
+        return
+      }
+      #expect(commitEvidence == 62)
+      #expect(installed.relativePriority == 7)
+      #expect(installed.requestedSlice == 11_000_000)
+      #expect(mutations == 2)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == installed)
+
+      // A deadline reservation owns QoS, not the orthogonal section 12.2
+      // weight/slice pair. The replacement remains legal and becomes the exact
+      // ordinary-QoS state a later thermal withdrawal returns to.
+      guard case .installed = lifecycle.setThreadRealtime(
+        of: lifecycle.mainThread, period: 10_000_000, computation: 2_000_000,
+        constraint: 5_000_000, realtimeEntitled: true, jobs: &jobs)
+      else {
+        Issue.record("realtime installation for scheduling transaction failed")
+        return
+      }
+      let realtimeReplacement = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: -3, requestedSlice: 4_000_000
+      ) { old, replacement in
+        mutations += 1
+        #expect(old == installed)
+        #expect(replacement.weight == 14)
+        return (result: 63, commit: true)
+      }
+      guard case .committed(_, let ordinaryAfterDeadline) = realtimeReplacement else {
+        Issue.record("deadline-owned thread could not replace orthogonal scheduling state")
+        return
+      }
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == ordinaryAfterDeadline)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 5)
+
+      guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+        Issue.record("main-thread start for scheduling mutation failed")
+        return
+      }
+      #expect(lifecycle.setThreadBlocked(true, of: lifecycle.mainThread) == true)
+      let blockedReplacement = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: 15, requestedSlice: 20_000_000
+      ) { old, _ in
+        mutations += 1
+        #expect(old == ordinaryAfterDeadline)
+        return (result: 64, commit: true)
+      }
+      guard case .committed(_, let blockedInstalled) = blockedReplacement else {
+        Issue.record("blocked live thread could not replace scheduling state")
+        return
+      }
+      #expect(blockedInstalled.relativePriority == 15)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == blockedInstalled)
+
+      let beforeInvalid = mutations
+      let invalid = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: 16, requestedSlice: 20_000_000
+      ) { _, _ in
+        mutations += 1
+        return (result: 65, commit: true)
+      }
+      guard case .invalidScheduling(.priorityAboveMaximum(16)) = invalid else {
+        Issue.record("out-of-range priority was not refused before scheduler mutation")
+        return
+      }
+      #expect(mutations == beforeInvalid)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == blockedInstalled)
+    }
+  }
+}
+
+@Test func schedulingTransactionStopsAtKillAndProcessDeathBoundaries() throws {
+  try withLifecycle(capacity: 1) { lifecycle in
+    withJobs(maximumThreads: 1) { jobs in
+      guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+        Issue.record("main-thread start failed")
+        return
+      }
+      #expect(lifecycle.requestThreadStop(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs) == .stopRequested)
+      var mutations = 0
+      let stopping = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: 1, requestedSlice: 2_000_000
+      ) { _, _ in
+        mutations += 1
+        return (result: 71, commit: true)
+      }
+      guard case .badState = stopping else {
+        Issue.record("stopping thread accepted a new scheduling domain")
+        return
+      }
+      #expect(mutations == 0)
+
+      let end = lifecycle.completeThreadStop(
+        lifecycle.mainThread, resources: lifecycleResources(), jobs: &jobs)
+      guard case .ended(let processEmpty, let termination) = end else {
+        Issue.record("safe-point completion did not end the killed thread")
+        return
+      }
+      #expect(processEmpty)
+      #expect(termination?.reason == .lastThreadExited)
+      let dead = lifecycle.transactThreadScheduling(
+        of: lifecycle.mainThread, relativePriority: 1, requestedSlice: 2_000_000
+      ) { _, _ in
+        mutations += 1
+        return (result: 72, commit: true)
+      }
+      guard case .processTerminated = dead else {
+        Issue.record("terminated process accepted thread scheduling mutation")
+        return
+      }
+      #expect(mutations == 0)
+    }
+  }
+}
+
+@Test func schedulingTransactionsStayExactAcrossALargeThreadPopulation() throws {
+  let capacity = 513
+  try withLifecycle(capacity: capacity) { lifecycle in
+    withJobs(maximumThreads: UInt32(capacity)) { jobs in
+      var tokens: [ThreadExecutionToken] = [lifecycle.mainThread]
+      tokens.reserveCapacity(capacity)
+      for id in 2...UInt64(capacity) {
+        guard case .admitted(let token) = lifecycle.admitThread(
+          id: id, contract: lifecycleThread(id: id), runtime: lifecycleRuntime(id: id), jobs: &jobs)
+        else {
+          Issue.record("thread admission for scheduling scale test failed")
+          return
+        }
+        tokens.append(token)
+      }
+
+      var mutations = 0
+      var failures = 0
+      measureKernelOperations {
+        for token in tokens {
+          let priority = Int(token.id % 32) - 16
+          let slice = 1_000_000 + (token.id % 20) * 1_000_000
+          let outcome = lifecycle.transactThreadScheduling(
+            of: token, relativePriority: priority, requestedSlice: slice
+          ) { _, replacement in
+            mutations += 1
+            guard replacement.relativePriority == priority,
+              replacement.requestedSlice == slice
+            else { return (result: false, commit: false) }
+            return (result: true, commit: true)
+          }
+          guard case .committed(let evidence, _) = outcome, evidence else {
+            failures += 1
+            continue
+          }
+        }
+      }
+      #expect(failures == 0)
+      #expect(mutations == tokens.count * 10)
+
+      var wrong = 0
+      for token in tokens {
+        let expectedPriority = Int(token.id % 32) - 16
+        let expectedSlice = 1_000_000 + (token.id % 20) * 1_000_000
+        let scheduling = lifecycle.threadSnapshot(of: token)?.scheduling
+        if scheduling?.relativePriority != expectedPriority
+          || scheduling?.requestedSlice != expectedSlice
+        {
+          wrong += 1
+        }
+      }
+      #expect(wrong == 0)
+    }
+  }
+}

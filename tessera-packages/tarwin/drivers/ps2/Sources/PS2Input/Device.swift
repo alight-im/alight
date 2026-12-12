@@ -71,11 +71,11 @@ public enum PS2ByteOutcome: Equatable, Sendable {
 
 public struct PS2HIDDriver: ~Copyable {
   public var device: HIDInputDevice<PS2HIDTransport>
-  /// The pass-through pointing stick behind the port's touchpad, presented
-  /// as the plain HID mouse it is, when one answered the probe and the
-  /// driver runtime supplied its ring. Its bytes are unwrapped from the
-  /// touchpad's absolute stream by the touchpad's decoder.
-  public var stickDevice: HIDInputDevice<PS2HIDTransport>?
+  /// The pointing stick behind or beside the port's touchpad, presented
+  /// as the plain HID mouse it is when the driver runtime supplied its
+  /// ring. Its bytes are unwrapped from the touchpad's absolute stream by
+  /// the touchpad's decoder.
+  private var stickDevice: HIDInputDevice<PS2HIDTransport>?
   public let port: PS2Port
   public let kind: PS2DeviceKind
   private let controller: I8042Controller
@@ -86,6 +86,7 @@ public struct PS2HIDDriver: ~Copyable {
   private var cypress: PS2CypressDecoder?
   private var alps: PS2ALPSDecoder?
   private var stickMouse: PS2MouseDecoder?
+  private var stickAttached = false
 
   /// The ACPI identities of the controller's two device nodes.
   public static let keyboardHardwareIDs = ["PNP0303", "PNP030B"]
@@ -125,16 +126,21 @@ public struct PS2HIDDriver: ~Copyable {
     self.device = device
   }
 
-  /// Presents the pass-through stick the controller found behind the
-  /// port's Synaptics touchpad, as the plain HID mouse it is, on its own
-  /// ring, and answers what publishing its node takes. A pad without a
-  /// probed stick behind it has nothing to present.
+  /// Presents the pointing stick the controller found behind or beside
+  /// the port's touchpad, as the plain HID mouse it is, on its own ring,
+  /// and answers what publishing its node takes. A pad without a stick has
+  /// nothing to present.
   public mutating func attachStick(writer: consuming InputReportWriter) throws(DriverError)
     -> (properties: [(key: String, value: PropertyValue)], descriptorBytes: [UInt8])
   {
-    guard case .none = stickDevice, case .synapticsTouchpad = kind,
-      let stick = controller.sticks[port]
+    guard !stickAttached, let stick = controller.sticks[port]
     else { throw .unsupported("the port has no pass-through stick") }
+    switch kind {
+    case .synapticsTouchpad, .elantechTouchpad:
+      break
+    case .keyboard, .mouse, .cypressTouchpad, .alpsTouchpad:
+      throw .unsupported("the port has no pass-through stick")
+    }
     let device = try HIDInputDevice(
       transport: PS2HIDTransport(
         controller: controller, port: port,
@@ -143,7 +149,8 @@ public struct PS2HIDDriver: ~Copyable {
       writer: writer)
     let publication = (properties: device.nodeProperties, descriptorBytes: device.descriptorBytes)
     stickMouse = PS2MouseDecoder(wheel: stick.wheel, extraButtons: stick.extraButtons)
-    stickDevice = device
+    stickDevice = consume device
+    stickAttached = true
     return publication
   }
 
@@ -159,16 +166,28 @@ public struct PS2HIDDriver: ~Copyable {
     // The unwrapped bytes are drained whether or not the stick was ever
     // presented: undrained ones would otherwise accumulate without bound.
     while let stickByte = touchpad?.drainStick() {
-      guard case .report(let bytes)? = stickMouse?.accept(stickByte) else { continue }
-      if case .delivered(let notify) = deliverStick(bytes, timestampNanoseconds) {
-        if case .delivered(let existing) = outcome {
-          outcome = .delivered(notifyPeer: existing || notify)
-        } else if case .absorbed = outcome {
-          outcome = .delivered(notifyPeer: notify)
-        }
-      }
+      outcome = Self.merging(outcome, acceptStick(stickByte, timestampNanoseconds))
+    }
+    while let stickByte = elantech?.drainStick() {
+      outcome = Self.merging(outcome, acceptStick(stickByte, timestampNanoseconds))
     }
     return .success(outcome)
+  }
+
+  /// One unwrapped stick byte. A pass-through stick that answers its own
+  /// reset announcement forgets what was held exactly as a directly
+  /// attached mouse does; the release is still a report on the stick's
+  /// own ring.
+  private mutating func acceptStick(_ byte: UInt8, _ timestamp: UInt64) -> PS2ByteOutcome {
+    switch stickMouse?.accept(byte) {
+    case .report(let bytes)?:
+      return deliverStick(bytes, timestamp)
+    case .announced?:
+      guard case .report(let bytes)? = stickMouse?.releaseAll() else { return .absorbed }
+      return deliverStick(bytes, timestamp)
+    case nil:
+      return .absorbed
+    }
   }
 
   /// The port device's own decoding of one byte, before the stick's share
@@ -193,20 +212,16 @@ public struct PS2HIDDriver: ~Copyable {
       // hardware packet. Deliver the queued second frame in the same
       // interrupt rather than wait for motion that may never come.
       while case .report(let extra)? = alps?.drain() {
-        let next = deliver(extra, timestampNanoseconds)
-        if case .delivered(let notify) = next {
-          if case .delivered(let existing) = outcome {
-            outcome = .delivered(notifyPeer: existing || notify)
-          } else {
-            outcome = next
-          }
-        }
+        outcome = Self.merging(outcome, deliver(extra, timestampNanoseconds))
       }
       return .success(outcome)
     case .announced:
-      // A keyboard forgets what was held when it resets.
+      // A device forgets what was held when it resets.
       var outcome = PS2ByteOutcome.absorbed
       if kind == .keyboard, case .report(let bytes)? = keyboard.releaseAll() {
+        outcome = deliver(bytes, timestampNanoseconds)
+      }
+      if case .mouse = kind, case .report(let bytes)? = mouse.releaseAll() {
         outcome = deliver(bytes, timestampNanoseconds)
       }
       if case .synapticsTouchpad = kind, case .report(let bytes)? = touchpad?.releaseAll() {
@@ -229,28 +244,45 @@ public struct PS2HIDDriver: ~Copyable {
   }
 
   /// After the system slept: nothing is known to be held any more, and a
-  /// half-read packet is not finished by what comes next.
+  /// half-read packet is not finished by what comes next. The port device
+  /// and its stick each release what they were reporting: one sleep can
+  /// otherwise leave a button down after every touch contact was lifted.
   public mutating func resumed(timestampNanoseconds: UInt64) -> PS2ByteOutcome {
-    mouse.resynchronize()
-    stickMouse?.resynchronize()
+    var outcome = PS2ByteOutcome.absorbed
+    if case .report(let bytes)? = mouse.releaseAll() {
+      outcome = Self.merging(outcome, deliver(bytes, timestampNanoseconds))
+    }
+    if case .report(let bytes)? = stickMouse?.releaseAll() {
+      outcome = Self.merging(outcome, deliverStick(bytes, timestampNanoseconds))
+    }
     if case .report(let bytes)? = touchpad?.releaseAll() {
-      return deliver(bytes, timestampNanoseconds)
+      outcome = Self.merging(outcome, deliver(bytes, timestampNanoseconds))
     }
     touchpad?.resynchronize()
     if case .report(let bytes)? = elantech?.releaseAll() {
-      return deliver(bytes, timestampNanoseconds)
+      outcome = Self.merging(outcome, deliver(bytes, timestampNanoseconds))
     }
     elantech?.resynchronize()
     if case .report(let bytes)? = cypress?.releaseAll() {
-      return deliver(bytes, timestampNanoseconds)
+      outcome = Self.merging(outcome, deliver(bytes, timestampNanoseconds))
     }
     cypress?.resynchronize()
     if case .report(let bytes)? = alps?.releaseAll() {
-      return deliver(bytes, timestampNanoseconds)
+      outcome = Self.merging(outcome, deliver(bytes, timestampNanoseconds))
     }
     alps?.resynchronize()
-    guard case .report(let bytes)? = keyboard.releaseAll() else { return .absorbed }
-    return deliver(bytes, timestampNanoseconds)
+    if case .report(let bytes)? = keyboard.releaseAll() {
+      outcome = Self.merging(outcome, deliver(bytes, timestampNanoseconds))
+    }
+    return outcome
+  }
+
+  /// The union of two input-delivery outcomes: either ring having a
+  /// sleeping reader wakes it.
+  private static func merging(_ outcome: PS2ByteOutcome, _ next: PS2ByteOutcome) -> PS2ByteOutcome {
+    guard case .delivered(let existing) = outcome else { return next }
+    guard case .delivered(let notify) = next else { return outcome }
+    return .delivered(notifyPeer: existing || notify)
   }
 
   private mutating func deliver(_ bytes: [UInt8], _ timestamp: UInt64) -> PS2ByteOutcome {
@@ -263,9 +295,9 @@ public struct PS2HIDDriver: ~Copyable {
   }
 
   private mutating func deliverStick(_ bytes: [UInt8], _ timestamp: UInt64) -> PS2ByteOutcome {
-    guard var device = stickDevice else { return .absorbed }
+    guard var device = stickDevice.take() else { return .absorbed }
     let outcome = device.received(bytes, timestampNanoseconds: timestamp)
-    stickDevice = device
+    stickDevice = consume device
     // A full ring loses the report, as for every input device; the ring
     // marks the loss for its reader.
     guard case .success(let notify) = outcome else { return .absorbed }
@@ -280,18 +312,18 @@ public struct PS2HIDDriver: ~Copyable {
   public mutating func sendStick(_ bytes: [UInt8], kind: HIDReportKind)
     -> Result<Void, DriverError>?
   {
-    guard var device = stickDevice else { return nil }
+    guard var device = stickDevice.take() else { return nil }
     let result = device.send(bytes, kind: kind)
-    stickDevice = device
+    stickDevice = consume device
     return result
   }
 
   public mutating func readStick(_ kind: HIDReportKind, reportID: UInt8)
     -> Result<[UInt8], DriverError>?
   {
-    guard var device = stickDevice else { return nil }
+    guard var device = stickDevice.take() else { return nil }
     let result = device.read(kind, reportID: reportID)
-    stickDevice = device
+    stickDevice = consume device
     return result
   }
 }

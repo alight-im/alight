@@ -3,7 +3,9 @@ import XCTest
 
 final class ExceptionExchangeSerialTests: XCTestCase {
   func testZeroIsNotAFreshExceptionExchangeSerial() {
-    XCTAssertNil(ExceptionExchangeSerialIssuer(first: 0))
+    if case .some = ExceptionExchangeSerialIssuer(first: 0) {
+      XCTFail("zero first serial was accepted")
+    }
   }
 
   func testSerialsAreNonzeroMonotonicAndIssuedExactlyOnce() {

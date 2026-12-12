@@ -145,6 +145,15 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
   /// cumulative, monotonic and fail-closed on overflow; the scheduler must
   /// charge an execution boundary before the generation ends.
   public let cpuTime: UInt64
+  /// Relative priority and requested slice last accepted for this exact
+  /// execution generation. They are ordinary thread scheduling policy rather
+  /// than a deadline reservation: a deadline-class thread may carry them for
+  /// the QoS domain it returns to after reservation withdrawal, but they do
+  /// not alter deadline accounting. Scheduler virtual-time conversion still
+  /// belongs to the scheduler; the embedded contract carries the exact
+  /// section 12.2 weight and virtual-slice arithmetic both owners must agree
+  /// on before a mutation commits.
+  public let scheduling: ThreadSchedulingContract
   /// Deadline reservation currently owned by this exact execution generation,
   /// or nil when it is running only under QoS. Reservation accounting is
   /// released by the same execution-end edge that makes the thread unable to
@@ -157,6 +166,7 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
     endCause: ThreadExecutionEndCause?, isa: TaskISA, threadPointer: UInt64,
     exitCode: Int64, visibleState: ThreadExecutionVisibleState,
     requestedQoS: UInt8, cpuTime: UInt64,
+    scheduling: ThreadSchedulingContract = .default,
     realtime: ThreadRealtimeContract? = nil
   ) {
     self.token = token
@@ -168,6 +178,7 @@ public struct ThreadExecutionSnapshot: Equatable, Sendable {
     self.visibleState = visibleState
     self.requestedQoS = requestedQoS
     self.cpuTime = cpuTime
+    self.scheduling = scheduling
     self.realtime = realtime
   }
 }
@@ -273,6 +284,12 @@ public struct ThreadExecutionSlot {
   fileprivate var blocked = false
   fileprivate var requestedQoS: UInt8 = 2
   fileprivate var cpuTime: UInt64 = 0
+  /// Ordinary section 12.2 scheduling parameters owned by this generation.
+  /// Unlike a realtime reservation they carry no job accounting; their exact
+  /// mutation still needs generationed execution truth because the scheduler
+  /// closes consumed service under the old weight in the same cross-owner
+  /// edge.
+  fileprivate var scheduling: ThreadSchedulingContract = .default
   /// Deadline reservation owned by this generation. This is execution
   /// lifetime state rather than scheduler placement: the end edge moves its
   /// exact charge into the registry's pending-release total before the slot
@@ -558,6 +575,7 @@ public struct ProcessThreadRegistry: ~Copyable {
     slots[slot].blocked = false
     slots[slot].requestedQoS = qos
     slots[slot].cpuTime = 0
+    slots[slot].scheduling = .default
     slots[slot].realtime = nil
     // Admission is the birth edge of a new execution generation. Even though
     // normal retirement zeroes the slot, lane identity must be initialized
@@ -634,7 +652,8 @@ public struct ProcessThreadRegistry: ~Copyable {
       threadPointer: slots[slot].runtime?.threadPointerValue() ?? contract.tcb,
       exitCode: slots[slot].exitCode,
       visibleState: visibleState, requestedQoS: slots[slot].requestedQoS,
-      cpuTime: slots[slot].cpuTime, realtime: slots[slot].realtime)
+      cpuTime: slots[slot].cpuTime, scheduling: slots[slot].scheduling,
+      realtime: slots[slot].realtime)
   }
 
   /// Whether `mappingBase` is the base of this exact generation's immutable
@@ -674,6 +693,56 @@ public struct ProcessThreadRegistry: ~Copyable {
       slots[slot].phase == .suspended || slots[slot].phase == .running
     else { return false }
     slots[slot].requestedQoS = qos
+    return true
+  }
+
+  /// Whether this exact generation can accept replacement section 12.2
+  /// scheduling parameters. Suspended and running threads both have a future
+  /// scheduling domain: suspension is the created-not-started state, not a
+  /// stopped-after-start state. Stopping and ended generations are refused
+  /// because kill/end authority has already ended every future user-dispatch
+  /// edge that could consume the replacement.
+  func canInstallScheduling(
+    _ contract: ThreadSchedulingContract, of token: ThreadExecutionToken
+  ) -> Bool {
+    guard let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running
+    else { return false }
+    return true
+  }
+
+  /// Install replacement priority/slice execution state after the lifecycle
+  /// has validated the exact generation. No job ledger is involved, but the
+  /// wider scheduler transaction still owns whether the replacement commits:
+  /// the scheduler must close already-consumed virtual service under the old
+  /// weight before this execution truth may remain visible.
+  @discardableResult
+  mutating func installScheduling(
+    _ contract: ThreadSchedulingContract, of token: ThreadExecutionToken
+  ) -> Bool {
+    guard canInstallScheduling(contract, of: token), let slot = exactIndex(of: token)
+    else { return false }
+    slots[slot].scheduling = contract
+    return true
+  }
+
+  /// Reverse a just-installed priority/slice replacement when the scheduler
+  /// half of the cross-owner transaction declines commit. This is exact
+  /// compensation, not a second semantic policy mutation: the generation must
+  /// still hold the installed value, and the prior contract returns
+  /// bit-for-bit so a refused mutation cannot erase fractional-service
+  /// evidence the scheduler closed under the old parameters.
+  @discardableResult
+  mutating func rollbackSchedulingInstall(
+    _ installed: ThreadSchedulingContract,
+    restoring old: ThreadSchedulingContract,
+    of token: ThreadExecutionToken
+  ) -> Bool {
+    guard let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running,
+      slots[slot].scheduling == installed
+    else { return false }
+    slots[slot].scheduling = old
     return true
   }
 
