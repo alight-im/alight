@@ -7103,6 +7103,245 @@ private func admitCompositionCRBInterface(
   print("large memory-map CRB control admission, 4 passes: \(elapsed)")
 }
 
+// MARK: - TIS/FIFO control-surface composition
+
+private func compositionMemoryMappedTPM2Table(platformClass: UInt16 = 0) -> [UInt8] {
+  var table = compositionTPM2Table(startMethod: 6, controlAddress: 0)
+  putLE(&table, at: 36, value: UInt64(platformClass), width: 2)
+  table[9] = 0
+  var sum: UInt8 = 0
+  for byte in table { sum &+= byte }
+  table[9] = 0 &- sum
+  return table
+}
+
+private func admitCompositionFIFOInterface(
+  fixture: CompositionFixture, memory: HostBytes,
+  into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitACPITPM2Interface(
+      memory, map: map, at: fixture.mapAddress)
+    { return failure }
+    return nil
+  }
+}
+
+@Test func tpmFIFOControlAdmissionBindsTheFixedPCApertureOnce() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionMemoryMappedTPM2Table())
+  try #require(admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitTPMFIFOControlSurface(map: map, at: fixture.mapAddress) {
+    case .success(let admission):
+      #expect(admission.localityWindowAddress == TPMFIFOControlSurfaceShape.pcClientApertureAddress)
+      #expect(admission.registerWindowBytes == TPMFIFOControlSurfaceShape.localityWindowBytes)
+    case .failure(let failure):
+      Issue.record("valid memory-mapped FIFO evidence was refused: \(failure)")
+    }
+    #expect(composition.tpmFIFOControlAdmissionConsumed)
+    if case .failure(let failure) = composition.admitTPMFIFOControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmFIFOControlAlreadyAdmitted)
+    } else {
+      Issue.record("the machine's FIFO control authority was issued twice")
+    }
+  }
+}
+
+@Test func tpmFIFOControlAdmissionRequiresTheCompleteTPM2EvidenceFirst() throws {
+  var unordered = EarlyBootComposition()
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = unordered.admitTPMFIFOControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .ordering(.handoffNotAdmitted))
+    } else {
+      Issue.record("FIFO admission preceded the immutable handoff")
+    }
+  }
+
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMFIFOControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmFIFOBeforeACPITPM2)
+    } else {
+      Issue.record("FIFO admission invented transport authority without TPM2 evidence")
+    }
+  }
+  #expect(!composition.tpmFIFOControlAdmissionConsumed)
+}
+
+@Test func tpmFIFOControlAdmissionPreservesValidAbsenceAsNoTransport() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory()
+  try #require(admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMFIFOControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmFIFOInterfaceAbsent)
+    } else {
+      Issue.record("a machine with no TPM2 table received FIFO authority")
+    }
+  }
+  #expect(!composition.tpmFIFOControlAdmissionConsumed)
+}
+
+@Test func tpmFIFOControlAdmissionRefusesOtherTransportsAndServerPlatformEvidence() throws {
+  for startMethod in [
+    ACPITPM2StartMethod.commandBuffer, .commandBufferWithStartMethod,
+    .commandBufferWithArmSMC, .commandBufferWithPluton, .commandBufferWithArmFFA,
+  ] {
+    let fixture = compositionFixture(usableRegions: twoUsableRegions())
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    let memory = compositionACPIMemory(
+      includeTPM2: true, tpm2: compositionTPM2Table(startMethod: startMethod.rawValue))
+    try #require(admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+    fixture.map.withUnsafeBytes { map in
+      if case .failure(let failure) = composition.admitTPMFIFOControlSurface(
+        map: map, at: fixture.mapAddress)
+      {
+        #expect(failure == .tpmFIFOUnsupportedStartMethod(startMethod))
+      } else {
+        Issue.record("a non-FIFO start method became fixed register authority")
+      }
+    }
+    #expect(!composition.tpmFIFOControlAdmissionConsumed)
+  }
+
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionMemoryMappedTPM2Table(platformClass: 1))
+  try #require(admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMFIFOControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      #expect(failure == .tpmFIFOUnsupportedPlatformClass(1))
+    } else {
+      Issue.record("server-platform resource evidence became the fixed client window")
+    }
+  }
+  #expect(!composition.tpmFIFOControlAdmissionConsumed)
+}
+
+@Test func tpmFIFOControlApertureMustBeACompleteMemoryMapHole() throws {
+  // This region starts at the fifth PC Client locality, outside the locality
+  // zero window the transport maps. Ownership still refuses it because the
+  // architectural aperture is the complete five-locality device population.
+  let overlapping = PhysicalRegion(base: 0xfed4_4000, length: 0x1000, kind: 1, attributes: 0)
+  let fixture = compositionFixture(usableRegions: twoUsableRegions(), extraRegions: [overlapping])
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionMemoryMappedTPM2Table())
+  try #require(admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitTPMFIFOControlSurface(
+      map: map, at: fixture.mapAddress)
+    {
+      if case .tpmFIFOControlOwnership(.registerApertureOverlapsMemoryMap(entryIndex: _)) = failure {
+        // The exact ownership case is the behavioral assertion.
+      } else {
+        Issue.record("FIFO aperture overlap named the wrong evidence: \(failure)")
+      }
+    } else {
+      Issue.record("a FIFO register aperture overlapping memory became device authority")
+    }
+  }
+  #expect(!composition.tpmFIFOControlAdmissionConsumed)
+}
+
+@Test func tpmFIFOMemoryMappedRegistersUseTheAdmittedWindow() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionMemoryMappedTPM2Table())
+  try #require(admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil)
+  fixture.map.withUnsafeBytes { map in
+    switch composition.admitTPMFIFOControlSurface(map: map, at: fixture.mapAddress) {
+    case .success(let admission):
+      let window = UnsafeMutableRawBufferPointer.allocate(byteCount: 0x1000, alignment: 16)
+      defer { window.deallocate() }
+      for index in 0..<window.count { window[index] = 0 }
+      guard let base = window.baseAddress else {
+        Issue.record("test register allocation had no base")
+        return
+      }
+      guard var registers = TPMFIFOMemoryMappedRegisters(
+        baseAddress: UInt(bitPattern: base), admission: admission)
+      else {
+        Issue.record("admitted FIFO token did not create register access")
+        return
+      }
+
+      window[Int(TPMFIFOLayout.access)] = 0xa2
+      #expect(registers.access() == 0xa2)
+      window[Int(TPMFIFOLayout.status)] = 0x41
+      window[Int(TPMFIFOLayout.status) + 1] = 0x20
+      window[Int(TPMFIFOLayout.status) + 2] = 0x00
+      window[Int(TPMFIFOLayout.status) + 3] = 0x80
+      #expect(registers.status() == 0x8000_2041)
+      registers.setAccess(2)
+      #expect(window[Int(TPMFIFOLayout.access)] == 2)
+      registers.setStatus(0x40)
+      #expect(window[Int(TPMFIFOLayout.status)] == 0x40)
+      registers.send(0x5a)
+      #expect(window[Int(TPMFIFOLayout.data)] == 0x5a)
+      window[Int(TPMFIFOLayout.data)] = 0xc3
+      #expect(registers.receive() == 0xc3)
+    case .failure(let failure):
+      Issue.record("valid memory-mapped FIFO evidence was refused: \(failure)")
+    }
+  }
+}
+
+@Test func largeMemoryMapTPMFIFOControlAdmissionBenchmark() throws {
+  // The aperture proof is one linear ownership pass over the immutable map.
+  // Exact-once admission requires a fresh composition per pass; success is
+  // the behavioral assertion and the printed duration is the scale evidence.
+  let filler = (0..<4096).map {
+    PhysicalRegion(
+      base: 0x0200_0000 + UInt64($0) * 0x1000, length: 0x1000, kind: 1, attributes: 0)
+  }
+  let fixture = compositionFixture(
+    usableRegions: twoUsableRegions(), extraRegions: filler, mapStreamBase: 0x80000)
+  let memory = compositionACPIMemory(
+    includeTPM2: true, tpm2: compositionMemoryMappedTPM2Table())
+  let clock = ContinuousClock()
+  var completed = 0
+  let elapsed = clock.measure {
+    for _ in 0..<4 {
+      var composition = EarlyBootComposition()
+      guard admitComposition(fixture, into: &composition) == nil,
+        admitCompositionFIFOInterface(fixture: fixture, memory: memory, into: &composition) == nil
+      else { continue }
+      fixture.map.withUnsafeBytes { map in
+        if case .success = composition.admitTPMFIFOControlSurface(
+          map: map, at: fixture.mapAddress)
+        { completed += 1 }
+      }
+    }
+  }
+  #expect(completed == 4)
+  print("large memory-map FIFO control admission, 4 passes: \(elapsed)")
+}
+
 // MARK: - RV64 boot interrupt-file composition
 
 private func compositionRV64CPU(_ id: UInt32) -> BootInventoryTreeNode {

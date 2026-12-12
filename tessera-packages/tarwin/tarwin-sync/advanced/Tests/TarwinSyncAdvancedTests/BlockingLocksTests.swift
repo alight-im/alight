@@ -1713,6 +1713,153 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(machine.waitParks.count, 2)
   }
 
+  /// Exactly-once completion publication distinguishes the winning permanent
+  /// edge from a repeat. Only the winner forwards the FIFO batch that was
+  /// committed when publication became visible.
+  func testCompleteOnceBlockingReportsWinnerAndRepeatsWithoutStateAccess() throws {
+    let fixture = try XCTUnwrap(CompletionFixture(capacity: 2))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.completion.wait(thread: thread, context: 700 + thread) else {
+        return XCTFail("completion waiter \(thread) did not queue")
+      }
+    }
+    var machine = BlockingMachine()
+
+    XCTAssertEqual(
+      fixture.completion.completeOnceBlocking(machine: &machine),
+      .completed(grants: 2))
+    XCTAssertEqual(machine.waitWakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.waitWakes.map(\.context), [701, 702])
+    XCTAssertEqual(
+      fixture.completion.completeOnceBlocking(machine: &machine), .alreadyComplete)
+    XCTAssertEqual(machine.waitWakes.count, 2)
+    XCTAssertEqual(fixture.completion.completeBlocking(machine: &machine), 0)
+    XCTAssertEqual(machine.waitWakes.count, 2)
+
+    let legacyFirst = try XCTUnwrap(CompletionFixture(capacity: 1))
+    guard case .queued = legacyFirst.completion.wait(thread: 3, context: 720) else {
+      return XCTFail("legacy completion waiter did not queue")
+    }
+    XCTAssertEqual(legacyFirst.completion.completeBlocking(machine: &machine), 1)
+    XCTAssertEqual(machine.waitWakes.last?.thread, 3)
+    XCTAssertEqual(
+      legacyFirst.completion.completeOnceBlocking(machine: &machine), .alreadyComplete)
+  }
+
+  /// A scoped completion runs its body before publication and pairs a normal
+  /// result with exact winner evidence. Every waiter released by the
+  /// permanent edge reaches the scheduler machine before the scoped result.
+  func testScopedCompletionPublishesAfterBodyAndForwardsFifoBatch() throws {
+    let fixture = try XCTUnwrap(CompletionFixture(capacity: 2))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.completion.wait(thread: thread, context: 710 + thread) else {
+        return XCTFail("completion waiter \(thread) did not queue")
+      }
+    }
+    var machine = BlockingMachine()
+
+    let result: BlockingScopedCompletionResult<Int> =
+      fixture.completion.withCompletionBlocking(machine: &machine) {
+        XCTAssertFalse(fixture.completion.isComplete())
+        return 31
+      }
+    guard case .completed(let value, grants: let grants) = consume result else {
+      return XCTFail("scoped completion did not preserve winner evidence")
+    }
+    XCTAssertEqual(value, 31)
+    XCTAssertEqual(grants, 2)
+    XCTAssertEqual(machine.waitWakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.waitWakes.map(\.context), [711, 712])
+    XCTAssertTrue(fixture.completion.isComplete())
+  }
+
+  /// A throwing scoped body still terminates the represented operation. A
+  /// later normal scope carries exact already-complete evidence rather than
+  /// manufacturing a second drain or wake batch.
+  func testScopedCompletionPublishesAcrossThrowAndRepeatsExactlyOnce() throws {
+    let fixture = try XCTUnwrap(CompletionFixture(capacity: 1))
+    var machine = BlockingMachine()
+
+    var throwingBodyRuns = 0
+    do {
+      let throwing: BlockingScopedCompletionResult<Int> =
+        try fixture.completion.withCompletionBlocking(machine: &machine) { () -> Int in
+          throwingBodyRuns += 1
+          throw BlockingScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped completion body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(throwingBodyRuns, 1)
+    XCTAssertTrue(fixture.completion.isComplete())
+    XCTAssertTrue(machine.waitWakes.isEmpty)
+
+    var repeatBodyRuns = 0
+    let result: BlockingScopedCompletionResult<Int> =
+      fixture.completion.withCompletionBlocking(machine: &machine) {
+        repeatBodyRuns += 1
+        XCTAssertTrue(fixture.completion.isComplete())
+        return 9
+      }
+    guard case .alreadyComplete(let value) = consume result else {
+      return XCTFail("repeated scoped completion did not preserve exact evidence")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(repeatBodyRuns, 1)
+    XCTAssertTrue(machine.waitWakes.isEmpty)
+  }
+
+  /// The interrupt-safe scoped completion keeps the arbitrary body outside
+  /// the architecture mask. A winning publication uses one mask pair for the
+  /// queue drain even when no waiter exists; the throwing path performs the
+  /// same deferred publication before its error escapes.
+  func testScopedCompletionInterruptsMaskPublicationDrainOnly() throws {
+    let fixture = try XCTUnwrap(CompletionFixture(capacity: 1))
+    var machine = BlockingMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 63
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedCompletionResult<Int> =
+      fixture.completion.withCompletionBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 12
+      }
+    guard case .completed(let value, grants: let grants) = consume result else {
+      return XCTFail("masked scoped completion did not win publication")
+    }
+    XCTAssertEqual(value, 12)
+    XCTAssertEqual(grants, 0)
+    XCTAssertEqual(events, ["mask", "restore:63"])
+
+    let throwingFixture = try XCTUnwrap(CompletionFixture(capacity: 1))
+    events.removeAll()
+    do {
+      let throwing: BlockingScopedCompletionResult<Void> =
+        try throwingFixture.completion.withCompletionBlockingInterrupts(
+          machine: &machine, mask: mask, restore: restore
+        ) {
+          XCTAssertTrue(events.isEmpty)
+          throw BlockingScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing masked scoped completion returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(events, ["mask", "restore:63"])
+    XCTAssertTrue(throwingFixture.completion.isComplete())
+  }
+
   func testEdgeBlockingSatisfiedSampleNeverParks() throws {
     let fixture = try XCTUnwrap(EdgeFixture())
     var machine = BlockingMachine()

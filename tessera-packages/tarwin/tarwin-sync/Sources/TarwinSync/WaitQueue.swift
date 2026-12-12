@@ -325,6 +325,19 @@ public enum CompletionWaitResult: Equatable {
   case invalid
 }
 
+/// Exactly-once evidence for permanent completion publication.
+/// `.completed` means this call performed the false-to-done publication edge
+/// and itself drained the waiters present at that edge; `grants` is the exact
+/// FIFO release count. `.alreadyComplete` means completion had already been
+/// published, so this call changed no state and forwarded no waiters. A racer
+/// that loses while the winner is still draining still receives
+/// `.alreadyComplete`: the permanent publication edge, not drain completion,
+/// is the ownership boundary, and the winner forwards the complete batch.
+public enum CompletionPublication: Equatable, Sendable {
+  case completed(grants: UInt32)
+  case alreadyComplete
+}
+
 /// Single-completion blocking. Completion is permanent and wakes every waiter;
 /// later waiters complete immediately.
 ///
@@ -377,12 +390,38 @@ public struct KernelCompletion: ~Copyable {
     }
   }
 
+  /// Complete permanently and drain the committed FIFO batch exactly once.
+  /// Repeating completion is harmless but performs no second queue drain:
+  /// permanent publication has already excluded every later waiter, while the
+  /// first publisher owns every waiter committed before that edge. The repeat
+  /// therefore returns zero. This keeps the legacy count-only operation from
+  /// stealing the release batch of an exactly-once publisher racing it.
   @_semantics("tarwin.context.any")
   public borrowing func complete(
     pause: () -> Void = {}, ready: (WaitWake) -> Void
   ) -> UInt32 {
-    done.store(true, ordering: .releasing)
+    guard done.compareExchange(
+      expected: false, desired: true, ordering: .acquiringAndReleasing
+    ).exchanged else { return 0 }
     return queue.wake(pause: pause, count: .max, ready: ready)
+  }
+
+  /// Complete permanently exactly once and report whether this call performed
+  /// the publication edge. The winning compare-exchange publishes every write
+  /// that preceded it before any waiter release is forwarded; the same edge is
+  /// acquiring on loss, so `.alreadyComplete` is safe completion evidence for
+  /// state published before the winner's edge. Only that winner drains the
+  /// queue. A losing call performs no second drain because all
+  /// admissions after the publication edge complete immediately and every
+  /// already committed waiter belongs to the winner's exact FIFO batch.
+  @_semantics("tarwin.context.any")
+  public borrowing func completeOnce(
+    pause: () -> Void = {}, ready: (WaitWake) -> Void
+  ) -> CompletionPublication {
+    guard done.compareExchange(
+      expected: false, desired: true, ordering: .acquiringAndReleasing
+    ).exchanged else { return .alreadyComplete }
+    return .completed(grants: queue.wake(pause: pause, count: .max, ready: ready))
   }
 
   /// Interrupt-safe completion. The permanent done word is published before
@@ -395,9 +434,29 @@ public struct KernelCompletion: ~Copyable {
     ready: (WaitWake) -> Void,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> UInt32 {
-    done.store(true, ordering: .releasing)
+    guard done.compareExchange(
+      expected: false, desired: true, ordering: .acquiringAndReleasing
+    ).exchanged else { return 0 }
     return queue.wakeInterrupts(
       pause: pause, count: .max, ready: ready, mask: mask, restore: restore)
+  }
+
+  /// Interrupt-safe exactly-once completion. As in `completeInterrupts`, the
+  /// permanent atomic publication precedes the masked FIFO drain. The winner
+  /// alone enters that drain; a losing caller performs no mask pair because it
+  /// has no queue mutation or wake publication to serialize.
+  @_semantics("tarwin.context.any")
+  public borrowing func completeOnceInterrupts(
+    pause: () -> Void = {},
+    ready: (WaitWake) -> Void,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> CompletionPublication {
+    guard done.compareExchange(
+      expected: false, desired: true, ordering: .acquiringAndReleasing
+    ).exchanged else { return .alreadyComplete }
+    return .completed(
+      grants: queue.wakeInterrupts(
+        pause: pause, count: .max, ready: ready, mask: mask, restore: restore))
   }
 
   @_semantics("tarwin.context.any")

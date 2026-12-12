@@ -138,6 +138,26 @@ public enum BlockingCompletionEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped permanent-completion publication section. The body is
+/// the work whose termination publishes the one-shot completion; it runs
+/// exactly once in every case. On normal return the body result is paired
+/// with exactly-once publication evidence: `.completed` means this scope
+/// performed the permanent edge and forwarded its exact FIFO release batch,
+/// while `.alreadyComplete` means completion had already been published and
+/// this scope changed no primitive state. When the body throws, the same
+/// exactly-once publication attempt still runs before the error escapes, but
+/// no result exists to carry its evidence.
+///
+/// This is completion assistance rather than admission: a completion object
+/// has no per-producer capability or backpressure. The scope is appropriate
+/// only when success and failure both terminate the represented operation;
+/// a composition whose failed body must not complete the object must publish
+/// a different state explicitly instead of using this scope.
+public enum BlockingScopedCompletionResult<R: ~Copyable>: ~Copyable {
+  case completed(R, grants: UInt32)
+  case alreadyComplete(R)
+}
+
 /// Completion of a blocking countdown-latch wait.
 public enum BlockingLatchEnd: Equatable, Sendable {
   /// The latch was already open or its permanent open edge won. This includes
@@ -1898,6 +1918,104 @@ extension KernelCompletion {
       pause: pause,
       ready: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
+  }
+
+  /// Complete permanently exactly once and forward the winning FIFO release
+  /// batch to the scheduler. `.alreadyComplete` performs no queue access and
+  /// forwards nothing, because the winning publication owns the complete
+  /// batch of already committed waiters and every later admission completes
+  /// before sleeping.
+  @_semantics("tarwin.context.any")
+  public borrowing func completeOnceBlocking<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
+    machine: inout M
+  ) -> CompletionPublication {
+    completeOnce(pause: pause) { wake in machine.wakeWait(wake) }
+  }
+
+  /// Interrupt-safe form of `completeOnceBlocking`. The permanent atomic
+  /// publication precedes the mask exactly as in the primitive; the winner's
+  /// queue-gate drain and its bounded in-gate wake forwarding use one exact
+  /// mask/restore pair, while a losing publication performs no mask pair.
+  @_semantics("tarwin.context.any")
+  public borrowing func completeOnceBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> CompletionPublication {
+    completeOnceInterrupts(
+      pause: pause,
+      ready: { wake in machine.wakeWait(wake) },
+      mask: mask, restore: restore)
+  }
+
+  /// Run `body` as the work whose termination publishes this permanent
+  /// completion, including when the body throws. The body runs outside every
+  /// primitive gate. On normal return its value is paired with exact
+  /// exactly-once publication evidence; when this scope wins the edge, every
+  /// released waiter's frozen evidence reaches the scheduler machine before
+  /// the scoped result escapes.
+  ///
+  /// The deferred publication is an exactly-once attempt, not a blind repeat:
+  /// `.alreadyComplete` means a completion had already been published and no
+  /// second drain or synthetic wake batch occurred. A throwing body performs
+  /// the same publication attempt before its error escapes because the scope
+  /// represents termination of the operation rather than successful output.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCompletionBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedCompletionResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = completeOnceBlocking(pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch completeOnceBlocking(pause: pause, machine: &machine) {
+    case .completed(let grants):
+      return .completed(value, grants: grants)
+    case .alreadyComplete:
+      return .alreadyComplete(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withCompletionBlocking`. The arbitrary caller
+  /// body is never architecture-masked. The permanent atomic publication
+  /// itself is one atomic edge outside the mask exactly as in the primitive;
+  /// when this scope wins, the queue-gate drain and bounded wake forwarding
+  /// keep the primitive's exact mask/restore pairing.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCompletionBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedCompletionResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = completeOnceBlockingInterrupts(
+          pause: pause, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch completeOnceBlockingInterrupts(
+      pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .completed(let grants):
+      return .completed(value, grants: grants)
+    case .alreadyComplete:
+      return .alreadyComplete(value)
+    }
   }
 }
 

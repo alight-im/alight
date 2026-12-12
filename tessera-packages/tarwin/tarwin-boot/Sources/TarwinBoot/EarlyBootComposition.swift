@@ -884,6 +884,29 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The contiguous CRB register aperture is not a hole in the immutable
   /// memory map. Device-owned bytes cannot overlap any memory-ownership kind.
   case tpmCRBControlOwnership(TPMCRBControlOwnershipFailure)
+  /// TIS/FIFO control-surface admission was requested before the composition
+  /// had admitted the complete ACPI TPM2 table answer. Table evidence is the
+  /// machine proof selecting the transport; a caller cannot substitute it.
+  case tpmFIFOBeforeACPITPM2
+  /// ACPI's complete answer is valid absence of a TPM2 table, so the machine
+  /// has no TIS/FIFO control surface to admit.
+  case tpmFIFOInterfaceAbsent
+  /// The machine's one TIS/FIFO control-surface authority has already been
+  /// issued.
+  case tpmFIFOControlAlreadyAdmitted
+  /// The TPM2 table selects a start method other than the PC Client
+  /// memory-mapped FIFO interface. CRB, ACPI-start, SMC, FF-A and Pluton
+  /// methods are separate machine mechanisms rather than reasons to guess at
+  /// a fixed register window.
+  case tpmFIFOUnsupportedStartMethod(ACPITPM2StartMethod)
+  /// Memory-mapped FIFO admission supports the PC Client fixed register
+  /// population. Server-platform TPM2 evidence can describe a different
+  /// resource contract and is refusal evidence rather than an invitation to
+  /// manufacture the client address.
+  case tpmFIFOUnsupportedPlatformClass(UInt16)
+  /// The fixed PC Client register aperture is not a hole in the immutable
+  /// memory map. Device-owned bytes cannot overlap any memory-ownership kind.
+  case tpmFIFOControlOwnership(TPMFIFOControlOwnershipFailure)
   /// Device-tree serial-console discovery was requested on a handoff whose
   /// flattened-tree root is absent. An ACPI or board-specific boot must use
   /// its own hardware evidence rather than manufacturing tree evidence.
@@ -1219,6 +1242,12 @@ public struct EarlyBootComposition {
   /// TPM2 evidence never consumes it because it proves there is no CRB
   /// surface rather than hiding one behind a later answer.
   public private(set) var tpmCRBControlAdmissionConsumed = false
+  /// Whether the machine's one memory-mapped TIS/FIFO control-surface
+  /// authority has been issued. The token itself is noncopyable and consumed
+  /// by architecture code; this bit is the exact-once composition evidence.
+  /// Valid negative TPM2 evidence never consumes it because it proves there
+  /// is no FIFO surface rather than hiding one behind a later answer.
+  public private(set) var tpmFIFOControlAdmissionConsumed = false
   /// Whether device-tree serial-console hardware evidence has been admitted.
   /// This evidence bit is separate from `deviceTreeSerialConsole` because a
   /// valid tree can select no console, another UART interface or a disabled
@@ -1912,6 +1941,59 @@ public struct EarlyBootComposition {
         localityWindowAddress: surface.locality,
         controlAreaAddress: interface.controlAddress,
         registerWindowBytes: surface.bytes))
+  }
+
+  /// Admit the machine's one fixed PC Client memory-mapped TIS/FIFO control
+  /// surface from already admitted ACPI TPM2 evidence. `map` must be the
+  /// exact pinned memory-map byte stream handoff admission validated; it is
+  /// fingerprinted and rewalked before the register aperture becomes machine
+  /// authority. This composition supports the PC Client population whose
+  /// five 4 KiB locality windows occupy the fixed `0xfed4_0000` aperture;
+  /// only locality zero becomes the transport token. It does not interpret
+  /// AML `_CRS`, invoke ACPI start methods or manufacture server-platform,
+  /// CRB, SMC, FF-A or Pluton mechanisms: those are separate machine
+  /// contracts and remain refusal evidence here.
+  ///
+  /// A successful admission returns a noncopyable physical-address token. It
+  /// performs no mapping and no device access. Architecture composition maps
+  /// exactly locality zero's window with device-memory attributes and
+  /// consumes the token in `TPMFIFOMemoryMappedRegisters`; the FIFO data
+  /// register is itself the command/response transport, so there is no
+  /// device-published shared-memory window to validate. A validation or
+  /// ownership refusal consumes nothing, while a successful token is
+  /// exact-once because the machine has one TPM measurement transport owner.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func admitTPMFIFOControlSurface(
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<TPMFIFOControlAdmission, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard acpiTPM2EvidenceAdmitted else { return .failure(.tpmFIFOBeforeACPITPM2) }
+    guard let interface = acpiTPM2Interface else { return .failure(.tpmFIFOInterfaceAbsent) }
+    guard !tpmFIFOControlAdmissionConsumed else {
+      return .failure(.tpmFIFOControlAlreadyAdmitted)
+    }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    if admittedMemoryMapSubstitution(map, info: info) {
+      return .failure(.memoryMapFingerprintMismatch)
+    }
+    guard interface.startMethod == .memoryMapped else {
+      return .failure(.tpmFIFOUnsupportedStartMethod(interface.startMethod))
+    }
+    guard interface.platformClass == 0 else {
+      return .failure(.tpmFIFOUnsupportedPlatformClass(interface.platformClass))
+    }
+    switch bindTPMFIFOControlOwnership(map: map, mapCount: info.mapCount) {
+    case .failure(let failure): return .failure(.tpmFIFOControlOwnership(failure))
+    case .success: break
+    }
+    tpmFIFOControlAdmissionConsumed = true
+    return .success(
+      TPMFIFOControlAdmission(
+        localityWindowAddress: TPMFIFOControlSurfaceShape.pcClientApertureAddress,
+        registerWindowBytes: TPMFIFOControlSurfaceShape.localityWindowBytes))
   }
 
   /// Admit device-tree serial-console hardware evidence through the

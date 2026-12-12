@@ -9,9 +9,11 @@ import PackageDescription
 // scoped exact temporary batch membership, countdown latches including scoped
 // exact single-event and serialized-batch completion publication across
 // normal or throwing return, dynamically counted work groups, resettable
-// events, exactly-once initialization including scoped scheduler-boundary
-// execution whose throwing attempts are abandoned before their error escapes,
-// fixed lock-free word rings, bounded
+// events, permanent completions with exactly-once publication evidence and
+// scoped completion sections whose terminating work still publishes across
+// normal or throwing return, exactly-once initialization including scoped
+// scheduler-boundary execution whose throwing attempts are abandoned before
+// their error escapes, fixed lock-free word rings, bounded
 // blocking word queues with atomic caller-sized transfer batches, scoped
 // semaphore permit and work-group activity sections — including exact
 // all-or-nothing activity batches — that republish or complete their exact
