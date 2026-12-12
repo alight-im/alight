@@ -55,27 +55,24 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
       && nodes[index].doublyLink.previous == -2
   }
 
-  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
-  // caller pinned for this collection's lifetime and gave it exclusive use of,
-  // links included. An index argument is range-checked before the pool is read;
-  // an index read from a link, head, bucket or position slot was range-checked
-  // when its node was attached, and the negative detached and end sentinels are
-  // tested before any use as an index.
+  /// Whether this pool index is currently attached to the list. Pool
+  /// exclusion is the ownership invariant: any attached link in this pinned
+  /// pool belongs to this list, so the attached mark itself is exact and this
+  /// membership query never scans the chain.
+  // Invariant: `nodes` is the pool the initializer's caller pinned for this
+  // collection's lifetime and gave it exclusive use of, links included. The
+  // index argument is range-checked before the pool is read and the negative
+  // detached sentinel is tested as data, never used as an index.
   @_semantics("tarwin.context.any")
   public func contains(_ index: Int) -> Bool {
-    guard unsafe nodes.indices.contains(index), unsafe nodes[index].doublyLink.next != -2 else {
-      return false
-    }
-    var cursor = head
-    var steps = 0
-    while cursor != -1 && steps <= count {
-      if cursor == index { return true }
-      cursor = unsafe nodes[cursor].doublyLink.next
-      steps += 1
-    }
-    return false
+    unsafe nodes.indices.contains(index) && nodes[index].doublyLink.next != -2
+      && nodes[index].doublyLink.previous != -2
   }
 
+  /// The node after a live anchor, or nil at the tail, for a detached or
+  /// foreign anchor. Because membership is the exact attached mark under pool
+  /// exclusion, this is one membership check and one link load in constant
+  /// time; it never scans the list.
   // Invariant: `nodes` (with its side arrays) is the pool the initializer's
   // caller pinned for this collection's lifetime and gave it exclusive use of,
   // links included. An index argument is range-checked before the pool is read;
@@ -89,6 +86,9 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
     return next == -1 ? nil : next
   }
 
+  /// The node before a live anchor, or nil at the head, for a detached or
+  /// foreign anchor. This is the reverse constant-time neighbour lookup and
+  /// never scans the list.
   // Invariant: `nodes` (with its side arrays) is the pool the initializer's
   // caller pinned for this collection's lifetime and gave it exclusive use of,
   // links included. An index argument is range-checked before the pool is read;
@@ -254,6 +254,66 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
   public mutating func popLast() -> Int? {
     guard let index = last else { return nil }
     return remove(index) ? index : nil
+  }
+
+  /// Detach every node and return the list to empty. This is linear in the
+  /// fixed pool capacity and is intended for controlled teardown or reuse of
+  /// the whole pool, not ordinary removal-heavy operation. Unlike
+  /// `drain(into:)`, it transfers no membership evidence; it remains the
+  /// whole-pool formatting operation when spare slots may also need their
+  /// links rewritten.
+  // Invariant: `nodes` is the pool the initializer's caller pinned for this
+  // collection's lifetime and gave it exclusive use of, links included; every
+  // write below is indexed by the pinned pool's own indices.
+  @_semantics("tarwin.context.any")
+  public mutating func removeAll() {
+    for index in unsafe nodes.indices {
+      unsafe nodes[index].doublyLink = IntrusiveDoublyLink()
+    }
+    head = -1
+    tail = -1
+    count = 0
+  }
+
+  /// Detach every live node into caller-owned output in exact head-to-tail
+  /// list order. `nil` means the output cannot hold the live population; in
+  /// that case the list is left completely unchanged. Otherwise every
+  /// returned index names a node whose link is detached before `drain`
+  /// returns, so controlled teardown can destroy or reuse exactly the nodes
+  /// that had been linked without scanning detached pool slots.
+  ///
+  /// The output buffer is borrowed for the duration of the call and nothing
+  /// retains it. Elements past the returned count are not written. The scan
+  /// follows the live chain and is linear in the drained population rather
+  /// than in unrelated spare pool capacity. It is intended for controlled
+  /// teardown or migration, not for ordinary removal-heavy operation.
+  // Invariant: The caller of this `@unsafe` method vouches that `output`
+  // names initialized, exclusive storage for the duration of the call. The
+  // capacity check happens before any mutation, `written` never exceeds the
+  // live population captured before teardown, and the output write is
+  // therefore inside the buffer. Chain indices were range-checked when their
+  // nodes were attached; `next` is copied before its node's link is reset,
+  // and node writes stay inside the pinned pool admitted by the initializer.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    into output: UnsafeMutableBufferPointer<Int>
+  ) -> Int? {
+    guard output.count >= count else { return nil }
+    let live = count
+    var written = 0
+    var current = head
+    head = -1
+    tail = -1
+    count = 0
+    while current != -1, written < live {
+      let index = current
+      let next = unsafe nodes[index].doublyLink.next
+      unsafe nodes[index].doublyLink = IntrusiveDoublyLink()
+      unsafe output[written] = index
+      written += 1
+      current = next
+    }
+    return written
   }
 
   /// Diagnostic invariant check for tests and debug kernels. The scan is

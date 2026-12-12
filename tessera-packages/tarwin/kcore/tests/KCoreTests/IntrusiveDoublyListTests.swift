@@ -228,3 +228,67 @@ private struct DoublyRecord: IntrusiveDoublyNode {
     }
   }
 }
+
+/// Draining transfers exact live ownership in list order. A short output is
+/// refused before mutation, entries beyond the returned population are never
+/// written, and every drained index is immediately reusable detached storage.
+@Test func doublyListDrainTransfersExactLiveOwnershipInOrder() {
+  let storage = UnsafeMutableBufferPointer<DoublyRecord>.allocate(capacity: 6)
+  defer { storage.deallocate() }
+  for index in storage.indices { storage[index] = DoublyRecord(payload: UInt64(index * 23)) }
+  guard var list = IntrusiveDoublyList(nodes: storage) else {
+    Issue.record("drain init")
+    return
+  }
+  for index in [4, 1, 5] where !list.append(index) {
+    Issue.record("drain fixture append \(index)")
+  }
+  if !list.insert(0, before: 4) || !list.insert(3, after: 1) {
+    Issue.record("drain fixture anchored insertion")
+  }
+  let expected = [0, 4, 1, 3, 5]
+
+  var shortOutput = [Int](repeating: -1, count: expected.count - 1)
+  let shortResult = shortOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe list.drain(into: buffer)
+  }
+  let shortRefused = shortResult == nil
+  let shortShape = list.count == expected.count && list.first == expected.first
+    && list.last == expected.last && list.validate()
+  #expect(shortRefused)
+  #expect(shortShape)
+
+  var output = [Int](repeating: -1, count: storage.count)
+  let drained = output.withUnsafeMutableBufferPointer { buffer in
+    unsafe list.drain(into: buffer)
+  }
+  let exactOutput = Array(output.prefix(drained ?? 0)) == expected
+  let emptyShape = list.isEmpty && list.count == 0 && list.first == nil && list.last == nil
+    && list.validate()
+  #expect(drained == expected.count)
+  #expect(exactOutput)
+  #expect(emptyShape)
+  for position in expected.count..<output.count where output[position] != -1 {
+    Issue.record("drain wrote past its returned population")
+  }
+  for index in expected where list.contains(index) {
+    Issue.record("drained node \(index) remains attached")
+  }
+  for index in expected where !list.append(index) {
+    Issue.record("drained node \(index) was not reusable")
+  }
+  let reusableShape = list.count == expected.count && list.validate()
+  #expect(reusableShape)
+
+  list.removeAll()
+  let removeAllShape = list.isEmpty && list.count == 0 && list.validate()
+  #expect(removeAllShape)
+  for index in expected where list.contains(index) {
+    Issue.record("removeAll left node \(index) attached")
+  }
+  var emptyOutput: [Int] = []
+  let emptyDrain = emptyOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe list.drain(into: buffer)
+  }
+  #expect(emptyDrain == 0)
+}

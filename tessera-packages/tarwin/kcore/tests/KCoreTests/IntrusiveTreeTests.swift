@@ -294,3 +294,74 @@ private struct TreeRecord: IntrusiveTreeNode {
     if !tree.validate() { Issue.record("final invalid") }
   }
 }
+
+/// Draining transfers exact live ownership in ascending key order. A short
+/// output is refused before mutation, entries beyond the returned population
+/// are never written, and every drained index is immediately reusable
+/// detached storage.
+@Test func intrusiveTreeDrainTransfersExactLiveOwnershipInAscendingKeyOrder() {
+  let storage = UnsafeMutableBufferPointer<TreeRecord>.allocate(capacity: 7)
+  defer { storage.deallocate() }
+  let keys: [UInt64] = [50, 20, 70, 10, 30, 60, 80]
+  for index in storage.indices {
+    storage[index] = TreeRecord(treeKey: keys[index], payload: UInt64(index * 29))
+  }
+  guard var tree = IntrusiveTree(nodes: storage) else {
+    Issue.record("drain init")
+    return
+  }
+  let attached = [0, 1, 2, 3, 4, 6]
+  for index in [2, 0, 4, 1, 6, 3] where !tree.insert(index) {
+    Issue.record("drain fixture insert \(index)")
+  }
+  let expected = [3, 1, 4, 0, 2, 6]
+
+  var shortOutput = [Int](repeating: -1, count: attached.count - 1)
+  let shortResult = shortOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe tree.drain(into: buffer)
+  }
+  let shortRefused = shortResult == nil
+  let shortShape = tree.count == attached.count && tree.validate()
+  #expect(shortRefused)
+  #expect(shortShape)
+
+  var output = [Int](repeating: -1, count: storage.count)
+  let drained = output.withUnsafeMutableBufferPointer { buffer in
+    unsafe tree.drain(into: buffer)
+  }
+  let exactOutput = Array(output.prefix(drained ?? 0)) == expected
+  let emptyShape = tree.isEmpty && tree.count == 0 && tree.validate()
+  #expect(drained == attached.count)
+  #expect(exactOutput)
+  #expect(emptyShape)
+
+  let expectedKeys: [UInt64] = [10, 20, 30, 50, 70, 80]
+  for position in 0..<(drained ?? 0) {
+    let index = output[position]
+    if keys[index] != expectedKeys[position] {
+      Issue.record("drain key order mismatch at \(position)")
+    }
+    if tree.find(keys[index]) != nil { Issue.record("drained node \(index) remains reachable") }
+  }
+  for position in attached.count..<output.count where output[position] != -1 {
+    Issue.record("drain wrote past its returned population")
+  }
+
+  for index in attached where !tree.insert(index) {
+    Issue.record("drained node \(index) was not reusable")
+  }
+  let reusableShape = tree.count == attached.count && tree.validate()
+  #expect(reusableShape)
+
+  tree.removeAll()
+  let removeAllShape = tree.isEmpty && tree.count == 0 && tree.validate()
+  #expect(removeAllShape)
+  for index in attached where tree.find(keys[index]) != nil {
+    Issue.record("removeAll left node \(index) reachable")
+  }
+  var emptyOutput: [Int] = []
+  let emptyDrain = emptyOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe tree.drain(into: buffer)
+  }
+  #expect(emptyDrain == 0)
+}

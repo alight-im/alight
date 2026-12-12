@@ -115,10 +115,10 @@ private func nanoseconds(_ duration: ContinuousClock.Duration) -> Double {
   #expect(large < small * 12 + 150)
 }
 
-/// Positional insertion, removal and LRU movement must remain link-local:
-/// their cost cannot scan the unrelated population of the list. The large
-/// list has more cache footprint, so a bounded constant factor is allowed;
-/// a scan would grow with the 64-fold capacity ratio.
+/// Positional insertion, removal, neighbour lookup and LRU movement must
+/// remain link-local: their cost cannot scan the unrelated population of the
+/// list. The large list has more cache footprint, so a bounded constant
+/// factor is allowed; a scan would grow with the 64-fold capacity ratio.
 @Test func doublyListPositionalOperationCostDoesNotFollowPopulation() {
   let clock = ContinuousClock()
   func cost(capacity: Int, rounds: Int) -> Double {
@@ -135,6 +135,7 @@ private func nanoseconds(_ duration: ContinuousClock.Duration) -> Double {
     let anchor = capacity / 2
     var best = Double.infinity
     for _ in 0..<5 {
+      var sink = 0
       let elapsed = clock.measure {
         for _ in 0..<rounds {
           if !list.insert(0, after: anchor) || !list.remove(0)
@@ -144,16 +145,19 @@ private func nanoseconds(_ duration: ContinuousClock.Duration) -> Double {
             Issue.record("scale list operation failed")
             return
           }
+          sink ^= list.next(after: anchor) ?? -1
+          sink ^= list.previous(before: anchor) ?? -1
         }
       }
-      best = min(best, nanoseconds(elapsed) / Double(rounds * 6))
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * 8))
     }
     return best
   }
 
   let small = cost(capacity: 64, rounds: 20_000)
   let large = cost(capacity: 4_096, rounds: 1_000)
-  print("doubly positional operations: \(small) ns at 64 nodes, \(large) ns at 4096 nodes")
+  print("doubly positional/neighbour operations: \(small) ns at 64 nodes, \(large) ns at 4096 nodes")
   #expect(large < small * 12 + 150)
 }
 
@@ -692,4 +696,188 @@ private struct ScaleHeapRecord: IntrusiveHeapNode {
   let large = cost(capacity: 65_536, rounds: 2_000)
   print("context identity operations: \(small) ns at 256 identities, \(large) ns at 65536 identities")
   #expect(large < small * 8 + 150)
+}
+
+/// Draining teardown follows the live population, not detached spare slots
+/// in the node pool. Each measurement keeps the same 64 live nodes while the
+/// pool grows sixteen-fold, drains exactly those nodes into caller output and
+/// reinserts them for the next round. A teardown implementation that scanned
+/// the whole pool would scale with the spare capacity; the ordered evidence
+/// transfer must not.
+@Test func intrusiveDrainCostDoesNotFollowDetachedPoolCapacity() {
+  let clock = ContinuousClock()
+  let live = 64
+
+  func singlyCost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleSinglyRecord>.allocate(capacity: capacity)
+    let output = UnsafeMutableBufferPointer<Int>.allocate(capacity: live)
+    output.initialize(repeating: -1)
+    defer {
+      storage.deallocate()
+      output.deallocate()
+    }
+    for index in storage.indices { storage[index] = ScaleSinglyRecord() }
+    guard var list = IntrusiveList(nodes: storage) else {
+      Issue.record("scale singly drain list refused")
+      return .infinity
+    }
+    for index in 0..<live where !list.append(index) {
+      Issue.record("scale singly drain insertion failed")
+    }
+    var best = Double.infinity
+    for _ in 0..<5 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if unsafe list.drain(into: output) != live {
+            Issue.record("scale singly drain count failed")
+            return
+          }
+          for index in 0..<live where !list.append(index) {
+            Issue.record("scale singly drain reinsertion failed")
+            return
+          }
+          sink ^= list.count
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * live * 2))
+    }
+    return best
+  }
+
+  func doublyCost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleDoublyRecord>.allocate(capacity: capacity)
+    let output = UnsafeMutableBufferPointer<Int>.allocate(capacity: live)
+    output.initialize(repeating: -1)
+    defer {
+      storage.deallocate()
+      output.deallocate()
+    }
+    for index in storage.indices { storage[index] = ScaleDoublyRecord() }
+    guard var list = IntrusiveDoublyList(nodes: storage) else {
+      Issue.record("scale doubly drain list refused")
+      return .infinity
+    }
+    for index in 0..<live where !list.append(index) {
+      Issue.record("scale doubly drain insertion failed")
+    }
+    var best = Double.infinity
+    for _ in 0..<5 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if unsafe list.drain(into: output) != live {
+            Issue.record("scale doubly drain count failed")
+            return
+          }
+          for index in 0..<live where !list.append(index) {
+            Issue.record("scale doubly drain reinsertion failed")
+            return
+          }
+          sink ^= list.count
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * live * 2))
+    }
+    return best
+  }
+
+  func treeCost(capacity: Int, rounds: Int) -> Double {
+    let storage = UnsafeMutableBufferPointer<ScaleTreeRecord>.allocate(capacity: capacity)
+    let output = UnsafeMutableBufferPointer<Int>.allocate(capacity: live)
+    output.initialize(repeating: -1)
+    defer {
+      storage.deallocate()
+      output.deallocate()
+    }
+    for index in storage.indices {
+      storage[index] = ScaleTreeRecord(treeKey: UInt64(index * 4 + 1))
+    }
+    guard var tree = IntrusiveTree(nodes: storage) else {
+      Issue.record("scale drain tree refused")
+      return .infinity
+    }
+    for index in 0..<live where !tree.insert(index) {
+      Issue.record("scale tree drain insertion failed")
+    }
+    var best = Double.infinity
+    for _ in 0..<5 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if unsafe tree.drain(into: output) != live {
+            Issue.record("scale tree drain count failed")
+            return
+          }
+          for index in 0..<live where !tree.insert(index) {
+            Issue.record("scale tree drain reinsertion failed")
+            return
+          }
+          sink ^= tree.count
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * live * 2))
+    }
+    return best
+  }
+
+  func heapCost(capacity: Int, rounds: Int) -> Double {
+    let nodeStorage = UnsafeMutableBufferPointer<ScaleHeapRecord>.allocate(capacity: capacity)
+    let positionStorage = UnsafeMutableBufferPointer<Int>.allocate(capacity: capacity)
+    let output = UnsafeMutableBufferPointer<Int>.allocate(capacity: live)
+    output.initialize(repeating: -1)
+    defer {
+      nodeStorage.deallocate()
+      positionStorage.deallocate()
+      output.deallocate()
+    }
+    var state = UInt64(capacity) &* 0x9e37_79b9
+    for index in nodeStorage.indices {
+      nodeStorage[index] = ScaleHeapRecord(heapPriority: scaleMixed(&state))
+    }
+    guard var heap = IntrusiveMinHeap(nodes: nodeStorage, positions: positionStorage) else {
+      Issue.record("scale drain heap refused")
+      return .infinity
+    }
+    for index in 0..<live where !heap.insert(index) {
+      Issue.record("scale heap drain insertion failed")
+    }
+    var best = Double.infinity
+    for _ in 0..<5 {
+      var sink = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if unsafe heap.drain(into: output) != live {
+            Issue.record("scale heap drain count failed")
+            return
+          }
+          for index in 0..<live where !heap.insert(index) {
+            Issue.record("scale heap drain reinsertion failed")
+            return
+          }
+          sink ^= heap.count
+        }
+      }
+      if sink == -1 { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * live * 2))
+    }
+    return best
+  }
+
+  let singlySmall = singlyCost(capacity: 512, rounds: 2_000)
+  let singlyLarge = singlyCost(capacity: 8_192, rounds: 500)
+  let doublySmall = doublyCost(capacity: 512, rounds: 2_000)
+  let doublyLarge = doublyCost(capacity: 8_192, rounds: 500)
+  let treeSmall = treeCost(capacity: 512, rounds: 1_000)
+  let treeLarge = treeCost(capacity: 8_192, rounds: 250)
+  let heapSmall = heapCost(capacity: 512, rounds: 500)
+  let heapLarge = heapCost(capacity: 8_192, rounds: 125)
+  print("drain/reinsertion per node: singly \(singlySmall) ns at 512 slots, \(singlyLarge) ns at 8192; doubly \(doublySmall) ns at 512 slots, \(doublyLarge) ns at 8192; tree \(treeSmall) ns at 512 slots, \(treeLarge) ns at 8192; heap \(heapSmall) ns at 512 slots, \(heapLarge) ns at 8192")
+  #expect(singlyLarge < singlySmall * 12 + 100)
+  #expect(doublyLarge < doublySmall * 12 + 100)
+  #expect(treeLarge < treeSmall * 12 + 100)
+  #expect(heapLarge < heapSmall * 12 + 100)
 }

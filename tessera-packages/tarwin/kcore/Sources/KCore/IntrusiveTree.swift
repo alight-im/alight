@@ -442,6 +442,70 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
     return true
   }
 
+  /// Detach every node and return the tree to empty. This is linear in the
+  /// fixed pool capacity and is intended for controlled teardown or reuse of
+  /// the whole pool, not ordinary removal-heavy operation. Unlike
+  /// `drain(into:)`, it transfers no membership evidence and emits no key
+  /// order; it remains the whole-pool formatting operation when spare slots
+  /// may also need their links rewritten.
+  // Invariant: `nodes` is the pool the initializer's caller pinned for this
+  // collection's lifetime and gave it exclusive use of, links included; every
+  // write below is indexed by the pinned pool's own indices.
+  @_semantics("tarwin.context.any")
+  public mutating func removeAll() {
+    for index in unsafe nodes.indices {
+      unsafe nodes[index].treeLink = IntrusiveTreeLink()
+    }
+    root = -1
+    count = 0
+  }
+
+  /// Detach every live node into caller-owned output in ascending key order.
+  /// `nil` means the output cannot hold the live population; in that case the
+  /// tree is left completely unchanged. Otherwise every returned index names
+  /// a node whose link is detached before `drain` returns, so controlled
+  /// teardown can destroy or reuse exactly the nodes that had been linked
+  /// without scanning detached pool slots.
+  ///
+  /// The output buffer is borrowed for the duration of the call and nothing
+  /// retains it. Elements past the returned count are not written. The first
+  /// pass is the ordinary in-order successor walk over the intact tree; only
+  /// after every index has been recorded are the named links reset. A full
+  /// successor iteration touches every tree edge a constant number of times,
+  /// so both passes together are linear in the drained population rather
+  /// than in unrelated spare pool capacity or population times tree height.
+  /// The operation is intended for controlled teardown or ordered migration,
+  /// not for ordinary removal-heavy operation.
+  // Invariant: The caller of this `@unsafe` method vouches that `output`
+  // names initialized, exclusive storage for the duration of the call. The
+  // capacity check happens before any mutation, `written` never exceeds the
+  // live population, and the recording and reread positions below are inside
+  // the buffer. The tree is structurally unchanged during successor lookup;
+  // child and parent indices came from insertions range-checked into the
+  // pinned pool, and the reset pass uses only indices this operation itself
+  // recorded from that live tree.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    into output: UnsafeMutableBufferPointer<Int>
+  ) -> Int? {
+    guard output.count >= count else { return nil }
+    let live = count
+    var written = 0
+    var current = minimum()
+    while let index = current, written < live {
+      unsafe output[written] = index
+      written += 1
+      current = successor(of: index)
+    }
+    for position in 0..<written {
+      let index = unsafe output[position]
+      unsafe nodes[index].treeLink = IntrusiveTreeLink()
+    }
+    root = -1
+    count = 0
+    return written
+  }
+
   /// Maximum possible height of a valid AVL tree whose node count is an Int.
   /// The minimum population of height 91 exceeds Int64.max, so no pool that
   /// Swift indexing can name grows deeper. This is the static recursion bound

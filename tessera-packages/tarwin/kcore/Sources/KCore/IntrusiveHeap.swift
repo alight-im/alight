@@ -131,6 +131,62 @@ public struct IntrusiveMinHeap<Node: IntrusiveHeapNode>: ~Copyable {
     return true
   }
 
+  /// Detach every node and return the heap to empty. This is linear in the
+  /// fixed pool capacity and is intended for controlled teardown or reuse of
+  /// the whole pool, not ordinary removal-heavy operation. Unlike
+  /// `drain(into:)`, it transfers no membership evidence and emits no
+  /// priority order; it remains the whole-pool formatting operation when
+  /// spare slots may also need their reverse links and positions rewritten.
+  // Invariant: `nodes` and `positions` are the initializer's pinned,
+  // exclusively owned storage; every write below is indexed by those buffers'
+  // own indices, and their equal extent was checked at initialization.
+  @_semantics("tarwin.context.any")
+  public mutating func removeAll() {
+    for index in unsafe nodes.indices {
+      unsafe nodes[index].heapLink = IntrusiveHeapLink()
+    }
+    for position in unsafe positions.indices {
+      unsafe positions[position] = -1
+    }
+    count = 0
+  }
+
+  /// Detach every live node into caller-owned output in nondecreasing
+  /// priority order. Equal priorities retain this heap's ordinary unordered
+  /// tie behavior; stability is deliberately not manufactured by teardown.
+  /// `nil` means the output cannot hold the live population; in that case the
+  /// heap is left completely unchanged. Otherwise every returned index names
+  /// a node whose reverse position link is detached before `drain` returns,
+  /// so controlled teardown can destroy or reuse exactly the nodes that had
+  /// been linked without scanning detached pool slots.
+  ///
+  /// The output buffer is borrowed for the duration of the call and nothing
+  /// retains it. Elements past the returned count are not written. Draining
+  /// in priority order costs one logarithmic removal per live node. This is
+  /// honest controlled-teardown evidence, not an ordinary removal-heavy
+  /// operation; callers that do not need priority order can instead consume
+  /// `popMinimum` as part of their normal queue protocol.
+  // Invariant: The caller of this `@unsafe` method vouches that `output`
+  // names initialized, exclusive storage for the duration of the call. The
+  // capacity check happens before any mutation, the loop writes at most one
+  // entry for each of the original live nodes, and every output write is
+  // therefore inside the buffer. Node and position accesses are confined to
+  // the initializer's pinned storage by `popMinimum`'s range and reverse-link
+  // invariants.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    into output: UnsafeMutableBufferPointer<Int>
+  ) -> Int? {
+    guard output.count >= count else { return nil }
+    let live = count
+    var written = 0
+    while written < live, let index = popMinimum() {
+      unsafe output[written] = index
+      written += 1
+    }
+    return written
+  }
+
   /// Validate the exact forward/reverse index correspondence and heap ordering.
   /// This explicit diagnostic is O(capacity), allocates nothing and is not part
   /// of any hot operation; it exists for debug images and conformance tests.

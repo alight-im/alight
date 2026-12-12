@@ -219,9 +219,53 @@ public struct IntrusiveList<Node: IntrusiveNode>: ~Copyable {
     return false
   }
 
+  /// Detach every live node into caller-owned output in exact head-to-tail
+  /// list order. `nil` means the output cannot hold the live population; in
+  /// that case the list is left completely unchanged. Otherwise every
+  /// returned index names a node whose link is detached before `drain`
+  /// returns, so controlled teardown can destroy or reuse exactly the nodes
+  /// that had been linked without scanning detached pool slots.
+  ///
+  /// The output buffer is borrowed for the duration of the call and nothing
+  /// retains it. Elements past the returned count are not written. The scan
+  /// follows the live chain and is linear in the drained population rather
+  /// than in unrelated spare pool capacity. It is intended for controlled
+  /// teardown or migration, not for ordinary removal-heavy operation.
+  // Invariant: The caller of this `@unsafe` method vouches that `output`
+  // names initialized, exclusive storage for the duration of the call. The
+  // capacity check happens before any mutation, `written` never exceeds the
+  // live population captured before teardown, and the output write is
+  // therefore inside the buffer. Chain indices were range-checked when their
+  // nodes were attached; `next` is copied before its node's link is reset,
+  // and node writes stay inside the pinned pool admitted by the initializer.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    into output: UnsafeMutableBufferPointer<Int>
+  ) -> Int? {
+    guard output.count >= count else { return nil }
+    let live = count
+    var written = 0
+    var current = head
+    head = -1
+    tail = -1
+    count = 0
+    while current != -1, written < live {
+      let index = current
+      let next = unsafe nodes[index].listLink.next
+      unsafe nodes[index].listLink = IntrusiveLink()
+      unsafe output[written] = index
+      written += 1
+      current = next
+    }
+    return written
+  }
+
   /// Detach every node and return the list to empty. This is linear in the
   /// fixed pool capacity and is intended for controlled teardown or reuse of
-  /// the whole pool, not ordinary removal-heavy operation.
+  /// the whole pool, not ordinary removal-heavy operation. Unlike
+  /// `drain(into:)`, it transfers no membership evidence; it remains the
+  /// whole-pool formatting operation when spare slots may also need their
+  /// links rewritten.
   // Invariant: as for `attached`; every write below is indexed by the pinned
   // pool's own indices.
   @_semantics("tarwin.context.any")

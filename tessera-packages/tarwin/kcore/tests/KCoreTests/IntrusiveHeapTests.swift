@@ -230,3 +230,79 @@ private func makeHeapRecords(
     previous = priority
   }
 }
+
+/// Draining transfers exact live ownership in priority order. A short output
+/// is refused before mutation, entries beyond the returned population are
+/// never written, and every drained index is immediately reusable detached
+/// storage.
+@Test func intrusiveMinHeapDrainTransfersExactLiveOwnershipInPriorityOrder() {
+  let nodeStorage = UnsafeMutableBufferPointer<HeapRecord>.allocate(capacity: 7)
+  let positionStorage = UnsafeMutableBufferPointer<Int>.allocate(capacity: 7)
+  defer {
+    nodeStorage.deallocate()
+    positionStorage.deallocate()
+  }
+  makeHeapRecords(nodeStorage, priorities: [50, 10, 30, 10, 20, 70, 60])
+  guard var heap = IntrusiveMinHeap(nodes: nodeStorage, positions: positionStorage) else {
+    Issue.record("drain init")
+    return
+  }
+  let attached = [0, 1, 2, 3, 4, 6]
+  for index in attached where !heap.insert(index) {
+    Issue.record("drain fixture insert \(index)")
+  }
+
+  var shortOutput = [Int](repeating: -1, count: attached.count - 1)
+  let shortResult = shortOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe heap.drain(into: buffer)
+  }
+  let shortRefused = shortResult == nil
+  let shortShape = heap.count == attached.count && heap.validate()
+  #expect(shortRefused)
+  #expect(shortShape)
+
+  var output = [Int](repeating: -1, count: nodeStorage.count)
+  let drained = output.withUnsafeMutableBufferPointer { buffer in
+    unsafe heap.drain(into: buffer)
+  }
+  let emptyShape = heap.isEmpty && heap.count == 0 && heap.validate()
+  #expect(drained == attached.count)
+  #expect(emptyShape)
+
+  var seen = [Bool](repeating: false, count: nodeStorage.count)
+  var previous: UInt64 = 0
+  for position in 0..<(drained ?? 0) {
+    let index = output[position]
+    guard nodeStorage.indices.contains(index), attached.contains(index), !seen[index] else {
+      Issue.record("drain entry \(position) is not an exact detached node")
+      continue
+    }
+    let priority = nodeStorage[index].heapPriority
+    if position != 0, priority < previous { Issue.record("drain priority order regressed") }
+    previous = priority
+    seen[index] = true
+    if heap.contains(index) { Issue.record("drained node \(index) remains attached") }
+  }
+  for index in attached where !seen[index] { Issue.record("drain lost node \(index)") }
+  for position in attached.count..<output.count where output[position] != -1 {
+    Issue.record("drain wrote past its returned population")
+  }
+
+  for index in attached where !heap.insert(index) {
+    Issue.record("drained node \(index) was not reusable")
+  }
+  let reusableShape = heap.count == attached.count && heap.validate()
+  #expect(reusableShape)
+
+  heap.removeAll()
+  let removeAllShape = heap.isEmpty && heap.count == 0 && heap.validate()
+  #expect(removeAllShape)
+  for index in attached where heap.contains(index) {
+    Issue.record("removeAll left node \(index) attached")
+  }
+  var emptyOutput: [Int] = []
+  let emptyDrain = emptyOutput.withUnsafeMutableBufferPointer { buffer in
+    unsafe heap.drain(into: buffer)
+  }
+  #expect(emptyDrain == 0)
+}
