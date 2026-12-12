@@ -495,6 +495,77 @@ private func migrationDestinationMachineTarget(
   #expect(source.retire())
 }
 
+@Test func migrationDestinationCancellationAfterPreparedCannotCrossACommit() throws {
+  let keys = try confidentialEndpointKeys()
+  let shape = try migrationDestinationMachineShape()
+  let rig = MigrationDestinationMachineRig()
+  let target = try migrationDestinationMachineTarget(shape: shape, rig: rig)
+  let (sourceEndpoint, destinationEndpoint) = try makeConfidentialEndpoints(keys: keys)
+  let pair = try migrationDestinationLoopbackPair()
+  defer { _ = pair.listener.close() }
+
+  let destination = try #require(
+    target.makeConnection(endpoint: destinationEndpoint, stream: pair.server))
+  let source = try #require(
+    MigrationNetworkSourceConnection(endpoint: sourceEndpoint, stream: pair.client))
+  defer {
+    source.close()
+    destination.close()
+  }
+
+  let cancelled = MigrationDestinationBoolBox()
+  let answer = MigrationDestinationAnswerBox()
+  let waiter = MigrationDestinationThread {
+    answer.put(
+      destination.waitForMachineStart(
+        machine: target,
+        decisionDurable: { true },
+        cancellation: { cancelled.get() },
+        pollMicroseconds: 1_000))
+  }
+
+  #expect(migrationDestinationWaitFor {
+    source.inspectEndpoint { $0.endpoint.session.control.lastPositions != nil }
+  })
+  #expect(source.beginPrecopy(read: { rig.readMemory($0) }))
+  #expect(
+    source.stopAndCaptureBlocking(
+      cpusExited: true,
+      dmaDrained: true,
+      inputsFrozen: true,
+      dirtyWords: [0],
+      irqTimerSaved: true,
+      destinationMemoryDurable: true,
+      readMemory: { rig.readMemory($0) },
+      cpuState: { index in [0xc0, UInt8(index)] },
+      deviceState: { index in [0xd0, UInt8(index)] }))
+  #expect(migrationDestinationWaitFor {
+    source.inspectEndpoint { $0.endpoint.session.control.preparedReceived }
+  })
+
+  // Cancellation now arrives after the prepared promise. It must neither
+  // close the stream nor abandon the installation: a commit may already be
+  // in flight, and only that commit or the source's abort may resolve prepared.
+  cancelled.put(true)
+  usleep(30_000)
+  #expect(answer.take() == nil)
+  #expect(!destination.status.closed)
+  #expect(!target.ownershipIsAbandoned)
+  #expect(destination.inspectEndpoint {
+    $0.endpoint.session.control.phase == .prepared
+  })
+
+  #expect(source.commit(sourceFenced: true, decisionDurable: true))
+  #expect(migrationDestinationWaitFor { answer.take() != nil })
+  if answer.take() == nil { destination.close() }
+  waiter.join()
+
+  #expect(answer.take() == .committed(commitAcknowledgementQueued: true))
+  #expect(target.ownershipIsCommitted)
+  #expect(!target.ownershipIsAbandoned)
+  #expect(rig.memoryMatchesSource())
+}
+
 @Test func migrationDestinationMachineCarriesInstallationAcrossReplacementConnection() throws {
   let keys = try confidentialEndpointKeys()
   let shape = try migrationDestinationMachineShape()
@@ -573,5 +644,50 @@ private func migrationDestinationMachineTarget(
     source.inspectEndpoint { $0.endpoint.session.control.canRetire }
   })
   #expect(source.retire())
+}
+
+@Test func migrationDestinationConnectionLossBeforeCommitMovesNoOwnership() throws {
+  let keys = try confidentialEndpointKeys()
+  let shape = try migrationDestinationMachineShape()
+  let rig = MigrationDestinationMachineRig()
+  let target = try migrationDestinationMachineTarget(shape: shape, rig: rig)
+  let (sourceEndpoint, destinationEndpoint) = try makeConfidentialEndpoints(keys: keys)
+  let pair = try migrationDestinationLoopbackPair()
+  defer { _ = pair.listener.close() }
+
+  let destination = try #require(
+    target.makeConnection(endpoint: destinationEndpoint, stream: pair.server))
+  let source = try #require(
+    MigrationNetworkSourceConnection(endpoint: sourceEndpoint, stream: pair.client))
+  defer { destination.close() }
+
+  let answer = MigrationDestinationAnswerBox()
+  let waiter = MigrationDestinationThread {
+    answer.put(
+      destination.waitForMachineStart(
+        machine: target,
+        decisionDurable: { true },
+        pollMicroseconds: 500))
+  }
+
+  // The source vanishes before any migration byte moves. Before commit the
+  // source still owns the machine, so the partial installation — here an
+  // untouched one — must neither run nor be torn down as abandoned: the
+  // terminal answer is exactly the connection evidence, and ownership state
+  // is for a replacement connection's recovery to decide.
+  source.close()
+  #expect(migrationDestinationWaitFor { answer.take() != nil })
+  let result = answer.take()
+  if result == nil { destination.close() }
+  waiter.join()
+
+  guard let result, case .connectionFailed = result else {
+    Issue.record("pre-commit connection loss did not produce the connectionFailed result")
+    return
+  }
+  #expect(!target.ownershipIsCommitted)
+  #expect(!target.ownershipIsAbandoned)
+  #expect(!target.installationComplete)
+  #expect(rig.installedDevices().isEmpty)
 }
 #endif

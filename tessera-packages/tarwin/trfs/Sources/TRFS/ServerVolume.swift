@@ -651,7 +651,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func read(
     _ node: UInt64, at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
-    guard bytes.isEmpty || UInt64(bytes.count - 1) <= UInt64.max - offset else {
+    guard unsafe bytes.isEmpty || UInt64(bytes.count - 1) <= UInt64.max - offset else {
       return .failure(.invalid)
     }
     var done = 0
@@ -679,7 +679,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func write(_ node: UInt64, at offset: UInt64, from bytes: UnsafeRawBufferPointer)
     -> Result<Int, ServerVolumeError>
   {
-    guard bytes.isEmpty || offset == .max || UInt64(bytes.count) <= UInt64.max - offset else {
+    guard unsafe bytes.isEmpty || offset == .max || UInt64(bytes.count) <= UInt64.max - offset else {
       return .failure(.invalid)
     }
     var done = 0

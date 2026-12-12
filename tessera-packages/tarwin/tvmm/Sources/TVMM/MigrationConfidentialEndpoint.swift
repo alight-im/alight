@@ -68,7 +68,12 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
   /// connection actually delivered.
   private var positionsConnection: UInt64?
 
-  private var dataEmissionHasCurrentFrontier: Bool {
+  /// Whether data emission may use this connection's stream frontier. On the
+  /// first connection this is true immediately. On a replacement connection it
+  /// becomes true only when the destination's first positions record has been
+  /// authenticated and used to reconcile which old-stream frames arrived;
+  /// emitting earlier would rewind or skip exact migration sequences.
+  public var dataEmissionHasCurrentFrontier: Bool {
     transport.connection == 1 || positionsConnection == transport.connection
   }
 
@@ -458,6 +463,24 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
     }
   }
 
+  /// The authenticated plaintext recovery prefix this destination owes a
+  /// replacement connection before its new positions record. Protection is
+  /// deliberately separate: confidential transport sequence consumption must
+  /// remain atomic with acceptance by the network output queue.
+  public func reconnectionTransmissions() -> [MigrationControlEnvelope]? {
+    endpoint.reconnectionTransmissions()
+  }
+
+  /// Protect one already authenticated recovery record for emission on this
+  /// confidential connection. The migration record and plaintext envelope are
+  /// fixed; this consumes the next TVMS sequence of the current connection.
+  public mutating func protectTransmittedControl(
+    _ envelope: MigrationControlEnvelope
+  ) -> MigrationConfidentialControlEnvelope? {
+    guard !transport.outboundSequenceIsExhausted else { return nil }
+    return protectControl(envelope)
+  }
+
   /// Emit the exact migration positions frontier as an encrypted control
   /// record for this connection.
   public mutating func makePositions() -> MigrationConfidentialControlEnvelope? {
@@ -477,11 +500,29 @@ public struct MigrationConfidentialDestinationEndpoint: Sendable {
     decisionDurable: Bool
   ) -> MigrationConfidentialControlEnvelope? {
     guard !transport.outboundSequenceIsExhausted else { return nil }
-    return protectControl(endpoint.makeCommitAcknowledged(decisionDurable: decisionDurable))
+    // The first connection may emit the acknowledgement once. A replacement
+    // connection cannot know whether that old ciphertext arrived, so it
+    // carries the same idempotent acknowledgement fact again at its own exact
+    // control sequence rather than treating the migration as permanently
+    // unretirable.
+    let plaintext = transport.connection == 1
+      ? endpoint.makeCommitAcknowledged(decisionDurable: decisionDurable)
+      : endpoint.makeCommitAcknowledgedAfterReconnection(decisionDurable: decisionDurable)
+    return protectControl(plaintext)
   }
 
-  /// Abandon before commit and return the encrypted abandonment record, or
-  /// do neither.
+  /// Re-emit the commit acknowledgement on a replacement connection even if
+  /// an older connection already carried the same fact once.
+  public mutating func makeCommitAcknowledgedAfterReconnection(
+    decisionDurable: Bool
+  ) -> MigrationConfidentialControlEnvelope? {
+    guard !transport.outboundSequenceIsExhausted else { return nil }
+    return protectControl(
+      endpoint.makeCommitAcknowledgedAfterReconnection(decisionDurable: decisionDurable))
+  }
+
+  /// Abandon before the prepared promise and return the encrypted abandonment
+  /// record, or do neither.
   public mutating func abandon() -> MigrationConfidentialControlEnvelope? {
     guard !transport.outboundSequenceIsExhausted else { return nil }
     return protectControl(endpoint.abandon())

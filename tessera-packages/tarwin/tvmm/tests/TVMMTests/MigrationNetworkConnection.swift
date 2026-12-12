@@ -213,6 +213,106 @@ private func migrationNetworkWaitFor(
   #expect(rig.memoryMatches())
 }
 
+@Test func threadedMigrationReplacementConnectionReadvertisesPreparedBeforeFurtherInput() throws {
+  let keys = try confidentialEndpointKeys()
+  let rig = ConfidentialEndpointRig()
+  var (sourceEndpoint, destinationEndpoint) = try makeConfidentialEndpoints(keys: keys)
+  let data = try #require(emitConfidentialDataPlane(rig: rig, source: &sourceEndpoint))
+  #expect(confidentialSuccess(feedConfidentialDestination(
+    data, chunk: 11, destination: &destinationEndpoint, rig: rig)))
+  #expect(destinationEndpoint.endpoint.session.transfer.phase == .prepared)
+
+  let replacementSourceEndpoint = try #require(
+    sourceEndpoint.replacementConnection(transport: keys.transport))
+  let replacementDestinationEndpoint = try #require(
+    destinationEndpoint.replacementConnection(transport: keys.transport))
+  let pair = try threadedLoopbackPair()
+  defer { _ = pair.listener.close() }
+  let destinationConnection = MigrationNetworkDestinationConnection(
+    endpoint: replacementDestinationEndpoint,
+    stream: pair.server,
+    writeMemory: { rig.writeMemory($0, $1) },
+    applyState: { rig.applyState($0) })
+  let destination = try #require(destinationConnection)
+  let source = try #require(
+    MigrationNetworkSourceConnection(endpoint: replacementSourceEndpoint, stream: pair.client))
+  defer {
+    source.close()
+    destination.close()
+  }
+
+  // Data emission is gated until the replacement's initial positions record
+  // arrives. Prepared was already true before any input on this connection;
+  // the destination must advertise it immediately rather than waiting for
+  // input that the source cannot be required to produce.
+  #expect(!source.dataEmissionHasCurrentFrontier)
+  #expect(migrationNetworkWaitFor { source.dataEmissionHasCurrentFrontier })
+  #expect(migrationNetworkWaitFor {
+    source.inspectEndpoint { $0.endpoint.session.control.preparedReceived }
+  })
+  #expect(source.status.inputFailure == nil)
+  #expect(destination.status.inputFailure == nil)
+}
+
+@Test func threadedMigrationReplacementConnectionReacknowledgesAnUncertainCommit() throws {
+  let keys = try confidentialEndpointKeys()
+  let rig = ConfidentialEndpointRig()
+  var (sourceEndpoint, destinationEndpoint) = try makeConfidentialEndpoints(keys: keys)
+  let data = try #require(emitConfidentialDataPlane(rig: rig, source: &sourceEndpoint))
+  #expect(confidentialSuccess(feedConfidentialDestination(
+    data, chunk: 11, destination: &destinationEndpoint, rig: rig)))
+
+  var reverse: [UInt8] = []
+  let positionsValue = destinationEndpoint.makePositions()
+  reverse.append(contentsOf: try #require(positionsValue).ciphertext)
+  let preparedValue = destinationEndpoint.makePrepared()
+  reverse.append(contentsOf: try #require(preparedValue).ciphertext)
+  #expect(confidentialSuccess(feedConfidentialSource(reverse, chunk: 7, source: &sourceEndpoint)))
+  let commitValue = sourceEndpoint.commit(sourceFenced: true, decisionDurable: true)
+  let commit = try #require(commitValue)
+  #expect(confidentialSuccess(feedConfidentialDestination(
+    commit.ciphertext, chunk: 5, destination: &destinationEndpoint, rig: rig)))
+  #expect(destinationEndpoint.endpoint.session.transfer.phase == .committed)
+
+  // This acknowledgement ciphertext is never delivered. Its emission bit is
+  // endpoint history, not delivery evidence, so a replacement connection must
+  // be able to carry the same idempotent acknowledgement fact again.
+  let uncertainAcknowledgement = destinationEndpoint.makeCommitAcknowledged(decisionDurable: true)
+  #expect(uncertainAcknowledgement != nil)
+
+  let replacementSourceEndpoint = try #require(
+    sourceEndpoint.replacementConnection(transport: keys.transport))
+  let replacementDestinationEndpoint = try #require(
+    destinationEndpoint.replacementConnection(transport: keys.transport))
+  let recoveryPrefix = try #require(replacementDestinationEndpoint.reconnectionTransmissions())
+  #expect(recoveryPrefix.map { $0.record.kind } == [.positions, .prepared, .commitAcknowledged])
+  #expect(recoveryPrefix.map { $0.record.sequence } == [0, 1, 2])
+  let pair = try threadedLoopbackPair()
+  defer { _ = pair.listener.close() }
+  let destinationConnection = MigrationNetworkDestinationConnection(
+    endpoint: replacementDestinationEndpoint,
+    stream: pair.server,
+    writeMemory: { rig.writeMemory($0, $1) },
+    applyState: { rig.applyState($0) })
+  let destination = try #require(destinationConnection)
+  let source = try #require(
+    MigrationNetworkSourceConnection(endpoint: replacementSourceEndpoint, stream: pair.client))
+  defer {
+    source.close()
+    destination.close()
+  }
+
+  let acknowledgementFinished = destination.finishCommitAcknowledgement(decisionDurable: { true })
+  #expect(acknowledgementFinished)
+  #expect(migrationNetworkWaitFor {
+    source.inspectEndpoint { $0.endpoint.session.control.canRetire }
+  })
+  #expect(source.retire())
+  #expect(source.inspectEndpoint {
+    $0.endpoint.session.transfer.checkpoint.phase == .retired
+  })
+}
+
 @Test func threadedMigrationConnectionsResumeAcrossOutputBackpressureAtScaleBenchmark() throws {
   let keys = try confidentialEndpointKeys()
   let pages = 1024

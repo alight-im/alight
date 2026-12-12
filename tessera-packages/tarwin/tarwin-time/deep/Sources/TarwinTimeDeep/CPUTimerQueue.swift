@@ -58,6 +58,27 @@ public struct DeepCPUTimerMigrationRemote {
   }
 }
 
+/// A CPU-time migration batch plus the source-owner comparator repair and
+/// the kick evidence owed to the foreign destination owner. Nil destination
+/// evidence means no timer moved, so the destination center did not change in
+/// this operation. The same accounting snapshot remains part of both center
+/// projections before either hardware or kick evidence is produced.
+public struct DeepCPUTimerMigrationSourceReplan {
+  public let batch: DeepCPUTimerMigrationBatch
+  public let comparator: DeepTicklessUpdate
+  public let destinationNeed: DeepRemoteComparatorNeed?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    batch: DeepCPUTimerMigrationBatch, comparator: DeepTicklessUpdate,
+    destinationNeed: DeepRemoteComparatorNeed?
+  ) {
+    self.batch = batch
+    self.comparator = comparator
+    self.destinationNeed = destinationNeed
+  }
+}
+
 /// Shared fixed-storage queue behavior beneath the two public CPU-time owner
 /// types. The public wrappers are separate so a thread accounting sample can
 /// never be applied to a process queue, or the reverse.
@@ -636,6 +657,38 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
     return DeepTimerReplanResult(mutation: batch, comparator: update)
   }
 
+
+  /// Move one bounded batch while running on the source CPU, republish both
+  /// accounting projections with the same consumption snapshot and repair
+  /// the source comparator before returning. The source cannot keep a stale
+  /// program for an exported CPU-time window while ownership, projection
+  /// and hardware state are still serialized. Only source hardware is
+  /// touched. The foreign destination owner receives exact kick evidence
+  /// when movement occurred; validation failure remains nondestructive and
+  /// carries no destination evidence, while the serialized source lane still
+  /// repairs comparator state already proven by its unchanged center.
+  // Invariant: as `migrateTimersAndPublish`; hardware is source hardware.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanSource<Hardware: DeepDeadlineTimerHardware>(
+    from source: inout DeepThreadCPUTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    consumedCPUTime: UInt64?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>
+  ) -> DeepCPUTimerMigrationSourceReplan {
+    let batch = unsafe migrateTimersAndPublish(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      consumedCPUTime: consumedCPUTime, at: now, output: output)
+    let update = sourceLane.replanComparator(clock: clock, hardware: &hardware)
+    return DeepCPUTimerMigrationSourceReplan(
+      batch: batch, comparator: update,
+      destinationNeed: batch.moved == 0
+        ? nil
+        : deepRemoteComparatorNeed(clock: clock, lane: destinationLane, counter: counter))
+  }
+
   /// Visit each live timer cookie exactly once in heap order. The ordering is
   /// audit evidence only, never a firing-order guarantee beyond heap order.
   @_semantics("tarwin.context.any")
@@ -889,6 +942,34 @@ public struct DeepThreadCPUTimerQueue: ~Copyable {
       from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
       into: &destinationLane, key: destinationKey,
       consumedCPUTime: consumedCPUTime, at: now, clock: clock,
+      hardware: &hardware, output: output)
+  }
+
+
+  /// Interrupt-safe form of `migrateTimersAndReplanSource`. The mask covers
+  /// registration validation, ownership transfer, both accounting
+  /// republications, the source comparator program and destination kick
+  /// evidence. Masking is the same-CPU half of migration serialization only:
+  /// the destination lane's owner is foreign and receives the returned kick.
+  // Invariant: as `migrateTimersAndReplanSource`.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanSourceInterrupts<
+    Hardware: DeepDeadlineTimerHardware
+  >(
+    from source: inout DeepThreadCPUTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    consumedCPUTime: UInt64?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepCPUTimerMigrationSourceReplan {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe migrateTimersAndReplanSource(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      consumedCPUTime: consumedCPUTime, at: now, clock: clock, counter: counter,
       hardware: &hardware, output: output)
   }
 }
@@ -1260,6 +1341,37 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
     return DeepTimerReplanResult(mutation: batch, comparator: update)
   }
 
+
+  /// Move one bounded batch while running on the source CPU, republish both
+  /// accounting projections with the same process sample and repair the
+  /// source comparator before returning. Aggregate consumption and
+  /// active-consumer concurrency remain one coherent instant across queue
+  /// migration, source hardware repair and destination kick evidence. Only
+  /// source hardware is touched. Validation failure is nondestructive and
+  /// carries no destination evidence, while the serialized source lane still
+  /// repairs comparator state already proven by its unchanged center.
+  // Invariant: as `migrateTimersAndPublish`; hardware is source hardware.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanSource<Hardware: DeepDeadlineTimerHardware>(
+    from source: inout DeepProcessCPUTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    sample: ProcessCPUAccountingSample?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>
+  ) -> DeepCPUTimerMigrationSourceReplan {
+    let batch = unsafe migrateTimersAndPublish(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      sample: sample, at: now, output: output)
+    let update = sourceLane.replanComparator(clock: clock, hardware: &hardware)
+    return DeepCPUTimerMigrationSourceReplan(
+      batch: batch, comparator: update,
+      destinationNeed: batch.moved == 0
+        ? nil
+        : deepRemoteComparatorNeed(clock: clock, lane: destinationLane, counter: counter))
+  }
+
   @_semantics("tarwin.context.any")
   public func forEachActiveCookie(_ body: (UInt64) -> Void) {
     core.forEachActiveCookie(body)
@@ -1501,6 +1613,34 @@ public struct DeepProcessCPUTimerQueue: ~Copyable {
       from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
       into: &destinationLane, key: destinationKey,
       sample: sample, at: now, clock: clock,
+      hardware: &hardware, output: output)
+  }
+
+
+  /// Interrupt-safe form of `migrateTimersAndReplanSource`. The mask covers
+  /// registration validation, ownership transfer, both accounting
+  /// republications, the source comparator program and destination kick
+  /// evidence. Masking is the same-CPU half of migration serialization only:
+  /// the destination lane's owner is foreign and receives the returned kick.
+  // Invariant: as `migrateTimersAndReplanSource`.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanSourceInterrupts<
+    Hardware: DeepDeadlineTimerHardware
+  >(
+    from source: inout DeepProcessCPUTimerQueue,
+    sourceLane: inout DeepTimerLane, sourceKey: DeepDeadlineKey,
+    into destinationLane: inout DeepTimerLane, key destinationKey: DeepDeadlineKey,
+    sample: ProcessCPUAccountingSample?, at now: SystemTime,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepCPUTimerMigrationSourceReplan {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe migrateTimersAndReplanSource(
+      from: &source, sourceLane: &sourceLane, sourceKey: sourceKey,
+      into: &destinationLane, key: destinationKey,
+      sample: sample, at: now, clock: clock, counter: counter,
       hardware: &hardware, output: output)
   }
 }

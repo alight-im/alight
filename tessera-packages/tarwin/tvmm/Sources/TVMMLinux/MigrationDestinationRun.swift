@@ -1,4 +1,6 @@
 #if os(Linux) && arch(x86_64)
+import Glibc
+import Synchronization
 import TVMM
 
 // Complete hosted destination composition for §24.4. The control plane
@@ -10,13 +12,67 @@ import TVMM
 // still migration protocol state while the machine is already rightfully
 // running.
 
+
+private func migrationDestinationConnectionIsFailed(
+  _ status: MigrationNetworkConnectionStatus
+) -> Bool {
+  status.closed || status.output.closed || status.output.failed
+    || status.inputEnded || status.inputFailure != nil
+}
+
+/// The one active destination connection while a committed machine runs.
+/// Commit moves machine ownership, but acknowledgement delivery is still
+/// uncertain transport evidence; replacement therefore remains an ownership
+/// recovery operation after installation start rather than ordinary network
+/// cleanup. The owner also makes machine-end teardown race-free with the
+/// small acknowledgement watcher.
+private final class HostMigrationDestinationConnectionOwner: @unchecked Sendable {
+  private struct State: @unchecked Sendable {
+    var connection: MigrationNetworkDestinationConnection?
+    var closed = false
+  }
+
+  private let state = Mutex(State())
+
+  func install(_ connection: MigrationNetworkDestinationConnection) {
+    state.withLock { $0.connection = connection }
+  }
+
+  var isClosed: Bool {
+    state.withLock { $0.closed }
+  }
+
+  func replaceCurrent(
+    _ old: MigrationNetworkDestinationConnection,
+    with next: MigrationNetworkDestinationConnection
+  ) -> Bool {
+    state.withLock {
+      guard !$0.closed, let current = $0.connection, current === old
+      else { return false }
+      $0.connection = next
+      return true
+    }
+  }
+
+  func close() {
+    let connection = state.withLock {
+      $0.closed = true
+      defer { $0.connection = nil }
+      return $0.connection
+    }
+    connection?.close()
+  }
+}
+
 /// Run one x64 Linux-hosted machine as a live-migration destination.
 public enum HostMigrationDestination {
   /// Construct the replacement connection for the same migration attempt
   /// after transport failure. The failed connection is still open when this
   /// is called so its exact endpoint positions can move to the replacement;
-  /// the runner closes it afterwards. Returning nil makes the transport
-  /// failure terminal before commit, while ownership remains with the source.
+  /// the runner closes it afterwards. Before commit, returning nil makes the
+  /// transport failure terminal while ownership remains with the source.
+  /// After commit it only ends acknowledgement recovery; machine ownership
+  /// has already moved exactly once.
   public typealias Replacement =
     @Sendable (
       MigrationNetworkDestinationConnection, MigrationNetworkConnectionStatus
@@ -34,9 +90,11 @@ public enum HostMigrationDestination {
   /// fails before commit and `replacement` is present, the replacement closure
   /// is asked for the next confidential connection carrying the same attempt
   /// positions. There is at most one active connection object; failed ones are
-  /// closed exactly once, while the committed connection remains alive for the
-  /// machine's whole run so acknowledgement ciphertext is never dropped as an
-  /// installation-side lifetime artifact. If commit arrives before the host's
+  /// closed exactly once. After commit the same replacement policy remains
+  /// available to the acknowledgement watcher for the machine's whole run:
+  /// machine ownership never moves back, but the source's retirement evidence
+  /// still depends on carrying the idempotent acknowledgement across an
+  /// uncertain failed stream. If commit arrives before the host's
   /// durable-decision evidence is visible, one small watcher retries the
   /// acknowledgement while the machine rightfully executes; it never gates or
   /// reverses execution ownership.
@@ -55,10 +113,10 @@ public enum HostMigrationDestination {
     // the machine. Dropping the connection when the installer returned could
     // pin or destroy an unwritten commit acknowledgement even though ownership
     // had already moved correctly.
-    var activeConnection: MigrationNetworkDestinationConnection?
+    let activeConnections = HostMigrationDestinationConnectionOwner()
     var acknowledgementWatcher: HostThread?
     defer {
-      activeConnection?.close()
+      activeConnections.close()
       acknowledgementWatcher?.join()
     }
 
@@ -68,7 +126,7 @@ public enum HostMigrationDestination {
           endpoint: endpoint, stream: stream, outputCapacity: outputCapacity)
       else { return .failure(.migration) }
 
-      activeConnection = first
+      activeConnections.install(first)
       var connection = first
       while true {
         switch connection.waitForMachineStart(
@@ -76,12 +134,40 @@ public enum HostMigrationDestination {
           decisionDurable: decisionDurable,
           cancellation: cancellation)
         {
-        case .committed(let acknowledgementQueued):
-          if !acknowledgementQueued {
-            let committedConnection = connection
-            acknowledgementWatcher = HostThread {
-              _ = committedConnection.finishCommitAcknowledgement(
-                decisionDurable: decisionDurable, pollMicroseconds: 10_000)
+        case .committed:
+          // Queueing the acknowledgement is not delivery evidence. This
+          // watcher therefore lasts for the machine run: while the stream is
+          // healthy there is nothing to do, but if it fails after queueing —
+          // the exact case in which the old ciphertext is unknowable — the
+          // same replacement policy carries the idempotent acknowledgement on
+          // the next authoritative connection. Automatic replacement recovery
+          // may already have replayed it; explicit acknowledgement then only
+          // fills the gap before that replay is queued.
+          let committedConnection = connection
+          acknowledgementWatcher = HostThread {
+            var recovering = committedConnection
+            while !activeConnections.isClosed {
+              if !recovering.acknowledgementIsQueuedOnConnection {
+                _ = recovering.finishCommitAcknowledgement(
+                  decisionDurable: decisionDurable, pollMicroseconds: 10_000)
+              }
+
+              let status = recovering.status
+              guard migrationDestinationConnectionIsFailed(status) else {
+                if !activeConnections.isClosed { usleep(10_000) }
+                continue
+              }
+              guard !activeConnections.isClosed,
+                let replacement,
+                let next = replacement(recovering, status), next !== recovering
+              else { return }
+              recovering.close()
+              guard activeConnections.replaceCurrent(recovering, with: next)
+              else {
+                next.close()
+                return
+              }
+              recovering = next
             }
           }
           return .success(.migrated)
@@ -93,12 +179,15 @@ public enum HostMigrationDestination {
             next !== connection
           else {
             connection.close()
-            if activeConnection === connection { activeConnection = nil }
             return .failure(.migration)
           }
           connection.close()
+          guard activeConnections.replaceCurrent(connection, with: next)
+          else {
+            next.close()
+            return .failure(.migration)
+          }
           connection = next
-          activeConnection = next
         }
       }
     }

@@ -231,7 +231,7 @@ final class DirectMapTests: XCTestCase {
     guard let object = createObject(host, pages: 1),
       let name = client.process.pointee.initialMap
     else { return XCTFail("fixture creation refused") }
-    XCTAssertTrue(host.memory.pointee.reserveRange(base: base, size: Host.pageSize, in: name))
+    XCTAssertEqual(host.memory.pointee.reserveRange(base: base, size: Host.pageSize, in: name), true)
 
     let placed: UInt64?? = KernelMemorySpace<HostLock>.mapObject(
       UnsafePointer(host.memory), object: object, offset: 0, size: Host.pageSize,

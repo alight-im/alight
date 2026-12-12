@@ -17,6 +17,7 @@
 //! another agent's work and drops in here without the protocol changing.
 
 import CairnAPIExternalFramework
+import Dispatch
 import Foundation
 #if canImport(FoundationNetworking)
   import FoundationNetworking
@@ -983,9 +984,27 @@ public final class LoopbackHTTP: Sendable {
   }
 }
 
+/// Synchronous tree walks and removals, serialized on one dispatch worker.
+/// The worker may wait in the kernel for as long as a filesystem makes it;
+/// neither the daemon's actor nor Swift's cooperative executor is occupied
+/// while it does. Serialization also keeps two upkeep passes from deleting
+/// the same tree at once.
+private final class SerialTreeWorkExecutor: @unchecked Sendable {
+  private let queue = DispatchQueue(label: "cairn.daemon.tree-work", qos: .utility)
+
+  func run(_ url: URL, operation: @escaping @Sendable (URL) -> UInt64) async -> UInt64 {
+    await withCheckedContinuation { continuation in
+      queue.async {
+        continuation.resume(returning: operation(url))
+      }
+    }
+  }
+}
+
 /// The daemon: keeps every workspace mounted and answers the `cairn`
 /// command line — Rust `control::Daemon`.
 public actor Daemon {
+  private static let treeWorkExecutor = SerialTreeWorkExecutor()
   /// A mounted workspace; the platform instance lives inside it
   /// (`Workspace.platform`), as Rust's `Live._connection` held it.
   /// The engine-facing view of `api` — `ClientApi` itself is the
@@ -1017,6 +1036,24 @@ public actor Daemon {
   /// Removes the app's File Provider domains. They are the machine's, not
   /// this home's: only a home that had a workspace in one removes them.
   private let removeFileProviderDomains: @Sendable (LocalStore) async throws -> Void
+  /// Potentially large tree walks, always running off the daemon actor.
+  /// Deleting a build tree is minutes of synchronous filesystem work on a
+  /// full machine and can wait in the kernel; neither may stop `ping`,
+  /// `status` or every other workspace's control request behind it.
+  private let removeTreeOffExecutor: @Sendable (URL) async -> UInt64
+  private let treeBytesOffExecutor: @Sendable (URL) async -> UInt64
+
+  /// Runs one synchronous tree walk on the serial worker. Merely wrapping
+  /// the walk in `async` would still run its syscalls on the daemon actor
+  /// until completion; a detached task would still occupy Swift's
+  /// cooperative executor while a filesystem syscall waited in the kernel.
+  private static func offloadingTreeWork(
+    _ operation: @escaping @Sendable (URL) -> UInt64
+  ) -> @Sendable (URL) async -> UInt64 {
+    { url in
+      await treeWorkExecutor.run(url, operation: operation)
+    }
+  }
 
   public init() throws {
     // Following the file, not a copy read once: a daemon runs for days,
@@ -1037,6 +1074,8 @@ public actor Daemon {
     self.cache = BlobCache()
     self.store = LocalStore()
     self.removeFileProviderDomains = Self.removeAppDomains
+    self.removeTreeOffExecutor = Self.offloadingTreeWork { removeTree($0) }
+    self.treeBytesOffExecutor = Self.offloadingTreeWork { treeBytes($0) }
   }
 
   /// The real removal: every Cairn File Provider domain of this user.
@@ -1050,7 +1089,9 @@ public actor Daemon {
   /// which drive `handle` the way the command line does.
   init(
     store: LocalStore, api: any WorkspaceApi,
-    removeFileProviderDomains: @escaping @Sendable (LocalStore) async throws -> Void = { _ in }
+    removeFileProviderDomains: @escaping @Sendable (LocalStore) async throws -> Void = { _ in },
+    removeTreeOperation: @escaping @Sendable (URL) -> UInt64 = { removeTree($0) },
+    treeBytesOperation: @escaping @Sendable (URL) -> UInt64 = { treeBytes($0) }
   ) {
     self.removeFileProviderDomains = removeFileProviderDomains
     self.api = api
@@ -1059,6 +1100,8 @@ public actor Daemon {
     self.binaryModified = nil
     self.cache = BlobCache(directory: store.blobsDirectory)
     self.store = store
+    self.removeTreeOffExecutor = Self.offloadingTreeWork(removeTreeOperation)
+    self.treeBytesOffExecutor = Self.offloadingTreeWork(treeBytesOperation)
   }
 
   /// Reconnects every workspace mounted before.
@@ -2247,7 +2290,12 @@ public actor Daemon {
         }
         let full = URL(fileURLWithPath: candidate.root, isDirectory: true)
           .appendingPathComponent(folder, isDirectory: true)
-        let bytes = dryRun ? treeBytes(full) : removeTree(full)
+        let bytes: UInt64
+        if dryRun {
+          bytes = await treeBytesOffExecutor(full)
+        } else {
+          bytes = await removeTreeOffExecutor(full)
+        }
         removal.freed += bytes
         removal.folders.append((candidate.root, folder, bytes))
         remaining.removeAll { $0 == folder }
@@ -2357,7 +2405,7 @@ public actor Daemon {
         throw error
       }
     }
-    var freed = removeTree(root)
+    var freed = await removeTreeOffExecutor(root)
     freed += store.removeDerivedState(id: state.id, includingLock: true)
     freed += WorkspaceActivity(store: store).forget(id: state.id)
     var record = state

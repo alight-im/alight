@@ -154,6 +154,20 @@ public struct MigrationSourceEndpoint: Sendable {
     {
     case .failure(let error): return .failure(.controlAuthentication(error))
     case .success(let record):
+      // Replacement recovery replays the old connection's uncertain control
+      // prefix before the new frontier. The receiver cannot know which of
+      // those ciphertexts the old connection delivered, but every sequence it
+      // already consumed is exact migration history; ignoring the duplicate
+      // preserves exactly-once without letting a re-spelled old position move
+      // any state. Records at or after the expected sequence remain strict.
+      if reconcilePositionsAtNextFrontier,
+        record.sequence < session.control.expectedIncomingSequence,
+        record.epoch == session.control.epoch,
+        record.direction == .destinationToSource
+      {
+        return .success(())
+      }
+
       // Positions are the authority for data retransmission only at the
       // connect frontier of a replacement stream. Validate the complete
       // control/session/data transition on copies first: a rejected record or
@@ -492,6 +506,22 @@ public struct MigrationDestinationEndpoint: Sendable {
     return migrationEndpointSealControl(key: key, record: record)
   }
 
+  /// Authenticate the destination→source recovery prefix for a replacement
+  /// connection. Sealing is deterministic TVMA work and does not consume the
+  /// migration-control sequence: every record already carries the exact
+  /// sequence recovery must preserve. Confidential transport sequence use is
+  /// still the caller's per-connection atomic emission decision.
+  public func reconnectionTransmissions() -> [MigrationControlEnvelope]? {
+    guard let records = session.reconnectionTransmissions() else { return nil }
+    var envelopes: [MigrationControlEnvelope] = []
+    for record in records {
+      guard let envelope = migrationEndpointSealControl(key: key, record: record)
+      else { return nil }
+      envelopes.append(envelope)
+    }
+    return envelopes
+  }
+
   /// Emit positions as an authenticated control envelope. The record's
   /// stream frontiers are read from the installation itself by the session.
   public mutating func makePositions() -> MigrationControlEnvelope? {
@@ -517,8 +547,21 @@ public struct MigrationDestinationEndpoint: Sendable {
     return emission(record)
   }
 
-  /// Abandon before commit and return the authenticated abandonment record,
-  /// or do neither.
+  /// Re-emit the commit acknowledgement on a replacement transport
+  /// connection. The acknowledgement fact and committed installation are the
+  /// same; the new ciphertext carries it because the old connection's
+  /// delivery is unknowable.
+  public mutating func makeCommitAcknowledgedAfterReconnection(
+    decisionDurable: Bool
+  ) -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max else { return nil }
+    let record = session.makeCommitAcknowledgedAfterReconnection(
+      decisionDurable: decisionDurable)
+    return emission(record)
+  }
+
+  /// Abandon before the prepared promise and return the authenticated
+  /// abandonment record, or do neither.
   public mutating func abandon() -> MigrationControlEnvelope? {
     guard session.control.outgoingSequence != .max else { return nil }
     let record = session.abandon()

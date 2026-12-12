@@ -34,6 +34,14 @@ public struct HostMachineConfiguration {
   /// The processor feature groups the guest has, of those the host has
   /// (§24.2, VM-052); nil: every group the host has.
   public var cpuFeatures: TvmmX64Features?
+  /// The monitor-owned opaque machine-creation description admitted into
+  /// migration machine identity (§24.4). Typed migration admission already
+  /// carries architecture, memory, topology, features and device shape; these
+  /// bytes must exactly distinguish every remaining creation input whose
+  /// meaning this composer understands, such as firmware choice and backing
+  /// placement. Nil means the composer has not supplied that exact evidence,
+  /// so the running machine cannot produce a migration admission plan.
+  public var migrationCreationConfiguration: [UInt8]?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
   /// The machine's persistent-memory backing (§24.3 virtio-pmem), or nil
@@ -219,6 +227,8 @@ public final class HostMachineControl: Sendable {
     var dirtySample: DirtySample?
     var migrationCapture: MigrationCapture?
     var migrationStorage: HostMigrationStorageSet?
+    var migrationPlan: (() -> MigrationMachinePlan?)?
+    var migrationEpoch: UInt64?
     var migrationPrecopyActive = false
     var migrationStorageActive = false
     var migrationTerminalCapture = false
@@ -249,23 +259,37 @@ public final class HostMachineControl: Sendable {
     machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
     addCpu: @escaping () -> Bool, announceNetwork: (() -> Bool)?,
     dirtySample: @escaping DirtySample, migrationCapture: @escaping MigrationCapture,
-    migrationStorage: HostMigrationStorageSet, snapshot: @escaping Snapshot
+    migrationStorage: HostMigrationStorageSet,
+    migrationPlan: @escaping () -> MigrationMachinePlan?, snapshot: @escaping Snapshot
   ) {
     attached.withLock {
       $0 = Attached(
         machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon,
         addCpu: addCpu, announceNetwork: announceNetwork, dirtySample: dirtySample,
-        migrationCapture: migrationCapture, migrationStorage: migrationStorage)
+        migrationCapture: migrationCapture, migrationStorage: migrationStorage,
+        migrationPlan: migrationPlan)
     }
+  }
+
+  /// Lane-visible migration shape ownership for the hot-plug implementation.
+  /// This is deliberately separate from the public preflight in `addCpu`:
+  /// the serialized addition checks it again so an addition cannot cross the
+  /// exact lane point at which migration freezes the admitted population.
+  fileprivate var migrationShapeIsFrozen: Bool {
+    attached.withLock { $0.migrationDirtyTracking }
   }
 
   /// Add a processor to the running machine (§24.4 CPU hot-plug, VM-063):
   /// the next of those it can have and does not have yet. The guest is told
   /// and brings it online when it chooses to. Called from a thread that
   /// runs none of the machine's vCPUs. False when no machine is running,
-  /// it has every processor it can have, or the vCPU could not be made.
+  /// it has every processor it can have, a live-migration attempt owns the
+  /// admitted machine shape, or the vCPU could not be made. Migration freezes
+  /// the present population because that population is part of the admitted
+  /// transfer; cancellation releases the freeze only with the dirty-log owner.
   @discardableResult public func addCpu() -> Bool {
-    guard let add = attached.withLock({ $0.addCpu }) else { return false }
+    let held = attached.withLock { ($0.addCpu, $0.migrationDirtyTracking) }
+    guard let add = held.0, !held.1 else { return false }
     return add()
   }
 
@@ -295,6 +319,69 @@ public final class HostMachineControl: Sendable {
     return lane.serialized { balloon.device?.setTargetPages(UInt32(bytes >> 12)) ?? false }
   }
 
+  /// Begin exclusive migration ownership of this running machine's destructive
+  /// dirty log and present-CPU shape. The control plane calls this before it
+  /// admits a migration shape; while the ownership exists `addCpu` is refused
+  /// because hot-plug would make the running machine differ from that admitted
+  /// shape. `endMigrationDirtyTracking` releases it for an attempt that ends
+  /// before terminal capture. Successful migration never releases it because
+  /// the captured source machine is fenced forever. False means no machine is
+  /// running, migration already owns the log/shape or a mutually exclusive
+  /// memory operation is active.
+  @discardableResult public func beginMigrationDirtyTracking(epoch: UInt64) -> Bool {
+    guard epoch != 0, epoch != .max,
+      let lane = attached.withLock({ $0.lane })
+    else { return false }
+    // Taking the machine lane first quiesces any hot-plug already serialized
+    // on it. Only then is present-CPU population stable enough to freeze as
+    // the shape a migration admission plan will name.
+    return lane.serialized {
+      attached.withLock { state in
+        guard state.ram != nil, !state.migrationDirtyTracking,
+          !state.migrationPrecopyActive, !state.migrationStorageActive,
+          !state.migrationTerminalCapture, !state.snapshotActive
+        else { return false }
+        state.migrationDirtyTracking = true
+        state.migrationEpoch = epoch
+        return true
+      }
+    }
+  }
+
+  /// The exact machine plan migration admission may offer for the running
+  /// machine. Nil means the machine is not running or its composer did not
+  /// supply `migrationCreationConfiguration`. The plan's present CPU count is
+  /// read on the machine lane; callers that begin migration dirty tracking
+  /// before admission therefore observe a population hot-plug can no longer
+  /// change. The opaque creation bytes are evidence supplied by the embedder,
+  /// not interpreted here.
+  public func migrationMachinePlan() -> MigrationMachinePlan? {
+    attached.withLock { state in
+      guard state.migrationDirtyTracking else { return nil }
+      return state.migrationPlan?()
+    }
+  }
+
+  /// Begin one migration attempt's machine-shape ownership and return its
+  /// source admission offer in the same operation. This is the ordering the
+  /// migration contract requires: the present-CPU population is frozen before
+  /// the offer names it, so a concurrent hot-plug cannot make the running
+  /// machine diverge from admitted evidence. If no exact plan or valid offer
+  /// can be made the ownership is released again because no attempt exists.
+  /// A nonnil result is an undecided admission; the caller carries its offer
+  /// bytes on the authenticated host control channel and must end dirty
+  /// tracking if the attempt is abandoned before terminal migration success.
+  public func beginMigrationAdmission(epoch: UInt64) -> MigrationSourceAdmission? {
+    guard beginMigrationDirtyTracking(epoch: epoch) else { return nil }
+    guard let plan = migrationMachinePlan(),
+      let offer = MigrationMachineOffer(epoch: epoch, plan: plan)
+    else {
+      _ = endMigrationDirtyTracking()
+      return nil
+    }
+    return MigrationSourceAdmission(offer: offer)
+  }
+
   /// A convergence controller for this running machine's exact memory shape.
   /// Nil when no machine is running or the shape cannot be represented. The
   /// caller keeps the controller across retries: it is the cumulative dirty
@@ -304,6 +391,31 @@ public final class HostMachineControl: Sendable {
   ) -> MigrationPrecopyController? {
     guard let ram = attached.withLock({ $0.ram }) else { return nil }
     return MigrationPrecopyController(pageCount: ram.aperture.size >> 12, policy: policy)
+  }
+
+  /// Whether one source connection is exactly the admitted epoch and typed
+  /// machine shape while migration ownership is held. The opaque creation
+  /// configuration is not in the data-plane transfer; admission and keying
+  /// carry that identity separately. This check is the machine adapter's
+  /// final typed-shape boundary before destructive dirty evidence is consumed.
+  private func migrationConnectionHasAdmittedShape(
+    _ connection: MigrationNetworkSourceConnection
+  ) -> Bool {
+    attached.withLock { state in
+      guard state.migrationDirtyTracking,
+        let epoch = state.migrationEpoch,
+        let makePlan = state.migrationPlan,
+        let plan = makePlan()
+      else { return false }
+      return connection.inspectEndpoint {
+        let transfer = $0.endpoint.session.transfer
+        return transfer.epoch == epoch
+          && transfer.memoryBytes == plan.memoryBytes
+          && transfer.pageShift == plan.pageShift
+          && transfer.cpuCount == plan.presentCpus
+          && transfer.requiredDevices == plan.requiredDevices
+      }
+    }
   }
 
   /// Drive live memory precopy over an already admitted confidential network
@@ -317,14 +429,17 @@ public final class HostMachineControl: Sendable {
   /// with the controller outcome's dirty pages. Call from a thread that runs
   /// none of the machine's vCPUs; memory reads and dirty-log ioctls are safe
   /// concurrently with guest execution. Nil means no machine is running or
-  /// the controller belongs to another memory shape.
+  /// the controller belongs to another memory shape, or migration admission
+  /// has not begun dirty-log/shape ownership.
   public func driveMigrationPrecopy(
     over connection: MigrationNetworkSourceConnection,
     controller: inout MigrationPrecopyController,
     cancellation: @escaping () -> Bool = { false }
   ) -> Result<MigrationPrecopyOutcome, MigrationPrecopyFailure>? {
+    guard migrationConnectionHasAdmittedShape(connection) else { return nil }
     let held = attached.withLock { state -> (GuestRam?, DirtySample?, Bool) in
-      guard !state.migrationPrecopyActive, !state.migrationStorageActive,
+      guard state.migrationDirtyTracking,
+        !state.migrationPrecopyActive, !state.migrationStorageActive,
         !state.migrationTerminalCapture, !state.snapshotActive
       else { return (nil, nil, false) }
       state.migrationPrecopyActive = true
@@ -339,10 +454,9 @@ public final class HostMachineControl: Sendable {
     guard controller.cumulative.pageCount == pageCount,
       var discarded = MigrationDirtyBitmap(pageCount: pageCount)
     else { return nil }
-    // Dirty logging is a single destructive backend stream. Until the
-    // control plane explicitly ends this migration attempt, snapshots cannot
-    // consume it too: either consumer would clear pages the other still needs.
-    attached.withLock { $0.migrationDirtyTracking = true }
+    // Dirty logging is a single destructive backend stream. Migration
+    // admission has already owned it, so snapshots cannot consume it too:
+    // either consumer would clear pages the other still needs.
     return connection.drivePrecopy(
       controller: &controller,
       sampleDirty: { merge in dirtySample(merge) },
@@ -373,9 +487,10 @@ public final class HostMachineControl: Sendable {
   /// A failed or cancelled capture resumes the guest with migration positions
   /// still exact, so the attempt
   /// may be retried or aborted by the control plane. False means no machine
-  /// is running, another memory/dirty-log/storage operation is active, a
-  /// terminal capture already completed, the bitmap is foreign to the
-  /// machine shape, machine stop or backend evidence failed,
+  /// is running, migration admission has not begun dirty-log/shape ownership,
+  /// another memory/storage operation is active, a terminal capture already
+  /// completed, the bitmap is foreign to the machine shape, machine stop or
+  /// backend evidence failed,
   /// or the transfer did not finish. After true, `emitMigrationStorage` is
   /// the machine adapter for the explicit backing-object stream; commit,
   /// abort and durability policy remain control-plane operations around both.
@@ -385,8 +500,10 @@ public final class HostMachineControl: Sendable {
     destinationMemoryDurable: Bool,
     cancellation: @escaping () -> Bool = { false }
   ) -> Bool {
+    guard migrationConnectionHasAdmittedShape(connection) else { return false }
     let held = attached.withLock { state -> (MigrationCapture?, Bool) in
-      guard !state.migrationPrecopyActive, !state.migrationStorageActive,
+      guard state.migrationDirtyTracking,
+        !state.migrationPrecopyActive, !state.migrationStorageActive,
         !state.migrationTerminalCapture, !state.snapshotActive
       else { return (nil, false) }
       state.migrationPrecopyActive = true
@@ -400,10 +517,7 @@ public final class HostMachineControl: Sendable {
     // Once terminal sampling may have consumed either the hypervisor log or
     // the device-write bitmap, earlier incremental snapshots are no longer a
     // complete dirty chain. A successful full snapshot re-establishes one.
-    attached.withLock {
-      $0.migrationDirtyTracking = true
-      $0.migrationDirtyLogConsumed = true
-    }
+    attached.withLock { $0.migrationDirtyLogConsumed = true }
     let result = capture(connection, &controller, destinationMemoryDurable, cancellation)
     if result {
       attached.withLock { $0.migrationTerminalCapture = true }
@@ -509,8 +623,11 @@ public final class HostMachineControl: Sendable {
   /// log or a migration operation is still in progress.
   @discardableResult public func endMigrationDirtyTracking() -> Bool {
     attached.withLock { state in
-      guard state.migrationDirtyTracking, !state.migrationPrecopyActive else { return false }
+      guard state.migrationDirtyTracking,
+        !state.migrationPrecopyActive, !state.migrationStorageActive
+      else { return false }
       state.migrationDirtyTracking = false
+      state.migrationEpoch = nil
       state.migrationDirtyLogConsumed = true
       return true
     }
@@ -1551,6 +1668,11 @@ enum HostMachine {
     // the snapshot was taken of: it is told they are gone, now that its
     // processors have the state the interrupt is delivered into.
     if boot == nil, let socketLink { lane.serialized { socketLink.engine.transportReset() } }
+    // A migrated guest's network identity moved with it. Ask for the virtio
+    // announcement as soon as its restored device state exists; where the
+    // guest did not negotiate or finish initializing that feature there is
+    // no announcement edge to raise, so the advisory request is simply absent.
+    if migratedStart { _ = announceNetwork?() }
 
     if let input = configuration.consoleInput, !console.read(from: input) {
       return .failure(.host)
@@ -1577,12 +1699,14 @@ enum HostMachine {
       let hold = Shared(machine)
       // The snapshot the machine's dirty state is relative to.
       var last: UInt64 = 0
-      let addCpu: () -> Bool = {
+      let addCpu: () -> Bool = { [weak control] in
         // One at a time: the lane is held from the choice of the processor
         // until its thread has it running, and the new thread is on the
         // lane only while this one sleeps on it.
         lane.serialized {
-          guard !added.closed, hold.machine.endedOnLane == nil, added.present < limit else {
+          guard let control, !control.migrationShapeIsFrozen,
+            !added.closed, hold.machine.endedOnLane == nil, added.present < limit
+          else {
             return false
           }
           let index = added.present
@@ -1664,7 +1788,16 @@ enum HostMachine {
           endAfter: { (captured: Bool) in captured }
         ) {
           let cpus = added.present
-          guard let shape = shapeOf(cpus: cpus), shape.pageCount == pageCount else { return false }
+          let admittedCpus = connection.inspectEndpoint {
+            $0.endpoint.session.transfer.cpuCount
+          }
+          // Present CPU population is part of the admitted migration shape.
+          // Hot-plug before this hold must not let terminal capture silently
+          // omit a processor the destination transfer never agreed to install;
+          // refusal resumes the source while ownership and positions remain exact.
+          guard cpus == admittedCpus,
+            let shape = shapeOf(cpus: cpus), shape.pageCount == pageCount
+          else { return false }
 
           // The guest is stopped here. Sample the hypervisor's final
           // destructive generation before reading memory, then add writes made
@@ -1712,10 +1845,24 @@ enum HostMachine {
         }
         return result ?? false
       }
+      let migrationCreationConfiguration = configuration.migrationCreationConfiguration
+      let migrationPlan: () -> MigrationMachinePlan? = {
+        // This closure is used only while migration dirty/shape ownership is
+        // held. That ownership was taken after quiescing hot-plug on the lane,
+        // and it refuses later additions, so `added.present` is stable here.
+        guard let migrationCreationConfiguration else { return nil }
+        return MigrationMachinePlan(
+          architecture: .x64, memoryBytes: ramAperture.size, pageShift: 12,
+          sockets: 1, coresPerSocket: limit, threadsPerCore: 1,
+          presentCpus: added.present, featureMask: features.rawValue,
+          requiredDevices: shape.requiredDevices,
+          configuration: migrationCreationConfiguration)
+      }
       control.attach(
         machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
         announceNetwork: announceNetwork, dirtySample: dirtySample,
-        migrationCapture: migrationCapture, migrationStorage: migrationStorage
+        migrationCapture: migrationCapture, migrationStorage: migrationStorage,
+        migrationPlan: migrationPlan
       ) { identifier, parent, stopping, volume, cancellation in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
         var states = [[UInt8]?](repeating: nil, count: limit)

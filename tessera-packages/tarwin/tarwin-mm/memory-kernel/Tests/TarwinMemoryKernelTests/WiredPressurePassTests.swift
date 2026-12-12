@@ -8,6 +8,80 @@ import XCTest
 
 @testable import TarwinMemoryKernel
 
+/// Exact requests the test's governed swap-file backing received. The log is
+/// separate from the ownership fixture so the extension closure can capture it
+/// before the fixture is fully initialized.
+private final class SwapFileGrowthLog: @unchecked Sendable {
+  private(set) var requests: [(slots: UInt64, bytes: UInt64)] = []
+  var refuse = false
+
+  func extend(_ slots: UInt64, bytes: UInt64) -> Bool {
+    requests.append((slots: slots, bytes: bytes))
+    return !refuse
+  }
+}
+
+/// Late binding used by backing-specific publisher tests: the publisher
+/// closure must exist before the ownership fixture, while the host it writes
+/// through can exist only after that fixture has supplied the accounting edge.
+private final class PublisherHostBox: @unchecked Sendable {
+  var host: Host?
+}
+
+/// Exact frame metadata a backing-specific publisher observed before it
+/// committed the frame to the host's fixed memory-image swap backing.
+private final class SwapPublicationLog: @unchecked Sendable {
+  private(set) var attempts:
+    [(logicalBytes: Int, tagged: Bool, codec: CompressedCodec, compressedBytes: Int)] = []
+  private(set) var frames:
+    [(logicalBytes: Int, tagged: Bool, codec: CompressedCodec, compressedBytes: Int)] = []
+  /// Ledger publication window observed inside each attempt, before that
+  /// attempt commits or refuses the frame.
+  private(set) var attemptWindows: [Int] = []
+
+  func recordAttempt(
+    logicalBytes: Int, tagged: Bool, codec: CompressedCodec, compressedBytes: Int,
+    publishedSlots: Int
+  ) {
+    attempts.append(
+      (logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+       compressedBytes: compressedBytes))
+    attemptWindows.append(publishedSlots)
+  }
+
+  func record(logicalBytes: Int, tagged: Bool, codec: CompressedCodec, compressedBytes: Int) {
+    frames.append(
+      (logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+       compressedBytes: compressedBytes))
+  }
+}
+
+/// A backing-specific publisher whose durable edge is the host composition's
+/// ordinary fixed memory image. The indirection is deliberate: production
+/// must thread the publisher port, while the test still restores through the
+/// same bytes and ledger the host's memory owner reads.
+private func fixedImageSwapPublisher(
+  box: PublisherHostBox, log: SwapPublicationLog
+) -> SwapSlotPublisher {
+  { input, logicalBytes, tagged, codec, writeLedger, writeKey, writeNonce in
+    log.recordAttempt(
+      logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+      compressedBytes: input.count, publishedSlots: writeLedger.publishedSlotCount())
+    guard let host = box.host, let providers = host.composition.pointee.backingProviders
+    else { return nil }
+    let slot = swapWriteFrame(
+      ledger: &writeLedger, key: writeKey, compressed: input,
+      logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+      swapOutput: providers.swapOutput, nonceScratch: writeNonce)
+    if slot != nil {
+      log.record(
+        logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+        compressedBytes: input.count)
+    }
+    return slot
+  }
+}
+
 /// Pinned ownership of one wired measured-pressure-pass composition: the
 /// compressed-pool directory, the pass state, the fault director translations
 /// are published through and the purge backing scratch, with the directory
@@ -19,6 +93,8 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
   let directorPointer: UnsafeMutablePointer<VirtFaultDirector>
   let poolSegment: Int
   let poolIdentity: UInt64
+  let growthLog = SwapFileGrowthLog()
+  private(set) var governorPointer: UnsafeMutablePointer<SwapFileGovernor>?
 
   private let directoryRecords: UnsafeMutableBufferPointer<SegmentRecord>
   private let backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>
@@ -29,7 +105,11 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
   private let transactionRecords: UnsafeMutableBufferPointer<VirtFaultTransactionRecord>
   private let transactionState: UnsafeMutablePointer<VirtFaultTransactionIndexState>
 
-  init?(poolBytes: Int, poolIdentity: UInt64) {
+  init?(
+    poolBytes: Int, poolIdentity: UInt64,
+    swapGeometry: SwapFileGeometry? = nil,
+    swapPublisher: SwapSlotPublisher? = nil
+  ) {
     directoryRecords = .allocate(capacity: 1)
     directoryRecords.initialize(repeating: SegmentRecord())
     backingScratch = .allocate(capacity: 16)
@@ -46,6 +126,7 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
     transactionRecords.initialize(repeating: VirtFaultTransactionRecord())
     transactionState = .allocate(capacity: 1)
     transactionState.initialize(to: VirtFaultTransactionIndexState())
+    governorPointer = nil
 
     var directory = CompressedPoolDirectory(records: directoryRecords)
     guard let segment = directory.register(capacity: UInt32(poolBytes)) else { return nil }
@@ -61,12 +142,23 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
         transactions: transactionRecords, transactionState: transactionState,
         shares: VirtShareIndex(records: shareRecords, state: shareState),
         handoffs: VirtHandoffLedger(records: handoffRecords, state: handoffState)))
+    if let swapGeometry {
+      let pointer = UnsafeMutablePointer<SwapFileGovernor>.allocate(capacity: 1)
+      pointer.initialize(to: SwapFileGovernor(device: .laptop, geometry: swapGeometry)!)
+      governorPointer = pointer
+    }
+    let growthLog = self.growthLog
     ownershipPointer = .allocate(capacity: 1)
     ownershipPointer.initialize(
       to: KernelMemoryReclaimOwnership(
         directory: directoryPointer, poolSegment: poolSegment, poolIdentity: poolIdentity,
         backingScratch: backingScratch, state: statePointer,
-        director: UnsafePointer(directorPointer)))
+        director: UnsafePointer(directorPointer),
+        swapFileGovernor: governorPointer,
+        extendSwapFile: governorPointer == nil ? nil : { [growthLog] slots, bytes in
+          growthLog.extend(slots, bytes: bytes)
+        },
+        swapPublisher: swapPublisher))
   }
 
   /// The provider accounting edge mirroring the pool's absolute totals into
@@ -95,6 +187,10 @@ private final class WiredReclaimOwnership: @unchecked Sendable {
     shareRecords.deallocate()
     statePointer.deinitialize(count: 1)
     statePointer.deallocate()
+    if let governorPointer {
+      governorPointer.deinitialize(count: 1)
+      governorPointer.deallocate()
+    }
     directoryPointer.deinitialize(count: 1)
     directoryPointer.deallocate()
     backingScratch.deinitialize()
@@ -308,6 +404,302 @@ final class WiredPressurePassTests: XCTestCase {
 
     XCTAssertTrue(compressed)
     XCTAssertTrue(swapped)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
+  }
+
+  /// Governed swap-file growth is part of the production pressure pass, not
+  /// a separate rehearsal of ledger policy. The initial one-slot file accepts
+  /// the first coldest frame. The next passes exhaust that published window,
+  /// ask the backing edge to double the file before publication, adopt the
+  /// new slot window only after that durable answer, and eventually reach the
+  /// fixed four-slot ceiling without scanning or relocating ciphertext. Every
+  /// frame also passes through the backing-specific publisher in that same
+  /// governed composition, so the two optional production edges are not
+  /// mutually exclusive paths beside one another.
+  func testWiredPassGrowsGovernedSwapFileExactlyBeforePublication() {
+    let geometry = SwapFileGeometry(stride: 4096, slots: 1, ceiling: 4)!
+    let box = PublisherHostBox()
+    let publicationLog = SwapPublicationLog()
+    guard
+      let ownership = WiredReclaimOwnership(
+        poolBytes: 4096, poolIdentity: 41,
+        swapGeometry: geometry,
+        swapPublisher: fixedImageSwapPublisher(box: box, log: publicationLog))
+    else { return XCTFail("ownership fixture") }
+    let host = Host(
+      compressedPoolAccounting: ownership.accounting, publishedSwapSlots: 1)
+    box.host = host
+    let watermarks = ReclaimWatermarks(critical: 32, warning: 64, target: 128)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1, device: .laptop,
+      compressionColdness: 128, recompressionColdness: 3, swapColdness: 3,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    var objects: [UInt64] = []
+    for index: UInt64 in 0..<3 {
+      let object = client.create(pages: 1).first
+      objects.append(object)
+      XCTAssertEqual(client.write(object, offset: 0, compressibleWords(0x5200 + index)), 0)
+    }
+
+    var compressed: UInt64 = 0
+    var swapped: UInt64 = 0
+    for _ in 0..<16 where swapped < 3 {
+      guard let pass = pressure.step().measuredPass else { continue }
+      compressed += pass.compressed
+      swapped += pass.swapped
+    }
+
+    XCTAssertEqual(compressed, 3)
+    XCTAssertEqual(swapped, 3)
+    guard let governor = ownership.governorPointer else { return XCTFail("no governor") }
+    XCTAssertEqual(governor.pointee.geometry.slots, 4)
+    XCTAssertEqual(ownership.growthLog.requests.count, 2)
+    XCTAssertEqual(ownership.growthLog.requests.first?.slots, 2)
+    XCTAssertEqual(ownership.growthLog.requests.first?.bytes, 8192)
+    XCTAssertEqual(ownership.growthLog.requests.last?.slots, 4)
+    XCTAssertEqual(ownership.growthLog.requests.last?.bytes, 16384)
+    guard let providers = host.composition.pointee.backingProviders else {
+      return XCTFail("host has no backing providers")
+    }
+    let ledger = providers.swapLedger
+    XCTAssertEqual(ledger.pointee.publishedSlotCount(), 4)
+    XCTAssertEqual(ledger.pointee.activeSlotCount(), 3)
+    XCTAssertEqual(publicationLog.attempts.count, 3)
+    XCTAssertEqual(publicationLog.attemptWindows, [1, 2, 4])
+    XCTAssertEqual(publicationLog.frames.count, 3)
+    // The first frame is written before the shared aging epoch's zstd
+    // recompression quantum; the next two are genuinely zstd by the time
+    // their later governed write-outs run. The publisher must receive the
+    // current frame metadata, not the codec the page originally entered the
+    // pool with.
+    XCTAssertEqual(
+      publicationLog.frames.map(\.codec),
+      [.lz4Reclaim, .zstdLevel1Background, .zstdLevel1Background])
+    for frame in publicationLog.frames {
+      XCTAssertEqual(frame.logicalBytes, 4096)
+      XCTAssertEqual(frame.tagged, false)
+      XCTAssertGreaterThan(frame.compressedBytes, 0)
+      XCTAssertLessThanOrEqual(frame.compressedBytes, 4096)
+    }
+    for (index, object) in objects.enumerated() {
+      XCTAssertEqual(
+        client.read(object, offset: 0, count: 512),
+        compressibleWords(0x5200 + UInt64(index)))
+    }
+  }
+
+  /// A refused durable extension changes only capacity: existing published
+  /// slots remain usable, the file geometry and ledger window stay exactly at
+  /// their pre-refusal state, and compressed memory beyond that capacity is
+  /// not silently dropped or rewritten outside the file. Once the backing
+  /// edge succeeds, the same pass resumes growth rather than treating the
+  /// refusal as sticky failure.
+  func testWiredPassGovernedSwapGrowthRefusalPreservesPublishedCapacityExactly() {
+    let geometry = SwapFileGeometry(stride: 4096, slots: 1, ceiling: 4)!
+    guard
+      let ownership = WiredReclaimOwnership(
+        poolBytes: 4096, poolIdentity: 41,
+        swapGeometry: geometry)
+    else { return XCTFail("ownership fixture") }
+    ownership.growthLog.refuse = true
+    let host = Host(
+      compressedPoolAccounting: ownership.accounting, publishedSwapSlots: 1)
+    let watermarks = ReclaimWatermarks(critical: 32, warning: 64, target: 128)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1, device: .laptop,
+      compressionColdness: 128, recompressionColdness: 3, swapColdness: 3,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let first = client.create(pages: 1).first
+    let second = client.create(pages: 1).first
+    XCTAssertEqual(client.write(first, offset: 0, compressibleWords(0x5280)), 0)
+    XCTAssertEqual(client.write(second, offset: 0, compressibleWords(0x5281)), 0)
+
+    var compressed: UInt64 = 0
+    var swapped: UInt64 = 0
+    for _ in 0..<12 {
+      guard let pass = pressure.step().measuredPass else { continue }
+      compressed += pass.compressed
+      swapped += pass.swapped
+      if compressed == 2 && !ownership.growthLog.requests.isEmpty { break }
+    }
+
+    XCTAssertEqual(compressed, 2)
+    XCTAssertEqual(swapped, 1)
+    guard let governor = ownership.governorPointer else { return XCTFail("no governor") }
+    XCTAssertEqual(governor.pointee.geometry.slots, 1)
+    XCTAssertEqual(ownership.growthLog.requests.count, 1)
+    XCTAssertEqual(ownership.growthLog.requests.first?.slots, 2)
+    XCTAssertEqual(ownership.growthLog.requests.first?.bytes, 8192)
+    guard let providers = host.composition.pointee.backingProviders else {
+      return XCTFail("host has no backing providers")
+    }
+    let ledger = providers.swapLedger
+    XCTAssertEqual(ledger.pointee.publishedSlotCount(), 1)
+    XCTAssertEqual(ledger.pointee.activeSlotCount(), 1)
+
+    ownership.growthLog.refuse = false
+    var recovered = swapped
+    for _ in 0..<12 where recovered < 2 {
+      recovered += pressure.step().measuredPass?.swapped ?? 0
+    }
+    XCTAssertEqual(recovered, 2)
+    XCTAssertEqual(governor.pointee.geometry.slots, 2)
+    XCTAssertEqual(ownership.growthLog.requests.count, 2)
+    XCTAssertEqual(ledger.pointee.publishedSlotCount(), 2)
+    XCTAssertEqual(client.read(first, offset: 0, count: 512), compressibleWords(0x5280))
+    XCTAssertEqual(client.read(second, offset: 0, count: 512), compressibleWords(0x5281))
+  }
+
+  /// Ledger/file disagreement is composition corruption evidence, never spare
+  /// capacity the victim rung may borrow. With the ledger fully published but
+  /// the governor describing a smaller file, the production pass still
+  /// compresses cold memory yet writes no ciphertext beside the mismatched
+  /// geometry and requests no extension.
+  func testWiredPassGovernedGeometryMismatchBlocksSwapWriteOut() {
+    let geometry = SwapFileGeometry(stride: 4096, slots: 1, ceiling: 4)!
+    guard
+      let ownership = WiredReclaimOwnership(
+        poolBytes: 4096, poolIdentity: 41,
+        swapGeometry: geometry)
+    else { return XCTFail("ownership fixture") }
+    // Deliberately inconsistent composition: the host ledger publishes the
+    // whole four-slot ceiling while the governor says only one slot is in the
+    // file. The governor must not treat the other three as writable space.
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    let watermarks = ReclaimWatermarks(critical: 32, warning: 64, target: 128)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1, device: .laptop,
+      compressionColdness: 128, recompressionColdness: 3, swapColdness: 3,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    let original = compressibleWords(0x52a0)
+    XCTAssertEqual(client.write(object, offset: 0, original), 0)
+
+    var compressed = false
+    var swapped: UInt64 = 0
+    for _ in 0..<10 {
+      guard let pass = pressure.step().measuredPass else { continue }
+      compressed = compressed || pass.compressed == 1
+      swapped += pass.swapped
+    }
+
+    XCTAssertTrue(compressed)
+    XCTAssertEqual(swapped, 0)
+    XCTAssertTrue(ownership.growthLog.requests.isEmpty)
+    guard let providers = host.composition.pointee.backingProviders else {
+      return XCTFail("host has no backing providers")
+    }
+    XCTAssertEqual(providers.swapLedger.pointee.publishedSlotCount(), 4)
+    XCTAssertEqual(providers.swapLedger.pointee.activeSlotCount(), 0)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
+  }
+
+  /// A backing-specific publication refusal is capacity or durability
+  /// evidence, never permission to drop the compressed backing. The wired
+  /// pass may attempt the coldest victim, but when the publisher answers nil
+  /// the object remains compressed, no ledger slot becomes active, and the
+  /// same bytes fault back exactly. The refusal is also not sticky corruption:
+  /// it is retried as an ordinary candidate on a later pass.
+  func testWiredPassBackingPublisherRefusalKeepsCompressedOwnershipExactly() {
+    let publicationLog = SwapPublicationLog()
+    let publisher: SwapSlotPublisher = {
+      input, logicalBytes, tagged, codec, writeLedger, _, _ in
+      publicationLog.recordAttempt(
+        logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+        compressedBytes: input.count, publishedSlots: writeLedger.publishedSlotCount())
+      return nil
+    }
+    guard
+      let ownership = WiredReclaimOwnership(
+        poolBytes: 4096, poolIdentity: 41, swapPublisher: publisher)
+    else { return XCTFail("ownership fixture") }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    let watermarks = ReclaimWatermarks(critical: 32, warning: 64, target: 128)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1, device: .laptop,
+      compressionColdness: 128, recompressionColdness: 3, swapColdness: 3,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    let original = compressibleWords(0x52e0)
+    XCTAssertEqual(client.write(object, offset: 0, original), 0)
+
+    var compressed = false
+    var swapped: UInt64 = 0
+    for _ in 0..<12 {
+      guard let pass = pressure.step().measuredPass else { continue }
+      compressed = compressed || pass.compressed == 1
+      swapped += pass.swapped
+      if publicationLog.attempts.count == 2 { break }
+    }
+
+    XCTAssertTrue(compressed)
+    XCTAssertEqual(swapped, 0)
+    XCTAssertEqual(publicationLog.attempts.count, 2)
+    XCTAssertEqual(publicationLog.attempts.first?.logicalBytes, 4096)
+    XCTAssertEqual(publicationLog.attempts.first?.tagged, false)
+    XCTAssertGreaterThan(publicationLog.attempts.first?.compressedBytes ?? 0, 0)
+    XCTAssertTrue(publicationLog.frames.isEmpty)
+    guard let providers = host.composition.pointee.backingProviders else {
+      return XCTFail("host has no backing providers")
+    }
+    XCTAssertEqual(providers.swapLedger.pointee.activeSlotCount(), 0)
+    XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
+  }
+
+  /// The kernel composition's optional backing-specific publication edge is
+  /// not decoration beside the pass: it replaces the fixed memory-image write
+  /// inside victim conversion, receives the exact compressed-frame metadata
+  /// before ownership moves, and still leaves restoration reading the same
+  /// encrypted bytes through the memory owner's ordinary swap source.
+  func testWiredPassThreadsBackingSpecificSwapPublisherThroughVictimConversion() {
+    let box = PublisherHostBox()
+    let publicationLog = SwapPublicationLog()
+    let publisher = fixedImageSwapPublisher(box: box, log: publicationLog)
+    guard
+      let ownership = WiredReclaimOwnership(
+        poolBytes: 4096, poolIdentity: 41, swapPublisher: publisher)
+    else { return XCTFail("ownership fixture") }
+    let host = Host(compressedPoolAccounting: ownership.accounting)
+    box.host = host
+    let watermarks = ReclaimWatermarks(critical: 32, warning: 64, target: 128)!
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1, device: .laptop,
+      compressionColdness: 128, recompressionColdness: 3, swapColdness: 3,
+      agingWatermarks: watermarks, reclaimOwnership: UnsafePointer(ownership.ownershipPointer),
+      productionEntry: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    let original = compressibleWords(0x52c0)
+    XCTAssertEqual(client.write(object, offset: 0, original), 0)
+
+    var compressed = false
+    var swapped = false
+    for _ in 0..<12 {
+      guard let pass = pressure.step().measuredPass else { continue }
+      compressed = compressed || pass.compressed == 1
+      if pass.swapped == 1 {
+        swapped = true
+        break
+      }
+    }
+
+    XCTAssertTrue(compressed)
+    XCTAssertTrue(swapped)
+    XCTAssertEqual(publicationLog.attempts.count, 1)
+    XCTAssertEqual(publicationLog.frames.count, 1)
+    XCTAssertEqual(publicationLog.frames.first?.logicalBytes, 4096)
+    XCTAssertEqual(publicationLog.frames.first?.tagged, false)
+    XCTAssertEqual(publicationLog.frames.first?.codec, .lz4Reclaim)
+    XCTAssertGreaterThan(publicationLog.frames.first?.compressedBytes ?? 0, 0)
+    XCTAssertLessThanOrEqual(publicationLog.frames.first?.compressedBytes ?? 4097, 4096)
     XCTAssertEqual(client.read(object, offset: 0, count: 512), original)
   }
 

@@ -2,7 +2,7 @@ import Testing
 
 @testable import TVMM
 
-final class ConfidentialEndpointRig {
+final class ConfidentialEndpointRig: @unchecked Sendable {
   var source = (0..<UInt64(4)).flatMap { page in
     [UInt8](repeating: UInt8(truncatingIfNeeded: page + 1), count: 4096)
   }
@@ -270,28 +270,29 @@ func emitConfidentialDataPlane(
   // sequence and then discarded whole, exactly like ciphertext still queued
   // when that connection failed.
   var initialWire: [UInt8] = []
-  #expect(source.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
+  let initialCopied = source.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
     initialWire.append(contentsOf: bytes)
     return true
-  }))
+  })
+  #expect(initialCopied)
   #expect(confidentialSuccess(feedConfidentialDestination(
     initialWire, chunk: 17, destination: &destination, rig: rig)))
   var lostWire: [UInt8] = []
-  #expect(
-    source.stopAndCapture(
-      cpusExited: true, dmaDrained: true, inputsFrozen: true,
-      dirtyWords: [0], irqTimerSaved: true, destinationMemoryDurable: true,
-      readMemory: { rig.readMemory($0) },
-      cpuState: { index in [0xc0, UInt8(index)] },
-      deviceState: { index in [0xd0, UInt8(index)] },
-      emitMemory: { _, bytes in
-        lostWire.append(contentsOf: bytes)
-        return true
-      },
-      emitState: { _, bytes in
-        lostWire.append(contentsOf: bytes)
-        return true
-      }))
+  let lostCapture = source.stopAndCapture(
+    cpusExited: true, dmaDrained: true, inputsFrozen: true,
+    dirtyWords: [0], irqTimerSaved: true, destinationMemoryDurable: true,
+    readMemory: { rig.readMemory($0) },
+    cpuState: { index in [0xc0, UInt8(index)] },
+    deviceState: { index in [0xd0, UInt8(index)] },
+    emitMemory: { _, bytes in
+      lostWire.append(contentsOf: bytes)
+      return true
+    },
+    emitState: { _, bytes in
+      lostWire.append(contentsOf: bytes)
+      return true
+    })
+  #expect(lostCapture)
   #expect(!lostWire.isEmpty)
   #expect(source.endpoint.session.transfer.checkpoint.phase == .captured)
   #expect(destination.endpoint.session.transfer.phase == .receiving)
@@ -314,21 +315,21 @@ func emitConfidentialDataPlane(
   #expect(nextSource.endpoint.session.transfer.stateSequence == 0)
 
   var repairWire: [UInt8] = []
-  #expect(
-    nextSource.stopAndCapture(
-      cpusExited: true, dmaDrained: true, inputsFrozen: true,
-      dirtyWords: [0], irqTimerSaved: true, destinationMemoryDurable: true,
-      readMemory: { rig.readMemory($0) },
-      cpuState: { index in [0xc0, UInt8(index)] },
-      deviceState: { index in [0xd0, UInt8(index)] },
-      emitMemory: { _, bytes in
-        repairWire.append(contentsOf: bytes)
-        return true
-      },
-      emitState: { _, bytes in
-        repairWire.append(contentsOf: bytes)
-        return true
-      }))
+  let repairCapture = nextSource.stopAndCapture(
+    cpusExited: true, dmaDrained: true, inputsFrozen: true,
+    dirtyWords: [0], irqTimerSaved: true, destinationMemoryDurable: true,
+    readMemory: { rig.readMemory($0) },
+    cpuState: { index in [0xc0, UInt8(index)] },
+    deviceState: { index in [0xd0, UInt8(index)] },
+    emitMemory: { _, bytes in
+      repairWire.append(contentsOf: bytes)
+      return true
+    },
+    emitState: { _, bytes in
+      repairWire.append(contentsOf: bytes)
+      return true
+    })
+  #expect(repairCapture)
   #expect(confidentialSuccess(feedConfidentialDestination(
     repairWire, chunk: 11, destination: &nextDestination, rig: rig)))
   #expect(nextSource.endpoint.session.transfer.checkpoint.phase == .captured)
@@ -341,7 +342,7 @@ func emitConfidentialDataPlane(
 @Test func replacementDataEmissionWaitsForTheConnectFrontier() throws {
   let keys = try confidentialEndpointKeys()
   let rig = ConfidentialEndpointRig()
-  var (source, destination) = try makeConfidentialEndpoints(keys: keys)
+  let (source, destination) = try makeConfidentialEndpoints(keys: keys)
   var nextSource = try #require(source.replacementConnection(transport: keys.transport))
   var nextDestination = try #require(destination.replacementConnection(transport: keys.transport))
 
@@ -350,20 +351,23 @@ func emitConfidentialDataPlane(
   // the old connection. Emission refuses before consuming either migration
   // or confidential sequence state.
   var wire: [UInt8] = []
-  #expect(!nextSource.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
+  let copyBeforeFrontier = nextSource.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
     wire.append(contentsOf: bytes)
     return true
-  }))
+  })
+  #expect(!copyBeforeFrontier)
   #expect(wire.isEmpty)
   #expect(nextSource.endpoint.session.transfer.memorySequence == 0)
 
-  let positions = try #require(nextDestination.makePositions())
+  let positionsValue = nextDestination.makePositions()
+  let positions = try #require(positionsValue)
   #expect(confidentialSuccess(feedConfidentialSource(
     positions.ciphertext, chunk: 4, source: &nextSource)))
-  #expect(nextSource.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
+  let copyAtFrontier = nextSource.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
     wire.append(contentsOf: bytes)
     return true
-  }))
+  })
+  #expect(copyAtFrontier)
   #expect(confidentialSuccess(feedConfidentialDestination(
     wire, chunk: 13, destination: &nextDestination, rig: rig)))
   #expect(rig.destination == rig.source)
@@ -372,18 +376,20 @@ func emitConfidentialDataPlane(
 @Test func repeatedPositionsOnOneReplacementDoNotRewindInFlightData() throws {
   let keys = try confidentialEndpointKeys()
   let rig = ConfidentialEndpointRig()
-  var (source, destination) = try makeConfidentialEndpoints(keys: keys)
+  let (source, destination) = try makeConfidentialEndpoints(keys: keys)
   var nextSource = try #require(source.replacementConnection(transport: keys.transport))
   var nextDestination = try #require(destination.replacementConnection(transport: keys.transport))
 
-  let firstPositions = try #require(nextDestination.makePositions())
+  let firstPositionsValue = nextDestination.makePositions()
+  let firstPositions = try #require(firstPositionsValue)
   #expect(confidentialSuccess(feedConfidentialSource(
     firstPositions.ciphertext, chunk: 4, source: &nextSource)))
   var wire: [UInt8] = []
-  #expect(nextSource.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
+  let inFlightCopy = nextSource.beginPrecopy(read: { rig.readMemory($0) }, emit: { _, bytes in
     wire.append(contentsOf: bytes)
     return true
-  }))
+  })
+  #expect(inFlightCopy)
   #expect(nextSource.endpoint.session.transfer.memorySequence == 1)
 
   // This second positions record is ordered control input, but it was made
@@ -391,7 +397,8 @@ func emitConfidentialDataPlane(
   // is not loss evidence on the still ordered connection; only its sequence
   // advances. In particular the source must not rewind memory sequence one
   // and then duplicate that sequence on this same connection.
-  let repeatedPositions = try #require(nextDestination.makePositions())
+  let repeatedPositionsValue = nextDestination.makePositions()
+  let repeatedPositions = try #require(repeatedPositionsValue)
   #expect(repeatedPositions.record.memoryNextSequence == 0)
   #expect(confidentialSuccess(feedConfidentialSource(
     repeatedPositions.ciphertext, chunk: 4, source: &nextSource)))
@@ -462,7 +469,8 @@ func emitConfidentialDataPlane(
   #expect(!nextDestination.inputIsFailed)
   // A replacement data stream starts only after its exact connect frontier;
   // otherwise the source cannot know which old queued frames were delivered.
-  let positions = try #require(nextDestination.makePositions())
+  let positionsValue = nextDestination.makePositions()
+  let positions = try #require(positionsValue)
   #expect(confidentialSuccess(feedConfidentialSource(
     positions.ciphertext, chunk: 5, source: &nextSource)))
   let data = try #require(emitConfidentialDataPlane(rig: rig, source: &nextSource))

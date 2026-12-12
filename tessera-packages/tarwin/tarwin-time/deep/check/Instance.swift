@@ -1383,6 +1383,19 @@ public func checkCPUOfflineExternalAdapterInstance(
   if systemMigration.mutation.moved == 1 && systemMigration.comparator != nil {
     seen &+= 512
   }
+  guard let systemSourceMigrationPlan = DeepSystemClockMigrationPlan(
+    domain: .monotonic, sourceKey: systemDestinationKey, destinationKey: systemSourceKey,
+    sourceQueueIdentity: 306, destinationQueueIdentity: 305)
+  else { return 0 }
+  let systemSourceMigration = unsafe systemSourceMigrationPlan.migrateAndReplanSourceInterrupts(
+    sourceQueue: &systemDestination, destinationQueue: &systemSource,
+    sourceLane: &destinationLane, destinationLane: &sourceLane,
+    clock: clocks, counter: 0, hardware: &systemMigrationHardware,
+    output: laneEntries,
+    mask: { 2 }, restore: { _ in })
+  if systemSourceMigration.batch.moved == 1 && systemSourceMigration.destinationNeed != nil {
+    seen &+= 1_024
+  }
   guard let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
     sourceKey: threadSourceKey, destinationKey: threadDestinationKey,
     sourceQueueIdentity: 301, destinationQueueIdentity: 302)

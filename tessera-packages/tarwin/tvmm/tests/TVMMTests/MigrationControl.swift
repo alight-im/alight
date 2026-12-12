@@ -164,8 +164,8 @@ private func openFails(
   // and the destination rejects everything further.
   #expect(source.makeCommit(sourceFenced: true, decisionDurable: true) == nil)
 
-  // Destination-initiated abandonment before commit ends the attempt while
-  // the source keeps the machine.
+  // Destination-initiated abandonment before the prepared promise ends the
+  // attempt while the source keeps the machine.
   var source2 = MigrationSourceControl(epoch: 9)
   var destination2 = MigrationDestinationControl(epoch: 9)
   let abandonedValue = destination2.makeAbandoned()
@@ -173,6 +173,21 @@ private func openFails(
   #expect(accepted(source2.accept(abandoned)))
   #expect(source2.phase == .aborted)
   #expect(destination2.phase == .abandoned)
+}
+
+@Test func controlDestinationCannotAbandonAfterThePreparedPromise() throws {
+  var destination = MigrationDestinationControl(epoch: 12)
+  let earlyAbandonment = destination.makeAbandoned()
+  #expect(earlyAbandonment != nil)
+
+  var preparedDestination = MigrationDestinationControl(epoch: 12)
+  let preparedValue = preparedDestination.makePrepared(streamsFinished: true, machineInstalled: true)
+  #expect(preparedValue != nil)
+  // Prepared is a promise even before the network proves its delivery: the
+  // source may commit once it receives that fact, so only a source abort or
+  // commit may resolve the epoch from here.
+  let postPreparedAbandonment = preparedDestination.makeAbandoned()
+  #expect(postPreparedAbandonment == nil)
 }
 
 @Test func controlSequencesAreExactlyOnceInBothDirections() throws {

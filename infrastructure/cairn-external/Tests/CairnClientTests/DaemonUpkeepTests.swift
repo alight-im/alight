@@ -88,19 +88,23 @@ private final class DaemonFixture {
   let daemon: Daemon
   let root: URL
 
-  init(files: [String: Data] = [
-    "README.md": Data("read me\n".utf8),
-    "Sources/App.swift": Data("let app = 1\n".utf8),
-    // A tracked folder named like build output is source, never output.
-    "Vendor/.build/kept.txt": Data("tracked\n".utf8),
-  ]) throws {
+  init(
+    files: [String: Data] = [
+      "README.md": Data("read me\n".utf8),
+      "Sources/App.swift": Data("let app = 1\n".utf8),
+      // A tracked folder named like build output is source, never output.
+      "Vendor/.build/kept.txt": Data("tracked\n".utf8),
+    ],
+    removeTreeOperation: @escaping @Sendable (URL) -> UInt64 = { removeTree($0) }
+  ) throws {
     scratch = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
       .appendingPathComponent("cairn-daemon-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
     // Symlinks resolved, as the daemon records roots.
     let resolved = URL(fileURLWithPath: Control.normKeepCase(scratch.path), isDirectory: true)
     store = LocalStore(home: resolved.appendingPathComponent("home", isDirectory: true))
-    daemon = Daemon(store: store, api: RepositoryApi(files: files))
+    daemon = Daemon(
+      store: store, api: RepositoryApi(files: files), removeTreeOperation: removeTreeOperation)
     root = resolved.appendingPathComponent("work", isDirectory: true)
   }
 
@@ -148,6 +152,62 @@ private final class DaemonFixture {
       }
       #expect(utimensat(AT_FDCWD, file.path, &times, 0) == 0)
     }
+  }
+}
+
+/// A synchronously blocked tree removal, released by the test once it has
+/// proved control requests still answer.
+private final class RemovalGate: @unchecked Sendable {
+  private let condition = NSCondition()
+  private var started = false
+  private var released = false
+
+  var hasStarted: Bool {
+    condition.lock()
+    defer { condition.unlock() }
+    return started
+  }
+
+  func remove() -> UInt64 {
+    condition.lock()
+    started = true
+    condition.signal()
+    while !released {
+      condition.wait()
+    }
+    condition.unlock()
+    return 1
+  }
+
+  func waitUntilStarted() async {
+    for _ in 0 ..< 200 where !hasStarted {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+  }
+
+  func release() {
+    condition.lock()
+    released = true
+    condition.signal()
+    condition.unlock()
+  }
+}
+
+/// Whether a fire-and-forget control request has answered.
+private final class CompletionFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var answered = false
+
+  var isAnswered: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return answered
+  }
+
+  func answer() {
+    lock.lock()
+    answered = true
+    lock.unlock()
   }
 }
 
@@ -199,6 +259,37 @@ struct DaemonUpkeepTests {
     // Status still sees exactly the edits.
     let changes = try await fixture.status()["changes"]?.array?.compactMap { $0["path"]?.string } ?? []
     #expect(Set(changes) == ["README.md", "Sources/New.swift", ".gitignore"])
+  }
+
+  @Test func outputRemovalNeverHoldsTheDaemonControlActor() async throws {
+    let gate = RemovalGate()
+    let fixture = try DaemonFixture(removeTreeOperation: { _ in gate.remove() })
+    _ = try await fixture.mount()
+    try fixture.write(".build/debug/App.o", "object\n")
+    _ = try await fixture.status()
+
+    let removalTask = Task {
+      await fixture.daemon.freeOutput(bytesToFree: nil, minimumIdle: 0)
+    }
+    await gate.waitUntilStarted()
+    #expect(gate.hasStarted)
+
+    let pingAnswered = CompletionFlag()
+    Task {
+      if let answer = try? await fixture.daemon.handle("ping", .object([:])),
+        answer["ok"]?.boolean == true
+      {
+        pingAnswered.answer()
+      }
+    }
+    for _ in 0 ..< 100 where !pingAnswered.isAnswered {
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    gate.release()
+
+    #expect(pingAnswered.isAnswered)
+    let removal = await removalTask.value
+    #expect(removal.folders.map(\.path) == [".build"])
   }
 
   @Test func outputOfTheWorkspaceUsedMostRecentlyIsSpared() async throws {

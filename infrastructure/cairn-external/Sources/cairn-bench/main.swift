@@ -187,6 +187,7 @@ func usage() -> Never {
     sync-snapshot         the file list at a sequence 20 landings past the base
     sync-apply            apply and commit --files incoming files with the undo log enabled
     fetch-prefetch        packed cache prefetch of every file's blob
+    output-remove         iterative removal of a generated-output tree
     inode-renames         2,000 build-output renames with --files paths already
                           numbered (the file system's path ↔ inode map)
 
@@ -530,6 +531,22 @@ do {
     print(
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"fetch-prefetch-pack-requests\",\"files\":\(options.files),\"packRequestsServed\":\(packs / options.repeats)}"
     )
+  }
+  if options.cases.contains("output-remove") {
+    for repeatIndex in 0..<options.repeats {
+      let workspaceRoot = options.root.appendingPathComponent(
+        "output-workspace-\(repeatIndex)", isDirectory: true)
+      let outputRoot = workspaceRoot.appendingPathComponent(".build", isDirectory: true)
+      _ = try await writeTree(
+        root: outputRoot, files: options.files, fileBytes: options.fileBytes)
+      _ = try await measure(
+        label: options.label, caseName: "output-remove", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { _ in options.files }
+      ) {
+        removeOutputFolder(root: workspaceRoot.path(percentEncoded: false), folder: ".build")
+      }
+    }
   }
   if options.cases.contains("inode-renames") {
     // A build's write-aside-then-rename, in a workspace whose file system

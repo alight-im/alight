@@ -253,6 +253,46 @@ public struct MigrationDestinationSession: Sendable {
       storagePosition: transfer.storagePosition)
   }
 
+  /// The destination→source recovery records a replacement connection must
+  /// carry before its new positions record. Delivery of every old ciphertext
+  /// is unknowable, and migration-control sequences are global to the epoch,
+  /// so the recovery prefix covers every sequence the epoch has emitted.
+  /// Positions-only entries are re-spelled with the destination's current
+  /// frontier; prepared, acknowledgement and abandonment entries keep their
+  /// original sequence and meaning. A receiver ignores entries it already
+  /// consumed, while a missing entry lands at exactly the sequence the source
+  /// still expects. This is bounded by the number of control facts the epoch
+  /// itself emitted, never by guest memory or storage size.
+  public func reconnectionTransmissions() -> [MigrationControlRecord]? {
+    var end = control.outgoingSequence
+    if let abandoned = control.abandonedRecord {
+      end = min(end, abandoned.sequence &+ 1)
+    }
+    var records: [MigrationControlRecord] = []
+    var sequence: UInt64 = 0
+    while sequence < end {
+      let record: MigrationControlRecord?
+      if control.preparedRecord?.sequence == sequence {
+        record = control.preparedRecord
+      } else if control.commitAcknowledgementRecord?.sequence == sequence {
+        record = control.commitAcknowledgementRecord
+      } else if control.abandonedRecord?.sequence == sequence {
+        record = control.abandonedRecord
+      } else {
+        record = control.positionsProof(
+          sequence: sequence,
+          memoryNextSequence: transfer.memoryNextSequence,
+          stateNextSequence: transfer.stateNextSequence,
+          stateObjectCount: UInt64(transfer.stateObjectCount),
+          storagePosition: transfer.storagePosition)
+      }
+      guard let record else { return nil }
+      records.append(record)
+      sequence += 1
+    }
+    return records
+  }
+
   /// Emit prepared. The streams-finished and machine-installed evidence is
   /// the transfer's own phase: nothing the caller asserts can make prepared
   /// exist for a partial machine, because the phase becomes prepared only
@@ -270,12 +310,21 @@ public struct MigrationDestinationSession: Sendable {
     control.makeCommitAcknowledged(decisionDurable: decisionDurable)
   }
 
+  /// Re-emit the commit acknowledgement on a replacement connection. The
+  /// installation's committed phase is unchanged; only the control record's
+  /// uncertain transport delivery is repaired.
+  public mutating func makeCommitAcknowledgedAfterReconnection(
+    decisionDurable: Bool
+  ) -> MigrationControlRecord? {
+    control.makeCommitAcknowledgedAfterReconnection(decisionDurable: decisionDurable)
+  }
+
   /// Abandon the migration and emit the abandonment record in one step.
-  /// Until commit the source owns the running machine, so the installation
-  /// is discarded without loss; afterwards no abandonment exists in either
-  /// half.
+  /// This exists only before the prepared promise. After prepared the source
+  /// may commit at any time, so unilateral destination abandonment could cross
+  /// that commit; only the source's abort or commit resolves the epoch there.
   public mutating func abandon() -> MigrationControlRecord? {
-    guard control.phase == .receiving || control.phase == .prepared else { return nil }
+    guard control.phase == .receiving else { return nil }
     guard transfer.abandon() else { return nil }
     return control.makeAbandoned()
   }

@@ -424,11 +424,12 @@ private final class MigrationNetworkSourceState: @unchecked Sendable {
     endpointLock.withLock { emitRetransmissionLocked() }
   }
 
-  /// Space-opened edge form. A busy endpoint lock means input or data
-  /// emission is already serialized and will either queue this record itself
-  /// or produce another output edge; the writer must keep draining meanwhile.
+  /// Space-opened edge form. The writer is outside the output queue mutex
+  /// here and endpoint critical sections never wait for the writer, so taking
+  /// the endpoint lock cannot invert the lock order. Waiting is required: a
+  /// missed edge is not guaranteed to recur once the queue drains empty.
   func emitRetransmissionOnSpaceOpened() -> Bool {
-    endpointLock.tryWithLock { emitRetransmissionLocked() } ?? true
+    endpointLock.withLock { emitRetransmissionLocked() }
   }
 }
 
@@ -453,6 +454,20 @@ private final class MigrationNetworkDestinationState: @unchecked Sendable {
   /// repeated input on one connection, is what permits the control plane's
   /// deliberate prepared re-emission.
   var preparedQueued = false
+  /// Whether the commit acknowledgement has entered this connection's output
+  /// queue. The endpoint's historical bit cannot answer this after
+  /// reconnection: an acknowledgement queued on a failed old connection is
+  /// precisely the uncertain delivery a replacement must repair.
+  var commitAcknowledgementQueued = false
+  /// Authenticated recovery records owed before this connection's new
+  /// positions record. Their migration-control sequences are epoch history;
+  /// only their confidential transport ciphertext is new to this connection.
+  var recoveryTransmissions: [MigrationControlEnvelope] = []
+  var recoveryTransmissionIndex = 0
+  /// Whether this connection's own connect positions record entered output.
+  /// It must follow the whole recovery prefix, otherwise the source would see
+  /// a sequence gap before the records that explain it.
+  var initialPositionsQueued = false
 
   init(
     endpoint: MigrationConfidentialDestinationEndpoint,
@@ -505,13 +520,74 @@ private final class MigrationNetworkDestinationState: @unchecked Sendable {
     return true
   }
 
-  func emitPreparedIfNeeded() -> Bool {
-    endpointLock.withLock { emitPreparedLocked() }
+  func emitPreparedAfterAutomaticPrefix() -> Bool {
+    endpointLock.withLock {
+      guard automaticControlPrefixCompleteLocked() else { return false }
+      return emitPreparedLocked()
+    }
   }
 
-  /// Space-opened edge form; see the source connection's retransmission edge.
-  func emitPreparedOnSpaceOpened() -> Bool {
-    endpointLock.tryWithLock { emitPreparedLocked() } ?? true
+  /// Whether the recovery prefix and connect positions are already in output
+  /// order. Explicit control emission before then would skip migration-control
+  /// sequences even though its TCP bytes would be correctly ordered.
+  func automaticControlPrefixCompleteLocked() -> Bool {
+    recoveryTransmissionIndex == recoveryTransmissions.count && initialPositionsQueued
+  }
+
+  /// Emit the automatic control prefix in migration order: every uncertain
+  /// old-connection record, then this connection's positions record, then a
+  /// prepared fact that already exists. False means bounded output could not
+  /// accept the next whole record yet (or the confidential sequence space is
+  /// exhausted); the writer's space-opened edge retries without altering any
+  /// migration position.
+  private func emitAutomaticControlLocked() -> Bool {
+    while recoveryTransmissionIndex < recoveryTransmissions.count {
+      let plaintext = recoveryTransmissions[recoveryTransmissionIndex]
+      var replacement = endpoint
+      guard let envelope = replacement.protectTransmittedControl(plaintext)
+      else { return false }
+      guard output.acceptControlFrame(
+        envelope.ciphertext, commitEndpointMutation: { endpoint = replacement })
+      else { return false }
+      switch plaintext.record.kind {
+      case .prepared: preparedQueued = true
+      case .commitAcknowledged: commitAcknowledgementQueued = true
+      case .positions, .commit, .abandoned, .aborted: break
+      }
+      recoveryTransmissionIndex += 1
+    }
+
+    if !initialPositionsQueued {
+      // Once abandonment is the terminal fact there is no connect frontier
+      // left to advertise. The replayed abandonment itself is the complete
+      // recovery obligation of the epoch.
+      if endpoint.endpoint.session.control.phase == .abandoned {
+        initialPositionsQueued = true
+        return true
+      }
+      var replacement = endpoint
+      guard let envelope = replacement.makePositions() else { return false }
+      guard output.acceptControlFrame(
+        envelope.ciphertext, commitEndpointMutation: { endpoint = replacement })
+      else { return false }
+      initialPositionsQueued = true
+    }
+    return emitPreparedLocked()
+  }
+
+  func emitAutomaticControlIfNeeded() -> Bool {
+    endpointLock.withLock { emitAutomaticControlLocked() }
+  }
+
+  func automaticControlMadeProgress() -> Bool {
+    endpointLock.withLock { recoveryTransmissionIndex > 0 || initialPositionsQueued }
+  }
+
+  func emitAutomaticControlOnSpaceOpened() -> Bool {
+    // See the source connection's retransmission edge: this runs outside the
+    // output mutex, and dropping a busy-edge retry could strand the recovery
+    // prefix after the queue drains empty.
+    endpointLock.withLock { emitAutomaticControlLocked() }
   }
 }
 
@@ -556,7 +632,7 @@ private func migrationNetworkDestinationReader(_ state: MigrationNetworkDestinat
       }
       switch accepted {
       case .success:
-        if !state.emitPreparedIfNeeded() { continue }
+        if !state.emitPreparedAfterAutomaticPrefix() { continue }
       case .failure(let error):
         state.finishInput(failure: .endpoint(error))
         return
@@ -618,6 +694,15 @@ public final class MigrationNetworkSourceConnection: @unchecked Sendable {
   deinit { close() }
 
   public var status: MigrationNetworkConnectionStatus { state.status() }
+
+  /// Whether data emission is currently backed by this connection's exact
+  /// replacement frontier. This is true on the first connection and becomes
+  /// true on a replacement only after its initial positions record has been
+  /// authenticated and reconciled. Migration orchestration must wait for this
+  /// fact before retrying data emission refused by the frontier gate.
+  public var dataEmissionHasCurrentFrontier: Bool {
+    inspectEndpoint { $0.dataEmissionHasCurrentFrontier }
+  }
 
   /// Read-only access to a copy of the confidential endpoint's value state.
   /// Mutations remain inside the connection; the copy is evidence for
@@ -912,6 +997,11 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
   ) {
     guard let output = MigrationNetworkOutputPump(stream: stream, capacity: outputCapacity)
     else { return nil }
+    guard let recoveryTransmissions = endpoint.reconnectionTransmissions()
+    else {
+      output.close()
+      return nil
+    }
     let state = MigrationNetworkDestinationState(
       endpoint: endpoint,
       output: output,
@@ -919,9 +1009,10 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
       applyState: applyState,
       writeStorage: writeStorage,
       zeroStorage: zeroStorage)
+    state.recoveryTransmissions = recoveryTransmissions
     output.installSpaceHandler { [weak state] in
       guard let state else { return }
-      _ = state.emitPreparedOnSpaceOpened()
+      _ = state.emitAutomaticControlOnSpaceOpened()
     }
     let writer = MigrationNetworkThread { output.writerLoop() }
     guard let writer else {
@@ -938,10 +1029,14 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
     self.reader = reader
     self.writer = writer
 
-    // Positions is the first protocol fact a destination owes a source on a
-    // new connection. The queue is empty here, so failure means composition
-    // failure rather than ordinary backpressure and the connection is refused.
-    if !makePositions() {
+    // The automatic control prefix is recovery history first and this
+    // connection's positions record second. With no recovery history the
+    // queue is empty at the positions emission, so failure there remains the
+    // composition failure the protocol has always had. With recovery history
+    // a false answer can be ordinary bounded-output pressure; the writer's
+    // space-opened edge continues the exact prefix.
+    let automaticControlStarted = state.emitAutomaticControlIfNeeded()
+    if !automaticControlStarted, !state.automaticControlMadeProgress() {
       close()
       return nil
     }
@@ -990,6 +1085,7 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
   /// reconnection policy requires a fresh frontier report.
   public func makePositions() -> Bool {
     state.endpointLock.withLock {
+      guard state.automaticControlPrefixCompleteLocked() else { return false }
       var replacement = state.endpoint
       guard let envelope = replacement.makePositions() else { return false }
       return state.output.acceptControlFrame(envelope.ciphertext) {
@@ -1002,26 +1098,53 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
   /// performs this automatically; explicit use is harmless because the
   /// control plane emits prepared exactly once.
   public func makePrepared() -> Bool {
-    state.emitPreparedIfNeeded()
+    state.emitPreparedAfterAutomaticPrefix()
+  }
+
+  /// Whether the acknowledgement entered this connection's output queue.
+  /// Migration-start composition uses this connection-local fact rather than
+  /// the endpoint's historical emission bit, which may describe ciphertext
+  /// lost with an old connection.
+  var acknowledgementIsQueuedOnConnection: Bool {
+    state.endpointLock.withLock { state.commitAcknowledgementQueued }
   }
 
   /// Queue acknowledgement of the commit decision after the host control
-  /// plane has made that decision durable.
+  /// plane has made that decision durable. On a replacement confidential
+  /// connection the endpoint deliberately re-emits the same acknowledgement
+  /// fact when necessary; delivery of the old connection's ciphertext is not
+  /// knowable and is not evidence.
   public func makeCommitAcknowledged(decisionDurable: Bool) -> Bool {
     state.endpointLock.withLock {
+      guard state.automaticControlPrefixCompleteLocked() else { return false }
+      // Automatic replacement recovery may already have carried this exact
+      // idempotent fact on this ordered connection. Once it is in this queue
+      // there is no uncertainty a second copy could resolve: either the stream
+      // delivers it or the stream fails and a replacement owns recovery.
+      if state.commitAcknowledgementQueued { return true }
       var replacement = state.endpoint
-      guard let envelope = replacement.makeCommitAcknowledged(decisionDurable: decisionDurable)
-      else { return false }
-      return state.output.acceptControlFrame(envelope.ciphertext) {
+      // If the endpoint already emitted the fact anywhere before this
+      // connection accepted it, that ciphertext is not delivery evidence for
+      // this authoritative stream. Re-emission is the same idempotent fact at
+      // this stream's next exact control sequence.
+      let mustReemit = replacement.endpoint.session.control.commitAcknowledgementSent
+      let envelope = mustReemit
+        ? replacement.makeCommitAcknowledgedAfterReconnection(decisionDurable: decisionDurable)
+        : replacement.makeCommitAcknowledged(decisionDurable: decisionDurable)
+      guard let envelope = envelope else { return false }
+      let accepted = state.output.acceptControlFrame(envelope.ciphertext) {
         state.endpoint = replacement
       }
+      if accepted { state.commitAcknowledgementQueued = true }
+      return accepted
     }
   }
 
-  /// Abandon before commit and queue the encrypted abandonment record
-  /// atomically with that installation transition.
+  /// Abandon before the prepared promise and queue the encrypted abandonment
+  /// record atomically with that installation transition.
   public func abandon() -> Bool {
     state.endpointLock.withLock {
+      guard state.automaticControlPrefixCompleteLocked() else { return false }
       var replacement = state.endpoint
       guard let envelope = replacement.abandon() else { return false }
       return state.output.acceptControlFrame(envelope.ciphertext) {

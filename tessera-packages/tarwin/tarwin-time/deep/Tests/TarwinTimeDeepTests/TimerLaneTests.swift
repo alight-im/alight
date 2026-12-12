@@ -588,6 +588,61 @@ final class DeepTimerLaneTests: XCTestCase {
     }
   }
 
+  /// Source-owner lane migration repairs the source comparator before
+  /// returning and carries the foreign destination owner's kick evidence in
+  /// the same serialized operation. The exported earliest window is replaced
+  /// by the source's remaining later window; destination hardware remains
+  /// untouched because only its owner may write it.
+  func testSourceMigrationRepairsSourceAndCarriesDestinationKickEvidence() throws {
+    try withTwoLanes { source, destination in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let first = try XCTUnwrap(
+        source.arm(
+          on: .boot, deadline: 200, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 41))
+      _ = try XCTUnwrap(
+        source.arm(
+          on: .boot, deadline: 300, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 42))
+      _ = try XCTUnwrap(
+        destination.arm(
+          on: .boot, deadline: 400, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 43))
+      var sourceHardware = LaneFakeHardware()
+      var destinationHardware = LaneFakeHardware()
+      XCTAssertEqual(
+        source.replanComparator(clock: clock, hardware: &sourceHardware),
+        .armed(counter: 200, changed: true, uncertain: false))
+      XCTAssertEqual(
+        destination.replanComparator(clock: clock, hardware: &destinationHardware),
+        .armed(counter: 400, changed: true, uncertain: false))
+      let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = unsafe destination.migrateTimersAndReplanSource(
+        from: &source, clock: clock, counter: 0, hardware: &sourceHardware,
+        into: entries)
+
+      XCTAssertEqual(
+        migrated.batch,
+        DeepTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+      XCTAssertEqual(
+        migrated.comparator,
+        .armed(counter: 300, changed: true, uncertain: false))
+      XCTAssertEqual(
+        migrated.destinationNeed,
+        DeepRemoteComparatorNeed(
+          action: .reprogramEarlier(counter: 200, programmed: 400), uncertain: false))
+      XCTAssertEqual(entries[0].source, first)
+      XCTAssertEqual(source.timerCount, 1)
+      XCTAssertEqual(destination.timerCount, 2)
+      XCTAssertEqual(sourceHardware.programmed, 300)
+      XCTAssertEqual(sourceHardware.programs, 2)
+      XCTAssertEqual(destinationHardware.programmed, 400)
+      XCTAssertEqual(destinationHardware.programs, 1)
+    }
+  }
+
   /// Refusal before the first destructive export changes neither center and
   /// therefore fabricates no owner-kick evidence. The exact ownership and
   /// wake mark remain behind the source key.

@@ -561,6 +561,108 @@ final class DeepUTCQueueTests: XCTestCase {
     }
   }
 
+  /// Source-owner UTC migration retires the stale exported wall-clock window
+  /// from the source comparator before returning and carries exact foreign
+  /// destination kick evidence. UTC deadlines themselves are unchanged; only
+  /// their Boot projections move between lane owners.
+  func testUTCSourceMigrationRepairsSourceAndCarriesDestinationKick() throws {
+    try withQueue(identity: 71) { sourceQueue in
+      try withQueue(identity: 72) { destinationQueue in
+        try withLane(identityBase: 11) { sourceLane in
+          try withLane(identityBase: 44) { destinationLane in
+            let clock = try XCTUnwrap(SystemClocks(
+              frequency: 1_000_000_000, counter: 0, utc: 10_000))
+            let sourceRegistration = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 71, domain: .boot))
+            let destinationRegistration = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            var hardware = UTCFakeHardware()
+            let first = try XCTUnwrap(sourceQueue.armAndReplan(
+              into: &sourceLane, key: sourceRegistration,
+              deadlineUTC: 10_100, clock: clock, counter: 0,
+              hardware: &hardware, tolerance: .interactive, slack: 10,
+              cookie: 29).mutation)
+            _ = try XCTUnwrap(sourceQueue.arm(
+              deadlineUTC: 10_300, clock: clock, counter: 0,
+              tolerance: .strict, cookie: 30))
+            XCTAssertEqual(hardware.programmed, 110)
+            hardware.programs = 0
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+
+            let migrated = unsafe destinationQueue.migrateTimersAndReplanSource(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: sourceRegistration,
+              into: &destinationLane, key: destinationRegistration,
+              clock: clock, counter: 0, hardware: &hardware, output: entries)
+
+            XCTAssertEqual(
+              migrated.batch,
+              DeepUTCTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+            XCTAssertEqual(
+              migrated.comparator,
+              .armed(counter: 300, changed: true, uncertain: false))
+            XCTAssertEqual(
+              migrated.destinationNeed,
+              DeepRemoteComparatorNeed(action: .program(counter: 110), uncertain: false))
+            XCTAssertEqual(hardware.programmed, 300)
+            XCTAssertEqual(hardware.programs, 1)
+            XCTAssertEqual(entries[0].source, first)
+            XCTAssertEqual(sourceQueue.count, 1)
+            XCTAssertEqual(destinationQueue.count, 1)
+          }
+        }
+      }
+    }
+  }
+
+  /// A source-registration mismatch cannot move UTC ownership, but the
+  /// serialized source-owner pass still repairs the unchanged source center
+  /// when hardware evidence was lost. No destination kick is invented.
+  func testUTCSourceMigrationRefusalRepairsUnchangedSourceCenter() throws {
+    try withQueue(identity: 71) { sourceQueue in
+      try withQueue(identity: 72) { destinationQueue in
+        try withLane(identityBase: 11) { sourceLane in
+          try withLane(identityBase: 44) { destinationLane in
+            let clock = try XCTUnwrap(SystemClocks(
+              frequency: 1_000_000_000, counter: 0, utc: 10_000))
+            let sourceRegistration = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 999, domain: .boot))
+            let destinationRegistration = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            XCTAssertNotNil(sourceQueue.arm(
+              deadlineUTC: 10_300, clock: clock, counter: 0,
+              tolerance: .strict, cookie: 31))
+            XCTAssertTrue(sourceLane.publishDeadlineSource(
+              sourceRegistration,
+              publication: sourceQueue.publication(clock: clock, counter: 0)))
+            sourceLane.noteComparatorHardwareLost()
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+            var hardware = UTCFakeHardware()
+
+            let migrated = unsafe destinationQueue.migrateTimersAndReplanSource(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: sourceRegistration,
+              into: &destinationLane, key: destinationRegistration,
+              clock: clock, counter: 0, hardware: &hardware, output: entries)
+
+            XCTAssertEqual(
+              migrated.batch,
+              DeepUTCTimerMigrationBatch(moved: 0, remaining: 1, refused: true))
+            XCTAssertEqual(
+              migrated.comparator,
+              .armed(counter: 300, changed: true, uncertain: false))
+            XCTAssertNil(migrated.destinationNeed)
+            XCTAssertEqual(hardware.programmed, 300)
+            XCTAssertEqual(sourceQueue.count, 1)
+            XCTAssertEqual(destinationQueue.count, 0)
+          }
+        }
+      }
+    }
+  }
+
   /// A wrong-domain destination registration is detected before destructive
   /// export. The UTC source queue remains the owner of its live timer.
   func testUTCMigrationRejectsWrongLaneDomainNondestructively() throws {

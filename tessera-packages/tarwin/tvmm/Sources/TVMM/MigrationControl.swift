@@ -7,9 +7,14 @@
 // data streams make it exact: the destination's positions record carries its
 // incoming control frontier, so a reconnected source re-emits an uncertain
 // record at precisely the sequence the destination still expects and never
-// re-sends one already accepted. A lost acknowledgement after commit is not
-// an abort: once the commit record is accepted the machine has one owner and
-// no later byte of this epoch can move ownership back.
+// re-sends one already accepted. The reverse direction has no such frontier
+// record, so replacement connections conservatively replay their uncertain
+// destination→source control prefix at the original sequences; records the
+// source already consumed are exact duplicates and are ignored, while a lost
+// prepared, acknowledgement or abandonment lands exactly where the sequence
+// space still expects it. A lost acknowledgement after commit is not an
+// abort: once the commit record is accepted the machine has one owner and no
+// later byte of this epoch can move ownership back.
 
 public enum MigrationControlRecordKind: UInt16, Sendable {
   /// Destination→source: the exact retransmission frontier of every stream,
@@ -28,8 +33,9 @@ public enum MigrationControlRecordKind: UInt16, Sendable {
   /// Losing it is not an abort; the source retransmits nothing for it and
   /// retirement waits for it.
   case commitAcknowledged = 4
-  /// Destination→source: the destination abandoned before commit. The source
-  /// remains sole owner; a retried migration takes a fresh epoch.
+  /// Destination→source: the destination abandoned before its prepared
+  /// promise. The source remains sole owner; a retried migration takes a
+  /// fresh epoch.
   case abandoned = 5
   /// Source→destination: the source aborted before commit. The destination
   /// must discard the partial or prepared installation without running it.
@@ -442,9 +448,21 @@ public struct MigrationDestinationControl: Sendable {
   public private(set) var outgoingSequence: UInt64 = 0
   public private(set) var expectedIncomingSequence: UInt64 = 0
   /// Whether the commit record's durability has been acknowledged. The
-  /// acknowledgement is emitted once; retransmission across reconnection is
-  /// the same exactly-once mechanism as every other record.
+  /// acknowledgement is emitted once per authoritative connection unless
+  /// replacement recovery must carry the same idempotent fact again.
   public private(set) var commitAcknowledgementSent = false
+  /// The newest prepared record emitted, with its original migration-control
+  /// sequence. Replacement recovery replays this exact fact before the new
+  /// connection's positions record because ciphertext delivery of the old
+  /// connection is unknowable.
+  public private(set) var preparedRecord: MigrationControlRecord?
+  /// The newest commit acknowledgement emitted. Like prepared it is
+  /// idempotent recovery evidence, not a second ownership decision.
+  public private(set) var commitAcknowledgementRecord: MigrationControlRecord?
+  /// The abandonment record if this destination ended the epoch before its
+  /// prepared promise. Replaying it is sufficient recovery; nothing after it
+  /// matters.
+  public private(set) var abandonedRecord: MigrationControlRecord?
 
   public init(epoch: UInt64) {
     self.epoch = epoch
@@ -456,29 +474,49 @@ public struct MigrationDestinationControl: Sendable {
   /// still the exact evidence that the ownership decision was accepted.
   /// `controlNextSequence` is this peer's own exact expectation, so the
   /// source re-emits an uncertain commit at precisely the right sequence.
-  public mutating func makePositions(
+  /// Construct the current positions fact at one explicit sequence without
+  /// consuming that sequence. Replacement recovery uses this for positions-
+  /// only gaps: when the original ciphertext did arrive the retransmission is
+  /// ignored as an already consumed sequence, and when it did not the current
+  /// frontier is the truthful positions fact to accept there.
+  func positionsProof(
+    sequence: UInt64,
     memoryNextSequence: UInt64, stateNextSequence: UInt64, stateObjectCount: UInt64,
     storagePosition: MigrationStoragePosition? = nil
   ) -> MigrationControlRecord? {
-    guard phase != .abandoned else { return nil }
-    let record: MigrationControlRecord
     if let storagePosition {
       guard storagePosition.sequence != .max, storagePosition.objectOrdinal >= 0
       else { return nil }
-      record = MigrationControlRecord(
-        epoch: epoch, sequence: outgoingSequence, kind: .positions,
+      return MigrationControlRecord(
+        epoch: epoch, sequence: sequence, kind: .positions,
         memoryNextSequence: memoryNextSequence, stateNextSequence: stateNextSequence,
         stateObjectCount: stateObjectCount, controlNextSequence: expectedIncomingSequence,
         storageNextSequence: storagePosition.sequence,
         storageObjectOrdinal: UInt64(storagePosition.objectOrdinal),
         storageObjectOffset: storagePosition.objectOffset,
         storageFlags: storagePosition.streamFinished ? 3 : 1)
-    } else {
-      record = MigrationControlRecord(
-        epoch: epoch, sequence: outgoingSequence, kind: .positions,
-        memoryNextSequence: memoryNextSequence, stateNextSequence: stateNextSequence,
-        stateObjectCount: stateObjectCount, controlNextSequence: expectedIncomingSequence)
     }
+    return MigrationControlRecord(
+      epoch: epoch, sequence: sequence, kind: .positions,
+      memoryNextSequence: memoryNextSequence, stateNextSequence: stateNextSequence,
+      stateObjectCount: stateObjectCount, controlNextSequence: expectedIncomingSequence)
+  }
+
+  /// Emit positions as the next record of this control stream. The frontier
+  /// values are read by the session where they are true; this type owns only
+  /// their canonical control-record spelling and exact sequence.
+  public mutating func makePositions(
+    memoryNextSequence: UInt64, stateNextSequence: UInt64, stateObjectCount: UInt64,
+    storagePosition: MigrationStoragePosition? = nil
+  ) -> MigrationControlRecord? {
+    guard phase != .abandoned else { return nil }
+    guard let record = positionsProof(
+      sequence: outgoingSequence,
+      memoryNextSequence: memoryNextSequence,
+      stateNextSequence: stateNextSequence,
+      stateObjectCount: stateObjectCount,
+      storagePosition: storagePosition)
+    else { return nil }
     outgoingSequence += 1
     return record
   }
@@ -495,29 +533,55 @@ public struct MigrationDestinationControl: Sendable {
     let record = MigrationControlRecord(epoch: epoch, sequence: outgoingSequence, kind: .prepared)
     outgoingSequence += 1
     phase = .prepared
+    preparedRecord = record
     return record
   }
 
   /// Emit the commit acknowledgement. Requires the durable decision: an
   /// acknowledgement of a commit the destination might still lose would let
-  /// the source retire into a machine that does not exist.
+  /// the source retire into a machine that does not exist. Within one
+  /// connection the fact is emitted once; reconnection recovery is explicit
+  /// because whether the old connection's ciphertext arrived is unknowable.
   public mutating func makeCommitAcknowledged(decisionDurable: Bool) -> MigrationControlRecord? {
     guard phase == .committed, decisionDurable, !commitAcknowledgementSent else { return nil }
     let record = MigrationControlRecord(
       epoch: epoch, sequence: outgoingSequence, kind: .commitAcknowledged)
     outgoingSequence += 1
     commitAcknowledgementSent = true
+    commitAcknowledgementRecord = record
     return record
   }
 
-  /// Emit abandonment. Exists exactly until commit, like the installation's
-  /// own abandonment; afterwards the machine is this host's and there is
+  /// Re-emit the same commit acknowledgement fact on a replacement
+  /// connection. This is not a second ownership decision: commit already
+  /// happened exactly once, and the source's control plane treats repeated
+  /// acknowledgements as the same fact at their own exact stream sequences.
+  /// The old connection's emission cannot be delivery evidence, so suppressing
+  /// this re-emission would strand a committed migration before retirement.
+  public mutating func makeCommitAcknowledgedAfterReconnection(
+    decisionDurable: Bool
+  ) -> MigrationControlRecord? {
+    guard phase == .committed, decisionDurable else { return nil }
+    let record = MigrationControlRecord(
+      epoch: epoch, sequence: outgoingSequence, kind: .commitAcknowledged)
+    outgoingSequence += 1
+    commitAcknowledgementSent = true
+    commitAcknowledgementRecord = record
+    return record
+  }
+
+  /// Emit abandonment. This exists only before the prepared promise: once
+  /// prepared exists the source may commit at any time, so a unilateral
+  /// destination abandonment could cross an in-flight commit and strand the
+  /// one fenced machine. After prepared only the source's abort or commit can
+  /// resolve the epoch; after commit the machine is this host's and there is
   /// nothing to abandon.
   public mutating func makeAbandoned() -> MigrationControlRecord? {
-    guard phase == .receiving || phase == .prepared else { return nil }
+    guard phase == .receiving else { return nil }
     let record = MigrationControlRecord(epoch: epoch, sequence: outgoingSequence, kind: .abandoned)
     outgoingSequence += 1
     phase = .abandoned
+    abandonedRecord = record
     return record
   }
 

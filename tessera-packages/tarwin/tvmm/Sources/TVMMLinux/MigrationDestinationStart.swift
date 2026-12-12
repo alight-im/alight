@@ -46,12 +46,12 @@ extension MigrationNetworkDestinationConnection {
   /// the authenticated commit is the atomic ownership move and a lost
   /// acknowledgement is never an abort.
   ///
-  /// `cancellation` is honored only before commit. Cancellation closes this
-  /// connection to resolve the race with an incoming commit, then locally
-  /// discards the partial installation while ownership remains with the
-  /// source. If the race resolution shows commit was accepted first, the
-  /// result is committed rather than cancelled: after commit the machine is
-  /// this host's and cancellation no longer exists in the epoch.
+  /// `cancellation` is honored only before the destination's prepared promise.
+  /// In that phase abandonment is atomic with the control endpoint; closing
+  /// afterwards joins the reader so no later commit can be accepted on this
+  /// connection. Once prepared exists, cancellation cannot safely discard the
+  /// installation: the source may already have committed, and only its abort
+  /// or commit record can resolve the epoch without stranding a fenced machine.
   public func waitForMachineStart(
     machine: MigrationDestinationMachine,
     decisionDurable: @escaping @Sendable () -> Bool,
@@ -61,23 +61,20 @@ extension MigrationNetworkDestinationConnection {
     var storageDurable = machine.storagePlan.objects.isEmpty
     var decisionIsDurable = false
 
-    func committedResult(acknowledgementSent: Bool) -> MigrationDestinationStartResult {
+    func committedResult() -> MigrationDestinationStartResult {
       machine.markCommitted()
-      if !acknowledgementSent, storageDurable, decisionIsDurable {
+      if !acknowledgementIsQueuedOnConnection, storageDurable, decisionIsDurable {
         _ = makeCommitAcknowledged(decisionDurable: true)
       }
-      let queued = inspectEndpoint {
-        $0.endpoint.session.control.commitAcknowledgementSent
-      }
-      return .committed(commitAcknowledgementQueued: queued)
+      return .committed(
+        commitAcknowledgementQueued: acknowledgementIsQueuedOnConnection)
     }
 
     while true {
       let snapshot = inspectEndpoint { endpoint in
         (
           control: endpoint.endpoint.session.control.phase,
-          transfer: endpoint.endpoint.session.transfer.phase,
-          acknowledgementSent: endpoint.endpoint.session.control.commitAcknowledgementSent
+          transfer: endpoint.endpoint.session.transfer.phase
         )
       }
 
@@ -94,7 +91,7 @@ extension MigrationNetworkDestinationConnection {
         // not a second ownership gate for this machine. If the output queue
         // cannot take it now, report that fact exactly rather than treating a
         // network artifact as migration failure.
-        return committedResult(acknowledgementSent: snapshot.acknowledgementSent)
+        return committedResult()
       }
 
       if snapshot.control == .abandoned {
@@ -102,19 +99,15 @@ extension MigrationNetworkDestinationConnection {
         return .abandoned
       }
 
-      if cancellation() {
-        // Cancellation must close the race with an incoming commit rather
-        // than merely hope abandonment won it. Closing joins the reader, so
-        // the phase read afterwards is final for this connection. If commit
-        // was accepted first, ownership has moved and cancellation no longer
-        // exists; otherwise the partially installed machine is locally
-        // abandoned while the source retains ownership.
-        _ = abandon()
+      if cancellation(), snapshot.control == .receiving {
+        // Abandonment itself is the atomic local decision. If it succeeds,
+        // no commit was accepted first; closing then joins the reader, so no
+        // later commit can be accepted on this connection either. If output
+        // backpressure refuses the record the epoch is still receiving and a
+        // later wait iteration retries; if prepared won the race instead, the
+        // destination has promised not to resolve the epoch unilaterally.
+        guard abandon() else { usleep(pollMicroseconds); continue }
         close()
-        let finalPhase = inspectEndpoint { $0.endpoint.session.control.phase }
-        if finalPhase == .committed {
-          return committedResult(acknowledgementSent: false)
-        }
         machine.markAbandoned()
         return .cancelled
       }
@@ -142,17 +135,16 @@ extension MigrationNetworkDestinationConnection {
     pollMicroseconds: UInt32 = 2_000
   ) -> Bool {
     while true {
-      let snapshot = inspectEndpoint { endpoint in
-        (
-          control: endpoint.endpoint.session.control.phase,
-          sent: endpoint.endpoint.session.control.commitAcknowledgementSent
-        )
+      let control = inspectEndpoint { endpoint in
+        endpoint.endpoint.session.control.phase
       }
-      if snapshot.sent { return true }
-      guard snapshot.control == .committed else { return false }
+      if acknowledgementIsQueuedOnConnection { return true }
+      guard control == .committed else { return false }
 
       let status = self.status
-      if status.closed || status.output.closed || status.output.failed { return false }
+      if status.closed || status.output.closed || status.output.failed
+        || status.inputEnded || status.inputFailure != nil
+      { return false }
       if makeCommitAcknowledged(decisionDurable: decisionDurable()) { return true }
       usleep(pollMicroseconds)
     }

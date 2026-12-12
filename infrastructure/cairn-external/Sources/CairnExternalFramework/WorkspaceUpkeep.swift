@@ -213,20 +213,32 @@ final class UseClock: @unchecked Sendable {
 
 /// Removes the folder at `url` and everything in it, never following a
 /// symbolic link out of it. Answers the bytes it held on disk; the walk is
-/// the removal itself, so it costs what it frees.
+/// the removal itself, so it costs what it frees. The postorder traversal
+/// is iterative: build trees nest deeply enough that recursive deletion can
+/// exhaust a thread stack before the first file is gone.
 func removeTree(_ url: URL) -> UInt64 {
-  let path = url.path(percentEncoded: false)
-  var raw = stat()
-  guard lstat(path, &raw) == 0 else { return 0 }
-  let held = UInt64(max(0, raw.st_blocks)) * 512
-  if (raw.st_mode & S_IFMT) != S_IFDIR {
-    return unlink(path) == 0 ? held : 0
-  }
   var freed: UInt64 = 0
-  for name in listDirectory(url) ?? [] {
-    freed += removeTree(url.appendingPathComponent(name))
+  var stack: [(url: URL, childrenVisited: Bool)] = [(url: url, childrenVisited: false)]
+  while let frame = stack.popLast() {
+    let current = frame.url
+    let path = current.path(percentEncoded: false)
+    var raw = stat()
+    guard lstat(path, &raw) == 0 else { continue }
+    let held = UInt64(max(0, raw.st_blocks)) * 512
+    if (raw.st_mode & S_IFMT) != S_IFDIR {
+      if unlink(path) == 0 { freed += held }
+      continue
+    }
+    if !frame.childrenVisited {
+      stack.append((current, true))
+      for name in listDirectory(current) ?? [] {
+        stack.append((current.appendingPathComponent(name), false))
+      }
+      continue
+    }
+    if rmdir(path) == 0 { freed += held }
   }
-  return rmdir(path) == 0 ? freed + held : freed
+  return freed
 }
 
 /// Bytes the files under `url` hold on disk, links not followed.

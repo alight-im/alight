@@ -302,6 +302,61 @@ final class DeepTimerInterruptFormTests: XCTestCase {
     }
   }
 
+  func testLaneSourceMigrationInterruptFormCoversRepairAndKickEvidence() throws {
+    var sourceMonotonic = Array(repeating: TimerSlot(), count: 8)
+    var sourceBoot = Array(repeating: TimerSlot(), count: 8)
+    var sourceCenter = Array(repeating: DeepDeadlineSlot(), count: 8)
+    var destinationMonotonic = Array(repeating: TimerSlot(), count: 8)
+    var destinationBoot = Array(repeating: TimerSlot(), count: 8)
+    var destinationCenter = Array(repeating: DeepDeadlineSlot(), count: 8)
+    try sourceMonotonic.withUnsafeMutableBufferPointer { sourceMonotonicStorage in
+      try sourceBoot.withUnsafeMutableBufferPointer { sourceBootStorage in
+        try sourceCenter.withUnsafeMutableBufferPointer { sourceCenterStorage in
+          try destinationMonotonic.withUnsafeMutableBufferPointer { destinationMonotonicStorage in
+            try destinationBoot.withUnsafeMutableBufferPointer { destinationBootStorage in
+              try destinationCenter.withUnsafeMutableBufferPointer { destinationCenterStorage in
+                guard var source = DeepTimerLane(
+                  monotonicStorage: sourceMonotonicStorage, bootStorage: sourceBootStorage,
+                  centerStorage: sourceCenterStorage,
+                  identities: DeepTimerLaneIdentities(monotonicQueue: 11, bootQueue: 22, center: 33)!,
+                  wakesSystem: true),
+                  var destination = DeepTimerLane(
+                    monotonicStorage: destinationMonotonicStorage,
+                    bootStorage: destinationBootStorage,
+                    centerStorage: destinationCenterStorage,
+                    identities: DeepTimerLaneIdentities(monotonicQueue: 44, bootQueue: 55, center: 66)!,
+                    wakesSystem: true)
+                else {
+                  XCTFail("lane pair refused valid fixed storage")
+                  throw XCTSkip("lane construction failed")
+                }
+                let clock = try clock()
+                _ = try XCTUnwrap(
+                  source.arm(on: .monotonic, deadline: 180, clock: clock, counter: 0,
+                    tolerance: .strict, cookie: 32))
+                _ = try XCTUnwrap(
+                  source.arm(on: .monotonic, deadline: 300, clock: clock, counter: 0,
+                    tolerance: .strict, cookie: 33))
+                let recorder = InterruptRecorder()
+                var hardware = RecordingHardware(recorder: recorder)
+                let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+                defer { entries.deallocate() }
+                let migrated = unsafe destination.migrateTimersAndReplanSourceInterrupts(
+                  from: &source, clock: clock, counter: 0, hardware: &hardware,
+                  into: entries, mask: recorder.mask, restore: recorder.restore)
+                XCTAssertEqual(migrated.batch.moved, 1)
+                XCTAssertEqual(
+                  migrated.destinationNeed,
+                  DeepRemoteComparatorNeed(action: .program(counter: 180), uncertain: false))
+                XCTAssertEqual(recorder.events, ["mask", "program(300)", "restore(77)"])
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   func testUTCArmCompositionProjectsAndProgramsInOneOperation() throws {
     try withLane { lane in
       try withQueue { queue in
@@ -317,6 +372,45 @@ final class DeepTimerInterruptFormTests: XCTestCase {
         XCTAssertEqual(result.comparator, .armed(counter: 100, changed: true, uncertain: false))
         XCTAssertEqual(queue.count, 1)
         XCTAssertEqual(recorder.events, ["mask", "program(100)", "restore(77)"])
+      }
+    }
+  }
+
+  func testUTCSourceMigrationInterruptFormCoversRepairAndKickEvidence() throws {
+    try withLane(identityBase: 11) { sourceLane in
+      try withLane(identityBase: 44) { destinationLane in
+        try withQueue(identity: 71) { sourceQueue in
+          try withQueue(identity: 72) { destinationQueue in
+            let recorder = InterruptRecorder()
+            var hardware = RecordingHardware(recorder: recorder)
+            let clock = try utcClock()
+            let sourceKey = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 71, domain: .boot))
+            let destinationKey = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            XCTAssertNotNil(sourceQueue.arm(
+              deadlineUTC: 10_100, clock: clock, counter: 0,
+              tolerance: .interactive, slack: 10, cookie: 41))
+            XCTAssertNotNil(sourceQueue.arm(
+              deadlineUTC: 10_300, clock: clock, counter: 0,
+              tolerance: .strict, cookie: 42))
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+
+            let migrated = unsafe destinationQueue.migrateTimersAndReplanSourceInterrupts(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: sourceKey,
+              into: &destinationLane, key: destinationKey,
+              clock: clock, counter: 0, hardware: &hardware,
+              output: entries, mask: recorder.mask, restore: recorder.restore)
+
+            XCTAssertEqual(migrated.batch.moved, 1)
+            XCTAssertEqual(
+              migrated.destinationNeed,
+              DeepRemoteComparatorNeed(action: .program(counter: 110), uncertain: false))
+            XCTAssertEqual(recorder.events, ["mask", "program(300)", "restore(77)"])
+          }
+        }
       }
     }
   }

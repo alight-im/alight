@@ -109,6 +109,27 @@ public struct DeepTimerMigrationBatch: Equatable, Sendable {
   public var complete: Bool { remaining == 0 && !refused }
 }
 
+/// The result of a source-owner lane migration batch. The source comparator
+/// update is serialized with the ownership transfer, while `destinationNeed`
+/// is the kick evidence owed to the foreign destination owner. Nil
+/// destination evidence means no timer moved, so the destination center did
+/// not change in this operation.
+public struct DeepTimerLaneMigrationSourceReplan {
+  public let batch: DeepTimerMigrationBatch
+  public let comparator: DeepTicklessUpdate
+  public let destinationNeed: DeepRemoteComparatorNeed?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    batch: DeepTimerMigrationBatch, comparator: DeepTicklessUpdate,
+    destinationNeed: DeepRemoteComparatorNeed?
+  ) {
+    self.batch = batch
+    self.comparator = comparator
+    self.destinationNeed = destinationNeed
+  }
+}
+
 /// The outcome of one mutation plus the comparator replanning that must be
 /// serialized with it on the owning CPU. `comparator` is nil exactly when the
 /// mutation itself was refused before lane state changed; a non-nil mutation
@@ -627,6 +648,33 @@ public struct DeepTimerLane: ~Copyable {
       from: &source, clock: clock, counter: counter, into: output)
     let update = replanComparator(clock: clock, hardware: &hardware)
     return DeepTimerReplanResult(mutation: batch, comparator: update)
+  }
+
+  /// Move one bounded batch while running on the source CPU, repair the
+  /// source comparator before returning and carry the foreign destination
+  /// owner's kick evidence in the same serialized operation. The source
+  /// cannot keep a stale program for an exported earliest window while
+  /// ownership, projection and hardware state are still serialized. Only
+  /// source hardware is touched. Nil destination evidence means no timer
+  /// moved; even a batch refused before movement still receives the source
+  /// lane's current-center repair because this serialized pass may be the
+  /// first evidence that earlier comparator state was lost.
+  // Invariant: as `migrateTimers`; the hardware is the source CPU's
+  // comparator under the same serialization.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanSource<Hardware: DeepDeadlineTimerHardware>(
+    from source: inout DeepTimerLane, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    into output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepTimerLaneMigrationSourceReplan {
+    let batch = unsafe migrateTimers(
+      from: &source, clock: clock, counter: counter, into: output)
+    let update = source.replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerLaneMigrationSourceReplan(
+      batch: batch, comparator: update,
+      destinationNeed: batch.moved == 0
+        ? nil
+        : deepRemoteComparatorNeed(clock: clock, lane: self, counter: counter))
   }
 
   /// Sleep admission of the two lane-owned queues. A Monotonic wake source
@@ -1202,6 +1250,28 @@ public struct DeepTimerLane: ~Copyable {
     let ticket = mask()
     defer { restore(ticket) }
     return unsafe migrateTimersAndReplan(
+      from: &source, clock: clock, counter: counter, hardware: &hardware, into: output)
+  }
+
+  /// Interrupt-safe form of `migrateTimersAndReplanSource`. The mask covers
+  /// the preflight, every destructive export and import, both
+  /// republications, the source comparator program and destination kick
+  /// evidence. Masking is the same-CPU half of the migration serialization
+  /// only: the destination lane's owner is foreign and receives the returned
+  /// kick rather than being controlled by this mask.
+  // Invariant: as `migrateTimersAndReplanSource`.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func migrateTimersAndReplanSourceInterrupts<
+    Hardware: DeepDeadlineTimerHardware
+  >(
+    from source: inout DeepTimerLane, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    into output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerLaneMigrationSourceReplan {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe migrateTimersAndReplanSource(
       from: &source, clock: clock, counter: counter, hardware: &hardware, into: output)
   }
 

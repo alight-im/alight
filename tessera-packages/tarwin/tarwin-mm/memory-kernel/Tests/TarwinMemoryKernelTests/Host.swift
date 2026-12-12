@@ -525,7 +525,8 @@ final class Host: @unchecked Sendable {
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
     compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
     compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil,
-    dirtyTracking: Bool = false, twoMemoryNodes: Bool = false, deviceFrames: Int = 0
+    dirtyTracking: Bool = false, twoMemoryNodes: Bool = false, deviceFrames: Int = 0,
+    publishedSwapSlots: Int? = nil
   ) {
     self.filePager = filePager
     tableFrames = TableFrames(frames: tableFrameCount)
@@ -641,7 +642,7 @@ final class Host: @unchecked Sendable {
         backingProviders: backingProviders(
           compressedSlots: compressedSlotCount, compressedShards: compressedShardCount,
           compressedPoolAccounting: compressedPoolAccounting, filePager: filePager,
-          dirtyTracking: dirtyTracking)))
+          dirtyTracking: dirtyTracking, publishedSwapSlots: publishedSwapSlots)))
     let translationRecords = slab(AddressTranslationRecord.self, processes)
     translations = HostTranslations(
       format: PlainFormat(dirtyTracking: dirtyTracking), frameBase: Host.frameBase,
@@ -679,7 +680,7 @@ final class Host: @unchecked Sendable {
   private func backingProviders(
     compressedSlots compressedSlotCount: Int, compressedShards compressedShardCount: Int,
     compressedPoolAccounting: CompressedPoolAccounting?, filePager: TestFilePager?,
-    dirtyTracking: Bool
+    dirtyTracking: Bool, publishedSwapSlots: Int?
   ) -> MemoryBackingProviders {
     let page = Int(Host.pageSize)
     let swapPages = 4
@@ -722,7 +723,7 @@ final class Host: @unchecked Sendable {
           targetHeads: targetHeads)!)
     }
     let ledger = slab(SwapLedger.self, 1)
-    ledger.baseAddress!.initialize(to: SwapLedger(slots: swapSlots))
+    ledger.baseAddress!.initialize(to: SwapLedger(slots: swapSlots, publishedSlots: publishedSwapSlots))
     let key = slab(BootSwapKey.self, 1)
     key.baseAddress!.initialize(to: BootSwapKey(key: keyBytes)!)
     let table = slab(PageMatchTable.self, 1)

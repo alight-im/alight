@@ -4,7 +4,7 @@ import TarwinMM
 // The swap file in depth (decision RC-008). tarwin-mm's SwapLedger publishes
 // compressed frames into slot-indexed backing the TRFS pager owns; what
 // neither decides is the geometry of that backing on the volume — how large
-// a slot is, how large the file is, and how the file grows and shrinks.
+// a slot is, how large the file is, and how the file grows.
 // This file fixes the geometry: fixed-stride slots sized to the largest
 // compressed frame the pool can produce, the file sized as a fraction of
 // RAM at boot, growth in whole-slot increments the ledger never has to

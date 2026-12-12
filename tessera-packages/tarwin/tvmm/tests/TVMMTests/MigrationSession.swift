@@ -158,7 +158,8 @@ private func driveDataPlane(
     epoch: 9, sequence: 0, kind: .positions,
     memoryNextSequence: 1, stateNextSequence: 4, stateObjectCount: 4)
   #expect(accepted(source.acceptControl(positions)))
-  #expect(source.reconcilePositions())
+  let reconciled = source.reconcilePositions()
+  #expect(reconciled)
   #expect(source.transfer.memoryRepairPending)
   #expect(!source.transfer.memoryFinished)
   #expect(source.transfer.checkpoint.phase == .stopped)
@@ -174,7 +175,8 @@ private func driveDataPlane(
     epoch: 9, sequence: 1, kind: .positions,
     memoryNextSequence: 3, stateNextSequence: 4, stateObjectCount: 4)
   #expect(accepted(source.acceptControl(ahead)))
-  #expect(!source.reconcilePositions())
+  let aheadReconciled = source.reconcilePositions()
+  #expect(!aheadReconciled)
   #expect(source.transfer.memorySequence == 1)
   #expect(source.control.expectedIncomingSequence == 2)
 }
@@ -204,6 +206,33 @@ private func driveDataPlane(
   #expect(source2.control.phase == .aborted)
   // A late commit has nowhere to go in either half.
   #expect(source2.commit(sourceFenced: true, decisionDurable: true) == nil)
+}
+
+@Test func sessionSourceAbortResolvesAPreparedDestination() throws {
+  var rig = SessionRig()
+  var (source, destination) = try makeSessions()
+  #expect(driveDataPlane(rig: &rig, source: &source, destination: &destination))
+
+  let positionsValue = destination.makePositions()
+  let positions = try #require(positionsValue)
+  #expect(accepted(source.acceptControl(positions)))
+  let preparedValue = destination.makePrepared()
+  let prepared = try #require(preparedValue)
+  #expect(accepted(source.acceptControl(prepared)))
+  #expect(source.control.preparedReceived)
+  #expect(destination.control.phase == .prepared)
+
+  // The destination cannot abandon after that promise, but the source still
+  // owns the machine until commit and its abort resolves the epoch in both
+  // halves without crossing an ownership decision.
+  let postPreparedAbandonment = destination.abandon()
+  #expect(postPreparedAbandonment == nil)
+  let abortedValue = source.abort()
+  let aborted = try #require(abortedValue)
+  #expect(source.control.phase == .aborted)
+  #expect(accepted(destination.acceptControl(aborted)))
+  #expect(destination.control.phase == .abandoned)
+  #expect(destination.transfer.phase == .abandoned)
 }
 
 @Test func sessionRejectsOutOfPhaseControlWithoutMovingEitherHalf() throws {
